@@ -9,8 +9,8 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   /// In the words of the daemon or of the CLI (English). `nil` when they
   /// give no reason.
   public var reason: String?
-  /// Files that cannot sync for now.
-  public var blockedFiles: UInt64
+  /// How many files cannot sync for now, `nil` when that is not known.
+  public var blockedFiles: UInt64?
   /// A pause of the user holds the profile, whatever its state says.
   public var isPaused: Bool
 
@@ -20,7 +20,7 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
     providerKind: String,
     syncState: SyncSurfaceState,
     reason: String? = nil,
-    blockedFiles: UInt64 = 0,
+    blockedFiles: UInt64? = 0,
     isPaused: Bool = false
   ) {
     self.id = id
@@ -68,7 +68,7 @@ extension ProfileState {
       providerKind: profile.provider,
       syncState: syncState,
       reason: reason.flatMap { $0.isEmpty ? nil : $0 },
-      blockedFiles: profile.blocked,
+      blockedFiles: profile.blockedFileCount,
       isPaused: profile.runState == VaporConstants.RunState.paused
     )
   }

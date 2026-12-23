@@ -33,12 +33,12 @@ private func rootMissing(of profile: String) -> OpenQuestion {
 }
 
 private func profile(
-  _ id: String, blocked: UInt64 = 0, firstBlocked: String? = nil, signIn: Bool = false,
-  runState: String = VaporConstants.RunState.running
+  _ id: String, blocked: UInt64 = 0, hasUnreadRules: Bool = false, firstBlocked: String? = nil,
+  signIn: Bool = false, runState: String = VaporConstants.RunState.running
 ) -> ProfileStatusSnapshot {
   ProfileStatusSnapshot(
     id: id, name: id.capitalized, provider: VaporConstants.Provider.gdrive,
-    runState: runState, blocked: blocked,
+    runState: runState, blocked: blocked, hasUnreadRules: hasUnreadRules,
     firstBlockedFile: firstBlocked.map {
       BlockedFile(path: "/Users/someone/Sync/\($0)", reason: "too large")
     },
@@ -177,6 +177,22 @@ func filesThatCannotSyncGiveABannerWhenTheyBeginAndAChangedEntryWhenTheirCountCh
   let again = reads.plan(reading([profile("home", blocked: 1)]), at: minutes(80))
   #expect(again.posts.first?.showsBanner == true, "none to some again")
   #expect(again.posts.first?.body == "The other files sync. Open Vapor to see why.")
+}
+
+/// A folder whose ignore rules cannot be read counts as one, and holds
+/// nobody knows how many files.
+@Test
+func aFolderWithUnreadRulesGivesNoCountOfFiles() {
+  var reads = Reads()
+  let held = profile("home", blocked: 1, hasUnreadRules: true, firstBlocked: "private")
+  let begin = reads.plan(reading([held]))
+  #expect(begin.posts.first?.title == "Some Files Cannot Sync")
+  #expect(begin.posts.first?.body == "“private” cannot sync. The other files sync.")
+
+  var others = Reads()
+  let several = others.plan(reading([held, profile("work", signIn: true)]))
+  #expect(
+    several.posts.first?.body == "Open Vapor to see 1 sign-in and files that cannot sync.")
 }
 
 @Test

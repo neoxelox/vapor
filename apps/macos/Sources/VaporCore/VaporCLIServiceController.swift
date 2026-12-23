@@ -464,6 +464,11 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           path: $0.path, isFolder: $0.kind == VaporConstants.NotSyncing.folderKind,
           rule: $0.cause == VaporConstants.NotSyncing.causeRule ? $0.rule : nil)
       },
+      unreadRules: (response.unreadRules ?? []).map {
+        UnreadRules(
+          path: $0.path, isFolder: $0.kind == VaporConstants.NotSyncing.folderKind,
+          error: $0.error)
+      },
       isTruncated: response.truncated, daemonAnswered: response.daemonAnswered,
       otherVolumeFoldersNotListed: (response.otherVolumeNotListed ?? []).reduce(0) {
         $0 + ($1.counted > $1.listed ? $1.counted - $1.listed : 0)
@@ -785,10 +790,17 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let listed: UInt64
     }
 
+    struct Unread: Decodable {
+      let path: String
+      let kind: String
+      let error: String
+    }
+
     let entries: [Entry]
     let truncated: Bool
     let daemonAnswered: Bool
     let otherVolumeNotListed: [NotListed]?
+    let unreadRules: [Unread]?
   }
 
   /// Mirrors `core/cli/src/commands/trash.rs::TrashListReport`.
@@ -922,6 +934,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let profileId: String?
       let path: String
       let reason: String?
+      /// Not there for one that waits until Vapor can read the ignore
+      /// rules of its folder.
+      let nextAttemptMs: UInt64?
     }
 
     struct WriterWait: Decodable {
@@ -947,7 +962,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
         guard let id = profile.id, let run = profile.run else {
           return nil
         }
-        let blocked = blockedFiles?.first { $0.profileId == id }
+        let blocked = (blockedFiles ?? []).filter { $0.profileId == id }
         return ProfileStatusSnapshot(
           id: id,
           name: profile.name ?? "",
@@ -959,7 +974,10 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           queued: profile.queued ?? 0,
           failed: profile.failed ?? 0,
           blocked: profile.blocked ?? 0,
-          firstBlockedFile: blocked.map { BlockedFile(path: $0.path, reason: $0.reason ?? "") },
+          hasUnreadRules: blocked.contains { $0.nextAttemptMs == nil },
+          firstBlockedFile: blocked.first.map {
+            BlockedFile(path: $0.path, reason: $0.reason ?? "")
+          },
           decisions: profile.decisions ?? 0,
           decisionsRevision: profile.decisionsRevision ?? 0,
           signInRequired: profile.signInRequired ?? false,

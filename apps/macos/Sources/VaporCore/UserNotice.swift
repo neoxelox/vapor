@@ -292,8 +292,10 @@ public enum NotificationPlanner {
           copy.text("sign_in_required_detail"))
       case .blockedFiles:
         guard let row else { return nil }
-        return make(
-          group, counted(Int(row.blocked), "notification_blocked_title"), blockedBody(of: row))
+        let title =
+          row.blockedFileCount.map { counted(Int($0), "notification_blocked_title") }
+          ?? copy.text("notification_blocked_title_uncounted")
+        return make(group, title, blockedBody(of: row))
       case .question:
         return questionNotice(group)
       case .several:
@@ -349,6 +351,7 @@ public enum NotificationPlanner {
       var questions = 0
       var signIns = 0
       var blocked: UInt64 = 0
+      var blockedIsCounted = true
       for group in groups {
         let profile = group.profileId ?? ""
         switch group.kind {
@@ -358,6 +361,9 @@ public enum NotificationPlanner {
           signIns += 1
         case .blockedFiles:
           blocked += now.blockedFiles[profile] ?? 0
+          if rows.contains(where: { $0.id == profile && $0.hasUnreadRules }) {
+            blockedIsCounted = false
+          }
         case .crashLoopPause, .several:
           break
         }
@@ -370,7 +376,10 @@ public enum NotificationPlanner {
         parts.append(counted(signIns, "notification_part_sign_ins"))
       }
       if blocked > 0 {
-        parts.append(counted(Int(blocked), "notification_part_blocked"))
+        parts.append(
+          blockedIsCounted
+            ? counted(Int(blocked), "notification_part_blocked")
+            : copy.text("notification_part_blocked_uncounted"))
       }
       let formatter = ListFormatter()
       formatter.locale = Locale(identifier: copy.effectiveLanguageCode)

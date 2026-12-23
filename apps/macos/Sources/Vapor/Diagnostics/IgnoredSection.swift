@@ -3,7 +3,8 @@ import VaporCore
 import VaporShell
 
 /// What does not sync in the local folder of the selected profile, and
-/// the rule or the disk that keeps it out.
+/// the rule or the disk that keeps it out. A folder whose rules Vapor
+/// cannot read comes first: it waits for the user.
 struct IgnoredSection: View {
   @ObservedObject var viewModel: AppShellViewModel
 
@@ -27,13 +28,18 @@ struct IgnoredSection: View {
         DiagnosticsNote(
           text: viewModel.localized("diagnostics_ignored_unreadable_format", reason),
           identifier: AccessibilityID.Diagnostics.ignoredUnreadable, isWarning: true)
-      case .paths(let rows, let isCut, let daemonAnswered, let notListed):
-        if rows.isEmpty {
+      case .paths(let rows, let unread, let isCut, let daemonAnswered, let notListed):
+        if rows.isEmpty, unread.isEmpty {
           DiagnosticsNote(
             text: viewModel.localized("diagnostics_ignored_none"),
             identifier: AccessibilityID.Diagnostics.ignoredNone)
-        } else {
-          list(rows)
+        }
+        ForEach(unread.prefix(Self.shownRows)) { UnreadRulesEntry(viewModel: viewModel, row: $0) }
+        list(rows)
+        if max(rows.count, unread.count) > Self.shownRows {
+          DiagnosticsNote(
+            text: viewModel.localized("diagnostics_ignored_more_format", Int64(Self.shownRows)),
+            identifier: AccessibilityID.Diagnostics.ignoredMore)
         }
         if isCut {
           DiagnosticsNote(
@@ -60,7 +66,6 @@ struct IgnoredSection: View {
   /// below stay a short scroll away. `vapor ignored` lists them all.
   static let shownRows = 100
 
-  @ViewBuilder
   private func list(_ rows: [AppShellViewModel.IgnoredRow]) -> some View {
     // Rows of the pane, not a table: the wheel over a table in the pane
     // moved the pane and left the rows below out of reach.
@@ -85,10 +90,40 @@ struct IgnoredSection: View {
           .accessibilityIdentifier(AccessibilityID.Diagnostics.ignoredCause(row.shownPath))
       }
     }
-    if rows.count > Self.shownRows {
-      DiagnosticsNote(
-        text: viewModel.localized("diagnostics_ignored_more_format", Int64(Self.shownRows)),
-        identifier: AccessibilityID.Diagnostics.ignoredMore)
+  }
+}
+
+/// One folder whose ignore rules Vapor cannot read: why nothing in it
+/// syncs, what helps, and what stopped the read.
+private struct UnreadRulesEntry: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let row: AppShellViewModel.UnreadRulesRow
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: "exclamationmark.triangle")
+        .foregroundStyle(.secondary)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(row.shownFolder)
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .help(row.path)
+          .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRules(row.shownFolder))
+        Text(viewModel.unreadRulesText(row))
+          .font(.callout)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRulesHelp(row.shownFolder))
+        Text(
+          viewModel.localized("diagnostics_ignored_unread_cause_format", row.shownPath, row.error)
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRulesCause(row.shownFolder))
+      }
     }
+    .padding(.vertical, 2)
   }
 }

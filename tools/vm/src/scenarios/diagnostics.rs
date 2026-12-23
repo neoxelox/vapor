@@ -12,9 +12,10 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH,
-    SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_STATUS, PROCESS_TIMEOUT,
+    SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
+use crate::scenarios::menu::expect_status;
 use crate::scenarios::states::wait_run_state;
 use crate::ui::{self, Node};
 
@@ -27,11 +28,15 @@ const UPLOAD_LINK: &str = "id=diagnostics.upload-link";
 const IDLE_BOOST: &str = "id=diagnostics.idle-boost";
 const LIMITS_SCOPE: &str = "id=diagnostics.limits-scope";
 const CANNOT_SYNC_COUNT: &str = "id=diagnostics.cannot-sync-count";
+const CANNOT_SYNC_HELD: &str = "id=diagnostics.cannot-sync-held";
+const CANNOT_SYNC_NONE: &str = "id=diagnostics.cannot-sync-none";
+const CANNOT_SYNC_PROFILE_PROBLEM: &str = "id=diagnostics.cannot-sync-profile-problem";
 const TRY_AGAIN_NOW: &str = "id=diagnostics.try-again-now";
 const WORK_SEARCH: &str = "id=diagnostics.work-search";
 const WORK_DETAIL_PATH: &str = "id=diagnostics.work-detail-path";
 const WORK_DETAIL_REASON: &str = "id=diagnostics.work-detail-reason";
 const IGNORED_COUNT: &str = "id=diagnostics.ignored-count";
+const IGNORED_NONE: &str = "id=diagnostics.ignored-none";
 const EDIT_RULES: &str = "id=diagnostics.edit-rules";
 
 /// The profile of a guest that starts with one.
@@ -40,6 +45,10 @@ const PROFILE: &str = DEFAULT_PROFILE_ID;
 /// How long a file that cannot be read gets to count as one that
 /// cannot sync: the daemon tries it several times first.
 const BLOCKED_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long a new row of the pane gets: the app reads the daemon within
+/// half a minute, and the wheel looks for the row down and up the pane.
+const NEW_ROW_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The reason of the daemon for work that waits under a pause.
 const PAUSED_REASON: &str = "daemon is paused";
@@ -73,6 +82,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "under a pause the Diagnostics pane lists each of twelve files that wait, in rows of the pane that the wheel scrolls with it, each read as one row that is closed; the search keeps one file, whose row is open, and its details give the whole path and the reason of the daemon",
             guest: GuestKind::Shared(Start::Profile),
             run: work_that_waits,
+        },
+        Scenario {
+            id: "V159",
+            name: "diagnostics-unread-ignore-file",
+            proves: "a folder whose ignore file Vapor cannot read shows as Some files cannot sync, with no count, in a banner, the menu, and the Overview, while another file syncs; the Diagnostics pane names the folder with what helps and never says that nothing is ignored, and once the file can be read all of it goes with no Refresh; the ignore file at the top holds the whole profile, and no list says that every file can sync",
+            guest: GuestKind::Shared(Start::Profile),
+            run: unread_ignore_file,
         },
     ]
 }
@@ -570,4 +586,210 @@ fn work_that_waits(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.shot("search-and-details")?;
     ctx.vapor_ok("resume").map(drop)
+}
+
+// -- V159 -------------------------------------------------------------
+
+/// The reason of the daemon for the folder `private`, once it is the one
+/// thing that cannot sync.
+fn reason_of_the_held_folder(ctx: &Ctx) -> Option<String> {
+    let status = ctx.status()?;
+    let row = &status["blockedFiles"][0];
+    let is_held = status["blocked"] == 1
+        && row["path"].as_str()?.ends_with("/private")
+        && row.get("nextAttemptMs").is_none();
+    is_held.then(|| row["reason"].as_str().map(str::to_string))?
+}
+
+/// The row of a folder whose ignore rules cannot be read, by its path
+/// under the local folder.
+fn unread_rules_row(folder: &str) -> String {
+    format!("id=diagnostics.unread-rules.{folder}")
+}
+
+/// Brings into the window a row that the pane shows after its next read
+/// of the daemon.
+fn wait_new_row(ctx: &Ctx, selector: &str) -> Result<Node, Failure> {
+    wait_for(
+        NEW_ROW_TIMEOUT,
+        &format!("the pane to show `{selector}`"),
+        || reveal(ctx, selector).ok(),
+    )
+}
+
+/// Waits until the pane names `folder` as one whose ignore file cannot be
+/// read, with what helps and with what stopped the read of `file`.
+fn wait_unread_rules(ctx: &Ctx, folder: &str, file: &str) -> Result<(), Failure> {
+    wait_new_row(ctx, &unread_rules_row(folder))?;
+    let help = ctx.copy.get("diagnostics_ignored_unread_file")?.to_string();
+    let cause = filled(
+        ctx,
+        "diagnostics_ignored_unread_cause_format",
+        &[file, "permission denied"],
+    )?;
+    for (part, expected) in [("help", help), ("cause", cause)] {
+        wait_shown(
+            ctx,
+            &format!("id=diagnostics.unread-rules-{part}.{folder}"),
+            &format!("the {part} for `{folder}`"),
+            |shown| shown == expected,
+        )?;
+    }
+    ensure!(
+        ctx.app().lacks(IGNORED_NONE, Some(MAIN_WINDOW)),
+        "the pane says that nothing is ignored next to a folder whose rules nobody knows"
+    );
+    Ok(())
+}
+
+fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "running")?;
+    ctx.guest.sh_ok(&format!(
+        "cd ~/{LOCAL_ROOT} && mkdir -p private && printf '*.secret\\n' > private/.vaporignore \
+         && echo key > private/key.secret && echo plan > private/plan.txt"
+    ))?;
+    let is_in_the_cloud = |ctx: &Ctx, name: &str| {
+        ctx.guest
+            .succeeds(&format!("test -e ~/{CLOUD_ROOT}/{name}"))
+    };
+    wait_until(
+        STATUS_TIMEOUT,
+        "private/plan.txt to reach the cloud folder",
+        || is_in_the_cloud(ctx, "private/plan.txt"),
+    )?;
+
+    ctx.guest.sh_ok(&format!(
+        "cd ~/{LOCAL_ROOT} && chmod 000 private/.vaporignore && echo later > private/later.txt \
+         && echo open > open.txt"
+    ))?;
+    let reason = wait_for(
+        STATUS_TIMEOUT,
+        "the daemon to hold the folder whose ignore file it cannot read",
+        || reason_of_the_held_folder(ctx),
+    )?;
+    let banner = ctx.wait_banner(ctx.copy.get("notification_blocked_title_uncounted")?)?;
+    let body = filled(
+        ctx,
+        "notification_blocked_one_named_body_format",
+        &["private"],
+    )?;
+    ensure!(
+        banner.body == body,
+        "the banner must say \"{body}\", not \"{}\"",
+        banner.body
+    );
+    let label = "sync_state_files_cannot_sync_label_uncounted";
+    expect_status(
+        ctx,
+        label,
+        &format!("private: {reason}"),
+        "the-menu-with-no-count",
+    )?;
+    ctx.close_menu()?;
+    wait_until(STATUS_TIMEOUT, "open.txt to reach the cloud folder", || {
+        is_in_the_cloud(ctx, "open.txt")
+    })?;
+    ensure!(
+        !is_in_the_cloud(ctx, "private/later.txt") && !is_in_the_cloud(ctx, "private/key.secret"),
+        "a file of the folder went to the cloud while its rules were not known"
+    );
+
+    ctx.open_main_window()?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+    ctx.wait_text(OVERVIEW_STATUS, Some(MAIN_WINDOW), label, STATUS_TIMEOUT)?;
+    ctx.shot("the-overview")?;
+
+    open_diagnostics(ctx)?;
+    for (selector, key) in [
+        (CANNOT_SYNC_COUNT, "diagnostics_cannot_sync_count_uncounted"),
+        (CANNOT_SYNC_HELD, "diagnostics_cannot_sync_held"),
+    ] {
+        let expected = ctx.copy.get(key)?.to_string();
+        wait_shown(ctx, selector, &format!("\"{expected}\""), |shown| {
+            shown == expected
+        })?;
+    }
+    ctx.shot("the-folder-that-cannot-sync")?;
+    wait_unread_rules(ctx, "private", "private/.vaporignore")?;
+    ctx.shot("the-unread-ignore-file")?;
+
+    // The file can be read again. The pane stays as it is: no Refresh,
+    // and no open of it.
+    ctx.guest
+        .sh_ok(&format!("chmod 644 ~/{LOCAL_ROOT}/private/.vaporignore"))?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "private/later.txt to reach the cloud folder",
+        || is_in_the_cloud(ctx, "private/later.txt"),
+    )?;
+    let hidden = "private/key.secret";
+    wait_new_row(ctx, &format!("id=diagnostics.ignored.{hidden}"))?;
+    ensure!(
+        ctx.app()
+            .lacks(&unread_rules_row("private"), Some(MAIN_WINDOW)),
+        "the pane still says that it cannot read a file that it read"
+    );
+    ctx.shot("the-ignore-file-can-be-read")?;
+    let every_file = ctx.copy.get("diagnostics_cannot_sync_none")?.to_string();
+    wait_shown(ctx, CANNOT_SYNC_NONE, "that every file can sync", |shown| {
+        shown == every_file
+    })?;
+    ensure!(
+        !is_in_the_cloud(ctx, hidden),
+        "the hidden file went to the cloud"
+    );
+    expect_status(ctx, "sync_state_idle_label", "", "all-in-sync-again")?;
+    ctx.close_menu()?;
+
+    // The ignore file at the top of the local folder holds the whole
+    // profile, so no single file is the one that cannot sync.
+    ctx.guest.sh_ok(&format!(
+        "cd ~/{LOCAL_ROOT} && printf '*.tmp\\n' > .vaporignore && chmod 000 .vaporignore"
+    ))?;
+    let reason = wait_for(
+        STATUS_TIMEOUT,
+        "the daemon to hold the profile whose top ignore file it cannot read",
+        || {
+            let status = ctx.status()?;
+            let run = &profile_row(&status)?["run"];
+            (run["state"] == "error").then(|| run["reason"].as_str().map(str::to_string))?
+        },
+    )?;
+    let problem = filled(
+        ctx,
+        "diagnostics_cannot_sync_profile_problem_format",
+        &[&reason],
+    )?;
+    wait_new_row(ctx, CANNOT_SYNC_PROFILE_PROBLEM)?;
+    wait_shown(
+        ctx,
+        CANNOT_SYNC_PROFILE_PROBLEM,
+        "the problem of the profile",
+        |shown| shown == problem,
+    )?;
+    ctx.shot("the-whole-profile-waits")?;
+    let home = ctx.guest.sh_ok("printf %s \"$HOME\"")?;
+    wait_unread_rules(
+        ctx,
+        &format!("{}/{LOCAL_ROOT}", home.trim()),
+        ".vaporignore",
+    )?;
+    ctx.shot("the-unread-ignore-file-at-the-top")?;
+    expect_status(
+        ctx,
+        "sync_state_error_label",
+        &reason,
+        "the-menu-of-the-whole-profile",
+    )?;
+    ctx.close_menu()?;
+
+    ctx.guest
+        .sh_ok(&format!("chmod 644 ~/{LOCAL_ROOT}/.vaporignore"))?;
+    wait_run_state(ctx, "running")?;
+    expect_status(ctx, "sync_state_idle_label", "", "the-profile-syncs-again")?;
+    ctx.close_menu()?;
+    wait_shown(ctx, CANNOT_SYNC_NONE, "that every file can sync", |shown| {
+        shown == every_file
+    })
+    .map(drop)
 }

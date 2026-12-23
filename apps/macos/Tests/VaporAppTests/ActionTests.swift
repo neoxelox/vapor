@@ -321,6 +321,10 @@ func theStatusLineNamesTheProfileThatTheStateIsAbout() throws {
   #expect(
     line([home, .sample(id: "work", name: "Work", blocked: 3)]) == "3 files cannot sync · Work")
   #expect(line([.sample(provider: "gdrive", blocked: 1)]) == "1 file cannot sync · Google Drive")
+  // One of the two is a folder, and nobody counts the files in it.
+  #expect(
+    line([.sample(provider: "gdrive", blocked: 2, hasUnreadRules: true)])
+      == "Some files cannot sync · Google Drive")
 
   app.viewModel.apply(
     reading(.sample(runState: "unconfigured", runReason: "no sync profile yet", profiles: [])))

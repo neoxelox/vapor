@@ -3,8 +3,9 @@ import SwiftUI
 import VaporCore
 import VaporShell
 
-/// Each file of the selected profile that cannot sync, and why: the ones
-/// that Vapor tries again, then the ones that it stopped trying.
+/// Each file of the selected profile that cannot sync, and why: what
+/// waits until Vapor can read its ignore rules, then the files that
+/// Vapor tries again, then the ones that it stopped trying.
 struct CannotSyncSection: View {
   @ObservedObject var viewModel: AppShellViewModel
 
@@ -23,12 +24,25 @@ struct CannotSyncSection: View {
         DiagnosticsNote(
           text: viewModel.localized("diagnostics_cannot_sync_none"),
           identifier: AccessibilityID.Diagnostics.cannotSyncNone)
-      case .files(let waiting, let stopped, let count, let isCut, let unread):
+      case .profileProblem(let reason):
+        DiagnosticsNote(
+          text: viewModel.localized("diagnostics_cannot_sync_profile_problem_format", reason),
+          identifier: AccessibilityID.Diagnostics.cannotSyncProfileProblem, isWarning: true)
+      case .profileDoesNotSync:
+        DiagnosticsNote(
+          text: viewModel.localized("diagnostics_cannot_sync_profile_does_not_sync"),
+          identifier: AccessibilityID.Diagnostics.cannotSyncProfileProblem)
+      case .files(let held, let waiting, let stopped, let count, let isCut, let unread):
         header(count: count)
         ForEach(unread, id: \.self) { reason in
           DiagnosticsNote(
             text: viewModel.localized("diagnostics_cannot_sync_unread_format", reason),
             identifier: AccessibilityID.Diagnostics.cannotSyncUnreadable, isWarning: true)
+        }
+        if !held.isEmpty {
+          group("diagnostics_cannot_sync_held")
+            .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncHeld)
+          ForEach(held) { CannotSyncRow(viewModel: viewModel, file: $0) }
         }
         if !waiting.isEmpty {
           group("diagnostics_cannot_sync_waiting")
@@ -44,7 +58,8 @@ struct CannotSyncSection: View {
         if isCut {
           DiagnosticsNote(
             text: viewModel.localized(
-              "diagnostics_cannot_sync_cut_format", Int64(waiting.count + stopped.count)),
+              "diagnostics_cannot_sync_cut_format",
+              Int64(held.count + waiting.count + stopped.count)),
             identifier: AccessibilityID.Diagnostics.cannotSyncCut)
         }
       }
@@ -52,7 +67,7 @@ struct CannotSyncSection: View {
   }
 
   /// The count, and the one action on every file of the profile.
-  private func header(count: UInt64) -> some View {
+  private func header(count: UInt64?) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       HStack {
         Text(viewModel.cannotSyncCountText(count))
@@ -85,7 +100,7 @@ private struct CannotSyncRow: View {
     let name = (file.path as NSString).lastPathComponent
     let shownPath = AppShellViewModel.shown(file.path, under: viewModel.selectedProfile?.localRoot)
     HStack(alignment: .top, spacing: 10) {
-      Image(systemName: "doc")
+      Image(systemName: file.isFolder ? "folder" : "doc")
         .foregroundStyle(.secondary)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 3) {

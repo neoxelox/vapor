@@ -294,8 +294,9 @@ but only while the status counts such a file for the profile, the
 profile does not run, or the daemon does not answer: the list is in the
 state database. `vapor ignored --profile <id> --json` walks the whole
 local folder, so it runs when the user opens the pane, when another
-profile is selected, when the count of the last full scan changes, and
-at Refresh, and never with a read above. A window that was covered and
+profile is selected, when the count of the last full scan changes, when
+a wait for ignore rules that Vapor cannot read begins or ends, and
+at Refresh, and never with each read above. A window that was covered and
 shows again starts no walk, and a daemon that does not answer gives no
 count, which is no new one. One walk runs at a time, and the pane keeps
 the list that it has while it runs: an open of the pane while a walk

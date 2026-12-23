@@ -164,6 +164,8 @@ func theCountOfFilesIsOfTheProfileThatTheStateIsAbout() {
   #expect(state.worstProfile?.id == "home")
   state.profiles[0].syncState = .filesCannotSync
   #expect(state.blockedFiles == 6, "the line is about every profile")
+  state.profiles[0].blockedFiles = nil
+  #expect(state.blockedFiles == nil, "a sum with a count that nobody knows")
   state.profiles[0].syncState = .idle
   #expect(state.worstProfile?.id == "work")
   #expect(state.blockedFiles == 2)

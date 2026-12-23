@@ -8,6 +8,8 @@
 //!
 //! The list comes from the state database of each profile, as `vapor
 //! decisions` reads it, so it works with or without a running daemon.
+//! What holds a whole profile (a folder that is missing, a full disk, a
+//! question) is no file, and only the status of the daemon has it.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::state_db::{CannotSync, DurableStateDb};
+use vapor_ipc::StatusResponse;
 use vapor_shared::config::VaporConfig;
+use vapor_shared::constants::run_state;
 
 /// The most entries one answer lists.
 pub const LIST_LIMIT: usize = 1_000;
@@ -58,6 +62,19 @@ pub struct UnreadProfile {
     pub reason: String,
 }
 
+/// A profile that is not `running`, so that every file can sync is not
+/// true of it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldProfile {
+    pub profile_id: String,
+    /// The run state, as `vapor status` gives it. Absent for a profile
+    /// that the daemon does not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockedReport {
@@ -74,15 +91,23 @@ pub struct BlockedReport {
     /// in the list or in the counts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<UnreadProfile>,
+    /// Whether the daemon answered. With no answer, nothing says whether
+    /// a whole profile is held.
+    pub daemon_answered: bool,
+    /// The profiles that are not `running`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldProfile>,
 }
 
 /// The files of `profile`, or of every enabled profile, up to `limit`.
+/// `daemon` is the status of the running daemon, when it answered.
 pub fn list_blocked(
     config: &VaporConfig,
     profile: Option<&str>,
     limit: usize,
+    daemon: Option<&StatusResponse>,
 ) -> Result<BlockedReport, String> {
-    list_in(config, profile, limit, |id| {
+    list_in(config, profile, limit, daemon, |id| {
         vapor_shared::runtime_paths::profile_database_path(id)
     })
 }
@@ -93,6 +118,7 @@ fn list_in(
     config: &VaporConfig,
     profile: Option<&str>,
     limit: usize,
+    daemon: Option<&StatusResponse>,
     database_of: impl Fn(&str) -> PathBuf,
 ) -> Result<BlockedReport, String> {
     let profiles = resolve_profiles(config);
@@ -101,11 +127,17 @@ fn list_in(
     {
         return Err(format!("no profile '{wanted}'"));
     }
-    let mut report = BlockedReport::default();
+    let mut report = BlockedReport {
+        daemon_answered: daemon.is_some(),
+        ..BlockedReport::default()
+    };
     for candidate in profiles.iter().filter(|candidate| match profile {
         Some(wanted) => candidate.id == wanted,
         None => candidate.enabled,
     }) {
+        report
+            .held
+            .extend(daemon.and_then(|status| held(&candidate.id, candidate.enabled, status)));
         let read = DurableStateDb::open_read_only(database_of(&candidate.id)).and_then(|db| {
             db.map(|db| db.files_that_cannot_sync(limit.saturating_sub(report.entries.len())))
                 .transpose()
@@ -134,6 +166,22 @@ fn list_in(
     Ok(report)
 }
 
+/// Why the profile `id` is not `running`, if it is not.
+fn held(id: &str, enabled: bool, status: &StatusResponse) -> Option<HeldProfile> {
+    let row = status.profiles.iter().find(|row| row.id == id);
+    let (state, reason) = match row {
+        Some(row) if row.run.state == run_state::RUNNING => return None,
+        Some(row) => (Some(row.run.state.clone()), row.run.reason.as_str()),
+        None if enabled => (None, "Vapor does not run this profile"),
+        None => (None, "the profile is switched off"),
+    };
+    Some(HeldProfile {
+        profile_id: id.to_string(),
+        state,
+        reason: reason.to_string(),
+    })
+}
+
 fn entry(profile_id: &str, file: CannotSync) -> CannotSyncEntry {
     let at_ms = millis(file.at);
     let is_tried_again = !file.failed && !file.waits_for_a_repair();
@@ -159,6 +207,10 @@ fn millis(at: SystemTime) -> u64 {
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0)
 }
+
+/// What the list says when no daemon answers.
+pub const WITH_NO_DAEMON: &str =
+    "Vapor did not answer, so this list does not say whether a whole profile is held.";
 
 pub fn render(report: &BlockedReport) -> String {
     let now_ms = super::when::now_ms();
@@ -233,7 +285,25 @@ pub fn render(report: &BlockedReport) -> String {
         );
     }
     if lines.is_empty() && report.unread.is_empty() {
-        lines.push("Every file can sync.".to_string());
+        lines.push(
+            if !report.held.is_empty() {
+                "No single file is held back, but a whole profile is:"
+            } else if report.daemon_answered {
+                "Every file can sync."
+            } else {
+                "No single file is held back."
+            }
+            .to_string(),
+        );
+    }
+    for held in &report.held {
+        lines.push(match &held.state {
+            Some(state) if held.reason.is_empty() => {
+                format!("[{}] Run state: {state}", held.profile_id)
+            }
+            Some(state) => format!("[{}] Run state: {state} ({})", held.profile_id, held.reason),
+            None => format!("[{}] {}", held.profile_id, held.reason),
+        });
     }
     if report.truncated {
         lines.push(format!("The list stops at {} files.", report.entries.len()));
@@ -243,6 +313,9 @@ pub fn render(report: &BlockedReport) -> String {
             "Profile {} could not be read: {}",
             unread.profile_id, unread.reason
         ));
+    }
+    if !report.daemon_answered {
+        lines.push(WITH_NO_DAEMON.to_string());
     }
     lines.join("\n")
 }
@@ -255,6 +328,7 @@ mod tests {
     use tempfile::TempDir;
     use vapor_daemon::event_intents::PendingIntentKind;
     use vapor_daemon::retry::RetryFailureKind;
+    use vapor_ipc::{ProfileStatus, StateReason};
 
     fn at(ms: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(ms)
@@ -300,7 +374,7 @@ mod tests {
         one_failed(&database_under(temp.path(), "work"), "/w/b.txt");
         one_failed(&database_under(temp.path(), "off"), "/o/c.txt");
 
-        let report = list_in(&config, None, LIST_LIMIT, |id| {
+        let report = list_in(&config, None, LIST_LIMIT, None, |id| {
             database_under(temp.path(), id)
         })
         .expect("list");
@@ -319,21 +393,22 @@ mod tests {
         assert_eq!(report.entries[0].action, "upload");
 
         // One profile by its id, also a disabled one.
-        let off = list_in(&config, Some("off"), LIST_LIMIT, |id| {
+        let off = list_in(&config, Some("off"), LIST_LIMIT, None, |id| {
             database_under(temp.path(), id)
         })
         .expect("list");
         assert_eq!(off.entries.len(), 1);
         assert_eq!(off.entries[0].path, PathBuf::from("/o/c.txt"));
         assert!(
-            list_in(&config, Some("typo"), LIST_LIMIT, |id| {
+            list_in(&config, Some("typo"), LIST_LIMIT, None, |id| {
                 database_under(temp.path(), id)
             })
             .is_err()
         );
 
         // The limit cuts the list and keeps the counts.
-        let cut = list_in(&config, None, 1, |id| database_under(temp.path(), id)).expect("list");
+        let cut =
+            list_in(&config, None, 1, None, |id| database_under(temp.path(), id)).expect("list");
         assert_eq!((cut.entries.len(), cut.failed, cut.truncated), (1, 2, true));
     }
 
@@ -347,7 +422,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
         std::fs::write(&path, b"not a database").expect("write");
 
-        let report = list_in(&config, None, LIST_LIMIT, |id| {
+        let report = list_in(&config, None, LIST_LIMIT, None, |id| {
             database_under(temp.path(), id)
         })
         .expect("list");
@@ -373,7 +448,7 @@ mod tests {
             .expect("queue");
         drop(db);
 
-        let report = list_in(&config, None, LIST_LIMIT, |id| {
+        let report = list_in(&config, None, LIST_LIMIT, None, |id| {
             database_under(temp.path(), id)
         })
         .expect("list");
@@ -385,11 +460,84 @@ mod tests {
         assert!(json.get("nextAttemptMs").is_none(), "{json}");
         let text = render(&report);
         assert!(
-            text.ends_with(&format!(
-                "1 file(s) cannot sync for now:\n  {} (reconcile): {reason}",
+            text.contains(&format!(
+                "1 file(s) cannot sync for now:\n  {} (reconcile): {reason}\n",
                 report.entries[0].path.display()
             )),
             "{text}"
+        );
+    }
+
+    /// Whatever holds a whole profile is no file, so the list of files is
+    /// empty and says nothing about it.
+    #[test]
+    fn every_file_can_sync_is_said_only_while_every_listed_profile_runs() {
+        let temp = TempDir::new().expect("temp dir");
+        let config = config_with(serde_json::json!([
+            { "id": "home", "localRoot": "/h", "cloudRoot": "/c1" },
+            { "id": "work", "localRoot": "/w", "cloudRoot": "/c2" },
+            { "id": "off", "localRoot": "/o", "cloudRoot": "/c3", "enabled": false },
+        ]));
+        let text = |profile: Option<&str>, home: Option<(&str, &str)>| {
+            let row = |id: &str, state: &str, reason: &str| ProfileStatus {
+                id: id.to_string(),
+                run: StateReason {
+                    state: state.to_string(),
+                    reason: reason.to_string(),
+                },
+                ..ProfileStatus::default()
+            };
+            let mut profiles = vec![row("work", run_state::RUNNING, "watching /w")];
+            profiles.extend(home.map(|(state, reason)| row("home", state, reason)));
+            let status = StatusResponse {
+                profiles,
+                ..StatusResponse::default()
+            };
+            render(
+                &list_in(&config, profile, LIST_LIMIT, Some(&status), |id| {
+                    database_under(temp.path(), id)
+                })
+                .expect("list"),
+            )
+        };
+
+        assert_eq!(
+            text(None, Some((run_state::RUNNING, "watching /h"))),
+            "Every file can sync."
+        );
+        for (state, reason) in [
+            (
+                run_state::ERROR,
+                "cannot read the ignore file /h/.gitignore",
+            ),
+            (run_state::ERROR, "downloads wait: the disk is full"),
+            (run_state::PAUSED, "paused by the user"),
+            (run_state::STARTING, "checking the cloud folder /c1"),
+        ] {
+            assert_eq!(
+                text(None, Some((state, reason))),
+                format!(
+                    "No single file is held back, but a whole profile is:\n\
+                     [home] Run state: {state} ({reason})"
+                )
+            );
+            assert_eq!(
+                text(Some("work"), Some((state, reason))),
+                "Every file can sync.",
+                "the list is of the other profile"
+            );
+        }
+        assert!(text(None, None).ends_with("[home] Vapor does not run this profile"));
+        assert!(text(Some("off"), None).ends_with("[off] the profile is switched off"));
+
+        // With no daemon nobody knows it.
+        let alone = list_in(&config, None, LIST_LIMIT, None, |id| {
+            database_under(temp.path(), id)
+        })
+        .expect("list");
+        assert_eq!(
+            render(&alone),
+            format!("No single file is held back.\n{WITH_NO_DAEMON}")
         );
     }
 
@@ -427,6 +575,12 @@ mod tests {
                 profile_id: "work".to_string(),
                 reason: "database is locked".to_string(),
             }],
+            daemon_answered: true,
+            held: vec![HeldProfile {
+                profile_id: "photos".to_string(),
+                state: Some("error".to_string()),
+                reason: "local root /p is missing".to_string(),
+            }],
         };
         assert_eq!(
             serde_json::to_string(&report).expect("serialize"),
@@ -437,7 +591,9 @@ mod tests {
                 r#"{"id":3,"profileId":"default","kind":"failed","path":"/r/bad.txt","action":"download","#,
                 r#""reason":"the cloud refused the name","attempts":1,"failedAtMs":1795364000000}],"#,
                 r#""blocked":1,"failed":1,"truncated":false,"#,
-                r#""unread":[{"profileId":"work","reason":"database is locked"}]}"#
+                r#""unread":[{"profileId":"work","reason":"database is locked"}],"#,
+                r#""daemonAnswered":true,"#,
+                r#""held":[{"profileId":"photos","state":"error","reason":"local root /p is missing"}]}"#
             )
         );
     }

@@ -103,8 +103,12 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   public var reconcileDetail: String
   public var queued: UInt64
   public var failed: UInt64
-  /// Files that keep failing. `queued` does not count them.
+  /// Files that cannot sync for now. `queued` does not count them.
   public var blocked: UInt64
+  /// Vapor cannot read the ignore rules of a folder, so nothing in the
+  /// folder syncs. `blocked` counts the folder as one. Read from the few
+  /// blocked files that the status names.
+  public var hasUnreadRules: Bool
   /// The first of them. The status names only a few, so a profile with
   /// blocked files can have none here.
   public var firstBlockedFile: BlockedFile?
@@ -137,6 +141,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     queued: UInt64 = 0,
     failed: UInt64 = 0,
     blocked: UInt64 = 0,
+    hasUnreadRules: Bool = false,
     firstBlockedFile: BlockedFile? = nil,
     decisions: UInt64 = 0,
     decisionsRevision: UInt64 = 0,
@@ -156,6 +161,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.queued = queued
     self.failed = failed
     self.blocked = blocked
+    self.hasUnreadRules = hasUnreadRules
     self.firstBlockedFile = firstBlockedFile
     self.decisions = decisions
     self.decisionsRevision = decisionsRevision
@@ -165,6 +171,10 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.filesStillWritten = filesStillWritten
     self.mirror = mirror
   }
+
+  /// How many files cannot sync for now. `nil` when it is not known: no
+  /// one counts the files of a folder whose rules cannot be read.
+  public var blockedFileCount: UInt64? { hasUnreadRules ? nil : blocked }
 
   /// A scan of the sync folders waits or runs. A folder with a change
   /// waits for its scan too.

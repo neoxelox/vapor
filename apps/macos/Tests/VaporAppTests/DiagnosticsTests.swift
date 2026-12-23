@@ -11,10 +11,12 @@ import VaporTestSupport
 private let homeRoot = "/Users/test/Sync"
 
 private func status(
-  homeBlocked: UInt64 = 0, homeFailed: UInt64 = 0, ignoredPaths: UInt64? = 3
+  homeBlocked: UInt64 = 0, homeFailed: UInt64 = 0, ignoredPaths: UInt64? = 3,
+  homeState: String = VaporConstants.RunState.running, homeReason: String? = nil
 ) -> DaemonStatusSnapshot {
   var home = ProfileStatusSnapshot.sample(
-    id: "home", queued: 2, failed: homeFailed, blocked: homeBlocked)
+    id: "home", runState: homeState, runReason: homeReason, queued: 2, failed: homeFailed,
+    blocked: homeBlocked)
   home.throttle = Throttle(state: VaporConstants.ThrottleState.light, reason: "on battery")
   home.ignoredPaths = ignoredPaths
   var snapshot = DaemonStatusSnapshot.sample(profiles: [home, .sample(id: "work")])
@@ -32,8 +34,17 @@ private func work(_ id: Int64, of profile: String = "home", stage: String = "que
 private func cannotSync(_ id: Int64, failed: Bool = false) -> CannotSyncFile {
   CannotSyncFile(
     id: id, profileId: "home", hasFailed: failed, path: "\(homeRoot)/\(id).txt",
-    action: "upload", reason: "permission denied")
+    action: "upload", reason: "permission denied",
+    nextAttemptMs: failed ? nil : 1_700_000_000_000)
 }
+
+/// The folder `private`, whose ignore file cannot be read, as `vapor
+/// blocked` and `vapor ignored` give it.
+private let heldFolder = CannotSyncFile(
+  id: 7, profileId: "home", hasFailed: false, path: "\(homeRoot)/private", action: "reconcile",
+  reason: "cannot read the ignore file \(homeRoot)/private/.vaporignore: permission denied")
+private let unreadFile = UnreadRules(
+  path: "\(homeRoot)/private/.vaporignore", isFolder: false, error: "permission denied")
 
 /// An app with the profiles `home` and `work`, `home` selected.
 @MainActor
@@ -142,7 +153,7 @@ func aFileThatCannotSyncIsInItsOwnListAndNotInTheWork() async throws {
   #expect(
     app.viewModel.cannotSyncContent
       == .files(
-        waiting: [cannotSync(4)], stopped: [cannotSync(2, failed: true)], count: 2,
+        held: [], waiting: [cannotSync(4)], stopped: [cannotSync(2, failed: true)], count: 2,
         isCut: false, unread: []))
   #expect(app.workIds == [5])
 
@@ -159,7 +170,8 @@ func aFileThatCannotSyncIsInItsOwnListAndNotInTheWork() async throws {
   #expect(app.reads == ["blocked(work)", "diagnostics", "ignored(work)"])
   #expect(
     app.viewModel.cannotSyncContent
-      == .files(waiting: [], stopped: [stopped], count: 1, isCut: false, unread: []))
+      == .files(
+        held: [], waiting: [], stopped: [stopped], count: 1, isCut: false, unread: []))
   #expect(app.workIds == [6])
 }
 
@@ -232,8 +244,9 @@ func aReadThatFailsAfterAGoodOneShowsItsReasonInPlaceOfTheList() async throws {
   #expect(app.workIds == [5])
   #expect(
     app.viewModel.cannotSyncContent
-      == .files(waiting: [], stopped: [failed], count: 1, isCut: false, unread: []))
-  guard case .paths(let rows, _, _, _) = app.viewModel.ignoredContent, rows.count == 1 else {
+      == .files(
+        held: [], waiting: [], stopped: [failed], count: 1, isCut: false, unread: []))
+  guard case .paths(let rows, _, _, _, _) = app.viewModel.ignoredContent, rows.count == 1 else {
     Issue.record("the pane shows \(app.viewModel.ignoredContent)")
     return
   }
@@ -259,7 +272,8 @@ func aReadThatFailsAfterAGoodOneShowsItsReasonInPlaceOfTheList() async throws {
   #expect(app.workIds == [5])
   #expect(
     app.viewModel.cannotSyncContent
-      == .files(waiting: [], stopped: [failed], count: 1, isCut: false, unread: []))
+      == .files(
+        held: [], waiting: [], stopped: [failed], count: 1, isCut: false, unread: []))
   guard case .paths = app.viewModel.ignoredContent else {
     Issue.record("the pane shows \(app.viewModel.ignoredContent)")
     return
@@ -343,7 +357,8 @@ func aWalkThatFailedWaitsForRefreshAndIsNotRepeatedAtEachRead() async throws {
   app.viewModel.readIgnoredAgain()
   await app.settle()
   #expect(
-    app.viewModel.ignoredContent == .paths([], isCut: false, daemonAnswered: true, notListed: 0))
+    app.viewModel.ignoredContent
+      == .paths([], unread: [], isCut: false, daemonAnswered: true, notListed: 0))
 }
 
 /// Blocks until `semaphore` is signalled. A test that is async calls it,
@@ -396,7 +411,125 @@ func oneWalkRunsAtATimeAndAHiddenPaneEndsIt() async throws {
         [
           .init(
             path: "\(homeRoot)/a.log", shownPath: "a.log", isFolder: false, rule: "*.log")
-        ], isCut: false, daemonAnswered: true, notListed: 0))
+        ], unread: [], isCut: false, daemonAnswered: true, notListed: 0))
+}
+
+/// One folder waits until Vapor can read its ignore file, and nothing
+/// else is wrong or ignored.
+@MainActor
+@Test
+func aFolderWithUnreadRulesIsNamedAndNoTextSaysThatAllIsWell() async throws {
+  let app = try await DiagnosticsApp(
+    status(homeBlocked: 1, ignoredPaths: 0), onScreen: false)
+  app.controller.cannotSync["home"] = CannotSyncList(files: [heldFolder], blocked: 1)
+  app.controller.ignored["home"] = IgnoredList(unreadRules: [unreadFile])
+  app.show()
+  await app.settle()
+
+  let row = AppShellViewModel.UnreadRulesRow(
+    path: "\(homeRoot)/private/.vaporignore", isUnlisted: false,
+    shownPath: "private/.vaporignore", shownFolder: "private", error: "permission denied")
+  #expect(
+    app.viewModel.ignoredContent
+      == .paths([], unread: [row], isCut: false, daemonAnswered: true, notListed: 0))
+  #expect(
+    app.viewModel.unreadRulesText(row).hasPrefix(
+      "Vapor cannot read the ignore file of this folder, so nothing in the folder syncs."))
+  #expect(app.viewModel.ignoredCountText == "Vapor does not know every ignore rule.")
+
+  // Nobody knows how many files the folder holds, and no try is due.
+  #expect(
+    app.viewModel.cannotSyncContent
+      == .files(
+        held: [heldFolder], waiting: [], stopped: [], count: nil, isCut: false, unread: []))
+  #expect(app.viewModel.cannotSyncCountText(nil) == "Some files cannot sync.")
+  #expect(app.viewModel.triesText(of: heldFolder) == "Vapor looks again each minute.")
+  #expect(app.workIds == [])
+  #expect(app.viewModel.noWorkText == "No other work waits.")
+}
+
+@MainActor
+@Test
+func aFolderThatCannotBeListedAndTheTopFolderAreNamedByTheirOwnPaths() async throws {
+  let app = try await DiagnosticsApp(onScreen: false)
+  app.controller.ignored["home"] = IgnoredList(unreadRules: [
+    UnreadRules(path: "\(homeRoot)/closed", isFolder: true, error: "permission denied"),
+    UnreadRules(path: "\(homeRoot)/.gitignore", isFolder: false, error: "permission denied"),
+  ])
+  app.show()
+  await app.settle()
+  guard case .paths(_, let unread, _, _, _) = app.viewModel.ignoredContent else {
+    Issue.record("the pane shows \(app.viewModel.ignoredContent)")
+    return
+  }
+  #expect(unread.map(\.shownFolder) == ["closed", homeRoot])
+  #expect(unread.map(\.shownPath) == ["closed", ".gitignore"])
+  #expect(
+    app.viewModel.unreadRulesText(unread[0]).hasPrefix("Vapor cannot look into this folder"))
+}
+
+@MainActor
+@Test
+func theIgnoredPathsAreWalkedAgainWhenAWaitForRulesBeginsAndEnds() async throws {
+  let app = try await DiagnosticsApp()
+  let walks = { app.reads.filter { $0.hasPrefix("ignored") } }
+
+  // The wait of a folder, with the same count of ignored paths.
+  app.controller.operations = []
+  app.controller.cannotSync["home"] = CannotSyncList(files: [heldFolder], blocked: 1)
+  app.controller.ignored["home"] = IgnoredList(unreadRules: [unreadFile])
+  await app.readDaemon(status(homeBlocked: 1))
+  #expect(walks() == ["ignored(home)"])
+  #expect(app.viewModel.unreadRules == [unreadFile])
+
+  // The wait goes on, and a file that Vapor tries again is no such wait.
+  app.controller.operations = []
+  app.controller.cannotSync["home"] = CannotSyncList(
+    files: [heldFolder, cannotSync(4)], blocked: 2)
+  await app.readDaemon(status(homeBlocked: 2))
+  #expect(walks() == [])
+
+  // The user repaired the file, and the daemon found it.
+  app.controller.cannotSync["home"] = CannotSyncList()
+  app.controller.ignored["home"] = IgnoredList()
+  await app.readDaemon(status())
+  #expect(walks() == ["ignored(home)"])
+  #expect(app.viewModel.unreadRules.isEmpty)
+  #expect(app.viewModel.cannotSyncContent == .none)
+
+  // The rules of the top folder hold the whole profile, with no file
+  // that waits. A daemon that stops then says nothing new.
+  app.controller.operations = []
+  await app.readDaemon(
+    status(homeState: VaporConstants.RunState.error, homeReason: "cannot read the ignore file"))
+  #expect(walks() == ["ignored(home)"])
+  app.controller.healths = [.stoppedExpected]
+  await app.readDaemon()
+  #expect(walks() == ["ignored(home)"])
+}
+
+@MainActor
+@Test
+func aProblemOfTheWholeProfileIsNotEveryFileCanSync() async throws {
+  let reason = "cannot read the ignore file \(homeRoot)/.vaporignore: permission denied"
+  let app = try await DiagnosticsApp(
+    status(homeState: VaporConstants.RunState.error, homeReason: reason), onScreen: false)
+  app.show()
+  await app.settle()
+  #expect(app.viewModel.cannotSyncContent == .profileProblem(reason: reason))
+
+  // A pause hides that reason, and nothing syncs under it.
+  for state in [VaporConstants.RunState.paused, VaporConstants.RunState.starting] {
+    await app.readDaemon(status(homeState: state))
+    #expect(app.viewModel.cannotSyncContent == .profileDoesNotSync)
+  }
+
+  await app.readDaemon(status())
+  #expect(app.viewModel.cannotSyncContent == .none)
+
+  app.controller.healths = [.stoppedExpected]
+  await app.readDaemon()
+  #expect(app.viewModel.cannotSyncContent == .profileDoesNotSync)
 }
 
 @MainActor

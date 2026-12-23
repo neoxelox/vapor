@@ -116,8 +116,12 @@ extension AppShellViewModel {
 
   /// What was tried, and what comes next: "Upload. Tried 7 times. Next
   /// try in 4 minutes." or "Upload. Tried 5 times. Failed on 13 Dec
-  /// 2026 at 21:05."
+  /// 2026 at 21:05." What waits for its rules says when the wait ends,
+  /// whatever was tried before.
   public func triesText(of file: CannotSyncFile, now: Date = Date()) -> String {
+    guard !file.waitsForItsRules else {
+      return localized("diagnostics_waits_for_rules")
+    }
     var sentences = [localized("diagnostics_action_sentence_format", actionLabel(file.action))]
     switch file.attempts {
     case 0: break
@@ -147,21 +151,39 @@ extension AppShellViewModel {
     return sentences.joined(separator: " ")
   }
 
-  /// "3 files cannot sync."
-  public func cannotSyncCountText(_ count: UInt64) -> String {
-    count == 1
-      ? localized("diagnostics_cannot_sync_count_one")
-      : localized("diagnostics_cannot_sync_count_format", Int64(count))
+  /// "3 files cannot sync." `nil` is a count that nobody knows.
+  public func cannotSyncCountText(_ count: UInt64?) -> String {
+    switch count {
+    case nil: localized("diagnostics_cannot_sync_count_uncounted")
+    case 1: localized("diagnostics_cannot_sync_count_one")
+    case let count?: localized("diagnostics_cannot_sync_count_format", Int64(count))
+    }
+  }
+
+  /// What the work list says when it is empty. What cannot sync waits
+  /// too, and it is in its own list.
+  public var noWorkText: String {
+    if case .files = cannotSyncContent {
+      return localized("diagnostics_work_none_other")
+    }
+    return localized("diagnostics_work_none")
   }
 
   /// What the last whole-scope scan left out.
   public var ignoredCountText: String {
     switch ignoredCount {
     case nil: localized("diagnostics_ignored_count_unknown")
+    case 0 where !unreadRules.isEmpty: localized("diagnostics_ignored_count_unread")
     case 0: localized("diagnostics_ignored_count_none")
     case 1: localized("diagnostics_ignored_count_one")
     case let count?: localized("diagnostics_ignored_count_format", Int64(count))
     }
+  }
+
+  /// Why nothing in the folder of `row` syncs, and what helps.
+  public func unreadRulesText(_ row: UnreadRulesRow) -> String {
+    localized(
+      row.isUnlisted ? "diagnostics_ignored_unlisted_folder" : "diagnostics_ignored_unread_file")
   }
 
   /// The cause of a path that does not sync.
