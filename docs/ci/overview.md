@@ -76,8 +76,9 @@ Two things about when a run exists:
   showing the checks of an older head.
 - The runs of `main` go one after the other. GitHub keeps one that runs
   and one that waits, and a newer merge replaces the one that waits,
-  which ends as `cancelled`. So after several merges only the last one
-  has a run, and a red run names no pull request.
+  which ends as `cancelled`. A run looks only at what its own merge
+  changed, so code of a cancelled run is tested by the next merge that
+  touches code, and a red run can come from an earlier pull request.
 
 ## What a job runs for a change
 
@@ -222,8 +223,8 @@ and 7.5 to 9 for `build (macos-latest)`.
   change to a workflow or a script, in an earlier head. A force push
   can take that change out of the final diff, but the timeline of the
   pull request keeps the force push and the run of that head. The gain
-  is small: `main` runs every test at the merge, so the break shows
-  one merge later, under the commit of the author.
+  is small: `main` runs every test after the merge, so the break shows
+  there, at that merge or at the next one that touches code.
 - `release.yml` calls `test.yml`, so it gives that job `actions: read`
   too. A called workflow cannot ask for more than its caller gives.
 

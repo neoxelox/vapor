@@ -189,8 +189,8 @@ fix. Every other small fix gets none, as now."
   D25 at the opening (step 3), D26 for the long runs (steps 3 and 7),
   D28 after a rebase (step 2), and D30 and D31 in the review (step 5).
   `vapor-coordinate` holds what the coordinator does: D27 in "Start a
-  worker", D32 in the limits, and D27, D28, and D31 in "Keep a stage
-  short". `vapor-validate` holds D29 in its Tier VM rules, and points
+  worker", D32 in the limits, D27 and D31 in "Keep a stage short", and
+  D28 in "The order and the test of a merge". `vapor-validate` holds D29 in its Tier VM rules, and points
   at `vapor-pr` for the rebase and the long runs. `AGENTS.md` §8 holds
   D31.
 - D33 is in `AGENTS.md` §8.12, in step 5 of `vapor-pr`, and in "Which

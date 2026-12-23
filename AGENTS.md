@@ -69,10 +69,11 @@ the owner: §10.1.
   through `vapor-debug`, which ends in a fix plan the owner approves.
 - An owner ruling written into this file or a skill carries who made it
   and when, as "(owner, 2026-11-14)", so a later session can tell a
-  ruling from an agent's inference. A decision that an agent takes in
-  the owner's place is marked in the spec with who took it, as
-  "(coordinator, 2026-12-11)", and the next report names it to the
-  owner.
+  ruling from an agent's inference. When the owner told a coordinator to
+  decide, a decision that it takes is marked in the spec with who took
+  it, as "(coordinator, 2026-12-11)", and the next report names it to
+  the owner. It never contradicts a recorded decision, and no other
+  agent decides for the owner.
 
 ## 2) System boundaries
 
@@ -209,7 +210,7 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - Secrets/tokens only via `core/platform/secrets::SecretStore`: the login keychain on macOS (one generic-password item per secret under the `sh.arn.vapor` service, created by `vapord`, so the daemon reads it with no dialog), Credential Manager on Windows, Secret Service on desktop Linux, never a plaintext file. On macOS and Linux, `VAPOR_SECRETS_COMMAND` names an external program that keeps the secrets in place of the store of the OS; the daemon log and `vapor doctor` name the store in use, and a program that fails is never replaced by the store of the OS (owner, 2026-11-29). Tests use the in-memory fake; the fake and the native store run the same contract test.
 - A runtime directory other than the default one has its own scope in the store, so a dev checkout or a test sandbox never reads or removes the secrets of the real install. The daemon reads secrets without a prompt and holds for a sign-in when it cannot. A token never goes on a command line.
 - Logs must redact secrets, tokens, auth headers, and sensitive identifiers. What a library or a server says about a failed request (the text of the error, the body of the answer) never goes into a message, a log, or the status: it can hold an address, a file id, or a header. Name the kind of the error, the method, and the status code.
-- A rule that hides files fails closed. A rule that Vapor cannot parse or build costs that rule only, and a log line names it. A filter never falls back to "no rules": an ignored `.env` would go to the cloud.
+- One bad ignore rule never turns the others off. A rule that Vapor cannot parse or build costs that rule only, and a log line names it. With no rules at all, an ignored `.env` would go to the cloud.
 - Telemetry is local-only unless explicitly designed otherwise.
 - Any permissioned feature must degrade safely when denied.
 
@@ -388,8 +389,9 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     change set and into the report: a TODO task when it must be done,
     a BACKLOG entry when it is an idea (owner, 2026-12-05).
   - A rare gap that a change leaves on purpose is a stated limit, not a
-    task: the owning document and the PR text say what a user can lose,
-    and when.
+    task: the owning document and the PR text say what a user can see
+    of it, and when. A gap that can lose a file, or send a hidden one to
+    the cloud, is a stated limit only when the owner accepts it.
 - Swift (macOS app only)
   - Prefer structured concurrency and explicit actor boundaries.
   - Keep UI/state surfaces deterministic and reason-first.
@@ -413,8 +415,9 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     name and then renames (`atomic_noclobber_rename`). It never copies
     into a folder that exists, and after a copy it removes only what is
     still as the copy read it (`copy_on_volume`, `remove_as_copied`). It
-    never enters another volume (`remove_on_one_volume`). A purge acts
-    only in a folder that holds the marker of the adopted root.
+    never enters another volume (`remove_on_one_volume`). A purge of the
+    trash in a cloud folder acts only when that folder is the adopted
+    root.
   - Unlock a file lock before its file is closed. A child process that
     starts at that moment holds a copy of the open file, and the lock
     with it.

@@ -222,7 +222,7 @@ What you do to keep a stage short. What the worker does is in
   worker that gets another stage has its brief before its current
   stage ends.
 - No worker waits for your read or your word before a push, only for a
-  decision that it asked for. You decide the merge.
+  decision that it asked for. You decide when a PR is ready.
 - Check a PR when it opens, while CI and the reviewer work, and not at
   "ready". At "ready", read only what changed since that head. After a
   rebase, compare the patch before and after it (`git range-diff`).
@@ -251,9 +251,11 @@ What you do to keep a stage short. What the worker does is in
 - **The run of `main`.** Before each merge, read the run for the merge
   before it. A red `main` gets its fix before the next merge. A merge
   does not wait for a run that did not end. GitHub cancels a waiting
-  run of `main` for a newer one, so after several merges only the last
-  one has a run. A red `main` names no PR then: read the failing test,
-  and find the change that added it or broke it.
+  run of `main` for a newer one. The run that is left looks only at what
+  its own merge changed, so when it changed less than the cancelled one
+  (documents after code), make the local run on `main` yourself. A red
+  `main` can come from a cancelled merge too: read the failing test, and
+  find the change that added it or broke it.
 - **Which checks are enough.** When `main` did not move after the push
   that started the checks of a PR (`behindBy` is 0, or the newest
   commit of `main` is older than the checks), its nine checks are
@@ -445,7 +447,7 @@ person asked for changes. Never copy "ready" or "green" from a worker
 message without this check. `REVIEW_REQUIRED` and `mergeStateStatus:
 BLOCKED` are normal here: a merge goes through the admin bypass
 (`docs/ci/required-checks.md`). The checks of a PR in conflict are those
-of an older head, because GitHub starts no CI for it. All agents use
+of an older head (`docs/ci/overview.md`). All agents use
 one GitHub account and share its API limit, so watch a PR and do not
 poll it.
 
@@ -560,7 +562,8 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
   other provider instance.
 - After you open the PR, call watch_pull_request with until:"merged". On a
   conflict with main, repeat vapor-pr step 2 (the rebase) with your next push, and
-  make no push for the conflict alone.
+  make no push for the conflict alone. One exception: when your PR had no full round
+  of CI yet, rebase and push at once, because a PR in conflict gets no CI.
   When only the conflict is left, report "ready except the last rebase" and wait for
   the call. On red checks, fix them. Report "ready" when vapor-pr step 7 holds: no
   conflict, nine green checks, every long run green, every review finding fixed or
@@ -676,8 +679,8 @@ worker's claim is not evidence. Check it.
   Then it becomes a Decide card.
 - **Spec changes.** When a decision changes what the spec says, send
   it to the stage that owns the spec ("Design comes first"), so that
-  later briefs and the spec agree. A decision that you took in the
-  owner's place gets your mark, "(coordinator, <date>)".
+  later briefs and the spec agree. A decision that the owner left to you
+  gets your mark, "(coordinator, <date>)" (`AGENTS.md` §1.2).
 - **After a merge:**
   1. Check that `main` stays green for that commit (`gh run list
      --branch main --limit 5`). If the merge broke something, start a

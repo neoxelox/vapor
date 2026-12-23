@@ -67,7 +67,7 @@ Full process doc: `docs/development/e2e-verification.md`. Policy:
 ./scripts/e2e.sh --keep              # keep sandboxes after a green run
 ./scripts/e2e.sh --json out.json     # machine-readable report
 ./scripts/e2e.sh --daemon vapord     # drive the shipped daemon binary
-./scripts/e2e.sh --jobs 1            # one at a time, when a failure might be contention
+./scripts/e2e.sh --jobs 1            # one at a time
 ./scripts/vm.sh --e2e                # each scenario with a disk image, in a macOS guest
 ./scripts/vm.sh --e2e --only S95     # one of them
 ```

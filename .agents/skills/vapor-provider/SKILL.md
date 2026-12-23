@@ -199,7 +199,7 @@ Full checklist with acceptance criteria:
   `RateLimited { retry_after }`, `Authentication`, `PreconditionFailed`,
   `NotFound`, `CloudRootUnavailable`, `StorageFull`, `DeviceFull`,
   `SourceChanged`, `StoreUnavailable`, `FolderGone`, `Permanent`). The
-  retry policy never parses messages. A message holds no text of a
+  retry policy never parses messages. A message must hold no text of a
   library and no body of an answer (`AGENTS.md` §6). Authentication
   errors name the command the user must run. A change that adds a kind
   lists in the pull request each `match` on the type that it checked,

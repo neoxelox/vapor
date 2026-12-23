@@ -277,9 +277,9 @@ a check of a job with nothing to do is green in seconds
 a rebase over a `main` that moved in other files, gives `test` and
 `build` the mode `passed`: the summary of the job names the earlier run.
 Right after a push the list can be empty or partial; that is not green.
-A PR that conflicts with `main` gets no CI at all, because there is no
-merge to check out: an empty list then stays empty, and the checks that
-show belong to an older head. Rebase first when a push has to be tested.
+A PR that conflicts with `main` gets no CI (`docs/ci/overview.md`), so
+the checks that show belong to an older head. Rebase first when a push
+has to be tested.
 On a failure, read the log first. It is readable when the run has
 finished, and so is the rerun (`gh run view <run-id> --log-failed | tail
 -200`):
@@ -407,7 +407,8 @@ claim with a test or an e2e scenario. Then classify and act:
   case, so that the product acts as `main` does, name the cost in the
   description, and build the rest in a PR of its own.
 - Real, rare, and beyond a reasonable fix: a stated limit (`AGENTS.md`
-  §8).
+  §8). When the gap can lose a file or send a hidden one to the cloud,
+  only the owner accepts it. Until then the case above holds.
 - Real, but older than the PR, and related to the change:
   - In a coordinated build, fix it here when it is inside the
     functions that the PR changes. A finding outside them does not go
@@ -433,8 +434,9 @@ No reviewer checks a fix, with one exception: a fix on code that
 deletes, moves, or overwrites files gets one short review of only that
 fix (owner, 2026-12-23). One reviewer does it while CI runs. The brief
 gives the range of the fix, what the first review covered, and two or
-three named questions. The rounds end when the last finding needs a very
-rare volume or timing: that gap becomes a stated limit (`AGENTS.md` §8).
+three named questions. A fix of what that review finds is again a fix on
+such code, so it gets its own short review, and no other part is read
+again.
 
 Start another review of the PR only when later commits change it a lot:
 a new area, new behaviour, or a rewrite of what was reviewed (owner,
