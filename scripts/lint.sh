@@ -7,7 +7,7 @@ export VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}"
 export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 
-# usage: lint.sh [docs | --changed]
+# usage: lint.sh [docs | --changed | --branch]
 #   (none)     every check
 #   docs       the text checks only: what a change to documents needs, and
 #              what CI runs when a change touches no code (scripts/scope.sh)
@@ -15,11 +15,14 @@ mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 #              change of the checkout when nothing is staged, or the whole
 #              branch when the checkout is clean. The pre-commit hook runs
 #              this, and CI runs every check.
+#   --branch   what the whole branch needs, whatever is in the checkout.
+#              The hook runs it for a commit with nothing staged, such as
+#              an amend after a rebase.
 MODE="${1:-all}"
 case "$MODE" in
-  all | docs | --changed) ;;
+  all | docs | --changed | --branch) ;;
   *)
-    echo "usage: $0 [docs | --changed]" >&2
+    echo "usage: $0 [docs | --changed | --branch]" >&2
     exit 2
     ;;
 esac
@@ -37,10 +40,10 @@ plan=""
 
 if [[ "$MODE" == "docs" ]]; then
   clippy=false deny=false swift=false
-elif [[ "$MODE" == "--changed" ]]; then
+elif [[ "$MODE" == --* ]]; then
   # shellcheck source=scripts/parts.sh
   source "$ROOT_DIR/scripts/parts.sh"
-  parts="$(vapor_changed_parts)"
+  parts="$(vapor_changed_parts "$MODE")"
   plan="everything"
   if ! vapor_has_part everything "$parts"; then
     clippy=false deny=false swift=false

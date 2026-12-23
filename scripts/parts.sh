@@ -7,8 +7,8 @@
 #   vapor_parts
 #       Reads changed files, one on a line as `<status><tab><path>`, and
 #       prints the parts of the repository to check, one on a line.
-#   vapor_changed_parts
-#       The parts to check for the next commit.
+#   vapor_changed_parts [--changed | --branch]
+#       The parts to check for the next commit, or for the whole branch.
 #
 # The parts are finer than the classes:
 #
@@ -182,13 +182,12 @@ vapor_branch_files() {
   git -C "$VAPOR_PARTS_ROOT" -c core.quotePath=false diff --cached --name-status --no-renames "$base"
 }
 
-# The parts to check for the next commit. With nothing staged in a clean
-# checkout they are those of the whole branch, after the line `branch`:
-# that is an amend after a rebase, which brought other code under the
-# branch. When git gives no answer, it is everything.
+# The parts to check. With `--branch`, or with nothing staged in a clean
+# checkout, they are those of the whole branch, after the line `branch`.
+# When git gives no answer, it is everything.
 vapor_changed_parts() {
-  local files
-  if ! files="$(vapor_changed_files)"; then
+  local files=""
+  if [[ "${1:---changed}" == "--changed" ]] && ! files="$(vapor_changed_files)"; then
     echo "everything git does not say what changed"
     return
   fi
@@ -206,11 +205,12 @@ vapor_changed_parts() {
 vapor_names_of() { sed -nE "s/^($1) //p" <<<"$2" | sort -u; }
 vapor_has_part() { grep -qE "^$1( |\$)" <<<"$2"; }
 
-# The line of `--changed`: vapor_say_plan <step> <parts> <what runs>.
+# The line of `--changed` and `--branch`: vapor_say_plan <step> <parts>
+# <what runs>.
 vapor_say_plan() {
   local parts what="the next commit changes"
   if vapor_has_part branch "$2"; then
-    what="nothing is staged, so this checks the whole branch, which changes"
+    what="this checks the whole branch, which changes"
   fi
   parts="$(awk '
     $1 == "everything" { sub(/^everything /, ""); all = all sep $0; sep = ", "; next }

@@ -264,7 +264,8 @@ in its pull request and in the documents under `docs/`.
 - A test that never ends fails its CI job after 10 minutes, where it held the job for 45: the tests compile in a step of their own, and the step that runs them has the limit.
 - Heavy jobs take turns on a contributor's machine: one build job runs next to one guest run or a second build job, and an end-to-end run, a soak, or the release gate runs alone. The scripts take a lock for all checkouts, and a job that waits says for which one. Run `./scripts/hooks.sh` again, so that the pre-commit hook takes the lock too.
 - A commit lints and tests only what it changes: the changed crates with the crates that use them, the Mac app, or the scripts. `./scripts/lint.sh --changed` and `./scripts/test.sh --changed` do the same by hand. With no option both run everything, with Rust and Swift side by side on a Mac. CI still runs every check. Run `./scripts/hooks.sh` again to get the new hook.
-- A commit of documents only waits for no other job. Its checks take about a second. Run `./scripts/hooks.sh` again to get the new hook. On the macOS and Linux runners of CI the script tests run next to the Rust and Swift tests, so Tier 1 stays under its limit of 5 minutes.
+- A commit of documents only waits for no other job. Its checks take about a second. Run `./scripts/hooks.sh` again to get the new hook.
+- The script tests of Tier 1 run in the `lint` jobs of CI and take no more time from the `test` jobs, which have a limit of 5 minutes. `./scripts/test.sh` still runs all of Tier 1. With `--branch`, it and `./scripts/lint.sh` check everything that a branch changes, and the pre-commit hook does so for an amend with nothing staged. Run `./scripts/hooks.sh` again to get the new hook.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

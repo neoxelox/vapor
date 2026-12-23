@@ -42,7 +42,8 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
   fi
   # Only the list of features is read: the line holds the path of the
   # checkout too, and a path can hold any text.
-  if sed -E 's/^.*\[([^]]*)\][^][]*$/\1/' <<<"$shipped_providers" | grep -q 'scripted-transport'; then
+  shipped_features="$(sed -E 's/^.*\[([^]]*)\][^][]*$/\1/' <<<"$shipped_providers")"
+  if [[ "$shipped_features" == *scripted-transport* ]]; then
     echo "[rust-build] The build that ships compiles the scripted transport, a test double:" >&2
     echo "$shipped_providers" >&2
     echo "[rust-build] Turn the scripted-transport feature on under [dev-dependencies] only." >&2

@@ -165,7 +165,7 @@ copy. `scripts/rust/only.sh` then runs the tests of the changed crates.
 With nothing staged, `--changed` takes every change of the checkout, so
 you can ask before `git add`. In a clean checkout it takes the whole
 branch: every file that differs from the commit where the branch left
-`origin/main`. The full `./scripts/lint.sh` and
+`origin/main`. `--branch` does that whatever is in the checkout. The full `./scripts/lint.sh` and
 `./scripts/test.sh` run one time before a pull request opens.
 
 The hook is one build job, so a commit can wait for the jobs that run
@@ -183,8 +183,8 @@ Operational notes:
   `pre-commit` hook, so it runs no checks either.
 - A commit of documents only takes no lane, so it waits for nobody.
 - `git commit --amend` with a new staged fix checks that fix only, and CI
-  runs the rest. After a rebase, amend with nothing staged in a clean
-  checkout to check the whole branch on this device.
+  runs the rest. After a rebase, amend with nothing staged to check the
+  whole branch on this device.
 - The hook lives at `.git/hooks/pre-commit` and is per-clone (git does
   not track hooks). Re-run `./scripts/hooks.sh` after a fresh clone or
   after switching machines.
@@ -238,11 +238,12 @@ Fast facts for local dev:
   Rust, Swift, and the texts or the script tests at the same time
   (`scripts/chains.sh`). Each part writes to
   `.vapor/logs/<step>-<part>.log`, and the log of a part that fails is
-  in the output. With fewer cores, as on the runners of CI, Rust and
-  Swift run one after the other. The script tests mostly wait, so they
-  run next to them, and their whole output comes at the end. Windows runs
-  everything in order. A line says how long each part and each script
-  test took.
+  in the output. With fewer cores, as on the runners of CI, they run one
+  after the other. A line says how long each part and each script test
+  took.
+- **On CI** the script tests run in the `lint` jobs
+  (`./scripts/test.sh --scripts`), and the rest of Tier 1 in the `test`
+  jobs (`--suites`). Here `./scripts/test.sh` runs all of it.
 - **Stack-specific:** `./scripts/rust/test.sh` or
   `./scripts/swift/test.sh` if you want to run just one side.
 - **No network, no `~/.vapor`.** Tests use `tempfile::TempDir` for

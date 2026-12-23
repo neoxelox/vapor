@@ -10,7 +10,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 cd "$ROOT"
-RESULTS="$(ls -td .vapor/vm/manual-*/ 2>/dev/null | head -1)"
+RESULTS="$(ls -td .vapor/vm/manual-*/ 2>/dev/null || true)"
+RESULTS="${RESULTS%%$'\n'*}"
 if [ -z "$RESULTS" ]; then
   echo "disks: no manual guest of this checkout; start one with ./scripts/vm.sh --guest" >&2
   exit 1

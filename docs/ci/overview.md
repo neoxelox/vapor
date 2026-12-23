@@ -2,7 +2,10 @@
 
 GitHub Actions workflows are defined in `.github/workflows/`:
 
-- `lint.yml`: runs lint and format checks via repository scripts.
+- `lint.yml`: runs lint and format checks via repository scripts, then
+  the script tests of Tier 1 (`./scripts/test.sh --scripts`). They need
+  the processor too, so they do not share a runner with the suites of
+  the `test` job, which have a time budget.
 - `test.yml`: runs the Tier 1 suites via repository scripts, then the
   Tier E2E harness (`./scripts/e2e.sh`) on every OS job; the macOS job
   passes `--full` (the launchd round-trip on a disposable runner) and

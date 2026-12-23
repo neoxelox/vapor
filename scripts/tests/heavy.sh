@@ -990,8 +990,11 @@ may_build_without_the_lock() {
 # The builds of the script $1 that no lock covers.
 builds_without_the_lock() {
   # A call at the start of a line makes the rest of the script a job.
+  # `awk` reads on after it: `sed` still writes, and a reader that ends
+  # gives it a broken pipe.
   sed -e ':again' -e '/\\$/ { N; s/\\\n/ /; b again' -e '}' "$1" | awk -v script="$1" '
-    /^vapor_heavy_script / { exit }
+    /^vapor_heavy_script / { covered = 1 }
+    covered { next }
     /^[ \t]*(#|echo |printf )/ { next }
     /(^|[ \t(;&|])(cargo|swift)([ \t]+"?\+[^ \t]+)?[ \t]+(build|test|run|clippy|bench|check|doc|fuzz|install)([ \t;&|)]|$)/ {
       if ($0 !~ /vapor_heavy (build|guest|"guest build") /) print script ": " $0
@@ -1006,6 +1009,10 @@ case_no_script_builds_without_the_lock() {
     'if swift test; then' 'cargo "+$T" fuzz run' '# cargo test' 'cargo tree' >"$here/sample.sh"
   found="$(builds_without_the_lock "$here/sample.sh" | wc -l | tr -d ' ')"
   [[ "$found" == 3 ]] || fail "$found of 3 builds found: $(builds_without_the_lock "$here/sample.sh")"
+  # More lines after the call than a pipe holds.
+  { echo 'vapor_heavy_script build x' && printf 'cargo build -p %s\n' {1..9999}; } >"$here/job.sh"
+  found="$(builds_without_the_lock "$here/job.sh")" || fail "the search in a long job ended with status $?"
+  [[ -z "$found" ]] || fail "the search finds a build that the lock covers"
 
   found=""
   while read -r file; do

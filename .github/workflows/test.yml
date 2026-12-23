@@ -176,6 +176,7 @@ jobs:
       # system drive to the drive of the workspace (docs/ci/overview.md).
       # A test that never ends fails this step after 10 minutes; the job
       # has 45.
+      # The script tests run in the `lint` job (lint.yml).
       - name: Run tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
@@ -186,7 +187,7 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
           fi
-          ./scripts/test.sh
+          ./scripts/test.sh --suites
 
       # One scenario of Tier E2E mounts a disk with btrfs. The runner
       # image does not promise its tools. The other systems never mount

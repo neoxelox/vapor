@@ -843,7 +843,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
 - **Tier 1**: `./scripts/test.sh` via `test.yml` (and `workflow_call`
   in a release). Runs on every PR that changes what it covers;
   required check on `main` (`docs/ci/required-checks.md`). Budget:
-  under 5 minutes per OS on CI. A commit runs the part of it that the
+  under 5 minutes per OS on CI. Its script tests run in the jobs of
+  `lint.yml` there. A commit runs the part of it that the
   commit changes, `./scripts/test.sh --changed` (§8.4; owner,
   2026-12-23).
 - **Tier 2**: `scripts/perf.sh` via `perf.yml`, a release gate and on

@@ -70,12 +70,14 @@ changed=()
 takes_a_lane=true
 if [[ -f "$REPO_ROOT/scripts/parts.sh" ]]; then
   changed=(--changed)
-  # A commit of documents only compiles nothing, so it waits for nobody.
-  # With nothing staged the parts are those of the checkout, and they do
-  # not say what the commit holds.
   # shellcheck source=scripts/parts.sh
   source "$REPO_ROOT/scripts/parts.sh"
-  if ! git diff --cached --quiet && [[ "$(vapor_changed_parts)" == docs ]]; then
+  if git diff --cached --quiet; then
+    # An amend after a rebase: what is in the checkout is not in the
+    # commit, and the branch says what to check.
+    changed=(--branch)
+  elif [[ "$(vapor_changed_parts --changed)" == docs ]]; then
+    # It compiles nothing, so it waits for nobody.
     takes_a_lane=false
   fi
 fi
