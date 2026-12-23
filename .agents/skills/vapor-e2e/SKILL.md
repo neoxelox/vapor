@@ -72,11 +72,13 @@ Full process doc: `docs/development/e2e-verification.md`. Policy:
 ./scripts/vm.sh --e2e --only S95     # one of them
 ```
 
-A failure that looks like a timeout under the parallel run is retried
-alone (`--only Sxx --jobs 1`) before it is called a finding: deadlines
-already grow with the job count, so a scenario that only passes alone
-is a scenario whose proof depends on host speed, which is a bug in the
-scenario.
+A failure that looks like a timeout gets its cause from the daemon log
+before anybody runs it again. A pass alone (`--only Sxx --jobs 1`)
+proves nothing: deadlines already grow with the job count, so a scenario
+that fails only next to the others can have met a race in the product
+(`AGENTS.md` §9.6). Prove the fix alone, and then three times together
+with the others. After a fix that changes a rule, run the whole leg
+again, not only the scenario of the change.
 
 Read the verdict line per scenario: `PASS`, `FAIL`, `SKIP` (with the
 need the host lacks), `KNOWN-GAP` (expected failure, marker names the
@@ -125,8 +127,13 @@ Finish with `./scripts/e2e.sh --sandbox-stop`.
    assert on files with `ensure!`. Declare expected warnings
    (`ctx.allow_warning`), and opt out of the oracle only with a reason.
 3. Run it alone (`--only Sxx`), then run it against the base commit:
-   it must fail before your product change and pass after. Quote both
-   runs in the report.
+   it must fail before your product change and pass after. The base has
+   no such scenario, so run the product of the base with the harness of
+   the head: in a worktree of the base commit, `git checkout <head> --
+   tools/e2e`, then `./scripts/e2e.sh --only Sxx`. Where the new harness
+   needs a type that the old product lacks, take that one file from the
+   base, never the scenario. Read why it failed: only the message of the
+   fault counts (`AGENTS.md` §9.8). Quote both runs in the report.
 4. If the scenario documents behavior the product does not have yet,
    mark it `Expect::KnownGap("what is missing, in words")` and add the
    task to `docs/tasks/core.md`; never weaken the assertion.
@@ -156,6 +163,12 @@ Things the product does on purpose that a scenario must account for:
   provider is removed outright.
 - Both roots carry a hidden `.vapor-root` marker; the tree oracle
   ignores it, a listing you assert on must too.
+- A folder with the name of build output (`out`, `build`, `dist`) is
+  ignored by default, so do not use one as test data.
+- `vapor status --json` is one moment. Wait for a count, never read it
+  one time.
+- The daemon makes the cloud root on a worker, a second or two after
+  its start.
 - The filesystem provider's feed is a watcher on the cloud root, and
   the daemon reads it each second: a cloud-side change is seen within
   a second or two.
@@ -166,7 +179,11 @@ Things the product does on purpose that a scenario must account for:
   --provider gdrive` runs the Google Drive scenarios against the
   dedicated test account, each run in a cloud folder of its own.
   `--drive-check` says if the sign-in is still good, and
-  `--drive-sign-in` renews it (it ends each week). Never in CI.
+  `--drive-sign-in` renews it (it ends each week). Never in CI. When
+  such a run fails on its waits, measure the network first
+  (`--drive-check`, and `networkQuality` on macOS), then run the failed
+  scenario alone. A scenario that is red on a network that works is a
+  finding.
 - Windows: the harness builds and runs `S01` on its CI job; daemon
   scenarios skip until the native traits ship. Linux runs them.
 - A scenario that needs a volume that folds case skips by name on one

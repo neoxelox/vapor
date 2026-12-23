@@ -621,9 +621,23 @@ value", the test is not worth writing.
    `ManualClock` wrapper and the `timestamp_ms`-style helpers in
    `state_db.rs` / `runtime.rs` tests). No "run 10×, pass if 9 pass"
    retry decorators.
+
+   A test that waits for a worker thread or for a program waits for the
+   condition, with a floor of 30 seconds of real time, and ends at once
+   when the condition holds. A count of ticks and a limit of a few
+   seconds fail on a busy runner with no fault in the product. The
+   daemon has `test_wait::until` for it. A test that holds a worker
+   lets it go on a panic too, or a red test hangs.
+
+   A test clock that jumps at an event keeps moving at each later read.
+   One jump can come before the code sets its deadline, and the test
+   then never ends.
 3. **Independent.** Tests run in any order and in parallel (`cargo
    test` default behavior). No shared mutable state. Each integration
-   test uses its own `TempDir`.
+   test uses its own `TempDir`. A daemon test makes that path canonical
+   (`vapor_shared::paths::canonicalize`): the temporary folder of macOS
+   is under `/var`, a link to `/private/var`, and a watcher event with
+   the short path is outside the root and does nothing.
 4. **Scoped.** A test hits one invariant. If the name has "and" in it,
    it is probably two tests. Keep each test under ~50 lines of body
    where possible.
@@ -644,6 +658,37 @@ value", the test is not worth writing.
    tests stop the whole run on a CI runner and pass on a dev machine.
    A test that starts a command runs it through `onAThreadOfItsOwn`
    (`VaporCLIServiceControllerTests.swift`).
+10. **No number of the host.** An assertion does not depend on the
+    cores of the host. `throttle::idle_concurrency()` is half of them,
+    from 4 to 8, so it is another number on a CI runner. Assert the
+    invariant, not a count that one tier gives.
+11. **Know the inline pool.** The provider jobs of a runtime test run
+    inline, on the tick thread (`provider_jobs.rs`). A test that holds
+    a cloud call there stops the tick with it. Change the state between
+    two ticks, or give the runtime its worker threads.
+
+## Passes on the Mac, fails on CI
+
+The first push of a test is its first run on Windows and Linux. A test
+that is red on one system only can show a fault of the product, so read
+its log before you change the test. These differences come back:
+
+| System | What differs | What the test does |
+|---|---|---|
+| Windows | There is no native file watcher, so `FilesystemProvider::with_root` reports no changes feed. | It takes `with_manual_feed`. |
+| Windows | The op-id tag is a file next to the object (`<name>.vapor-meta.json`). | It leaves that file out of a count and moves it with its file (`OpIdTagStore::is_side_file`). |
+| Windows | `join("docs/a.txt")` keeps the `/`. A compare of path texts fails, and a lookup by that key finds nothing, so a test can also pass with no proof. | It joins each name on its own, and compares `PathBuf`s. |
+| Windows | A path with no drive, such as `/opt/tools/x`, is not absolute. | Code that asks "more than a bare name" uses `Path::has_root`. |
+| Windows | A folder cannot get another name while a file in it is open, and `File::open` refuses a folder. | It closes its files first, and sets a time with `test_files::set_modified`. |
+| Windows | `fs_ops::volume_of_metadata` and `fs_ops::node_of_metadata` give `None`. | Code asks `fs_ops::volume_of` then, or takes the value for unknown. |
+| Windows | A path below a file is `NotFound`, where Unix says `NotADirectory`. | Code that sorts errors treats both the same. |
+| Windows, Linux | A helper whose only users are `#[cfg(unix)]`, and a `let mut` or a cast that one system needs, are errors (`-D warnings`). | The helper has the gate of its users. |
+| Windows, Linux | A rename with no overwrite of a file onto its own name fails with `AlreadyExists`. macOS lets it pass. | Code handles the same name before the rename. |
+| Windows, Linux | It is another SQLite. The plan of a query differs, and the one of macOS keeps `-wal` and `-shm` after the last close. | It asserts the counters of a statement and not its plan, and no exact set of files. |
+| Linux | The volume tells case apart. The default volume of a Mac, and Windows, do not. | It sets the rule for names itself. |
+| Linux | ext4 gives the inode of a removed file to the next one. | Code knows a file by its node, size, and modification time together. |
+| Linux | `read_dir` gives another order. | It sorts before it compares. |
+| Linux | A script that the test process wrote does not start while a child of another test thread still holds it open ("text file busy"). | Another process writes the script (`shell_script` in `core/platform/src/secrets/command.rs`). |
 
 ## Flaky-test policy
 

@@ -647,7 +647,9 @@ its end (`load_at_start`, `load_at_end`), and the tool prints both.
 
 1. Start `perf.yml` by hand with `rounds` at 3, two times, so that two
    runners measure. Such a run runs the soak cell and the latency
-   suite three times, and gates no latency figure.
+   suite three times, and gates no latency figure. It holds a macOS
+   runner for about two hours, and the checks of every open pull request
+   wait behind it, so start it when none waits.
 2. Download the `perf-reports-<os>` artifact of each run.
 3. Build the tool (`cargo build --release -p vapor-soak`). For each
    artifact, add the figures of its `perf-last-report.json` to the
@@ -701,3 +703,7 @@ Each one is in `docs/tasks/core.md`.
 - Include a soak report reference (`soak-last-report.json` or the CI artifact) in PRs that change daemon hot paths, throttling, scheduler behavior, deletion, or provider execution flow.
 - For a change that is meant to move a latency figure, include the
   latency report (`perf-last-report.json` or the CI artifact) too.
+- On a host that does other work, judge a change by a count that the
+  load does not move: requests, listings, or quota units for each file.
+  A time says something there only when the base and the change ran in
+  turns, under the same load.

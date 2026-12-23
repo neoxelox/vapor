@@ -20,7 +20,11 @@ describe the new behaviour. Do this before the commit, not after.
    belongs in the pull request and in the owning document. In a
    coordinated build, the line goes right after the anchor line that
    the coordinator gives, not at the end of a group, where the lines
-   of two pull requests conflict.
+   of two pull requests conflict. The changelog stays one file, with no
+   folder of fragments to avoid such conflicts (owner, 2026-12-05). A
+   `merge=union` line in `.gitattributes` does not help either: git reads
+   it for a local merge, and not in a bare repository, where a server
+   merges.
 2. The owning document under `docs/` (architecture for design,
    operations for runbooks, development for workflow, ci for pipeline,
    performance for budgets, product for status). If none owns it, add a
