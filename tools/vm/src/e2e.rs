@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use vapor_e2e::host::Need;
 use vapor_e2e::report::{RunReport, Verdict};
 use vapor_e2e::scenario::Scenario;
 use vapor_e2e::{Failure, ensure};
@@ -51,7 +50,7 @@ fn select(all: &[Scenario], only: &[String]) -> Result<Vec<Scenario>, Failure> {
     if only.is_empty() {
         return Ok(all
             .iter()
-            .filter(|scenario| scenario.needs.contains(&Need::DiskImage))
+            .filter(|scenario| scenario.needs.iter().any(|need| need.runs_in_a_guest()))
             .copied()
             .collect());
     }
@@ -203,6 +202,7 @@ pub fn in_guest(
 mod tests {
     use std::os::unix::process::ExitStatusExt;
 
+    use vapor_e2e::host::Need;
     use vapor_e2e::report::{HostSummary, ScenarioResult, Summary};
 
     use super::*;
@@ -219,7 +219,10 @@ mod tests {
         for scenario in &all {
             assert_eq!(
                 ids(&selected).contains(&scenario.id),
-                scenario.needs.contains(&Need::DiskImage),
+                scenario
+                    .needs
+                    .iter()
+                    .any(|need| [Need::DiskImage, Need::Disk].contains(need)),
                 "{}",
                 scenario.id
             );

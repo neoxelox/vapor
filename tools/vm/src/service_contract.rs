@@ -1,20 +1,22 @@
 //! The program that runs the contract of `ServiceInstaller` against the
 //! native installer and the real service manager: `vapor-service-contract`.
 //!
-//! It registers jobs with launchd, which no test may do on a
-//! contributor's Mac, so it refuses to run on a machine that is not a
-//! virtual machine, before it touches the service manager at all. The
-//! harness stages it into a fresh guest, where scenario V28 runs it.
-//! Scenario V97 runs the contract of `AppInstall` with it, which needs
-//! the same guard ([`crate::app_contract`]).
+//! It registers jobs with launchd, or with the systemd of the user on
+//! Linux, which no test may do on a contributor's machine, so it refuses
+//! to run on a machine that is not a virtual machine, before it touches
+//! the service manager at all. On macOS the harness stages it into a
+//! fresh guest, where scenario V28 runs it. On Linux
+//! `scripts/service-contract.sh` runs it, in CI. Scenario V97 runs the
+//! contract of `AppInstall` with it, which needs the same guard
+//! ([`crate::app_contract`]).
 //!
 //! The program is also the job that it registers. Run as
 //! `vapor-service-contract job <directory> <end|hold> [arguments...]`,
 //! it writes what it got (its id, arguments, and variables) into the
 //! directory, holds a lock on a file next to that report while it
 //! lives, and waits to be ended. A lock that nobody holds is a process
-//! that is gone. The job mode passes the same guard: only launchd in a
-//! guest starts it.
+//! that is gone. The job mode passes the same guard: only the service
+//! manager of a virtual machine starts it.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -35,13 +37,15 @@ pub const PROGRAM: &str = "vapor-service-contract";
 /// The scenarios that run the program, for the refusal to name.
 pub const SCENARIOS: &str = "V28,V97";
 
-/// How long the service manager of a guest gets to do what it was
-/// asked. launchd starts a job that is kept alive again at most every
-/// 10 seconds, and a guest is slow for minutes after a resume.
+/// How long the service manager gets to do what it was asked. launchd
+/// starts a job that is kept alive again at most every 10 seconds, and a
+/// guest is slow for minutes after a resume. systemd waits 30 seconds
+/// for a process that ignores the request to stop.
 const PATIENCE: Duration = Duration::from_secs(90);
 
 /// How long a point watches for something that must not happen: more
-/// than the 10 seconds after which launchd starts a job again.
+/// than the 10 seconds after which launchd starts a job again, and than
+/// the 5 seconds of the unit on Linux.
 const QUIET: Duration = Duration::from_secs(15);
 
 /// The files of a job's standard output and standard error, in its
@@ -51,15 +55,15 @@ const STDERR_FILE: &str = "stderr.log";
 
 // -- The guard --------------------------------------------------------
 
-/// Fails unless this machine is a virtual Mac. Reads two values of the
-/// kernel and nothing of the service manager.
+/// Fails unless this machine is a virtual one. Asks what the machine is
+/// and nothing of the service manager.
 pub fn check_machine() -> Result<(), String> {
-    match vapor_virtual_mac::refusal() {
+    match vapor_virtual_mac::machine_refusal() {
         None => Ok(()),
         Some(reason) => Err(format!(
             "{PROGRAM} changes the jobs and the app of the machine that it runs on, \
-             so it runs only inside a guest of Tier VM, and {reason}. \
-             Run it with `./scripts/vm.sh --only {SCENARIOS}`."
+             so it runs only inside a virtual machine, and {reason}. \
+             A Mac runs it in a guest of Tier VM: `./scripts/vm.sh --only {SCENARIOS}`."
         )),
     }
 }
@@ -133,8 +137,8 @@ pub struct NativeHost {
 }
 
 impl NativeHost {
-    /// Fails unless this machine is a virtual Mac, so no caller gets an
-    /// installer of real jobs on a contributor's Mac.
+    /// Fails unless this machine is a virtual one, so no caller gets an
+    /// installer of real jobs on a contributor's machine.
     pub fn new(work: PathBuf, program: PathBuf) -> Result<Self, String> {
         check_machine()?;
         Ok(Self {
@@ -271,7 +275,7 @@ impl ServiceHost for NativeHost {
 
 /// Whether `label` names a job of the contract: the prefix and a name
 /// of lowercase letters, digits, and hyphens. The label is also a file
-/// name under `~/Library/LaunchAgents`, so a slash or `..` would reach
+/// name in the folder of the login jobs, so a slash or `..` would reach
 /// another job's definition.
 fn is_contract_label(label: &str) -> bool {
     label.strip_prefix(LABEL_PREFIX).is_some_and(|name| {
@@ -440,6 +444,23 @@ mod tests {
 
         drop(held);
         assert!(live_reports(directory.path()).is_empty());
+    }
+
+    /// Red on each machine that is not virtual when the guard goes: the
+    /// Mac of a contributor, and the Windows job of CI.
+    #[test]
+    fn a_machine_that_is_not_virtual_gets_no_installer_of_real_jobs() {
+        if vapor_virtual_mac::machine_refusal().is_none() {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let refusal = NativeHost::new(directory.path().join("work"), PathBuf::from(PROGRAM))
+            .err()
+            .expect("no host for the contract");
+        assert!(
+            refusal.contains("only inside a virtual machine"),
+            "{refusal}"
+        );
     }
 
     #[test]

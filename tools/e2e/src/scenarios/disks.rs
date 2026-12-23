@@ -21,7 +21,7 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "S135",
             name: "local-disk-leaves",
             proves: "the files that a disk hid in a folder of this device are in sync again when it leaves, with no vapor reconcile, after a scan that ran while the disk was there: an edit made in the cloud meanwhile comes down, nothing lands on the disk, and a file that the user removes after the disk left leaves the cloud and stays gone",
-            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Disk],
             expect: Expect::Pass,
             run: local_disk_leaves,
         },
@@ -29,7 +29,7 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "S136",
             name: "cloud-disk-leaves",
             proves: "a disk that leaves a folder of the cloud folder asks for a walk of that folder: an edit made on this device while the disk hid the cloud copy reaches the cloud with no vapor reconcile, and nothing lands on the disk",
-            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Disk],
             expect: Expect::Pass,
             run: cloud_disk_leaves,
         },
@@ -37,9 +37,25 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "S137",
             name: "upload-under-a-new-disk",
             proves: "an upload whose cloud folder gets a disk mounted over it while the bytes are sent writes nothing on the disk, and leaves no staged file behind when the disk leaves; the file lands after that",
-            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Disk],
             expect: Expect::Pass,
             run: upload_under_a_new_disk,
+        },
+        Scenario {
+            id: "S257",
+            name: "mirror-keeps-a-subvolume",
+            proves: "a pull-only mirror whose local folder is on btrfs removes no folder while a subvolume is somewhere inside it, though no list of mounts names it: the folder that the cloud removed stays with the subvolume and its file, its removal waits with the reason in the queue, no attempt spent, and one line in the daemon log, and when the subvolume is gone the folder is removed",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Btrfs],
+            expect: Expect::Pass,
+            run: mirror_keeps_a_subvolume,
+        },
+        Scenario {
+            id: "S258",
+            name: "disk-there-before-the-daemon",
+            proves: "the folder under a disk that was mounted before the daemon started is watched when the disk leaves: an edit made in the cloud meanwhile comes down, and after that a new file, an edit two folders down, and a removal on this device reach the cloud, with no vapor reconcile, and nothing of the disk is sent",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Disk],
+            expect: Expect::Pass,
+            run: disk_there_before_the_daemon,
         },
         Scenario {
             id: "S156",
@@ -644,7 +660,7 @@ fn local_disk_leaves(ctx: &mut Ctx) -> Result<(), Failure> {
         &home.local.join("docs"),
         "overdocs",
         16,
-        ImageFs::Apfs,
+        ImageFs::Plain,
     )?;
     write_file(&cloud_edited, "edited while the disk was there\n")?;
     wait::hold_for(Duration::from_secs(8), "the edit lands on no disk", || {
@@ -674,6 +690,170 @@ fn local_disk_leaves(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+fn disk_there_before_the_daemon(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let docs = home.local.join("docs");
+    let cloud_docs = home.cloud.join("docs");
+    for name in ["edited.txt", "removed.txt", "sub/deep.txt"] {
+        write_file(&docs.join(name), format!("the first version of {name}\n"))?;
+    }
+    ctx.configure_scope(&home)?;
+    let first = ctx.start_daemon()?;
+    for name in ["edited.txt", "removed.txt", "sub/deep.txt"] {
+        ctx.wait_same_content(&docs.join(name), &cloud_docs.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+
+    // A disk is mounted at `docs` while no daemon runs, as one that is
+    // there before the user signs in. The daemon that starts now finds
+    // the disk at the path, so the folder under it gets no watch.
+    let mut image = DiskImage::create_at(
+        &ctx.sandbox.root.join("over-docs.dmg"),
+        &docs,
+        "overdocs",
+        16,
+        ImageFs::Plain,
+    )?;
+    write_file(&docs.join("of-the-disk.txt"), "disk\n")?;
+    ctx.start_daemon()?;
+    write_file(
+        &cloud_docs.join("edited.txt"),
+        "edited while the disk was there\n",
+    )?;
+    wait::hold_for(Duration::from_secs(8), "the edit lands on no disk", || {
+        !docs.join("edited.txt").exists()
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The disk leaves. Nobody asks for a scan.
+    image.detach();
+    ctx.wait_same_content(
+        &docs.join("edited.txt"),
+        &cloud_docs.join("edited.txt"),
+        Duration::from_secs(60),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The walk that brought the edit is over. What happens now, only the
+    // watcher reports.
+    for name in ["new.txt", "sub/deep.txt"] {
+        write_file(&docs.join(name), format!("{name} after the disk left\n"))?;
+        ctx.wait_same_content(&docs.join(name), &cloud_docs.join(name), CONVERGE_TIMEOUT)?;
+    }
+    fs::remove_file(docs.join("removed.txt"))?;
+    ctx.wait_absent(&cloud_docs.join("removed.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !docs.join("removed.txt").exists(),
+        "the removed file came back"
+    );
+    ensure!(
+        !cloud_docs.join("of-the-disk.txt").exists(),
+        "a file of the disk went to the cloud"
+    );
+    Ok(())
+}
+
+fn mirror_keeps_a_subvolume(ctx: &mut Ctx) -> Result<(), Failure> {
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(&ctx.sandbox.root, "local-volume", 256, ImageFs::Btrfs)?;
+    home.local = image.mount_point.join("local");
+    fs::create_dir_all(&home.local)?;
+    ctx.register_home(home.clone());
+    write_file(&home.cloud.join("photos/a.txt"), "a photo\n")?;
+    write_file(
+        &home.cloud.join("photos/album/b.txt"),
+        "a photo in an album\n",
+    )?;
+    write_file(&home.cloud.join("stays.txt"), "stays\n")?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "pull-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    let cli = ctx.cli();
+    let photos = home.local.join("photos");
+    ctx.wait_exists(&photos.join("album/b.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.local.join("stays.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The user makes a subvolume two folders below `photos`. The daemon
+    // is paused, so the mirror does not remove an empty folder that only
+    // this device has.
+    cli.pause()?;
+    let subvolume = photos.join("album/own");
+    let made = std::process::Command::new("btrfs")
+        .args(["subvolume", "create"])
+        .arg(&subvolume)
+        .output()?;
+    ensure!(
+        made.status.success(),
+        "btrfs subvolume create failed: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let mine = subvolume.join("mine.txt");
+    write_file(&mine, "mine\n")?;
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    ensure!(
+        !mounts.contains("photos/album/own"),
+        "the list of the mounts names the subvolume, so this proves nothing"
+    );
+    cli.resume()?;
+
+    // The cloud removes the folder. The files that are on the volume of
+    // the root go, and the folder that holds the subvolume waits.
+    fs::remove_dir_all(home.cloud.join("photos"))?;
+    cli.ok(&["reconcile"])?;
+    ctx.wait_absent(&photos.join("a.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&photos.join("album/b.txt"), CONVERGE_TIMEOUT)?;
+    let db = ctx.db();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the removal of the folder to say that it waits",
+        || {
+            db.rows("SELECT last_error FROM queue_intents WHERE kind = 'apply_remote_delete'")
+                .iter()
+                .any(|reason| reason.contains("holds a disk that is mounted inside it"))
+        },
+    )?;
+    // Four looks at the least: a wait is 2 seconds.
+    wait::hold_for(
+        Duration::from_secs(10),
+        "the folder stays, with the file of the subvolume",
+        || mine.is_file(),
+    )?;
+    ensure!(
+        db.scalar_i64("SELECT COALESCE(MAX(attempt_count), 0) FROM queue_intents") == Some(0),
+        "a wait spent an attempt"
+    );
+    let log = fs::read_to_string(home.daemon_log())?;
+    let mut said: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.split_once("the removal waits for the disk to leave"))
+        .map(|(_, folder)| folder)
+        .collect();
+    let lines = said.len();
+    said.sort_unstable();
+    said.dedup();
+    ensure!(
+        lines > 0 && lines == said.len(),
+        "the log says {lines} times that {} folder(s) wait",
+        said.len()
+    );
+
+    // The subvolume goes, and the folder with it.
+    fs::remove_file(&mine)?;
+    fs::remove_dir(&subvolume)?;
+    cli.ok(&["reconcile"])?;
+    ctx.wait_absent(&photos, Duration::from_secs(90))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        home.local.join("stays.txt").is_file(),
+        "a file that the cloud still holds was removed"
+    );
+    ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
 fn cloud_disk_leaves(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     let local = home.local.join("docs/notes.txt");
@@ -692,7 +872,7 @@ fn cloud_disk_leaves(ctx: &mut Ctx) -> Result<(), Failure> {
         &home.cloud.join("docs"),
         "overdocs",
         16,
-        ImageFs::Apfs,
+        ImageFs::Plain,
     )?;
     write_file(&local, "edited while the disk was there\n")?;
     wait::hold_for(Duration::from_secs(8), "the edit lands on no disk", || {
@@ -736,7 +916,7 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         &cloud_docs,
         "overdocs",
         16,
-        ImageFs::Apfs,
+        ImageFs::Plain,
     )?;
     let db = ctx.db();
     ctx.wait_until(

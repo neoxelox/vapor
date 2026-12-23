@@ -9,6 +9,8 @@ use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
 
+use crate::diskimage::{DiskImage, ImageFs};
+
 /// A capability a scenario requires from the host or the run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Need {
@@ -37,9 +39,15 @@ pub enum Need {
     CaseInsensitiveFs,
     /// The sandbox sits on a case-sensitive filesystem.
     CaseSensitiveFs,
-    /// Throwaway disk images can be created and mounted (macOS
-    /// `hdiutil`), which happens in a virtual machine only.
+    /// Throwaway disk images of each kind that macOS has can be created
+    /// and mounted (`hdiutil`), which happens in a virtual machine only.
     DiskImage,
+    /// A throwaway disk with the filesystem that the system puts on one
+    /// can be mounted: an image on macOS, a loop device on Linux. In a
+    /// virtual machine only.
+    Disk,
+    /// The same with btrfs, on Linux.
+    Btrfs,
     /// The sandbox filesystem accepts a file name that is not UTF-8
     /// (ext4 and tmpfs do; APFS refuses).
     NonUtf8Names,
@@ -49,6 +57,12 @@ pub enum Need {
 }
 
 impl Need {
+    /// Whether a macOS guest meets it and the Mac of a contributor does
+    /// not: a disk is mounted.
+    pub fn runs_in_a_guest(self) -> bool {
+        matches!(self, Need::DiskImage | Need::Disk)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Need::NativeWatcher => "native-watcher",
@@ -63,6 +77,8 @@ impl Need {
             Need::CaseInsensitiveFs => "case-insensitive-fs",
             Need::CaseSensitiveFs => "case-sensitive-fs",
             Need::DiskImage => "disk-image",
+            Need::Disk => "disk",
+            Need::Btrfs => "btrfs",
             Need::NonUtf8Names => "non-utf8-names",
             Need::SecretStore => "secret-store",
         }
@@ -101,6 +117,10 @@ pub struct Host {
     pub case_insensitive_fs: bool,
     /// Why no disk image can be attached, or `None`.
     pub disk_image_blocker: Option<String>,
+    /// Why no plain disk can be mounted, or `None`.
+    pub disk_blocker: Option<String>,
+    /// Why no disk with btrfs can be mounted, or `None`.
+    pub btrfs_blocker: Option<String>,
     pub non_utf8_names: bool,
     pub secret_store: bool,
     pub full: bool,
@@ -126,7 +146,9 @@ impl Host {
             launchd,
             launchd_blocker,
             case_insensitive_fs: probe_case_insensitive(sandbox_root),
-            disk_image_blocker: crate::diskimage::DiskImage::blocker(),
+            disk_image_blocker: DiskImage::blocker(),
+            disk_blocker: DiskImage::blocker_of(ImageFs::Plain),
+            btrfs_blocker: DiskImage::blocker_of(ImageFs::Btrfs),
             non_utf8_names: probe_non_utf8_names(sandbox_root),
             secret_store: probe_secret_store(),
             full,
@@ -149,6 +171,8 @@ impl Host {
             Need::CaseInsensitiveFs => self.case_insensitive_fs,
             Need::CaseSensitiveFs => !self.case_insensitive_fs,
             Need::DiskImage => self.disk_image_blocker.is_none(),
+            Need::Disk => self.disk_blocker.is_none(),
+            Need::Btrfs => self.btrfs_blocker.is_none(),
             Need::NonUtf8Names => self.non_utf8_names,
             Need::SecretStore => self.secret_store,
         };
@@ -161,6 +185,8 @@ impl Host {
                     .clone()
                     .unwrap_or_else(|| "launchd unavailable".to_string()),
                 Need::DiskImage => self.disk_image_blocker.clone().unwrap_or_default(),
+                Need::Disk => self.disk_blocker.clone().unwrap_or_default(),
+                Need::Btrfs => self.btrfs_blocker.clone().unwrap_or_default(),
                 Need::Full => "run with --full to include it".to_string(),
                 Need::Gdrive => {
                     "run with --provider gdrive, which uses the dedicated test account".to_string()
