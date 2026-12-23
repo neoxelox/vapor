@@ -65,7 +65,7 @@ impl Mirror {
     /// nobody was asked. A database that cannot be read says nothing,
     /// and `vapor status` stays the place that tells.
     pub fn waits(&self, storage: &ProfileStorage) -> bool {
-        DurableStateDb::open_existing(self.database(storage))
+        DurableStateDb::open_read_only(self.database(storage))
             .and_then(|state_db| {
                 state_db.map_or(Ok(false), |state_db| {
                     one_way::confirmed(&state_db, self.mode, &self.local_root, &self.cloud_root)

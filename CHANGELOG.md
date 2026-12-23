@@ -186,6 +186,7 @@ in its pull request and in the documents under `docs/`.
 - A file that the `.gitignore` or `.vaporignore` of its folder hides no longer reaches the cloud when the system reports it before Vapor has read those rules, as when you move in a project or write a file next to a new rule. Work in the queue and the scans of folders wait while Vapor reads the rules, also after a change of a rule in `vapor.json`, and then a file that they hide is not sent, fetched, or removed on this device. A `pull-only` profile no longer removes such a file here.
 - An answer that waits for a folder that the system refused, or for a route to the cloud, is tried again soon after you repair the cause: within 15 seconds for a folder on this device, within a minute for the cloud folder, and at once on Sync now, `vapor reconcile`, or `vapor resume`. A file that failed for good no longer counts as failed in the status once it syncs, or once a scan finds it in sync or gone on both sides.
 - In `pull-only`, a change that the system reports at a file that still holds the bytes of the cloud no longer downloads the file again. Vapor compares the file with the last sync first, by its size and its time, and reads a file of up to 8 MiB whose time changed.
+- Commands that only read the sync state, such as `vapor blocked` and `vapor decisions list`, no longer wait for the daemon's writes or hold them up.
 
 ### Docs
 
