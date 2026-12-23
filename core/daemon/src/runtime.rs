@@ -3784,6 +3784,27 @@ impl DaemonRuntime {
                 .is_some_and(|hold| hold.missing)
     }
 
+    /// How many folders wait until their ignore rules can be read, the
+    /// local root included. `None` until the ignore files of the tree were
+    /// read once: nobody knows it before. `blocked` is the number of
+    /// blocked rows, and a queue with none has no such wait.
+    pub fn folders_with_unread_rules(&self, blocked: u64) -> Option<u64> {
+        if self.path_filter.is_some() && self.seen_rules_landed == 0 {
+            return None;
+        }
+        let folders = match blocked {
+            0 => 0,
+            _ => self.state_db.folders_waiting_for_rules().ok()?,
+        };
+        Some(folders as u64 + u64::from(self.local_root_rules_unknown.is_some()))
+    }
+
+    /// Whether the last look at the cloud folder could not reach the
+    /// cloud, and Vapor keeps trying.
+    pub fn cloud_unreachable(&self) -> bool {
+        self.cloud_root_away && self.cloud_root_error.is_some()
+    }
+
     /// Why the profile holds for a local root that nothing tells from
     /// another folder: `vapor status` says so.
     pub fn local_root_unknown(&self) -> Option<&crate::root_identity::UnknownRoot> {
@@ -15068,6 +15089,8 @@ mod tests {
             RunState::Running
         );
 
+        assert!(fixture.runtime.cloud_unreachable());
+
         // The route is back: the next check takes the words back.
         *root_calls.root_fails.lock().expect("fails") = None;
         let check = constants::engine::ROOT_CHECK_INTERVAL_SECONDS;
@@ -15081,6 +15104,7 @@ mod tests {
             "one check after the route came back: {}",
             snapshot.reason
         );
+        assert!(!fixture.runtime.cloud_unreachable());
     }
 
     /// A check of a ready root that a lasting cause stops (a proxy that

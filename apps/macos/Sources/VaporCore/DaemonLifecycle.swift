@@ -104,8 +104,16 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   public var reconcileDetail: String
   public var queued: UInt64
   public var failed: UInt64
-  /// Files that keep failing. `queued` does not count them.
+  /// Files that cannot sync for now. `queued` does not count them.
   public var blocked: UInt64
+  /// How many folders wait until Vapor can read their ignore rules.
+  /// `blocked` counts such a folder as one, whatever it holds. `nil`
+  /// while nobody knows it: right after a start of the daemon, or with a
+  /// daemon of an older build.
+  public var unreadRules: UInt64?
+  /// The cloud cannot be reached now. The profile can still be `running`.
+  /// `nil` for a daemon of an older build.
+  public var cloudIsUnreachable: Bool?
   /// The first of them. The status names only a few, so a profile with
   /// blocked files can have none here.
   public var firstBlockedFile: BlockedFile?
@@ -138,6 +146,8 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     queued: UInt64 = 0,
     failed: UInt64 = 0,
     blocked: UInt64 = 0,
+    unreadRules: UInt64? = nil,
+    cloudIsUnreachable: Bool? = nil,
     firstBlockedFile: BlockedFile? = nil,
     decisions: UInt64 = 0,
     decisionsRevision: UInt64 = 0,
@@ -157,6 +167,8 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.queued = queued
     self.failed = failed
     self.blocked = blocked
+    self.unreadRules = unreadRules
+    self.cloudIsUnreachable = cloudIsUnreachable
     self.firstBlockedFile = firstBlockedFile
     self.decisions = decisions
     self.decisionsRevision = decisionsRevision
@@ -166,6 +178,10 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.filesStillWritten = filesStillWritten
     self.mirror = mirror
   }
+
+  /// How many files cannot sync for now. `nil` when it is not known: no
+  /// one counts the files of a folder whose rules cannot be read.
+  public var blockedFileCount: UInt64? { unreadRules == 0 ? blocked : nil }
 
   /// A scan of the sync folders waits or runs. A folder with a change
   /// waits for its scan too.

@@ -33,12 +33,12 @@ private func rootMissing(of profile: String) -> OpenQuestion {
 }
 
 private func profile(
-  _ id: String, blocked: UInt64 = 0, firstBlocked: String? = nil, signIn: Bool = false,
-  runState: String = VaporConstants.RunState.running
+  _ id: String, blocked: UInt64 = 0, unreadRules: UInt64? = 0, firstBlocked: String? = nil,
+  signIn: Bool = false, runState: String = VaporConstants.RunState.running
 ) -> ProfileStatusSnapshot {
   ProfileStatusSnapshot(
     id: id, name: id.capitalized, provider: VaporConstants.Provider.gdrive,
-    runState: runState, blocked: blocked,
+    runState: runState, blocked: blocked, unreadRules: unreadRules,
     firstBlockedFile: firstBlocked.map {
       BlockedFile(path: "/Users/someone/Sync/\($0)", reason: "too large")
     },
@@ -177,6 +177,36 @@ func filesThatCannotSyncGiveABannerWhenTheyBeginAndAChangedEntryWhenTheirCountCh
   let again = reads.plan(reading([profile("home", blocked: 1)]), at: minutes(80))
   #expect(again.posts.first?.showsBanner == true, "none to some again")
   #expect(again.posts.first?.body == "The other files sync. Open Vapor to see why.")
+}
+
+/// A folder whose ignore rules cannot be read counts as one, and holds
+/// nobody knows how many files.
+@Test
+func aFolderWithUnreadRulesGivesNoCountOfFiles() {
+  var reads = Reads()
+  let held = profile("home", blocked: 1, unreadRules: 1, firstBlocked: "private")
+  let begin = reads.plan(reading([held]))
+  #expect(begin.posts.first?.title == "Some Files Cannot Sync")
+  #expect(begin.posts.first?.body == "“private” cannot sync. The other files sync.")
+
+  // One file syncs and a folder waits, or the other way round, in one
+  // read: the number stays and the words do not.
+  let counted = reads.plan(
+    reading([profile("home", blocked: 1, firstBlocked: "plan.md")]), at: minutes(1))
+  #expect(counted.posts.map(\.title) == ["A File Cannot Sync"])
+  let again = reads.plan(reading([held]), at: minutes(2))
+  #expect(again.posts.map(\.title) == ["Some Files Cannot Sync"])
+  #expect(again.posts.first?.showsBanner == false)
+  #expect(reads.plan(reading([held]), at: minutes(3)).posts.isEmpty, "nothing changed")
+  // Right after its start the daemon does not know of the folder yet.
+  let starts = profile("home", blocked: 1, unreadRules: nil, firstBlocked: "private")
+  #expect(reads.plan(reading([starts]), at: minutes(4)).posts.isEmpty)
+  #expect(reads.plan(reading([held]), at: minutes(5)).posts.isEmpty)
+
+  var others = Reads()
+  let several = others.plan(reading([held, profile("work", signIn: true)]))
+  #expect(
+    several.posts.first?.body == "Open Vapor to see 1 sign-in and files that cannot sync.")
 }
 
 @Test

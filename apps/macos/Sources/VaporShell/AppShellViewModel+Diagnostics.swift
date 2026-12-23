@@ -11,6 +11,16 @@ struct PaneAnswer<Value: Equatable>: Equatable {
   var isReading = false
 }
 
+/// What waits for ignore rules that Vapor cannot read. The app walks the
+/// local folder again when it changes.
+struct RuleWaits: Equatable {
+  /// How many folders wait, as the status counted them last.
+  var folders: UInt64 = 0
+  /// The reason of each item that waits: one file can be repaired while
+  /// another one breaks.
+  var reasons: Set<String> = []
+}
+
 /// What the Diagnostics pane holds. It lives as long as the app, so a
 /// pane that comes back shows what it had, and nothing writes it
 /// anywhere.
@@ -23,6 +33,8 @@ struct DiagnosticsPane: Equatable {
   var ignored = PaneAnswer<IgnoredList>()
   /// The count of the status when the list of ignored paths was read.
   var ignoredCountAtRead: UInt64?
+  /// What the daemon said then about ignore rules that it cannot read.
+  var ruleWaitsAtRead = RuleWaits()
   /// The user opened the pane, and its ignored paths are not walked
   /// since.
   var ignoredWalkIsDue = false
@@ -37,8 +49,9 @@ struct DiagnosticsPane: Equatable {
 /// pane comes on the screen and with each read of the daemon. The ignored
 /// paths are a walk of the whole local folder, so they are read again
 /// only when the user opens the pane, for another profile, a new count
-/// of the daemon, or Refresh, and one walk at a time. A window that was
-/// covered and shows again starts no walk.
+/// of the daemon, a wait for ignore rules that begins or ends, or
+/// Refresh, and one walk at a time. A window that was covered and shows
+/// again starts no walk.
 extension AppShellViewModel {
   /// One stage group of the work list.
   public enum WorkFilter: String, CaseIterable, Sendable {
@@ -80,13 +93,29 @@ extension AppShellViewModel {
   public enum CannotSyncContent: Equatable {
     case reading
     case unreadable(reason: String)
-    /// Every file can sync.
+    /// No single file is held back.
     case none
-    /// The files that Vapor tries again, then the ones that it stopped
-    /// trying, with the whole counts.
+    /// What waits until Vapor can read its ignore rules, then the files
+    /// that Vapor tries again, then the ones that it stopped trying. The
+    /// count is of all of them, `nil` when it is not known.
     case files(
-      waiting: [CannotSyncFile], stopped: [CannotSyncFile], count: UInt64, isCut: Bool,
-      unread: [String])
+      held: [CannotSyncFile], waiting: [CannotSyncFile], stopped: [CannotSyncFile],
+      count: UInt64?, isCut: Bool, unread: [String])
+  }
+
+  /// Why it is not true of the whole selected profile that it syncs.
+  public enum ProfileHold: Equatable {
+    /// Nobody knows: the daemon does not answer, it did not read the
+    /// ignore files yet, or it is of an older build.
+    case unknown
+    /// The daemon names a problem. A part of the sync can go on, as with a
+    /// full disk.
+    case problem(reason: String)
+    /// The cloud gives no answer for now. What it still takes goes on.
+    case cloudIsAway(reason: String)
+    /// Nothing moves now: a pause, a start, a device under pressure, or a
+    /// profile that is switched off.
+    case doesNotSync(reason: String?)
   }
 
   public enum WorkContent: Equatable {
@@ -109,11 +138,27 @@ extension AppShellViewModel {
     public var rule: String?
   }
 
+  /// A folder whose ignore rules Vapor cannot read, so nothing in it
+  /// syncs.
+  public struct UnreadRulesRow: Equatable, Identifiable {
+    public var id: String { path }
+    /// The ignore file, or the folder when it could not be listed.
+    public var path: String
+    public var isUnlisted: Bool
+    /// The two paths under the local folder. The local folder itself is
+    /// a whole path.
+    public var shownPath: String
+    public var shownFolder: String
+    /// What stopped the read.
+    public var error: String
+  }
+
   public enum IgnoredContent: Equatable {
     case reading
     case unreadable(reason: String)
     case paths(
-      [IgnoredRow], isCut: Bool, daemonAnswered: Bool, notListed: UInt64)
+      [IgnoredRow], unread: [UnreadRulesRow], isCut: Bool, daemonAnswered: Bool,
+      notListed: UInt64)
   }
 
   nonisolated static let diagnosticsQueue = DispatchQueue(
@@ -125,7 +170,7 @@ extension AppShellViewModel {
 
   // MARK: - What the pane shows
 
-  private var selectedStatusRow: ProfileStatusSnapshot? {
+  var selectedStatusRow: ProfileStatusSnapshot? {
     selectedProfile.flatMap { profile in
       diagnostics.status?.profiles.first { $0.id == profile.id }
     }
@@ -158,9 +203,41 @@ extension AppShellViewModel {
     if list.files.isEmpty, list.unread.isEmpty, list.blocked + list.failed == 0 {
       return .none
     }
+    let held = list.files.filter(\.waitsForItsRules)
     return .files(
-      waiting: list.files.filter { !$0.hasFailed }, stopped: list.files.filter(\.hasFailed),
-      count: list.blocked + list.failed, isCut: list.isTruncated, unread: list.unread)
+      held: held, waiting: list.files.filter { !$0.hasFailed && !$0.waitsForItsRules },
+      stopped: list.files.filter(\.hasFailed),
+      count: held.isEmpty ? list.blocked + list.failed : nil, isCut: list.isTruncated,
+      unread: list.unread)
+  }
+
+  /// What holds the whole selected profile, next to the files that cannot
+  /// sync. `nil` for a profile that syncs.
+  public var profileHold: ProfileHold? {
+    guard let status = diagnostics.status else {
+      return .unknown
+    }
+    guard let row = selectedStatusRow else {
+      // The status says why a profile that is on does not run, unless what
+      // it says is of another profile.
+      let isOfAnother = status.profiles.contains { $0.runState == status.runState }
+      return .doesNotSync(
+        reason: selectedProfile?.isEnabled == true && !isOfAnother ? status.runReason : nil)
+    }
+    switch row.runState {
+    case VaporConstants.RunState.error:
+      return .problem(
+        reason: row.runReason ?? localized(SyncSurfaceState.error.detailLocalizationKey))
+    case VaporConstants.RunState.running where row.cloudIsUnreachable == true:
+      return .cloudIsAway(reason: row.runReason ?? "")
+    case VaporConstants.RunState.running
+    where row.throttle?.state == VaporConstants.ThrottleState.suspended:
+      return .doesNotSync(reason: row.throttle?.reason)
+    case VaporConstants.RunState.running:
+      return row.cloudIsUnreachable == nil || row.unreadRules == nil ? .unknown : nil
+    default:
+      return .doesNotSync(reason: row.runReason)
+    }
   }
 
   /// The work of the selected profile. A file that cannot sync is in its
@@ -201,6 +278,16 @@ extension AppShellViewModel {
     selectedStatusRow?.ignoredPaths
   }
 
+  /// Whether Vapor cannot read some ignore rules of the selected profile:
+  /// the daemon knows it, and when it does not say it, the last walk does.
+  var hasUnreadRules: Bool {
+    if let folders = selectedStatusRow?.unreadRules {
+      return folders > 0
+    }
+    return diagnostics.ignored.profileId == selectedProfile?.id
+      && diagnostics.ignored.value?.unreadRules.isEmpty == false
+  }
+
   public var ignoredContent: IgnoredContent {
     let answer = diagnostics.ignored
     guard answer.profileId == selectedProfile?.id else {
@@ -218,6 +305,12 @@ extension AppShellViewModel {
         IgnoredRow(
           path: $0.path, shownPath: Self.shown($0.path, under: root), isFolder: $0.isFolder,
           rule: $0.rule)
+      },
+      unread: list.unreadRules.map {
+        let folder = $0.isFolder ? $0.path : ($0.path as NSString).deletingLastPathComponent
+        return UnreadRulesRow(
+          path: $0.path, isUnlisted: $0.isFolder, shownPath: Self.shown($0.path, under: root),
+          shownFolder: Self.shown(folder, under: root), error: $0.error)
       },
       isCut: list.isTruncated, daemonAnswered: list.daemonAnswered,
       notListed: list.otherVolumeFoldersNotListed)
@@ -254,6 +347,11 @@ extension AppShellViewModel {
     if isOnScreen {
       readDiagnostics()
     } else {
+      // The list that the pane holds can be older than what the walk was
+      // for, so the pane that comes back starts it again.
+      if diagnostics.ignored.isReading {
+        diagnostics.ignoredWalkIsDue = true
+      }
       endIgnoredWalk()
     }
   }
@@ -407,6 +505,23 @@ extension AppShellViewModel {
     if selectedProfile?.id != profile {
       readCannotSync()
     }
+    // A wait for ignore rules that began or ended is in this answer.
+    readIgnored(again: false)
+  }
+
+  /// What waits now for ignore rules of the selected profile. The top of
+  /// the local folder is in the number of the status only: the whole
+  /// profile waits for it, and no item does. While the daemon does not
+  /// give the number, the last one stays.
+  private var ruleWaits: RuleWaits {
+    let profile = selectedProfile?.id
+    let answer = diagnostics.cannotSync
+    let files = answer.profileId == profile ? answer.value?.files ?? [] : []
+    let last =
+      diagnostics.ignored.profileId == profile ? diagnostics.ruleWaitsAtRead.folders : 0
+    return RuleWaits(
+      folders: selectedStatusRow?.unreadRules ?? last,
+      reasons: Set(files.filter(\.waitsForItsRules).map(\.reason)))
   }
 
   private func readIgnored(again: Bool) {
@@ -414,13 +529,21 @@ extension AppShellViewModel {
     else {
       return
     }
+    // The files that cannot sync say what waits for its rules. Their
+    // answer calls this again, so one change starts one walk.
+    guard again || !diagnostics.cannotSync.isReading else {
+      return
+    }
     let count = ignoredCount
     let held = diagnostics.ignored
+    let waits = ruleWaits
     // A walk that failed is not tried again at each read of the daemon:
-    // the next one waits for Refresh, another profile, or a new count.
-    // A daemon that does not answer gives no count, which is no new one.
+    // the next one waits for Refresh, another profile, a new count, or
+    // a wait for ignore rules that begins or ends. A daemon that does
+    // not answer gives neither, which is nothing new.
     let isCurrent =
       held.profileId == profile && (count == nil || diagnostics.ignoredCountAtRead == count)
+      && diagnostics.ruleWaitsAtRead == waits
       && (held.value != nil || held.isReading || held.failure != nil)
     // An open of the pane while a walk of this profile runs starts no
     // second one.
@@ -436,11 +559,13 @@ extension AppShellViewModel {
     ignoredWalk = walk
     diagnostics.ignored.isReading = true
     diagnostics.ignored.failure = nil
-    if held.profileId != profile {
+    // A list from before a change of the waits says what is false now.
+    if held.profileId != profile || diagnostics.ruleWaitsAtRead != waits {
       diagnostics.ignored.value = nil
     }
     diagnostics.ignored.profileId = profile
     diagnostics.ignoredCountAtRead = count
+    diagnostics.ruleWaitsAtRead = waits
     let manager = daemonLifecycleManager
     Self.ignoredQueue.async { [weak self] in
       guard !walk.isCancelled else {

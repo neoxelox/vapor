@@ -168,7 +168,9 @@ enum Command {
     /// Vapor tries again later, those that wait until Vapor can read the
     /// ignore rules of their folder, and those that failed and that Vapor
     /// stopped trying. A change of the file, or `vapor reconcile`, starts
-    /// a new try. Works with or without a running daemon.
+    /// a new try. Names each profile whose sync waits as a whole too.
+    /// Works with or without a running daemon; such a profile shows only
+    /// while the daemon runs.
     Blocked {
         /// Only this profile (default: every enabled profile).
         #[arg(long, value_name = "ID")]
@@ -1041,14 +1043,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             }
             // The daemon sees the disks inside a cloud folder; with no
             // answer the list says that it leaves them out.
-            let daemon = match ipc_cmd::status() {
-                Ok(status) => Some(status),
-                Err(ipc_cmd::IpcCliError::DaemonNotRunning) => None,
-                Err(error) => {
-                    eprintln!("vapor: warning: {error}");
-                    None
-                }
-            };
+            let daemon = status_if_it_answers();
             let report = ignored::list_ignored(
                 &loaded.config,
                 profile.as_deref(),
@@ -1074,8 +1069,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             if let Some(issue) = loaded.load_issue {
                 eprintln!("vapor: warning: {issue}");
             }
-            let report =
-                blocked::list_blocked(&loaded.config, profile.as_deref(), blocked::LIST_LIMIT)?;
+            let daemon = status_if_it_answers();
+            let report = blocked::list_blocked(
+                &loaded.config,
+                profile.as_deref(),
+                blocked::LIST_LIMIT,
+                daemon.as_ref(),
+            )?;
             if json {
                 println!(
                     "{}",
@@ -1085,6 +1085,18 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 println!("{}", blocked::render(&report));
             }
             Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// The status, for a command that lists what it can with no daemon too.
+fn status_if_it_answers() -> Option<vapor_ipc::StatusResponse> {
+    match ipc_cmd::status() {
+        Ok(status) => Some(status),
+        Err(ipc_cmd::IpcCliError::DaemonNotRunning) => None,
+        Err(error) => {
+            eprintln!("vapor: warning: {error}");
+            None
         }
     }
 }

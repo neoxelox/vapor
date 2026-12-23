@@ -703,7 +703,8 @@ fn cloud_move_out_of_a_folder_with_unread_rules(ctx: &mut Ctx) -> Result<(), Fai
     nothing_leaked("while the rules cannot be read")?;
 
     crate::scenarios::sync::set_mode(&rules, 0o644)?;
-    ctx.wait_until(FROM_THE_CLOUD, "nothing that cannot sync", || {
+    let budget = crate::scenarios::modes::RULES_READ_TIMEOUT;
+    ctx.wait_until(budget, "nothing that cannot sync", || {
         ctx.cli()
             .json(&["status", "--json"])
             .is_ok_and(|status| status["blocked"] == 0)

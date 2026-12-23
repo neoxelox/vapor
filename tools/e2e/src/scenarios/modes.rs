@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use vapor_shared::constants::engine::IGNORE_RULES_RETRY_SECONDS;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::cli::Cli;
@@ -3869,6 +3870,11 @@ fn case_collision(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// How long the daemon gets to find that it can read an ignore file
+/// again: when no event comes, it looks once a minute.
+pub(crate) const RULES_READ_TIMEOUT: Duration =
+    Duration::from_secs(IGNORE_RULES_RETRY_SECONDS + 30);
+
 /// The line that the daemon writes when it cannot read an ignore file.
 pub(crate) const RULES_NOT_KNOWN: &str = "The ignore rules of a folder are not known";
 
@@ -3910,6 +3916,7 @@ pub(crate) fn wait_for_the_held_folder(
             ctx.cli().json(&["status", "--json"]).is_ok_and(|status| {
                 status["blockedFiles"].as_array().is_some_and(|rows| {
                     status["blocked"] == rows.len()
+                        && status["profiles"][0]["unreadRules"] == 1
                         && rows.iter().all(waits_for_the_file)
                         && rows
                             .iter()
@@ -3980,7 +3987,7 @@ fn unread_ignore_file_holds_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     stays_here("nothing of the folder goes to the cloud after a restart")?;
 
     crate::scenarios::sync::set_mode(&rules, 0o644)?;
-    ctx.wait_exists(&project_there.join("new.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&project_there.join("new.txt"), RULES_READ_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(
         secret_is_untouched() && !project_there.join("secret.env").exists(),
@@ -3991,9 +3998,10 @@ fn unread_ignore_file_holds_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         ignored.get("unreadRules").is_none(),
         "vapor ignored must name no ignore file when each one can be read: {ignored}"
     );
+    let status = ctx.cli().json(&["status", "--json"])?;
     ensure!(
-        ctx.cli().json(&["status", "--json"])?["blocked"] == 0,
-        "nothing waits when the rules can be read"
+        status["blocked"] == 0 && status["profiles"][0]["unreadRules"] == 0,
+        "nothing waits when the rules can be read: {status}"
     );
     Ok(())
 }
@@ -4064,7 +4072,7 @@ fn mirror_keeps_what_unread_rules_may_hide(ctx: &mut Ctx) -> Result<(), Failure>
     ctx.wait_same_content(
         &project_there.join("notes.txt"),
         &project.join("notes.txt"),
-        CONVERGE_TIMEOUT,
+        RULES_READ_TIMEOUT,
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(

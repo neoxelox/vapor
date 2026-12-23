@@ -78,8 +78,16 @@ func whatWasNotifiedOutlivesTheAppAndAnOlderFileKeepsItsProfile() throws {
   memory.notifications.questions = ["work": ["3/1700000000000"]]
   memory.notifications.signIns = ["home"]
   memory.notifications.blockedFiles = ["home": 2]
+  memory.notifications.uncountedFiles = ["home"]
   memory.notifications.banners = ["question/work": Date(timeIntervalSince1970: 1_800_000_000)]
   fixture.store.save(memory)
 
+  #expect(fixture.store.load() == memory)
+
+  // A file of a build that did not know that a count can be missing.
+  memory.notifications.uncountedFiles = nil
+  fixture.store.save(memory)
+  let text = try String(contentsOf: fixture.fileURL, encoding: .utf8)
+  #expect(!text.contains("uncountedFiles"))
   #expect(fixture.store.load() == memory)
 }

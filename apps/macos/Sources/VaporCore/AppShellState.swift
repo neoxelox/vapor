@@ -305,10 +305,11 @@ public struct AppShellState: Equatable, Codable, Sendable {
   }
 
   /// How many files the state of the install is about, while that state
-  /// is that some cannot sync.
-  public var blockedFiles: UInt64 {
-    profilesDiffer
-      ? worstProfile?.blockedFiles ?? 0 : profiles.reduce(0) { $0 + $1.blockedFiles }
+  /// is that some cannot sync. `nil` when that is not known of a
+  /// profile.
+  public var blockedFiles: UInt64? {
+    let counts = (profilesDiffer ? worstProfile.map { [$0] } ?? [] : profiles).map(\.blockedFiles)
+    return counts.contains(nil) ? nil : counts.compactMap { $0 }.reduce(0, +)
   }
 
   /// There is a daemon to ask and a profile to sync.

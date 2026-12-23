@@ -11,6 +11,8 @@ public struct NotificationMemory: Equatable, Codable, Sendable {
   public var crashLoopPause = false
   /// How many files of each profile could not sync at the last read.
   public var blockedFiles: [String: UInt64] = [:]
+  /// The profiles of which that number was no count of files.
+  public var uncountedFiles: Set<String>?
   /// When each entry of Notification Center last came with a banner, by
   /// `UserNotice.identifier`.
   public var banners: [String: Date] = [:]
@@ -130,11 +132,24 @@ public enum NotificationPlanner {
       for row in status.profiles where row.blocked > 0 {
         blocked[row.id] = row.blocked
       }
+      let hadNoCount = memory.uncountedFiles ?? []
+      var haveNoCount = hadNoCount.filter(keeps)
+      for row in status.profiles where row.blocked > 0 {
+        // While the daemon does not know it, what was told stays.
+        let wasCounted = memory.blockedFiles[row.id] != nil && !hadNoCount.contains(row.id)
+        if row.unreadRules.map({ $0 == 0 }) ?? wasCounted {
+          haveNoCount.remove(row.id)
+        } else {
+          haveNoCount.insert(row.id)
+        }
+      }
+      next.uncountedFiles = haveNoCount.isEmpty ? nil : haveNoCount
       for (profile, count) in blocked.sorted(by: { $0.key < $1.key }) {
         let before = memory.blockedFiles[profile] ?? 0
+        let countEnds = hadNoCount.contains(profile) != haveNoCount.contains(profile)
         if before == 0 {
           new.append(Group(kind: .blockedFiles, profileId: profile))
-        } else if count != before {
+        } else if count != before || countEnds {
           changed.append(Group(kind: .blockedFiles, profileId: profile))
         }
       }
@@ -292,8 +307,11 @@ public enum NotificationPlanner {
           copy.text("sign_in_required_detail"))
       case .blockedFiles:
         guard let row else { return nil }
-        return make(
-          group, counted(Int(row.blocked), "notification_blocked_title"), blockedBody(of: row))
+        let title =
+          now.uncountedFiles?.contains(row.id) == true
+          ? copy.text("notification_blocked_title_uncounted")
+          : counted(Int(row.blocked), "notification_blocked_title")
+        return make(group, title, blockedBody(of: row))
       case .question:
         return questionNotice(group)
       case .several:
@@ -349,6 +367,7 @@ public enum NotificationPlanner {
       var questions = 0
       var signIns = 0
       var blocked: UInt64 = 0
+      var blockedIsCounted = true
       for group in groups {
         let profile = group.profileId ?? ""
         switch group.kind {
@@ -358,6 +377,9 @@ public enum NotificationPlanner {
           signIns += 1
         case .blockedFiles:
           blocked += now.blockedFiles[profile] ?? 0
+          if now.uncountedFiles?.contains(profile) == true {
+            blockedIsCounted = false
+          }
         case .crashLoopPause, .several:
           break
         }
@@ -370,7 +392,10 @@ public enum NotificationPlanner {
         parts.append(counted(signIns, "notification_part_sign_ins"))
       }
       if blocked > 0 {
-        parts.append(counted(Int(blocked), "notification_part_blocked"))
+        parts.append(
+          blockedIsCounted
+            ? counted(Int(blocked), "notification_part_blocked")
+            : copy.text("notification_part_blocked_uncounted"))
       }
       let formatter = ListFormatter()
       formatter.locale = Locale(identifier: copy.effectiveLanguageCode)

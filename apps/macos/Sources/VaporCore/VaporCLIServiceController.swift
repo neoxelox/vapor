@@ -466,6 +466,11 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           path: $0.path, isFolder: $0.kind == VaporConstants.NotSyncing.folderKind,
           rule: $0.cause == VaporConstants.NotSyncing.causeRule ? $0.rule : nil)
       },
+      unreadRules: (response.unreadRules ?? []).map {
+        UnreadRules(
+          path: $0.path, isFolder: $0.kind == VaporConstants.NotSyncing.folderKind,
+          error: $0.error)
+      },
       isTruncated: response.truncated, daemonAnswered: response.daemonAnswered,
       otherVolumeFoldersNotListed: (response.otherVolumeNotListed ?? []).reduce(0) {
         $0 + ($1.counted > $1.listed ? $1.counted - $1.listed : 0)
@@ -787,10 +792,17 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let listed: UInt64
     }
 
+    struct Unread: Decodable {
+      let path: String
+      let kind: String
+      let error: String
+    }
+
     let entries: [Entry]
     let truncated: Bool
     let daemonAnswered: Bool
     let otherVolumeNotListed: [NotListed]?
+    let unreadRules: [Unread]?
   }
 
   /// Mirrors `core/cli/src/commands/trash.rs::TrashListReport`.
@@ -873,6 +885,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let queued: UInt64?
       let failed: UInt64?
       let blocked: UInt64?
+      let unreadRules: UInt64?
+      let cloudUnreachable: Bool?
       let decisions: UInt64?
       let decisionsRevision: UInt64?
       let signInRequired: Bool?
@@ -962,6 +976,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           queued: profile.queued ?? 0,
           failed: profile.failed ?? 0,
           blocked: profile.blocked ?? 0,
+          unreadRules: profile.unreadRules,
+          cloudIsUnreachable: profile.cloudUnreachable,
           firstBlockedFile: blocked.map { BlockedFile(path: $0.path, reason: $0.reason ?? "") },
           decisions: profile.decisions ?? 0,
           decisionsRevision: profile.decisionsRevision ?? 0,

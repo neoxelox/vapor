@@ -112,7 +112,9 @@ public struct CannotSyncFile: Equatable, Identifiable, Sendable {
   /// Why the last try failed.
   public var reason: String
   public var attempts: UInt32
-  /// When the next try is due, of a file that Vapor tries again.
+  /// When the next try is due, of a file that Vapor tries again. `nil`
+  /// also for one that waits until Vapor can read the ignore rules of
+  /// its folder.
   public var nextAttemptMs: UInt64?
   /// When the file failed, of one that Vapor stopped trying.
   public var failedAtMs: UInt64?
@@ -131,6 +133,13 @@ public struct CannotSyncFile: Equatable, Identifiable, Sendable {
     self.nextAttemptMs = nextAttemptMs
     self.failedAtMs = failedAtMs
   }
+
+  /// A scan is of a folder. Every other action is of a file.
+  public var isFolder: Bool { action == VaporConstants.Work.Action.reconcile.rawValue }
+
+  /// A folder, or a file with work in it, that waits until Vapor can
+  /// read the ignore rules of the folder. No later try ends that.
+  public var waitsForItsRules: Bool { !hasFailed && nextAttemptMs == nil }
 }
 
 /// The answer of `vapor blocked --json`.
@@ -173,9 +182,27 @@ public struct IgnoredPath: Equatable, Identifiable, Sendable {
   }
 }
 
+/// Ignore rules that Vapor could not read, from `vapor ignored --json`.
+/// Nothing in their folder syncs until it can.
+public struct UnreadRules: Equatable, Sendable {
+  /// The ignore file, or the folder that could not be listed for one.
+  public var path: String
+  public var isFolder: Bool
+  /// What stopped the read, as the CLI says it.
+  public var error: String
+
+  public init(path: String, isFolder: Bool, error: String) {
+    self.path = path
+    self.isFolder = isFolder
+    self.error = error
+  }
+}
+
 /// The answer of `vapor ignored --profile <id> --json`.
 public struct IgnoredList: Equatable, Sendable {
   public var paths: [IgnoredPath]
+  /// What the list leaves out, because Vapor does not know the rules.
+  public var unreadRules: [UnreadRules]
   /// The list stopped at its limit.
   public var isTruncated: Bool
   /// With no daemon, the folders on another disk inside a cloud folder
@@ -185,10 +212,11 @@ public struct IgnoredList: Equatable, Sendable {
   public var otherVolumeFoldersNotListed: UInt64
 
   public init(
-    paths: [IgnoredPath] = [], isTruncated: Bool = false, daemonAnswered: Bool = true,
-    otherVolumeFoldersNotListed: UInt64 = 0
+    paths: [IgnoredPath] = [], unreadRules: [UnreadRules] = [], isTruncated: Bool = false,
+    daemonAnswered: Bool = true, otherVolumeFoldersNotListed: UInt64 = 0
   ) {
     self.paths = paths
+    self.unreadRules = unreadRules
     self.isTruncated = isTruncated
     self.daemonAnswered = daemonAnswered
     self.otherVolumeFoldersNotListed = otherVolumeFoldersNotListed

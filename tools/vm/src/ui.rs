@@ -529,6 +529,21 @@ pub fn notification_action(guest: &Guest, desc: &str, action: &str) -> Result<bo
     }
 }
 
+/// The title of the alert in which macOS tells that a program can run in
+/// the background.
+const BACKGROUND_ACTIVITY: &str = "App Background Activity";
+
+/// Closes each such alert in `shown`, and no banner of Vapor. Best
+/// effort: the caller looks again.
+pub fn close_background_activity(guest: &Guest, shown: &[Notification]) {
+    for _ in shown
+        .iter()
+        .filter(|notification| notification.title == BACKGROUND_ACTIVITY)
+    {
+        let _ = notification_action(guest, BACKGROUND_ACTIVITY, "Close");
+    }
+}
+
 /// Closes the notifications of macOS, so that they do not cover the
 /// app in a screenshot. Best effort: a guest with none is fine.
 pub fn close_notifications(guest: &Guest) {

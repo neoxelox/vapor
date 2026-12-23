@@ -1373,6 +1373,21 @@ impl DurableStateDb {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    /// The folders that wait until their ignore rules can be read: each
+    /// has one walk in the queue with that reason.
+    pub fn folders_waiting_for_rules(&self) -> Result<usize, StateDbError> {
+        let count: i64 = self.connection.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM queue_intents
+                 WHERE state = '{STATE_PENDING}' AND kind = ? AND {}",
+                waits_for_unknown_rules()
+            ),
+            params![intent_kind_label(PendingIntentKind::ReconcileSubtree)],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     /// The first `limit` blocked intents, oldest first.
     pub fn blocked_intents(&self, limit: usize) -> Result<Vec<DurableIntentRecord>, StateDbError> {
         let mut statement = self.connection.prepare(&format!(

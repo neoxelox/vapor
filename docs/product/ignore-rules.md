@@ -158,7 +158,10 @@ side. The other folders sync.
 
 - `vapor status`, `vapor blocked`, and Diagnostics in the Mac app name
   the ignore file and say why Vapor cannot read it. `vapor ignored` names
-  it too, because its list is not complete then.
+  it too, because its list is not complete then, and so does the list of
+  ignored paths in Diagnostics, with what helps. Nobody knows how many
+  files wait, so the Mac app says "Some files cannot sync", with no
+  count.
 - To end the wait, let Vapor read the file, or remove the file. Vapor
   finds it within a minute, and at once on `vapor reconcile` or Sync
   Now. What changed in the folder syncs then, by the rules.

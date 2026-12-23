@@ -381,8 +381,14 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
         "run": {"state": "error", "reason": "local root /v is missing"},
         "throttle": {"state": "idle"},
         "blockedFiles": [
-          {"profileId": "work", "path": "/w/a.md", "reason": "permission denied", "attempts": 4},
-          {"profileId": "work", "path": "/w/b.md", "reason": "the file is too large"}
+          {"profileId": "work", "path": "/w/a.md", "reason": "permission denied", "attempts": 4,
+           "nextAttemptMs": 1700000060000},
+          {"profileId": "work", "path": "/w/b.md", "reason": "the file is too large",
+           "attempts": 1, "nextAttemptMs": 1700000060000},
+          {"profileId": "held", "path": "/h/a.md", "reason": "permission denied", "attempts": 4,
+           "nextAttemptMs": 1700000060000},
+          {"profileId": "held", "path": "/h/private", "action": "reconcile", "attempts": 0,
+           "reason": "cannot read the ignore file /h/private/.gitignore: permission denied"}
         ],
         "profiles": [
           {"id": "home", "name": "Home", "provider": "filesystem", "syncMode": "two-way",
@@ -391,7 +397,10 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
            "queued": 3, "failed": 1, "blocked": 0, "decisions": 2,
            "decisionsRevision": 1795364849500, "suspended": false},
           {"id": "work", "name": "Work", "provider": "gdrive",
-           "run": {"state": "running", "reason": ""}, "blocked": 2, "signInRequired": true}
+           "run": {"state": "running", "reason": ""}, "blocked": 2, "signInRequired": true},
+          {"id": "held", "name": "Held", "provider": "gdrive",
+           "run": {"state": "running", "reason": ""}, "blocked": 2, "unreadRules": 1,
+           "cloudUnreachable": true}
         ]
       }
       """)
@@ -409,6 +418,10 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
         id: "work", name: "Work", provider: "gdrive", runState: "running", blocked: 2,
         firstBlockedFile: BlockedFile(path: "/w/a.md", reason: "permission denied"),
         signInRequired: true),
+      ProfileStatusSnapshot(
+        id: "held", name: "Held", provider: "gdrive", runState: "running", blocked: 2,
+        unreadRules: 1, cloudIsUnreachable: true,
+        firstBlockedFile: BlockedFile(path: "/h/a.md", reason: "permission denied")),
     ])
 }
 
@@ -1189,7 +1202,7 @@ func filesThatCannotSyncDecodeTheBlockedAndTheFailedRows() throws {
 }
 
 @Test
-func ignoredPathsDecodeTheRuleAndTheFoldersOnAnotherDisk() throws {
+func ignoredPathsDecodeTheRuleTheFoldersOnAnotherDiskAndTheUnreadRules() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: """
       {
@@ -1203,7 +1216,13 @@ func ignoredPathsDecodeTheRuleAndTheFoldersOnAnotherDisk() throws {
         ],
         "truncated": false,
         "daemonAnswered": false,
-        "otherVolumeNotListed": [{"profileId": "home", "counted": 5, "listed": 2}]
+        "otherVolumeNotListed": [{"profileId": "home", "counted": 5, "listed": 2}],
+        "unreadRules": [
+          {"profileId": "home", "path": "/Users/test/Sync/private/.gitignore", "kind": "file",
+           "error": "permission denied", "reason": "cannot read the ignore file"},
+          {"profileId": "home", "path": "/Users/test/Sync/closed", "kind": "folder",
+           "error": "permission denied", "reason": "cannot list the folder"}
+        ]
       }
       """)
 
@@ -1220,6 +1239,12 @@ func ignoredPathsDecodeTheRuleAndTheFoldersOnAnotherDisk() throws {
           IgnoredPath(path: "/Users/test/Sync/node_modules", isFolder: true, rule: "node_modules/"),
           IgnoredPath(path: "/Users/test/Sync/a.log", isFolder: false, rule: "*.log"),
           IgnoredPath(path: "/Users/test/Sync/Disk", isFolder: true, rule: nil),
+        ],
+        unreadRules: [
+          UnreadRules(
+            path: "/Users/test/Sync/private/.gitignore", isFolder: false,
+            error: "permission denied"),
+          UnreadRules(path: "/Users/test/Sync/closed", isFolder: true, error: "permission denied"),
         ],
         isTruncated: false, daemonAnswered: false, otherVolumeFoldersNotListed: 3))
 }

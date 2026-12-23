@@ -116,8 +116,12 @@ extension AppShellViewModel {
 
   /// What was tried, and what comes next: "Upload. Tried 7 times. Next
   /// try in 4 minutes." or "Upload. Tried 5 times. Failed on 13 Dec
-  /// 2026 at 21:05."
-  public func triesText(of file: CannotSyncFile, now: Date = Date()) -> String {
+  /// 2026 at 21:05." What waits for its rules has no try. While the
+  /// profile runs, which gives it a pace, Vapor looks at the rules again.
+  public func triesText(of file: CannotSyncFile, now: Date = Date()) -> String? {
+    guard !file.waitsForItsRules else {
+      return selectedStatusRow?.throttle == nil ? nil : localized("diagnostics_waits_for_rules")
+    }
     var sentences = [localized("diagnostics_action_sentence_format", actionLabel(file.action))]
     switch file.attempts {
     case 0: break
@@ -147,21 +151,59 @@ extension AppShellViewModel {
     return sentences.joined(separator: " ")
   }
 
-  /// "3 files cannot sync."
-  public func cannotSyncCountText(_ count: UInt64) -> String {
-    count == 1
-      ? localized("diagnostics_cannot_sync_count_one")
-      : localized("diagnostics_cannot_sync_count_format", Int64(count))
+  /// "3 files cannot sync." `nil` is a count that nobody knows.
+  public func cannotSyncCountText(_ count: UInt64?) -> String {
+    switch count {
+    case nil: localized("diagnostics_cannot_sync_count_uncounted")
+    case 1: localized("diagnostics_cannot_sync_count_one")
+    case let count?: localized("diagnostics_cannot_sync_count_format", Int64(count))
+    }
+  }
+
+  /// Why the whole profile does not sync, or not in full.
+  public func holdText(_ hold: ProfileHold) -> String {
+    switch hold {
+    case .unknown: localized("diagnostics_cannot_sync_hold_unknown")
+    case .problem(let reason): localized("diagnostics_cannot_sync_profile_problem_format", reason)
+    case .cloudIsAway(let reason): localized("diagnostics_cannot_sync_cloud_away_format", reason)
+    case .doesNotSync(let reason?) where !reason.isEmpty:
+      localized("diagnostics_cannot_sync_profile_waits_format", reason)
+    case .doesNotSync: localized("diagnostics_cannot_sync_profile_waits")
+    }
+  }
+
+  /// What the pane says when no file is on the list of those that cannot
+  /// sync. Only a profile that syncs has files that can all sync.
+  public var noFileText: String {
+    localized(
+      profileHold == nil
+        ? "diagnostics_cannot_sync_none" : "diagnostics_cannot_sync_no_single_file")
+  }
+
+  /// What the work list says when it is empty. What cannot sync waits
+  /// too, and it is in its own list.
+  public var noWorkText: String {
+    if case .files = cannotSyncContent {
+      return localized("diagnostics_work_none_other")
+    }
+    return localized("diagnostics_work_none")
   }
 
   /// What the last whole-scope scan left out.
   public var ignoredCountText: String {
     switch ignoredCount {
     case nil: localized("diagnostics_ignored_count_unknown")
+    case 0 where hasUnreadRules: localized("diagnostics_ignored_count_unread")
     case 0: localized("diagnostics_ignored_count_none")
     case 1: localized("diagnostics_ignored_count_one")
     case let count?: localized("diagnostics_ignored_count_format", Int64(count))
     }
+  }
+
+  /// Why nothing in the folder of `row` syncs, and what helps.
+  public func unreadRulesText(_ row: UnreadRulesRow) -> String {
+    localized(
+      row.isUnlisted ? "diagnostics_ignored_unlisted_folder" : "diagnostics_ignored_unread_file")
   }
 
   /// The cause of a path that does not sync.

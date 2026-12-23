@@ -935,6 +935,8 @@ mod tests {
             decisions: 2,
             decisions_revision: 1_795_364_849_500,
             sign_in_required: true,
+            unread_rules: Some(3),
+            cloud_unreachable: Some(true),
             ..vapor_ipc::ProfileStatus::default()
         };
         assert_eq!(
@@ -965,6 +967,8 @@ mod tests {
   "signInRequired": true,
   "localRootUnknown": false,
   "localRootFull": false,
+  "unreadRules": 3,
+  "cloudUnreachable": true,
   "waitingForWriter": {
     "local": 0,
     "cloud": 0

@@ -74,6 +74,12 @@ pub struct UnreadRules {
     pub profile_id: String,
     /// The ignore file, or the folder.
     pub path: PathBuf,
+    /// What `path` is: `file` for an ignore file, `folder` for a folder
+    /// that could not be listed.
+    pub kind: &'static str,
+    /// What stopped the read, with no path: `permission denied`.
+    pub error: String,
+    /// The whole sentence: what, why, and what ends the wait.
     pub reason: String,
 }
 
@@ -82,6 +88,12 @@ impl UnreadRules {
         Self {
             profile_id: profile_id.to_string(),
             path: unknown.path().to_path_buf(),
+            kind: if unknown.ignore_file.is_some() {
+                "file"
+            } else {
+                "folder"
+            },
+            error: unknown.cause.clone(),
             reason: unknown.reason(),
         }
     }
@@ -578,7 +590,12 @@ mod tests {
         let report = list_ignored(&config(&root), None, LIST_LIMIT, None).expect("list");
         assert_eq!(listed(&report, &root).len(), 1, "{report:?}");
         assert_eq!(report.unread_rules.len(), 1);
-        assert_eq!(report.unread_rules[0].path, rules);
+        let unread = &report.unread_rules[0];
+        assert_eq!(unread.path, rules);
+        assert_eq!(
+            (unread.kind, unread.error.as_str()),
+            ("file", "it is a link to nothing")
+        );
         let text = render(&report);
         assert!(
             text.contains(&format!(
@@ -619,12 +636,12 @@ mod tests {
             return;
         }
         for report in reports {
-            let named: Vec<&Path> = report
+            let named: Vec<(&Path, &str, &str)> = report
                 .unread_rules
                 .iter()
-                .map(|unread| unread.path.as_path())
+                .map(|unread| (unread.path.as_path(), unread.kind, unread.error.as_str()))
                 .collect();
-            assert_eq!(named, [locked.as_path()]);
+            assert_eq!(named, [(locked.as_path(), "folder", "permission denied")]);
             let text = render(&report);
             assert!(
                 text.starts_with(&format!(
@@ -664,6 +681,8 @@ mod tests {
             unread_rules: vec![UnreadRules {
                 profile_id: "default".to_string(),
                 path: PathBuf::from("/r/app/.gitignore"),
+                kind: "file",
+                error: "permission denied".to_string(),
                 reason: "cannot read it".to_string(),
             }],
         };
@@ -674,7 +693,8 @@ mod tests {
                 r#"{"profileId":"default","path":"/r/disk","kind":"folder","cause":"other-volume"}],"#,
                 r#""truncated":false,"daemonAnswered":true,"#,
                 r#""otherVolumeNotListed":[{"profileId":"default","counted":12,"listed":10}],"#,
-                r#""unreadRules":[{"profileId":"default","path":"/r/app/.gitignore","reason":"cannot read it"}]}"#
+                r#""unreadRules":[{"profileId":"default","path":"/r/app/.gitignore","kind":"file","#,
+                r#""error":"permission denied","reason":"cannot read it"}]}"#
             )
         );
     }

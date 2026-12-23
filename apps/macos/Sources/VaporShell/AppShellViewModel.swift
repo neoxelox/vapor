@@ -267,14 +267,14 @@ public final class AppShellViewModel: ObservableObject {
     profile.reason ?? localized(profile.syncState.detailLocalizationKey)
   }
 
-  private func label(of syncState: SyncSurfaceState, blockedFiles: UInt64) -> String {
-    switch syncState {
-    case .filesCannotSync where blockedFiles == 1:
-      return localized("sync_state_files_cannot_sync_label_one")
-    case .filesCannotSync:
-      return localized(syncState.labelLocalizationKey, Int64(blockedFiles))
-    default:
+  private func label(of syncState: SyncSurfaceState, blockedFiles: UInt64?) -> String {
+    guard syncState == .filesCannotSync else {
       return localized(syncState.labelLocalizationKey)
+    }
+    return switch blockedFiles {
+    case nil: localized("sync_state_files_cannot_sync_label_uncounted")
+    case 1: localized("sync_state_files_cannot_sync_label_one")
+    case let count?: localized(syncState.labelLocalizationKey, Int64(count))
     }
   }
 

@@ -224,6 +224,10 @@ public enum AccessibilityID {
     // The files that cannot sync.
     public static let cannotSyncCount = "diagnostics.cannot-sync-count"
     public static let cannotSyncNone = "diagnostics.cannot-sync-none"
+    /// Why the whole profile does not sync, or not in full.
+    public static let cannotSyncProfileHold = "diagnostics.cannot-sync-profile-hold"
+    /// The title of what waits until Vapor can read its ignore rules.
+    public static let cannotSyncHeld = "diagnostics.cannot-sync-held"
     public static let cannotSyncReading = "diagnostics.cannot-sync-reading"
     public static let cannotSyncUnreadable = "diagnostics.cannot-sync-unreadable"
     public static let cannotSyncCut = "diagnostics.cannot-sync-cut"
@@ -290,6 +294,18 @@ public enum AccessibilityID {
     }
     public static func ignoredCause(_ shownPath: String) -> String {
       "diagnostics.ignored-cause.\(shownPath)"
+    }
+    /// An ignore file that cannot be read, or a folder that cannot be
+    /// listed, by its path under the local folder. One folder can hold two
+    /// such files.
+    public static func unreadRules(_ shownPath: String) -> String {
+      "diagnostics.unread-rules.\(shownPath)"
+    }
+    public static func unreadRulesHelp(_ shownPath: String) -> String {
+      "diagnostics.unread-rules-help.\(shownPath)"
+    }
+    public static func unreadRulesCause(_ shownPath: String) -> String {
+      "diagnostics.unread-rules-cause.\(shownPath)"
     }
   }
 

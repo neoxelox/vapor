@@ -34,7 +34,7 @@ struct WorkSection: View {
           // in their own section: then more work waits, and the note of
           // the cut says so.
           DiagnosticsNote(
-            text: viewModel.localized("diagnostics_work_none"),
+            text: viewModel.noWorkText,
             identifier: AccessibilityID.Diagnostics.workNone)
         }
         if isCut {

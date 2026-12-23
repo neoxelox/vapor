@@ -227,8 +227,11 @@ the reason in `problems`.
 
 `ignored` lists what does not sync on this device. `unreadRules` is
 there when Vapor could not read an ignore file or list a folder: each
-entry has `profileId`, `path`, and `reason`, and the list then leaves out
-what those rules hide.
+entry has `profileId`, `path`, `kind`, `error`, and `reason`, and the
+list then leaves out what those rules hide. `kind` says what `path` is:
+`file` for an ignore file, `folder` for a folder that could not be
+listed. `error` is what stopped the read, and `reason` is the whole
+sentence with what ends the wait.
 
 `blocked` lists each file that cannot sync, from the state database of
 each enabled profile, or of the one that `--profile` names, disabled or
@@ -244,7 +247,17 @@ after, the newest first. The answer has
 the counts `blocked` and `failed`, whatever the list holds,
 `truncated` at 1 000 entries, and `unread`, with `profileId` and
 `reason`, for a state database that could not be read. A profile with
-no state database yet has no row.
+no state database yet has no row. What stops a whole profile is no file,
+so it comes from the status. `held` names each listed profile of which it
+is not true that every file can sync, with `profileId`, `state`, and
+`reason`. `state` is the run state when it is not `running`, `suspended`
+when the device is under too much pressure, or `cloud-unreachable`; it is
+absent for a profile that the daemon does not run. A part of the sync can
+go on, as with a full disk. An entry with no `profileId` is what the
+status says of no single profile: an entry of `vapor.json` that the
+daemon skips, or that no profile runs. `daemonAnswered` is false when
+nobody knows any of this: no daemon runs, it did not read the ignore
+files yet after its start, or it is of an older build.
 
 `timeline` merges two lists by time: the events, and the files that
 synced. `--files` gives the entries of the kind `file` only, and

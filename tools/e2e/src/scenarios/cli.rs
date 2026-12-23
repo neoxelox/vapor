@@ -209,7 +209,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S224",
             name: "blocked-names-each-file-that-cannot-sync",
-            proves: "a file that the daemon cannot read is listed by vapor blocked, as text and as JSON, with its profile, the reason, its tries and the time of the next try, also with the daemon stopped and with --profile; an unknown profile is refused; when the file can be read again a scan syncs it and the list is empty",
+            proves: "a file that the daemon cannot read is listed by vapor blocked, as text and as JSON, with its profile, the reason, its tries and the time of the next try, also with the daemon stopped and with --profile; an unknown profile is refused; when the file can be read again a scan syncs it and the list is empty; while an ignore file at the top that cannot be read holds the whole profile, vapor blocked gives that reason and does not say that every file can sync",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: blocked_names_each_file_that_cannot_sync,
@@ -2547,6 +2547,52 @@ fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure
                 && report["failed"] == 0
         })
     })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // An ignore file at the top holds the whole profile, and no file is
+    // the one that cannot sync.
+    let every_file = "Every file can sync.";
+    // A daemon that is busy can miss one answer.
+    let wait_for_text = |timeout: Duration, what: &str, check: &dyn Fn(&str) -> bool| {
+        let mut last = String::new();
+        wait::wait_until(timeout, what, || {
+            last = cli.ok(&["blocked"]).unwrap_or_default();
+            check(last.trim())
+        })
+        .map_err(|failure| Failure::new(format!("{failure}; the last text: {last}")))
+    };
+    let says_that_every_file_can_sync = |timeout: Duration| {
+        wait_for_text(
+            timeout,
+            "`vapor blocked` to say that every file can sync",
+            &|text| text == every_file,
+        )
+    };
+    says_that_every_file_can_sync(CONVERGE_TIMEOUT)?;
+    let rules = home.local.join(".vaporignore");
+    write_file(&rules, "*.tmp\n")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning(crate::scenarios::modes::RULES_NOT_KNOWN);
+    crate::scenarios::sync::set_mode(&rules, 0o000)?;
+    wait::wait_until(
+        CONVERGE_TIMEOUT,
+        "`vapor blocked` to give the reason that holds the whole profile",
+        || {
+            cli.json(&["blocked", "--json"]).is_ok_and(|report| {
+                report["held"][0]["state"] == constants::run_state::ERROR
+                    && report["held"][0]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains(".vaporignore"))
+            })
+        },
+    )?;
+    wait_for_text(
+        CONVERGE_TIMEOUT,
+        "the text of `vapor blocked` to name the ignore file",
+        &|text| !text.contains(every_file) && text.contains(".vaporignore"),
+    )?;
+    crate::scenarios::sync::set_mode(&rules, 0o644)?;
+    says_that_every_file_can_sync(crate::scenarios::modes::RULES_READ_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }
