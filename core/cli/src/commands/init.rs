@@ -1903,6 +1903,52 @@ mod tests {
         }
     }
 
+    /// A yes on a terminal keeps what tells the folder that the mirror
+    /// copies from, when a file in it syncs. After the profile adopted the
+    /// folder there is nothing to compare, and the yes keeps nothing.
+    #[test]
+    fn a_yes_keeps_the_folder_that_was_there() {
+        for (holds_a_file, adopted, keeps) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let install = Install::fresh();
+            let request = install.flags();
+            let local = std::path::PathBuf::from(request.local.as_deref().expect("a folder"));
+            std::fs::create_dir_all(&local).expect("folder");
+            if holds_a_file {
+                std::fs::write(local.join("mine.txt"), b"mine").expect("file");
+            }
+            let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
+            install
+                .run(&request, Some(&mut answers), &mut Scripted::default())
+                .expect("init");
+            if adopted {
+                install
+                    .state_of_the_first_profile()
+                    .set_state(
+                        constants::state::LOCAL_ROOT_IDENTITY_KEY,
+                        "adopted",
+                        SystemTime::UNIX_EPOCH,
+                    )
+                    .expect("adopted");
+            }
+            install
+                .run(
+                    &InitRequest::default(),
+                    Some(&mut Answers::new(&["yes"])),
+                    &mut Scripted::default(),
+                )
+                .expect("the yes");
+            let kept = install
+                .state_of_the_first_profile()
+                .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)
+                .expect("read");
+            assert_eq!(kept.is_some(), keeps, "{holds_a_file} {adopted}: {kept:?}");
+        }
+    }
+
     /// The daemon found the folder that the mirror copies from empty. The
     /// terminal says so before it takes a yes, also when the daemon looked
     /// while the user read the other question.
@@ -1931,9 +1977,10 @@ mod tests {
             &profile.provider_kind,
             &profile.scope.cloud_root,
         );
-        vapor_daemon::one_way::end_for_an_empty_source(
+        vapor_daemon::one_way::settle_the_source(
             &mut install.state_of_the_first_profile(),
             &fingerprint,
+            &vapor_daemon::mirror_source::SourceLook::default(),
             SystemTime::UNIX_EPOCH,
         )
         .expect("the look of the daemon");

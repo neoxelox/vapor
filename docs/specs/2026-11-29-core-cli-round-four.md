@@ -350,7 +350,7 @@ trash.
 
 | # | Decision |
 |---|---|
-| D63 | Vapor never makes the folder that a mirror copies from: the device folder of a `push-only` profile, the cloud folder of a `pull-only` one. D63 completes D9, D17, and D19: it holds for both mirrors, and for the first contact too. The profile waits and asks `root-missing`, with no `recreate`, and nothing is removed on the other side. A first contact that finds no folder ends the confirmation of the mirror, and the profile asks for it again when a folder is there, because nobody can tell that folder from another disk or from an empty one. The setup names the missing folder before Start, in the app and in the CLI. No profile makes a local folder that the enabled `push-only` profile of the same device copies from (owner, 2026-12-23; the confirmation and the shared folder: coordinator, 2026-12-23). D63 narrows D62: a new folder is made at the start, but not that one. |
+| D63 | Vapor never makes the folder that a mirror copies from: the device folder of a `push-only` profile, the cloud folder of a `pull-only` one. D63 completes D9, D17, and D19: it holds for both mirrors, and for the first contact too. The profile waits and asks `root-missing`, with no `recreate`, and nothing is removed on the other side. A first contact that finds no folder ends the confirmation of the mirror, and the profile asks for it again when a folder is there, because nobody can tell that folder from another disk or from an empty one. (Replaced by D68: the confirmation keeps what tells the folder.) The setup names the missing folder before Start, in the app and in the CLI. No profile makes a local folder that the enabled `push-only` profile of the same device copies from (owner, 2026-12-23; the confirmation and the shared folder: coordinator, 2026-12-23). D63 narrows D62: a new folder is made at the start, but not that one. |
 
 ### An empty source, 2026-12-23
 
@@ -367,6 +367,7 @@ cloud folder. Only at the first start of the profile with that folder."
 | # | Decision |
 |---|---|
 | D66 | A mirror whose source is empty at its first contact with that folder asks one more time, whatever the user confirmed before. The question says that the folder is empty and that the mirror removes every file on the other side. It holds for the device folder of a `push-only` profile and for the cloud folder of a `pull-only` one (owner, 2026-12-23). A folder that holds only what Vapor or the system puts there (the marker, `.vapor`, `.DS_Store`) is empty. The confirmation of a mirror names the provider too, because one path can name a folder in two clouds. `vapor trash restore` puts no file into a missing folder that a `push-only` profile copies from, and says what helps (coordinator, 2026-12-23). |
+| D68 | The confirmation of a mirror is for the folder that was there when the user gave it. The first contact compares: the mirror runs only when it is the same folder, and a file in it syncs now and synced at the yes. It asks one more time for another folder, for a folder that was empty at the yes, and for one in which nothing syncs (only empty folders, or only files that the rules hide). When the same folder with such a file comes back after a start without it, the mirror runs with no question. D68 replaces the part of D63 about the question that comes back with the folder, and completes D66 (owner, 2026-12-23). A yes that could look at no folder asks, and so does a look that reached its bound (coordinator, 2026-12-23). |
 
 ### The rows of synced files, 2026-12-11
 
@@ -988,17 +989,28 @@ D66 is built 2026-12-23.
   look, because it does not copy from it.
 - The record of a missing source (`one_way.source_missing`) stays. A
   folder with other files that comes later is not empty, and D63 asks for
-  it.
-- Two cases stay as they are. Another profile can already have begun to
+  it. (Replaced by D68.)
+- (Replaced by D68.) Two cases stay as they are. Another profile can already have begun to
   fill the folder, and a folder with other files can take the place of
   the right one while the daemon is stopped. Neither is empty.
+
+D68 is built 2026-12-23.
+
+- One look serves both moments: the yes and the first contact. It gives
+  what tells the folder, and whether a file in it syncs.
+- One comparison in the write that adopts the folder takes the place of
+  every record of what happened before. The record of a missing source
+  (`one_way.source_missing`) and the checks that read it are gone.
+- A command looks at a folder on this device, also as the cloud folder on
+  a disk. It does not look into an account, because that needs the sign-in
+  and the network of the daemon.
 
 D63 is built 2026-12-23.
 
 - One table (`offers_recreate`) says by side and mode whether Vapor
   makes a folder. The start, the first look, the tries after a refusal,
   the probe of the cloud root, and the answer `recreate` read it.
-- The state database keeps the mirror whose first contact found no
+- (Replaced by D68.) The state database keeps the mirror whose first contact found no
   folder (`one_way.source_missing`), by the mode and the two paths. So
   a restart, and a yes that another surface records while the folder is
   missing, end the confirmation too.

@@ -1299,14 +1299,14 @@ fn add_profile(
 
     let (mut question, mut note) = (None, None);
     let one_way = planned.mirror().map(|mirror| {
+        let load = vapor_shared::config::load_from(config_path);
         // The user said yes above: record it where the daemon looks.
-        if confirmed.is_some() && mirror.acknowledge(storage, now).unwrap_or(false) {
+        if confirmed.is_some() && mirror.acknowledge(&load, storage, now).unwrap_or(false) {
             return "confirmed";
         }
         if !open_question {
             return "asks";
         }
-        let load = vapor_shared::config::load_from(config_path);
         match mirror.ask(&load, storage, now) {
             Ok(asked) => question = asked,
             Err(refusal) => {
@@ -2619,6 +2619,13 @@ mod tests {
     }
 
     /// A request for a filesystem profile under `temp`.
+    /// Makes the folder at `path`, with a file that syncs in it.
+    fn write_into(path: Option<&str>) {
+        let folder = Path::new(path.expect("a path"));
+        std::fs::create_dir_all(folder).expect("folder");
+        std::fs::write(folder.join("mine.txt"), b"mine").expect("file");
+    }
+
     fn request(temp: &TempDir, name: &str) -> AddRequest {
         AddRequest {
             local: Some(
@@ -3396,17 +3403,13 @@ mod tests {
             config_path: path.clone(),
             took_it: false,
         };
-        let outcome = add(
-            &path,
-            &storage(&temp),
-            &AddRequest {
-                mode: Some("push-only".to_string()),
-                ..request(&temp, "mirror")
-            },
-            Some(&mut prompter),
-            now(),
-        )
-        .expect("add");
+        let one_way = AddRequest {
+            mode: Some("push-only".to_string()),
+            ..request(&temp, "mirror")
+        };
+        write_into(one_way.local.as_deref());
+        let outcome =
+            add(&path, &storage(&temp), &one_way, Some(&mut prompter), now()).expect("add");
         assert!(
             prompter.took_it,
             "another writer of vapor.json does not wait for the answer"
@@ -3500,7 +3503,17 @@ mod tests {
         assert!(no.asked[0].contains("removes each file that is only on this device"));
         assert!(!path.exists());
 
+        // A "yes" for a folder that is not there counts for none: the
+        // question stays open, and the outcome gives it.
+        let mut yes = Scripted::new(&["y"]);
+        let outcome = add(&path, &storage(&temp), &one_way, Some(&mut yes), now()).expect("add");
+        assert_eq!(outcome.one_way, Some("asks"));
+        assert!(outcome.question.is_some());
+        std::fs::remove_file(&path).expect("reset");
+        std::fs::remove_dir_all(storage(&temp).state).expect("no state");
+
         // A "yes" is recorded where the daemon looks, so it does not ask.
+        write_into(one_way.cloud.as_deref());
         let mut yes = Scripted::new(&["y"]);
         let outcome = add(&path, &storage(&temp), &one_way, Some(&mut yes), now()).expect("add");
         assert_eq!(outcome.one_way, Some("confirmed"));

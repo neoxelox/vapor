@@ -30,6 +30,8 @@ use vapor_providers::root_marker;
 use vapor_shared::constants;
 
 use crate::left_cloud_folders::DiskFolder;
+use crate::mirror_source::{SourceLook, look_at_a_folder};
+use crate::path_filter::EventPathFilterOptions;
 use crate::state_db::{DurableStateDb, StateDbError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -608,7 +610,7 @@ const VOLUME_MARK_PREFIX: &str = "volume-";
 /// by the mark of its volume ([`vapor_platform::fs_ops::volume_mark`]).
 /// `None` for a folder with neither. A folder that the system does not
 /// show is an error, and never another folder.
-fn what_tells_the_folder(root: &Path) -> std::io::Result<Option<String>> {
+pub(crate) fn what_tells_the_folder(root: &Path) -> std::io::Result<Option<String>> {
     let metadata = std::fs::metadata(root)?;
     let made = metadata
         .created()
@@ -948,14 +950,15 @@ pub fn adopt_cloud(
     adopt_cloud_of_a_mirror(state_db, provider, cloud_root, identity, None, now)
 }
 
-/// [`adopt_cloud`] for an empty folder that the mirror `emptied` (its
-/// fingerprint) copies from: its confirmation ends in the same write.
+/// [`adopt_cloud`] for the first contact of a mirror with the folder that
+/// it copies from: `source` is its fingerprint and what a look found. The
+/// same write compares the folder with the one that the user confirmed.
 pub fn adopt_cloud_of_a_mirror(
     state_db: &mut DurableStateDb,
     provider: &str,
     cloud_root: &str,
     identity: &str,
-    emptied: Option<&str>,
+    source: Option<(&str, &SourceLook)>,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
     let (dropped, ended) = state_db.in_one_write(|state_db| {
@@ -988,8 +991,8 @@ pub fn adopt_cloud_of_a_mirror(
             now,
         )?;
         forget_cloud_creation(state_db)?;
-        if let Some(mirror) = emptied {
-            crate::one_way::end_for_an_empty_source(state_db, mirror, now)?;
+        if let Some((mirror, look)) = source {
+            crate::one_way::settle_the_source(state_db, mirror, look, now)?;
         }
         Ok((dropped, ended))
     })?;
@@ -1215,8 +1218,13 @@ pub enum LocalRootTask {
     /// Read the marker.
     Check,
     /// With no identity recorded yet: adopt the folder. One that is
-    /// missing is made first, where the mode makes it.
-    FirstContact { makes_the_folder: bool },
+    /// missing is made first, where the mode makes it. For a mirror that
+    /// copies from it, a look finds what the confirmation is compared
+    /// with, by these ignore rules.
+    FirstContact {
+        makes_the_folder: bool,
+        source_rules: Option<EventPathFilterOptions>,
+    },
     /// Carry out `recreate`: make a folder that is missing, and adopt
     /// it. A folder that is there now was not made by the answer, and is
     /// only read.
@@ -1250,9 +1258,9 @@ pub enum LocalRootLook {
     /// it can hold none for now (a full disk) or ever (read-only).
     Adopted {
         marker: Result<MarkerSeen, NoMarker>,
-        /// A first contact, with a folder that holds no file of the user
-        /// ([`holds_no_file_of_the_user`]).
-        is_empty: bool,
+        /// The look of a first contact, for a mirror that copies from the
+        /// folder.
+        source: Option<SourceLook>,
     },
     /// The folder could not be made.
     CannotMake(String),
@@ -1301,7 +1309,8 @@ pub fn look_at_the_configured_local_root(
         task,
         LocalRootTask::Recreate
             | LocalRootTask::FirstContact {
-                makes_the_folder: true
+                makes_the_folder: true,
+                ..
             }
     );
     match led {
@@ -1390,7 +1399,7 @@ pub fn look_at_local_root(
     let make = || make_local_root(root).map_err(LocalRootLook::CannotMake);
     let adopted = |marker| LocalRootLook::Adopted {
         marker,
-        is_empty: false,
+        source: None,
     };
     let there = |seen: Result<Option<MarkerSeen>, String>| match seen.transpose() {
         Some(seen) => LocalRootLook::Present(seen),
@@ -1462,6 +1471,7 @@ pub fn look_at_local_root(
         (
             LocalRootTask::FirstContact {
                 makes_the_folder: true,
+                ..
             },
             _,
         )
@@ -1471,15 +1481,20 @@ pub fn look_at_local_root(
         },
         (_, LocalRootFolder::Gone) => LocalRootLook::Missing,
         (_, LocalRootFolder::Refused(reason)) => LocalRootLook::Refused(reason),
-        (LocalRootTask::FirstContact { .. }, LocalRootFolder::There) => {
-            // Before the adoption and after it: a disk that mounts at the
-            // path in between shows its files, and the marker is in the
-            // empty folder under it.
-            let was_empty = holds_no_file_of_the_user(root);
+        (LocalRootTask::FirstContact { source_rules, .. }, LocalRootFolder::There) => {
+            let before = what_tells_the_folder(root).ok().flatten();
             match adopt() {
                 LocalRootLook::Adopted { marker, .. } => LocalRootLook::Adopted {
                     marker,
-                    is_empty: was_empty || holds_no_file_of_the_user(root),
+                    source: source_rules.map(|rules| {
+                        let mut look = look_at_a_folder(root, &rules);
+                        // A disk that mounts at the path in between shows its
+                        // files, and the marker is in the folder under it.
+                        if look.folder != before {
+                            look.folder = None;
+                        }
+                        look
+                    }),
                 },
                 look => look,
             }
@@ -1542,21 +1557,6 @@ pub fn is_no_file_of_the_user(name: &str) -> bool {
         || filtering::is_os_volume_folder(name)
 }
 
-/// Whether the folder at `root` holds nothing of the user. One that
-/// cannot be listed reads as empty: the user then gets a question more.
-fn holds_no_file_of_the_user(root: &Path) -> bool {
-    std::fs::read_dir(root).map_or(true, |entries| {
-        entries.into_iter().all(|entry| {
-            entry.is_ok_and(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(is_no_file_of_the_user)
-            })
-        })
-    })
-}
-
 /// Whether the folder at `root` holds nothing, or only the marker with
 /// the id `root_id` before it got its name.
 fn holds_only_its_staged_marker(root: &Path, root_id: &str) -> bool {
@@ -1603,15 +1603,20 @@ fn record_marker_seen(
 /// What a check of the local root at `root` asks a worker to do, from
 /// what the profile recorded: the first contact, the marker that a root
 /// with none gets at each check, or a read of the marker. A first
-/// contact `makes_the_folder` unless a mirror copies from it.
+/// contact `makes_the_folder` unless a mirror copies from it, and looks
+/// into it by the `source_rules` when the mirror is of this profile.
 pub fn local_check_task(
     state_db: &mut DurableStateDb,
     root: &Path,
     makes_the_folder: bool,
+    source_rules: Option<EventPathFilterOptions>,
 ) -> Result<LocalRootTask, StateDbError> {
     let read = LocalRootTask::Check;
     Ok(match recorded_identity(state_db, RootSide::Local)? {
-        None => LocalRootTask::FirstContact { makes_the_folder },
+        None => LocalRootTask::FirstContact {
+            makes_the_folder,
+            source_rules,
+        },
         Some(identity) if identity.is_empty() => match recorded_local_folder(state_db)? {
             // The folder that a waiting answer made is only read: the
             // answer gives it its marker.
@@ -1636,8 +1641,8 @@ pub fn settle_local_look(
 }
 
 /// [`settle_local_look`] for a mirror that copies from this folder:
-/// `mirror` is its fingerprint. Its confirmation ends in the write that
-/// adopts an empty folder.
+/// `mirror` is its fingerprint. The write of its first contact compares
+/// the folder with the one that the user confirmed.
 pub fn settle_local_look_of_a_mirror(
     state_db: &mut DurableStateDb,
     root: &Path,
@@ -1645,7 +1650,6 @@ pub fn settle_local_look_of_a_mirror(
     mirror: Option<&str>,
     now: SystemTime,
 ) -> Result<RootStatus, StateDbError> {
-    let emptied = mirror.filter(|_| matches!(look, LocalRootLook::Adopted { is_empty: true, .. }));
     let recorded = recorded_identity(state_db, RootSide::Local)?;
     let (no_marker, folder) = match recorded.as_deref() {
         Some("") => (true, recorded_local_folder(state_db)?),
@@ -1693,14 +1697,21 @@ pub fn settle_local_look_of_a_mirror(
         (
             None,
             LocalRootLook::Adopted {
-                marker: adopted, ..
+                marker: adopted,
+                source,
             },
         ) => {
             state_db.in_one_write(|state_db| {
                 record_local_root(state_db, &adopted, now)?;
-                match emptied {
-                    Some(mirror) => crate::one_way::end_for_an_empty_source(state_db, mirror, now),
-                    None => Ok(()),
+                // A folder that nothing tells from another one holds the
+                // profile, and the write that gives it its marker ends the
+                // confirmation: one question, and not two.
+                let is_unknown = matches!(&adopted, Err(no_marker) if no_marker.folder.is_none());
+                match (mirror, &source) {
+                    (Some(mirror), Some(look)) if !is_unknown => {
+                        crate::one_way::settle_the_source(state_db, mirror, look, now)
+                    }
+                    _ => Ok(()),
                 }
             })?;
             match &adopted {
@@ -1883,7 +1894,8 @@ pub fn check_local_root(
     device_id: &str,
     now: SystemTime,
 ) -> Result<RootStatus, StateDbError> {
-    let task = local_check_task(state_db, root, offers_recreate(RootSide::Local, sync_mode))?;
+    let makes_the_folder = offers_recreate(RootSide::Local, sync_mode);
+    let task = local_check_task(state_db, root, makes_the_folder, None)?;
     let look = look_at_local_root(root, task, None, device_id, now);
     settle_local_look(state_db, root, look, now)
 }
@@ -2677,27 +2689,40 @@ mod tests {
         }
     }
 
-    /// A disk mounts at the path after the marker went into the empty
-    /// folder there: the listing after the adoption finds its files.
+    /// A disk mounts at the path after the marker went into the folder
+    /// there: the look finds its files, and the profile adopted the other
+    /// folder.
     #[test]
-    fn a_folder_that_was_empty_before_its_adoption_is_an_empty_source() {
-        let temp = TempDir::new().expect("temp");
-        let root = temp.path().join("Mounted");
-        std::fs::create_dir(&root).expect("folder");
-        let file = root.join("other.txt");
-        BEFORE_ADOPT.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                std::fs::write(file, b"other").expect("a file of the disk");
-            }))
-        });
-        let task = LocalRootTask::FirstContact {
-            makes_the_folder: false,
-        };
-        let look = look_at_local_root(&root, task, None, "dev", at(2));
-        assert!(
-            matches!(look, LocalRootLook::Adopted { is_empty: true, .. }),
-            "{look:?}"
-        );
+    fn a_look_that_finds_another_folder_than_the_adopted_one_is_for_no_yes() {
+        for swaps in [false, true] {
+            let temp = TempDir::new().expect("temp");
+            let root = temp.path().join("Mounted");
+            another_folder_at(&root);
+            std::fs::write(root.join("mine.txt"), b"mine").expect("file");
+            let (path, under) = (root.clone(), temp.path().join("under"));
+            AFTER_ADOPT.with(|hook| {
+                *hook.borrow_mut() = swaps.then(|| -> Box<dyn FnOnce()> {
+                    Box::new(move || {
+                        let marker =
+                            std::fs::read(root_marker::marker_path(&path)).expect("marker");
+                        std::fs::rename(&path, under).expect("under the disk");
+                        another_folder_at(&path);
+                        std::fs::write(path.join("other.txt"), b"other").expect("its file");
+                        std::fs::write(root_marker::marker_path(&path), marker).expect("marker");
+                    })
+                })
+            });
+            let task = LocalRootTask::FirstContact {
+                makes_the_folder: false,
+                source_rules: Some(EventPathFilterOptions::default()),
+            };
+            match look_at_local_root(&root, task, None, "dev", at(2)) {
+                LocalRootLook::Adopted {
+                    source: Some(look), ..
+                } => assert_eq!(look.for_a_yes().is_none(), swaps, "{look:?}"),
+                look => panic!("{look:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2721,6 +2746,7 @@ mod tests {
             &root,
             LocalRootTask::FirstContact {
                 makes_the_folder: true,
+                source_rules: None,
             },
             None,
             "dev",
@@ -2743,6 +2769,7 @@ mod tests {
             &root,
             LocalRootTask::FirstContact {
                 makes_the_folder: true,
+                source_rules: None,
             },
             None,
             "dev",
@@ -3650,7 +3677,7 @@ mod tests {
         // A marker that lands later replaces the record of the folder.
         let seen = match look_at_local_root(
             &root,
-            local_check_task(&mut state_db, &root, true).expect("task"),
+            local_check_task(&mut state_db, &root, true, None).expect("task"),
             None,
             "dev",
             at(2),
@@ -3928,7 +3955,10 @@ mod tests {
             let look = look_at_the_configured_local_root(
                 Some(&link),
                 &watched,
-                LocalRootTask::FirstContact { makes_the_folder },
+                LocalRootTask::FirstContact {
+                    makes_the_folder,
+                    source_rules: None,
+                },
                 None,
                 "dev",
                 at(1),

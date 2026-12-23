@@ -246,18 +246,48 @@ and does not empty the trash of a cloud folder. The rules:
   profile, for a folder that leaves between the start and the first
   look, for a path or a mode that changes while the daemon runs, and
   for a cloud folder path that the user sets later.
-- **The first contact that finds no folder ends the confirmation.**
-  The user gave it for a folder that was not there. When a folder is
-  at the path later, it can be another disk, or an empty folder that
-  somebody made to end the question. Nobody can tell, so the mirror
-  asks for its confirmation once more before it runs. A yes that
-  another surface records in the meantime ends too. The profile keeps
-  this in its state DB (`one_way.source_missing`), so a restart
-  changes nothing, and no yes lets the mirror run while the record is
-  there. A change to another mirror or to `two-way` removes it, together
-  with a yes that came for the mirror before. A folder that the system
-  does not show is not one that is missing: the profile waits with the
-  cause, and the confirmation stays.
+- **A confirmation is for the folder that was there.** The user gives it
+  before the start, or while the daemon has not seen the folder yet, and
+  much can happen to the folder until then. So a yes keeps what tells
+  the folder from another one (`one_way.confirmed_source` in the state
+  DB): the number and the creation time of a folder on this device, or
+  the mark of its volume, and the folder id in the cloud. It keeps that
+  only when a file in the folder syncs. The first contact looks again
+  and compares, in the write that adopts the folder. The mirror runs on
+  the confirmation only when it is the same folder, with a file that
+  syncs in it now. In each other case the confirmation ends, and the
+  mirror asks one more time with the reason in the question
+  (`one_way.asks_again`):
+  - the folder is empty, or nothing in it syncs: only empty folders, or
+    only files that the ignore rules hide;
+  - another folder is at the path: another disk, or a folder that
+    somebody made there;
+  - the folder was empty at the yes, and a file came later: from another
+    profile, a restore from the trash, or the user;
+  - no look was possible at the yes: the folder was away, the cloud had no
+    sign-in, or nothing tells the folder from another one.
+
+  It does not matter what came between the yes and the first contact, so
+  no other event is recorded. A disk that is away at the start and comes
+  back is the same folder: the profile waits, and the mirror runs when it
+  is there. A folder that the system does not show is not one that is
+  missing: the profile waits with the cause, and the confirmation stays.
+
+  An exact copy of a disk passes for the original, because the marker of
+  Vapor and the mark of the volume are in the copy too. An old copy in
+  the place of the disk that the user confirmed runs the mirror.
+- **What the look reads.** It ends at the first file that syncs. The
+  marker of Vapor, its `.vapor` folder, and its temporary files do not
+  count. Neither does what a system writes into a folder by itself
+  (`OS_FOLDER_FILES`) or keeps at the top of a volume
+  (`OS_VOLUME_RULES`), which a new, empty disk has, nor the `._` file that
+  macOS writes next to one of these on FAT and exFAT. An ignore file that
+  cannot be read hides its folder. The look ends at 10 000 entries, or
+  20 listings of the cloud, and then the mirror asks. The
+  daemon looks on a worker. `vapor decisions resolve`, `vapor init`, and
+  `vapor profiles add` look before they record the yes. They look at no
+  account of a cloud, so a yes for Google Drive that comes before the
+  daemon read the folder asks one more time.
 - **Another profile does not make it either.** Two profiles can share
   a local folder. While an enabled `push-only` profile copies from it,
   no other profile makes it at its own first contact: that one waits
@@ -265,22 +295,8 @@ and does not empty the trash of a cloud folder. The rules:
   profiles of the moment, also for a profile that runs, so the folder
   is made when the mirror goes. The setup gives `folder-missing` for
   such a folder and names the mirror. A cloud folder that two
-  profiles of one device share has no such check: the next rule covers
-  it.
-- **An empty source asks one more time.** When a mirror adopts the
-  folder that it copies from at its first contact, and that folder holds
-  no file of the user, a confirmation from before ends in the write that
-  records the adoption. The question says that the folder was empty and
-  that the mirror removes every file on the other side while it is. The
-  marker of Vapor, its `.vapor` folder, and its temporary files are no
-  files of the user. Neither is what a system writes into a folder by
-  itself (`OS_FOLDER_FILES`) or keeps at the top of a volume
-  (`OS_VOLUME_RULES`), which a new, empty disk has, nor the `._` file that
-  macOS writes next to one of these on FAT and exFAT. A folder whose files
-  come or change during the look asks too, or is looked at again. It does not matter
-  who made the folder or when the yes came. A folder that another profile
-  already began to fill is not empty, and neither is another folder with
-  files that took the place while the daemon was stopped.
+  profiles of one device share has no such check: the rule about the
+  confirmation covers it.
 - **The other side is made.** In `two-way` and `push-only`, a cloud
   folder path that names no folder is made and filled from the device,
   and in `two-way` and `pull-only` so is the device folder, which the

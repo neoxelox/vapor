@@ -265,6 +265,14 @@ impl SharedEventPathFilter {
         }
     }
 
+    /// The rules and switches of `vapor.json` that are in force.
+    pub(crate) fn options(&self) -> EventPathFilterOptions {
+        self.options
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// [`Self::new`] with the ignore files read before it returns, for
     /// a caller with no tick loop to drive the first rebuild.
     pub fn with_ignore_files_read(watch_root: &Path, options: EventPathFilterOptions) -> Self {

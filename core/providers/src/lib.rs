@@ -813,6 +813,14 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// The folder on this device that `cloud_root` names, for a backend
+    /// whose cloud is a folder on a disk. The engine can then look at it
+    /// as it looks at a local root. `None` for each other backend.
+    fn root_on_this_device(&self, cloud_root: &str) -> Result<Option<PathBuf>, ProviderError> {
+        let _ = cloud_root;
+        Ok(None)
+    }
+
     /// Adopts the current root as the profile's root: writes the
     /// marker where the backend needs one and returns the identity
     /// [`root_identity`](Self::root_identity) will report from then on

@@ -177,12 +177,14 @@ pub mod state {
     /// The one-way mode, the pair of roots, and the provider that the user
     /// acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
-    /// The mirror, as an acknowledgement names it, whose first contact
-    /// found no folder at the path that it copies from.
-    pub const ONE_WAY_SOURCE_MISSING_KEY: &str = "one_way.source_missing";
-    /// The mirror, as an acknowledgement names it, that adopted an empty
-    /// folder as the one that it copies from, until the user confirms it.
-    pub const ONE_WAY_SOURCE_EMPTY_KEY: &str = "one_way.source_empty";
+    /// The mirror that the user confirmed, as the acknowledgement names
+    /// it, and on the line after it what tells the folder that it copies
+    /// from, as that folder was at the confirmation. Written only when a
+    /// file in it synced then, and gone at the first contact.
+    pub const ONE_WAY_CONFIRMED_SOURCE_KEY: &str = "one_way.confirmed_source";
+    /// The mirror, as an acknowledgement names it, that asks one more time
+    /// since its first contact, and on the line after it why.
+    pub const ONE_WAY_ASKS_AGAIN_KEY: &str = "one_way.asks_again";
     /// Set by an answer about a sync root (`reattach`, `recreate`) and
     /// by the first contact with a new cloud folder: the next
     /// whole-scope reconcile merges the two roots without propagating
@@ -1767,6 +1769,12 @@ pub mod engine {
     pub const REMOTE_POLL_ACTIVE_WINDOW_SECONDS: u64 = 60;
     /// Maximum remote changes consumed per poll page.
     pub const REMOTE_CHANGES_PAGE_MAX: usize = 256;
+    /// The bounds of the look for one file that syncs in the folder that a
+    /// mirror copies from. At a bound the mirror asks. The first is of the
+    /// entries that it reads on this device, and the second of the listings
+    /// that it asks the cloud for.
+    pub const SOURCE_LOOK_MAX_ENTRIES: usize = 10_000;
+    pub const SOURCE_LOOK_MAX_CLOUD_LISTINGS: usize = 20;
     /// Retry cadence for ensuring the provider-side sync root when the
     /// initial attempt failed. Sync work stays blocked (and
     /// intents accumulate durably) between attempts.
