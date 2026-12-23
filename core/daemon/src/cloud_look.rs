@@ -13,15 +13,20 @@
 //! renewed for it stays in memory.
 
 use std::io::{self, Read, Write};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vapor_platform::{SecretAccess, SecretStoreError};
-use vapor_providers::ProviderError;
 use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderError, FolderLevel, FolderState};
 use vapor_providers::gdrive::{GoogleDriveProvider, oauth};
+use vapor_providers::{FilesystemProvider, Provider, ProviderError};
 use vapor_shared::ProviderErrorKind;
 use vapor_shared::constants::{self, auth, folders as codes, provider as kinds};
+
+use crate::mirror_source::{InTheFolder, SourceLook, look_at_the_cloud};
+use crate::path_filter::EventPathFilterOptions;
 
 /// The first argument of `vapord` that asks for one look.
 pub const HELPER_COMMAND: &str = "cloud";
@@ -45,6 +50,14 @@ pub enum CloudLook {
     Folder { path: String, spelling: Spelling },
     /// Whose account it is.
     Account,
+    /// The folder at `path` as the one that a mirror copies from, by the
+    /// ignore rules of `vapor.json` and the ignore files of `local_root`.
+    #[serde(rename_all = "camelCase")]
+    Source {
+        path: String,
+        local_root: PathBuf,
+        rules: EventPathFilterOptions,
+    },
 }
 
 /// How the letters of a path came here.
@@ -65,6 +78,7 @@ pub enum CloudAnswer {
     Level(FolderLevel),
     Folder { path: String, state: FolderState },
     Account { email: Option<String> },
+    Source(SourceLook),
     Refused(CloudRefusal),
 }
 
@@ -137,10 +151,26 @@ pub fn serve(input: &mut dyn Read, output: &mut dyn Write) -> io::Result<()> {
 
 /// Looks in this process.
 pub fn answer(request: &CloudRequest) -> CloudAnswer {
+    let until = Instant::now() + Duration::from_secs(constants::engine::SOURCE_LOOK_CLOUD_SECONDS);
     match request.provider.as_str() {
-        kinds::FILESYSTEM => look(&DiskFolders, &request.look, || Ok(None)),
+        kinds::FILESYSTEM => look(
+            &DiskFolders,
+            Arc::new(FilesystemProvider::new()),
+            &request.look,
+            until,
+            || Ok(None),
+        ),
         kinds::GDRIVE => match google_drive(&request.profile_id) {
-            Ok(provider) => look(&provider, &request.look, || provider.account_email()),
+            Ok(provider) => {
+                let provider = Arc::new(provider);
+                look(
+                    provider.as_ref(),
+                    provider.clone(),
+                    &request.look,
+                    until,
+                    || provider.account_email(),
+                )
+            }
             Err(refusal) => CloudAnswer::Refused(refusal),
         },
         other => CloudAnswer::Refused(CloudRefusal::new(
@@ -152,7 +182,9 @@ pub fn answer(request: &CloudRequest) -> CloudAnswer {
 
 fn look(
     browser: &dyn FolderBrowser,
+    provider: Arc<dyn Provider>,
     look: &CloudLook,
+    until: Instant,
     account: impl FnOnce() -> Result<Option<String>, ProviderError>,
 ) -> CloudAnswer {
     let spelled = |path: &str, spelling| match spelling {
@@ -170,8 +202,46 @@ fn look(
         CloudLook::Account => account()
             .map(|email| CloudAnswer::Account { email })
             .map_err(FolderError::from),
+        CloudLook::Source {
+            path,
+            local_root,
+            rules,
+        } => source(provider, path, local_root, rules, until).map_err(FolderError::from),
     };
     answer.unwrap_or_else(|error| CloudAnswer::Refused(error.into()))
+}
+
+/// The look at a folder that a mirror copies from. At `until` it answers
+/// with what tells the folder, and that it did not read everything: a page
+/// that is on its way then can take longer than the command waits. A folder
+/// that is not there is an error: nothing is made.
+pub(crate) fn source(
+    provider: Arc<dyn Provider>,
+    path: &str,
+    local_root: &Path,
+    rules: &EventPathFilterOptions,
+    until: Instant,
+) -> Result<CloudAnswer, ProviderError> {
+    let taken = match provider.root_on_this_device(path)? {
+        Some(_) => None,
+        None => provider.take_cloud_root(path, None)?,
+    };
+    let (sender, look) = mpsc::channel();
+    let (path, id) = (path.to_string(), taken.clone());
+    let (local_root, rules) = (local_root.to_path_buf(), rules.clone());
+    std::thread::spawn(move || {
+        let look = look_at_the_cloud(provider.as_ref(), &path, id, &local_root, &rules);
+        let _ = sender.send(look);
+    });
+    look.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| {
+            Ok(SourceLook {
+                folder: taken.clone(),
+                root: taken,
+                holds: InTheFolder::NotAllRead,
+            })
+        })
+        .map(CloudAnswer::Source)
 }
 
 /// Google Drive with the sign-in of `profile_id`, which is read here

@@ -1753,11 +1753,25 @@ fn volume_of_existing(path: &Path) -> io::Result<VolumeId> {
 /// folder, and this mark tells one card from another at the same path.
 /// `None` for a folder that is not the top of its volume, for a volume
 /// with no mark, and where the system or the volume cannot say: each of
-/// these stays so from one read to the next. A folder that is gone is an
-/// error. A mark can name a device of the user: a caller keeps a digest
+/// these stays so from one read to the next. A mark that the system made
+/// up for this mount is `None` too: it is not on the disk, and the next
+/// mount has another one or none. A folder that is gone is an error. A
+/// mark can name a device of the user: a caller keeps a digest
 /// of it, never the value.
 pub fn volume_mark(folder: &Path) -> io::Result<Option<String>> {
     volume_mark_impl(folder)
+}
+
+/// Whether `uuid`, which macOS gives for a volume of the file system
+/// `kind`, is a mark that is on the disk. macOS makes the one of a FAT or
+/// exFAT volume from its serial number, and such a UUID has the version 3.
+/// Of two volumes with the same number, or with none, that are mounted at
+/// one time, the second can get a random one, of the version 4, for that
+/// mount only. An APFS volume keeps a random one on the disk.
+#[cfg(target_os = "macos")]
+fn is_on_the_disk(uuid: &[u8; 16], kind: &str) -> bool {
+    const RANDOM: u8 = 4;
+    uuid[6] >> 4 != RANDOM || !matches!(kind, "msdos" | "exfat")
 }
 
 /// Two `getattrlist` calls: the system gives the attributes of a folder
@@ -1774,11 +1788,18 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
         returned: libc::attribute_set_t,
         status: u32,
     }
+    /// `sys/attr.h`; the `libc` crate does not name it.
+    const ATTR_VOL_FSTYPENAME: libc::attrgroup_t = 0x0010_0000;
+    /// `MFSTYPENAMELEN` in `sys/mount.h`, with the NUL byte.
+    const KIND_LENGTH: usize = 16;
     #[repr(C)]
-    struct VolumeUuid {
+    struct Volume {
         length: u32,
         returned: libc::attribute_set_t,
         uuid: libc::uuid_t,
+        /// Where the name of the file system is, from this field on.
+        kind_at: libc::attrreference_t,
+        kind: [u8; KIND_LENGTH],
     }
     /// `Ok(false)` where the volume does not answer the question.
     fn get<T>(path: &CString, volume: u32, folder: u32, reply: &mut T) -> io::Result<bool> {
@@ -1847,20 +1868,40 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
     {
         return Ok(None);
     }
-    let mut volume = VolumeUuid {
+    let mut volume = Volume {
         length: 0,
         returned: none(),
         uuid: [0; 16],
+        kind_at: libc::attrreference_t {
+            attr_dataoffset: 0,
+            attr_length: 0,
+        },
+        kind: [0; KIND_LENGTH],
     };
+    // The name is as long as it is, so a whole reply can end before the
+    // end of its field.
     if !get(
         &path,
-        libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID | ATTR_VOL_FSTYPENAME,
         0,
         &mut volume,
-    )? || !whole(volume.length, &volume.returned, size_of::<VolumeUuid>())
-        || volume.returned.volattr & libc::ATTR_VOL_UUID == 0
+    )? || !whole(
+        volume.length,
+        &volume.returned,
+        std::mem::offset_of!(Volume, kind),
+    ) || volume.returned.volattr & libc::ATTR_VOL_UUID == 0
         || volume.uuid == [0; 16]
     {
+        return Ok(None);
+    }
+    // A name at another place, or none, is a kind that is not known.
+    let is_there = volume.returned.volattr & ATTR_VOL_FSTYPENAME != 0
+        && volume.kind_at.attr_dataoffset as usize == size_of::<libc::attrreference_t>();
+    let kind = is_there
+        .then(|| std::ffi::CStr::from_bytes_until_nul(&volume.kind).ok())
+        .flatten()
+        .and_then(|kind| kind.to_str().ok());
+    if !kind.is_some_and(|kind| is_on_the_disk(&volume.uuid, kind)) {
         return Ok(None);
     }
     Ok(Some(
@@ -2085,6 +2126,33 @@ mod volume_tests {
             "the id is the whole field"
         );
         assert!(!mounts_the_whole_volume(mountinfo, 5), "an id with no line");
+    }
+
+    /// The marks are of the form that macOS gave in a guest: with a serial
+    /// number, made up for the second one of two cards with none, and of an
+    /// APFS volume.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mark_that_the_system_made_up_for_a_mount_is_none() {
+        let with_version = |version: u8| {
+            let mut uuid = [0xa7; 16];
+            uuid[6] = version << 4 | 0x0b;
+            uuid
+        };
+        for (kind, version, is_true) in [
+            ("msdos", 3, true),
+            ("exfat", 3, true),
+            ("msdos", 4, false),
+            ("exfat", 4, false),
+            ("apfs", 4, true),
+            ("hfs", 3, true),
+        ] {
+            assert_eq!(
+                is_on_the_disk(&with_version(version), kind),
+                is_true,
+                "{kind}, version {version}"
+            );
+        }
     }
 
     #[cfg(unix)]

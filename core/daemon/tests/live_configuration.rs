@@ -84,7 +84,9 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
     )
     .expect("seed config");
 
-    // The user confirmed the mirror before the daemon started.
+    // The user confirmed the mirror before the daemon started, for the
+    // folder with this file in it.
+    std::fs::write(local.join("before.txt"), b"synced before the move").expect("seed file");
     let load = vapor_shared::config::load_from(&config_path);
     let resolved = vapor_daemon::profiles::resolve_profile_set(&load).profiles;
     let scope = &resolved[0].scope;
@@ -98,17 +100,40 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
                 .join(constants::runtime::SQLITE_DATABASE_FILE_NAME),
         )
         .expect("open profile db");
-        vapor_daemon::one_way::acknowledge(
+        let local_root = scope.local_root.as_deref().expect("local root");
+        let now = SystemTime::now();
+        let yes = vapor_daemon::one_way::take_a_yes(
             &mut db,
-            SyncMode::PushOnly,
-            scope.local_root.as_deref().expect("local root"),
-            "filesystem",
-            &scope.cloud_root,
-            SystemTime::now(),
-        )
-        .expect("acknowledge");
+            vapor_daemon::one_way::MirrorRoots {
+                mode: SyncMode::PushOnly,
+                local_root,
+                provider: "filesystem",
+                cloud_root: &scope.cloud_root,
+            },
+            None,
+            &mut || {
+                vapor_daemon::mirror_source::look_for_a_yes(
+                    SyncMode::PushOnly,
+                    local_root,
+                    Some(Path::new(&scope.cloud_root)),
+                    &EventPathFilterOptions::default(),
+                    || panic!("the cloud is a folder on this device"),
+                )
+            },
+            now,
+            |db| {
+                vapor_daemon::one_way::acknowledge(
+                    db,
+                    SyncMode::PushOnly,
+                    local_root,
+                    "filesystem",
+                    &scope.cloud_root,
+                    now,
+                )
+            },
+        );
+        assert_eq!(yes.expect("taken"), vapor_daemon::one_way::Yes::Counts(()));
     }
-    std::fs::write(local.join("before.txt"), b"synced before the move").expect("seed file");
 
     let mut multi = daemon(&temp, &config_path, clock.clone());
     let tick_until = |multi: &mut MultiProfileRuntime, done: &dyn Fn() -> bool| {

@@ -3832,33 +3832,15 @@ fn missing_root_placeholder(
         }
     );
     let database_path = composer.database_path(&profile.id);
-    let mut opened = DurableStateDb::open(&database_path);
-    // The folder can have left since the composition looked at it. The
-    // state database keeps that for the next start of the daemon.
-    if *missing == crate::root_identity::MissingRoot::FirstContact
-        && !crate::root_identity::offers_recreate(RootSide::Local, mode)
-        && let Some(configured) = &profile.scope.local_root
-    {
-        let recorded = opened
-            .as_mut()
-            .map_err(|error| error.to_string())
-            .and_then(|state_db| {
-                crate::one_way::note_missing_source(
-                    state_db,
-                    mode,
-                    configured,
-                    profile.provider_kind.trim(),
-                    &profile.scope.cloud_root,
-                    now,
-                )
-                .map_err(|error| error.to_string())
-            });
-        if let Err(error) = recorded {
-            let reason = format!("the state database cannot be used: {error}");
-            return retried_placeholder(composer, profile, reason);
-        }
-    }
+    let opened = DurableStateDb::open(&database_path);
     if let Ok(mut state_db) = opened {
+        // A yes to the mirror counts for a folder that is there: its
+        // question opens again with the first contact.
+        if *missing == crate::root_identity::MissingRoot::FirstContact
+            && !crate::root_identity::offers_recreate(RootSide::Local, mode)
+        {
+            let _ = state_db.withdraw_open_questions_of_kind(crate::one_way::DECISION_KIND, now);
+        }
         // A question in the words of another mode, or about another
         // spelling or another path of the local root, goes, and the one
         // of this mode opens. An answer that waits to be applied is the
@@ -4356,19 +4338,21 @@ mod tests {
         let cloud_root = temp.path().join("cloud");
         std::fs::create_dir_all(&cloud_root).expect("cloud root");
         {
-            let mut multi = start_one_profile(&temp, &clock, sync_mode);
-            if sync_mode != SyncMode::TwoWay {
-                multi
-                    .runtime_for("default")
-                    .expect("runtime")
-                    .acknowledge_one_way_mode(clock.now_system());
-            }
             // The file starts on the side that the mode sends from.
             let (from, to) = match sync_mode {
                 SyncMode::PullOnly => (&cloud_root, &local_root),
                 _ => (&local_root, &cloud_root),
             };
             std::fs::write(from.join("kept.txt"), b"kept").expect("seed");
+            let mut multi = start_one_profile(&temp, &clock, sync_mode);
+            if sync_mode != SyncMode::TwoWay {
+                // The yes comes after the first look at both roots.
+                multi.tick_all(clock.now_system());
+                multi
+                    .runtime_for("default")
+                    .expect("runtime")
+                    .acknowledge_one_way_mode(clock.now_system());
+            }
             for _ in 0..30 {
                 clock.advance(Duration::from_secs(6));
                 clock.advance_system(Duration::from_secs(6));
@@ -4698,15 +4682,14 @@ mod tests {
             std::fs::create_dir_all(database.parent().expect("parent")).expect("state");
             // The user confirmed the mode while the folder was not there.
             if sync_mode != SyncMode::TwoWay {
-                crate::one_way::acknowledge(
+                record_a_yes(
                     &mut DurableStateDb::open(&database).expect("open"),
                     sync_mode,
                     &vapor_shared::paths::canonicalize_ahead(&local_root),
-                    "filesystem",
                     &cloud_root.to_string_lossy(),
+                    &EventPathFilterOptions::default(),
                     clock.now_system(),
-                )
-                .expect("confirmed");
+                );
             }
             if !refuse_new_folders_in(&locked) {
                 return;
@@ -5855,6 +5838,13 @@ mod tests {
         // A mirror with nothing to copy asks before it runs.
         std::fs::write(fixture.cloud_roots["mirror"].join("cloud.txt"), b"cloud").expect("seed");
         fixture.tick(6_000); // baseline
+        // The yes of the fixture came before the folder held a file.
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .multi
+            .runtime_for("mirror")
+            .expect("the mirror")
+            .acknowledge_one_way_mode(now);
 
         // Two-way profile: local edit uploads.
         let normal_local = fixture.local_roots["normal"].clone();
@@ -9274,8 +9264,8 @@ mod tests {
         );
     }
 
-    /// Records that the user confirmed the one-way mode of the first
-    /// profile, as a setup command does before the daemon looks.
+    /// The yes of a user before the daemon looks, as a command records it:
+    /// it looks at the folder that the mirror copies from.
     fn confirm_the_mirror(temp: &TempDir, config_path: &Path, clock: &ManualClock) {
         confirm_the_mirror_of("home", temp, config_path, clock);
     }
@@ -9292,17 +9282,59 @@ mod tests {
             .path()
             .join(format!("state/profiles/{id}/vapor.sqlite"));
         std::fs::create_dir_all(database.parent().expect("parent")).expect("state");
-        crate::one_way::acknowledge(
+        record_a_yes(
             &mut DurableStateDb::open(&database).expect("open"),
             profile.scope.sync_mode,
             &vapor_shared::paths::canonicalize_ahead(
                 profile.scope.local_root.as_deref().expect("local"),
             ),
-            "filesystem",
             &profile.scope.cloud_root,
+            &EventPathFilterOptions::from_config(&load.config),
             clock.now_system(),
-        )
-        .expect("confirmed");
+        );
+    }
+
+    /// The yes to a mirror as a command records it: with what a look at the
+    /// folder that the mirror copies from finds now.
+    fn record_a_yes(
+        database: &mut DurableStateDb,
+        mode: SyncMode,
+        local_root: &Path,
+        cloud_root: &str,
+        rules: &EventPathFilterOptions,
+        now: SystemTime,
+    ) {
+        let yes = crate::one_way::take_a_yes(
+            database,
+            crate::one_way::MirrorRoots {
+                mode,
+                local_root,
+                provider: "filesystem",
+                cloud_root,
+            },
+            None,
+            &mut || {
+                crate::mirror_source::look_for_a_yes(
+                    mode,
+                    local_root,
+                    Some(Path::new(cloud_root)),
+                    rules,
+                    || panic!("the cloud is a folder on this device"),
+                )
+            },
+            now,
+            |database| {
+                crate::one_way::acknowledge(
+                    database,
+                    mode,
+                    local_root,
+                    "filesystem",
+                    cloud_root,
+                    now,
+                )
+            },
+        );
+        assert_eq!(yes.expect("taken"), crate::one_way::Yes::Counts(()));
     }
 
     /// A daemon with one profile, `home`, whose folders the test
@@ -9708,7 +9740,7 @@ mod tests {
             let asked = waits_for_the_source(&mut profile, side, source, &kept);
             let reason = profile.reason();
             assert!(
-                reason.contains("confirm the mirror again"),
+                reason.contains("Otherwise Vapor asks you first"),
                 "{mode}: the status says what comes next: {reason:?}"
             );
 
@@ -9761,15 +9793,14 @@ mod tests {
         std::fs::rename(profile.path("home"), profile.path("away")).expect("unplug");
         waits_for_the_source(&mut profile, "local", "home", "cloud/cloud.txt");
 
+        // It is the folder that the user confirmed.
         std::fs::rename(profile.path("away"), profile.path("home")).expect("plug in");
         assert!(
-            profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+            profile.tick_until(|profile| profile.path("cloud/home.txt").is_file()),
             "{:?}",
             profile.open_questions()
         );
-        assert!(profile.path("cloud/cloud.txt").is_file());
-        profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
-        assert!(profile.tick_until(|profile| profile.path("cloud/home.txt").is_file()));
+        assert!(profile.open_questions().is_empty());
     }
 
     #[test]
@@ -9956,9 +9987,9 @@ mod tests {
         );
     }
 
-    /// The write that ends an old confirmation fails, as on a full
-    /// drive, after the write that adopted the folder that came. The
-    /// profile holds until that write lands.
+    /// The write that adopts the folder that came, and that ends an old
+    /// confirmation, fails as on a full drive. The profile holds until
+    /// that write lands.
     #[test]
     fn a_failed_write_when_the_source_comes_runs_no_mirror() {
         let mut profile =
@@ -9969,12 +10000,9 @@ mod tests {
             profile.tick();
         }
         profile.multi.slots[0].runtime.state_db_mut().fail_writes(
-            "DELETE",
+            "INSERT",
             "state_entries",
-            &format!(
-                "OLD.key = '{}'",
-                constants::state::ONE_WAY_SOURCE_MISSING_KEY
-            ),
+            &format!("NEW.key = '{}'", constants::state::ONE_WAY_ASKS_AGAIN_KEY),
         );
         std::fs::create_dir_all(profile.path("cloud")).expect("the folder comes");
         std::fs::write(profile.path("cloud/theirs.txt"), b"theirs").expect("its file");
@@ -9983,7 +10011,7 @@ mod tests {
         }
         assert!(
             profile.path("home/home.txt").is_file() && !profile.path("home/theirs.txt").exists(),
-            "the mirror ran on a confirmation that ended"
+            "the mirror ran on a confirmation for no folder"
         );
 
         profile.multi.slots[0]
@@ -9995,6 +10023,7 @@ mod tests {
             "{:?}",
             profile.open_questions()
         );
+        assert!(profile.path("home/home.txt").is_file());
     }
 
     /// The state database of `home` does not open: a file is where its
@@ -10011,62 +10040,815 @@ mod tests {
         std::fs::rename(root.join("state/aside"), folder).expect("the folder is back");
     }
 
-    /// The record that the folder is missing cannot be written, neither by
-    /// the runtime that saw it nor by a composition with no state
-    /// database. A folder comes, and then the writes work again. The
-    /// runtime that saw it asks for a folder with files too.
-    #[test]
-    fn a_missing_source_that_nobody_could_record_ends_the_confirmation() {
-        for opens in [true, false] {
-            let mut profile = if opens {
-                let mut profile = ChangingProfile::at_its_first_contact(
-                    "home",
-                    "cloud",
-                    "push-only",
-                    &["home", "cloud"],
-                );
-                profile.multi.slots[0].runtime.state_db_mut().fail_writes(
-                    "INSERT",
-                    "state_entries",
-                    &format!(
-                        "NEW.key = '{}'",
-                        constants::state::ONE_WAY_SOURCE_MISSING_KEY
-                    ),
-                );
-                std::fs::rename(profile.path("home"), profile.path("away")).expect("unplug");
-                profile
-            } else {
-                // No daemon has the database open while its folder moves.
-                let temp = TempDir::new().expect("temp dir");
-                std::fs::create_dir_all(temp.path().join("cloud")).expect("folder");
-                std::fs::write(temp.path().join("cloud/cloud.txt"), b"kept").expect("file");
-                let config = ChangingProfile::config(temp.path(), "home", "cloud", "push-only");
-                let config_path = temp.path().join("vapor.json");
-                std::fs::write(&config_path, &config).expect("config");
-                confirm_the_mirror(&temp, &config_path, &ManualClock::at_now());
-                block_the_state_database(temp.path());
-                ChangingProfile::composed(temp, &config, false)
+    /// What the folder that a mirror copies from holds.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Holds {
+        AFile,
+        Nothing,
+        /// Only a file that a rule hides.
+        AHiddenFile,
+        /// Only a folder that the system does not list.
+        AClosedFolder,
+    }
+
+    /// What comes of a yes.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Said {
+        Counts,
+        HasAnotherText,
+        Refused,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// The folder with this name is at the path of the source, and the
+        /// one that was there is away.
+        At(&'static str),
+        /// No folder is at the path.
+        Away,
+        Fill(Holds),
+        /// The folder has the marker that another profile wrote.
+        Marked,
+        /// The volume keeps no creation time for a folder.
+        NothingTells,
+        /// The daemon starts, and runs as in `Tick`.
+        Start,
+        /// The daemon runs for a minute, and until it adopted the folder
+        /// when one is at the path.
+        Tick,
+        Yes(Said),
+        /// A yes with these steps after its first look.
+        YesDuring(&'static [Step], Said),
+        /// The same to the question of a setup, which the user read before
+        /// the profile was there.
+        YesOfASetup(&'static [Step], Said),
+        /// A yes while the profile is another mirror than the one of the
+        /// question.
+        YesOfAnotherMirror(Said),
+        /// This folder comes to the path at a moment of the next look.
+        SwapInTheLook(&'static str, crate::mirror_source::Moment),
+        /// The open question has the words of another build.
+        OtherWords,
+        /// The state holds no reason for the open question.
+        ForgetTheReason,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Runs,
+        /// The mirror waits, and its question holds these words.
+        Asks(&'static str),
+        /// The profile waits for its root.
+        Holds,
+    }
+
+    /// A mirror, and the folders that come to the path of its source.
+    struct TableOfAYes {
+        row: String,
+        mode: SyncMode,
+        source: &'static str,
+        /// A file on the other side only: it goes when the mirror runs.
+        kept: &'static str,
+        now_at: Option<&'static str>,
+        profile: Option<ChangingProfile>,
+        temp: Option<TempDir>,
+    }
+
+    impl TableOfAYes {
+        fn new(row: String, mode: SyncMode) -> Self {
+            let (source, kept) = match mode {
+                SyncMode::PushOnly => ("home", "cloud/kept.txt"),
+                _ => ("cloud", "home/kept.txt"),
             };
-            // More ticks than a profile may fail one after the other.
-            for _ in 0..MAX_CONSECUTIVE_PROFILE_TICK_ERRORS + 2 {
-                profile.tick();
+            let temp = TempDir::new().expect("temp dir");
+            let kept_at = temp.path().join(kept);
+            std::fs::create_dir_all(kept_at.parent().expect("parent")).expect("folder");
+            std::fs::write(kept_at, b"kept").expect("file");
+            Self {
+                row,
+                mode,
+                source,
+                kept,
+                now_at: None,
+                profile: None,
+                temp: Some(temp),
             }
-            std::fs::create_dir_all(profile.path("home")).expect("a folder comes");
-            if opens {
-                std::fs::write(profile.path("home/other.txt"), b"other").expect("its file");
-                profile.multi.slots[0]
-                    .runtime
-                    .state_db_mut()
-                    .clear_write_faults();
-            } else {
-                free_the_state_database(profile.temp.path());
+        }
+
+        fn root(&self) -> &Path {
+            match (&self.profile, &self.temp) {
+                (Some(profile), _) => profile.temp.path(),
+                (None, temp) => temp.as_ref().expect("temp dir").path(),
             }
+        }
+
+        fn config(&self) -> String {
+            ChangingProfile::config(self.root(), "home", "cloud", self.mode.as_config_value())
+        }
+
+        fn look(&self) -> Result<crate::mirror_source::SourceLook, crate::mirror_source::NoLook> {
+            crate::mirror_source::look_for_a_yes(
+                self.mode,
+                &self.local_root(),
+                Some(&self.root().join("cloud")),
+                &EventPathFilterOptions::default(),
+                || panic!("the cloud is a folder on this device"),
+            )
+        }
+
+        fn local_root(&self) -> PathBuf {
+            vapor_shared::paths::canonicalize_ahead(&self.root().join("home"))
+        }
+
+        fn database(&self) -> DurableStateDb {
+            let database = self.root().join("state/profiles/home/vapor.sqlite");
+            std::fs::create_dir_all(database.parent().expect("parent")).expect("state");
+            DurableStateDb::open(&database).expect("open")
+        }
+
+        /// A yes as a command takes it: to the question that is open, or
+        /// with `of_a_setup` to the one before the profile was there.
+        /// `after_the_first_look` runs before its write.
+        fn says_yes(
+            &mut self,
+            local_root: &Path,
+            of_a_setup: bool,
+            after_the_first_look: &'static [Step],
+        ) -> Said {
+            use crate::one_way;
+            let mut database = self.database();
+            let asked_for = self.local_root();
+            let cloud_root = self.root().join("cloud").display().to_string();
+            let mirror = one_way::MirrorRoots {
+                mode: self.mode,
+                local_root,
+                provider: "filesystem",
+                cloud_root: &cloud_root,
+            };
+            let now = SystemTime::now();
+            let question = (!of_a_setup).then(|| {
+                one_way::ask(
+                    &mut database,
+                    mirror.mode,
+                    &asked_for,
+                    mirror.provider,
+                    mirror.cloud_root,
+                    now,
+                )
+                .expect("ask")
+                .expect("no yes counted yet")
+                .question
+            });
+            let mut after_the_first_look = Some(after_the_first_look);
+            let taken = one_way::take_a_yes(
+                &mut database,
+                mirror,
+                question.as_ref(),
+                &mut || {
+                    let found = self.look();
+                    for step in after_the_first_look.take().unwrap_or_default() {
+                        self.step(*step);
+                    }
+                    found
+                },
+                now,
+                |database| match &question {
+                    Some(question) => database
+                        .answer_question(question, one_way::OPTION_ENABLE, None, now)
+                        .map(drop),
+                    None => one_way::acknowledge(
+                        database,
+                        mirror.mode,
+                        mirror.local_root,
+                        mirror.provider,
+                        mirror.cloud_root,
+                        now,
+                    ),
+                },
+            )
+            .expect("the yes is taken");
+            match taken {
+                one_way::Yes::Counts(()) => Said::Counts,
+                one_way::Yes::HasAnotherText => Said::HasAnotherText,
+                one_way::Yes::Refused(_) => Said::Refused,
+            }
+        }
+
+        fn step(&mut self, step: Step) {
+            let source = self.root().join(self.source);
+            match step {
+                Step::Away => {
+                    if let Some(name) = self.now_at.take() {
+                        std::fs::rename(&source, self.root().join(name)).expect("it leaves");
+                    }
+                }
+                Step::At(name) => {
+                    self.step(Step::Away);
+                    let parked = self.root().join(name);
+                    if parked.exists() {
+                        std::fs::rename(parked, &source).expect("it is back");
+                    } else {
+                        crate::root_identity::another_folder_at(&source);
+                    }
+                    self.now_at = Some(name);
+                }
+                Step::Fill(holds) => {
+                    open_the_folder_in(&source);
+                    let _ = std::fs::remove_dir(source.join("closed"));
+                    for name in ["mine.txt", "run.log"] {
+                        let _ = std::fs::remove_file(source.join(name));
+                    }
+                    match holds {
+                        Holds::AFile => std::fs::write(source.join("mine.txt"), b"mine"),
+                        Holds::AHiddenFile => std::fs::write(source.join("run.log"), b"log"),
+                        Holds::Nothing => Ok(()),
+                        Holds::AClosedFolder => close_a_folder_in(&source),
+                    }
+                    .expect("filled");
+                }
+                Step::Marked => {
+                    vapor_providers::root_marker::adopt(&source, "another", SystemTime::now())
+                        .expect("the marker");
+                }
+                Step::NothingTells => crate::root_identity::NO_FOLDER_TIME.set(true),
+                Step::OtherWords => {
+                    let mut database = self.database();
+                    let open = database.decisions(false).expect("read").remove(0);
+                    let (options, evidence) = (open.options, open.evidence);
+                    let now = SystemTime::now();
+                    database
+                        .update_open_decision(open.id, "Other words?", &options, &evidence, now)
+                        .expect("written");
+                }
+                Step::ForgetTheReason => {
+                    self.database()
+                        .delete_state(constants::state::ONE_WAY_ASKS_AGAIN_KEY)
+                        .expect("written");
+                }
+                Step::SwapInTheLook(name, moment) => {
+                    let leaves = self.now_at.replace(name).expect("a folder is there");
+                    let (leaves, comes) = (self.root().join(leaves), self.root().join(name));
+                    let swap = move || {
+                        std::fs::rename(&source, leaves).expect("it leaves");
+                        std::fs::rename(comes, &source).expect("another one comes");
+                    };
+                    crate::mirror_source::IN_A_LOOK
+                        .with(|hook| *hook.borrow_mut() = Some((moment, Box::new(swap))));
+                }
+                Step::Start => {
+                    let config = self.config();
+                    let temp = self.temp.take().expect("it starts one time");
+                    self.profile = Some(ChangingProfile::composed(temp, &config, false));
+                    self.step(Step::Tick);
+                }
+                Step::Tick => {
+                    let side =
+                        crate::root_identity::source_of_the_mirror(self.mode).expect("a mirror");
+                    let profile = self.profile.as_mut().expect("the daemon runs");
+                    for _ in 0..10 {
+                        profile.tick();
+                    }
+                    let adopted = profile.tick_until(|profile| {
+                        !source.exists()
+                            || crate::root_identity::has_adopted(&profile.database(), side)
+                                .expect("read")
+                    });
+                    assert!(adopted, "{}: nothing is adopted", self.row);
+                }
+                Step::Yes(said) => self.step(Step::YesDuring(&[], said)),
+                Step::YesDuring(steps, said) => {
+                    let taken = self.says_yes(&self.local_root(), false, steps);
+                    assert_eq!(taken, said, "{}", self.row);
+                }
+                Step::YesOfASetup(steps, said) => {
+                    let taken = self.says_yes(&self.local_root(), true, steps);
+                    assert_eq!(taken, said, "{}", self.row);
+                }
+                Step::YesOfAnotherMirror(said) => {
+                    let elsewhere = self.root().join("elsewhere");
+                    let taken = self.says_yes(&elsewhere, false, &[]);
+                    assert_eq!(taken, said, "{}", self.row);
+                }
+            }
+        }
+
+        fn ends(&mut self, end: End) {
+            let (what, kept) = (self.row.clone(), self.kept);
+            let profile = self.profile.as_mut().expect("the daemon runs");
+            let words = match end {
+                End::Runs => {
+                    assert!(
+                        profile.tick_until(|profile| !profile.path(kept).exists()),
+                        "{what}: the mirror waits: {:?}",
+                        profile.open_questions()
+                    );
+                    assert_eq!(profile.open_questions(), [""; 0], "{what}");
+                    return;
+                }
+                End::Holds => {
+                    self.step(Step::Tick);
+                    let profile = self.profile.as_ref().expect("the daemon runs");
+                    assert!(profile.path(kept).is_file(), "{what}: the mirror ran");
+                    assert!(!profile.runs(), "{what}");
+                    return;
+                }
+                End::Asks(words) => words,
+            };
             assert!(
                 profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
-                "{opens}: {:?}",
+                "{what}: {:?}",
                 profile.open_questions()
             );
-            assert!(profile.path("cloud/cloud.txt").is_file(), "{opens}");
+            self.step(Step::Tick);
+            let profile = self.profile.as_ref().expect("the daemon runs");
+            assert!(profile.path(kept).is_file(), "{what}: the mirror ran");
+            let question = question_about_the_mirror(profile);
+            match words {
+                PLAIN => assert!(
+                    question.starts_with("This profile is set to"),
+                    "{what}: {question}"
+                ),
+                words => assert!(question.contains(words), "{what}: {question}"),
+            }
+        }
+    }
+
+    impl Drop for TableOfAYes {
+        fn drop(&mut self) {
+            for folder in [self.source, "one", "two"] {
+                open_the_folder_in(&self.root().join(folder));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn close_a_folder_in(source: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(source.join("closed"))?;
+        std::fs::set_permissions(
+            source.join("closed"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+    }
+
+    #[cfg(not(unix))]
+    fn close_a_folder_in(_: &Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn open_the_folder_in(source: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                source.join("closed"),
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = source;
+    }
+
+    /// Whether this test can close a folder for itself.
+    fn can_close_a_folder() -> bool {
+        let temp = TempDir::new().expect("temp dir");
+        let is_closed = close_a_folder_in(temp.path()).is_ok()
+            && std::fs::read_dir(temp.path().join("closed")).is_err();
+        open_the_folder_in(temp.path());
+        is_closed
+    }
+
+    const PLAIN: &str = "";
+
+    /// The contract of a yes to a mirror (`docs/architecture/sync-modes.md`):
+    /// it counts for the folder that is at the path of the source when the
+    /// user gives it, and only when that is the folder that the profile
+    /// adopts later, or adopted before. Each row is one order of events.
+    #[test]
+    fn a_yes_counts_for_the_folder_that_was_there_and_is_adopted() {
+        use crate::mirror_source::Moment::{AfterTheFirstRead, BeforeTheSecondRead};
+        use End::{Asks, Runs};
+        use Holds::{AClosedFolder, AFile, AHiddenFile, Nothing};
+        use Said::{Counts, HasAnotherText, Refused};
+        use Step::{
+            At, Away, Fill, ForgetTheReason, Marked, NothingTells, OtherWords, Start,
+            SwapInTheLook, Tick, Yes, YesDuring, YesOfASetup, YesOfAnotherMirror,
+        };
+        const EMPTY: &str = "was empty";
+        const ANOTHER: &str = "is not as it was";
+        const CANNOT_TELL: &str = "cannot tell whether";
+        const NOT_ALL_READ: &str = "that it could read";
+        const ONE: Step = At("one");
+        const TWO: Step = At("two");
+        let rows: &[(&str, &[Step], End)] = &[
+            // The profile adopted no folder before the yes.
+            ("1", &[ONE, Fill(AFile), Yes(Counts), Start], Runs),
+            (
+                "1, away and back before the start",
+                &[ONE, Fill(AFile), Yes(Counts), Away, ONE, Start],
+                Runs,
+            ),
+            (
+                "1, away at the start",
+                &[ONE, Fill(AFile), Yes(Counts), Away, Start, ONE],
+                Runs,
+            ),
+            (
+                "2",
+                &[ONE, Fill(AFile), Yes(Counts), Fill(Nothing), Start],
+                Asks(EMPTY),
+            ),
+            (
+                "3",
+                &[ONE, Fill(AFile), Yes(Counts), TWO, Fill(AFile), Start],
+                Asks(ANOTHER),
+            ),
+            (
+                "3, away at the start",
+                &[ONE, Fill(AFile), Yes(Counts), Away, Start, TWO, Fill(AFile)],
+                Asks(ANOTHER),
+            ),
+            (
+                "4",
+                &[ONE, Fill(AFile), Yes(Counts), NothingTells, Start],
+                Asks(CANNOT_TELL),
+            ),
+            (
+                "5",
+                &[ONE, Fill(Nothing), Yes(Counts), Fill(AFile), Start],
+                Asks(ANOTHER),
+            ),
+            (
+                "6, no folder",
+                &[Yes(Counts), ONE, Fill(AFile), Start],
+                Asks(CANNOT_TELL),
+            ),
+            (
+                "6, no folder until after the start",
+                &[Yes(Counts), Start, ONE, Fill(AFile)],
+                Asks(CANNOT_TELL),
+            ),
+            (
+                "6, not all read",
+                &[ONE, Fill(AClosedFolder), Yes(Counts), Fill(AFile), Start],
+                Asks(CANNOT_TELL),
+            ),
+            (
+                "7, empty",
+                &[ONE, Fill(Nothing), Yes(Counts), Start],
+                Asks(EMPTY),
+            ),
+            (
+                "7, hidden files",
+                &[ONE, Fill(AHiddenFile), Yes(Counts), Start],
+                Asks(EMPTY),
+            ),
+            (
+                "7, not all read",
+                &[ONE, Fill(AFile), Yes(Counts), Fill(AClosedFolder), Start],
+                Asks(NOT_ALL_READ),
+            ),
+            // The profile adopted the folder `one` before the yes.
+            ("8", &[ONE, Fill(AFile), Start, Yes(Counts)], Runs),
+            (
+                "8, the question has a reason",
+                &[ONE, Fill(Nothing), Start, Fill(AFile), Yes(Counts)],
+                Runs,
+            ),
+            (
+                "9",
+                &[ONE, Fill(AFile), Start, Fill(Nothing), Yes(HasAnotherText)],
+                Asks(EMPTY),
+            ),
+            ("10a", &[ONE, Fill(Nothing), Start, Yes(Counts)], Runs),
+            (
+                "10a, after 9",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Fill(Nothing),
+                    Yes(HasAnotherText),
+                    Yes(Counts),
+                ],
+                Runs,
+            ),
+            (
+                "10b, the reason is another folder",
+                &[
+                    TWO,
+                    Fill(AFile),
+                    Yes(Counts),
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Fill(Nothing),
+                    Yes(HasAnotherText),
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "10b, the reason is not all read",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Fill(AClosedFolder),
+                    Yes(HasAnotherText),
+                    Fill(Nothing),
+                    Yes(HasAnotherText),
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "10c",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Fill(AClosedFolder),
+                    Yes(HasAnotherText),
+                ],
+                Asks(NOT_ALL_READ),
+            ),
+            (
+                "10c, the reason is an empty folder",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Start,
+                    Fill(AClosedFolder),
+                    Yes(HasAnotherText),
+                ],
+                Asks(NOT_ALL_READ),
+            ),
+            (
+                "10c, and the yes to it",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Fill(AClosedFolder),
+                    Yes(HasAnotherText),
+                    Yes(Counts),
+                ],
+                Runs,
+            ),
+            (
+                "11",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    TWO,
+                    Fill(AFile),
+                    Yes(Refused),
+                    Tick,
+                    Yes(Refused),
+                    ONE,
+                ],
+                Asks(PLAIN),
+            ),
+            (
+                "12",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Away,
+                    Yes(Refused),
+                    Tick,
+                    Yes(Refused),
+                    ONE,
+                ],
+                Asks(PLAIN),
+            ),
+            // The profile adopts a folder during the look of the yes.
+            (
+                "13",
+                &[Start, ONE, Fill(AFile), YesDuring(&[Tick], Counts)],
+                Runs,
+            ),
+            (
+                "14, another folder at the second look",
+                &[
+                    Start,
+                    ONE,
+                    Fill(AFile),
+                    YesDuring(&[TWO, Fill(AFile), Tick], Refused),
+                    ONE,
+                    Yes(Refused),
+                    TWO,
+                ],
+                Asks(PLAIN),
+            ),
+            (
+                "14, an empty folder at the look, and another one is adopted",
+                &[
+                    Start,
+                    ONE,
+                    Fill(Nothing),
+                    YesDuring(&[TWO, Fill(AFile), Tick, ONE], Refused),
+                    TWO,
+                ],
+                Asks(PLAIN),
+            ),
+            (
+                "14, the folder of the yes is back, and another one is adopted",
+                &[
+                    Start,
+                    ONE,
+                    Fill(AFile),
+                    YesDuring(&[TWO, Fill(AFile), Tick, ONE], Refused),
+                    TWO,
+                ],
+                Asks(PLAIN),
+            ),
+            (
+                "14, no folder at the first look",
+                &[Start, YesDuring(&[ONE, Fill(AFile), Tick], Refused)],
+                Asks(PLAIN),
+            ),
+            (
+                "14, it gets empty before the second look",
+                &[
+                    Start,
+                    ONE,
+                    Fill(AFile),
+                    YesDuring(&[Tick, Fill(Nothing)], Refused),
+                ],
+                Asks(PLAIN),
+            ),
+            (
+                "14, a file comes after the first look",
+                &[
+                    Start,
+                    ONE,
+                    Fill(Nothing),
+                    YesDuring(&[Fill(AFile), Tick], Refused),
+                ],
+                Asks(PLAIN),
+            ),
+            // The folder has an identity before the profile adopts it.
+            (
+                "13, the folder has a marker",
+                &[Start, ONE, Marked, Fill(AFile), YesDuring(&[Tick], Counts)],
+                Runs,
+            ),
+            (
+                "14, the folder has a marker, and another one is adopted",
+                &[
+                    Start,
+                    ONE,
+                    Marked,
+                    Fill(AFile),
+                    YesDuring(&[TWO, Fill(AFile), Tick, ONE], Refused),
+                    TWO,
+                ],
+                Asks(PLAIN),
+            ),
+            // The profile, or its question, is another one than the user
+            // read about.
+            (
+                "15",
+                &[ONE, Fill(AFile), Start, YesOfAnotherMirror(Refused)],
+                Asks(PLAIN),
+            ),
+            (
+                "15, nothing is adopted",
+                &[ONE, Fill(AFile), YesOfAnotherMirror(Refused), Start],
+                Asks(PLAIN),
+            ),
+            (
+                "16",
+                &[
+                    Start,
+                    ONE,
+                    Marked,
+                    Fill(AFile),
+                    YesDuring(&[Fill(Nothing), Tick], HasAnotherText),
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "16, a setup",
+                &[
+                    ONE,
+                    Marked,
+                    Fill(AFile),
+                    YesOfASetup(&[Fill(Nothing), Start], HasAnotherText),
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "13, a setup",
+                &[ONE, Marked, Fill(AFile), YesOfASetup(&[Start], Counts)],
+                Runs,
+            ),
+            (
+                "16, the question has the words of another build",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Start,
+                    OtherWords,
+                    Yes(HasAnotherText),
+                    Yes(Counts),
+                ],
+                Runs,
+            ),
+            (
+                "16, the question has a reason and the state has none",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Start,
+                    ForgetTheReason,
+                    Fill(AFile),
+                    Yes(HasAnotherText),
+                ],
+                Asks(PLAIN),
+            ),
+            // Another folder comes to the path while the look reads.
+            (
+                "18",
+                &[
+                    TWO,
+                    Fill(AFile),
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Fill(Nothing),
+                    SwapInTheLook("two", AfterTheFirstRead),
+                    Yes(Refused),
+                    ONE,
+                ],
+                Asks(PLAIN),
+            ),
+            (
+                "18, nothing is adopted",
+                &[
+                    TWO,
+                    Fill(AFile),
+                    ONE,
+                    Fill(Nothing),
+                    SwapInTheLook("two", AfterTheFirstRead),
+                    Yes(Counts),
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                ],
+                Asks(CANNOT_TELL),
+            ),
+            (
+                "18, nothing tells the folders, and the adopted one comes back",
+                &[
+                    TWO,
+                    Fill(AFile),
+                    ONE,
+                    Fill(AFile),
+                    NothingTells,
+                    Start,
+                    Fill(Nothing),
+                    TWO,
+                    SwapInTheLook("one", BeforeTheSecondRead),
+                    Yes(Refused),
+                ],
+                Asks(PLAIN),
+            ),
+            // A mirror whose yes counted carries over what the user does,
+            // and the check of the root holds it for another folder.
+            (
+                "19",
+                &[ONE, Fill(AFile), Start, Yes(Counts), Fill(Nothing)],
+                Runs,
+            ),
+            (
+                "after the yes, another folder comes",
+                &[ONE, Fill(AFile), Start, Yes(Counts), TWO, Fill(AFile)],
+                End::Holds,
+            ),
+            (
+                "after the yes, another folder comes and goes",
+                &[ONE, Fill(AFile), Start, Yes(Counts), TWO, Tick, ONE],
+                Runs,
+            ),
+        ];
+        let can_close = can_close_a_folder();
+        for mode in [SyncMode::PushOnly, SyncMode::PullOnly] {
+            for (row, steps, end) in rows {
+                let closes = |step: &Step| matches!(step, Fill(AClosedFolder));
+                if !can_close && steps.iter().any(closes) {
+                    continue;
+                }
+                let _hooks = crate::root_identity::DiskHooks;
+                let row = format!("{}, row {row}", mode.as_config_value());
+                let mut table = TableOfAYes::new(row, mode);
+                for step in *steps {
+                    table.step(*step);
+                }
+                table.ends(*end);
+            }
         }
     }
 
@@ -10099,18 +10881,14 @@ mod tests {
         }
     }
 
-    /// The record of the missing folder never landed, and the commit of
-    /// the tick that adopts the folder and ends the old confirmation
-    /// fails: both are as before, and only the daemon knows better.
+    /// The commit of the tick that adopts the folder and ends the old
+    /// confirmation fails. Both are as before, and the next look compares
+    /// again.
     #[test]
     fn an_adoption_that_is_not_saved_brings_no_old_confirmation_back() {
         let mut profile =
             ChangingProfile::at_its_first_contact("home", "cloud", "pull-only", &["home"]);
         waits_for_the_source(&mut profile, "cloud", "cloud", "home/home.txt");
-        profile
-            .database()
-            .delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)
-            .expect("no record");
         confirm_the_mirror(&profile.temp, &profile.config_path, &profile.clock);
         profile.multi.slots[0]
             .runtime
@@ -10179,80 +10957,19 @@ mod tests {
             .question
     }
 
-    /// The two folders of a mirror. The one that it copies from holds
-    /// `entries` only, where a name with a `/` at its end is a folder, and
-    /// the other one holds a file.
-    fn folders_with_an_empty_source(mode: &str, entries: &[&str]) -> TempDir {
-        let (source, kept) = match mode {
-            "push-only" => ("home", "cloud/cloud.txt"),
-            _ => ("cloud", "home/home.txt"),
+    /// The two folders of a mirror. The one that it copies from is empty,
+    /// and the other one holds a file.
+    fn folders_with_an_empty_source(mode: &str) -> TempDir {
+        let kept = match mode {
+            "push-only" => "cloud/cloud.txt",
+            _ => "home/home.txt",
         };
         let temp = TempDir::new().expect("temp dir");
         for folder in ["home", "cloud"] {
             std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
         }
         std::fs::write(temp.path().join(kept), b"kept").expect("file");
-        for entry in entries {
-            let path = temp.path().join(source).join(entry);
-            match entry.strip_suffix('/') {
-                Some(_) => std::fs::create_dir(path).expect("folder"),
-                None => std::fs::write(path, b"os").expect("file"),
-            }
-        }
         temp
-    }
-
-    /// The user confirmed the mirror, and at the first contact the folder
-    /// that it copies from holds nothing of the user. Nobody saw it
-    /// missing. The mirror asks one more time and says what it removes.
-    #[test]
-    fn a_confirmed_mirror_asks_again_when_its_source_is_empty_at_the_first_contact() {
-        for (mode, kept) in [
-            ("push-only", "cloud/cloud.txt"),
-            ("pull-only", "home/home.txt"),
-        ] {
-            for holds in [
-                &[][..],
-                &[".DS_Store"],
-                // A new disk, and a stop while the marker was written.
-                &[".fseventsd/", ".Trash-501/", ".vapor-tmp-root-1"],
-                // The same on exFAT.
-                &["._.Trashes", "._.vapor-root"],
-            ] {
-                let what = format!("{mode} {holds:?}");
-                let temp = folders_with_an_empty_source(mode, holds);
-                let config = ChangingProfile::config(temp.path(), "home", "cloud", mode);
-                let mut profile = ChangingProfile::composed(temp, &config, true);
-                assert!(
-                    profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
-                    "{what}: {:?}",
-                    profile.open_questions()
-                );
-                for _ in 0..10 {
-                    profile.tick();
-                }
-                assert!(profile.path(kept).is_file(), "{what}: the mirror ran");
-                let question = question_about_the_mirror(&profile);
-                assert!(
-                    question.contains("is empty") && question.contains("removes every file"),
-                    "{what}: {question}"
-                );
-
-                // A restart asks nothing new, and a yes runs the mirror.
-                profile.restart();
-                for _ in 0..5 {
-                    profile.tick();
-                }
-                assert_eq!(question_about_the_mirror(&profile), question, "{what}");
-                profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
-                assert!(
-                    profile.tick_until(|profile| !profile.path(kept).exists()),
-                    "{what}: {:?}",
-                    profile.open_questions()
-                );
-                assert!(profile.open_questions().is_empty(), "{what}");
-            }
-        }
     }
 
     /// With the daemon stopped, the user confirms a mirror and then picks
@@ -10264,7 +10981,7 @@ mod tests {
             ("push-only", "pull-only", "cloud/cloud.txt"),
             ("pull-only", "push-only", "home/home.txt"),
         ] {
-            let temp = folders_with_an_empty_source(mode, &[]);
+            let temp = folders_with_an_empty_source(mode);
             let of = |mode| ChangingProfile::config(temp.path(), "home", "cloud", mode);
             let (config, config_path) = (of(other), temp.path().join("vapor.json"));
             std::fs::write(&config_path, of(mode)).expect("config");
@@ -10293,7 +11010,7 @@ mod tests {
     #[test]
     fn a_tick_that_fails_after_the_adoption_leaves_the_mirror_held() {
         use crate::clock::Clock as _;
-        let temp = folders_with_an_empty_source("pull-only", &[]);
+        let temp = folders_with_an_empty_source("pull-only");
         let config = ChangingProfile::config(temp.path(), "home", "cloud", "pull-only");
         let mut profile = ChangingProfile::composed(temp, &config, true);
         let missing = crate::root_identity::MISSING_DECISION_KIND;
@@ -10379,71 +11096,6 @@ mod tests {
                 "{mode}: {:?}",
                 profile.open_questions()
             );
-        }
-    }
-
-    /// The folder goes before the first look, and the write that records
-    /// it fails. The user answers the question from before.
-    #[test]
-    fn a_yes_counts_for_no_folder_while_the_record_of_that_is_owed() {
-        let temp = TempDir::new().expect("temp dir");
-        for (folder, file) in [("home", "home.txt"), ("cloud", "cloud.txt")] {
-            std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
-            std::fs::write(temp.path().join(folder).join(file), b"kept").expect("file");
-        }
-        let config = ChangingProfile::config(temp.path(), "home", "cloud", "push-only");
-        let mut profile = ChangingProfile::composed(temp, &config, false);
-        profile.multi.slots[0].runtime.state_db_mut().fail_writes(
-            "INSERT",
-            "state_entries",
-            &format!(
-                "NEW.key = '{}'",
-                constants::state::ONE_WAY_SOURCE_MISSING_KEY
-            ),
-        );
-        std::fs::rename(profile.path("home"), profile.path("away")).expect("unplug");
-        profile.tick();
-        profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
-        profile.multi.slots[0]
-            .runtime
-            .state_db_mut()
-            .clear_write_faults();
-        profile.tick();
-        std::fs::create_dir_all(profile.path("home")).expect("another disk");
-        std::fs::write(profile.path("home/other.txt"), b"other").expect("its file");
-        for _ in 0..10 {
-            profile.tick();
-        }
-        assert!(
-            profile.path("cloud/cloud.txt").is_file(),
-            "the mirror ran on a yes for no folder"
-        );
-        assert!(
-            profile.asks(ASKS_FOR_THE_MIRROR),
-            "{:?}",
-            profile.open_questions()
-        );
-    }
-
-    /// One file of the user is enough: the confirmation counts, and
-    /// nothing is asked.
-    #[test]
-    fn a_confirmed_mirror_with_a_file_in_its_source_asks_nothing() {
-        for (mode, source, target) in [
-            ("push-only", "home", "cloud"),
-            ("pull-only", "cloud", "home"),
-        ] {
-            let mut profile =
-                ChangingProfile::at_its_first_contact("home", "cloud", mode, &[source, target]);
-            assert!(
-                profile.tick_until(|profile| {
-                    profile.path(&format!("{target}/{source}.txt")).is_file()
-                        && !profile.path(&format!("{target}/{target}.txt")).exists()
-                }),
-                "{mode}: {:?}",
-                profile.open_questions()
-            );
-            assert!(profile.open_questions().is_empty(), "{mode}");
         }
     }
 
@@ -10591,8 +11243,10 @@ mod tests {
     #[test]
     fn a_yes_to_a_question_about_a_missing_source_is_ignored() {
         use crate::clock::Clock as _;
-        let mut profile =
-            ChangingProfile::at_its_first_contact("home", "cloud", "pull-only", &["home"]);
+        let temp = folders_with_an_empty_source("pull-only");
+        std::fs::remove_dir(temp.path().join("cloud")).expect("no folder");
+        let config = ChangingProfile::config(temp.path(), "home", "cloud", "pull-only");
+        let mut profile = ChangingProfile::composed(temp, &config, false);
         waits_for_the_source(&mut profile, "cloud", "cloud", "home/home.txt");
         crate::one_way::ask(
             &mut profile.database(),
@@ -10665,6 +11319,43 @@ mod tests {
             "{:?}",
             profile.open_questions()
         );
+    }
+
+    /// A command opened the question about the mirror, and then the disk of
+    /// its folder left. A yes would be for no folder, so the question goes
+    /// until the folder is back.
+    #[test]
+    fn no_question_about_a_mirror_is_open_while_its_folder_is_away() {
+        use crate::clock::Clock as _;
+        let temp = TempDir::new().expect("temp dir");
+        for (folder, file) in [("home", "home.txt"), ("cloud", "cloud.txt")] {
+            std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+            std::fs::write(temp.path().join(folder).join(file), b"kept").expect("file");
+        }
+        let database = temp.path().join("state/profiles/home/vapor.sqlite");
+        std::fs::create_dir_all(database.parent().expect("parent")).expect("state");
+        let home = vapor_shared::paths::canonicalize(&temp.path().join("home")).expect("home");
+        crate::one_way::ask(
+            &mut DurableStateDb::open(&database).expect("open"),
+            SyncMode::PushOnly,
+            &home,
+            "filesystem",
+            &temp.path().join("cloud").display().to_string(),
+            ManualClock::at_now().now_system(),
+        )
+        .expect("ask")
+        .expect("a question");
+        std::fs::rename(temp.path().join("home"), temp.path().join("away")).expect("unplug");
+        let config = ChangingProfile::config(temp.path(), "home", "cloud", "push-only");
+        let mut profile = ChangingProfile::composed(temp, &config, false);
+        waits_for_the_source(&mut profile, "local", "home", "cloud/cloud.txt");
+        std::fs::rename(profile.path("away"), profile.path("home")).expect("plug in");
+        assert!(
+            profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+            "{:?}",
+            profile.open_questions()
+        );
+        assert!(profile.path("cloud/cloud.txt").is_file());
     }
 
     /// Two paths can stop being one folder with no change of the

@@ -355,6 +355,18 @@ name the file. A volume can give the number of a removed file to a new
 one, as ext4 does, and Windows gives none. Compare the size and the
 modification time with it.
 
+`fs_ops::volume_mark` gives the UUID of a volume only when it is on the
+disk. macOS makes the one of a FAT or exFAT volume from its serial number
+(a UUID of version 3). A card with no serial number has none. When two
+FAT cards with no number, or with the same one, are mounted at one time,
+macOS makes up a random UUID (version 4) for the second one, for that
+mount only: the next mount has another one or none. `volume_mark` reads
+the kind of the file system in the same `getattrlist` call and gives
+`None` for such a UUID. The random UUID of an APFS volume is on the disk
+and counts. Seen in a guest with macOS 27: 24 cards of each kind with a
+serial number had version 3, and each made-up one had version 4. An exact
+copy of a disk has the mark of its original.
+
 ### `ProcessSupervisor`
 
 Graceful shutdown handler registration.

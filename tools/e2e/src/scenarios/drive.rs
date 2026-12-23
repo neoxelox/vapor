@@ -322,7 +322,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S236",
             name: "drive-mirror-compares-before-it-downloads",
-            proves: "with Google Drive, a pull-only mirror compares a file before it downloads it: the same bytes written in place, a change of mode, a new version in Drive with the same bytes, and the same bytes in place again bring no download, no request for content, and no new inode; after the new version, the md5 that the stat of Drive gives answers for it; other bytes of the same size bring the content of the cloud back with a download",
+            proves: "with Google Drive, a yes to a pull-only mirror that comes before the daemon runs looks into the account, and the mirror starts with no second question; it compares a file before it downloads it: the same bytes written in place, a change of mode, a new version in Drive with the same bytes, and the same bytes in place again bring no download, no request for content, and no new inode; after the new version, the md5 that the stat of Drive gives answers for it; other bytes of the same size bring the content of the cloud back with a download",
             needs: NEEDS_UNIX,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(mirror_compares_before_it_downloads(ctx)),
@@ -3647,13 +3647,26 @@ fn mirror_compares_before_it_downloads(ctx: &mut Ctx) -> Result<(), Failure> {
     let body = "the bytes of the cloud\n";
     cloud.write("same.txt", body.as_bytes())?;
     cloud.write("other.txt", body.as_bytes())?;
-    ctx.cli_for(&home).config_set("syncMode", "pull-only")?;
     let sign_in = ctx.drive()?.sign_in()?;
     ctx.drive_sign_in(&home, &sign_in.document())?;
+    // The yes comes before the daemon saw the cloud folder. The command
+    // looks into the account, so the mirror asks nothing at its start.
+    let cli = ctx.cli_for(&home);
+    let set = ["profiles", "set", constants::profile::DEFAULT_PROFILE_ID];
+    let set = cli.json(&[&set[..], &["--mode", "pull-only", "--json"]].concat())?;
+    cli.ok(&[
+        "decisions",
+        "resolve",
+        &set["question"]["id"].to_string(),
+        "--choose",
+        constants::decision::OPTION_ENABLE,
+    ])?;
     ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
-    ctx.confirm_one_way(&home)?;
-    ctx.cli_for(&home)
-        .wait_run_state(constants::run_state::RUNNING, STARTUP)?;
+    cli.wait_run_state(constants::run_state::RUNNING, STARTUP)?;
+    ensure!(
+        super::modes::open_decisions(&cli)?.is_empty(),
+        "the mirror asks again for the folder that the user confirmed"
+    );
     let (same, other) = (home.local.join("same.txt"), home.local.join("other.txt"));
     ctx.wait_exists(&same, FROM_THE_CLOUD)?;
     ctx.wait_exists(&other, FROM_THE_CLOUD)?;

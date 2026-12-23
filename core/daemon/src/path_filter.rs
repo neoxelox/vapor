@@ -6,7 +6,8 @@ use vapor_shared::constants;
 
 use crate::logging;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EventPathFilterOptions {
     pub use_gitignore: bool,
     pub use_vaporignore: bool,
@@ -227,7 +228,7 @@ pub(crate) fn nothing_is_there(error: &std::io::Error) -> bool {
 }
 
 /// `error` in words for a user.
-fn cause_of(error: &std::io::Error) -> String {
+pub(crate) fn cause_of(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
         _ => error.to_string(),
@@ -914,9 +915,9 @@ impl RuleSet {
         Self::new(rules, globs_per_set)
     }
 
-    /// What the last of these rules that names the folder `normalized`
-    /// does with it; `None` when none names it.
-    fn decides_folder(&self, normalized: &str) -> Option<RuleAction> {
+    /// What the last of these rules that names `normalized`, a folder or a
+    /// file, does with it; `None` when none names it.
+    fn decides(&self, normalized: &str, is_folder: bool) -> Option<RuleAction> {
         if self.rules.is_empty() {
             return None;
         }
@@ -925,8 +926,13 @@ impl RuleSet {
         let matcher = self
             .matcher
             .get_or_init(|| RuleMatcher::build(&self.rules, self.globs_per_set).0);
-        let named_by = matcher.last_matches(normalized).as_folder?;
-        Some(self.rules[named_by].action)
+        let last = matcher.last_matches(normalized);
+        let named_by = if is_folder {
+            last.as_folder
+        } else {
+            last.as_file
+        };
+        Some(self.rules[named_by?].action)
     }
 }
 
@@ -979,47 +985,61 @@ impl FoundIgnoreFiles {
                     continue;
                 }
             };
-            let mut rules_of = |used: bool, file_name: &str| {
-                let is_there = used
-                    && entries.iter().any(|(path, file_type)| {
-                        path.file_name().is_some_and(|name| name == file_name)
-                            && (file_type.is_file() || file_type.is_symlink())
-                    });
-                match is_there {
-                    true => found.read(watch_root, &folder, folder.join(file_name)),
-                    false => Vec::new(),
-                }
+            let is_there = |file_name: &str| {
+                entries.iter().any(|(path, file_type)| {
+                    path.file_name().is_some_and(|name| name == file_name)
+                        && (file_type.is_file() || file_type.is_symlink())
+                })
             };
-            let gitignore = rules_of(
-                options.use_gitignore,
-                constants::filtering::GIT_IGNORE_FILE_NAME,
-            );
-            let vaporignore = rules_of(
-                options.use_vaporignore,
-                constants::filtering::VAPOR_IGNORE_FILE_NAME,
-            );
-            let nearest = if gitignore.is_empty() && vaporignore.is_empty() {
-                above
-            } else {
-                found.folders.push(FolderRules {
-                    folder,
-                    above,
-                    gitignore: RuleSet::new(gitignore, globs_per_set),
-                    vaporignore: RuleSet::new(vaporignore, globs_per_set),
-                });
-                Some(found.folders.len() - 1)
-            };
+            let nearest = found.enter(watch_root, options, folder, above, &is_there, globs_per_set);
             for (path, file_type) in entries {
                 if file_type.is_dir()
                     && !is_git_folder(&path)
                     && !is_internal_artifact(&path)
-                    && found.let_sync(watch_root, &path, nearest, first, last)
+                    && found.let_sync(watch_root, &path, true, nearest, first, last)
                 {
                     pending.push((path, nearest));
                 }
             }
         }
         found
+    }
+
+    /// Reads the ignore files of `folder`, by the names that `is_there`
+    /// finds in it. `above` is the nearest folder above it that gives
+    /// rules, as its place in [`Self::folders`]. Returns that place for
+    /// what is in the folder.
+    fn enter(
+        &mut self,
+        watch_root: &Path,
+        options: &EventPathFilterOptions,
+        folder: PathBuf,
+        above: Option<usize>,
+        is_there: &dyn Fn(&str) -> bool,
+        globs_per_set: usize,
+    ) -> Option<usize> {
+        let mut rules_of = |used: bool, file_name: &str| match used && is_there(file_name) {
+            true => self.read(watch_root, &folder, folder.join(file_name)),
+            false => Vec::new(),
+        };
+        let gitignore = rules_of(
+            options.use_gitignore,
+            constants::filtering::GIT_IGNORE_FILE_NAME,
+        );
+        let vaporignore = rules_of(
+            options.use_vaporignore,
+            constants::filtering::VAPOR_IGNORE_FILE_NAME,
+        );
+        if gitignore.is_empty() && vaporignore.is_empty() {
+            return above;
+        }
+        self.folders.push(FolderRules {
+            folder,
+            above,
+            gitignore: RuleSet::new(gitignore, globs_per_set),
+            vaporignore: RuleSet::new(vaporignore, globs_per_set),
+        });
+        Some(self.folders.len() - 1)
     }
 
     /// The rules of the ignore file at `path` in `folder`.
@@ -1048,8 +1068,8 @@ impl FoundIgnoreFiles {
         rules
     }
 
-    /// Whether the rules let the folder at `path` sync, in a folder that
-    /// syncs itself. `nearest` is the place in [`Self::folders`] of the
+    /// Whether the rules let `path`, a folder or a file, sync, in a folder
+    /// that syncs itself. `nearest` is the place in [`Self::folders`] of the
     /// nearest folder above it that gives rules. The rules are asked from
     /// the last one to the first, in the order in which
     /// [`Self::take_rules`] puts them.
@@ -1057,6 +1077,7 @@ impl FoundIgnoreFiles {
         &self,
         watch_root: &Path,
         path: &Path,
+        is_folder: bool,
         nearest: Option<usize>,
         first: &RuleSet,
         last: &RuleSet,
@@ -1073,7 +1094,7 @@ impl FoundIgnoreFiles {
             .chain(folders_above().map(|folder| &folder.vaporignore))
             .chain(folders_above().map(|folder| &folder.gitignore))
             .chain(std::iter::once(first))
-            .find_map(|rules| rules.decides_folder(&normalized));
+            .find_map(|rules| rules.decides(&normalized, is_folder));
         decision != Some(RuleAction::Ignore)
     }
 
@@ -1105,6 +1126,75 @@ impl FoundIgnoreFiles {
             .entry(lookup_key(&why.folder))
             .or_default()
             .push(why);
+    }
+}
+
+/// The rules of a tree, read folder by folder on the way down, for a walk
+/// that ends early. It judges as the filter of the whole tree does.
+pub(crate) struct RulesOnTheWay<'a> {
+    watch_root: &'a Path,
+    options: &'a EventPathFilterOptions,
+    first: RuleSet,
+    last: RuleSet,
+    found: FoundIgnoreFiles,
+}
+
+/// A folder that the walk entered, for what is in it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Entered(Option<usize>);
+
+impl<'a> RulesOnTheWay<'a> {
+    pub(crate) fn new(watch_root: &'a Path, options: &'a EventPathFilterOptions) -> Self {
+        Self {
+            watch_root,
+            options,
+            first: RuleSet::of_user_rules(&options.pre_user_rules, GLOBS_PER_SET),
+            last: RuleSet::of_user_rules(&options.post_user_rules, GLOBS_PER_SET),
+            found: FoundIgnoreFiles::default(),
+        }
+    }
+
+    /// Reads the ignore files of `folder`, which is in `above`. `None` when
+    /// one of them cannot be read, or when the system does not show the
+    /// folder or say if one is in it: nothing in the folder syncs then. A
+    /// folder that is not there has none.
+    pub(crate) fn enter(&mut self, folder: &Path, above: Entered) -> Option<Entered> {
+        let is_known = std::cell::Cell::new(true);
+        let is_there = |file_name: &str| match fs::symlink_metadata(folder.join(file_name)) {
+            Ok(found) => !found.is_dir(),
+            Err(error) => {
+                is_known.set(is_known.get() && nothing_is_there(&error));
+                false
+            }
+        };
+        let nearest = self.found.enter(
+            self.watch_root,
+            self.options,
+            folder.to_path_buf(),
+            above.0,
+            &is_there,
+            GLOBS_PER_SET,
+        );
+        let is_shown = match fs::read_dir(folder) {
+            Ok(_) => true,
+            Err(error) => nothing_is_there(&error),
+        };
+        let is_known = is_shown
+            && is_known.get()
+            && !self.found.unknown_rules.contains_key(&lookup_key(folder));
+        is_known.then_some(Entered(nearest))
+    }
+
+    /// Whether the rules let `path` sync, which is in the folder `entered`.
+    pub(crate) fn let_sync(&self, path: &Path, is_folder: bool, entered: Entered) -> bool {
+        self.found.let_sync(
+            self.watch_root,
+            path,
+            is_folder,
+            entered.0,
+            &self.first,
+            &self.last,
+        )
     }
 }
 

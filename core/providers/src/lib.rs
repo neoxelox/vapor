@@ -813,6 +813,14 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// The folder on this device that `cloud_root` names, for a backend
+    /// whose cloud is a folder on a disk. The engine can then look at it
+    /// as it looks at a local root. `None` for each other backend.
+    fn root_on_this_device(&self, cloud_root: &str) -> Result<Option<PathBuf>, ProviderError> {
+        let _ = cloud_root;
+        Ok(None)
+    }
+
     /// Adopts the current root as the profile's root: writes the
     /// marker where the backend needs one and returns the identity
     /// [`root_identity`](Self::root_identity) will report from then on
@@ -857,6 +865,27 @@ pub trait Provider: Send + Sync {
     /// reconcile walks stay slice-interruptible). `directory` may be
     /// [`RemotePath::root`].
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError>;
+
+    /// The children of `directory` page by page, for a caller that looks
+    /// for one entry and can stop. `each_page` gets the entries of a page
+    /// and says whether to go on. Returns whether nothing was left to read
+    /// when it ended.
+    ///
+    /// Every entry of [`Self::enumerate`] is in some page, unless the
+    /// caller stopped. No order is promised, of the pages or in one. A page
+    /// can be empty and not be the last, and an empty directory can give no
+    /// page. A name that the store holds two times can come two times. An
+    /// error can come after a page, and says nothing about the pages before
+    /// it. The default gives one page, for a backend that reads a directory
+    /// at once.
+    fn enumerate_pages(
+        &self,
+        directory: &RemotePath,
+        each_page: &mut dyn FnMut(Vec<RemoteEntry>) -> bool,
+    ) -> Result<bool, ProviderError> {
+        each_page(self.enumerate(directory)?);
+        Ok(true)
+    }
 
     /// The children of `directory` as [`Self::enumerate`] gives them,
     /// and with them the names in it that cannot be a sync path. Such a
@@ -1653,8 +1682,55 @@ impl TransferSession for NoopTransferSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What each [`Provider::enumerate_pages`] does. `directory` holds two
+    /// entries or more, and no directory is at `gone`.
+    pub(crate) fn contract_of_pages(
+        provider: &dyn Provider,
+        directory: &RemotePath,
+        gone: &RemotePath,
+    ) {
+        use std::collections::BTreeSet;
+        let paths = |entries: Vec<RemoteEntry>| -> BTreeSet<String> {
+            let path = |entry: RemoteEntry| entry.path.as_str().to_string();
+            entries.into_iter().map(path).collect()
+        };
+        let listed = paths(provider.enumerate(directory).expect("list"));
+        assert!(listed.len() > 1, "{listed:?}");
+        let mut all = BTreeSet::new();
+        let ended = provider.enumerate_pages(directory, &mut |page| {
+            all.extend(paths(page));
+            true
+        });
+        assert_eq!((ended, all), (Ok(true), listed));
+
+        let mut found = false;
+        provider
+            .enumerate_pages(directory, &mut |page| {
+                assert!(!found, "a page after the caller stopped");
+                found = !page.is_empty();
+                !found
+            })
+            .expect("pages");
+        assert!(found);
+
+        let no_page = &mut |_| panic!("a page of a directory that is gone");
+        let error = provider.enumerate_pages(gone, no_page).expect_err("gone");
+        assert_eq!(error.kind, ProviderErrorKind::NotFound, "{error}");
+    }
+
+    #[test]
+    fn a_folder_on_a_disk_keeps_the_contract_of_pages() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(folder.path().join(name), name).expect("file");
+        }
+        let provider = filesystem::FilesystemProvider::with_root(folder.path()).expect("provider");
+        let gone = RemotePath::new("gone").expect("path");
+        contract_of_pages(&provider, &RemotePath::root(), &gone);
+    }
 
     #[test]
     fn a_payload_write_with_no_room_is_a_full_device_and_any_other_is_transient() {

@@ -289,6 +289,14 @@ fn contract_upload_stat_download_delete_round_trip() {
             .unwrap_or_else(|error| panic!("{name}: listing failed: {error}"));
         assert_eq!(listing.entries, listed, "{name}");
         assert!(listing.unsyncable.is_empty(), "{name}");
+        let mut by_page = Vec::new();
+        let ended = provider
+            .enumerate_pages(&RemotePath::new("docs").expect("path"), &mut |page| {
+                by_page.extend(page);
+                true
+            })
+            .unwrap_or_else(|error| panic!("{name}: pages failed: {error}"));
+        assert!(ended && by_page == listed, "{name}: {by_page:?}");
 
         // Download round-trips the bytes.
         let destination = scratch.path().join("downloaded.bin");

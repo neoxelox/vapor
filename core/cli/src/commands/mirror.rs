@@ -6,13 +6,18 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRequest};
 use vapor_daemon::decision_loss::Trashes;
-use vapor_daemon::one_way;
-use vapor_daemon::profiles::ResolvedProfile;
-use vapor_daemon::state_db::{DurableStateDb, StateDbError};
+use vapor_daemon::mirror_source::{self, NoLook, SourceLook};
+use vapor_daemon::one_way::{self, MirrorRoots, Yes};
+use vapor_daemon::path_filter::EventPathFilterOptions;
+use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
+use vapor_daemon::state_db::{DecisionRecord, DurableStateDb, StateDbError};
 use vapor_shared::SyncMode;
 use vapor_shared::config::VaporConfigLoadResult;
+use vapor_shared::constants::{self, folders};
 
+use super::cloud::Ask;
 use super::decisions::{self, DecisionJson};
 use super::profiles::ProfileStorage;
 use super::refusal::Refusal;
@@ -108,23 +113,129 @@ impl Mirror {
             .is_ok_and(|confirmed| !confirmed)
     }
 
-    /// Records the yes of a user who was asked before the profile was
-    /// written, so the daemon does not ask. `false` when the daemon found
-    /// the folder that the mirror copies from empty since then: the user
-    /// did not read that, and the question of the daemon stays.
-    pub fn acknowledge(
+    /// The mirror that the profile is now.
+    pub fn of_the_profile(load: &VaporConfigLoadResult, profile_id: &str) -> Option<Self> {
+        resolve_profiles(&load.config)
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .and_then(Self::of)
+    }
+
+    /// The parts of the mirror as the state database names them.
+    fn roots(&self) -> MirrorRoots<'_> {
+        MirrorRoots {
+            mode: self.mode,
+            local_root: &self.local_root,
+            provider: &self.provider,
+            cloud_root: &self.cloud_root,
+        }
+    }
+
+    /// The look at the folder that the mirror copies from, for a yes that
+    /// the user gives now. `look` is a look into an account.
+    pub fn look_for_a_yes(
         &self,
-        storage: &ProfileStorage,
-        now: SystemTime,
-    ) -> Result<bool, StateDbError> {
-        one_way::acknowledge_from_a_setup(
-            &mut DurableStateDb::open(self.database(storage))?,
+        load: &VaporConfigLoadResult,
+        look: &mut Ask<'_>,
+    ) -> Result<SourceLook, NoLook> {
+        let rules = EventPathFilterOptions::from_config(&load.config);
+        let in_an_account = || {
+            let request = CloudRequest {
+                provider: self.provider.clone(),
+                profile_id: self.profile_id.clone(),
+                look: CloudLook::Source {
+                    path: self.cloud_root.clone(),
+                    local_root: self.local_root.clone(),
+                    rules: rules.clone(),
+                },
+            };
+            let no_answer =
+                || NoLook::NoAnswer(constants::provider::display_name(&self.provider).to_string());
+            match look(&request) {
+                CloudAnswer::Source(found) => Ok(found),
+                CloudAnswer::Refused(refusal) => Err(match refusal.code.as_str() {
+                    folders::REFUSAL_GONE | folders::REFUSAL_NOT_A_FOLDER => NoLook::NoFolder,
+                    folders::REFUSAL_NO_ANSWER | folders::REFUSAL_UNREACHABLE => no_answer(),
+                    _ => NoLook::Cannot(refusal.message),
+                }),
+                _ => Err(no_answer()),
+            }
+        };
+        // A build with no client for the provider makes no provider, and the
+        // daemon binary can still look.
+        let cloud_folder = vapor_providers::select_provider(&self.provider)
+            .and_then(|provider| provider.root_on_this_device(&self.cloud_root))
+            .ok()
+            .flatten();
+        mirror_source::look_for_a_yes(
             self.mode,
             &self.local_root,
-            &self.provider,
-            &self.cloud_root,
-            now,
+            cloud_folder.as_deref(),
+            &rules,
+            in_an_account,
         )
+    }
+
+    /// Takes the yes to `question` by the rule of [`one_way::take_a_yes`].
+    /// `answer` records it.
+    pub fn answer(
+        &self,
+        state_db: &mut DurableStateDb,
+        load: &VaporConfigLoadResult,
+        question: &DecisionRecord,
+        look: &mut Ask<'_>,
+        now: SystemTime,
+        answer: impl Fn(&mut DurableStateDb) -> Result<DecisionRecord, StateDbError>,
+    ) -> Result<Yes<DecisionRecord>, StateDbError> {
+        one_way::take_a_yes(
+            state_db,
+            self.roots(),
+            Some(question),
+            &mut || self.look_for_a_yes(load, look),
+            now,
+            answer,
+        )
+    }
+
+    /// Records the yes of a user who was asked before the profile was
+    /// written, so the daemon does not ask. `found` is the look at that
+    /// yes. `false` when the yes does not count, and when that look saw no
+    /// file that syncs: the question then opens with the profile.
+    pub fn acknowledge(
+        &self,
+        load: &VaporConfigLoadResult,
+        storage: &ProfileStorage,
+        found: Result<SourceLook, NoLook>,
+        look: &mut Ask<'_>,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        if !found.as_ref().is_ok_and(SourceLook::found_a_source) {
+            return Ok(false);
+        }
+        let mut state_db = DurableStateDb::open(self.database(storage))?;
+        let mut found = Some(found);
+        let yes = one_way::take_a_yes(
+            &mut state_db,
+            self.roots(),
+            None,
+            &mut || {
+                found
+                    .take()
+                    .unwrap_or_else(|| self.look_for_a_yes(load, look))
+            },
+            now,
+            |state_db| {
+                one_way::acknowledge(
+                    state_db,
+                    self.mode,
+                    &self.local_root,
+                    &self.provider,
+                    &self.cloud_root,
+                    now,
+                )
+            },
+        )?;
+        Ok(yes == Yes::Counts(()))
     }
 
     /// The question as `vapor decisions list --json` gives it, opened
@@ -166,12 +277,14 @@ impl Mirror {
     /// Answers the question with the yes of a user who read it on this
     /// terminal as `read`, the way `vapor decisions resolve --mark` does.
     /// The daemon applies the answer. When the question has another text
-    /// now, it stays open and this returns that text.
+    /// now, or after the look of this yes, it stays open and this returns
+    /// that text.
     pub fn enable(
         &self,
         load: &VaporConfigLoadResult,
         storage: &ProfileStorage,
         read: &str,
+        look: &mut Ask<'_>,
         now: SystemTime,
     ) -> Result<Option<String>, Refusal> {
         let mut state_db =
@@ -182,15 +295,24 @@ impl Mirror {
         if question.question != read {
             return Ok(Some(question.question));
         }
-        decisions::resolve_in(
+        let answered = decisions::resolve_in(
             &mut state_db,
             load,
             &self.profile_id,
             question.id,
-            one_way::OPTION_ENABLE,
-            Some(&question.mark),
+            decisions::Answer {
+                choice: one_way::OPTION_ENABLE,
+                mark: Some(&question.mark),
+                look,
+            },
             now,
-        )
-        .map(|_| None)
+        );
+        match answered {
+            Ok(_) => Ok(None),
+            Err(refusal) => match self.question_now(storage) {
+                other if other != read => Ok(Some(other)),
+                _ => Err(refusal),
+            },
+        }
     }
 }

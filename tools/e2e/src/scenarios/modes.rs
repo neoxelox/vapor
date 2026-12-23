@@ -371,6 +371,14 @@ pub fn scenarios() -> Vec<Scenario> {
             },
         },
         Scenario {
+            id: "S269",
+            name: "a-yes-is-for-the-folder-that-was-there",
+            proves: "a yes to a push-only mirror that comes before the first start is for the folder that is there then: another folder with files at the path asks one more time, says so, and removes nothing in the cloud, also after a restart; a folder that is away at the start and comes back runs the mirror with no question; a pull-only mirror of a cloud folder whose one file a rule of this device hides asks, and the device keeps its files; a yes for the folder that the profile has now counts only while a file in it syncs, or when the question said that it is empty",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_yes_is_for_the_folder_that_was_there,
+        },
+        Scenario {
             id: "S214",
             name: "removed-profile-comes-back-as-a-new-one",
             proves: "the last profile is removed while the daemon runs, and the install has no profile then; a profile with the same id on the same folders starts with no sync index: what left one side meanwhile comes back from the other, and nothing is deleted or put in the trash",
@@ -823,8 +831,24 @@ fn a_mirror_and_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // In push-only the local folder is the source of truth: the mirror
     // would remove a file that came back in the cloud folder alone.
+    // Nothing is left in it, and the question does not say so: the first
+    // yes changes nothing on either side.
     cli.config_set("syncMode", "push-only")?;
-    let second = ctx.start_daemon_confirming_one_way()?;
+    let kind = ctx.paths.daemon_kind;
+    let second = ctx.start_daemon_in(&home, kind, false)?;
+    let items = || -> Result<Vec<serde_json::Value>, Failure> {
+        let listed = cli.json(&["trash", "list", "--json"])?;
+        let entries = listed["entries"].as_array().cloned().unwrap_or_default();
+        Ok(entries.iter().map(|entry| entry["id"].clone()).collect())
+    };
+    let before = items()?;
+    ctx.confirm_one_way_too_early(&home)?;
+    ensure!(
+        !cli.run_state_is("running") && items()? == before,
+        "a yes that was refused ran the mirror"
+    );
+    ctx.confirm_one_way(&home)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     let back = entry("cloud", "back.txt")?;
     let local = home.local.join("docs/back.txt");
@@ -1840,7 +1864,7 @@ fn a_mirror_asks_about_its_empty_source(
     let asked = asked.unwrap_or_default();
     let words = asked["question"].as_str().unwrap_or_default();
     ensure!(
-        words.contains("is empty") && words.contains("removes every file"),
+        words.contains("was empty") && words.contains("removes every file"),
         "the question does not say what the empty folder does: {words}"
     );
 
@@ -1860,6 +1884,171 @@ fn a_mirror_asks_about_its_empty_source(
     })?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
+    Ok(())
+}
+
+fn a_yes_is_for_the_folder_that_was_there(ctx: &mut Ctx) -> Result<(), Failure> {
+    use vapor_shared::constants;
+    use vapor_shared::constants::decision::{KIND_ONE_WAY_MODE, OPTION_ENABLE};
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    // Three mirrors of one daemon, by the name of the profile. The yes to
+    // each one comes while no daemon runs.
+    let folder = |side: &str, id: &str| home.dir.join(format!("{side}-{id}"));
+    let add_with_a_yes = |id: &str, mode: &str| -> Result<(), Failure> {
+        let added = cli.json(&[
+            "profiles",
+            "add",
+            "--id",
+            id,
+            "--provider",
+            constants::provider::FILESYSTEM,
+            "--local",
+            &folder("local", id).to_string_lossy(),
+            "--cloud",
+            &folder("cloud", id).to_string_lossy(),
+            "--mode",
+            mode,
+            "--json",
+        ])?;
+        cli.ok(&[
+            "decisions",
+            "resolve",
+            &added["question"]["id"].to_string(),
+            "--profile",
+            id,
+            "--choose",
+            OPTION_ENABLE,
+        ])
+        .map(drop)
+    };
+    for id in ["same", "other"] {
+        write_file(&folder("local", id).join("mine.txt"), "mine\n")?;
+        write_file(&folder("cloud", id).join("extra.txt"), "extra\n")?;
+        add_with_a_yes(id, constants::sync_mode::PUSH_ONLY)?;
+        fs::rename(folder("local", id), folder("away", id))?;
+    }
+    write_file(&folder("local", "other").join("theirs.txt"), "theirs\n")?;
+    // The one file of the cloud is hidden by a rule of this device.
+    let hidden = folder("local", "hidden");
+    write_file(&hidden.join(".vaporignore"), ".vaporignore\n*.txt\n")?;
+    write_file(&hidden.join("notes.md"), "notes\n")?;
+    write_file(&folder("cloud", "hidden").join("a.txt"), "a\n")?;
+    add_with_a_yes("hidden", constants::sync_mode::PULL_ONLY)?;
+
+    let extra = |id: &str| folder("cloud", id).join("extra.txt");
+    let asked_by = |id: &str| -> Result<Vec<serde_json::Value>, Failure> {
+        let mut open = open_decisions(&cli)?;
+        open.retain(|decision| {
+            decision["profileId"] == id && decision["kind"] == KIND_ONE_WAY_MODE
+        });
+        Ok(open)
+    };
+    // Each start says one time that the folder of `same` is away.
+    const MISSING: &str =
+        "Local root is missing; holding the profile until it returns. profile_id=same ";
+    ctx.allow_warning(MISSING);
+    let kind = ctx.paths.daemon_kind;
+    let daemon = ctx.start_daemon_in(&home, kind, false)?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "a question about the other folder, or a file that is gone",
+        || asked_by("other").is_ok_and(|asked| !asked.is_empty()) || !extra("other").exists(),
+    )?;
+    ensure!(
+        extra("other").is_file(),
+        "the mirror removed a file of the cloud for a folder that the user did not confirm"
+    );
+    let asked = asked_by("other")?;
+    let words = asked[0]["question"].as_str().unwrap_or_default();
+    ensure!(
+        words.contains("is not as it was when you confirmed"),
+        "the question does not say that the folder is another one: {words}"
+    );
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "a question about the hidden files, or a file that is gone",
+        || {
+            asked_by("hidden").is_ok_and(|asked| {
+                asked.iter().any(|asked| {
+                    let words = asked["question"].as_str().unwrap_or_default();
+                    words.contains("no file in it syncs")
+                })
+            }) || !hidden.join("notes.md").exists()
+        },
+    )?;
+    ctx.stop_daemon(daemon)?;
+    ctx.start_daemon_in(&home, kind, false)?;
+
+    // Longer than the first look at both roots of each profile.
+    std::thread::sleep(Duration::from_secs(8));
+    // The folder that was away is the one of the yes.
+    let log = home.daemon_log();
+    let said_missing = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches(MISSING)
+            .count()
+    };
+    let said_before = said_missing();
+    ensure!(
+        extra("same").is_file() && !folder("local", "same").exists(),
+        "a mirror whose folder is away removed a file, or made the folder"
+    );
+    fs::rename(folder("away", "same"), folder("local", "same"))?;
+    ctx.wait_absent(&extra("same"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&folder("cloud", "same").join("mine.txt"), CONVERGE_TIMEOUT)?;
+    ensure!(
+        asked_by("same")?.is_empty(),
+        "the mirror asked again for the folder that the user confirmed"
+    );
+    ensure!(
+        said_before == 2 && said_missing() == said_before,
+        "the log says {said_before} times that the folder is away before it was back, and {} \
+         times after",
+        said_missing()
+    );
+    ensure!(
+        extra("other").is_file()
+            && asked_by("other")? == asked
+            && hidden.join("notes.md").is_file()
+            && asked_by("hidden")?.len() == 1,
+        "a restart changed a question, or ran a mirror"
+    );
+
+    // The profile adopted the other folder. It gets empty, and the user
+    // answers the question that they read before.
+    let id = asked[0]["id"].to_string();
+    let resolve = [
+        "decisions",
+        "resolve",
+        &id,
+        "--profile",
+        "other",
+        "--choose",
+        OPTION_ENABLE,
+    ];
+    fs::remove_file(folder("local", "other").join("theirs.txt"))?;
+    let refused = cli.run(&resolve)?;
+    let now = asked_by("other")?;
+    let words = now[0]["question"].as_str().unwrap_or_default();
+    ensure!(
+        !refused.success() && now[0]["id"] == asked[0]["id"] && words.contains("was empty"),
+        "a yes for a folder that got empty: {}; the question is now: {words}",
+        refused.combined()
+    );
+    ensure!(
+        extra("other").is_file(),
+        "the mirror removed a file on a yes that was refused"
+    );
+    write_file(&folder("local", "other").join("theirs.txt"), "theirs\n")?;
+    cli.ok(&resolve)?;
+    ctx.wait_absent(&extra("other"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(
+        &folder("cloud", "other").join("theirs.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
     ctx.allow_warning("A one-way mode needs the user's confirmation");
     Ok(())
 }

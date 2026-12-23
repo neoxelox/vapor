@@ -48,6 +48,7 @@ mod left_cloud_folders;
 pub(crate) mod local_hash;
 pub mod logging;
 pub mod metrics;
+pub mod mirror_source;
 pub mod multi_runtime;
 pub mod name_collision;
 pub mod one_way;

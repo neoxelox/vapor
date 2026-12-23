@@ -3909,6 +3909,21 @@ impl DurableStateDb {
         )
     }
 
+    /// [`Self::withdraw_questions_of_kind`] for the ones that have no answer.
+    pub fn withdraw_open_questions_of_kind(
+        &mut self,
+        kind: &str,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        self.write_decisions(
+            "UPDATE pending_decisions
+             SET applied_at_ms = ?1, choice = 'withdrawn', resolved_at_ms = ?1
+             WHERE kind = ?2 AND applied_at_ms IS NULL AND resolved_at_ms IS NULL",
+            params![system_time_to_millis(now)?, kind],
+            now,
+        )
+    }
+
     /// [`Self::withdraw_questions_of_kind`] for the ones whose evidence
     /// has another value than `value` at `key`, or none.
     pub fn withdraw_questions_with_another(

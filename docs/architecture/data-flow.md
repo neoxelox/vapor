@@ -3212,7 +3212,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the top folder of a card. That folder is known by the mark of its
   volume instead (`fs_ops::volume_mark`): the UUID that the volume got
   when it was formatted, which stays with the card at any path and
-  differs from card to card. macOS reads it with `getattrlist`; Linux
+  differs from card to card. A mark that macOS makes up for one mount
+  counts as none (`platform-abstractions.md`). macOS reads it with
+  `getattrlist`; Linux
   takes the name of the link in `/dev/disk/by-uuid` that leads to the
   device of the volume. The record holds a digest of the mark and never
   the mark: the evidence of a question shows the record, and a mark can
@@ -3719,20 +3721,19 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   | `push-only` | never made, no option | made (the device fills it) |
 
   A first contact that finds no folder where none is made opens the
-  same question and ends the confirmation of the mirror
-  (`one_way.source_missing` in `state_entries`, which names the
-  mirror). The one-way question stays closed while the folder is
-  missing. It opens when the profile adopted the folder that came, and
-  the mirror runs after the answer. The setup finds the missing folder
-  first: `vapor profiles check`, `profiles add`, `profiles set`,
-  `init`, and the app give the problem `folder-missing`
-  (`sync-modes.md` §Safety).
+  same question, and the one-way question stays closed while the folder
+  is missing. The setup finds the missing folder first: `vapor profiles
+  check`, `profiles add`, `profiles set`, `init`, and the app give the
+  problem `folder-missing` (`sync-modes.md` §Safety).
 
-  A source that is there and empty at the first contact asks too. The
-  look that adopts it says so (`LocalRootLook::Adopted`, and for the
-  cloud a listing of the root in the probe), and the write of the
-  adoption ends the confirmation (`one_way.source_empty`, until the user
-  answers).
+  The first contact with the source of a mirror is also where the
+  confirmation is compared with the folder. The worker that adopts the
+  folder looks into it (`mirror_source::SourceLook`, in
+  `LocalRootLook::Adopted` and in the probe of the cloud root), and the
+  write of the adoption keeps or ends the confirmation
+  (`one_way::settle_the_source`). A write that does not land leaves both
+  to the next look. The hold comes directly after that write, before any
+  other step of the tick (`sync-modes.md` §Safety).
 
   At its first contact a profile also makes no local folder that an
   enabled `push-only` profile on the same folder copies from

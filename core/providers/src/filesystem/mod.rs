@@ -1844,6 +1844,10 @@ impl Provider for FilesystemProvider {
         Ok(())
     }
 
+    fn root_on_this_device(&self, cloud_root: &str) -> Result<Option<PathBuf>, ProviderError> {
+        expand_cloud_directory(cloud_root).map(Some)
+    }
+
     fn root_identity(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
         let expanded = expand_cloud_directory(cloud_root)?;
         // The cloud folder can be a link, which `take_cloud_root` follows

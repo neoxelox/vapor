@@ -3716,6 +3716,181 @@ impl GoogleDriveProvider {
         }
     }
 
+    /// The listing of `directory`, and whether it came to its end.
+    /// `each_page` gets the entries of each page as it comes, and stops the
+    /// listing with `false`. One that stopped before its end is empty, and
+    /// binds no name to an object: a page after it can hold the object that
+    /// every lookup finds.
+    fn children_of(
+        &self,
+        directory: &RemotePath,
+        mut each_page: Option<&mut dyn FnMut(Vec<RemoteEntry>) -> bool>,
+    ) -> Result<(crate::RemoteListing, bool), ProviderError> {
+        let gives_pages = each_page.is_some();
+        let mut goes_on = |page| each_page.as_mut().is_none_or(|each_page| each_page(page));
+        let mut unsyncable = Vec::new();
+        let found = self.look_up(directory, true, WalkFrom::Confirmed(FOLDER_ID_TRUST))?;
+        let Some(folder) = found.file else {
+            return Err(ProviderError::not_found(format!(
+                "remote directory {directory} does not exist"
+            )));
+        };
+        // The folders of this device whose children go into this one and
+        // have not moved yet are read first: a child that moves in the
+        // meantime is then in one of the two reads. Between two of them
+        // one name stands for the object that every lookup finds.
+        let mut joined: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
+        for own_id in &found.joining {
+            let mut page_token: Option<String> = None;
+            loop {
+                let list = self
+                    .page_of_children(own_id, page_token.as_deref())
+                    .map_err(twins::a_joining_folder_went_away)?;
+                let mut page = Vec::new();
+                for file in list.files {
+                    if is_google_native_non_folder(&file.mime_type) {
+                        continue;
+                    }
+                    let Ok(child) = directory.join(&file.name) else {
+                        continue;
+                    };
+                    if gives_pages {
+                        page.push(Self::entry_from_file(&child, &file));
+                    }
+                    match joined.get(&file.name) {
+                        Some((_, other)) if names_the_path_first(other, &file).is_le() => {}
+                        _ => {
+                            joined.insert(file.name.clone(), (child, file));
+                        }
+                    }
+                }
+                if !goes_on(page) {
+                    return Ok(Default::default());
+                }
+                match list.next_page_token {
+                    Some(token) => page_token = Some(token),
+                    None => break,
+                }
+            }
+        }
+        // One entry for each name: the object that every lookup of that
+        // path finds ([`names_the_path_first`]).
+        let mut by_name: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
+        let mut page_token: Option<String> = None;
+        let now = SystemTime::now();
+        loop {
+            let list = self.page_of_children(&folder.id, page_token.as_deref())?;
+            let mut page = Vec::new();
+            for file in list.files {
+                if is_google_native_non_folder(&file.mime_type) {
+                    continue;
+                }
+                let Ok(child) = directory.join(&file.name) else {
+                    // A Drive name may contain `/`, which the sync path
+                    // model cannot represent; say so, or the file would
+                    // simply never sync with no trace of why. One time
+                    // for each file: a listing runs at every scan.
+                    let first_report = self
+                        .reported_duplicates
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(file.id.clone());
+                    if first_report {
+                        logging::warning(
+                            "A file in Google Drive has a name that cannot be a sync path; it stays in the cloud. Rename it in Google Drive",
+                            &[
+                                ("directory", directory.as_str().to_string()),
+                                ("name", file.name.clone()),
+                            ],
+                        );
+                    }
+                    unsyncable.push(crate::UnsyncableRemoteName {
+                        name: file.name.clone(),
+                        reason: "its name cannot be a path on a device (a `/` or a `\\` in it, \
+                             or a name that is `.` or `..`)"
+                            .to_string(),
+                    });
+                    continue;
+                };
+                if gives_pages {
+                    page.push(Self::entry_from_file(&child, &file));
+                }
+                match by_name.remove(&file.name) {
+                    None => {
+                        by_name.insert(file.name.clone(), (child, file));
+                    }
+                    Some((path, other)) => {
+                        let (kept, left) = if names_the_path_first(&other, &file).is_le() {
+                            (other, file)
+                        } else {
+                            (file, other)
+                        };
+                        // Two devices made the name at the same moment,
+                        // and the device of the later object still
+                        // takes it out: nothing to ask about yet.
+                        let young = twins::is_a_young_pair(&kept, &left, now);
+                        if !young {
+                            self.report_duplicate(path.as_str(), &kept, &left);
+                        }
+                        // The file that lost the name stays in the
+                        // cloud only. The user is asked about it, one
+                        // time for a name however many files share it.
+                        if !young
+                            && !unsyncable
+                                .iter()
+                                .any(|name: &crate::UnsyncableRemoteName| name.name == kept.name)
+                        {
+                            unsyncable.push(crate::UnsyncableRemoteName {
+                                name: kept.name.clone(),
+                                reason: "a second file in that folder has this name, and a \
+                                     device holds one file for each name; Vapor syncs the \
+                                     other one"
+                                    .to_string(),
+                            });
+                        }
+                        by_name.insert(kept.name.clone(), (path, kept));
+                    }
+                }
+            }
+            let goes_on = goes_on(page);
+            match list.next_page_token {
+                Some(_) if !goes_on => return Ok(Default::default()),
+                Some(token) => page_token = Some(token),
+                None => break,
+            }
+        }
+        // What a listing reads in a folder that joins is not where its
+        // path says, and no cache holds it.
+        // A listing that a drop of trust passed binds nothing, as a walk.
+        if !found.joined {
+            let mut seen = found.seen;
+            for (path, file) in by_name.values() {
+                if !self.bind_in(Some(&mut seen), path.as_str(), &file.id) {
+                    break;
+                }
+            }
+        }
+        let mut entries: Vec<RemoteEntry> = by_name
+            .values()
+            .map(|(path, file)| Self::entry_from_file(path, file))
+            .collect();
+        // A name that the folder holds stands for its own object: the
+        // merge keeps that one.
+        entries.extend(
+            joined
+                .iter()
+                .filter(|(name, _)| !by_name.contains_key(*name))
+                .map(|(_, (path, file))| Self::entry_from_file(path, file)),
+        );
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
+        let listing = crate::RemoteListing {
+            entries,
+            unsyncable,
+        };
+        Ok((listing, true))
+    }
+
     /// One page of the children of the folder `folder_id` that are not
     /// in the trash.
     fn page_of_children(
@@ -5045,153 +5220,17 @@ impl Provider for GoogleDriveProvider {
         &self,
         directory: &RemotePath,
     ) -> Result<crate::RemoteListing, ProviderError> {
-        let mut unsyncable = Vec::new();
-        let found = self.look_up(directory, true, WalkFrom::Confirmed(FOLDER_ID_TRUST))?;
-        let Some(folder) = found.file else {
-            return Err(ProviderError::not_found(format!(
-                "remote directory {directory} does not exist"
-            )));
-        };
-        // The folders of this device whose children go into this one and
-        // have not moved yet are read first: a child that moves in the
-        // meantime is then in one of the two reads. Between two of them
-        // one name stands for the object that every lookup finds.
-        let mut joined: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
-        for own_id in &found.joining {
-            let mut page_token: Option<String> = None;
-            loop {
-                let list = self
-                    .page_of_children(own_id, page_token.as_deref())
-                    .map_err(twins::a_joining_folder_went_away)?;
-                for file in list.files {
-                    if is_google_native_non_folder(&file.mime_type) {
-                        continue;
-                    }
-                    let Ok(child) = directory.join(&file.name) else {
-                        continue;
-                    };
-                    match joined.get(&file.name) {
-                        Some((_, other)) if names_the_path_first(other, &file).is_le() => {}
-                        _ => {
-                            joined.insert(file.name.clone(), (child, file));
-                        }
-                    }
-                }
-                match list.next_page_token {
-                    Some(token) => page_token = Some(token),
-                    None => break,
-                }
-            }
-        }
-        // One entry for each name: the object that every lookup of that
-        // path finds ([`names_the_path_first`]).
-        let mut by_name: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
-        let mut page_token: Option<String> = None;
-        let now = SystemTime::now();
-        loop {
-            let list = self.page_of_children(&folder.id, page_token.as_deref())?;
-            for file in list.files {
-                if is_google_native_non_folder(&file.mime_type) {
-                    continue;
-                }
-                let Ok(child) = directory.join(&file.name) else {
-                    // A Drive name may contain `/`, which the sync path
-                    // model cannot represent; say so, or the file would
-                    // simply never sync with no trace of why. One time
-                    // for each file: a listing runs at every scan.
-                    let first_report = self
-                        .reported_duplicates
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(file.id.clone());
-                    if first_report {
-                        logging::warning(
-                            "A file in Google Drive has a name that cannot be a sync path; it stays in the cloud. Rename it in Google Drive",
-                            &[
-                                ("directory", directory.as_str().to_string()),
-                                ("name", file.name.clone()),
-                            ],
-                        );
-                    }
-                    unsyncable.push(crate::UnsyncableRemoteName {
-                        name: file.name.clone(),
-                        reason: "its name cannot be a path on a device (a `/` or a `\\` in it, \
-                             or a name that is `.` or `..`)"
-                            .to_string(),
-                    });
-                    continue;
-                };
-                match by_name.remove(&file.name) {
-                    None => {
-                        by_name.insert(file.name.clone(), (child, file));
-                    }
-                    Some((path, other)) => {
-                        let (kept, left) = if names_the_path_first(&other, &file).is_le() {
-                            (other, file)
-                        } else {
-                            (file, other)
-                        };
-                        // Two devices made the name at the same moment,
-                        // and the device of the later object still
-                        // takes it out: nothing to ask about yet.
-                        let young = twins::is_a_young_pair(&kept, &left, now);
-                        if !young {
-                            self.report_duplicate(path.as_str(), &kept, &left);
-                        }
-                        // The file that lost the name stays in the
-                        // cloud only. The user is asked about it, one
-                        // time for a name however many files share it.
-                        if !young
-                            && !unsyncable
-                                .iter()
-                                .any(|name: &crate::UnsyncableRemoteName| name.name == kept.name)
-                        {
-                            unsyncable.push(crate::UnsyncableRemoteName {
-                                name: kept.name.clone(),
-                                reason: "a second file in that folder has this name, and a \
-                                     device holds one file for each name; Vapor syncs the \
-                                     other one"
-                                    .to_string(),
-                            });
-                        }
-                        by_name.insert(kept.name.clone(), (path, kept));
-                    }
-                }
-            }
-            match list.next_page_token {
-                Some(token) => page_token = Some(token),
-                None => break,
-            }
-        }
-        // What a listing reads in a folder that joins is not where its
-        // path says, and no cache holds it.
-        // A listing that a drop of trust passed binds nothing, as a walk.
-        if !found.joined {
-            let mut seen = found.seen;
-            for (path, file) in by_name.values() {
-                if !self.bind_in(Some(&mut seen), path.as_str(), &file.id) {
-                    break;
-                }
-            }
-        }
-        let mut entries: Vec<RemoteEntry> = by_name
-            .values()
-            .map(|(path, file)| Self::entry_from_file(path, file))
-            .collect();
-        // A name that the folder holds stands for its own object: the
-        // merge keeps that one.
-        entries.extend(
-            joined
-                .iter()
-                .filter(|(name, _)| !by_name.contains_key(*name))
-                .map(|(_, (path, file))| Self::entry_from_file(path, file)),
-        );
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
-        unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(crate::RemoteListing {
-            entries,
-            unsyncable,
-        })
+        self.children_of(directory, None)
+            .map(|(listing, _)| listing)
+    }
+
+    fn enumerate_pages(
+        &self,
+        directory: &RemotePath,
+        each_page: &mut dyn FnMut(Vec<RemoteEntry>) -> bool,
+    ) -> Result<bool, ProviderError> {
+        self.children_of(directory, Some(each_page))
+            .map(|(_, ended)| ended)
     }
 
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {

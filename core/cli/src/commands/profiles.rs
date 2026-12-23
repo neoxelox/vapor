@@ -1233,7 +1233,14 @@ fn take_profile_list(document: &mut Map<String, Value>, config: &VaporConfig) ->
     list
 }
 
-/// `vapor profiles add`. `prompter` is given on a terminal: it confirms
+/// Who is at the terminal of `vapor profiles add`.
+pub struct Terminal<'a> {
+    pub prompter: &'a mut dyn Prompter,
+    /// Looks into an account, for what a yes to a mirror keeps.
+    pub look: &'a mut Ask<'a>,
+}
+
+/// `vapor profiles add`. `terminal` is given on a terminal: it confirms
 /// a one-way mode here, so the daemon does not have to ask. With no
 /// terminal the question of a one-way mode is opened here, as the daemon
 /// opens it, and the outcome gives it.
@@ -1241,10 +1248,10 @@ pub fn add(
     config_path: &Path,
     storage: &ProfileStorage,
     request: &AddRequest,
-    prompter: Option<&mut dyn Prompter>,
+    terminal: Option<Terminal<'_>>,
     now: SystemTime,
 ) -> Result<AddOutcome, ProfilesError> {
-    add_profile(config_path, storage, request, prompter, true, now)
+    add_profile(config_path, storage, request, terminal, true, now)
 }
 
 /// [`add`] for `vapor init`, which asks about a one-way mode after the
@@ -1263,7 +1270,7 @@ fn add_profile(
     config_path: &Path,
     storage: &ProfileStorage,
     request: &AddRequest,
-    prompter: Option<&mut dyn Prompter>,
+    mut terminal: Option<Terminal<'_>>,
     open_question: bool,
     now: SystemTime,
 ) -> Result<AddOutcome, ProfilesError> {
@@ -1272,13 +1279,18 @@ fn add_profile(
     // released: the app, `vapor config set`, and the daemon write the
     // same file, and each would wait for the answer.
     let mut confirmed = None;
-    if let Some(prompter) = prompter {
+    let mut found = None;
+    if let Some(Terminal { prompter, look }) = &mut terminal {
         let planned =
             with_config_lock(config_path, || plan_on_disk(config_path, storage, request))?.planned;
         if let Some(mirror) = planned.mirror() {
             if !prompter.confirm(&mirror.question())? {
                 return Err(ProfilesError::Declined);
             }
+            // Before the profile is written: a daemon that runs adopts the
+            // folder soon after it.
+            let load = vapor_shared::config::load_from(config_path);
+            found = Some(mirror.look_for_a_yes(&load, look));
             confirmed = Some(planned);
         }
     }
@@ -1302,14 +1314,19 @@ fn add_profile(
 
     let (mut question, mut note) = (None, None);
     let one_way = planned.mirror().map(|mirror| {
+        let load = vapor_shared::config::load_from(config_path);
         // The user said yes above: record it where the daemon looks.
-        if confirmed.is_some() && mirror.acknowledge(storage, now).unwrap_or(false) {
+        if let Some(found) = found
+            && let Some(Terminal { look, .. }) = terminal
+            && mirror
+                .acknowledge(&load, storage, found, look, now)
+                .unwrap_or(false)
+        {
             return "confirmed";
         }
         if !open_question {
             return "asks";
         }
-        let load = vapor_shared::config::load_from(config_path);
         match mirror.ask(&load, storage, now) {
             Ok(asked) => question = asked,
             Err(refusal) => {
@@ -2621,6 +2638,23 @@ mod tests {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000)
     }
 
+    /// A terminal that needs no look into an account.
+    fn at_the_terminal(prompter: &mut dyn Prompter) -> Option<Terminal<'_>> {
+        Some(Terminal {
+            prompter,
+            look: Box::leak(Box::new(|_: &CloudRequest| {
+                panic!("the folder is on this device")
+            })),
+        })
+    }
+
+    /// Makes the folder at `path`, with a file that syncs in it.
+    fn write_into(path: Option<&str>) {
+        let folder = Path::new(path.expect("a path"));
+        std::fs::create_dir_all(folder).expect("folder");
+        std::fs::write(folder.join("mine.txt"), b"mine").expect("file");
+    }
+
     /// A request for a filesystem profile under `temp`.
     fn request(temp: &TempDir, name: &str) -> AddRequest {
         AddRequest {
@@ -3399,14 +3433,16 @@ mod tests {
             config_path: path.clone(),
             took_it: false,
         };
+        let one_way = AddRequest {
+            mode: Some("push-only".to_string()),
+            ..request(&temp, "mirror")
+        };
+        write_into(one_way.local.as_deref());
         let outcome = add(
             &path,
             &storage(&temp),
-            &AddRequest {
-                mode: Some("push-only".to_string()),
-                ..request(&temp, "mirror")
-            },
-            Some(&mut prompter),
+            &one_way,
+            at_the_terminal(&mut prompter),
             now(),
         )
         .expect("add");
@@ -3497,15 +3533,45 @@ mod tests {
 
         // On a terminal a "no" writes nothing.
         let mut no = Scripted::new(&["n"]);
-        let declined =
-            add(&path, &storage(&temp), &one_way, Some(&mut no), now()).expect_err("declined");
+        let declined = add(
+            &path,
+            &storage(&temp),
+            &one_way,
+            at_the_terminal(&mut no),
+            now(),
+        )
+        .expect_err("declined");
         assert!(matches!(declined, ProfilesError::Declined));
         assert!(no.asked[0].contains("removes each file that is only on this device"));
         assert!(!path.exists());
 
-        // A "yes" is recorded where the daemon looks, so it does not ask.
+        // A "yes" for a folder that is not there counts for none: the
+        // question stays open, and the outcome gives it.
         let mut yes = Scripted::new(&["y"]);
-        let outcome = add(&path, &storage(&temp), &one_way, Some(&mut yes), now()).expect("add");
+        let outcome = add(
+            &path,
+            &storage(&temp),
+            &one_way,
+            at_the_terminal(&mut yes),
+            now(),
+        )
+        .expect("add");
+        assert_eq!(outcome.one_way, Some("asks"));
+        assert!(outcome.question.is_some());
+        std::fs::remove_file(&path).expect("reset");
+        std::fs::remove_dir_all(storage(&temp).state).expect("no state");
+
+        // A "yes" is recorded where the daemon looks, so it does not ask.
+        write_into(one_way.cloud.as_deref());
+        let mut yes = Scripted::new(&["y"]);
+        let outcome = add(
+            &path,
+            &storage(&temp),
+            &one_way,
+            at_the_terminal(&mut yes),
+            now(),
+        )
+        .expect("add");
         assert_eq!(outcome.one_way, Some("confirmed"));
         let state_db = vapor_daemon::state_db::DurableStateDb::open(
             vapor_shared::runtime_paths::profile_database_path_in(&storage(&temp).state, FIRST),

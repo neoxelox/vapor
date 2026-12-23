@@ -17,6 +17,7 @@ use serde::Serialize;
 use vapor_daemon::conflict::{self, Conflict};
 use vapor_daemon::decision_loss::{self, Trashes};
 use vapor_daemon::decision_mark;
+use vapor_daemon::one_way::{self, Yes};
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::root_identity::{AdoptedLocalRoot, LOCAL_ROOT_NOT_ADOPTED};
 use vapor_daemon::state_db::{DecisionOption, DecisionRecord, DurableStateDb, StateDbError};
@@ -26,6 +27,8 @@ use vapor_shared::constants;
 use vapor_shared::constants::decision as codes;
 use vapor_shared::paths::stored_name;
 
+use super::cloud::Ask;
+use super::mirror::Mirror;
 use super::refusal::Refusal;
 
 #[derive(Clone, Debug, Serialize)]
@@ -202,12 +205,22 @@ pub fn show_decision(
     Ok(to_json(&profile_id, trashes, record))
 }
 
+/// What the user answered.
+pub struct Answer<'a> {
+    pub choice: &'a str,
+    /// The mark of the question, as a list gave it.
+    pub mark: Option<&'a str>,
+    /// Looks into an account: a yes to a mirror looks into the folder that
+    /// the mirror copies from.
+    pub look: &'a mut Ask<'a>,
+}
+
 /// Records the answer. The daemon applies it on its next tick; with the
 /// daemon stopped, at its next start. A `conflict` answer is plain file
 /// operations, so it is applied here and now: the daemon syncs the
 /// result like any edit, and it works with the daemon stopped.
 ///
-/// With `mark`, the answer is for the question that had this mark in a
+/// With a mark, the answer is for the question that had this mark in a
 /// list. The question is read once, and recording the answer fails when
 /// it changed after that read, so no other question gets the answer.
 /// What the answer loses by that mark goes with it to the daemon, which
@@ -215,21 +228,12 @@ pub fn show_decision(
 pub fn resolve_decision(
     load: &VaporConfigLoadResult,
     id: i64,
-    choice: &str,
     profile: Option<&str>,
-    mark: Option<&str>,
+    answer: Answer<'_>,
 ) -> Result<DecisionJson, Refusal> {
     let profile_id = pick_profile(&load.config, id, profile)?;
     let mut db = open_profile_db(&profile_id).map_err(failed)?;
-    resolve_in(
-        &mut db,
-        load,
-        &profile_id,
-        id,
-        choice,
-        mark,
-        SystemTime::now(),
-    )
+    resolve_in(&mut db, load, &profile_id, id, answer, SystemTime::now())
 }
 
 /// [`resolve_decision`] in the state database of the profile.
@@ -238,10 +242,10 @@ pub(super) fn resolve_in(
     load: &VaporConfigLoadResult,
     profile_id: &str,
     id: i64,
-    choice: &str,
-    mark: Option<&str>,
+    answer: Answer<'_>,
     now: SystemTime,
 ) -> Result<DecisionJson, Refusal> {
+    let Answer { choice, mark, look } = answer;
     let trashes = Trashes::of_profile(load, profile_id);
     let current = db.decision(id).map_err(refused)?.ok_or_else(|| Refusal {
         code: codes::REFUSAL_QUESTION_CLOSED,
@@ -265,8 +269,33 @@ pub(super) fn resolve_in(
     } else {
         let accepted = mark
             .map(|_| decision_loss::of_option(&current.kind, choice, &current.evidence, trashes));
-        db.answer_question(&current, choice, accepted, now)
-            .map_err(refused)?
+        let answer = |db: &mut DurableStateDb| db.answer_question(&current, choice, accepted, now);
+        let is_a_yes = current.is_open()
+            && current.kind == codes::KIND_ONE_WAY_MODE
+            && choice == codes::OPTION_ENABLE;
+        let yes = if is_a_yes {
+            // A profile that is no mirror now, or that is gone, is not the
+            // one of the question.
+            match Mirror::of_the_profile(load, profile_id) {
+                Some(mirror) => mirror.answer(db, load, &current, look, now, answer),
+                None => Ok(Yes::Refused(one_way::NOT_THIS_MIRROR.to_string())),
+            }
+        } else {
+            answer(db).map(Yes::Counts)
+        };
+        match yes.map_err(refused)? {
+            Yes::Counts(record) => record,
+            // The app shows the text of this code, and words of its own for
+            // the other ones.
+            Yes::Refused(why) => return Err(failed(why)),
+            Yes::HasAnotherText => {
+                return Err(Refusal {
+                    code: codes::REFUSAL_VERSIONS_CHANGED,
+                    message: "The question has another text now. Read it, and answer it again."
+                        .to_string(),
+                });
+            }
+        }
     };
     Ok(to_json(profile_id, trashes, record))
 }
