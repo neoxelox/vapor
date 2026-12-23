@@ -54,7 +54,7 @@ git clone https://github.com/neoxelox/vapor.git
 cd vapor
 cargo install cargo-deny --locked   # the dependency check that lint runs
 ./scripts/build.sh          # vapor, vapord, and the Mac app
-./scripts/hooks.sh install  # optional: pre-commit runs lint -> test
+./scripts/hooks.sh install  # optional: a commit lints and tests what it changes
 ```
 
 Repo scripts default `VAPOR_DIR` to `./.vapor` and `VAPOR_ENV` to `dev`,

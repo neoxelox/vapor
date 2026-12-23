@@ -1,9 +1,10 @@
 # shellcheck shell=bash
 # Sourced by every script that compiles, tests, or drives a guest. On a
 # contributor's machine one build job runs next to one guest run, and a
-# job that takes both lanes runs alone (AGENTS.md §8.4). This file holds
-# that rule: a job takes the lock of each of its lanes, runs, and gives
-# them back. The next job of a lane waits, whatever checkout it runs in.
+# job that takes both lanes runs alone (AGENTS.md §8.4). While no guest
+# run needs its lane, a second build job runs in it. This file holds that
+# rule: a job takes the lock of each of its lanes, runs, and gives them
+# back. The next job of a lane waits, whatever checkout it runs in.
 #
 #   vapor_heavy_script <lanes> "${BASH_SOURCE[0]}" "$@"
 #       The rest of the script is a heavy job.
@@ -27,8 +28,8 @@
 # environment turns the rule off.
 
 # How many lanes there are. With 2, one build job runs next to one guest
-# run, and a job that names both lanes runs alone. With 1, a job of any
-# kind runs alone.
+# run or next to a second build job, and a job that names both lanes runs
+# alone. With 1, a job of any kind runs alone.
 VAPOR_HEAVY_LANES=2
 
 VAPOR_HEAVY_SYSTEM="$(uname -s 2>/dev/null || echo unknown)"
@@ -141,12 +142,27 @@ vapor_heavy_try() {
   esac
 }
 
-# Whether a parent of this shell holds the lane $1. The file names the
-# process that took the lock last. That is a parent only when the number
-# and the start of the process agree, and the lock counts only when it is
-# taken now: the file can still name a process that ended, and between
-# the moment in which a job takes the lock and the one in which it writes
-# its number, it names the job before.
+# The lanes of the job that this shell is in, or nothing. A job is a
+# parent that holds a lock. The file of a lock names the process that took
+# it last. That is a parent only when the number and the start of the
+# process agree, and the lock counts only when it is taken now: the file
+# can still name a process that ended, and between the moment in which a
+# job takes the lock and the one in which it writes its number, it names
+# the job before. The lanes are those that the job asked for: a build job
+# can be in the lane of the guests.
+vapor_heavy_job_above() {
+  local lane file lanes
+  for lane in guest build; do
+    if vapor_heavy_held_above "$lane"; then
+      file="$(vapor_heavy_file "$lane")"
+      IFS=$'\t' read -r _ _ _ _ lanes <"$file" || true
+      echo "${lanes:-guest build}"
+      return 0
+    fi
+  done
+}
+
+# Whether a parent of this shell holds the lock of the lane $1.
 vapor_heavy_held_above() {
   local file pid born status=0
   file="$(vapor_heavy_file "$1")"
@@ -175,7 +191,7 @@ vapor_heavy_rule() {
   if [[ "$VAPOR_HEAVY_LANES" -eq 1 ]]; then
     echo "one heavy job at a time on this machine"
   else
-    echo "one build job next to one guest run on this machine"
+    echo "two jobs at a time on this machine, and one of them at most in a guest"
   fi
 }
 
@@ -201,9 +217,14 @@ vapor_heavy_open() {
 # another one for its other lane lets it pass, so no lane stands idle for
 # a queue. The job for both lanes gets its turn all the same: nothing
 # passes it when it is the oldest one.
+#
+# A build job can take the lane of the guests in place of its own: the
+# oldest one that waits, while no guest run waits and no job for both lanes
+# is before it. It then ends with status 3.
 VAPOR_HEAVY_TURN='
 import fcntl, os, signal, sys, time
-queue, rule, files, wanted = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+queue, rule, files, spare = sys.argv[1:5]
+wanted = sys.argv[5:]
 shell, asked, said = os.getppid(), time.time(), False
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 
@@ -217,23 +238,35 @@ def take(lock):
 def numbers():
     return sorted(name for name in os.listdir(queue) if name.isdigit())
 
-def is_next():
-    older = []
+def jobs():
+    # The lanes of each job that waits: of the older ones, then of the
+    # younger ones.
+    older, found = [], []
     for number in numbers():
         if number == mine:
-            return True
+            older, found = found, []
+            continue
         with open(os.path.join(queue, number), "r+") as other:
             if take(other):
                 os.unlink(other.name)
-                continue
-            lanes = set(other.read().split())
-        behind = any(job & (lanes - set(wanted)) for job in older)
+            else:
+                found.append(set(other.read().split()))
+    return older, found
+
+def is_next(older):
+    for place, lanes in enumerate(older):
+        behind = any(job & (lanes - set(wanted)) for job in older[:place])
         if lanes & set(wanted) and not behind:
             return False
-        older.append(lanes)
+    return True
 
-def take_all():
-    locks = [{"guest": 8, "build": 9}[lane] for lane in wanted]
+def may_use_the_lane_of_the_guests(older, younger):
+    # Each older job is a build job that has the first claim, or it needs
+    # the lane itself.
+    return spare == "spare" and not older and {"guest"} not in younger
+
+def take_all(lanes):
+    locks = [{"guest": 8, "build": 9}[lane] for lane in lanes]
     if all([take(lock) for lock in locks]):
         return True
     for lock in locks:
@@ -244,7 +277,7 @@ def holder():
     for lane in wanted:
         try:
             with open(files % lane) as record:
-                pid, _, name, checkout = record.read().strip().split("\t")
+                pid, _, name, checkout, _ = record.read().strip().split("\t")
             os.kill(int(pid), 0)
             return "%s in %s (pid %s)" % (name, checkout, pid)
         except (OSError, ValueError):
@@ -259,7 +292,15 @@ ticket = open(os.path.join(queue, mine), "x")
 take(ticket)
 ticket.write(" ".join(wanted))
 ticket.flush()
-while not (is_next() and take_all()):
+status = None
+while status is None:
+    older, younger = jobs()
+    if is_next(older) and take_all(wanted):
+        status = 0
+        break
+    if may_use_the_lane_of_the_guests(older, younger) and take_all(["guest"]):
+        status = 3
+        break
     fcntl.flock(gate, fcntl.LOCK_UN)
     if not said:
         said = True
@@ -271,6 +312,7 @@ while not (is_next() and take_all()):
 os.unlink(ticket.name)
 if said:
     print("[heavy] starts after %d s" % (time.time() - asked), file=sys.stderr)
+sys.exit(status)
 '
 
 # Takes the lanes of $1, and waits for them, unless a parent holds them. A
@@ -278,35 +320,43 @@ if said:
 # cannot ask for the other one. So no two jobs wait for each other.
 # VAPOR_HEAVY_TAKEN has the files of the locks.
 vapor_heavy_take() {
-  local order lane file me held="" wanted=()
+  local order lane file me above status=0 spare=no wanted=()
   VAPOR_HEAVY_TAKEN=()
   order="$(vapor_heavy_order "$1")" || exit $?
   for lane in $order; do
     wanted+=("$lane")
   done
-  for lane in guest build; do
-    if vapor_heavy_held_above "$lane"; then held+=" $lane "; fi
-  done
-  if [[ -n "$held" ]]; then
+  above="$(vapor_heavy_job_above)" || exit $?
+  if [[ -n "$above" ]]; then
     for lane in "${wanted[@]}"; do
-      [[ "$held" == *" $lane "* ]] ||
-        vapor_heavy_fail "${0##*/} asks for the lane $lane inside a job that has only the lane ${held// /}: name both lanes where that job starts"
+      [[ " $above " == *" $lane "* ]] ||
+        vapor_heavy_fail "${0##*/} asks for the lane $lane inside a job of the lane $above: name both lanes where that job starts"
     done
     return 0
+  fi
+  if [[ "${wanted[*]}" == build ]]; then
+    spare=spare
+    vapor_heavy_open guest
   fi
   for lane in "${wanted[@]}"; do
     vapor_heavy_open "$lane"
   done
 
-  python3 -I -c "$VAPOR_HEAVY_TURN" "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "${wanted[@]}" \
-    || exit $?
+  python3 -I -c "$VAPOR_HEAVY_TURN" \
+    "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "$spare" "${wanted[@]}" || status=$?
+  order="${wanted[*]}"
+  case "$status" in
+    0) ;;
+    3) wanted=(guest) ;;
+    *) exit "$status" ;;
+  esac
 
   # A script that this job starts looks for this record, and without it
   # that script would wait for this job.
   me="$(exec /bin/sh -c 'echo "$PPID"')"
   for lane in "${wanted[@]}"; do
     file="$(vapor_heavy_file "$lane")"
-    printf '%s\t%s\t%s\t%s\n' "$me" "$(vapor_heavy_born "$me")" "${0##*/}" "${VAPOR_HEAVY_CHECKOUT##*/}" >"$file" \
+    printf '%s\t%s\t%s\t%s\t%s\n' "$me" "$(vapor_heavy_born "$me")" "${0##*/}" "${VAPOR_HEAVY_CHECKOUT##*/}" "$order" >"$file" \
       || vapor_heavy_fail "cannot write $file"
     VAPOR_HEAVY_TAKEN+=("$file")
   done
@@ -457,14 +507,15 @@ status = job.wait()
 sys.exit(status if status >= 0 else 128 - status)
 '
 
-# Whether this shell needs no lock for the lanes $1: its parents hold
-# them, or this host has none.
+# Whether this shell needs no lock for the lanes $1: it is in a job that
+# has them, or this host has no lock.
 vapor_heavy_is_inside() {
-  local order lane
+  local order lane above
   vapor_heavy_has_a_lock || return 0
   order="$(vapor_heavy_order "$1")" || exit $?
+  above="$(vapor_heavy_job_above)" || exit $?
   for lane in $order; do
-    vapor_heavy_held_above "$lane" || return 1
+    [[ " $above " == *" $lane "* ]] || return 1
   done
 }
 

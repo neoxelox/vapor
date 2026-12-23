@@ -154,9 +154,9 @@ sys.exit(subprocess.run(["/bin/sh", "-c", "\"$0\" \"$@\"; exit $?"] + sys.argv[1
 case_a_killed_holder_frees_the_lock() {
   local first second
   prepare killed
-  start first build; first=$started
+  start first guest; first=$started
   runs first
-  start second build; second=$started
+  start second guest; second=$started
   waits second
   kill -KILL "$first"
   runs second
@@ -208,9 +208,9 @@ os.execvp(sys.argv[1], sys.argv[1:])' "$@"
 case_ctrl_c_ends_a_call_that_waits() {
   local first second status=0
   prepare ctrl-c
-  start first build; first=$started
+  start first guest; first=$started
   runs first
-  as_from_a_terminal "$BASH" "$here/scripts/job.sh" build "$here/work.sh" second 2>"$here/second.err" &
+  as_from_a_terminal "$BASH" "$here/scripts/job.sh" guest "$here/work.sh" second 2>"$here/second.err" &
   second=$!
   waits second
   kill -INT -- "-$second"
@@ -259,10 +259,10 @@ for ((tries = 0; tries < 1200; tries++)); do
 done
 echo "harness ends" >>"$here/log"
 HARNESS
-  as_from_a_terminal "$BASH" "$here/scripts/job.sh" build "$BASH" -c "'$BASH' '$here/harness.sh'; true"     >"$here/job.out" 2>"$here/job.err" &
+  as_from_a_terminal "$BASH" "$here/scripts/job.sh" guest "$BASH" -c "'$BASH' '$here/harness.sh'; true"     >"$here/job.out" 2>"$here/job.err" &
   job=$!
   runs harness
-  start next build; next=$started
+  start next guest; next=$started
   waits next
   # Two more looks: the second one began when the harness was there.
   : >"$here/looks"
@@ -339,7 +339,7 @@ STRANGER
 
 # The record of a process, as heavy.sh writes it.
 record_of() {
-  bash -c 'source "$1/scripts/heavy.sh"; printf "%s\t%s\tjob.sh\there\n" "$2" "$(vapor_heavy_born "$2")"' _ "$here" "$1"
+  bash -c 'source "$1/scripts/heavy.sh"; printf "%s\t%s\tjob.sh\there\tguest\n" "$2" "$(vapor_heavy_born "$2")"' _ "$here" "$1"
 }
 
 # A call passes only a lock that a parent holds now. The number of a
@@ -381,9 +381,9 @@ case_a_free_lock_is_taken_also_under_its_last_holder() {
   me="$(exec /bin/sh -c 'echo "$PPID"')"
   file="$(bash -c 'source "$1/scripts/heavy.sh"; source "$1/scripts/of-the-test.sh"; vapor_heavy_file guest; vapor_heavy_file build' _ "$here")"
   while read -r lock; do record_of "$me" >"$lock"; done <<<"$file"
-  start first build; first=$started
+  start first guest; first=$started
   runs first
-  start second build; second=$started
+  start second guest; second=$started
   waits second "job.sh in free (pid $first)"
   let_go first
   let_go second
@@ -399,9 +399,9 @@ case_two_subshells_of_one_script_are_two_jobs() {
 set -euo pipefail
 source "$here/scripts/heavy.sh"
 source "$here/scripts/of-the-test.sh"
-(vapor_heavy build "$here/work.sh" first) 2>"$here/first.err" &
+(vapor_heavy guest "$here/work.sh" first) 2>"$here/first.err" &
 until grep -q "first starts" "$here/log"; do sleep 0.05; done
-(vapor_heavy build "$here/work.sh" second) 2>"$here/second.err" &
+(vapor_heavy guest "$here/work.sh" second) 2>"$here/second.err" &
 wait
 BOTH
   "$BASH" "$here/scripts/both.sh" >/dev/null &
@@ -425,7 +425,7 @@ case_with_two_lanes_a_build_runs_next_to_a_guest() {
   start guest guest; guest=$started
   runs guest
   start again build; again=$started
-  waits again "job.sh in two-lanes (pid $build): one build job next to one guest run"
+  waits again "job.sh in two-lanes (pid $build): two jobs at a time"
   start both "build guest"; both=$started
   waits both "job.sh in two-lanes (pid $guest)"
   log_is "build starts,guest starts,"
@@ -449,12 +449,12 @@ case_the_jobs_start_in_the_order_in_which_they_asked() {
   for lanes in 1 2; do
     prepare "order-$lanes"
     export LANES_OF_THE_CASE=$lanes
-    start first build; jobs=("$started")
+    start first guest; jobs=("$started")
     runs first
     expected="first starts,first ends,"
     for name in a b c d; do
       let_go "$name"
-      start "$name" build; jobs+=("$started")
+      start "$name" guest; jobs+=("$started")
       waits "$name"
       expected+="$name starts,$name ends,"
     done
@@ -468,25 +468,25 @@ case_the_jobs_start_in_the_order_in_which_they_asked() {
 # before it in the other lane, a younger one can use the lane that is
 # free. When it is the oldest one, nothing passes it.
 case_a_job_for_both_lanes_keeps_none_and_gets_its_turn() {
-  local first second both guest late
+  local first second both build late
   prepare both-lanes
   export LANES_OF_THE_CASE=2
-  start first build; first=$started
+  start first guest; first=$started
   runs first
-  start second build; second=$started
+  start second guest; second=$started
   waits second
   start both "guest build"; both=$started
   waits both
-  start guest guest; guest=$started
-  runs guest
+  start build build; build=$started
+  runs build
   let_go first
   wait "$first"
   runs second
-  let_go guest
-  wait "$guest"
-  start late guest; late=$started
+  let_go build
+  wait "$build"
+  start late build; late=$started
   waits late
-  log_is "first starts,guest starts,first ends,second starts,guest ends,"
+  log_is "first starts,build starts,first ends,second starts,build ends,"
   let_go second
   wait "$second"
   runs both
@@ -494,18 +494,18 @@ case_a_job_for_both_lanes_keeps_none_and_gets_its_turn() {
   let_go late
   wait "$both"
   wait "$late"
-  log_is "first starts,guest starts,first ends,second starts,guest ends,second ends,both starts,both ends,late starts,late ends,"
+  log_is "first starts,build starts,first ends,second starts,build ends,second ends,both starts,both ends,late starts,late ends,"
 }
 
 # The ticket of a job that was killed while it waited blocks nobody.
 case_a_killed_job_that_waited_blocks_nobody() {
   local first second third
   prepare killed-in-the-queue
-  start first build; first=$started
+  start first guest; first=$started
   runs first
-  start second build; second=$started
+  start second guest; second=$started
   waits second
-  start third build; third=$started
+  start third guest; third=$started
   waits third
   kill -KILL "$second"
   let_go first
@@ -532,6 +532,113 @@ case_jobs_for_both_lanes_do_not_block_each_other() {
   [[ "$(wc -l <"$here/log" | tr -d ' ')" == 12 ]] || fail "not every job ran: $(cat "$here/log")"
   awk 'NR % 2 { name = $1; if ($2 != "starts") exit 1; next } $1 != name || $2 != "ends" { exit 1 }' "$here/log" ||
     fail "two jobs ran at one time: $(cat "$here/log")"
+}
+
+# While no guest run needs its lane, a second build job runs in it. A
+# third one waits, and a guest run waits for the end of the second one.
+case_a_second_build_takes_the_free_lane_of_the_guests() {
+  local first second third guest fourth
+  prepare spare
+  export LANES_OF_THE_CASE=2
+  start first build; first=$started
+  runs first
+  start second build; second=$started
+  runs second
+  start third build; third=$started
+  waits third "job.sh in spare (pid $first): two jobs at a time"
+  start guest guest; guest=$started
+  waits guest "job.sh in spare (pid $second)"
+  let_go second
+  wait "$second"
+  # The guest run waits, so its lane is not for the build before it.
+  runs guest
+  log_is "first starts,second starts,second ends,guest starts,"
+  let_go guest
+  wait "$guest"
+  runs third
+  start fourth build; fourth=$started
+  waits fourth
+  let_go first
+  wait "$first"
+  runs fourth
+  let_go third
+  let_go fourth
+  wait "$third"
+  wait "$fourth"
+}
+
+# A guest run that waits closes the lane, also for a build job that came
+# before it. The ticket here is one of a run that never takes its turn, so
+# that the two do not race.
+case_a_guest_run_that_waits_closes_its_lane_for_builds() {
+  local first second third holder
+  prepare spare-closed
+  export LANES_OF_THE_CASE=2
+  start first build; first=$started
+  runs first
+  start second build; second=$started
+  runs second
+  start third build; third=$started
+  waits third
+  echo guest >"$here/ticket"
+  bash -c 'source "$1/scripts/heavy.sh"; source "$1/scripts/of-the-test.sh"
+    exec 7<>"$1/ticket"; vapor_heavy_try 7; mv "$1/ticket" "$(vapor_heavy_queue)/000000900000"
+    echo "ticket starts" >>"$1/log"; read -r _' _ "$here" < <(until_ok test -e "$here/ticket.go") &
+  holder=$!
+  runs ticket
+  let_go second
+  wait "$second"
+  # Ten looks at the lane, which is free.
+  sleep 1
+  log_is "first starts,second starts,ticket starts,second ends,"
+  let_go ticket
+  wait "$holder" || true
+  runs third
+  let_go first
+  let_go third
+  wait "$first"
+  wait "$third"
+}
+
+# A job for both lanes that waits closes the lane for the build jobs after
+# it. Without that, one build after the other could pass it.
+case_a_second_build_does_not_pass_a_job_for_both_lanes() {
+  local first both late
+  prepare spare-both
+  export LANES_OF_THE_CASE=2
+  start first build; first=$started
+  runs first
+  start both "guest build"; both=$started
+  waits both
+  start late build; late=$started
+  waits late
+  log_is "first starts,"
+  let_go first
+  wait "$first"
+  runs both
+  let_go both
+  let_go late
+  wait "$both"
+  wait "$late"
+  log_is "first starts,first ends,both starts,both ends,late starts,late ends,"
+}
+
+# A script inside the second build job is in a build job, whatever lane
+# that one has: a build goes on, and a guest run is refused as in each
+# other build job.
+case_a_script_in_the_second_build_is_in_a_build_job() {
+  local first said status=0
+  prepare spare-nested
+  export LANES_OF_THE_CASE=2
+  start first build; first=$started
+  runs first
+  said="$("$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/job.sh" build \
+    "$BASH" "$here/scripts/step.sh" build echo inside 2>&1)" || fail "status $?: $said"
+  [[ "$said" == inside ]] || fail "$said"
+  said="$("$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/last.sh" guest echo passed 2>&1)" || status=$?
+  [[ "$status" == 70 && "$said" == *"name both lanes"* && "$said" != *passed* ]] || fail "status $status: $said"
+  let_go first
+  wait "$first"
 }
 
 # A job that has one lane cannot ask for the other one: two jobs could
@@ -573,10 +680,10 @@ case_no_variable_turns_the_rule_off() {
   prepare variables
   # The number of lanes is a number in the file, and no variable gives it.
   grep -qE '^VAPOR_HEAVY_LANES=[12]$' "$ROOT_DIR/scripts/heavy.sh" || fail "the number of lanes is no plain number"
-  start first build; first=$started
+  start first guest; first=$started
   runs first
   VAPOR_HEAVY_LANES=9 VAPOR_HEAVY_SYSTEM=none VAPOR_HEAVY_CHECKOUT=x VAPOR_HEAVY_TAKEN=x \
-    start second build; second=$started
+    start second guest; second=$started
   waits second
   let_go first
   let_go second
@@ -625,6 +732,8 @@ STAND_IN
   # The text checks read the sources of the Mac app, which are not here.
   printf '#!/bin/sh\n' >"$here/scripts/titles.sh"
   chmod +x "$here/scripts/titles.sh"
+  # What lint.sh and test.sh are made of.
+  cp "$ROOT_DIR/scripts/chains.sh" "$ROOT_DIR/scripts/parts.sh" "$here/scripts/"
 
   entry scripts/lint.sh; is_a_job build ""
   entry scripts/lint.sh docs
@@ -726,7 +835,7 @@ git_beside_a_job() {
   # round before is no answer for this one.
   : >"$here/git.out"
   rm -f "$here/first.go"
-  start first build; first=$started
+  start first "guest build"; first=$started
   runs first
   git "$@" >"$here/git.out" 2>&1 &
   call=$!
@@ -778,7 +887,7 @@ case_each_commit_with_the_hook_waits() {
 case_ctrl_c_ends_a_commit_that_waits() {
   local first commit status=0
   prepare_commits interrupted
-  start first build; first=$started
+  start first "guest build"; first=$started
   runs first
   echo mine >line
   git add line
@@ -868,6 +977,10 @@ cases=(
   case_a_job_for_both_lanes_keeps_none_and_gets_its_turn
   case_a_killed_job_that_waited_blocks_nobody
   case_jobs_for_both_lanes_do_not_block_each_other
+  case_a_second_build_takes_the_free_lane_of_the_guests
+  case_a_guest_run_that_waits_closes_its_lane_for_builds
+  case_a_second_build_does_not_pass_a_job_for_both_lanes
+  case_a_script_in_the_second_build_is_in_a_build_job
   case_the_order_of_the_lanes_cannot_be_turned
   case_checkouts_with_another_number_of_lanes_keep_the_rule
   case_no_variable_turns_the_rule_off

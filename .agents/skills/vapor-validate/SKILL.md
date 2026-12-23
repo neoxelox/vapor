@@ -22,16 +22,35 @@ relies on.
 
 Heavy jobs take turns on the machine, whatever checkout they come from
 (`AGENTS.md` §8.4). `lint`, `test`, and the pre-commit hook are build
-jobs, and one runs at a time. A guest run (`vm.sh`) can run next to it.
-`e2e.sh` runs alone. The scripts take the locks for that.
+jobs. One of them runs next to a guest run (`vm.sh`), or next to a second
+build job while no guest run needs the lane. `e2e.sh` runs alone. The scripts take the locks for that.
 `[heavy] waits for ...` is not a hang: another job runs, and the line
 names it. Run a long one
 in the background and do not start it again. Never start `cargo` or
 `swift` by hand to get past the wait.
 
-`format` first because `lint` fails on unformatted code. Run all of them
-again after the last edit; a green run from before an edit proves
-nothing. A rebase is not an edit of yours: `vapor-pr` step 2 says what
+Two sizes (owner, 2026-12-23):
+
+- **Each commit** checks the parts that it changes: `./scripts/lint.sh
+  --changed` and `./scripts/test.sh --changed`. The pre-commit hook runs
+  both, so with the hook installed do not run them by hand too. The line
+  `the next commit changes ...` says what runs. A file that
+  `scripts/parts.sh` cannot place runs everything.
+- **One time before the pull request opens**, `./scripts/lint.sh` and
+  `./scripts/test.sh` with no option run everything, on the tree that you
+  push. The same after a rebase that brings other code under the change.
+  Quote this run in the pull request, not the one of a commit.
+
+A green `--changed` run does not say that the crates which use a changed
+crate still pass their tests. It says that they and their tests compile.
+
+On a Mac, Rust, Swift, and the script tests run side by side. The output
+is one line for each, and the log of a part is
+`.vapor/logs/<step>-<part>.log`. When a part fails, its log is in the
+output, and the last line names it.
+
+`format` first because `lint` fails on unformatted code. A green run from
+before an edit proves nothing. A rebase is not an edit of yours: `vapor-pr` step 2 says what
 runs again after one.
 
 ## Which tier a change needs
@@ -78,13 +97,17 @@ account) can start after the PR opens, next to CI and the review
 - A script test under `scripts/tests/` that makes a git repository
   first drops git's hook variables (`GIT_DIR`, `GIT_INDEX_FILE`, and
   the others at the head of `scripts/tests/version.sh`). The
-  pre-commit hook runs Tier 1 with them set, and with them every git
+  pre-commit hook runs the script tests with them set, and with them every git
   command of the test acts on the real repository.
 - A script test is a list of cases that `scripts/tests/cases.sh` runs
   side by side, because a case starts tens of processes. A case is a
   function with a fixture of its own, and a new case goes into the
   list. A case that needs the state of another one builds that state
   in its own fixture.
+- A test that reads a file outside its own crate, and a script test that
+  reads a script, need a rule in `scripts/parts.sh`, or a commit that
+  changes the file does not run the test. `scripts/tests/parts.sh` fails
+  when one has none.
 - A script test that starts hundreds of processes or more does not run
   on Windows (`scripts/test.sh` skips it there): the bash of Git for
   Windows can run the body of a `$( )` twice, each process is one more

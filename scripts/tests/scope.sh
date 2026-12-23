@@ -220,7 +220,7 @@ new_repo() {
   set -e
   local repo="$fixture/$1"
   mkdir -p "$repo/scripts" "$repo/core" "$repo/docs"
-  cp "$SCOPE" "$repo/scripts/scope.sh"
+  cp "$SCOPE" "$ROOT_DIR/scripts/parts.sh" "$repo/scripts/"
   git_in "$repo" init --quiet
   # Never go on with a git that looks at another repository: from the
   # fixture, the repository is `.git` right here, and the fixture is
