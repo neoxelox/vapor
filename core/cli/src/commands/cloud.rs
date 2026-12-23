@@ -4,13 +4,15 @@
 //! can read a stored sign-in (`vapord cloud`). The disks of this
 //! device are looked at in this process.
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use vapor_daemon::cloud_look::{self, CloudAnswer, CloudRefusal, CloudRequest, HELPER_COMMAND};
+use vapor_daemon::cloud_look::{
+    self, CloudAnswer, CloudLook, CloudRefusal, CloudRequest, HELPER_COMMAND,
+};
 use vapor_shared::constants::{folders as codes, provider as kinds};
 
 use super::daemon_binary::{self, DaemonBinarySource};
@@ -25,10 +27,48 @@ pub fn ask(request: &CloudRequest) -> CloudAnswer {
     let daemon = daemon_binary::locate()
         .filter(|daemon| daemon.source != DaemonBinarySource::SearchPath)
         .filter(|_| request.provider != kinds::FILESYSTEM);
-    let limit = Duration::from_secs(codes::LOOK_TIMEOUT_SECONDS);
+    // The user said yes and waits. Each other look has its own words.
+    let (limit, _line) = match &request.look {
+        CloudLook::Source { path, .. } => (
+            codes::SOURCE_LOOK_TIMEOUT_SECONDS,
+            Some(LaterLine::on_a_terminal(format!(
+                "Vapor looks into the cloud folder {path}, to know which folder your yes is for."
+            ))),
+        ),
+        _ => (codes::LOOK_TIMEOUT_SECONDS, None),
+    };
+    let limit = Duration::from_secs(limit);
     match daemon {
         Some(daemon) => ask_the_daemon_binary(&daemon.path, request, limit),
         None => answer_here(request, limit),
+    }
+}
+
+/// A line for a person who waits: it comes on the standard error, and only
+/// when this lives longer than a moment.
+struct LaterLine {
+    /// Dropped with this, which ends the thread that waits to say it.
+    _done: Option<mpsc::Sender<()>>,
+}
+
+impl LaterLine {
+    const MOMENT: Duration = Duration::from_secs(1);
+
+    fn on_a_terminal(line: String) -> Self {
+        if !std::io::stderr().is_terminal() {
+            return Self { _done: None };
+        }
+        Self::after(Self::MOMENT, move || eprintln!("{line}"))
+    }
+
+    fn after(moment: Duration, say: impl FnOnce() + Send + 'static) -> Self {
+        let (done, waits) = mpsc::channel();
+        std::thread::spawn(move || {
+            if waits.recv_timeout(moment) == Err(RecvTimeoutError::Timeout) {
+                say();
+            }
+        });
+        Self { _done: Some(done) }
     }
 }
 
@@ -79,9 +119,17 @@ fn ask_the_daemon_binary(daemon: &Path, request: &CloudRequest, limit: Duration)
     let refused = |code, message: String| CloudAnswer::Refused(CloudRefusal::new(code, message));
     let failed = |message| refused(codes::REFUSAL_FAILED, message);
     let program = daemon.display();
+    let (input, to_the_child) = match std::io::pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => return failed(format!("cannot run {program}: {error}")),
+    };
+    let for_the_child = match input.try_clone() {
+        Ok(input) => input,
+        Err(error) => return failed(format!("cannot run {program}: {error}")),
+    };
     let mut child = match Command::new(daemon)
         .arg(HELPER_COMMAND)
-        .stdin(Stdio::piped())
+        .stdin(for_the_child)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -89,10 +137,15 @@ fn ask_the_daemon_binary(daemon: &Path, request: &CloudRequest, limit: Duration)
         Ok(child) => child,
         Err(error) => return failed(format!("cannot run {program}: {error}")),
     };
-    if let Some(input) = child.stdin.take() {
-        // A write that fails shows as an answer that is not there.
-        let _ = serde_json::to_writer(input, request);
-    }
+    // A program that does not read holds only this thread. The end that it
+    // reads from stays open here too: a write to a pipe with no reader ends
+    // `vapor` with a signal.
+    let asked = request.clone();
+    std::thread::spawn(move || {
+        let _ = serde_json::to_writer(&to_the_child, &asked);
+        drop(to_the_child);
+        drop(input);
+    });
     let output = child.stdout.take();
     let (sender, answer) = mpsc::channel();
     std::thread::spawn(move || {
@@ -183,17 +236,52 @@ mod tests {
     #[test]
     fn a_daemon_binary_that_gives_no_answer_ends_at_the_limit_or_with_its_failure() {
         let temp = TempDir::new().expect("temp");
-        let silent = daemon_that_runs(&temp, "exec sleep 600");
-        let answer = ask_the_daemon_binary(&silent, &request(), Duration::from_millis(50));
+        let pid = temp.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 600", pid.display());
+        let silent = daemon_that_runs(&temp, &script);
+        // It does not read the request, which is more than a pipe holds.
+        let long = CloudRequest {
+            look: CloudLook::Folder {
+                path: "a".repeat(1 << 20),
+                spelling: cloud_look::Spelling::Exact,
+            },
+            ..request()
+        };
+        let answer = ask_the_daemon_binary(&silent, &long, Duration::from_secs(2));
         assert_eq!(code(&answer), codes::REFUSAL_NO_ANSWER, "{answer:?}");
+        // The process of the look is ended when the answer is there.
+        let pid = std::fs::read_to_string(pid).expect("it ran");
+        let is_there = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill");
+        assert!(!is_there.success(), "process {} stays", pid.trim());
 
         let broken = daemon_that_runs(&temp, "exit 7");
-        let answer = ask_the_daemon_binary(&broken, &request(), Duration::from_secs(30));
+        let answer = ask_the_daemon_binary(&broken, &long, Duration::from_secs(30));
         assert_eq!(code(&answer), codes::REFUSAL_FAILED, "{answer:?}");
 
         let gone = temp.path().join("nothing");
         let answer = ask_the_daemon_binary(&gone, &request(), Duration::from_secs(30));
         assert_eq!(code(&answer), codes::REFUSAL_FAILED, "{answer:?}");
+    }
+
+    #[test]
+    fn a_line_for_a_person_who_waits_comes_only_after_a_moment() {
+        let (said, line) = mpsc::channel();
+        let say = |what: &'static str| {
+            let said = said.clone();
+            move || said.send(what).expect("the test listens")
+        };
+        drop(LaterLine::after(
+            Duration::from_secs(600),
+            say("a short look"),
+        ));
+        let waits = LaterLine::after(Duration::from_millis(1), say("a long look"));
+        assert_eq!(line.recv(), Ok("a long look"));
+        drop(waits);
+        assert!(line.try_recv().is_err());
     }
 
     #[test]

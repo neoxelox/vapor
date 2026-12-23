@@ -1001,9 +1001,16 @@ D68 is built 2026-12-23.
 - One comparison in the write that adopts the folder takes the place of
   every record of what happened before. The record of a missing source
   (`one_way.source_missing`) and the checks that read it are gone.
-- A command looks at a folder on this device, also as the cloud folder on
-  a disk. It does not look into an account, because that needs the sign-in
-  and the network of the daemon.
+- A command looks at the folder itself when the user says yes. For a
+  folder in an account it runs `vapord cloud`, because the daemon binary
+  alone can read the stored sign-in, and it waits 10 seconds at most
+  (coordinator, 2026-12-23). With no answer the first contact asks, and
+  the question says that Vapor cannot tell if it is the same folder.
+- The rule holds after the first contact too (coordinator, 2026-12-23): a
+  yes is compared with the folder that the profile adopted, and it is
+  refused when another folder, or none, is at the path. A yes for an
+  empty folder counts only when the question said that it is empty. The
+  table is in `docs/architecture/sync-modes.md`.
 
 D63 is built 2026-12-23.
 

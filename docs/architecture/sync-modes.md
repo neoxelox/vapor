@@ -247,25 +247,53 @@ and does not empty the trash of a cloud folder. The rules:
   look, for a path or a mode that changes while the daemon runs, and
   for a cloud folder path that the user sets later.
 - **A confirmation is for the folder that was there.** The user gives it
-  before the start, or while the daemon has not seen the folder yet, and
-  much can happen to the folder until then. So a yes keeps what tells
-  the folder from another one (`one_way.confirmed_source` in the state
-  DB): the number and the creation time of a folder on this device, or
-  the mark of its volume, and the folder id in the cloud. It keeps that
-  only when a file in the folder syncs. The first contact looks again
-  and compares, in the write that adopts the folder. The mirror runs on
-  the confirmation only when it is the same folder, with a file that
-  syncs in it now. In each other case the confirmation ends, and the
-  mirror asks one more time with the reason in the question
-  (`one_way.asks_again`):
-  - the folder is empty, or nothing in it syncs: only empty folders, or
-    only files that the ignore rules hide;
-  - another folder is at the path: another disk, or a folder that
-    somebody made there;
-  - the folder was empty at the yes, and a file came later: from another
-    profile, a restore from the trash, or the user;
-  - no look was possible at the yes: the folder was away, the cloud had no
-    sign-in, or nothing tells the folder from another one.
+  before the start, or while the daemon runs, and much can happen to the
+  folder before the mirror copies from it. So one rule holds: a yes counts
+  for the folder that is at the path when the user gives it, and only when
+  that is the folder that the profile adopts later, or adopted before.
+  `one_way::take_a_yes` and `one_way::settle_the_source` hold the rule. In
+  the table, "a file" is a file that syncs, and "empty" is a folder in
+  which no file syncs. A second object of one name in Google Drive does
+  not sync.
+
+  With no folder adopted yet, the yes keeps what tells the folder from
+  another one (`one_way.confirmed_source` in the state DB): the number and
+  the creation time of a folder on this device, or the mark of its volume,
+  and the folder id in the cloud. The first contact compares, in the write
+  that adopts the folder:
+
+  | At the yes | At the first contact | Then |
+  |---|---|---|
+  | a folder with a file | the same one, with a file | the mirror runs |
+  | a folder with a file | another folder, with a file | asks: it is not as it was |
+  | a folder with a file | a folder that nothing tells from another one | asks: Vapor cannot tell |
+  | an empty folder | a file came | asks: it is not as it was |
+  | no folder, no answer of the cloud, or not everything could be read | a folder with a file | asks: Vapor cannot tell |
+  | anything | an empty folder | asks: it was empty |
+  | anything | no file in the part that could be read | asks: not everything could be read |
+
+  With a folder adopted, the command looks for that folder by its marker,
+  by the record of a folder that took no marker, or by its id in the cloud:
+
+  | At the path when the user says yes | Then |
+  |---|---|
+  | the adopted folder, with a file | the mirror runs |
+  | the adopted folder, empty | runs when the question said that it is empty, and else asks so |
+  | the adopted folder, with no file in the part that could be read | runs when the question said so, and else asks so |
+  | another folder, no folder, or no answer of the cloud | the yes is refused |
+  | the profile adopts the folder during the look | runs when a second look finds the same folder, with a file both times, and else the yes is refused |
+
+  | In each case | Then |
+  |---|---|
+  | the profile has another mode or another root now than the question names | the yes is refused |
+  | the user read another text than the one that fits the reason now | the question gets that text, and the next yes counts by these rows |
+  | another folder comes to the path during one look | the look counts for no folder and as not all read |
+  | after a yes that counts, the adopted folder gets empty | the mirror runs, as one that runs already does: to empty the folder is an act of the user |
+
+  "Asks" is the question with the reason in its text (`one_way.asks_again`).
+  A refused yes records nothing, the command says what to do, and the
+  question stays open. After a yes that counts, the check of the roots
+  holds the profile while another folder is at the path.
 
   It does not matter what came between the yes and the first contact, so
   no other event is recorded. A disk that is away at the start and comes
@@ -276,18 +304,26 @@ and does not empty the trash of a cloud folder. The rules:
   An exact copy of a disk passes for the original, because the marker of
   Vapor and the mark of the volume are in the copy too. An old copy in
   the place of the disk that the user confirmed runs the mirror.
-- **What the look reads.** It ends at the first file that syncs. The
+- **What the look reads.** It ends at the first file that syncs, by the
+  rules that a scan uses: the ones of `vapor.json`, and the ignore files
+  of the device folder, for the cloud folder too. The
   marker of Vapor, its `.vapor` folder, and its temporary files do not
   count. Neither does what a system writes into a folder by itself
   (`OS_FOLDER_FILES`) or keeps at the top of a volume
   (`OS_VOLUME_RULES`), which a new, empty disk has, nor the `._` file that
   macOS writes next to one of these on FAT and exFAT. An ignore file that
-  cannot be read hides its folder. The look ends at 10 000 entries, or
-  20 listings of the cloud, and then the mirror asks. The
-  daemon looks on a worker. `vapor decisions resolve`, `vapor init`, and
-  `vapor profiles add` look before they record the yes. They look at no
-  account of a cloud, so a yes for Google Drive that comes before the
-  daemon read the folder asks one more time.
+  cannot be read hides its folder. A folder in the cloud counts for no
+  file when this device has another disk at that place, or a folder that
+  the system does not show. A cloud folder that fails two times while the
+  root is listed is set aside. The look ends at 10 000 entries, or after
+  20 requests in an account. When it found no file until then, or
+  could not read a part, the mirror asks and says so. The daemon looks on
+  a worker. `vapor decisions resolve`, `vapor init`, and `vapor profiles
+  add` look before they record the yes. For a folder in an account they
+  run `vapord cloud`, which can read the stored sign-in, and wait 10
+  seconds at most. After 8 seconds that look answers with the folder and
+  that it did not read everything, so a large folder or a slow link does
+  not refuse each yes.
 - **Another profile does not make it either.** Two profiles can share
   a local folder. While an enabled `push-only` profile copies from it,
   no other profile makes it at its own first contact: that one waits

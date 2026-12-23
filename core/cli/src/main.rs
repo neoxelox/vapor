@@ -1418,7 +1418,10 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 &path,
                 &storage,
                 &request,
-                interactive.then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
+                interactive.then_some(profiles_cmd::Terminal {
+                    prompter: &mut prompter,
+                    look: &mut cloud_cmd::ask,
+                }),
                 std::time::SystemTime::now(),
             );
             let outcome = match added {
@@ -1829,9 +1832,12 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
             let decision = match decisions_cmd::resolve_decision(
                 &loaded,
                 id,
-                &choose,
                 profile.as_deref(),
-                mark.as_deref(),
+                decisions_cmd::Answer {
+                    choice: &choose,
+                    mark: mark.as_deref(),
+                    look: &mut cloud_cmd::ask,
+                },
             ) {
                 Ok(decision) => decision,
                 Err(refusal) => return refuse(refusal, json),

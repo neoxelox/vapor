@@ -5,18 +5,20 @@
 //! source of truth does not have. A profile in such a mode holds, and
 //! syncs nothing, until the user has acknowledged that for this mode
 //! and this pair of roots. The acknowledgement is for the folder that
-//! was there when the user gave it: the first contact compares that
-//! folder with the one that it finds ([`settle_the_source`]). The question is a decision, so every
-//! surface shows the same text, and a `vapor.json` edited by hand
-//! cannot start a mirror on its own. A change of the mode or of a root
-//! is a new mirror and asks again.
+//! was there when the user gave it: a yes compares it with the folder
+//! that the profile adopted ([`take_a_yes`]), and the first contact with
+//! the one that it finds ([`settle_the_source`]). The question is a
+//! decision, so every surface shows the same text, and a `vapor.json`
+//! edited by hand cannot start a mirror on its own. A change of the mode
+//! or of a root is a new mirror and asks again.
 
 use std::path::Path;
 use std::time::SystemTime;
 
 use vapor_shared::{SyncMode, constants};
 
-use crate::mirror_source::SourceLook;
+use crate::mirror_source::{InTheFolder, NoLook, SourceLook};
+use crate::root_identity::{has_adopted, is_the_adopted_root, source_of_the_mirror};
 use crate::state_db::{
     DecisionOption, DecisionRecord, DecisionScope, DurableStateDb, StateDbError,
 };
@@ -88,10 +90,21 @@ pub fn question_now(
     if let Some(waits) = waiting_question(state_db, &mirror)? {
         return Ok(waits.question);
     }
-    Ok(match asks_again(state_db, &mirror)? {
+    let why = asks_again(state_db, &mirror)?;
+    Ok(question_for(why, mode, local_root, cloud_root))
+}
+
+/// The text of the question that gives `why`; the plain one with `None`.
+fn question_for(
+    why: Option<AsksAgain>,
+    mode: SyncMode,
+    local_root: &Path,
+    cloud_root: &str,
+) -> String {
+    match why {
         Some(why) => question_that_asks_again(why, mode, local_root, cloud_root),
         None => question(mode, local_root, cloud_root),
-    })
+    }
 }
 
 /// The question about this mirror that waits: for the user, or for the
@@ -184,7 +197,7 @@ pub fn ask(
     })
 }
 
-/// Why a mirror asks one more time after its first contact.
+/// Why a mirror asks with a reason in its question.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AsksAgain {
     /// No file in the folder that it copies from syncs.
@@ -192,13 +205,27 @@ pub enum AsksAgain {
     /// The folder is not the one that the user confirmed, or it held
     /// nothing that syncs then.
     AnotherFolder,
+    /// The yes kept nothing to compare the folder with, or nothing tells
+    /// the folder that is there now.
+    CannotTell,
+    /// The look found no file that syncs in the part that it read.
+    NotAllRead,
 }
 
 impl AsksAgain {
+    const ALL: [Self; 4] = [
+        AsksAgain::NothingSyncs,
+        AsksAgain::AnotherFolder,
+        AsksAgain::CannotTell,
+        AsksAgain::NotAllRead,
+    ];
+
     fn as_str(self) -> &'static str {
         match self {
             AsksAgain::NothingSyncs => "nothing-syncs",
             AsksAgain::AnotherFolder => "another-folder",
+            AsksAgain::CannotTell => "cannot-tell",
+            AsksAgain::NotAllRead => "not-all-read",
         }
     }
 }
@@ -217,23 +244,24 @@ pub fn settle_the_source(
 ) -> Result<(), StateDbError> {
     let confirmed = state_db
         .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)?
-        .map(|entry| entry.value);
+        .map(|entry| entry.value)
+        .filter(|kept| kept.starts_with(&format!("{mirror}\n")));
     state_db.delete_state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)?;
-    if look
-        .for_a_yes()
-        .is_some_and(|folder| confirmed == Some(with_a_line(mirror, folder)))
-    {
+    let found = look.for_a_yes().map(|folder| with_a_line(mirror, folder));
+    if look.holds == InTheFolder::AFileSyncs && found.is_some() && found == confirmed {
         return Ok(());
     }
     let said_yes = state_db
         .state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?
         .is_some_and(|entry| entry.value == mirror)
         || waiting_question(state_db, mirror)?.is_some_and(|asked| !asked.is_open());
-    let why = match (look.a_file_syncs, said_yes) {
-        (false, _) => AsksAgain::NothingSyncs,
-        (true, true) => AsksAgain::AnotherFolder,
+    let why = match look.holds {
+        InTheFolder::NothingSyncs => AsksAgain::NothingSyncs,
+        InTheFolder::NotAllRead => AsksAgain::NotAllRead,
         // Nobody confirmed the mirror, and its question is the plain one.
-        (true, false) => return Ok(()),
+        InTheFolder::AFileSyncs if !said_yes => return Ok(()),
+        InTheFolder::AFileSyncs if confirmed.is_none() || found.is_none() => AsksAgain::CannotTell,
+        InTheFolder::AFileSyncs => AsksAgain::AnotherFolder,
     };
     state_db.set_state(
         constants::state::ONE_WAY_ASKS_AGAIN_KEY,
@@ -248,8 +276,8 @@ fn with_a_line(mirror: &str, line: &str) -> String {
     format!("{mirror}\n{}", on_one_line(line.as_bytes()))
 }
 
-/// Why this mirror asks one more time since its first contact. `None` when
-/// it does not, or when the user confirmed it since.
+/// The reason that the question about this mirror gives. `None` when it is
+/// the plain one, or when the user confirmed the mirror since.
 fn asks_again(
     state_db: &DurableStateDb,
     fingerprint: &str,
@@ -257,15 +285,15 @@ fn asks_again(
     let Some(entry) = state_db.state(constants::state::ONE_WAY_ASKS_AGAIN_KEY)? else {
         return Ok(None);
     };
-    Ok([AsksAgain::NothingSyncs, AsksAgain::AnotherFolder]
+    Ok(AsksAgain::ALL
         .into_iter()
         .find(|why| entry.value == with_a_line(fingerprint, why.as_str())))
 }
 
-/// Keeps what tells the folder that `mirror` copies from, as a look found
-/// it when the user confirmed the mirror (`SourceLook::for_a_yes`). It
-/// belongs in the write that records the yes. `None` is a yes that no
-/// folder is known for: the first contact asks.
+/// Keeps what a look at the folder that `mirror` copies from found when the
+/// user confirmed the mirror (`SourceLook::for_a_yes`). It belongs in the
+/// write that records the yes. `None` is a yes that no folder is known
+/// for: the first contact asks.
 pub fn keep_the_confirmed_source(
     state_db: &mut DurableStateDb,
     mirror: &str,
@@ -281,29 +309,207 @@ pub fn keep_the_confirmed_source(
     }
 }
 
-/// Records the acknowledgement of a user who read [`question`] before the
-/// profile was written (`vapor profiles add` on a terminal), for the
-/// folder `source` as a look found it at that yes. With no such folder
-/// nothing is recorded, and the first contact asks. The same holds when
-/// the daemon composed the profile before this write and asks one more
-/// time: the user did not read that. Returns whether the yes counts.
-pub fn acknowledge_from_a_setup(
+/// The mirror that a yes is about.
+#[derive(Clone, Copy, Debug)]
+pub struct MirrorRoots<'a> {
+    pub mode: SyncMode,
+    pub local_root: &'a Path,
+    pub provider: &'a str,
+    pub cloud_root: &'a str,
+}
+
+/// What became of a yes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Yes<T> {
+    /// It is recorded, with what the record gave.
+    Counts(T),
+    /// Nothing is recorded, and the open question has another text now than
+    /// the user read.
+    HasAnotherText,
+    /// Nothing is recorded, and the question stays as it is. The text says
+    /// why, and what the user can do.
+    Refused(String),
+}
+
+/// Takes the yes to `mirror`. It counts for the folder that is at the path
+/// of the source when the user gives it, and only when that is the folder
+/// that the profile adopts later, or adopted before:
+///
+/// - With no folder adopted, the yes keeps what the look found, and
+///   [`settle_the_source`] compares it at the first contact.
+/// - With a folder adopted, the look has to find that folder. When no file
+///   in it syncs, or a part of it could not be read, the user has to have
+///   read that in the question.
+/// - The profile can adopt the folder during the look. Then a second look
+///   has to find the same folder, with a file that syncs both times.
+///
+/// The question has to be the one that the user read: `question`, or with
+/// `None` the plain one, which a setup asks before it writes the profile.
+/// `mirror` is what the profile is now. `look` runs before the write,
+/// because it can take seconds. `record` writes the yes in the write that
+/// compares.
+pub fn take_a_yes<T>(
     state_db: &mut DurableStateDb,
-    mode: SyncMode,
-    local_root: &Path,
-    provider: &str,
-    cloud_root: &str,
-    source: Option<&str>,
+    mirror: MirrorRoots<'_>,
+    question: Option<&DecisionRecord>,
+    look: &mut dyn FnMut() -> Result<SourceLook, NoLook>,
     now: SystemTime,
-) -> Result<bool, StateDbError> {
-    let mirror = fingerprint(mode, local_root, provider, cloud_root);
-    state_db.in_one_write(|state_db| {
-        if source.is_none() || asks_again(state_db, &mirror)?.is_some() {
-            return Ok(false);
+    record: impl Fn(&mut DurableStateDb) -> Result<T, StateDbError>,
+) -> Result<Yes<T>, StateDbError> {
+    let MirrorRoots {
+        mode,
+        local_root,
+        provider,
+        cloud_root,
+    } = mirror;
+    let Some(side) = source_of_the_mirror(mode) else {
+        return record(state_db).map(Yes::Counts);
+    };
+    let name = fingerprint(mode, local_root, provider, cloud_root);
+    if question.is_some_and(|asked| asked.evidence["fingerprint"].as_str() != Some(name.as_str())) {
+        return Ok(Yes::Refused(NOT_THIS_MIRROR.to_string()));
+    }
+    let read = question.and_then(|asked| reason_in(&asked.question, mirror));
+    let first = look();
+    let mut second = None;
+    loop {
+        let taken = state_db.in_one_write(|state_db| {
+            let is_adopted = has_adopted(state_db, side)?;
+            // Answered on another surface: the record says so.
+            if is_adopted && confirmed(state_db, mode, local_root, provider, cloud_root)? {
+                return record(state_db).map(|recorded| Some(Yes::Counts(recorded)));
+            }
+            let why = asks_again(state_db, &name)?;
+            if why != read {
+                rewrite_the_question(state_db, mirror, why, now)?;
+                return Ok(Some(Yes::HasAnotherText));
+            }
+            if !is_adopted {
+                let kept = first.as_ref().ok().and_then(SourceLook::for_a_yes);
+                keep_the_confirmed_source(state_db, &name, kept, now)?;
+                return record(state_db).map(|recorded| Some(Yes::Counts(recorded)));
+            }
+            let found = match second.as_ref().unwrap_or(&first) {
+                Ok(found) => found,
+                Err(no_look) => return Ok(Some(Yes::Refused(not_recorded(no_look)))),
+            };
+            if !is_the_adopted_root(state_db, side, found)? {
+                // An adoption gives a folder on a disk its marker.
+                if second.is_none() && found.root.is_none() {
+                    return Ok(None);
+                }
+                return Ok(Some(Yes::Refused(NOT_AT_ITS_PATH.to_string())));
+            }
+            if second.is_some() {
+                let is_the_first_one = first.as_ref().is_ok_and(|first| {
+                    first.found_a_source() && found.found_a_source() && first.folder == found.folder
+                });
+                if !is_the_first_one {
+                    return Ok(Some(Yes::Refused(ADOPTED_MEANWHILE.to_string())));
+                }
+            }
+            let why = match found.holds {
+                InTheFolder::AFileSyncs => None,
+                InTheFolder::NothingSyncs => Some(AsksAgain::NothingSyncs),
+                InTheFolder::NotAllRead => Some(AsksAgain::NotAllRead),
+            };
+            match why.filter(|why| read != Some(*why)) {
+                None => record(state_db).map(|recorded| Some(Yes::Counts(recorded))),
+                Some(why) => {
+                    ask_with_a_reason(state_db, mirror, why, now)?;
+                    Ok(Some(Yes::HasAnotherText))
+                }
+            }
+        })?;
+        match taken {
+            Some(yes) => return Ok(yes),
+            None => second = Some(look()),
         }
-        acknowledge(state_db, mode, local_root, provider, cloud_root, now)?;
-        keep_the_confirmed_source(state_db, &mirror, source, now)?;
-        Ok(true)
+    }
+}
+
+/// The refusal of a yes to a question about another mirror than the profile
+/// is now.
+pub const NOT_THIS_MIRROR: &str = "The folders or the mode of this profile are not the ones of \
+     this question now, so the yes is not recorded. Put the folder back, or read the question \
+     again.";
+const NOT_AT_ITS_PATH: &str = "The folder that this profile copies from is not at its path now, \
+     so the yes is not recorded. Put it back, or answer the question about the folder first.";
+const ADOPTED_MEANWHILE: &str = "Vapor started to use the folder that this mirror copies from \
+     while it looked into it, and cannot tell that it is the folder of your yes, so the yes is \
+     not recorded. Check that the folder holds your files, and answer the question again.";
+
+fn not_recorded(no_look: &NoLook) -> String {
+    match no_look {
+        NoLook::NoFolder => NOT_AT_ITS_PATH.to_string(),
+        NoLook::NoAnswer(provider) => {
+            format!(
+                "{provider} gave no answer, so the yes is not recorded. Answer the question again."
+            )
+        }
+        NoLook::Cannot(cause) => format!(
+            "Vapor cannot look into the folder that this profile copies from, so the yes is not \
+             recorded: {cause}."
+        ),
+    }
+}
+
+/// The open question about `mirror` says `why` from now on, under its
+/// number, and so does one that opens later.
+fn ask_with_a_reason(
+    state_db: &mut DurableStateDb,
+    mirror: MirrorRoots<'_>,
+    why: AsksAgain,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let MirrorRoots {
+        mode,
+        local_root,
+        provider,
+        cloud_root,
+    } = mirror;
+    let name = fingerprint(mode, local_root, provider, cloud_root);
+    state_db.set_state(
+        constants::state::ONE_WAY_ASKS_AGAIN_KEY,
+        &with_a_line(&name, why.as_str()),
+        now,
+    )?;
+    rewrite_the_question(state_db, mirror, Some(why), now)
+}
+
+/// Gives the open question about `mirror` the text for `why`, under its
+/// number. A question can have another one: the state holds the reason of
+/// one mirror, and a build before this one had other words.
+fn rewrite_the_question(
+    state_db: &mut DurableStateDb,
+    mirror: MirrorRoots<'_>,
+    why: Option<AsksAgain>,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let MirrorRoots {
+        mode,
+        local_root,
+        provider,
+        cloud_root,
+    } = mirror;
+    let name = fingerprint(mode, local_root, provider, cloud_root);
+    if let Some(open) = waiting_question(state_db, &name)? {
+        state_db.update_open_decision(
+            open.id,
+            &question_for(why, mode, local_root, cloud_root),
+            &options(mode),
+            &open.evidence,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+/// The reason in the text of a question about `mirror` that a user read.
+fn reason_in(question: &str, mirror: MirrorRoots<'_>) -> Option<AsksAgain> {
+    AsksAgain::ALL.into_iter().find(|why| {
+        question
+            == question_that_asks_again(*why, mirror.mode, mirror.local_root, mirror.cloud_root)
     })
 }
 
@@ -433,8 +639,8 @@ fn question_that_asks_again(
     };
     let first = match why {
         AsksAgain::NothingSyncs => format!(
-            "The folder {source} was empty when Vapor first looked into it, or no file in it \
-             syncs. While that is so, the mirror removes every file {side}. If your files are on \
+            "The folder {source} was empty when Vapor looked into it, or no file in it syncs. \
+             While that is so, the mirror removes every file {side}. If your files are on \
              a disk that is not connected, or in another folder, do not confirm: connect the \
              disk, or give the profile the right folder."
         ),
@@ -442,6 +648,16 @@ fn question_that_asks_again(
             "The folder {source} is not as it was when you confirmed this mirror. Check that it \
              holds your files before you confirm again: the mirror removes every file {side} \
              that is not in it."
+        ),
+        AsksAgain::NotAllRead => format!(
+            "Vapor found no file that syncs in the part of the folder {source} that it could \
+             read. Check that it holds your files before you confirm: the mirror removes every \
+             file {side} that is not in it."
+        ),
+        AsksAgain::CannotTell => format!(
+            "Vapor cannot tell whether the folder {source} is the one that was there when you \
+             confirmed this mirror. Check that it holds your files before you confirm again: the \
+             mirror removes every file {side} that is not in it."
         ),
     };
     format!("{first} {}", question(mode, local_root, cloud_root))
@@ -515,28 +731,6 @@ mod tests {
             .expect("ask")
             .expect("a question");
         assert_eq!(asked.question.evidence["provider"], "gdrive");
-    }
-
-    /// The user reads the plain question of a setup, and the daemon finds
-    /// the folder empty before the yes is written.
-    #[test]
-    fn a_yes_of_a_setup_does_not_count_for_a_source_that_was_found_empty() {
-        let mut state_db = DurableStateDb::open_in_memory().expect("open");
-        let (mode, local) = (SyncMode::PushOnly, Path::new("/home"));
-        let says_yes = |state_db: &mut DurableStateDb| {
-            let source = Some("the folder");
-            acknowledge_from_a_setup(state_db, mode, local, "filesystem", "/Vapor", source, at(2))
-                .expect("write")
-                && acknowledged(state_db, mode, local, "filesystem", "/Vapor").expect("read")
-        };
-        assert!(says_yes(&mut state_db));
-        let mirror = fingerprint(mode, local, "filesystem", "/Vapor");
-        settle_the_source(&mut state_db, &mirror, &SourceLook::default(), at(3)).expect("empty");
-        assert!(!says_yes(&mut state_db));
-        let asked = ask(&mut state_db, mode, local, "filesystem", "/Vapor", at(4))
-            .expect("ask")
-            .expect("a question");
-        assert!(asked.question.question.contains("was empty"));
     }
 
     /// Two folders whose names are no text show as one text.

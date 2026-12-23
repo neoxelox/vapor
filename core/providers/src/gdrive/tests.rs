@@ -12738,6 +12738,28 @@ fn a_look_for_a_removal_reads_every_page_and_goes_through_the_marked_entry_of_th
     );
 }
 
+/// A page can be empty and not be the last. A caller that stops saves the
+/// requests for the pages after it.
+#[test]
+fn an_account_keeps_the_contract_of_pages() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let before = transport.recorded_requests().len();
+    let page =
+        |files: &str, next: &str| format!(r#"{{"files":[{files}],"nextPageToken":"{next}"}}"#);
+    let first = page(&a_file("a-id", "a.txt", "root-folder"), "page-2");
+    for _ in 0..2 {
+        transport.push_response(200, first.clone());
+        transport.push_response(200, page("", "page-3"));
+        transport.push_response(200, listed(&[a_file("b-id", "b.txt", "root-folder")]));
+    }
+    transport.push_response(200, first);
+    transport.push_response(200, listed(&[]));
+    let gone = RemotePath::new("gone").expect("path");
+    crate::tests::contract_of_pages(&provider, &RemotePath::root(), &gone);
+    assert_eq!(transport.recorded_requests().len() - before, 8);
+}
+
 /// An entry of a listing, made by Drive at `made`.
 fn made_at(entry: &str, made: &str) -> String {
     let open = entry.strip_suffix('}').expect("an object");

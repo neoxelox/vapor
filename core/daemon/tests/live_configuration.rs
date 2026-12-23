@@ -101,26 +101,38 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
         )
         .expect("open profile db");
         let local_root = scope.local_root.as_deref().expect("local root");
-        let source = vapor_daemon::mirror_source::source_for_a_yes(
-            SyncMode::PushOnly,
-            local_root,
-            &vapor_providers::FilesystemProvider::new(),
-            &scope.cloud_root,
-            &EventPathFilterOptions::default(),
-        );
-        assert!(
-            vapor_daemon::one_way::acknowledge_from_a_setup(
-                &mut db,
-                SyncMode::PushOnly,
+        let now = SystemTime::now();
+        let yes = vapor_daemon::one_way::take_a_yes(
+            &mut db,
+            vapor_daemon::one_way::MirrorRoots {
+                mode: SyncMode::PushOnly,
                 local_root,
-                "filesystem",
-                &scope.cloud_root,
-                source.as_deref(),
-                SystemTime::now(),
-            )
-            .expect("acknowledge"),
-            "the yes counts"
+                provider: "filesystem",
+                cloud_root: &scope.cloud_root,
+            },
+            None,
+            &mut || {
+                vapor_daemon::mirror_source::look_for_a_yes(
+                    SyncMode::PushOnly,
+                    local_root,
+                    Some(Path::new(&scope.cloud_root)),
+                    &EventPathFilterOptions::default(),
+                    || panic!("the cloud is a folder on this device"),
+                )
+            },
+            now,
+            |db| {
+                vapor_daemon::one_way::acknowledge(
+                    db,
+                    SyncMode::PushOnly,
+                    local_root,
+                    "filesystem",
+                    &scope.cloud_root,
+                    now,
+                )
+            },
         );
+        assert_eq!(yes.expect("taken"), vapor_daemon::one_way::Yes::Counts(()));
     }
 
     let mut multi = daemon(&temp, &config_path, clock.clone());

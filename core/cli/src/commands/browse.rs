@@ -525,6 +525,7 @@ mod tests {
                 },
             },
             CloudLook::Account => gone("account"),
+            CloudLook::Source { path, .. } => gone(path),
         }
     }
 

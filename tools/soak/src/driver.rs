@@ -601,14 +601,16 @@ impl Driver {
                     })
                 });
             if let Some(id) = open {
-                self.cli.ok(&[
+                // A yes is refused when the daemon starts to use the
+                // folder in that moment.
+                let yes = self.cli.run(&[
                     "decisions",
                     "resolve",
                     &id.to_string(),
                     "--choose",
                     vapor_shared::constants::decision::OPTION_ENABLE,
                 ])?;
-                answered = true;
+                answered |= yes.success();
             } else if answered
                 && self
                     .cli

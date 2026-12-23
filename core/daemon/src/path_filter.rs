@@ -6,7 +6,8 @@ use vapor_shared::constants;
 
 use crate::logging;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EventPathFilterOptions {
     pub use_gitignore: bool,
     pub use_vaporignore: bool,
@@ -233,7 +234,7 @@ pub(crate) fn nothing_is_there(error: &std::io::Error) -> bool {
 }
 
 /// `error` in words for a user.
-fn cause_of(error: &std::io::Error) -> String {
+pub(crate) fn cause_of(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
         _ => error.to_string(),
@@ -1160,10 +1161,17 @@ impl<'a> RulesOnTheWay<'a> {
     }
 
     /// Reads the ignore files of `folder`, which is in `above`. `None` when
-    /// one of them cannot be read: nothing in the folder syncs then.
+    /// one of them cannot be read, or when the system does not show the
+    /// folder or say if one is in it: nothing in the folder syncs then. A
+    /// folder that is not there has none.
     pub(crate) fn enter(&mut self, folder: &Path, above: Entered) -> Option<Entered> {
-        let is_there = |file_name: &str| {
-            fs::symlink_metadata(folder.join(file_name)).is_ok_and(|found| !found.is_dir())
+        let is_known = std::cell::Cell::new(true);
+        let is_there = |file_name: &str| match fs::symlink_metadata(folder.join(file_name)) {
+            Ok(found) => !found.is_dir(),
+            Err(error) => {
+                is_known.set(is_known.get() && nothing_is_there(&error));
+                false
+            }
         };
         let nearest = self.found.enter(
             self.watch_root,
@@ -1173,7 +1181,14 @@ impl<'a> RulesOnTheWay<'a> {
             &is_there,
             GLOBS_PER_SET,
         );
-        (!self.found.unknown_rules.contains_key(&lookup_key(folder))).then_some(Entered(nearest))
+        let is_shown = match fs::read_dir(folder) {
+            Ok(_) => true,
+            Err(error) => nothing_is_there(&error),
+        };
+        let is_known = is_shown
+            && is_known.get()
+            && !self.found.unknown_rules.contains_key(&lookup_key(folder));
+        is_known.then_some(Entered(nearest))
     }
 
     /// Whether the rules let `path` sync, which is in the folder `entered`.

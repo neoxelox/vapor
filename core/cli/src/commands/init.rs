@@ -705,7 +705,13 @@ fn settle_mirror(
     let mut question = mirror.question_now(storage);
     host.note(&question);
     while profiles::ask_yes_no(prompter, &format!("Enable {mode}"), false)? {
-        match mirror.enable(load, storage, &question, now) {
+        match mirror.enable(
+            load,
+            storage,
+            &question,
+            &mut |request| host.look(request),
+            now,
+        ) {
             Ok(None) => return Ok(true),
             // The daemon looked into the folder while the user read.
             Ok(Some(other)) => {
@@ -1028,6 +1034,13 @@ mod tests {
         fn look(&mut self, request: &CloudRequest) -> CloudAnswer {
             let (at, answer) = match &request.look {
                 CloudLook::Account => ("account", Ok(CloudAnswer::Account { email: None })),
+                CloudLook::Source { .. } => (
+                    "source",
+                    Err(CloudRefusal::new(
+                        constants::folders::REFUSAL_NO_ANSWER,
+                        "no answer",
+                    )),
+                ),
                 CloudLook::Level { path, .. } => {
                     let level = serde_json::json!({
                         "path": path, "parent": null, "folders": [], "truncated": false,
@@ -1908,10 +1921,13 @@ mod tests {
     /// folder there is nothing to compare, and the yes keeps nothing.
     #[test]
     fn a_yes_keeps_the_folder_that_was_there() {
+        // An empty identity with no record of its folder is a card that
+        // nothing tells from another one: nothing is adopted.
         for (holds_a_file, adopted, keeps) in [
-            (true, false, true),
-            (false, false, false),
-            (true, true, false),
+            (true, None, Some(true)),
+            (false, None, Some(false)),
+            (true, Some("adopted"), None),
+            (true, Some(""), Some(true)),
         ] {
             let install = Install::fresh();
             let request = install.flags();
@@ -1924,12 +1940,21 @@ mod tests {
             install
                 .run(&request, Some(&mut answers), &mut Scripted::default())
                 .expect("init");
-            if adopted {
+            if let Some(identity) = adopted {
+                if !identity.is_empty() {
+                    vapor_providers::root_marker::adopt_with_id(
+                        &local,
+                        identity.to_string(),
+                        "testdev",
+                        SystemTime::UNIX_EPOCH,
+                    )
+                    .expect("the marker");
+                }
                 install
                     .state_of_the_first_profile()
                     .set_state(
                         constants::state::LOCAL_ROOT_IDENTITY_KEY,
-                        "adopted",
+                        identity,
                         SystemTime::UNIX_EPOCH,
                     )
                     .expect("adopted");
@@ -1945,8 +1970,237 @@ mod tests {
                 .state_of_the_first_profile()
                 .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)
                 .expect("read");
-            assert_eq!(kept.is_some(), keeps, "{holds_a_file} {adopted}: {kept:?}");
+            let kept_a_folder = kept.map(|kept| {
+                !kept
+                    .value
+                    .ends_with(vapor_daemon::mirror_source::NOTHING_SYNCED)
+            });
+            assert_eq!(kept_a_folder, keeps, "{holds_a_file} {adopted:?}");
         }
+    }
+
+    /// The folder that a mirror copies from is in an account. The command
+    /// looks one time, and gives what the look found or the cause of none.
+    #[test]
+    fn a_yes_for_a_folder_in_an_account_goes_by_its_id() {
+        use constants::folders::{REFUSAL_NO_ANSWER, REFUSAL_SIGN_IN_REQUIRED};
+        let folder = |id: &str| {
+            CloudAnswer::Source(vapor_daemon::mirror_source::SourceLook {
+                folder: Some(id.to_string()),
+                root: Some(id.to_string()),
+                holds: vapor_daemon::mirror_source::InTheFolder::AFileSyncs,
+            })
+        };
+        let no = |code: &str| CloudAnswer::Refused(CloudRefusal::new(code, "the cause"));
+        for (adopted, during_the_look, answer, wanted) in [
+            (None, None, folder("one"), Ok(Some("one"))),
+            (None, None, no(REFUSAL_NO_ANSWER), Ok(None)),
+            (Some("one"), None, folder("one"), Ok(None)),
+            (
+                Some("two"),
+                None,
+                folder("one"),
+                Err("is not at its path now"),
+            ),
+            (
+                Some("one"),
+                None,
+                no(REFUSAL_NO_ANSWER),
+                Err("Google Drive gave no answer"),
+            ),
+            (
+                Some("one"),
+                None,
+                no(REFUSAL_SIGN_IN_REQUIRED),
+                Err("the cause"),
+            ),
+            (None, Some("one"), folder("one"), Ok(None)),
+            (
+                None,
+                Some("two"),
+                folder("one"),
+                Err("is not at its path now"),
+            ),
+        ] {
+            let what = format!("{adopted:?} {during_the_look:?} {answer:?}");
+            let install = Install::fresh();
+            let config = serde_json::json!({
+                "provider": "gdrive",
+                "localRoot": install.folder("local"),
+                "cloudRoot": "/Photos",
+                "syncMode": "pull-only",
+            });
+            std::fs::write(install.config(), config.to_string()).expect("config");
+            let load = vapor_shared::config::load_from(&install.config());
+            let profile = vapor_daemon::profiles::resolve_profiles(&load.config).remove(0);
+            let mirror = Mirror::of(&profile).expect("a mirror");
+            let adopts = |identity: Option<&str>| {
+                if let Some(identity) = identity {
+                    install
+                        .state_of_the_first_profile()
+                        .set_state(
+                            constants::state::CLOUD_ROOT_IDENTITY_KEY,
+                            identity,
+                            SystemTime::UNIX_EPOCH,
+                        )
+                        .expect("the daemon adopts it");
+                }
+            };
+            adopts(adopted);
+            let mut looks = Vec::new();
+            let answered = mirror.enable(
+                &load,
+                &install.storage(),
+                &mirror.question_now(&install.storage()),
+                &mut |request| {
+                    looks.push(request.clone());
+                    adopts(during_the_look);
+                    answer.clone()
+                },
+                SystemTime::UNIX_EPOCH,
+            );
+            let [
+                CloudRequest {
+                    provider,
+                    profile_id,
+                    look: CloudLook::Source { path, .. },
+                },
+            ] = &looks[..]
+            else {
+                panic!("{what}: {looks:?}");
+            };
+            assert_eq!((&**provider, &**profile_id), ("gdrive", FIRST));
+            assert_eq!(path, "/Photos");
+            assert_eq!(
+                mirror.waits(&install.storage()),
+                wanted.is_err(),
+                "{what}: {answered:?}"
+            );
+            match (&answered, wanted) {
+                (Ok(other_text), Ok(_)) => assert_eq!(*other_text, None, "{what}"),
+                (Err(refusal), Err(words)) => {
+                    assert!(refusal.message.contains(words), "{what}: {refusal:?}");
+                    // The app shows its own words for the other codes.
+                    assert_eq!(refusal.code, constants::decision::REFUSAL_ANSWER_FAILED);
+                }
+                _ => panic!("{what}: {answered:?}"),
+            }
+            let kept = install
+                .state_of_the_first_profile()
+                .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)
+                .expect("read")
+                .map(|entry| entry.value);
+            let kept = kept.as_deref().and_then(|kept| kept.lines().last());
+            assert_eq!(kept, wanted.unwrap_or_default(), "{what}");
+        }
+    }
+
+    /// The local root is a link, and the disk that it leads to left. The
+    /// command resolves another path than the daemon did, so the profile is
+    /// another mirror for it than the one of the question.
+    #[cfg(unix)]
+    #[test]
+    fn a_yes_while_the_link_of_the_local_root_leads_nowhere_is_refused() {
+        let install = Install::fresh();
+        let (link, disk) = (install.folder("link"), install.folder("disk"));
+        std::fs::create_dir_all(&disk).expect("disk");
+        std::fs::write(Path::new(&disk).join("mine.txt"), b"mine").expect("file");
+        std::os::unix::fs::symlink(&disk, &link).expect("link");
+        let config = serde_json::json!({
+            "provider": "filesystem",
+            "localRoot": link,
+            "cloudRoot": install.folder("cloud"),
+            "syncMode": "push-only",
+        });
+        std::fs::write(install.config(), config.to_string()).expect("config");
+        let load = vapor_shared::config::load_from(&install.config());
+        let mirror = || Mirror::of_the_profile(&load, FIRST).expect("a mirror");
+        let storage = install.storage();
+        let asked = mirror().ask(&load, &storage, SystemTime::UNIX_EPOCH);
+        let id = asked.expect("ask").expect("a question").id;
+        let says_yes = || {
+            super::super::decisions::resolve_in(
+                &mut install.state_of_the_first_profile(),
+                &load,
+                FIRST,
+                id,
+                super::super::decisions::Answer {
+                    choice: constants::decision::OPTION_ENABLE,
+                    mark: None,
+                    look: &mut |_| panic!("the folder is on this device"),
+                },
+                SystemTime::UNIX_EPOCH,
+            )
+        };
+        let away = install.folder("away");
+        std::fs::rename(&disk, &away).expect("the disk leaves");
+        let refusal = says_yes().expect_err("a yes for no folder");
+        assert!(
+            refusal.message.contains("not the ones of this question"),
+            "{refusal:?}"
+        );
+        std::fs::rename(&away, &disk).expect("the disk is back");
+        assert!(mirror().waits(&storage), "nothing is recorded");
+        says_yes().expect("the yes");
+        assert!(!mirror().waits(&storage));
+    }
+
+    /// The adopted folder got empty before the yes. The question gives the
+    /// reason under the same number, and the yes to it counts.
+    #[test]
+    fn a_yes_for_a_folder_that_got_empty_shows_the_question_with_the_reason() {
+        let install = Install::fresh();
+        let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
+        install
+            .run(
+                &install.flags(),
+                Some(&mut answers),
+                &mut Scripted::default(),
+            )
+            .expect("init");
+        let load = vapor_shared::config::load_from(&install.config());
+        let profile = vapor_daemon::profiles::resolve_profiles(&load.config).remove(0);
+        let mirror = Mirror::of(&profile).expect("a mirror");
+        let local = profile.scope.local_root.clone().expect("local root");
+        vapor_providers::root_marker::adopt_with_id(
+            &local,
+            "adopted".to_string(),
+            "testdev",
+            SystemTime::UNIX_EPOCH,
+        )
+        .expect("the marker");
+        install
+            .state_of_the_first_profile()
+            .set_state(
+                constants::state::LOCAL_ROOT_IDENTITY_KEY,
+                "adopted",
+                SystemTime::UNIX_EPOCH,
+            )
+            .expect("adopted");
+        let says_yes = |read: &str| {
+            mirror
+                .enable(
+                    &load,
+                    &install.storage(),
+                    read,
+                    &mut |_| panic!("the folder is on this device"),
+                    SystemTime::UNIX_EPOCH,
+                )
+                .expect("the yes")
+        };
+        let read = mirror.question_now(&install.storage());
+        let number = |install: &Install| {
+            let asked = install.state_of_the_first_profile().decisions(false);
+            asked.expect("read").first().map(|asked| asked.id)
+        };
+        let with_a_reason = says_yes(&read).expect("another text");
+        let asked = number(&install).expect("the question is open");
+        assert!(with_a_reason.contains("was empty"), "{with_a_reason}");
+        assert_eq!(mirror.question_now(&install.storage()), with_a_reason);
+        assert!(mirror.waits(&install.storage()));
+        assert_eq!(says_yes(&with_a_reason), None);
+        assert!(!mirror.waits(&install.storage()));
+        assert_eq!(number(&install), None, "question {asked} has its answer");
     }
 
     /// The daemon found the folder that the mirror copies from empty. The
@@ -1989,6 +2243,7 @@ mod tests {
                 &load,
                 &install.storage(),
                 &read_before,
+                &mut |_| panic!("the folder is on this device"),
                 SystemTime::UNIX_EPOCH,
             )
             .expect("the yes")

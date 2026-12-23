@@ -1079,6 +1079,10 @@ pub mod folders {
     /// How long a look into a cloud can take, each request of it
     /// counted.
     pub const LOOK_TIMEOUT_SECONDS: u64 = 60;
+    /// The same for the look that goes with a yes to a mirror: the user
+    /// waits for the answer to be recorded. With no answer in this time, the
+    /// yes is for no folder (`docs/architecture/sync-modes.md`).
+    pub const SOURCE_LOOK_TIMEOUT_SECONDS: u64 = 10;
 
     /// What is at the path of a folder (`vapor profiles check`).
     pub const STATE_EXISTS: &str = "exists";
@@ -1771,10 +1775,14 @@ pub mod engine {
     pub const REMOTE_CHANGES_PAGE_MAX: usize = 256;
     /// The bounds of the look for one file that syncs in the folder that a
     /// mirror copies from. At a bound the mirror asks. The first is of the
-    /// entries that it reads on this device, and the second of the listings
-    /// that it asks the cloud for.
+    /// entries that it reads on this device. In a cloud the look ends after
+    /// 20 requests (for a page of a folder, or for one object), and the one
+    /// that goes with a yes also after 8 seconds: its answer then comes
+    /// before the command stops waiting
+    /// (`folders::SOURCE_LOOK_TIMEOUT_SECONDS`).
     pub const SOURCE_LOOK_MAX_ENTRIES: usize = 10_000;
-    pub const SOURCE_LOOK_MAX_CLOUD_LISTINGS: usize = 20;
+    pub const SOURCE_LOOK_MAX_CLOUD_REQUESTS: usize = 20;
+    pub const SOURCE_LOOK_CLOUD_SECONDS: u64 = 8;
     /// Retry cadence for ensuring the provider-side sync root when the
     /// initial attempt failed. Sync work stays blocked (and
     /// intents accumulate durably) between attempts.

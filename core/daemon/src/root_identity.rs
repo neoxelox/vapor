@@ -705,6 +705,35 @@ pub fn local_root_is_unknown(state_db: &DurableStateDb) -> Result<bool, StateDbE
     )
 }
 
+/// Whether the profile adopted its root of `side`. One that it holds for
+/// because nothing tells it from another folder is not adopted yet
+/// ([`local_root_is_unknown`]).
+pub fn has_adopted(state_db: &DurableStateDb, side: RootSide) -> Result<bool, StateDbError> {
+    Ok(recorded_identity(state_db, side)?.is_some()
+        && !(side == RootSide::Local && local_root_is_unknown(state_db)?))
+}
+
+/// Whether `look` found the root of `side` that the profile adopted. As the
+/// check of a root does, it goes by the marker or the id in the account,
+/// and for a local root that took no marker by the record of its folder.
+pub fn is_the_adopted_root(
+    state_db: &DurableStateDb,
+    side: RootSide,
+    look: &SourceLook,
+) -> Result<bool, StateDbError> {
+    let Some(recorded) = recorded_identity(state_db, side)? else {
+        return Ok(false);
+    };
+    if !recorded.is_empty() {
+        return Ok(look.root.as_deref() == Some(recorded.as_str()));
+    }
+    Ok(match side {
+        RootSide::Local => look.folder.is_some() && recorded_local_folder(state_db)? == look.folder,
+        // The provider gives no root an identity: its place tells it.
+        RootSide::Cloud => look.root.is_none(),
+    })
+}
+
 /// Makes the next look at `root` a first contact when the profile holds
 /// for a local root at another path ([`local_root_is_unknown`]). It
 /// adopted no folder there, and the user chose this one in its place, so
@@ -933,9 +962,8 @@ pub fn forget_local_creation_of(
 /// before, and another provider cannot read it.
 ///
 /// A folder of another provider also ends, in the same write, the
-/// acknowledgement of a one-way mode (it names the two paths and not the
-/// provider, and another provider is another pair of roots), the
-/// slowdown that the provider before asked for, and the work that it
+/// acknowledgement of a one-way mode (another provider is another pair of
+/// roots), the slowdown that the provider before asked for, and the work that it
 /// still owed. A folder before on a disk is noted: what a stopped
 /// deletion took out there still goes back
 /// ([`crate::left_cloud_folders`]). Returns whether the profile had
@@ -1396,7 +1424,6 @@ pub fn look_at_local_root(
     device_id: &str,
     now: SystemTime,
 ) -> LocalRootLook {
-    let make = || make_local_root(root).map_err(LocalRootLook::CannotMake);
     let adopted = |marker| LocalRootLook::Adopted {
         marker,
         source: None,
@@ -1475,9 +1502,9 @@ pub fn look_at_local_root(
             },
             _,
         )
-        | (LocalRootTask::Recreate, LocalRootFolder::Gone) => match make() {
+        | (LocalRootTask::Recreate, LocalRootFolder::Gone) => match make_local_root(root) {
             Ok(()) => adopt(),
-            Err(cannot) => cannot,
+            Err(error) => LocalRootLook::CannotMake(error),
         },
         (_, LocalRootFolder::Gone) => LocalRootLook::Missing,
         (_, LocalRootFolder::Refused(reason)) => LocalRootLook::Refused(reason),
@@ -1487,7 +1514,7 @@ pub fn look_at_local_root(
                 LocalRootLook::Adopted { marker, .. } => LocalRootLook::Adopted {
                     marker,
                     source: source_rules.map(|rules| {
-                        let mut look = look_at_a_folder(root, &rules);
+                        let mut look = look_at_a_folder(root, root, &rules);
                         // A disk that mounts at the path in between shows its
                         // files, and the marker is in the folder under it.
                         if look.folder != before {
@@ -2225,6 +2252,15 @@ pub enum MissingRoot {
     SourceOf(String),
 }
 
+/// What a mirror does when a folder comes to the path that it copies from,
+/// before the profile adopted one.
+fn next_of_a_mirror(mode: &str) -> String {
+    format!(
+        "When a folder is there, {mode} runs on its own only if it is the folder that you \
+         confirmed, and files in it synced then and sync now. Otherwise Vapor asks you first"
+    )
+}
+
 impl MissingRoot {
     /// `neighbour` is another profile whose mirror copies from the local
     /// folder of this one.
@@ -2307,18 +2343,18 @@ impl MissingRoot {
     pub fn reason(&self, side: RootSide, root: &str, sync_mode: vapor_shared::SyncMode) -> String {
         let mode = sync_mode.as_config_value();
         let is_the_source = !offers_recreate(side, sync_mode);
-        let no_source = format!(
-            "Vapor makes no folder that a {mode} profile copies from, and waits for it. When a \
-             folder is there, Vapor asks"
-        );
+        let no_source =
+            format!("Vapor makes no folder that a {mode} profile copies from, and waits for it");
         let why = match self {
             Self::Adopted => {
                 "Vapor waits for it and never re-creates a folder it synced before".to_string()
             }
             Self::FirstContact if is_the_source => {
-                format!("{no_source} you to confirm the mirror again")
+                format!("{no_source}. {}", next_of_a_mirror(mode))
             }
-            Self::AtAnotherPlace if is_the_source => format!("{no_source} before it syncs with it"),
+            Self::AtAnotherPlace if is_the_source => {
+                format!("{no_source}. When a folder is there, Vapor asks before it syncs with it")
+            }
             Self::FirstContact => "Vapor waits for it".to_string(),
             Self::AtAnotherPlace => {
                 "the profile synced another folder before, so Vapor makes none here on its own"
@@ -2374,13 +2410,13 @@ impl MissingRoot {
                 Self::AtAnotherPlace => {
                     "When a folder is there, Vapor asks before it syncs with it".to_string()
                 }
-                _ => format!("When a folder is there, Vapor asks you to confirm {mode} again"),
+                _ => next_of_a_mirror(mode),
             };
             return format!(
                 "The {} root {root} is missing ({typed}{cause}). This profile is {mode}, so the \
                  {this} is the source of truth, and an empty one would empty the {other}. Vapor \
                  waits for it and makes no folder there, so nothing gets deleted anywhere. \
-                 {next}, or give the profile another {} folder or another sync mode.",
+                 {next}. You can also give the profile another {} folder or another sync mode.",
                 side.label(),
                 side.label(),
             );

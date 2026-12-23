@@ -724,6 +724,13 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
 fn profile_mode_enable(ctx: &mut Ctx) -> Result<(), Failure> {
     const FILE: &str = "cloud-only.txt";
     wait_profile_state(ctx, DEFAULT, "running")?;
+    // The yes counts for a folder with a file in it.
+    ctx.guest
+        .sh_ok(&format!("echo mine > ~/{LOCAL_ROOT}/mine.txt"))?;
+    wait_until(STATUS_TIMEOUT, "the file to reach the cloud folder", || {
+        ctx.guest
+            .succeeds(&format!("test -f ~/{CLOUD_ROOT}/mine.txt"))
+    })?;
     open_settings(ctx, SettingsTab::Profiles)?;
     let push_only = ctx
         .copy
