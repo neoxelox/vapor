@@ -88,7 +88,7 @@ extension AppShellViewModel {
     }
     saveField(
       .trashSettings, VaporConstants.TrashSettings.retentionDays, of: trashGroup,
-      .number(Double(days)))
+      .integer(days))
   }
 
   public func setUsesSystemTrash(_ enabled: Bool) {
@@ -116,7 +116,7 @@ extension AppShellViewModel {
     guard current != percent else {
       return
     }
-    saveField(.limits, field, of: limitsGroup, .number(Double(percent)))
+    saveField(.limits, field, of: limitsGroup, .integer(percent))
   }
 
   /// `nil` is automatic, which the file says with no value.
@@ -126,7 +126,7 @@ extension AppShellViewModel {
     }
     saveField(
       .limits, VaporConstants.ResourceLimits.concurrentTransfers, of: limitsGroup,
-      count.map { .number(Double($0)) })
+      count.map { .integer($0) })
   }
 
   public func setUsesIdleBoost(_ enabled: Bool) {

@@ -265,9 +265,9 @@ extension Optional where Wrapped == JSONValue {
   }
 
   fileprivate func integer(_ field: String) -> Int? {
-    guard case .object(let fields) = self, case .number(let value) = fields[field] else {
+    guard case .object(let fields) = self, case .integer(let value) = fields[field] else {
       return nil
     }
-    return Int(exactly: value)
+    return value
   }
 }

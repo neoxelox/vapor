@@ -8,6 +8,11 @@ import Foundation
 public enum JSONValue: Codable, Equatable, Sendable {
   case null
   case bool(Bool)
+  /// A number that is written whole. The core takes no other one for a
+  /// setting that counts: `1000.0` and `1e3` are of the wrong type there.
+  case integer(Int)
+  /// A whole number above the largest `Int`, so that a save keeps it.
+  case large(UInt64)
   case number(Double)
   case string(String)
   case array([JSONValue])
@@ -19,6 +24,10 @@ public enum JSONValue: Codable, Equatable, Sendable {
       self = .null
     } else if let value = try? container.decode(Bool.self) {
       self = .bool(value)
+    } else if let value = try? container.decode(Int.self) {
+      self = .integer(value)
+    } else if let value = try? container.decode(UInt64.self) {
+      self = .large(value)
     } else if let value = try? container.decode(Double.self) {
       self = .number(value)
     } else if let value = try? container.decode(String.self) {
@@ -40,11 +49,33 @@ public enum JSONValue: Codable, Equatable, Sendable {
     switch self {
     case .null: try container.encodeNil()
     case .bool(let value): try container.encode(value)
+    case .integer(let value): try container.encode(value)
+    case .large(let value): try container.encode(value)
     case .number(let value): try container.encode(value)
     case .string(let value): try container.encode(value)
     case .array(let value): try container.encode(value)
     case .object(let value): try container.encode(value)
     }
+  }
+
+  fileprivate var bool: Bool? {
+    if case .bool(let value) = self { value } else { nil }
+  }
+
+  fileprivate var integer: Int? {
+    if case .integer(let value) = self { value } else { nil }
+  }
+
+  fileprivate var string: String? {
+    if case .string(let value) = self { value } else { nil }
+  }
+
+  fileprivate var strings: [String]? {
+    guard case .array(let values) = self else {
+      return nil
+    }
+    let strings = values.compactMap(\.string)
+    return strings.count == values.count ? strings : nil
   }
 }
 
@@ -181,36 +212,36 @@ public struct VaporConfiguration: Codable, Equatable, Sendable {
   }
 
   public init(from decoder: any Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(document: try [String: JSONValue](from: decoder))
+  }
+
+  init(document: [String: JSONValue]) {
     // Everything the struct does not model is captured verbatim so a
     // later save cannot destroy runtime-owned configuration.
     let knownKeys = Set(CodingKeys.allCases.map(\.stringValue))
-    let dynamic = try decoder.container(keyedBy: DynamicCodingKey.self)
-    var additionalKeys: [String: JSONValue] = [:]
-    for key in dynamic.allKeys where !knownKeys.contains(key.stringValue) {
-      additionalKeys[key.stringValue] = try dynamic.decode(JSONValue.self, forKey: key)
-    }
     var invalidKeys: [String] = []
-    func value<T: Decodable>(_ key: CodingKeys) -> T? {
-      do {
-        return try container.decodeIfPresent(T.self, forKey: key)
-      } catch {
-        invalidKeys.append(key.stringValue)
+    func value<T>(_ key: CodingKeys, _ type: (JSONValue) -> T?) -> T? {
+      guard let written = document[key.stringValue], written != .null else {
         return nil
       }
+      let value = type(written)
+      if value == nil {
+        invalidKeys.append(key.stringValue)
+      }
+      return value
     }
     self.init(
-      autoLaunch: value(.autoLaunch) ?? VaporConstants.Defaults.autoLaunch,
-      useGitignore: value(.useGitignore) ?? VaporConstants.Defaults.useGitignore,
-      useVaporignore: value(.useVaporignore) ?? VaporConstants.Defaults.useVaporignore,
-      localRoot: value(.localRoot),
-      cloudRoot: value(.cloudRoot),
-      preIgnoreRules: value(.preIgnoreRules) ?? Self.defaultPreIgnoreRules,
-      postIgnoreRules: value(.postIgnoreRules) ?? Self.defaultPostIgnoreRules,
-      language: value(.language) ?? Self.defaultLanguage,
-      timelineLimit: value(.timelineLimit) ?? VaporConstants.Defaults.timelineLimit,
-      deviceId: value(.deviceId),
-      additionalKeys: additionalKeys
+      autoLaunch: value(.autoLaunch, \.bool) ?? VaporConstants.Defaults.autoLaunch,
+      useGitignore: value(.useGitignore, \.bool) ?? VaporConstants.Defaults.useGitignore,
+      useVaporignore: value(.useVaporignore, \.bool) ?? VaporConstants.Defaults.useVaporignore,
+      localRoot: value(.localRoot, \.string),
+      cloudRoot: value(.cloudRoot, \.string),
+      preIgnoreRules: value(.preIgnoreRules, \.strings) ?? Self.defaultPreIgnoreRules,
+      postIgnoreRules: value(.postIgnoreRules, \.strings) ?? Self.defaultPostIgnoreRules,
+      language: value(.language, \.string) ?? Self.defaultLanguage,
+      timelineLimit: value(.timelineLimit, \.integer) ?? VaporConstants.Defaults.timelineLimit,
+      deviceId: value(.deviceId, \.string),
+      additionalKeys: document.filter { !knownKeys.contains($0.key) }
     )
     self.invalidKeys = invalidKeys
   }
@@ -345,8 +376,7 @@ public final class VaporConfigurationStore {
       if Self.isBlank(text) {
         return VaporConfigurationLoadResult(configuration: VaporConfiguration(), issue: nil)
       }
-      let configuration = try decoder.decode(
-        VaporConfiguration.self, from: encoder.encode(CoreJSON.value(of: text)))
+      let configuration = VaporConfiguration(document: try Self.document(of: text))
       guard configuration.invalidKeys.isEmpty else {
         let keys = configuration.invalidKeys.map { "`\($0)`" }.joined(separator: ", ")
         logger.error(
@@ -389,7 +419,7 @@ public final class VaporConfigurationStore {
       return "the file is not valid JSON at line \(place.line), column \(place.column)"
     case is CoreJSON.NotUTF8:
       return "the file is not UTF-8"
-    case is DecodingError:
+    case is NotAnObject:
       return "the file is not a JSON object"
     default:
       return error.localizedDescription
@@ -406,7 +436,7 @@ public final class VaporConfigurationStore {
         "config_issue_not_json_format", String(place.line), String(place.column))
     case is CoreJSON.NotUTF8:
       return CatalogSentence("config_issue_not_utf8")
-    case is DecodingError:
+    case is NotAnObject:
       return CatalogSentence("config_issue_not_an_object")
     default:
       return nil
@@ -503,7 +533,7 @@ public final class VaporConfigurationStore {
     if Self.isBlank(text) {
       return [:]
     }
-    guard case .object(let document)? = try? CoreJSON.value(of: text) else {
+    guard let document = try? Self.document(of: text) else {
       throw VaporConfigurationStoreError.unreadableFile(configurationURL.path)
     }
     return document
@@ -525,8 +555,17 @@ public final class VaporConfigurationStore {
     try body()
   }
 
+  private struct NotAnObject: Error {}
+
+  private static func document(of text: String) throws -> [String: JSONValue] {
+    guard case .object(let document) = try CoreJSON.value(of: text) else {
+      throw NotAnObject()
+    }
+    return document
+  }
+
   private static func isBlank(_ text: String) -> Bool {
-    text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    text.unicodeScalars.allSatisfy(\.properties.isWhitespace)
   }
 
   public func resolveVaporDirectoryURL() -> URL {

@@ -8,7 +8,8 @@ import Foundation
 /// app would show settings that no daemon applies, and a save would write
 /// them back.
 struct CoreJSON {
-  /// Where the core stops, for the user who repairs the file.
+  /// Where the text is wrong, for the user who repairs the file. The
+  /// column counts characters, as an editor does.
   struct Failure: Error, Equatable {
     let line: Int
     let column: Int
@@ -19,6 +20,12 @@ struct CoreJSON {
   /// One level under the limit of the core.
   private static let levelMax = 127
 
+  private static let escapes: [UInt8: Unicode.Scalar] = [
+    UInt8(ascii: "\""): "\"", UInt8(ascii: "\\"): "\\", UInt8(ascii: "/"): "/",
+    UInt8(ascii: "b"): "\u{08}", UInt8(ascii: "f"): "\u{0C}", UInt8(ascii: "n"): "\n",
+    UInt8(ascii: "r"): "\r", UInt8(ascii: "t"): "\t",
+  ]
+
   private let bytes: [UInt8]
   private var at = 0
   private var level = 0
@@ -28,7 +35,8 @@ struct CoreJSON {
     guard let text = String(validating: data, as: UTF8.self) else {
       throw NotUTF8()
     }
-    return text.first == "\u{FEFF}" ? String(text.dropFirst()) : text
+    return text.unicodeScalars.first == "\u{FEFF}"
+      ? String(text.unicodeScalars.dropFirst()) : text
   }
 
   static func value(of text: String) throws -> JSONValue {
@@ -50,14 +58,16 @@ struct CoreJSON {
   }
 
   private var failure: Failure {
-    let before = bytes[..<min(at, bytes.count)]
-    let line = before.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+    let lineEnd = UInt8(ascii: "\n")
+    let before = bytes[..<at]
+    let lineStart = before.lastIndex(of: lineEnd).map { $0 + 1 } ?? 0
     return Failure(
-      line: line.count, column: String(decoding: line.last ?? [], as: UTF8.self).count + 1)
+      line: before.count { $0 == lineEnd } + 1,
+      column: String(decoding: before[lineStart...], as: UTF8.self).count + 1)
   }
 
   private mutating func skipSpace() {
-    while let byte = next, [0x20, 0x0A, 0x0D, 0x09].contains(byte) {
+    while let byte = next, byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09 {
       at += 1
     }
   }
@@ -92,7 +102,7 @@ struct CoreJSON {
     case UInt8(ascii: "n"):
       return try word("null", .null)
     default:
-      return try .number(number())
+      return try number()
     }
   }
 
@@ -148,12 +158,13 @@ struct CoreJSON {
     level -= 1
   }
 
-  private mutating func number() throws -> Double {
+  private mutating func number() throws -> JSONValue {
     let start = at
     _ = take("-")
     if !take("0") {
       try digits()
     }
+    let wholeEnd = at
     if take(".") {
       try digits()
     }
@@ -162,10 +173,20 @@ struct CoreJSON {
       try digits()
     }
     let text = String(decoding: bytes[start..<at], as: UTF8.self)
+    // The core has no whole `-0`.
+    if at == wholeEnd, text != "-0" {
+      if let integer = Int(text) {
+        return .integer(integer)
+      }
+      if let large = UInt64(text) {
+        return .large(large)
+      }
+    }
     guard let number = Double(text), number.isFinite else {
+      at = start
       throw failure
     }
-    return number
+    return .number(number)
   }
 
   /// One digit or more.
@@ -181,19 +202,19 @@ struct CoreJSON {
 
   private mutating func string() throws -> String {
     at += 1
-    var text = String.UnicodeScalarView()
+    var text: [UInt8] = []
     var plain = at
     while let byte = next, byte >= 0x20 {
       guard byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "\\") else {
         at += 1
         continue
       }
-      text.append(contentsOf: String(decoding: bytes[plain..<at], as: UTF8.self).unicodeScalars)
+      text += bytes[plain..<at]
       at += 1
       if byte == UInt8(ascii: "\"") {
-        return String(text)
+        return String(decoding: text, as: UTF8.self)
       }
-      text.append(try escaped())
+      text += Character(try escaped()).utf8
       plain = at
     }
     throw failure
@@ -201,13 +222,11 @@ struct CoreJSON {
 
   /// The character after a backslash.
   private mutating func escaped() throws -> Unicode.Scalar {
-    let known: [(Unicode.Scalar, Unicode.Scalar)] = [
-      ("\"", "\""), ("\\", "\\"), ("/", "/"), ("b", "\u{08}"), ("f", "\u{0C}"), ("n", "\n"),
-      ("r", "\r"), ("t", "\t"),
-    ]
-    for (letter, character) in known where take(letter) {
+    if let byte = next, let character = Self.escapes[byte] {
+      at += 1
       return character
     }
+    let start = at
     try expect("u")
     var units = [try unit()]
     if UTF16.isLeadSurrogate(units[0]) {
@@ -218,6 +237,7 @@ struct CoreJSON {
     var decoder = UTF16()
     var iterator = units.makeIterator()
     guard case .scalarValue(let character) = decoder.decode(&iterator) else {
+      at = start
       throw failure
     }
     return character
