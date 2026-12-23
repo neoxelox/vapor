@@ -510,8 +510,9 @@ mod tests {
         );
         set_mode(&rules, 0o644);
         std::fs::write(&rules, "").expect("no rule");
-        // The second one can be entered, and a scan cannot list it.
-        for mode in [0o000, 0o311] {
+        // The second one can be entered and not listed, and the third one
+        // listed and not entered: nobody knows if an ignore file is there.
+        for mode in [0o000, 0o311, 0o444] {
             set_mode(&home, mode);
             let closed = look(&home);
             set_mode(&home, 0o755);

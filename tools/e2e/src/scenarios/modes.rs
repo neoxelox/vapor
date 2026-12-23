@@ -823,8 +823,24 @@ fn a_mirror_and_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // In push-only the local folder is the source of truth: the mirror
     // would remove a file that came back in the cloud folder alone.
+    // Nothing is left in it, and the question does not say so: the first
+    // yes changes nothing on either side.
     cli.config_set("syncMode", "push-only")?;
-    let second = ctx.start_daemon_confirming_one_way()?;
+    let kind = ctx.paths.daemon_kind;
+    let second = ctx.start_daemon_in(&home, kind, false)?;
+    let items = || -> Result<Vec<serde_json::Value>, Failure> {
+        let listed = cli.json(&["trash", "list", "--json"])?;
+        let entries = listed["entries"].as_array().cloned().unwrap_or_default();
+        Ok(entries.iter().map(|entry| entry["id"].clone()).collect())
+    };
+    let before = items()?;
+    ctx.confirm_one_way_too_early(&home)?;
+    ensure!(
+        !cli.run_state_is("running") && items()? == before,
+        "a yes that was refused ran the mirror"
+    );
+    ctx.confirm_one_way(&home)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     let back = entry("cloud", "back.txt")?;
     let local = home.local.join("docs/back.txt");

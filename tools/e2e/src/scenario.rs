@@ -442,13 +442,54 @@ impl Ctx {
 
     /// Answers `enable` to the one-way confirmation of `home`'s profile.
     pub fn confirm_one_way(&mut self, home: &Home) -> Result<(), Failure> {
+        let (cli, asked) = self.one_way_question(home)?;
+        cli.ok(&[
+            "decisions",
+            "resolve",
+            &asked["id"].to_string(),
+            "--choose",
+            constants::decision::OPTION_ENABLE,
+        ])
+        .map(drop)
+    }
+
+    /// Answers `enable` for a mirror whose source holds nothing that syncs,
+    /// while its question does not say so. That yes must be refused, and
+    /// only gives the question the text that says it.
+    pub fn confirm_one_way_too_early(&mut self, home: &Home) -> Result<(), Failure> {
+        let (cli, asked) = self.one_way_question(home)?;
+        let refused = cli.run(&[
+            "decisions",
+            "resolve",
+            &asked["id"].to_string(),
+            "--choose",
+            constants::decision::OPTION_ENABLE,
+        ])?;
+        let (_, now) = self.one_way_question(home)?;
+        let words = now["question"].as_str().unwrap_or_default();
+        ensure!(
+            !refused.success()
+                && refused.combined().contains("has another text now")
+                && now["id"] == asked["id"]
+                && now["question"] != asked["question"]
+                && words.contains("was empty"),
+            "a yes for an empty folder must only give the question another text: {}; it is now: \
+             {words}",
+            refused.combined()
+        );
+        Ok(())
+    }
+
+    /// The open one-way question of `home`'s profile. The daemon says one
+    /// time in its log that the profile waits for the answer.
+    fn one_way_question(&mut self, home: &Home) -> Result<(Cli, serde_json::Value), Failure> {
         let cli = self.cli_for(home);
-        let mut decision_id = None;
+        let mut asked = None;
         wait::wait_until(
             STARTUP_TIMEOUT,
             "the daemon to ask for the one-way confirmation",
             || {
-                decision_id = cli
+                asked = cli
                     .json(&["decisions", "list", "--json"])
                     .ok()
                     .and_then(|report| {
@@ -459,23 +500,14 @@ impl Ctx {
                                     decision["kind"] == constants::decision::KIND_ONE_WAY_MODE
                                         && decision["choice"].is_null()
                                 })
-                                .and_then(|decision| decision["id"].as_i64())
+                                .cloned()
                         })
                     });
-                decision_id.is_some()
+                asked.is_some()
             },
         )?;
-        let id = decision_id.unwrap_or_default().to_string();
-        cli.ok(&[
-            "decisions",
-            "resolve",
-            &id,
-            "--choose",
-            constants::decision::OPTION_ENABLE,
-        ])?;
-        // The daemon says once that the profile waits for the answer.
         self.allow_warning("A one-way mode needs the user's confirmation");
-        Ok(())
+        Ok((cli, asked.unwrap_or_default()))
     }
 
     pub fn daemon(&mut self, index: usize) -> &mut Daemon {

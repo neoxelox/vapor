@@ -286,7 +286,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S131",
             name: "one-way-reattach-asks-again",
-            proves: "in pull-only, reattach of an empty folder at the path of the cloud root holds the profile behind the one-way question, also after a restart, and removes nothing on this device; the mirror runs over the new folder only after the user confirms pull-only again",
+            proves: "in pull-only, reattach of an empty folder at the path of the cloud root holds the profile behind the one-way question, also after a restart, and removes nothing on this device; a yes to that question, which does not say that the new folder is empty, is refused and only gives it the text that says so; the mirror runs over the new folder only after the user confirms pull-only with that text",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: one_way_reattach_asks_again,
@@ -1407,6 +1407,10 @@ fn one_way_reattach_asks_again(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.stop_daemon(first)?;
     let kind = ctx.paths.daemon_kind;
     ctx.start_daemon_in(&home, kind, false)?;
+    held(ctx)?;
+
+    // The question does not say that the new folder is empty.
+    ctx.confirm_one_way_too_early(&home)?;
     held(ctx)?;
 
     // The user confirms: the device becomes a copy of the new folder.
