@@ -93,15 +93,25 @@ fn notes(state_db: &DurableStateDb) -> Result<Vec<(StateEntry, DiskFolder)>, Sta
 }
 
 /// The folders on a disk where something of the profile can wait: the
-/// one that it has, and each one that it left.
+/// one that it has, and each one that it left. `configured` is its cloud
+/// folder in the configuration, when that is on a disk. The user can
+/// have moved the adopted folder there with no run of the profile since,
+/// so it counts too, and only as the adopted folder.
 pub(crate) fn every_disk_folder(
     state_db: &DurableStateDb,
+    configured: Option<&str>,
 ) -> Result<Vec<DiskFolder>, StateDbError> {
+    let adopted = crate::root_identity::adopted_disk_folder(state_db)?;
+    let moved = adopted.as_ref().and_then(|adopted| {
+        configured
+            .filter(|path| Path::new(path) != Path::new(&adopted.cloud_root))
+            .map(|path| DiskFolder {
+                cloud_root: path.to_string(),
+                identity: adopted.identity.clone(),
+            })
+    });
     let left = notes(state_db)?.into_iter().map(|(_, folder)| folder);
-    Ok(crate::root_identity::adopted_disk_folder(state_db)?
-        .into_iter()
-        .chain(left)
-        .collect())
+    Ok(adopted.into_iter().chain(moved).chain(left).collect())
 }
 
 /// What a look into one folder came to.
@@ -115,6 +125,8 @@ pub(crate) enum Look {
     /// The disk does not answer, or it refuses to give the file back.
     /// The next look comes with the next start of the profile.
     NextStart(String),
+    /// Nobody looked: the look at a folder before this one did not end.
+    NotReached(String),
 }
 
 /// Puts back what stopped deletions of the profile took out in each of
@@ -164,7 +176,7 @@ fn look_with(
         .iter()
         .map(|_| {
             if let Some(why) = &stopped {
-                return Look::Later(why.clone());
+                return Look::NotReached(why.clone());
             }
             match looks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(look) => look,
@@ -231,10 +243,7 @@ impl LeftCloudFolders {
             return Ok(());
         }
         self.last_look = Some(now_inst);
-        let due: Vec<(StateEntry, DiskFolder)> = notes(state_db)?
-            .into_iter()
-            .filter(|(entry, _)| !self.not_in_this_run.contains(&entry.key))
-            .collect();
+        let due = self.due(state_db)?;
         if due.is_empty() {
             return Ok(());
         }
@@ -251,6 +260,16 @@ impl LeftCloudFolders {
                 .collect()
         }));
         Ok(())
+    }
+
+    /// The notes that this run still looks at.
+    fn due(
+        &self,
+        state_db: &DurableStateDb,
+    ) -> Result<Vec<(StateEntry, DiskFolder)>, StateDbError> {
+        let mut due = notes(state_db)?;
+        due.retain(|(entry, _)| !self.not_in_this_run.contains(&entry.key));
+        Ok(due)
     }
 
     fn settle(
@@ -274,22 +293,23 @@ impl LeftCloudFolders {
                     ("reason", reason),
                 ]
             };
-            let reason = match look {
+            let (reason, looked) = match look {
                 Look::Over => {
                     state_db.delete_state(&entry.key)?;
                     continue;
                 }
-                Look::Later(reason) => reason,
+                Look::Later(reason) => (reason, true),
                 Look::NextStart(reason) => {
                     self.not_in_this_run.insert(entry.key.clone());
-                    reason
+                    (reason, true)
                 }
+                Look::NotReached(reason) => (reason, false),
             };
             let kept = Duration::from_millis(constants::state::LEFT_CLOUD_FOLDER_RETENTION_MILLIS);
-            if now
+            let is_old = now
                 .duration_since(entry.updated_at)
-                .is_ok_and(|since| since >= kept)
-            {
+                .is_ok_and(|since| since >= kept);
+            if looked && is_old {
                 state_db.delete_state(&entry.key)?;
                 logging::info(
                     "Stopped looking into a cloud folder that the profile left long ago; a file that a stopped deletion took out there to compare stays in .vapor/cloud-trash/comparing of that folder",
@@ -334,7 +354,7 @@ mod tests {
                 .into_iter()
                 .map(|(_, folder)| folder)
                 .collect();
-            (left, every_disk_folder(&state_db).expect("folders"))
+            (left, every_disk_folder(&state_db, None).expect("folders"))
         };
         let (a, b) = (folder("/disk/a", "id-a"), folder("/disk/b", "id-b"));
 
@@ -366,42 +386,111 @@ mod tests {
         let mut state_db = DurableStateDb::open_in_memory().expect("db");
         adopt_cloud(&mut state_db, DISK, "/disk/a", "", at(0)).expect("adopt");
         adopt_cloud(&mut state_db, DISK, "/disk/b", "id-b", at(1)).expect("adopt");
+        let every = |configured| every_disk_folder(&state_db, configured).expect("folders");
+        assert_eq!(every(None), [folder("/disk/b", "id-b")]);
+        assert_eq!(every(Some("/disk/b/")), [folder("/disk/b", "id-b")]);
+        // The user moved the folder, and no run of the profile saw it.
         assert_eq!(
-            every_disk_folder(&state_db).expect("folders"),
-            [folder("/disk/b", "id-b")]
+            every(Some("/disk/moved")),
+            [folder("/disk/b", "id-b"), folder("/disk/moved", "id-b")]
         );
     }
 
+    /// One note about `/disk/a`, left at 0, and its entry.
+    fn one_note() -> (DurableStateDb, StateEntry, DiskFolder) {
+        let mut state_db = DurableStateDb::open_in_memory().expect("db");
+        adopt_cloud(&mut state_db, DISK, "/disk/a", "id-a", at(0)).expect("adopt");
+        adopt_cloud(&mut state_db, "gdrive", "/b", "id-b", at(0)).expect("adopt");
+        let (entry, folder) = notes(&state_db).expect("notes").remove(0);
+        (state_db, entry, folder)
+    }
+
     #[test]
-    fn a_disk_that_hangs_holds_up_the_look_for_its_wait_only() {
-        let (hang, hangs) = mpsc::channel::<()>();
-        let folders = ["over", "busy", "away", "refuses", "hangs", "after"]
-            .map(|name| folder(&format!("/{name}"), name));
-        let looks = look_with(
-            &folders,
-            Duration::from_millis(200),
-            move |folder| match folder.identity.as_str() {
+    fn the_end_of_a_look_that_is_out_of_date_changes_no_note() {
+        let (mut state_db, entry, folder) = one_note();
+        // The profile had the folder again and left it while the look
+        // was out.
+        adopt_cloud(&mut state_db, DISK, "/disk/a", "id-a", at(10)).expect("adopt");
+        adopt_cloud(&mut state_db, "gdrive", "/b", "id-b", at(20)).expect("adopt");
+        let mut looks = LeftCloudFolders {
+            last_look: Some(Instant::now()),
+            ..LeftCloudFolders::default()
+        };
+        let ended = vec![(entry, folder, Look::Over)];
+        looks
+            .settle(&mut state_db, "main", ended, at(21))
+            .expect("settle");
+        assert_eq!(notes(&state_db).expect("notes").len(), 1);
+        assert_eq!(looks.last_look, None, "the next tick looks again");
+    }
+
+    #[test]
+    fn a_note_waits_or_ends_by_what_its_look_came_to() {
+        let kept = constants::state::LEFT_CLOUD_FOLDER_RETENTION_MILLIS / 1_000;
+        let why = || "why".to_string();
+        for (look, age, stays, due_in_this_run) in [
+            (Look::Over, 1, false, false),
+            (Look::Later(why()), kept - 1, true, true),
+            (Look::Later(why()), kept, false, false),
+            (Look::NextStart(why()), kept - 1, true, false),
+            (Look::NextStart(why()), kept, false, false),
+            // Nobody looked, so nothing says that the disk is away.
+            (Look::NotReached(why()), kept, true, true),
+        ] {
+            let (mut state_db, entry, folder) = one_note();
+            let mut looks = LeftCloudFolders::default();
+            let ended = vec![(entry, folder, look.clone())];
+            looks
+                .settle(&mut state_db, "main", ended, at(age))
+                .expect("settle");
+            let left = notes(&state_db).expect("notes").len();
+            let due = looks.due(&state_db).expect("due").len();
+            assert_eq!(
+                (left == 1, due == 1),
+                (stays, due_in_this_run),
+                "{look:?} after {age} s"
+            );
+        }
+    }
+
+    #[test]
+    fn a_look_says_when_the_next_one_can_help() {
+        let folders =
+            ["over", "busy", "away", "refuses"].map(|name| folder(&format!("/{name}"), name));
+        // Each look ends at once: the wait is for a host that hangs.
+        let looks = look_with(&folders, Duration::from_secs(60), |folder| {
+            match folder.identity.as_str() {
                 "over" => Ok(true),
                 "busy" => Ok(false),
                 "away" => Err(ProviderError::not_found("away")),
-                "refuses" => Err(ProviderError::permanent("refused")),
-                _ => {
-                    let _ = hangs.recv();
-                    Ok(true)
-                }
-            },
-        );
-        let later = |why: &str| Look::Later(why.to_string());
-        let next_start = |why: &str| Look::NextStart(why.to_string());
+                _ => Err(ProviderError::permanent("refused")),
+            }
+        });
         assert_eq!(
             looks,
             [
                 Look::Over,
-                later("a deletion there is not over"),
-                later("away"),
-                next_start("refused"),
-                next_start("the disk does not answer"),
-                later("the look at another folder did not end"),
+                Look::Later("a deletion there is not over".to_string()),
+                Look::Later("away".to_string()),
+                Look::NextStart("refused".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disk_that_hangs_ends_the_look_at_its_wait() {
+        let (hang, hangs) = mpsc::channel::<()>();
+        let folders = ["hangs", "after"].map(|name| folder(&format!("/{name}"), name));
+        // The first look never answers, so no wait is too short.
+        let looks = look_with(&folders, Duration::ZERO, move |_| {
+            let _ = hangs.recv();
+            Ok(true)
+        });
+        assert_eq!(
+            looks,
+            [
+                Look::NextStart("the disk does not answer".to_string()),
+                Look::NotReached("the look at another folder did not end".to_string()),
             ]
         );
         drop(hang);

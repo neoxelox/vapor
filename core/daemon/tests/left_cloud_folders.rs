@@ -74,12 +74,16 @@ impl Fixture {
         vapor_shared::runtime_paths::profile_database_path_in(&self.path("state"), PROFILE)
     }
 
+    fn open_database(&self) -> DurableStateDb {
+        let path = self.database_path();
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("state");
+        DurableStateDb::open(path).expect("db")
+    }
+
     /// The state database of a profile that synced with the cloud
     /// folder `cloud`, and then adopted one of Google Drive.
     fn database_after_a_change_to_drive(&self, cloud: &str, identity: &str) -> DurableStateDb {
-        let path = self.database_path();
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("state");
-        let mut database = DurableStateDb::open(path).expect("db");
+        let mut database = self.open_database();
         let now = self.clock.now_system();
         let cloud = self.path(cloud).to_string_lossy().into_owned();
         adopt_cloud(&mut database, "filesystem", &cloud, identity, now).expect("adopt");
@@ -294,4 +298,29 @@ fn the_removal_of_a_profile_looks_into_the_folders_that_it_left() {
     carry_out(&fixture.path("state"), &order, &no_store).expect("removed");
     assert_eq!(read(&fixture.path("cloud/gone.txt")), "taken out");
     assert!(!fixture.database_path().exists());
+}
+
+#[test]
+fn the_removal_of_a_profile_looks_where_the_user_moved_its_cloud_folder() {
+    let fixture = Fixture::new();
+    let identity = fixture.cloud_folder("cloud");
+    fixture.stopped_deletion("cloud", PROFILE, "gone.txt");
+    let mut database = fixture.open_database();
+    let path = |name: &str| fixture.path(name).to_string_lossy().into_owned();
+    let now = fixture.clock.now_system();
+    adopt_cloud(&mut database, "filesystem", &path("cloud"), &identity, now).expect("adopt");
+    drop(database);
+    // The profile did not run since, so the database names the old path.
+    std::fs::rename(fixture.path("cloud"), fixture.path("moved")).expect("moved");
+    let order = RemovalOrder {
+        profile_id: PROFILE.to_string(),
+        provider: Some("filesystem".to_string()),
+        cloud_root: Some(path("moved")),
+        committed: true,
+        ..RemovalOrder::default()
+    };
+    let no_store = || Err(vapor_platform::SecretStoreError::Unsupported("no store"));
+    carry_out(&fixture.path("state"), &order, &no_store).expect("removed");
+    assert_eq!(read(&fixture.path("moved/gone.txt")), "taken out");
+    assert!(!fixture.path("cloud").exists());
 }

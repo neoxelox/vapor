@@ -347,7 +347,13 @@ fn try_to_carry_out(
 fn put_back_what_waits_in_the_cloud(state_directory: &Path, order: &RemovalOrder) {
     let database =
         vapor_shared::runtime_paths::profile_database_path_in(state_directory, &order.profile_id);
-    let folders = match read_stored(&database, every_disk_folder) {
+    let configured = order
+        .cloud_root
+        .as_deref()
+        .filter(|_| order.provider.as_deref() == Some(constants::provider::FILESYSTEM));
+    let folders = match read_stored(&database, |state_db| {
+        every_disk_folder(state_db, configured)
+    }) {
         Ok(folders) => folders.unwrap_or_default(),
         Err(error) => {
             log_cloud_folder_left(order, None, &error);
@@ -356,12 +362,21 @@ fn put_back_what_waits_in_the_cloud(state_directory: &Path, order: &RemovalOrder
     };
     let wait = Duration::from_secs(constants::profile::REMOVAL_DISK_WAIT_SECONDS);
     let looks = look_into(&order.profile_id, &folders, wait);
-    for (folder, look) in folders.iter().zip(looks) {
+    // A folder that the user moved is looked for at two paths.
+    let ended: Vec<&str> = folders
+        .iter()
+        .zip(&looks)
+        .filter(|(_, look)| **look == Look::Over)
+        .map(|(folder, _)| folder.identity.as_str())
+        .collect();
+    for (folder, look) in folders.iter().zip(&looks) {
         match look {
-            Look::Over => {}
-            Look::Later(reason) | Look::NextStart(reason) => {
-                log_cloud_folder_left(order, Some(&folder.cloud_root), &reason);
+            Look::Later(reason) | Look::NextStart(reason) | Look::NotReached(reason)
+                if !ended.contains(&folder.identity.as_str()) =>
+            {
+                log_cloud_folder_left(order, Some(&folder.cloud_root), reason);
             }
+            _ => {}
         }
     }
 }

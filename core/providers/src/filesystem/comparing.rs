@@ -205,19 +205,27 @@ impl ComparingArea {
         self.install().stored && !self.swept.swap(true, Ordering::SeqCst)
     }
 
-    /// Whether no entry of this install and profile waits in `root`. An
-    /// install whose device id `vapor.json` does not hold cannot tell.
+    /// Whether `vapor.json` holds the device id that names the folder of
+    /// this install. Without it, no entry of an earlier run is found.
+    pub(super) fn install_is_stored(&self) -> bool {
+        self.install().stored
+    }
+
+    /// Whether no entry of this install and profile waits in `root`, by
+    /// a listing that was read to its end with no error. No folder there
+    /// reads as no entry: the caller checks that `root` is still there.
     pub(super) fn holds_no_entry(&self, root: &Path) -> io::Result<bool> {
-        if !self.install().stored {
-            return Ok(false);
+        let entries = match fs::read_dir(self.folder(root)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            if entry?.file_type()?.is_dir() {
+                return Ok(false);
+            }
         }
-        match fs::read_dir(self.folder(root)) {
-            Ok(entries) => Ok(!entries
-                .flatten()
-                .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(error) => Err(error),
-        }
+        Ok(true)
     }
 
     /// The entries in the folder of this install and profile in `root`
