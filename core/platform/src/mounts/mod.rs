@@ -23,9 +23,9 @@ pub use macos::NativeMountTable;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::MOUNTINFO;
-#[cfg(target_os = "linux")]
 pub use linux::NativeMountTable;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{MOUNTINFO, disks_inside};
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod windows;

@@ -276,8 +276,8 @@ A scenario is chosen by its need and not by a list, so a new one with
 **How the harness knows.** A virtual Mac reads 1 for
 `kern.hv_vmm_present`, and its `hw.model` starts with `VirtualMac`. A
 contributor's Mac reads 0 and a model such as `Mac14,9`. On Linux,
-`systemd-detect-virt` names a hypervisor or a container; `none`, `wsl`,
-and no answer refuse. A Linux mount also needs `sudo` that asks for no
+`systemd-detect-virt` has to name a hypervisor and no container. A
+container refuses, WSL too, and so does no answer. A Linux mount also needs `sudo` that asks for no
 password. The check is one file (`tools/virtual-mac/src/lib.rs`), and the soak driver,
 Tier VM, and the tests named `in_a_guest` use it too. No option and no
 variable changes the answer. The helper that attaches an image asks as

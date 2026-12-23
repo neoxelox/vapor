@@ -945,8 +945,8 @@ fakes only.
 On Linux the same program runs the contract of `ServiceInstaller`
 against the systemd of the user: `./scripts/service-contract.sh`, a step
 of the Linux job of `test.yml`. There it runs only where
-`systemd-detect-virt` names a hypervisor or a container, and not in WSL,
-which is the Linux of a machine that a person works on. The systemd of
+`systemd-detect-virt` names a hypervisor and no container: a container,
+WSL included, can be the place where a person works. The systemd of
 the user has to run already. The script starts none and changes no
 setting; the job turns on lingering for the user of its runner, because
 a step of a job has no login session.

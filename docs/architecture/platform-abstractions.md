@@ -91,8 +91,9 @@ its own only, and every folder next to that way a recursive one. It adds
 the watch of a folder that is made on the way itself, on the thread that
 also brings back the folders that can be read again. What this does not
 cover: a btrfs subvolume, which no list of mounts names, and a folder
-with a disk in it that gets another name inside a folder that `notify`
-watches with everything below it.
+that gets another name while a disk is mounted in it. When that disk
+leaves, a scan compares the folder under it one time, and later changes
+there wait for the next scan.
 
 Hosts whose native watcher is still a stub
 (Windows today) report `native_watcher_available() == false`, and the

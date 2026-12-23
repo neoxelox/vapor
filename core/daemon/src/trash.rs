@@ -705,7 +705,7 @@ impl LocalTrash {
         let folder = vapor_shared::paths::canonicalize(path)?;
         let points = self.mounts.mount_points()?;
         if self.holds_a_disk(&points, &folder) {
-            return Err(fs_ops::on_another_volume(path));
+            return Err(fs_ops::holds_another_volume(path));
         }
         Ok(folder)
     }
@@ -5124,6 +5124,7 @@ mod tests {
             )
             .expect_err("a disk is inside");
         assert!(fs_ops::is_on_another_volume(&error), "{error}");
+        assert!(fs_ops::never_left_its_path(&error), "{error}");
         assert!(root.join("folder/sub/synced.txt").is_file());
         assert!(trash.list().is_empty());
     }
@@ -5149,6 +5150,7 @@ mod tests {
             )
             .expect_err("the disk went with the folder");
         assert!(fs_ops::is_on_another_volume(&error), "{error}");
+        assert!(!fs_ops::never_left_its_path(&error), "it was away");
         assert!(
             root.join("folder/sub/synced.txt").is_file(),
             "the folder is back with what it holds"

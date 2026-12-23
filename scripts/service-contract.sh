@@ -7,7 +7,7 @@
 #
 # Usage: ./scripts/service-contract.sh
 #
-# The program refuses a machine that is not a virtual machine or a
+# The program refuses a machine that is not a virtual machine, and a
 # container. The systemd of the user has to run already: this script
 # starts none and changes no setting of the machine (the Linux job of
 # `test.yml` does, on a runner that is thrown away).

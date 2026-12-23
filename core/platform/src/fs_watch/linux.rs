@@ -23,7 +23,6 @@ use vapor_shared::constants;
 use vapor_shared::logging::GlobalComponentLogger;
 
 pub use super::notify_backend::NativeFsWatcher;
-use crate::fs_ops;
 use crate::mounts::{self, MOUNTINFO, MountTable, NameRule, NativeMountTable};
 
 static LOGGER: GlobalComponentLogger =
@@ -101,18 +100,10 @@ fn mounts_inside(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(mounts::mounts_inside(&points, root, NameRule::Exact))
 }
 
-/// The folders inside `root` that a disk is mounted at. A folder of the
-/// same volume that is mounted a second time (a bind mount) syncs, and is
-/// none of them. A list that cannot be read names no disk.
+/// The folders inside `root` that a disk is mounted at. A list that cannot
+/// be read names no disk.
 pub(super) fn disks_inside(root: &Path) -> Vec<PathBuf> {
-    let Ok(volume) = fs_ops::volume_of(root) else {
-        return Vec::new();
-    };
-    mounts_inside(root)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|point| fs_ops::volume_of(point).is_ok_and(|other| other != volume))
-        .collect()
+    mounts::disks_inside(root).unwrap_or_default()
 }
 
 /// Sleeps until a mount comes or leaves (`true`) or the other end of

@@ -55,6 +55,8 @@ pub struct NativeFsWatcher {
     /// Ends with the watcher.
     #[cfg(target_os = "linux")]
     _mounts: super::linux::MountWatch,
+    #[cfg(all(test, target_os = "linux"))]
+    by_hand: Arc<Mutex<ByHand>>,
 }
 
 impl std::fmt::Debug for NativeFsWatcher {
@@ -92,7 +94,7 @@ impl NativeFsWatcher {
         let by_hand: Arc<Mutex<ByHand>> = Arc::default();
         let callback_by_hand = Arc::clone(&by_hand);
         let (to_watch, to_watch_rx) = std::sync::mpsc::channel();
-        let helper_on_error = on_error.clone();
+        let (helper_sender, helper_on_error) = (callback_sender.clone(), on_error.clone());
         #[cfg(target_os = "linux")]
         let (mounts, mount_sender, mount_on_error) = (
             super::linux::MountsInside::read(&watch_root)
@@ -159,13 +161,18 @@ impl NativeFsWatcher {
                 ],
             );
         }
-        if go_below {
+        #[cfg(all(test, target_os = "linux"))]
+        let by_hand_of_the_test = Arc::clone(&by_hand);
+        // On Linux a folder can come above a disk later, when an upper
+        // disk leaves and uncovers one below it.
+        if go_below || cfg!(target_os = "linux") {
             let root = watch_root.clone();
             watch_folders_by_hand(
                 Arc::downgrade(&watcher),
                 by_hand,
                 move || disks(&root),
                 to_watch_rx,
+                helper_sender,
                 helper_on_error,
             )?;
         }
@@ -175,6 +182,8 @@ impl NativeFsWatcher {
             watch_root,
             #[cfg(target_os = "linux")]
             _mounts: mounts,
+            #[cfg(all(test, target_os = "linux"))]
+            by_hand: by_hand_of_the_test,
         })
     }
 }
@@ -275,7 +284,9 @@ fn watch_tree(
 ) -> notify::Result<()> {
     // `notify` follows a link at the path that it is given. A link can
     // have taken the place of a folder that was left out.
-    if !is_a_folder(folder) || added.is_on_a_disk(folder) {
+    // The disk comes first: a look at the mount point of a network disk
+    // waits for its server.
+    if added.is_on_a_disk(folder) || !is_a_folder(folder) {
         return Ok(());
     }
     let mode = added.mode_of(folder);
@@ -351,8 +362,9 @@ fn note_a_folder_to_watch_by_hand(
 }
 
 /// Starts the thread that adds the watches of a left-out folder that can
-/// be read again, and of a folder that is made above a disk. A `watch`
-/// call waits for the thread of `notify` that runs the callback, so the
+/// be read again, and of a folder that is made above a disk. The second
+/// one is reported again once it has its watch: a file that was made in
+/// it before that gave no event. A `watch` call waits for the thread of `notify` that runs the callback, so the
 /// callback cannot make it. The thread ends when the watcher is dropped:
 /// the callback, which holds the other end of the channel, goes with it.
 fn watch_folders_by_hand(
@@ -360,6 +372,7 @@ fn watch_folders_by_hand(
     by_hand: Arc<Mutex<ByHand>>,
     disks: impl Fn() -> Vec<PathBuf> + Send + 'static,
     to_watch: std::sync::mpsc::Receiver<PathBuf>,
+    sender: Sender<WatchEvent>,
     on_error: Option<WatchErrorHandler>,
 ) -> Result<(), FsWatcherError> {
     std::thread::Builder::new()
@@ -376,10 +389,10 @@ fn watch_folders_by_hand(
                     }
                     by_hand.left_out.contains(&folder)
                 };
+                let mut added = Adding::new(&by_hand, disks());
                 let Some(watcher) = watcher.upgrade() else {
                     return;
                 };
-                let mut added = Adding::new(&by_hand, disks());
                 let result = watch_tree(
                     &mut watcher.lock().expect("watcher mutex poisoned"),
                     &folder,
@@ -391,7 +404,13 @@ fn watch_folders_by_hand(
                     }
                     continue;
                 }
-                if !was_left_out || added.refused.contains(&folder) {
+                if !was_left_out {
+                    if is_a_folder(&folder) && !added.is_on_a_disk(&folder) {
+                        report_a_folder(&sender, &folder);
+                    }
+                    continue;
+                }
+                if added.refused.contains(&folder) {
                     continue;
                 }
                 lock(&by_hand).left_out.remove(&folder);
@@ -430,6 +449,12 @@ fn take_back_a_folder(
     if let (Err(error), Some(handler)) = (watched, on_error) {
         handler(&error.to_string());
     }
+    report_a_folder(sender, folder);
+}
+
+/// Reports `folder` as one that appeared: the engine looks at what is in
+/// it.
+fn report_a_folder(sender: &Sender<WatchEvent>, folder: &Path) {
     let _ = sender.send(WatchEvent {
         path: folder.to_path_buf(),
         kind: WatchEventKind::Created,
@@ -684,19 +709,54 @@ mod tests {
             }
         }
 
-        // The watch of a new folder comes from a thread, so a file that
-        // is made before it is not reported here. The next one is.
-        let made = root.join("a/made/deep");
-        std::fs::create_dir_all(&made).expect("a new folder");
+        a_new_folder_gets_its_watch(&root.join("a/made"), &rx);
+    }
+
+    /// Makes `folder` with one in it, and waits until a file in the inner
+    /// one is reported. The watch of a new folder comes from a thread, so
+    /// a file that is made before it is not reported here. A later one is.
+    #[cfg(target_os = "linux")]
+    fn a_new_folder_gets_its_watch(folder: &Path, events: &mpsc::Receiver<WatchEvent>) {
+        use std::time::{Duration, Instant};
+        let inner = folder.join("deep");
+        std::fs::create_dir_all(&inner).expect("a new folder");
         let deadline = Instant::now() + Duration::from_secs(10);
         for number in 0.. {
             assert!(Instant::now() < deadline, "the new folder has no watch");
-            std::fs::write(made.join(format!("{number}.txt")), b"x").expect("a file");
-            let next = rx.recv_timeout(Duration::from_millis(100));
-            if next.is_ok_and(|event| event.path.parent() == Some(made.as_path())) {
+            std::fs::write(inner.join(format!("{number}.txt")), b"x").expect("a file");
+            let next = events.recv_timeout(Duration::from_millis(100));
+            if next.is_ok_and(|event| event.path.parent() == Some(inner.as_path())) {
                 break;
             }
         }
+    }
+
+    /// The watcher starts with no disk. Later one is at `a/disk`, one over
+    /// `a` hides it, and the upper one leaves: `a` is above a disk now, so
+    /// `notify` watches no folder that is made in it any more.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_comes_above_a_disk_later_still_reports_a_new_folder() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let base = vapor_shared::paths::canonicalize(temp_dir.path()).expect("canonical");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("a/disk")).expect("folder");
+        let (tx, rx) = mpsc::channel();
+        let watcher = NativeFsWatcher::start_beside(root.clone(), tx.clone(), None, |root| {
+            let mounted = root.with_file_name("mounted").exists();
+            mounted.then(|| root.join("a/disk")).into_iter().collect()
+        })
+        .expect("start watcher");
+
+        std::fs::write(base.join("mounted"), b"").expect("the disk comes");
+        take_back_a_folder(
+            &watcher._watcher,
+            &mut Adding::new(&watcher.by_hand, vec![root.join("a/disk")]),
+            &tx,
+            None,
+            &root.join("a"),
+        );
+        a_new_folder_gets_its_watch(&root.join("a/made"), &rx);
     }
 
     #[test]
