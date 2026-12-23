@@ -104,7 +104,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V164",
             name: "answers-in-the-smallest-window",
-            proves: "in the smallest main window each of the longest answers of the daemon shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window",
+            proves: "in the smallest main window each of three answers, one of them among the longest that the daemon has, shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window",
             guest: GuestKind::Shared(Start::Profile),
             run: answers_in_the_smallest_window,
         },
@@ -750,7 +750,8 @@ fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
 /// The name that is a folder on this Mac and a file in the cloud folder.
 const MISMATCHED: &str = "plans";
 
-/// Opens the Decisions pane at the question with the longest answers.
+/// Opens the Decisions pane at a question whose answers are among the
+/// longest that the daemon has.
 fn open_a_type_mismatch(ctx: &Ctx) -> Result<Value, Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.restart_daemon_on_neutral_inputs()?;
@@ -829,13 +830,13 @@ fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {
     let size = window_size(ctx)?;
 
     // Smaller than any window: the main window takes its smallest size.
-    ctx.app().resize_window(MAIN_WINDOW, [1, 1])?;
-    let shown = answers_show_their_whole_text(ctx, &question, &in_one_line);
+    let resized = ctx.app().resize_window(MAIN_WINDOW, [1, 1]);
+    let shown = resized.and_then(|_| answers_show_their_whole_text(ctx, &question, &in_one_line));
     let shot = ctx.shot("the-smallest-window");
-    // The next scenario in this guest gets the window as it was.
-    ctx.app().resize_window(MAIN_WINDOW, size)?;
-    shot?;
-    shown
+    // The next scenario in this guest gets the window as it was, also
+    // after a failure.
+    let restored = ctx.app().resize_window(MAIN_WINDOW, size);
+    shown.and(shot).and(restored.map(drop))
 }
 
 /// Fails for an answer that got narrower than its one line and did not
