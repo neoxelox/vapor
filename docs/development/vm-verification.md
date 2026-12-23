@@ -775,8 +775,9 @@ cd ~/vapor && git worktree remove --force /tmp/vapor-older
 The worktree path and the clone at `~/vapor` are examples. The stand-in
 has the job files, the login item, and the schema of the build under
 test, so it proves how an update and a rollback work between two builds,
-not what changed between two releases. A release gives the gate the
-installer of the last release (`docs/operations/release-process.md`).
+not what changed between two releases. The release gate takes the
+installer of the last release, and stops without it when a published
+release holds one (`docs/operations/release-process.md`).
 
 ### The contracts of `ServiceInstaller` and `AppInstall`
 

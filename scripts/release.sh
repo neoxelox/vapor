@@ -3,12 +3,13 @@
 # maintainer's machine on the release commit that ./scripts/version.sh
 # made, before its branch is pushed, so the tree that it tests is the
 # tree that merges. The immutable releases setting of the repository
-# (read with the maintainer's gh), format, lint, the Tier 1 suite, the
-# e2e suite once per provider the harness knows, one soak cell of 30
-# minutes against Google Drive, the latency cases against Google Drive,
-# and the Tier VM suite, which installs the release's installer in a
-# macOS guest. The Google Drive legs need the dedicated test account:
-# its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth client
+# and the last release with an installer (both read with the
+# maintainer's gh), format, lint, the Tier 1 suite, the e2e suite once
+# per provider the harness knows, one soak cell of 30 minutes against
+# Google Drive, the latency cases against Google Drive, and the Tier VM
+# suite, which installs the release's installer in a macOS guest. The
+# Google Drive legs need the dedicated test account: its sign-in
+# (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth client
 # (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET), exported or in
 # .env. They never run in CI and never against a personal account. The
 # Tier VM leg needs Tart and the guest image (./scripts/vm.sh --setup).
@@ -18,8 +19,10 @@
 # Usage: ./scripts/release.sh [--previous <installer>]
 #
 # `--previous` gives the installer of the last release to Tier VM, for
-# its scenario of an update and a rollback. Without it that scenario is
-# a skip, and the last line of the gate names the skip.
+# its scenario of an update and a rollback. Without it the gate stops
+# when a published release holds an installer, and says how to get it.
+# While none does, that scenario is a skip, and the last line of the
+# gate names the skip.
 # Process: docs/operations/release-process.md.
 set -euo pipefail
 
@@ -68,6 +71,26 @@ if [[ "$immutable" != "true" ]]; then
   exit 1
 fi
 echo "[release] immutable releases is on"
+
+# Asked here and not at the Tier VM leg, which runs last, so a missing
+# file does not cost the legs before it.
+if [[ ${#previous[@]} -eq 0 ]]; then
+  step "the installer of the last release"
+  installer="Vapor-macos-arm64.pkg"
+  if ! last="$("$ROOT_DIR/scripts/rollback.sh" --last "$installer")"; then
+    echo "[release] cannot read whether a published release holds an installer, so the gate stops. The line above says why."
+    exit 1
+  fi
+  if [[ -n "$last" ]]; then
+    echo "[release] the gate has no installer of the last release, so it stops. The update test of Tier VM installs this build over that installer, and $last is published with one. Download it, and give it to the gate:"
+    # Not in dist/: the Tier VM leg builds the installer of this version
+    # there, under the same name.
+    echo "  gh release download $last --pattern $installer --dir .context/previous --clobber"
+    echo "  ./scripts/release.sh --previous .context/previous/$installer"
+    exit 1
+  fi
+  echo "[release] no published release holds an installer yet"
+fi
 
 # The sign-in of the test account ends after 7 days. The gate asks
 # Google first, so a sign-in that is missing or over stops the gate
@@ -118,5 +141,5 @@ step "vm (Tier VM)"
 echo
 echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive soak cell, the Google Drive latency cases, and Tier VM"
 if [[ ${#previous[@]} -eq 0 ]]; then
-  echo "[release] Tier VM skipped its scenario of an update: the gate had no installer of the last release (--previous <installer>)"
+  echo "[release] Tier VM skipped its scenario of an update: no published release holds an installer yet"
 fi
