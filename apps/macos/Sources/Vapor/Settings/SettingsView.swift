@@ -64,8 +64,9 @@ struct GeneralTab: View {
       UninstallSettings(viewModel: viewModel)
     }
     .formStyle(.grouped)
-    .frame(width: 460)
-    .fixedSize(horizontal: false, vertical: true)
+    // Room for every control with no notice. The form scrolls when a
+    // notice needs more, so its last control never leaves the screen.
+    .frame(width: 460, height: 570)
   }
 }
 

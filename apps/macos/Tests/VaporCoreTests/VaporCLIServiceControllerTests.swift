@@ -1342,7 +1342,7 @@ func theRemovalsThatAreNotOverComeWithTheListOfProfiles() throws {
 /// name goes on the standard input, where it keeps the letters that the
 /// user typed.
 @Test
-func aNameReachesTheCommandWithTheLettersThatTheUserTyped() throws {
+func aNameReachesTheCommandWithTheLettersThatTheUserTyped() async throws {
   // Answers with the bytes of its input as the name.
   let cli = try scriptedCLI(
     #"""
@@ -1350,11 +1350,13 @@ func aNameReachesTheCommandWithTheLettersThatTheUserTyped() throws {
     printf '{"profile":{"id":"default","name":"%s","provider":"filesystem","syncMode":"two-way","enabled":true},"changed":true}' "$(od -An -v -tx1 | tr -d ' \n')"
     """#)
   defer { try? FileManager.default.removeItem(at: cli.deletingLastPathComponent()) }
-  let controller = VaporCLIServiceController(runner: ProcessVaporCLIRunner(cliExecutableURL: cli))
 
   let hex = { (text: String) in text.utf8.map { String(format: "%02x", $0) }.joined() }
   for name in ["caf\u{E9}", "cafe\u{301}"] {
-    let given = try controller.rename(profile: "default", to: name).profile.name
+    let given = try await onAThreadOfItsOwn {
+      try VaporCLIServiceController(runner: ProcessVaporCLIRunner(cliExecutableURL: cli))
+        .rename(profile: "default", to: name).profile.name
+    }
     #expect(given == hex(#"{"name":"\#(name)"}"#))
   }
 }
