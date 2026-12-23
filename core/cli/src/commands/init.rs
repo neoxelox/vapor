@@ -701,19 +701,25 @@ fn settle_mirror(
     host: &mut dyn InitHost,
     now: SystemTime,
 ) -> Result<bool, InitError> {
-    host.note(&mirror.question());
     let mode = mirror.mode.as_config_value();
-    if profiles::ask_yes_no(prompter, &format!("Enable {mode}"), false)? {
-        return match mirror.enable(load, storage, now) {
-            Ok(()) => Ok(true),
+    let mut question = mirror.question_now(storage);
+    host.note(&question);
+    while profiles::ask_yes_no(prompter, &format!("Enable {mode}"), false)? {
+        match mirror.enable(load, storage, &question, now) {
+            Ok(None) => return Ok(true),
+            // The daemon looked into the folder while the user read.
+            Ok(Some(other)) => {
+                host.note(&other);
+                question = other;
+            }
             Err(refusal) => {
                 host.note(&format!(
                     "The answer cannot be written: {}",
                     refusal.message
                 ));
-                Ok(false)
+                return Ok(false);
             }
-        };
+        }
     }
     let two_way = constants::sync_mode::TWO_WAY;
     host.note(&format!(
@@ -1897,6 +1903,64 @@ mod tests {
         }
     }
 
+    /// The daemon found the folder that the mirror copies from empty. The
+    /// terminal says so before it takes a yes, also when the daemon looked
+    /// while the user read the other question.
+    #[test]
+    fn a_terminal_says_that_the_source_was_empty_before_it_takes_a_yes() {
+        let install = Install::fresh();
+        let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
+        install
+            .run(
+                &install.flags(),
+                Some(&mut answers),
+                &mut Scripted::default(),
+            )
+            .expect("init");
+        let load = vapor_shared::config::load_from(&install.config());
+        let profile = vapor_daemon::profiles::resolve_profiles(&load.config).remove(0);
+        let mirror = Mirror::of(&profile).expect("a mirror");
+        let read_before = mirror.question_now(&install.storage());
+        assert!(!read_before.contains("was empty"), "{read_before}");
+
+        let fingerprint = vapor_daemon::one_way::fingerprint(
+            profile.scope.sync_mode,
+            &vapor_shared::paths::canonicalize_ahead(
+                profile.scope.local_root.as_deref().expect("local root"),
+            ),
+            &profile.provider_kind,
+            &profile.scope.cloud_root,
+        );
+        vapor_daemon::one_way::end_for_an_empty_source(
+            &mut install.state_of_the_first_profile(),
+            &fingerprint,
+            SystemTime::UNIX_EPOCH,
+        )
+        .expect("the look of the daemon");
+        let other = mirror
+            .enable(
+                &load,
+                &install.storage(),
+                &read_before,
+                SystemTime::UNIX_EPOCH,
+            )
+            .expect("the yes")
+            .expect("another question");
+        assert!(other.contains("was empty"), "{other}");
+        assert!(mirror.waits(&install.storage()), "no yes is recorded");
+
+        let mut host = Scripted::default();
+        let report = install
+            .run(
+                &InitRequest::default(),
+                Some(&mut Answers::new(&["yes"])),
+                &mut host,
+            )
+            .expect("second run");
+        assert!(host.notes.contains(&other), "{:?}", host.notes);
+        assert!(report.initialized, "{report:?}");
+    }
+
     /// The user said yes to the start, so the rest of the start happens
     /// although the terminal goes away before the one-way question has
     /// an answer.
@@ -1985,6 +2049,7 @@ mod tests {
             &vapor_shared::paths::canonicalize_ahead(
                 profile.scope.local_root.as_deref().expect("local root"),
             ),
+            &profile.provider_kind,
             &profile.scope.cloud_root,
             SystemTime::UNIX_EPOCH,
         )

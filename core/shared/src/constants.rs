@@ -174,11 +174,15 @@ pub mod state {
     /// How long a look waits for the disks of the folders that the
     /// profile left.
     pub const LEFT_CLOUD_FOLDER_WAIT_SECONDS: u64 = 5;
-    /// The one-way mode and the pair of roots the user acknowledged.
+    /// The one-way mode, the pair of roots, and the provider that the user
+    /// acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
     /// The mirror, as an acknowledgement names it, whose first contact
     /// found no folder at the path that it copies from.
     pub const ONE_WAY_SOURCE_MISSING_KEY: &str = "one_way.source_missing";
+    /// The mirror, as an acknowledgement names it, that adopted an empty
+    /// folder as the one that it copies from, until the user confirms it.
+    pub const ONE_WAY_SOURCE_EMPTY_KEY: &str = "one_way.source_empty";
     /// Set by an answer about a sync root (`reattach`, `recreate`) and
     /// by the first contact with a new cloud folder: the next
     /// whole-scope reconcile merges the two roots without propagating
@@ -1470,8 +1474,12 @@ pub mod filtering {
     /// dotenv files (a personal sync root is exactly where a backup of
     /// local secrets belongs: project owner decision, 2026-07-13).
     pub const DEFAULT_PRE_IGNORE_RULES: &[&str] = &joined::<
-        { OS_FOLDER_FILES.len() + OTHER_PRE_IGNORE_RULES.len() },
-    >(OS_FOLDER_FILES, OTHER_PRE_IGNORE_RULES);
+        { OS_FOLDER_FILES.len() + OS_VOLUME_RULES.len() + OTHER_PRE_IGNORE_RULES.len() },
+    >(&[
+        OS_FOLDER_FILES,
+        OS_VOLUME_RULES,
+        OTHER_PRE_IGNORE_RULES,
+    ]);
 
     /// The files that an OS writes into a folder by itself, for the
     /// view of that folder: Finder, Windows Explorer, and KDE. They are
@@ -1486,30 +1494,14 @@ pub mod filtering {
         OS_FOLDER_FILES.contains(&name)
     }
 
-    /// `first` followed by `rest`, as one list. `N` is the length of
-    /// the two together; another value does not compile.
-    const fn joined<const N: usize>(
-        first: &[&'static str],
-        rest: &[&'static str],
-    ) -> [&'static str; N] {
-        assert!(first.len() + rest.len() == N);
-        let mut all = [""; N];
-        let mut index = 0;
-        while index < first.len() {
-            all[index] = first[index];
-            index += 1;
-        }
-        while index < N {
-            all[index] = rest[index - first.len()];
-            index += 1;
-        }
-        all
-    }
+    /// The start of the name of an AppleDouble file. On a volume that
+    /// keeps no extended attributes (FAT, exFAT), macOS writes those of a
+    /// file or a folder into such a file next to it.
+    pub const APPLE_DOUBLE_PREFIX: &str = "._";
 
-    /// The built-in rules after [`OS_FOLDER_FILES`].
-    const OTHER_PRE_IGNORE_RULES: &[&str] = &[
-        // What an OS keeps at the root of a volume, for a sync root that
-        // is a whole external drive
+    /// What an OS keeps at the root of a volume, for a sync root that is
+    /// a whole external drive. A `*` stands at the end of a name only.
+    const OS_VOLUME_RULES: &[&str] = &[
         ".fseventsd/",
         ".Spotlight-V100/",
         ".Trashes/",
@@ -1519,6 +1511,38 @@ pub mod filtering {
         "$RECYCLE.BIN/",
         "lost+found/",
         ".Trash-*/",
+    ];
+
+    /// Whether `name` is the name of a folder that an OS keeps at the root
+    /// of a volume.
+    pub fn is_os_volume_folder(name: &str) -> bool {
+        OS_VOLUME_RULES.iter().any(|rule| {
+            let rule = rule.trim_end_matches('/');
+            rule.strip_suffix('*')
+                .map_or(rule == name, |start| name.starts_with(start))
+        })
+    }
+
+    /// The `lists` one after the other, as one list. `N` is the length of
+    /// all of them together; another value does not compile.
+    const fn joined<const N: usize>(lists: &[&[&'static str]]) -> [&'static str; N] {
+        let mut all = [""; N];
+        let (mut list, mut at) = (0, 0);
+        while list < lists.len() {
+            let mut index = 0;
+            while index < lists[list].len() {
+                all[at] = lists[list][index];
+                (index, at) = (index + 1, at + 1);
+            }
+            list += 1;
+        }
+        assert!(at == N);
+        all
+    }
+
+    /// The built-in rules after [`OS_FOLDER_FILES`] and
+    /// [`OS_VOLUME_RULES`].
+    const OTHER_PRE_IGNORE_RULES: &[&str] = &[
         // Editor swap / temp / partial files
         "*.tmp",
         "*.temp",

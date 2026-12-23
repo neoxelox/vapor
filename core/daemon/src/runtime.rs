@@ -135,6 +135,9 @@ enum CloudRootOutcome {
     /// adopted: the identity to record is carried along).
     Ready {
         adopted: Option<String>,
+        /// The folder was adopted at a first contact, as the one that a
+        /// mirror copies from, and it holds no file of the user.
+        is_an_empty_source: bool,
     },
     Missing,
     /// The configuration names another place than the adopted root, and
@@ -179,6 +182,15 @@ enum CloudRootOutcome {
     Answered {
         identity: String,
     },
+}
+
+impl CloudRootOutcome {
+    fn ready(adopted: Option<String>) -> Self {
+        Self::Ready {
+            adopted,
+            is_an_empty_source: false,
+        }
+    }
 }
 
 /// The answer about the cloud root that a probe carries out on the
@@ -261,12 +273,8 @@ pub(crate) enum Startup {
     /// first cloud-root probe waits for the first tick, where it runs
     /// on a worker: a provider that does not answer must not delay the
     /// daemon's start, and with it the IPC server. `neighbour_mirror` is
-    /// the start value of [`DaemonRuntime::set_neighbour_mirror`], and
-    /// `missing_sources` outlives the runtime.
-    DaemonProfile {
-        neighbour_mirror: Option<String>,
-        missing_sources: crate::one_way::MissingSources,
-    },
+    /// the start value of [`DaemonRuntime::set_neighbour_mirror`].
+    DaemonProfile { neighbour_mirror: Option<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -534,9 +542,7 @@ fn probe_cloud_root(
         }
     };
     let first_contact = |found: Option<&String>, saw_none: bool| match adopt(true, found) {
-        Ok(identity) => CloudRootOutcome::Ready {
-            adopted: Some(identity),
-        },
+        Ok(identity) => CloudRootOutcome::ready(Some(identity)),
         Err(failed) => failed_try(failed, found, saw_none),
     };
     let Some(mut adopted) = adopted else {
@@ -547,9 +553,32 @@ fn probe_cloud_root(
         }
         return match provider.root_identity(cloud_root) {
             Ok(found) => match adopt(false, found.as_ref()) {
-                Ok(identity) => CloudRootOutcome::Ready {
-                    adopted: Some(identity),
-                },
+                // Looked at after the adoption: the provider works in this
+                // folder now. A disk that mounts at the path before the
+                // listing shows its own files, so the identity is read
+                // again after it.
+                Ok(identity) => {
+                    let listed = provider
+                        .enumerate(&vapor_providers::RemotePath::root())
+                        .and_then(|entries| Ok((entries, provider.root_identity(cloud_root)?)));
+                    match listed {
+                        Ok((entries, still))
+                            if still.as_deref().unwrap_or_default() == identity =>
+                        {
+                            CloudRootOutcome::Ready {
+                                adopted: Some(identity),
+                                is_an_empty_source: entries.iter().all(|entry| {
+                                    entry
+                                        .path
+                                        .file_name()
+                                        .is_some_and(crate::root_identity::is_no_file_of_the_user)
+                                }),
+                            }
+                        }
+                        Ok(_) => changed(),
+                        Err(error) => unreachable(error),
+                    }
+                }
                 Err(failed) => failed_try(failed, found.as_ref(), false),
             },
             Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
@@ -591,9 +620,7 @@ fn probe_cloud_root(
         match provider.adopt_root(cloud_root, device_id) {
             Ok(Some(identity)) if !identity.is_empty() => {
                 return match adopt(false, Some(&identity)) {
-                    Ok(identity) => CloudRootOutcome::Ready {
-                        adopted: Some(identity),
-                    },
+                    Ok(identity) => CloudRootOutcome::ready(Some(identity)),
                     Err(failed) => failed.outcome,
                 };
             }
@@ -602,12 +629,10 @@ fn probe_cloud_root(
         }
     }
     match status {
-        RootStatus::Ready | RootStatus::Taken if holds_the_root => {
-            CloudRootOutcome::Ready { adopted: None }
-        }
+        RootStatus::Ready | RootStatus::Taken if holds_the_root => CloudRootOutcome::ready(None),
         RootStatus::Ready | RootStatus::Taken => {
             match take_the_root(provider.as_ref(), cloud_root, &adopted.identity) {
-                Ok(Taken::Yes) => CloudRootOutcome::Ready { adopted: None },
+                Ok(Taken::Yes) => CloudRootOutcome::ready(None),
                 // The root went away between the read and the take.
                 Ok(Taken::Gone) => CloudRootOutcome::Missing,
                 // Another folder took its place in that moment.
@@ -669,9 +694,7 @@ fn probe_cloud_root(
                 Ok(vapor_providers::RootMerge::UnderWay) => CloudRootOutcome::Merging,
                 Ok(vapor_providers::RootMerge::Done) if merge_may_act => {
                     match adopt(false, Some(&found)) {
-                        Ok(identity) => CloudRootOutcome::Ready {
-                            adopted: Some(identity),
-                        },
+                        Ok(identity) => CloudRootOutcome::ready(Some(identity)),
                         Err(failed) => failed.outcome,
                     }
                 }
@@ -1304,12 +1327,6 @@ pub struct DaemonRuntime {
     /// Another profile that copies from this local folder in `push-only`.
     /// A folder that this profile made there would be its empty source.
     neighbour_mirror: Option<String>,
-    /// The mirrors of this profile that found no folder to copy from. The
-    /// state database keeps the one of now too, once its write landed.
-    missing_sources: crate::one_way::MissingSources,
-    /// The ones of them whose old confirmation ended, until the commit of
-    /// the tick that did it.
-    ended_sources: Vec<String>,
     /// A worker that reads, makes, or adopts the local root, and what
     /// for. Every read and write of the marker's content runs there.
     local_root_call: Option<(
@@ -1346,6 +1363,10 @@ pub struct DaemonRuntime {
     /// The root whose new folder still owes the one-way question: its
     /// write failed, and the next tick tries again.
     one_way_question_owed: Option<crate::root_identity::RootSide>,
+    /// The first contact found no folder that the mirror copies from, and
+    /// the write that records it failed. Until it lands, the confirmation
+    /// from before is there, and it is for no folder that comes.
+    missing_source_owed: bool,
     last_root_check_inst: Option<Instant>,
     /// A watcher signal asked for a whole-scope reconcile; it is
     /// queued once the next root check finds the adopted root in
@@ -1815,11 +1836,6 @@ impl DaemonRuntime {
         let committed = self.state_db.commit_batch();
         if follow_ups_written && committed.is_ok() {
             self.unsaved_follow_ups.clear();
-        }
-        if committed.is_ok() {
-            for mirror in self.ended_sources.drain(..) {
-                self.missing_sources.forget(&mirror);
-            }
         }
         // A tick that is not saved runs its work again, and that run
         // gives the rows. What landed before an error or a panic is saved.
@@ -3479,7 +3495,10 @@ impl DaemonRuntime {
         let mut cloud_root_is_another_folder = false;
         let mut startup_sign_in_hold: Option<String> = None;
         let cloud_root_ready = match cloud_outcome {
-            CloudRootOutcome::Ready { adopted } => {
+            CloudRootOutcome::Ready {
+                adopted,
+                is_an_empty_source,
+            } => {
                 match adopted {
                     Some(identity) => {
                         crate::root_identity::note_made_cloud_folder(
@@ -3489,13 +3508,27 @@ impl DaemonRuntime {
                             Some(&identity),
                             now,
                         )?;
-                        cloud_root_is_another_folder = crate::root_identity::adopt_cloud(
-                            &mut state_db,
-                            provider_name,
-                            sync_scope.cloud_root.as_str(),
-                            &identity,
-                            now,
-                        )?;
+                        let emptied = sync_scope
+                            .local_root
+                            .as_deref()
+                            .filter(|_| is_an_empty_source)
+                            .map(|local_root| {
+                                crate::one_way::fingerprint(
+                                    sync_scope.sync_mode,
+                                    local_root,
+                                    provider_name,
+                                    &sync_scope.cloud_root,
+                                )
+                            });
+                        cloud_root_is_another_folder =
+                            crate::root_identity::adopt_cloud_of_a_mirror(
+                                &mut state_db,
+                                provider_name,
+                                sync_scope.cloud_root.as_str(),
+                                &identity,
+                                emptied.as_deref(),
+                                now,
+                            )?;
                     }
                     None => crate::root_identity::note_cloud_place(
                         &mut state_db,
@@ -3634,12 +3667,9 @@ impl DaemonRuntime {
             DebounceLoop::with_windows_and_clock(DebounceWindows::default(), clock.clone());
         let tick_interval = debounce.tick_interval();
         let provider = app.provider_arc();
-        let (neighbour_mirror, missing_sources) = match startup {
-            Startup::DaemonProfile {
-                neighbour_mirror,
-                missing_sources,
-            } => (neighbour_mirror, missing_sources),
-            Startup::Standalone { .. } => Default::default(),
+        let neighbour_mirror = match startup {
+            Startup::DaemonProfile { neighbour_mirror } => neighbour_mirror,
+            Startup::Standalone { .. } => None,
         };
         let mut runtime = Self {
             app,
@@ -3719,8 +3749,6 @@ impl DaemonRuntime {
             _sync_root: sync_root,
             local_root_elsewhere: None,
             neighbour_mirror,
-            missing_sources,
-            ended_sources: Vec::new(),
             local_root_call: None,
             local_answer_taken: None,
             disk_look_call: None,
@@ -3730,6 +3758,7 @@ impl DaemonRuntime {
             root_holds: RootHolds::default(),
             one_way_hold: None,
             one_way_question_owed: None,
+            missing_source_owed: false,
             last_root_check_inst: None,
             reconcile_after_root_check: false,
             profile_id: DEFAULT_PROFILE_ID.to_string(),
@@ -4872,14 +4901,21 @@ impl DaemonRuntime {
                     &[("identity", identity)],
                 ),
             },
-            CloudRootOutcome::Ready { adopted } => {
+            CloudRootOutcome::Ready {
+                adopted,
+                is_an_empty_source,
+            } => {
+                let emptied = self
+                    .mirror_that_copies_from(crate::root_identity::RootSide::Cloud)
+                    .filter(|_| is_an_empty_source);
                 let cloud_root = self.sync_scope.cloud_root.as_str();
                 let recorded = match adopted {
-                    Some(identity) => crate::root_identity::adopt_cloud(
+                    Some(identity) => crate::root_identity::adopt_cloud_of_a_mirror(
                         &mut self.state_db,
                         provider_name,
                         cloud_root,
                         &identity,
+                        emptied.as_deref(),
                         now,
                     ),
                     None => crate::root_identity::note_cloud_place(
@@ -4904,6 +4940,12 @@ impl DaemonRuntime {
                         return Ok(());
                     }
                 };
+                // The adoption ended the confirmation. The hold comes
+                // before the root is ready: a step in between that fails
+                // ends this tick, and the next one syncs.
+                if emptied.is_some() || another_folder {
+                    self.ask_for_the_mirror_again(crate::root_identity::RootSide::Cloud, now);
+                }
                 self.cloud_root_ready = true;
                 self.release_sign_in_hold(now);
                 self.release_root_hold(crate::root_identity::RootSide::Cloud, now);
@@ -4914,7 +4956,6 @@ impl DaemonRuntime {
                     // The adoption withdrew the questions about paths.
                     self.stop_cloud_only_removals(|_| false);
                     self.decision_changes += 1;
-                    self.ask_for_the_mirror_again(crate::root_identity::RootSide::Cloud, now);
                 }
                 if first_probe {
                     // The profile's start, not the end of an outage:
@@ -5094,6 +5135,7 @@ impl DaemonRuntime {
             CloudRootOutcome::TryFailed { made, .. } => Some(made.clone()),
             CloudRootOutcome::Ready {
                 adopted: Some(identity),
+                ..
             } => Some(Some(identity.clone())),
             CloudRootOutcome::Answered { identity } => {
                 match answer.map(|decision_id| self.state_db.decision(decision_id)) {
@@ -5639,6 +5681,7 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         use crate::one_way;
+        let provider = self.provider_name();
         let mode = self.sync_scope.sync_mode;
         // These questions are of two-way. A mirror asks neither: its
         // source of truth decides about files that do not sync, and about
@@ -5667,7 +5710,7 @@ impl DaemonRuntime {
             return Ok(());
         };
         let cloud_root = self.sync_scope.cloud_root.clone();
-        let wanted = one_way::fingerprint(mode, &local_root, &cloud_root);
+        let wanted = one_way::fingerprint(mode, &local_root, provider, &cloud_root);
         let asks_for_this_mirror = |decision: &crate::state_db::DecisionRecord| {
             decision.evidence["fingerprint"].as_str() == Some(wanted.as_str())
         };
@@ -5690,27 +5733,19 @@ impl DaemonRuntime {
             .state_db
             .open_decision(one_way::DECISION_KIND, Some(&local_root))?;
         // Kept for another mirror, or for this one before the profile left
-        // it, the mark would end the confirmation that the user gives now.
+        // it, the record would end the confirmation that the user gives now.
         let source_was_missing = self.the_source_was_missing()?;
         if !source_was_missing {
-            let mut others = self.missing_sources.all();
-            others.retain(|mirror| !self.ended_sources.contains(mirror));
-            one_way::leave_the_missing_source_of_another_mirror(
+            one_way::leave_the_other_mirrors(
                 &mut self.state_db,
                 mode,
                 &local_root,
+                provider,
                 &cloud_root,
-                !others.is_empty(),
                 now,
             )?;
-            self.ended_sources.append(&mut others);
         }
         if mode == vapor_shared::SyncMode::TwoWay {
-            // A confirmation is for the mirror that ran. A profile that
-            // synced both ways since then holds changes the user made
-            // on both sides, so a return to the mirror asks again.
-            self.state_db
-                .delete_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?;
             return Ok(());
         }
         // A question about a folder that is not there says nothing that
@@ -5727,9 +5762,15 @@ impl DaemonRuntime {
                 return Ok(());
             }
             self.decision_changes += one_way::note_found_source(&mut self.state_db, now)? as u64;
-            self.ended_sources.extend(self.mirror_of_now());
         }
-        let Some(asked) = one_way::ask(&mut self.state_db, mode, &local_root, &cloud_root, now)?
+        let Some(asked) = one_way::ask(
+            &mut self.state_db,
+            mode,
+            &local_root,
+            provider,
+            &cloud_root,
+            now,
+        )?
         else {
             // Confirmed on another surface while this question was open.
             if let Some(answered) = open.filter(asks_for_this_mirror) {
@@ -5760,25 +5801,26 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// This mirror, as the record of a missing source names it.
-    fn mirror_of_now(&self) -> Option<String> {
-        self.configured_local_root.as_deref().map(|local_root| {
-            crate::one_way::fingerprint(
-                self.sync_scope.sync_mode,
-                local_root,
-                &self.sync_scope.cloud_root,
-            )
-        })
+    /// This mirror, as its confirmation names it, when it copies from the
+    /// root of `side`.
+    fn mirror_that_copies_from(&self, side: crate::root_identity::RootSide) -> Option<String> {
+        let mode = self.sync_scope.sync_mode;
+        (crate::root_identity::source_of_the_mirror(mode) == Some(side))
+            .then_some(self.sync_scope.local_root.as_deref())
+            .flatten()
+            .map(|local_root| {
+                crate::one_way::fingerprint(
+                    mode,
+                    local_root,
+                    self.provider_name(),
+                    &self.sync_scope.cloud_root,
+                )
+            })
     }
 
     /// Whether the first contact of this mirror found no folder to copy
     /// from ([`crate::one_way::note_missing_source`]).
     fn the_source_was_missing(&self) -> Result<bool, StateDbError> {
-        if self.mirror_of_now().is_some_and(|mirror| {
-            self.missing_sources.holds(&mirror) && !self.ended_sources.contains(&mirror)
-        }) {
-            return Ok(true);
-        }
         self.configured_local_root
             .as_deref()
             .map_or(Ok(false), |local_root| {
@@ -5786,9 +5828,30 @@ impl DaemonRuntime {
                     &self.state_db,
                     self.sync_scope.sync_mode,
                     local_root,
+                    self.provider_name(),
                     &self.sync_scope.cloud_root,
                 )
             })
+    }
+
+    /// Records that the first contact of this mirror found no folder to
+    /// copy from. A write that fails is owed.
+    fn note_missing_source(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        let Some(local_root) = &self.configured_local_root else {
+            return Ok(());
+        };
+        self.missing_source_owed = true;
+        let withdrawn = crate::one_way::note_missing_source(
+            &mut self.state_db,
+            self.sync_scope.sync_mode,
+            local_root,
+            self.app.provider().name(),
+            &self.sync_scope.cloud_root,
+            now,
+        )?;
+        self.missing_source_owed = false;
+        self.decision_changes += withdrawn as u64;
+        Ok(())
     }
 
     /// The profile has a folder as its root of `side`. A mirror that
@@ -5876,23 +5939,37 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         use crate::one_way;
+        let provider = self.provider_name();
         let mode = self.sync_scope.sync_mode;
         let Some(local_root) = self.sync_scope.local_root.clone() else {
             return Ok(());
         };
         let cloud_root = self.sync_scope.cloud_root.clone();
+        if self.missing_source_owed {
+            if self.note_missing_source(now).is_err() {
+                return Ok(());
+            }
+            logging::info(
+                "Recorded that the folder a mirror copies from was missing",
+                &[("sync_mode", mode.as_config_value().to_string())],
+            );
+        }
         // A yes from the time when the folder was not there ends when the
         // folder comes. A write that failed then is tried again here, and
         // until it lands the profile holds.
         if self.the_source_was_missing()? {
             if let Some(side) = crate::root_identity::source_of_the_mirror(mode)
                 && crate::root_identity::recorded_identity(&self.state_db, side)?.is_some()
+                // A folder that nothing identifies is not adopted yet, and
+                // the profile asks when it is.
+                && !(side == crate::root_identity::RootSide::Local
+                    && self.local_root_unknown.is_some())
             {
                 self.ask_for_the_mirror_again(side, now);
             }
             return Ok(());
         }
-        if !one_way::acknowledged(&self.state_db, mode, &local_root, &cloud_root)? {
+        if !one_way::acknowledged(&self.state_db, mode, &local_root, provider, &cloud_root)? {
             return Ok(());
         }
         if let Some(open) = self
@@ -5919,6 +5996,7 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<String, String> {
         use crate::one_way;
+        let provider = self.provider_name();
         let mode = self.sync_scope.sync_mode;
         let local_root = self
             .sync_scope
@@ -5927,22 +6005,30 @@ impl DaemonRuntime {
             .ok_or_else(|| "the profile has no local root".to_string())?;
         let cloud_root = self.sync_scope.cloud_root.clone();
         if decision.evidence["fingerprint"].as_str()
-            != Some(one_way::fingerprint(mode, &local_root, &cloud_root).as_str())
+            != Some(one_way::fingerprint(mode, &local_root, provider, &cloud_root).as_str())
         {
             // The answer is about a mirror this profile no longer is.
             return Ok("ignored: the profile's mode or roots changed since the question".into());
         }
-        if self
-            .the_source_was_missing()
-            .map_err(|error| error.to_string())?
+        if self.missing_source_owed
+            || self
+                .the_source_was_missing()
+                .map_err(|error| error.to_string())?
         {
             return Ok(format!(
                 "ignored: the folder that {} copies from is not there; Vapor asks again when it is",
                 mode.as_config_value()
             ));
         }
-        one_way::acknowledge(&mut self.state_db, mode, &local_root, &cloud_root, now)
-            .map_err(|error| error.to_string())?;
+        one_way::acknowledge(
+            &mut self.state_db,
+            mode,
+            &local_root,
+            provider,
+            &cloud_root,
+            now,
+        )
+        .map_err(|error| error.to_string())?;
         self.one_way_hold = None;
         self.drop_renames_that_a_mirror_owed()
             .map_err(|error| format!("{error:?}"))?;
@@ -6214,24 +6300,28 @@ impl DaemonRuntime {
         let missing = self.missing_root(side)?;
         if missing == MissingRoot::FirstContact
             && !crate::root_identity::offers_recreate(side, mode)
-            && let Some(local_root) = &self.configured_local_root
+            && self.configured_local_root.is_some()
         {
             // The profile holds from here on, also when a write below
             // fails. The next look comes here again.
-            self.missing_sources.note(crate::one_way::fingerprint(
-                mode,
-                local_root,
-                &self.sync_scope.cloud_root,
-            ));
-            self.one_way_hold = Some(waits_for_the_source(mode));
-            let withdrawn = crate::one_way::note_missing_source(
-                &mut self.state_db,
-                mode,
-                local_root,
-                self.sync_scope.cloud_root.as_str(),
-                now,
-            )?;
-            self.decision_changes += withdrawn as u64;
+            let reason = waits_for_the_source(mode);
+            if self.app.snapshot().run_state != RunState::Paused {
+                self.app.set_run_state(RunState::Error, reason.clone());
+            }
+            self.one_way_hold = Some(reason);
+            let owed_before = self.missing_source_owed;
+            if let Err(error) = self.note_missing_source(now) {
+                // Each tick tries it again. A tick that fails for it each
+                // time would end the runtime, and nothing else knows that
+                // the folder was missing.
+                if !owed_before {
+                    logging::warning(
+                        "Could not record that the folder a mirror copies from is missing; holding the profile until it is recorded",
+                        &[("error", error.to_string())],
+                    );
+                }
+                return Ok(());
+            }
             self.hold_until_one_way_is_acknowledged(now)?;
         }
         self.note_a_root_merge_that_stopped(side, "waits for the folder");
@@ -6540,12 +6630,24 @@ impl DaemonRuntime {
                             &[("path", local_root.display().to_string())],
                         );
                     }
-                    let status = crate::root_identity::settle_local_look(
+                    let emptied = self
+                        .mirror_that_copies_from(crate::root_identity::RootSide::Local)
+                        .filter(|_| {
+                            matches!(
+                                look,
+                                crate::root_identity::LocalRootLook::Adopted { is_empty: true, .. }
+                            )
+                        });
+                    let status = crate::root_identity::settle_local_look_of_a_mirror(
                         &mut self.state_db,
                         &local_root,
                         look,
+                        emptied.as_deref(),
                         now,
                     )?;
+                    if emptied.is_some() {
+                        self.ask_for_the_mirror_again(crate::root_identity::RootSide::Local, now);
+                    }
                     self.note_local_root_status(status, now)?;
                 }
                 Some((LocalRootJob::Answer(decision_id), look)) => {
@@ -6582,10 +6684,12 @@ impl DaemonRuntime {
                 // A root recorded with an empty identity got one. The
                 // retry records it with the profile held, as another
                 // folder.
-                CloudRootOutcome::Ready { adopted: Some(_) } => {
+                CloudRootOutcome::Ready {
+                    adopted: Some(_), ..
+                } => {
                     self.mark_cloud_root_unavailable("the cloud root got an identity", now);
                 }
-                CloudRootOutcome::Ready { adopted: None } => {
+                CloudRootOutcome::Ready { adopted: None, .. } => {
                     if self.release_sign_in_hold(now) {
                         self.restore_run_state_after_root_recovery("signed in again");
                     }
@@ -6854,8 +6958,14 @@ impl DaemonRuntime {
         };
         match status {
             RootStatus::Ready | RootStatus::Taken => {
-                let moved = self.settle_the_local_place(now)?;
                 let taken = status == RootStatus::Taken;
+                // The write that took the marker ended the confirmation.
+                // The hold comes before each step that can fail: the next
+                // look finds the folder ready, and asks nothing.
+                if taken {
+                    self.ask_for_the_mirror_again(RootSide::Local, now);
+                }
+                let moved = self.settle_the_local_place(now)?;
                 if taken {
                     // What the watchers and the feed told before is about
                     // a folder that nobody could tell from another one,
@@ -6878,9 +6988,6 @@ impl DaemonRuntime {
                 if was_held || was_in_doubt || scan_is_owed || moved || taken {
                     self.enqueue_startup_reconstruction_reconcile(now)?;
                 }
-                if taken {
-                    self.ask_for_the_mirror_again(RootSide::Local, now);
-                }
                 if was_held {
                     self.restore_run_state_after_root_recovery("local root is back");
                 } else if (first_check || was_in_doubt || was_unknown)
@@ -6897,7 +7004,12 @@ impl DaemonRuntime {
             }
             RootStatus::Missing => {
                 self.reconcile_after_root_check = false;
-                self.hold_for_missing_root(RootSide::Local, now)?;
+                // Without the hold, a scan would read the folder that is
+                // not there as an empty one.
+                if let Err(error) = self.hold_for_missing_root(RootSide::Local, now) {
+                    self.first_local_check_pending = first_check;
+                    return Err(error);
+                }
             }
             RootStatus::Replaced { found, folder, .. } => {
                 self.reconcile_after_root_check = false;
@@ -6940,6 +7052,7 @@ impl DaemonRuntime {
                 // had another name, and the profile can have left another
                 // path before a look: that path can come back with another
                 // disk at it, so nothing confirmed for it stays.
+                let provider = self.provider_name();
                 if !self.local_place_settled
                     && let Some(local_root) = &self.sync_scope.local_root
                 {
@@ -6947,6 +7060,7 @@ impl DaemonRuntime {
                         &mut self.state_db,
                         self.sync_scope.sync_mode,
                         local_root,
+                        provider,
                         self.sync_scope.cloud_root.as_str(),
                         now,
                     )?;
@@ -10167,7 +10281,10 @@ impl DaemonRuntime {
                             .as_ref()
                             .is_some_and(|creation| creation.root_id == seen.root_id) =>
                     {
-                        LocalRootLook::Adopted(Ok(seen))
+                        LocalRootLook::Adopted {
+                            marker: Ok(seen),
+                            is_empty: false,
+                        }
                     }
                     look => look,
                 };
@@ -10189,7 +10306,10 @@ impl DaemonRuntime {
                     // Nothing but a marker would tell this folder from
                     // another one later: the answer waits until the
                     // folder takes it.
-                    LocalRootLook::Adopted(Err(no_marker)) if no_marker.folder.is_none() => {
+                    LocalRootLook::Adopted {
+                        marker: Err(no_marker),
+                        ..
+                    } if no_marker.folder.is_none() => {
                         if let Some(unknown) = no_marker.unknown(&root) {
                             self.say_why_a_root_answer_waits(side, unknown.reason);
                         }
@@ -10210,10 +10330,11 @@ impl DaemonRuntime {
                         self.local_root_elsewhere = Some(path);
                         return Ok(None);
                     }
-                    LocalRootLook::Adopted(adopted)
-                        if !adopted
-                            .as_ref()
-                            .is_ok_and(|seen| Some(&seen.root_id) == recorded.as_ref()) =>
+                    LocalRootLook::Adopted {
+                        marker: adopted, ..
+                    } if !adopted
+                        .as_ref()
+                        .is_ok_and(|seen| Some(&seen.root_id) == recorded.as_ref()) =>
                     {
                         Adopted::Local(root, adopted)
                     }
@@ -10223,7 +10344,9 @@ impl DaemonRuntime {
                     // check, and the answer is closed with no action.
                     look => {
                         let look = match look {
-                            LocalRootLook::Adopted(Ok(seen)) => LocalRootLook::Present(Ok(seen)),
+                            LocalRootLook::Adopted {
+                                marker: Ok(seen), ..
+                            } => LocalRootLook::Present(Ok(seen)),
                             look => look,
                         };
                         // The record of the folder that the answer makes
@@ -13347,7 +13470,6 @@ mod tests {
                 clock.clone(),
                 Startup::DaemonProfile {
                     neighbour_mirror: None,
-                    missing_sources: Default::default(),
                 },
             )
             .expect("runtime");
@@ -15223,7 +15345,7 @@ mod tests {
         assert!(warned(CloudRootOutcome::StoreUnavailable(
             LOCKED.to_string()
         )));
-        assert!(!warned(CloudRootOutcome::Ready { adopted: None }));
+        assert!(!warned(CloudRootOutcome::ready(None)));
     }
 
     /// A ready root whose check meets a lasting cause writes one WARNING
@@ -15251,7 +15373,7 @@ mod tests {
         assert!(!warned(CloudRootOutcome::Away(
             "Drive API unreachable: Proxy Failed to connect".to_string()
         )));
-        assert!(!warned(CloudRootOutcome::Ready { adopted: None }));
+        assert!(!warned(CloudRootOutcome::ready(None)));
         assert!(warned(lasting(DENIED)), "a cause that comes back");
         assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
     }
@@ -15511,7 +15633,6 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
-                missing_sources: Default::default(),
             },
         )
         .expect("runtime");
@@ -17092,6 +17213,41 @@ mod tests {
         );
     }
 
+    /// A disk mounts at the path of the cloud folder between its adoption
+    /// and the listing: what the listing found is of the other folder.
+    #[test]
+    fn a_source_that_changed_before_its_listing_is_not_adopted() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = temp.path().join("cloud");
+        std::fs::create_dir_all(&root).expect("root");
+        vapor_providers::root_marker::adopt_with_id(
+            &root,
+            "adopted".to_string(),
+            "testdev",
+            SystemTime::UNIX_EPOCH,
+        )
+        .expect("the marker");
+        for (reads, adopts) in [
+            (&["adopted", "adopted", "adopted"], true),
+            (&["adopted", "adopted", "the disk"], false),
+        ] {
+            let outcome = probe_cloud_root(
+                Arc::new(ScriptedRoot::new(reads, Some("adopted"))),
+                &root.to_string_lossy(),
+                None,
+                false,
+                ProbeLeave::default(),
+                None,
+                "testdev",
+            );
+            assert_eq!(
+                matches!(outcome, CloudRootOutcome::Ready { .. }),
+                adopts,
+                "{outcome:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_folder_at_a_place_that_the_user_set_is_not_merged() {
         use crate::root_identity::{AdoptedCloudRoot, CloudCreation};
@@ -17291,6 +17447,7 @@ mod tests {
         // With the record, the folder is made and adopted.
         let CloudRootOutcome::Ready {
             adopted: Some(made),
+            ..
         } = probe("adopted", true, CloudCreation::Recent)
         else {
             panic!("the folder is made and adopted");
@@ -17303,13 +17460,13 @@ mod tests {
         // folder is its own, so it adopts it and does not ask.
         assert!(matches!(
             probe("adopted", true, CloudCreation::Recent),
-            CloudRootOutcome::Ready { adopted: Some(again) } if again == made
+            CloudRootOutcome::Ready { adopted: Some(again), .. } if again == made
         ));
         // A record that knows the folder by its identity takes that
         // folder only.
         assert!(matches!(
             probe("adopted", true, CloudCreation::Made(made.clone())),
-            CloudRootOutcome::Ready { adopted: Some(ref again) } if *again == made
+            CloudRootOutcome::Ready { adopted: Some(ref again), .. } if *again == made
         ));
         assert!(matches!(
             probe("adopted", true, CloudCreation::Made("another".into())),
@@ -17333,13 +17490,13 @@ mod tests {
         // has: nothing told it from another folder at that place.
         assert!(matches!(
             probe("", false, CloudCreation::None),
-            CloudRootOutcome::Ready { adopted: Some(ref found) } if *found == made
+            CloudRootOutcome::Ready { adopted: Some(ref found), .. } if *found == made
         ));
         // The adopted folder under a path that the user gave it is the
         // adopted folder.
         assert!(matches!(
             probe(&made, true, CloudCreation::None),
-            CloudRootOutcome::Ready { adopted: None }
+            CloudRootOutcome::Ready { adopted: None, .. }
         ));
     }
 
@@ -19764,7 +19921,6 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
-                missing_sources: Default::default(),
             },
         )
         .expect("runtime");
@@ -21714,6 +21870,7 @@ mod tests {
                 fixture.runtime.state_db_mut(),
                 mode,
                 &other,
+                "filesystem",
                 &cloud_root,
                 now,
             )
@@ -21728,6 +21885,7 @@ mod tests {
                     fixture.runtime.state_db(),
                     mode,
                     &other,
+                    "filesystem",
                     &cloud_root
                 )
                 .expect("read"),
@@ -21744,8 +21902,14 @@ mod tests {
                 fixture.tick(6_000);
             }
             assert!(
-                crate::one_way::acknowledged(fixture.runtime.state_db(), mode, &root, &cloud_root)
-                    .expect("read")
+                crate::one_way::acknowledged(
+                    fixture.runtime.state_db(),
+                    mode,
+                    &root,
+                    "filesystem",
+                    &cloud_root
+                )
+                .expect("read")
             );
         }
     }
@@ -24356,7 +24520,6 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
-                missing_sources: Default::default(),
             },
         )
         .expect("runtime");
@@ -28058,6 +28221,7 @@ mod tests {
                 &mut other,
                 scope.sync_mode,
                 scope.local_root.as_deref().expect("local root"),
+                "filesystem",
                 &scope.cloud_root,
                 timestamp_ms(1),
             )
@@ -33475,7 +33639,6 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
-                missing_sources: Default::default(),
             },
         )
         .expect("runtime");

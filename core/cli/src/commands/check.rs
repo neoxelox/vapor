@@ -258,7 +258,7 @@ impl Mirrors<'_> {
             message: format!(
                 "{path} does not exist. Profile `{}` is push-only and makes its cloud folder \
                  equal to it, so Vapor does not make it: an empty folder would empty that cloud \
-                 folder. Choose another folder, or make this one first",
+                 folder. Choose another folder, or make this one first.",
                 mirror.id
             ),
         })
@@ -280,9 +280,9 @@ fn missing_source(side: RootSide, mode: SyncMode, path: &str) -> FolderProblem {
         code: names::PROBLEM_MISSING,
         folder,
         message: format!(
-            "{path} does not exist. {} makes {other} equal to it, so Vapor does not make it: an \
-             empty folder would empty {other}. {choose} that holds your files, or make this one \
-             first",
+            "{path} does not exist. The mode {} makes {other} equal to it, so Vapor does not make \
+             it: an empty folder would empty {other}. {choose} that holds your files, or make this \
+             one first.",
             mode.as_config_value()
         ),
     }

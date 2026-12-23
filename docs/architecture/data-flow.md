@@ -3661,9 +3661,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   overwritten before the user confirms the mode again
   (`sync-modes.md`). A question that cannot be written still holds
   the profile, with the reason in the status, and each tick tries to
-  write it again. The confirmation names the two paths and not the
-  provider, so a cloud folder of another provider, adopted at a first
-  contact, ends it in the same way.
+  write it again. The confirmation names the provider next to the two
+  paths, so one for a folder on a disk is none for the folder of that
+  path in an account.
 - **No empty source of truth.** A folder that Vapor makes is
   empty. In a one-way mode the side that the mirror copies from is the
   source of truth, and an empty one would have the mirror remove every
@@ -3686,6 +3686,12 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   first: `vapor profiles check`, `profiles add`, `profiles set`,
   `init`, and the app give the problem `folder-missing`
   (`sync-modes.md` §Safety).
+
+  A source that is there and empty at the first contact asks too. The
+  look that adopts it says so (`LocalRootLook::Adopted`, and for the
+  cloud a listing of the root in the probe), and the write of the
+  adoption ends the confirmation (`one_way.source_empty`, until the user
+  answers).
 
   At its first contact a profile also makes no local folder that an
   enabled `push-only` profile on the same folder copies from

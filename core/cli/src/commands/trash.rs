@@ -153,8 +153,8 @@ pub struct PassedOverPlaceJson {
 struct Rules {
     profiles: Vec<ResolvedProfile>,
     /// The local folder of each profile of `profiles`, as `vapor.json`
-    /// writes it and with its links resolved: the trash of this device
-    /// keeps the second form.
+    /// writes it and with its links resolved, also when nothing is there:
+    /// the trash of this device keeps the second form.
     local_folders: Vec<Vec<PathBuf>>,
     /// `false` with a `vapor.json` that cannot be used. The daemon syncs
     /// nothing with it, so the mode of no profile is known.
@@ -171,6 +171,10 @@ enum Held {
     /// The profile is `push-only` and has no local folder for a file of
     /// its cloud folder to come back to.
     NoLocalFolder(String),
+    /// The `push-only` profile copies from the folder where the file would
+    /// go, and that folder is not there. A restore would make it, with
+    /// this file as the only one.
+    SourceMissing { profile: String, folder: PathBuf },
 }
 
 impl Held {
@@ -178,7 +182,7 @@ impl Held {
         match self {
             Self::ModesUnknown => vapor_shared::constants::config::REFUSAL_UNREADABLE,
             Self::PullOnly(_) => codes::REFUSED_PULL_ONLY,
-            Self::NoLocalFolder(_) => codes::REFUSED_RESTORE,
+            Self::NoLocalFolder(_) | Self::SourceMissing { .. } => codes::REFUSED_RESTORE,
         }
     }
 
@@ -198,6 +202,13 @@ impl Held {
                 "profile {profile} is push-only and has no local folder, so nothing was restored: \
                  a file that came back in the cloud folder alone would go again"
             ),
+            Self::SourceMissing { profile, folder } => format!(
+                "the folder {} is not there, and profile {profile} is push-only and copies from it. \
+                 Vapor does not make that folder: with one file in it, the mirror would remove \
+                 every other file in the cloud. Connect its disk or put the folder back, then \
+                 restore the file again",
+                folder.display()
+            ),
         };
         Refusal {
             code: self.code(),
@@ -215,8 +226,16 @@ impl Rules {
                 let Some(written) = profile.scope.local_root.clone() else {
                     return Vec::new();
                 };
-                let resolved = vapor_shared::paths::canonicalize(&written).ok();
-                std::iter::once(written).chain(resolved).collect::<Vec<_>>()
+                let resolved = vapor_shared::paths::canonicalize_ahead(&written);
+                // A link whose folder is gone still says where it was.
+                let target = std::fs::read_link(&written).ok().map(|target| {
+                    let from = written.parent().unwrap_or(&written).join(target);
+                    vapor_shared::paths::canonicalize_ahead(&from)
+                });
+                [Some(written), Some(resolved), target]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
             })
             .collect();
         Self {
@@ -243,13 +262,39 @@ impl Rules {
     }
 
     /// Where a restore puts the item of the trash of `profile_id` in
-    /// `location` that was at `original`. A profile in `pull-only`
+    /// `location` that was at `original` ([`Self::place_of`]). None goes
+    /// into a folder that is not there and that a `push-only` profile
+    /// copies from, whoever put the item in the trash.
+    fn restores_to(
+        &self,
+        profile_id: &str,
+        location: Location,
+        original: &Path,
+    ) -> Result<PathBuf, Held> {
+        let place = self.place_of(profile_id, location, original)?;
+        let missing = self
+            .profiles
+            .iter()
+            .zip(&self.local_folders)
+            .filter(|(profile, _)| profile.scope.sync_mode == SyncMode::PushOnly)
+            .find_map(|(profile, folders)| {
+                let folder = folders.iter().find(|folder| place.starts_with(folder))?;
+                (!folder.is_dir()).then(|| Held::SourceMissing {
+                    profile: profile.id.clone(),
+                    folder: folder.clone(),
+                })
+            });
+        missing.map_or(Ok(place), Err)
+    }
+
+    /// The path where the item of the trash of `profile_id` in `location`
+    /// that was at `original` goes back to. A profile in `pull-only`
     /// restores nothing, wherever the path is. Nothing mirrors the path
     /// of an item of this device that is not in the local folder of its
     /// profile now (a profile that left `vapor.json`, or one that moved
     /// its folder), so it goes back, but not into the folder that a
     /// `pull-only` profile has now.
-    fn restores_to(
+    fn place_of(
         &self,
         profile_id: &str,
         location: Location,
@@ -2302,6 +2347,34 @@ mod tests {
             assert_eq!(std::fs::read(&restored.restored_to).expect("a file"), b"1");
             assert!(disks.report(None).entries.is_empty());
         }
+    }
+
+    /// A restore makes the folder of its file. It makes none that a
+    /// `push-only` profile copies from: with one file in it, the mirror
+    /// would remove the rest in the cloud.
+    #[test]
+    fn a_restore_does_not_make_the_missing_folder_that_a_mirror_copies_from() {
+        let mut disks = DiskProfiles::new(&["mirror"]);
+        let on_device = disks.discarded_on_device("mirror", b"a");
+        disks.set_mode("mirror", SyncMode::PushOnly);
+        let folder = disks.local("mirror");
+        let away = folder.with_extension("away");
+        std::fs::rename(&folder, &away).expect("the disk leaves");
+
+        let refused = disks.restore(&on_device, None).expect_err("no folder");
+        assert_eq!(refused.code, "trash-restore-failed");
+        assert!(
+            refused.message.contains("push-only and copies from it")
+                && refused.message.contains("Connect its disk"),
+            "{}",
+            refused.message
+        );
+        assert!(!folder.exists());
+        assert_eq!(disks.report(None).entries[0].restores_to, None);
+
+        std::fs::rename(&away, &folder).expect("the disk is back");
+        let restored = disks.restore(&on_device, None).expect("restore");
+        assert!(restored.restored_to.starts_with(&folder));
     }
 
     /// The cloud decides what the device of a `pull-only` profile has, so

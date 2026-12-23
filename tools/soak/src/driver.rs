@@ -410,6 +410,13 @@ impl Driver {
         cli.config_set("localRoot", &home.local.to_string_lossy())?;
         cli.config_set("cloudRoot", &home.cloud.to_string_lossy())?;
         cli.config_set("syncMode", cfg.mode.label())?;
+        // Vapor does not make the folder that a mirror copies from. The
+        // one on Google Drive is there already.
+        match cfg.mode.authority() {
+            Some(Side::Local) => fs::create_dir_all(&home.local)?,
+            Some(Side::Cloud) if drive.is_none() => fs::create_dir_all(&home.cloud)?,
+            _ => {}
+        }
         if let (Some(drive), Some(secrets)) = (&drive, &secrets) {
             sign_in(&cli, &home, secrets, &drive.sign_in_document()?)?;
         }
@@ -565,13 +572,17 @@ impl Driver {
     }
 
     /// A profile in a one-way mode holds until the user confirms the
-    /// mode. The run chose the mode, so the driver says yes, once: the
-    /// daemon remembers the answer for this mode and these two roots.
+    /// mode. The run chose the mode, so the driver says yes at the first
+    /// start: the daemon remembers the answer for this mode and these two
+    /// roots. The run starts with two empty folders, so the daemon asks
+    /// one more time when it looked into the one that the mirror copies
+    /// from, and the driver answers until the profile runs.
     fn confirm_one_way_mode(&mut self) -> Result<(), Failure> {
         if self.cfg.mode.authority().is_none() || self.one_way_confirmed {
             return Ok(());
         }
         let started = Instant::now();
+        let mut answered = false;
         loop {
             let open = self
                 .cli
@@ -597,13 +608,22 @@ impl Driver {
                     "--choose",
                     vapor_shared::constants::decision::OPTION_ENABLE,
                 ])?;
+                answered = true;
+            } else if answered
+                && self
+                    .cli
+                    .status()
+                    .is_some_and(|status| status.run.state == "running")
+            {
                 self.one_way_confirmed = true;
                 return Ok(());
             }
             if started.elapsed() > STARTUP_TIMEOUT {
-                return Err(Failure::new(
-                    "the daemon never asked to confirm the one-way mode",
-                ));
+                return Err(Failure::new(if answered {
+                    "the profile does not run after its one-way mode was confirmed"
+                } else {
+                    "the daemon never asked to confirm the one-way mode"
+                }));
             }
             std::thread::sleep(Duration::from_millis(200));
         }

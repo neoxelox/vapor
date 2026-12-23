@@ -9,9 +9,7 @@
 //! cannot start a mirror on its own. A change of the mode or of a root
 //! is a new mirror and asks again.
 
-use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use vapor_shared::{SyncMode, constants};
@@ -23,16 +21,18 @@ use crate::state_db::{
 pub const DECISION_KIND: &str = constants::decision::KIND_ONE_WAY_MODE;
 pub const OPTION_ENABLE: &str = constants::decision::OPTION_ENABLE;
 
-/// What an acknowledgement is for: the mode and the two roots, one on
-/// each line. The state entry holds it; a profile whose scope gives
+/// What an acknowledgement is for: the mode, the local root, the
+/// provider, and the cloud root, one on each line. One path can name a
+/// folder in two clouds. The state entry holds it; a profile whose scope gives
 /// another value was not acknowledged. Two mirrors never have one value:
 /// a line break in a path would let the parts of one read as the parts
 /// of another, so it is escaped.
-pub fn fingerprint(mode: SyncMode, local_root: &Path, cloud_root: &str) -> String {
+pub fn fingerprint(mode: SyncMode, local_root: &Path, provider: &str, cloud_root: &str) -> String {
     format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         mode.as_config_value(),
         on_one_line(local_root.as_os_str().as_encoded_bytes()),
+        on_one_line(provider.as_bytes()),
         on_one_line(cloud_root.as_bytes())
     )
 }
@@ -63,12 +63,33 @@ pub fn acknowledged(
     state_db: &DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
 ) -> Result<bool, StateDbError> {
-    let wanted = fingerprint(mode, local_root, cloud_root);
+    let wanted = fingerprint(mode, local_root, provider, cloud_root);
     Ok(state_db
         .state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?
         .is_some_and(|entry| entry.value == wanted))
+}
+
+/// The text of the question about this mirror: of the one that waits, or
+/// of the one that [`ask`] would open now.
+pub fn question_now(
+    state_db: &DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    provider: &str,
+    cloud_root: &str,
+) -> Result<String, StateDbError> {
+    let mirror = fingerprint(mode, local_root, provider, cloud_root);
+    if let Some(waits) = waiting_question(state_db, &mirror)? {
+        return Ok(waits.question);
+    }
+    Ok(if source_is_empty(state_db, &mirror)? {
+        question_about_an_empty_source(mode, local_root, cloud_root)
+    } else {
+        question(mode, local_root, cloud_root)
+    })
 }
 
 /// The question about this mirror that waits: for the user, or for the
@@ -93,11 +114,14 @@ pub fn confirmed(
     state_db: &DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
 ) -> Result<bool, StateDbError> {
-    let wanted = fingerprint(mode, local_root, cloud_root);
-    Ok(acknowledged(state_db, mode, local_root, cloud_root)?
-        || waiting_question(state_db, &wanted)?.is_some_and(|asked| !asked.is_open()))
+    let wanted = fingerprint(mode, local_root, provider, cloud_root);
+    Ok(
+        acknowledged(state_db, mode, local_root, provider, cloud_root)?
+            || waiting_question(state_db, &wanted)?.is_some_and(|asked| !asked.is_open()),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,12 +141,13 @@ pub fn ask(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
     now: SystemTime,
 ) -> Result<Option<Asked>, StateDbError> {
-    let wanted = fingerprint(mode, local_root, cloud_root);
+    let wanted = fingerprint(mode, local_root, provider, cloud_root);
     state_db.in_one_write(|state_db| {
-        if acknowledged(state_db, mode, local_root, cloud_root)? {
+        if acknowledged(state_db, mode, local_root, provider, cloud_root)? {
             return Ok(None);
         }
         if let Some(question) = waiting_question(state_db, &wanted)? {
@@ -131,15 +156,17 @@ pub fn ask(
                 opened: false,
             }));
         }
+        let question = question_now(state_db, mode, local_root, provider, cloud_root)?;
         let id = state_db.create_decision(
             DECISION_KIND,
             DecisionScope::Profile,
             Some(local_root),
-            &question(mode, local_root, cloud_root),
+            &question,
             &options(mode),
             &serde_json::json!({
                 "mode": mode.as_config_value(),
                 "localRoot": local_root.display().to_string(),
+                "provider": provider,
                 "cloudRoot": cloud_root,
                 "fingerprint": wanted,
             }),
@@ -155,24 +182,69 @@ pub fn ask(
     })
 }
 
-/// Records the acknowledgement. The daemon calls it when the decision
-/// is answered `enable`; a setup surface that asked the question
-/// itself (`vapor profiles add` on a terminal) calls it before the
-/// daemon ever composes the profile.
+/// Ends the acknowledgement of `mirror` (its [`fingerprint`]), which just
+/// adopted an empty folder to copy from. It belongs in the write of that
+/// adoption: whatever happened to the folder before, and whoever said yes
+/// when, a mirror never starts from an empty folder unasked, and a write
+/// that does not land leaves the folder to the next look.
+pub fn end_for_an_empty_source(
+    state_db: &mut DurableStateDb,
+    mirror: &str,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    state_db.set_state(constants::state::ONE_WAY_SOURCE_EMPTY_KEY, mirror, now)?;
+    end_acknowledgement(state_db, now).map(|_| ())
+}
+
+/// Whether this mirror adopted an empty folder to copy from, and the user
+/// did not confirm it since.
+fn source_is_empty(state_db: &DurableStateDb, fingerprint: &str) -> Result<bool, StateDbError> {
+    Ok(state_db
+        .state(constants::state::ONE_WAY_SOURCE_EMPTY_KEY)?
+        .is_some_and(|entry| entry.value == fingerprint))
+}
+
+/// Records the acknowledgement of a user who read [`question`] before the
+/// profile was written (`vapor profiles add` on a terminal). The daemon
+/// can compose the profile before this write, and find the folder that
+/// the mirror copies from empty. The user did not read that, so nothing
+/// is recorded then, and the question of the daemon stays. Returns
+/// whether the yes counts.
+pub fn acknowledge_from_a_setup(
+    state_db: &mut DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    provider: &str,
+    cloud_root: &str,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let mirror = fingerprint(mode, local_root, provider, cloud_root);
+    state_db.in_one_write(|state_db| {
+        if source_is_empty(state_db, &mirror)? {
+            return Ok(false);
+        }
+        acknowledge(state_db, mode, local_root, provider, cloud_root, now)?;
+        Ok(true)
+    })
+}
+
+/// Records the acknowledgement: the user answered the open question with
+/// `enable`.
 pub fn acknowledge(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
-    state_db
-        .set_state(
-            constants::state::ONE_WAY_ACKNOWLEDGED_KEY,
-            &fingerprint(mode, local_root, cloud_root),
-            now,
-        )
-        .map(|_| ())
+    let mirror = fingerprint(mode, local_root, provider, cloud_root);
+    state_db.in_one_write(|state_db| {
+        state_db.delete_state(constants::state::ONE_WAY_SOURCE_EMPTY_KEY)?;
+        state_db
+            .set_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY, &mirror, now)
+            .map(|_| ())
+    })
 }
 
 /// Ends the acknowledgement. Every write that adopts another folder as
@@ -199,47 +271,17 @@ pub fn end_acknowledgement_of_another_mirror(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
-    if !acknowledged(state_db, mode, local_root, cloud_root)? {
+    if !acknowledged(state_db, mode, local_root, provider, cloud_root)? {
         state_db.delete_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?;
     }
-    let wanted = fingerprint(mode, local_root, cloud_root);
+    let wanted = fingerprint(mode, local_root, provider, cloud_root);
     state_db
         .withdraw_questions_with_another(DECISION_KIND, "fingerprint", &wanted, now)
         .map(|_| ())
-}
-
-/// The mirrors of one profile whose first contact found no folder to copy
-/// from ([`note_missing_source`]), each by its [`fingerprint`]. The daemon
-/// keeps it for as long as it runs, and each runtime of the profile shares
-/// it: a write that fails, and a runtime that ends with it, lose neither
-/// the fact nor the end of an old confirmation.
-#[derive(Clone, Debug, Default)]
-pub struct MissingSources(Arc<Mutex<BTreeSet<String>>>);
-
-impl MissingSources {
-    pub fn note(&self, mirror: String) {
-        self.locked().insert(mirror);
-    }
-
-    pub fn holds(&self, mirror: &str) -> bool {
-        self.locked().contains(mirror)
-    }
-
-    pub fn all(&self) -> Vec<String> {
-        self.locked().iter().cloned().collect()
-    }
-
-    /// The confirmation of this mirror ended, and that is saved.
-    pub fn forget(&self, mirror: &str) {
-        self.locked().remove(mirror);
-    }
-
-    fn locked(&self) -> MutexGuard<'_, BTreeSet<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 }
 
 /// Records that the first contact of this mirror found no folder at the
@@ -251,37 +293,36 @@ pub fn note_missing_source(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
     now: SystemTime,
 ) -> Result<usize, StateDbError> {
-    let mirror = fingerprint(mode, local_root, cloud_root);
+    let mirror = fingerprint(mode, local_root, provider, cloud_root);
     state_db.in_one_write(|state_db| {
         state_db.set_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY, &mirror, now)?;
         end_acknowledgement(state_db, now)
     })
 }
 
-/// Drops the record of a missing source that is for another mirror than
-/// this one, or for any while the mode is `two-way`. A yes for that
-/// mirror goes in the same write: with the record gone, a return to the
-/// mirror would run on it. `not_recorded`: the daemon knows of such a
-/// source, and the record may not have landed.
-pub fn leave_the_missing_source_of_another_mirror(
+/// The profile is this mirror now, or `two-way`, and no other mirror any
+/// more. The record of a missing source goes, and in the same write each
+/// yes for another mirror: this mode can adopt an empty folder, or make
+/// one, that a return to the other mirror would copy from, and with the
+/// folder adopted no look at it comes any more.
+pub fn leave_the_other_mirrors(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
-    not_recorded: bool,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
     state_db.in_one_write(|state_db| {
-        if !state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)? && !not_recorded {
-            return Ok(());
-        }
+        state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)?;
         if mode == SyncMode::TwoWay {
             return end_acknowledgement(state_db, now).map(|_| ());
         }
-        end_acknowledgement_of_another_mirror(state_db, mode, local_root, cloud_root, now)
+        end_acknowledgement_of_another_mirror(state_db, mode, local_root, provider, cloud_root, now)
     })
 }
 
@@ -291,9 +332,10 @@ pub fn source_was_missing(
     state_db: &DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
+    provider: &str,
     cloud_root: &str,
 ) -> Result<bool, StateDbError> {
-    let mirror = fingerprint(mode, local_root, cloud_root);
+    let mirror = fingerprint(mode, local_root, provider, cloud_root);
     Ok(state_db
         .state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)?
         .is_some_and(|entry| entry.value == mirror))
@@ -337,6 +379,29 @@ pub fn question(mode: SyncMode, local_root: &Path, cloud_root: &str) -> String {
     }
 }
 
+/// [`question`] for a mirror that adopted an empty folder to copy from: it
+/// says first what that does to the other side. The user can put files
+/// into the folder before the answer, so the text is true then too.
+pub fn question_about_an_empty_source(
+    mode: SyncMode,
+    local_root: &Path,
+    cloud_root: &str,
+) -> String {
+    let local = local_root.display().to_string();
+    let (source, side) = match mode {
+        SyncMode::PushOnly => (local.as_str(), "in the cloud folder"),
+        SyncMode::PullOnly => (cloud_root, "in the folder on this device"),
+        SyncMode::TwoWay => return String::new(),
+    };
+    format!(
+        "The folder {source} was empty when Vapor first looked into it. While it is empty, the \
+         mirror removes every file {side}. If your files are on a disk that is not connected, or \
+         in another folder, do not confirm: connect the disk, or give the profile the right \
+         folder. {}",
+        question(mode, local_root, cloud_root)
+    )
+}
+
 pub fn options(mode: SyncMode) -> [DecisionOption; 1] {
     [DecisionOption {
         key: OPTION_ENABLE.to_string(),
@@ -365,12 +430,13 @@ mod tests {
 
     #[test]
     fn two_mirrors_never_have_one_fingerprint() {
-        let of =
-            |local: &str, cloud: &str| fingerprint(SyncMode::PushOnly, Path::new(local), cloud);
+        let of = |local: &str, cloud: &str| {
+            fingerprint(SyncMode::PushOnly, Path::new(local), "filesystem", cloud)
+        };
         // The text that the state of a confirmed profile holds.
         assert_eq!(
             of("/Users/sam/My Photos", "/Vapor/Photos"),
-            "push-only\n/Users/sam/My Photos\n/Vapor/Photos"
+            "push-only\n/Users/sam/My Photos\nfilesystem\n/Vapor/Photos"
         );
         // A line break moves a part of one path into the other one, and
         // an escaped line break is not the two characters that show it.
@@ -382,9 +448,49 @@ mod tests {
             of("/a", "/b\\n/c"),
         ];
         for (index, mirror) in mirrors.iter().enumerate() {
-            assert_eq!(mirror.lines().count(), 3, "{mirror:?}");
+            assert_eq!(mirror.lines().count(), 4, "{mirror:?}");
             assert!(!mirrors[..index].contains(mirror), "{mirror:?}");
         }
+    }
+
+    /// `/Vapor` can be a folder on a disk and one in an account. A yes for
+    /// the one is none for the other, also before the profile adopted a
+    /// folder in either.
+    #[test]
+    fn a_yes_is_for_one_provider() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let mut state_db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
+        let (mode, local) = (SyncMode::PullOnly, Path::new("/home"));
+        acknowledge(&mut state_db, mode, local, "filesystem", "/Vapor", at(1)).expect("yes");
+        let says_yes =
+            |provider| acknowledged(&state_db, mode, local, provider, "/Vapor").expect("read");
+        assert!(says_yes("filesystem"));
+        assert!(!says_yes("gdrive"));
+        let asked = ask(&mut state_db, mode, local, "gdrive", "/Vapor", at(2))
+            .expect("ask")
+            .expect("a question");
+        assert_eq!(asked.question.evidence["provider"], "gdrive");
+    }
+
+    /// The user reads the plain question of a setup, and the daemon finds
+    /// the folder empty before the yes is written.
+    #[test]
+    fn a_yes_of_a_setup_does_not_count_for_a_source_that_was_found_empty() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let (mode, local) = (SyncMode::PushOnly, Path::new("/home"));
+        let says_yes = |state_db: &mut DurableStateDb| {
+            acknowledge_from_a_setup(state_db, mode, local, "filesystem", "/Vapor", at(2))
+                .expect("write")
+                && acknowledged(state_db, mode, local, "filesystem", "/Vapor").expect("read")
+        };
+        assert!(says_yes(&mut state_db));
+        let mirror = fingerprint(mode, local, "filesystem", "/Vapor");
+        end_for_an_empty_source(&mut state_db, &mirror, at(3)).expect("empty");
+        assert!(!says_yes(&mut state_db));
+        let asked = ask(&mut state_db, mode, local, "filesystem", "/Vapor", at(4))
+            .expect("ask")
+            .expect("a question");
+        assert!(asked.question.question.contains("was empty"));
     }
 
     /// Two folders whose names are no text show as one text.
@@ -396,6 +502,7 @@ mod tests {
             fingerprint(
                 SyncMode::PushOnly,
                 Path::new(std::ffi::OsStr::from_bytes(name)),
+                "filesystem",
                 "/cloud",
             )
         };
@@ -408,24 +515,48 @@ mod tests {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let local = Path::new("/home/sam/Photos");
         let cloud = "/Photos";
-        assert!(!acknowledged(&state_db, SyncMode::PullOnly, local, cloud).expect("read"));
+        assert!(
+            !acknowledged(&state_db, SyncMode::PullOnly, local, "filesystem", cloud).expect("read")
+        );
 
-        acknowledge(&mut state_db, SyncMode::PullOnly, local, cloud, at(1)).expect("ack");
-        assert!(acknowledged(&state_db, SyncMode::PullOnly, local, cloud).expect("read"));
+        acknowledge(
+            &mut state_db,
+            SyncMode::PullOnly,
+            local,
+            "filesystem",
+            cloud,
+            at(1),
+        )
+        .expect("ack");
+        assert!(
+            acknowledged(&state_db, SyncMode::PullOnly, local, "filesystem", cloud).expect("read")
+        );
 
         // The other mirror, another local folder, another cloud folder:
         // each is a new mirror that was not acknowledged.
-        assert!(!acknowledged(&state_db, SyncMode::PushOnly, local, cloud).expect("read"));
+        assert!(
+            !acknowledged(&state_db, SyncMode::PushOnly, local, "filesystem", cloud).expect("read")
+        );
         assert!(
             !acknowledged(
                 &state_db,
                 SyncMode::PullOnly,
                 Path::new("/home/sam/Other"),
+                "filesystem",
                 cloud
             )
             .expect("read")
         );
-        assert!(!acknowledged(&state_db, SyncMode::PullOnly, local, "/Archive").expect("read"));
+        assert!(
+            !acknowledged(
+                &state_db,
+                SyncMode::PullOnly,
+                local,
+                "filesystem",
+                "/Archive"
+            )
+            .expect("read")
+        );
     }
 
     #[test]
@@ -435,7 +566,15 @@ mod tests {
         let local = Path::new("/home/sam/Photos");
         let mirror = (SyncMode::PullOnly, local, "/Photos");
         let ask_at = |state_db: &mut DurableStateDb, seconds| {
-            ask(state_db, mirror.0, mirror.1, mirror.2, at(seconds)).expect("ask")
+            ask(
+                state_db,
+                mirror.0,
+                mirror.1,
+                "filesystem",
+                mirror.2,
+                at(seconds),
+            )
+            .expect("ask")
         };
         drop(DurableStateDb::open(&database).expect("make"));
 
@@ -465,14 +604,22 @@ mod tests {
         assert_eq!(state_db.decisions(true).expect("all").len(), 1);
 
         // Another mode is another question.
-        let other = ask(&mut state_db, SyncMode::PushOnly, local, "/Photos", at(3))
-            .expect("ask")
-            .expect("not acknowledged");
+        let other = ask(
+            &mut state_db,
+            SyncMode::PushOnly,
+            local,
+            "filesystem",
+            "/Photos",
+            at(3),
+        )
+        .expect("ask")
+        .expect("not acknowledged");
         assert!(other.opened && other.question.id != asked[0].question.id);
 
         // An answer that waits for the daemon is an answer.
-        let confirmed =
-            |state_db: &DurableStateDb| confirmed(state_db, mirror.0, mirror.1, mirror.2);
+        let confirmed = |state_db: &DurableStateDb| {
+            confirmed(state_db, mirror.0, mirror.1, "filesystem", mirror.2)
+        };
         assert!(!confirmed(&state_db).expect("read"));
         state_db
             .answer_question(&asked[0].question, OPTION_ENABLE, None, at(4))
@@ -483,10 +630,26 @@ mod tests {
             (asked[0].question.id, false)
         );
         assert!(confirmed(&state_db).expect("read"));
-        assert!(!acknowledged(&state_db, SyncMode::PullOnly, local, "/Photos").expect("read"));
+        assert!(
+            !acknowledged(
+                &state_db,
+                SyncMode::PullOnly,
+                local,
+                "filesystem",
+                "/Photos"
+            )
+            .expect("read")
+        );
 
-        acknowledge(&mut state_db, SyncMode::PullOnly, local, "/Photos", at(6))
-            .expect("acknowledge");
+        acknowledge(
+            &mut state_db,
+            SyncMode::PullOnly,
+            local,
+            "filesystem",
+            "/Photos",
+            at(6),
+        )
+        .expect("acknowledge");
         assert_eq!(ask_at(&mut state_db, 7), None);
     }
 

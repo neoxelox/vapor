@@ -211,9 +211,10 @@ and does not empty the trash of a cloud folder. The rules:
   overwritten and content that exists only there is removed. The
   acknowledgement is recorded in the profile's state DB
   (`one_way.acknowledged`) for that profile, that mode, and that pair of
-  roots; a change of any of the three asks again, and so does a
-  return to the mirror after the profile ran `two-way`: both sides
-  changed since, and the old answer does not cover that. The question
+  roots; a change of any of the three asks again. A return to a mirror
+  asks again too, after each change between the three modes: the other
+  mode changed the two sides, or adopted a folder that this mirror never
+  looked into, and the old answer does not cover that. The question
   about the pair before is withdrawn then, also when it names another
   local folder. `vapor
   decisions` and the app show the same question, so a hand-edited
@@ -221,13 +222,16 @@ and does not empty the trash of a cloud folder. The rules:
   --mode` shows the warning on a terminal and records a yes for the
   path as the daemon holds it; a daemon that composed the profile
   before the record landed withdraws its question when it finds the
-  record. With no person at a terminal (`--json`, `--stdin`, or a
+  record. When that daemon found the source empty first, the command
+  records nothing, and the question stays. With no person at a terminal (`--json`, `--stdin`, or a
   script) the command asks nothing: it opens the question as `vapor
   init` does, and with `--json` it gives the question in its report,
   so that a surface can show it at once. `vapor init` asks after the
   start, when the profile is written. It opens the decision, or finds the one that the
   daemon opened: the look and the write are one transaction, so there
-  is one question whoever asks first. A yes on the terminal answers it
+  is one question whoever asks first. The terminal shows the text of that
+  question, and shows it again when the text changed before the answer. A
+  yes on the terminal answers it
   as `vapor decisions resolve --mark` does, and the daemon applies the
   answer. With `--json` the question goes out in the report. A `vapor resume` does not lift the hold.
 - **A folder that Vapor makes is no source of truth.** Vapor never
@@ -261,8 +265,22 @@ and does not empty the trash of a cloud folder. The rules:
   profiles of the moment, also for a profile that runs, so the folder
   is made when the mirror goes. The setup gives `folder-missing` for
   such a folder and names the mirror. A cloud folder that two
-  profiles of one device share has no such check yet
-  (`docs/tasks/core.md`).
+  profiles of one device share has no such check: the next rule covers
+  it.
+- **An empty source asks one more time.** When a mirror adopts the
+  folder that it copies from at its first contact, and that folder holds
+  no file of the user, a confirmation from before ends in the write that
+  records the adoption. The question says that the folder was empty and
+  that the mirror removes every file on the other side while it is. The
+  marker of Vapor, its `.vapor` folder, and its temporary files are no
+  files of the user. Neither is what a system writes into a folder by
+  itself (`OS_FOLDER_FILES`) or keeps at the top of a volume
+  (`OS_VOLUME_RULES`), which a new, empty disk has, nor the `._` file that
+  macOS writes next to one of these on FAT and exFAT. A folder whose files
+  come or change during the look asks too, or is looked at again. It does not matter
+  who made the folder or when the yes came. A folder that another profile
+  already began to fill is not empty, and neither is another folder with
+  files that took the place while the daemon was stopped.
 - **The other side is made.** In `two-way` and `push-only`, a cloud
   folder path that names no folder is made and filled from the device,
   and in `two-way` and `pull-only` so is the device folder, which the

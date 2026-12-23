@@ -352,6 +352,22 @@ trash.
 |---|---|
 | D63 | Vapor never makes the folder that a mirror copies from: the device folder of a `push-only` profile, the cloud folder of a `pull-only` one. D63 completes D9, D17, and D19: it holds for both mirrors, and for the first contact too. The profile waits and asks `root-missing`, with no `recreate`, and nothing is removed on the other side. A first contact that finds no folder ends the confirmation of the mirror, and the profile asks for it again when a folder is there, because nobody can tell that folder from another disk or from an empty one. The setup names the missing folder before Start, in the app and in the CLI. No profile makes a local folder that the enabled `push-only` profile of the same device copies from (owner, 2026-12-23; the confirmation and the shared folder: coordinator, 2026-12-23). D63 narrows D62: a new folder is made at the start, but not that one. |
 
+### An empty source, 2026-12-23
+
+D63 stops Vapor from making the folder that a mirror copies from. The
+reviews of that change found other ways to an empty folder at the first
+contact, with a yes from before: another profile that makes the folder,
+a swap while the daemon is stopped, a path in another spelling, a state
+database that takes no write. A guard for each of them left a new one
+each time. The owner decided the rule for all of them, by the card:
+"Vapor stops and asks one more time: 'This folder is empty. The mirror
+removes every file in the cloud. Continue?' Also for pull-only, with the
+cloud folder. Only at the first start of the profile with that folder."
+
+| # | Decision |
+|---|---|
+| D66 | A mirror whose source is empty at its first contact with that folder asks one more time, whatever the user confirmed before. The question says that the folder is empty and that the mirror removes every file on the other side. It holds for the device folder of a `push-only` profile and for the cloud folder of a `pull-only` one (owner, 2026-12-23). A folder that holds only what Vapor or the system puts there (the marker, `.vapor`, `.DS_Store`) is empty. The confirmation of a mirror names the provider too, because one path can name a folder in two clouds. `vapor trash restore` puts no file into a missing folder that a `push-only` profile copies from, and says what helps (coordinator, 2026-12-23). |
+
 ### The rows of synced files, 2026-12-11
 
 A user who saves a file looks at the activity for its name, and no
@@ -956,6 +972,27 @@ Built 2026-12-13.
   `vapord` that is only on the `PATH` is never asked, because it can be
   of another build.
 
+D66 is built 2026-12-23.
+
+- The worker that adopts the folder looks into it, and the write that
+  records the adoption ends the confirmation. When that write does not
+  land, the folder is not adopted either, and the next look finds it
+  empty again. So no earlier event has to be remembered.
+- A folder that cannot be listed counts as empty on the device: the user
+  gets one question more. In the cloud the probe is tried again.
+- What the system puts there includes the folders that it keeps at the top
+  of a volume (`.fseventsd`, `System Volume Information`, `lost+found`): a
+  new, empty disk has them.
+- Every change of the mode ends a confirmation, also from one mirror to
+  the other one: the other mirror can adopt the empty folder without a
+  look, because it does not copy from it.
+- The record of a missing source (`one_way.source_missing`) stays. A
+  folder with other files that comes later is not empty, and D63 asks for
+  it.
+- Two cases stay as they are. Another profile can already have begun to
+  fill the folder, and a folder with other files can take the place of
+  the right one while the daemon is stopped. Neither is empty.
+
 D63 is built 2026-12-23.
 
 - One table (`offers_recreate`) says by side and mode whether Vapor
@@ -981,7 +1018,7 @@ D63 is built 2026-12-23.
   `vapor profiles check` judges a profile that exists the same way, so
   the Settings of the app refuse such a change too, and so does a
   change of the provider.
-- Two profiles can share a cloud folder too. There the check would need
+- Two profiles can share a cloud folder too (D66 covers it). There the check would need
   the folders of the other profiles in each of three ways, and two
   paths that are equal as text can be two accounts. It is left as an
   idea in the backlog of `docs/tasks/core.md`.

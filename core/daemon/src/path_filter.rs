@@ -884,7 +884,7 @@ fn is_internal_artifact(path: &Path) -> bool {
         .is_some_and(is_internal_name)
 }
 
-fn is_internal_name(name: &str) -> bool {
+pub(crate) fn is_internal_name(name: &str) -> bool {
     constants::filtering::INTERNAL_IGNORE_FILE_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
