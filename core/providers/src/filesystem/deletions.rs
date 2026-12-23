@@ -609,6 +609,11 @@ impl LeftFolder {
         Ok(Self { provider, root })
     }
 
+    /// The path of the folder, with its links resolved.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Puts back what waits there, as
     /// [`FilesystemProvider::sweep_comparing`] does at a start, and
     /// returns whether nothing of the profile waits there any more: an
