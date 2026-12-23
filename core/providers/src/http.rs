@@ -1237,36 +1237,40 @@ fn trusted_roots() -> rustls::RootCertStore {
     roots
 }
 
-/// A failure of `ureq` in words: its kind and the error under it. The
-/// message of `ureq` is left out: it can hold the address of the
-/// request or of a redirect, and a header that `ureq` refused, with the
-/// sign-in in it. Each reaches the error of an intent, the log, and the
-/// status of a profile.
+/// A failure of `ureq` in words: its kind and the error under it, where
+/// Vapor has words for that one. No text of a library is in them. The
+/// one of `ureq` can hold the address of the request or of a redirect,
+/// and a header that it refused, with the sign-in in it. The one of
+/// `rustls` can hold the names that the server put into its
+/// certificate. Each would reach the error of an intent, the log, and
+/// the status of a profile.
 fn in_words(error: &ureq::Error) -> String {
     match error {
         ureq::Error::Status(status, _) => format!("HTTP status {status}"),
         ureq::Error::Transport(transport) => {
             let mut words = transport.kind().to_string();
-            if let Some(source) = std::error::Error::source(transport) {
+            if let Some(cause) = std::error::Error::source(transport).and_then(cause_in_words) {
                 words.push_str(": ");
-                words.push_str(&source_in_words(source));
+                words.push_str(&cause);
             }
             words
         }
     }
 }
 
-/// The error under a failure of `ureq`, an error of input or output in
-/// the words of [`io_in_words`].
-fn source_in_words(source: &(dyn std::error::Error + 'static)) -> String {
-    match source.downcast_ref::<std::io::Error>() {
-        Some(io) => io_in_words(io),
-        None => source.to_string(),
+/// The error under a failure of `ureq`: one of input or output, or of
+/// TLS. Any other one adds nothing that the kind does not say.
+fn cause_in_words(source: &(dyn std::error::Error + 'static)) -> Option<String> {
+    if let Some(io) = source.downcast_ref::<std::io::Error>() {
+        return Some(io_in_words(io));
     }
+    source
+        .downcast_ref::<rustls::Error>()
+        .map(|tls| tls_in_words(tls).to_string())
 }
 
 /// An error of input or output that came from `ureq`: the words of its
-/// code of the system, the TLS error in it, or only its kind. `ureq`
+/// code of the system, the ones of [`tls_in_words`], or only its kind. `ureq`
 /// writes the bytes of an answer into the text of some of them, such as
 /// a line of a header that did not end.
 fn io_in_words(io: &std::io::Error) -> String {
@@ -1277,8 +1281,41 @@ fn io_in_words(io: &std::io::Error) -> String {
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())
     {
-        Some(tls) => tls.to_string(),
+        Some(tls) => tls_in_words(tls).to_string(),
         None => io.kind().to_string(),
+    }
+}
+
+/// What went wrong with TLS, by its kind.
+fn tls_in_words(error: &rustls::Error) -> &'static str {
+    use rustls::CertificateError as Certificate;
+    match error {
+        rustls::Error::InvalidCertificate(certificate) => match certificate {
+            Certificate::NotValidForName | Certificate::NotValidForNameContext { .. } => {
+                "the certificate of the server is for another name"
+            }
+            Certificate::Expired | Certificate::ExpiredContext { .. } => {
+                "the certificate of the server has expired, or the clock of this device is wrong"
+            }
+            Certificate::NotValidYet | Certificate::NotValidYetContext { .. } => {
+                "the certificate of the server is not valid yet, or the clock of this device is wrong"
+            }
+            Certificate::UnknownIssuer => {
+                "this device does not trust the issuer of the certificate of the server"
+            }
+            Certificate::Revoked => "the certificate of the server was revoked",
+            Certificate::UnsupportedSignatureAlgorithmContext { .. }
+            | Certificate::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+                "the certificate of the server has a signature that Vapor cannot check"
+            }
+            _ => "the certificate of the server is not valid",
+        },
+        rustls::Error::NoCertificatesPresented => "the server sent no certificate",
+        rustls::Error::PeerIncompatible(_) => {
+            "the server offers no version of TLS or no cipher that Vapor uses"
+        }
+        rustls::Error::AlertReceived(_) => "the server refused the TLS connection",
+        _ => "the TLS connection failed",
     }
 }
 
@@ -1410,10 +1447,11 @@ mod tests {
     use vapor_platform::FixedProxySettings;
 
     /// A test authority, and a certificate for `cloud.test` that it
-    /// signed, with its key. They protect nothing; the README next to
-    /// them says how they were made.
+    /// signed, with its key, and the same with an end in the past. They
+    /// protect nothing; the README next to them says how they were made.
     const AUTHORITY: &[u8] = include_bytes!("../tests/fixtures/tls/authority.test.der");
     const CLOUD: &[u8] = include_bytes!("../tests/fixtures/tls/cloud.test.der");
+    const EXPIRED: &[u8] = include_bytes!("../tests/fixtures/tls/expired.test.der");
     const CLOUD_KEY: &[u8] = include_bytes!("../tests/fixtures/tls/cloud.test.key.der");
 
     /// The text of a script. The fake runner does not read it; the
@@ -1539,7 +1577,7 @@ mod tests {
     }
 
     /// A proxy of this device that answers `CONNECT` itself and ends TLS
-    /// with the certificate for `cloud.test`, as a network that inspects
+    /// with a certificate for `cloud.test`, as a network that inspects
     /// TLS does, and answers each request with `ok`. Nothing leaves the
     /// device: a client asks the proxy for the tunnel by name, so the
     /// name `cloud.test` is never looked up.
@@ -1552,6 +1590,10 @@ mod tests {
 
     impl InspectingProxy {
         fn start() -> Self {
+            Self::with_certificate(CLOUD)
+        }
+
+        fn with_certificate(certificate: &[u8]) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let address = listener.local_addr().expect("address");
             let config = Arc::new(
@@ -1562,7 +1604,7 @@ mod tests {
                 .expect("versions")
                 .with_no_client_auth()
                 .with_single_cert(
-                    vec![CertificateDer::from(CLOUD.to_vec())],
+                    vec![CertificateDer::from(certificate.to_vec())],
                     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(CLOUD_KEY.to_vec())),
                 )
                 .expect("the certificate for cloud.test"),
@@ -1706,16 +1748,55 @@ mod tests {
         let refused = not_trusting
             .execute(get("https://cloud.test/drive/v3/about"))
             .expect_err("an authority the device does not trust");
-        assert!(
-            refused.message.contains("UnknownIssuer"),
-            "{}",
-            refused.message
+        assert_eq!(
+            refused.message,
+            "Connection Failed: this device does not trust the issuer of the certificate of the \
+             server"
         );
         assert!(!refused.lasting, "an administrator can add the authority");
         assert_eq!(
             proxy.tunnels(),
             vec!["CONNECT cloud.test:443 HTTP/1.1".to_string(); 2],
             "each request asked the proxy for a tunnel to the host"
+        );
+    }
+
+    /// The library names the hosts of the certificate and its two dates.
+    /// A server writes them, so no message holds them.
+    #[test]
+    fn a_certificate_that_is_refused_is_named_by_the_kind_of_its_fault() {
+        for (certificate, host_name, fault) in [
+            (
+                CLOUD,
+                "other.test",
+                "the certificate of the server is for another name",
+            ),
+            (
+                EXPIRED,
+                "cloud.test",
+                "the certificate of the server has expired, or the clock of this device is wrong",
+            ),
+        ] {
+            let proxy = InspectingProxy::with_certificate(certificate);
+            let inspected = proxy.route();
+            let transport = NativeHttpTransport::on(Host {
+                roots: Box::new(|| roots(true)),
+                ..host(move || Some(inspected.clone()))
+            });
+            let refused = transport
+                .execute(get(&format!("https://{host_name}/drive/v3/about")))
+                .expect_err("a certificate that is not valid here");
+            assert_eq!(refused.message, format!("Connection Failed: {fault}"));
+            assert_eq!(refused.class, "Connection Failed");
+        }
+        // A valid certificate whose algorithm the library does not have.
+        let not_checked = rustls::CertificateError::UnsupportedSignatureAlgorithmContext {
+            signature_algorithm_id: Vec::new(),
+            supported_algorithms: Vec::new(),
+        };
+        assert_eq!(
+            tls_in_words(&not_checked.into()),
+            "the certificate of the server has a signature that Vapor cannot check"
         );
     }
 
@@ -2679,19 +2760,7 @@ mod tests {
             .expect_err("a redirect that cannot be read");
         server.join().expect("server");
         assert!(refused.lasting, "{}", refused.message);
-        for part in [
-            "upload-host",
-            "the-file-id",
-            "upload_id",
-            "the-session",
-            "127.0.0.1",
-        ] {
-            assert!(
-                !refused.message.contains(part),
-                "{part} in {:?}",
-                refused.message
-            );
-        }
+        assert_eq!(refused.message, "Bad URL");
     }
 
     #[test]

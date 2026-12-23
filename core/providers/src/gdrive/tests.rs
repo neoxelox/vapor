@@ -7590,6 +7590,12 @@ fn a_refusal_names_its_reason_and_no_part_of_the_body() {
         br#"{"error":{"message":"Invalid value for the-folder-id","errors":[{"reason":"the-folder-id"}]}}"#,
     );
     assert_eq!(odd.message, "unexpected Drive response (400)");
+    let words = format!(
+        r#"{{"error":{{"errors":[{{"reason":"{}"}}]}}}}"#,
+        "a".repeat(65)
+    );
+    let long = refused(400, words.as_bytes());
+    assert_eq!(long.message, "unexpected Drive response (400)");
     let page = refused(403, b"<html>diary.txt the-folder-id</html>");
     assert_eq!(page.message, "Drive denied the operation (403)");
 }

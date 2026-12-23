@@ -38,7 +38,7 @@ mod trash_room;
 pub(crate) use deletions::records_of_each_kind as follow_up_records_of_each_kind;
 
 pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, purge_trash_of_stored};
-pub use deletions::put_back_in_a_left_folder;
+pub use deletions::LeftFolder;
 pub use feed::ManualFeedHandle;
 
 use std::fs;
