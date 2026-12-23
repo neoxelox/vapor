@@ -3799,15 +3799,26 @@ impl DurableStateDb {
     /// Closes every question about a path, and every answer to one that
     /// was given and not applied yet, as withdrawn: the history says
     /// that nothing of it was applied. For a folder that the profile no
-    /// longer syncs. Returns how many.
+    /// longer syncs. A `skip` of a name that the cloud folder held under
+    /// another spelling ends too: another cloud folder can hold both
+    /// names. Returns how many.
     pub fn withdraw_path_questions(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
         self.write_decisions(
             "UPDATE pending_decisions
              SET applied_at_ms = ?1,
                  choice = 'withdrawn',
                  resolved_at_ms = COALESCE(resolved_at_ms, ?1)
-             WHERE scope = ?2 AND applied_at_ms IS NULL",
-            params![system_time_to_millis(now)?, constants::decision::SCOPE_PATH],
+             WHERE scope = ?2
+               AND (applied_at_ms IS NULL
+                    OR (kind = ?3 AND choice = ?4
+                        AND json_extract(evidence_json, '$.' || ?5) IS NOT NULL))",
+            params![
+                system_time_to_millis(now)?,
+                constants::decision::SCOPE_PATH,
+                crate::unsyncable::DECISION_KIND,
+                crate::unsyncable::OPTION_SKIP,
+                crate::unsyncable::TAKEN_BY
+            ],
             now,
         )
     }
@@ -4835,26 +4846,28 @@ impl DurableStateDb {
 
     /// The paths of the decisions of `kind` whose evidence has a text at
     /// `key`, each with that text, the oldest first: the open ones, and
-    /// the ones that the user answered with `choice`.
+    /// the ones that the user answered with `choice`. The flag says
+    /// that a question has that answer.
     pub fn decision_paths_with(
         &self,
         kind: &str,
         key: &str,
         choice: &str,
-    ) -> Result<Vec<(PathBuf, String)>, StateDbError> {
+    ) -> Result<Vec<(PathBuf, String, bool)>, StateDbError> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT path_text, json_extract(evidence_json, '$.' || ?2) FROM pending_decisions
+            "SELECT path_text, json_extract(evidence_json, '$.' || ?2), choice IS NOT NULL
+             FROM pending_decisions
              WHERE kind = ?1 AND path_text IS NOT NULL AND (choice IS NULL OR choice = ?3)
                AND json_extract(evidence_json, '$.' || ?2) IS NOT NULL
              ORDER BY id",
         )?;
         let rows = statement.query_map(params![kind, key, choice], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
         })?;
         let mut found = Vec::new();
         for row in rows {
-            let (path, value) = row?;
-            found.push((path_from_text(path), value));
+            let (path, value, answered) = row?;
+            found.push((path_from_text(path), value, answered));
         }
         Ok(found)
     }

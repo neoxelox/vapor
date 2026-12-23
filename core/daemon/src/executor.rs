@@ -5493,11 +5493,20 @@ impl StagedExecutor {
         let hidden = env
             .path_filter
             .is_some_and(|filter| filter.should_ignore_kind(&stored, name != intent.path));
+        // A cloud folder that a disk is mounted in stays, whatever this
+        // device removes from it.
         let leaves_by_itself = !crate::name_collision::exactly_present(&stored)
             && (state_db
                 .queued_kinds_at(&stored)?
                 .contains(&PendingIntentKind::Delete)
-                || (!hidden && state_db.sync_index_has_unhidden_rows_at_or_under(&stored)?));
+                || (!hidden && state_db.sync_index_has_unhidden_rows_at_or_under(&stored)?))
+            && env
+                .volumes
+                .map(crate::volumes::VolumeBoundary::look)
+                .is_none_or(|volumes| {
+                    volumes.cloud_folder_holds_what_is_left_out(&stored)
+                        == vapor_providers::LeftOutUnder::Nothing
+                });
         if leaves_by_itself {
             crate::logging::debug(
                 "An upload waits: the cloud folder still holds another spelling of its name, which this device takes away",
@@ -20880,13 +20889,14 @@ mod tests {
     }
 
     /// Wraps the filesystem provider and refuses each upload to `asked`
-    /// or under it, as a cloud folder does that holds `stored` in its
-    /// place. The two names of a test can be any two names, so it runs
-    /// on every volume.
+    /// or under it while `taken` says so, as a cloud folder does that
+    /// holds `stored` in its place. The two names of a test can be any
+    /// two names, so it runs on every volume.
     struct NameIsTaken {
         inner: FilesystemProvider,
         asked: &'static str,
         stored: &'static str,
+        taken: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl vapor_providers::Provider for NameIsTaken {
@@ -20926,7 +20936,9 @@ mod tests {
             request: vapor_providers::UploadRequest,
         ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
             let asked = RemotePath::new(self.asked).expect("path");
-            if request.remote_path.is_at_or_under(&asked) {
+            if self.taken.load(std::sync::atomic::Ordering::SeqCst)
+                && request.remote_path.is_at_or_under(&asked)
+            {
                 return Err(ProviderError::name_taken(
                     vapor_providers::TakenName {
                         path: asked,
@@ -20972,6 +20984,7 @@ mod tests {
             Here,
             GoneHereWithItsRow,
             GoneHereWithARowThatARuleHid,
+            GoneHereAndADiskKeepsIt,
             ItsDeletionIsQueued,
         }
         for (other, waits) in [
@@ -20979,13 +20992,16 @@ mod tests {
             (TheOther::Here, false),
             (TheOther::GoneHereWithItsRow, true),
             (TheOther::GoneHereWithARowThatARuleHid, false),
+            (TheOther::GoneHereAndADiskKeepsIt, false),
             (TheOther::ItsDeletionIsQueued, true),
         ] {
+            let taken_there = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let mut fixture = Fixture::with_provider(|cloud_root| {
                 Box::new(NameIsTaken {
                     inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                     asked: "docs",
                     stored: "other",
+                    taken: taken_there.clone(),
                 })
             });
             let (docs, stored) = (
@@ -21001,7 +21017,9 @@ mod tests {
             match other {
                 TheOther::NeverHere => {}
                 TheOther::Here => std::fs::create_dir(&stored).expect("folder"),
-                TheOther::GoneHereWithItsRow | TheOther::GoneHereWithARowThatARuleHid => {
+                TheOther::GoneHereWithItsRow
+                | TheOther::GoneHereWithARowThatARuleHid
+                | TheOther::GoneHereAndADiskKeepsIt => {
                     fixture
                         .state_db
                         .set_sync_index(&row, "hash", 3, None, None, "op", timestamp_ms(0))
@@ -21011,6 +21029,12 @@ mod tests {
                             .state_db
                             .mark_sync_index_hidden(&row, timestamp_ms(0))
                             .expect("mark");
+                    }
+                    if other == TheOther::GoneHereAndADiskKeepsIt {
+                        fixture.volumes = Some(
+                            crate::volumes::VolumeBoundary::new(&fixture.local_root)
+                                .with_provider(Arc::new(DiskInTheCloudFolder("other"))),
+                        );
                     }
                 }
                 TheOther::ItsDeletionIsQueued => {
@@ -21058,6 +21082,30 @@ mod tests {
             };
             assert_eq!(taken, wanted, "{other:?}");
             assert!(!fixture.cloud_root.join("docs").exists(), "{other:?}");
+            if waits {
+                // The other name left the cloud folder: the files that
+                // waited go up, with nobody asked.
+                taken_there.store(false, std::sync::atomic::Ordering::SeqCst);
+                let later = fixture_now() + Duration::from_secs(10);
+                for _ in &files {
+                    let upload = fixture
+                        .state_db
+                        .lease_next_ready(later)
+                        .expect("lease")
+                        .expect("an upload that waited is due");
+                    fixture
+                        .executor
+                        .try_start(&mut fixture.app, upload, timestamp_ms(0));
+                    let report = fixture.run_to_quiescence_at(later, 8);
+                    assert_eq!((report.completed, report.names_taken), (1, Vec::new()));
+                }
+                for file in ["a.txt", "b.txt"] {
+                    assert!(
+                        fixture.cloud_root.join("docs").join(file).is_file(),
+                        "{other:?}: {file}"
+                    );
+                }
+            }
             assert_eq!(
                 fixture.state_db.failed_depth().expect("failed"),
                 0,
@@ -21077,6 +21125,7 @@ mod tests {
                     inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                     asked: "report.txt",
                     stored: "other.txt",
+                    taken: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 })
             });
             let path = fixture.local_root.join("report.txt");

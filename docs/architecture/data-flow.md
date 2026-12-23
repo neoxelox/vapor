@@ -1177,18 +1177,27 @@ from the refusal alone.
   waits, with no attempt spent and the reason in the status. The delay
   starts at 2 seconds and doubles up to 5 minutes, because each try
   reads the whole file. The wait ends with the other name, or when
-  nothing takes it away any more.
+  nothing takes it away any more. A cloud folder that a disk is mounted
+  in stays there, so nothing waits for it.
 - In every other case the upload ends, and a walk compares the name in
   the folder that holds it, with both listings and with the names that a
-  rule hides. New capitals from another device are a rename there. Rows
-  that the index has under the name here get one comparison like any
-  other. A name that is still taken then opens one `unsyncable-name`
-  question, and the walk leaves it out: no file under it is tried again.
+  rule hides. New capitals from another device are a rename there, where
+  the volume of this device folds case. A volume that keeps the two
+  apart has no such rename: a file that is new under the old name is
+  asked about. Rows that the index has under the name here get one
+  comparison like any other. A name that is still taken then opens one
+  `unsyncable-name` question, and the walk leaves it out: no file under
+  it is tried again.
 - The question closes, and the files go up, when one of the two names
   goes: a change on this device or in the changes feed that takes one of
   them away asks for the walk of the name, also when a rule hides it.
   After the answer `skip` nothing is asked, and the name still syncs
-  once it is free.
+  once it is free. The answer ends when the profile adopts another cloud
+  folder, which can hold both names.
+- A `pull-only` profile sends nothing, so it asks nothing here. A
+  question or a `skip` from another mode holds nothing back: the mirror
+  removes the name on this device, as each other name that the cloud
+  folder does not hold.
 
 **Special files (FIFOs, sockets, device nodes) are inert.** The
 filesystem provider skips them in the cloud folder: its listing, its

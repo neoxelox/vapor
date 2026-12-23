@@ -30,7 +30,7 @@ pub use vapor_shared::constants::decision::{KIND_UNSYNCABLE_NAME as DECISION_KIN
 
 /// The key of the evidence that holds the name in the cloud folder that
 /// takes the place of the name here.
-const TAKEN_BY: &str = "takenBy";
+pub const TAKEN_BY: &str = "takenBy";
 
 /// A name the walk could not carry, with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,19 +145,21 @@ impl UnsyncableName {
 
 /// The names here that the user was asked about because the cloud folder
 /// holds another spelling of them. Also the ones that the user chose to
-/// skip: that ends the asking, and the name syncs once it is free.
+/// skip: that ends the asking, and the name syncs once it is free. Such
+/// a name can have synced since, so what the index knows under it is
+/// compared first, each time.
 pub fn taken_names(
     state_db: &DurableStateDb,
 ) -> Result<BTreeMap<PathBuf, TakenHere>, StateDbError> {
     Ok(state_db
         .decision_paths_with(DECISION_KIND, TAKEN_BY, OPTION_SKIP)?
         .into_iter()
-        .map(|(path, stored)| {
+        .map(|(path, stored, answered)| {
             (
                 path,
                 TakenHere {
                     stored,
-                    compared: true,
+                    compared: !answered,
                 },
             )
         })
@@ -236,6 +238,58 @@ mod tests {
             }
             assert_eq!(taken.evidence()["takenBy"], stored);
         }
+    }
+
+    /// A name that the user skipped can have synced since, so a walk
+    /// compares its rows first. The answer is about one cloud folder:
+    /// another one can hold both names.
+    #[test]
+    fn a_skip_of_a_taken_name_lasts_as_long_as_its_cloud_folder() {
+        let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        let temp = tempfile::TempDir::new().expect("temp");
+        let mut db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
+        let root = Path::new("/home/sam/Sync");
+        let (taken, backslash) = (root.join("photos"), root.join("a\\b.txt"));
+        let mut ask = |name: UnsyncableName| {
+            db.create_decision(
+                DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&name.shown_path),
+                &question(&name),
+                &options(),
+                &name.evidence(),
+                at(0),
+            )
+            .expect("question")
+        };
+        let ids = [
+            ask(UnsyncableName::taken(&taken, "Photos")),
+            ask(UnsyncableName::backslash(&backslash)),
+        ];
+        let compared = |db: &DurableStateDb| -> Vec<(PathBuf, bool)> {
+            taken_names(db)
+                .expect("read")
+                .into_iter()
+                .map(|(path, here)| (path, here.compared))
+                .collect()
+        };
+        assert_eq!(compared(&db), vec![(taken.clone(), true)], "an open one");
+
+        for id in ids {
+            db.resolve_decision(id, OPTION_SKIP, at(1)).expect("skip");
+            db.mark_decision_applied(id, at(1)).expect("applied");
+        }
+        assert_eq!(compared(&db), vec![(taken.clone(), false)], "a skipped one");
+
+        db.withdraw_path_questions(at(2))
+            .expect("another cloud folder");
+        assert_eq!(compared(&db), vec![]);
+        let skipped = |path: &Path| {
+            db.decision_answered(DECISION_KIND, path, OPTION_SKIP)
+                .expect("read")
+        };
+        assert!(!skipped(&taken), "the user is asked again there");
+        assert!(skipped(&backslash), "no cloud folder can hold that name");
     }
 
     /// The change that frees a name is at one of the two names, or at a

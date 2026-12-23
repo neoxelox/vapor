@@ -1951,9 +1951,11 @@ impl ReconcileWalker {
     /// Judges the name `path`, which the cloud folder refused because it
     /// holds another spelling of it. While both names are there and
     /// neither goes by itself, the user is asked and the name takes no
-    /// part in the comparison: nothing under it can go up. A name that
-    /// an earlier step left out of `pairs` (a rename that waits, a
-    /// mounted disk) gets no verdict.
+    /// part in the comparison: nothing under it can go up. In `pull-only`
+    /// nothing goes up at all, so each name is free, and the comparison
+    /// removes what the cloud does not hold. A name that an earlier step
+    /// left out of `pairs` (a rename that waits, a mounted disk) gets no
+    /// verdict.
     fn judge_a_taken_name(
         &mut self,
         sync_mode: SyncMode,
@@ -1979,7 +1981,10 @@ impl ReconcileWalker {
                 && (**other == here.stored || crate::name_collision::fold(other) == folded)
         });
         let verdict = match (pairs.get(name), other) {
-            _ if hidden.contains(name) || !crate::name_collision::exactly_present(path) => {
+            _ if sync_mode == SyncMode::PullOnly
+                || hidden.contains(name)
+                || !crate::name_collision::exactly_present(path) =>
+            {
                 NameVerdict::Free
             }
             (
@@ -1992,16 +1997,24 @@ impl ReconcileWalker {
             (None, _) => return Ok(()),
             (Some(_), Some(other)) => {
                 let stored = directory.join(other);
+                // A cloud folder that a disk is mounted in never goes.
                 let goes = !hidden.contains(other)
                     && !crate::name_collision::exactly_present(&stored)
                     && (sync_mode == SyncMode::PushOnly
-                        || state_db.sync_index_has_unhidden_rows_at_or_under(&stored)?);
+                        || state_db.sync_index_has_unhidden_rows_at_or_under(&stored)?)
+                    && self.left_out_under_cloud_folder(&stored) == LeftOutUnder::Nothing;
                 if goes {
                     NameVerdict::Free
                 } else if !here.compared
                     && state_db.sync_index_has_unhidden_rows_at_or_under(path)?
                 {
                     NameVerdict::Compared
+                } else if !here.compared
+                    && !crate::root_identity::local_root_is_adopted(state_db, &self.scope_root)
+                {
+                    // The walk renames nothing in such a root, so the
+                    // two names can be one rename that is still to come.
+                    return Ok(());
                 } else {
                     self.unsyncable_names
                         .push(UnsyncableName::taken(path, other));
@@ -7000,6 +7013,34 @@ mod tests {
         let has_a_row: Change = |fixture| {
             seed_synced(fixture, "docs/a.txt", b"a", None);
         };
+        let a_disk_is_in_it: Change = |fixture| {
+            fixture.mount_disk_in_the_cloud("other/disk");
+        };
+        let was_here_and_a_disk_is_in_it: Change = |fixture| {
+            seed_synced_on_both_sides(fixture, "other/b.txt", b"b");
+            std::fs::remove_dir_all(fixture.local_root.join("other")).expect("removed here");
+            fixture.mount_disk_in_the_cloud("other/disk");
+        };
+        // Nobody looked at the marker file since a program wrote it.
+        let nothing_vouches_for_the_root: Change = |fixture| {
+            crate::root_identity::check_local_root(
+                &mut fixture.state_db,
+                &fixture.local_root,
+                SyncMode::TwoWay,
+                "testdev",
+                ts(0),
+            )
+            .expect("adopt");
+            let marker = fixture
+                .local_root
+                .join(vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME);
+            std::fs::File::options()
+                .write(true)
+                .open(marker)
+                .expect("marker")
+                .set_modified(ts(5_000))
+                .expect("another time");
+        };
         // The change, the mode, whether a comparison had its turn, the
         // verdict, and whether the walk went into the folder here.
         type Row = (
@@ -7010,7 +7051,7 @@ mod tests {
             Option<NameVerdict>,
             bool,
         );
-        let rows: [Row; 10] = [
+        let rows: [Row; 15] = [
             (
                 "new in the cloud",
                 nothing,
@@ -7091,6 +7132,46 @@ mod tests {
                 TAKEN,
                 false,
             ),
+            (
+                "a mirror cannot remove it",
+                a_disk_is_in_it,
+                SyncMode::PushOnly,
+                false,
+                TAKEN,
+                false,
+            ),
+            (
+                "removed here, and a disk keeps it",
+                was_here_and_a_disk_is_in_it,
+                SyncMode::TwoWay,
+                false,
+                TAKEN,
+                false,
+            ),
+            (
+                "a root in doubt",
+                nothing_vouches_for_the_root,
+                SyncMode::TwoWay,
+                false,
+                None,
+                true,
+            ),
+            (
+                "a mirror of the cloud",
+                nothing,
+                SyncMode::PullOnly,
+                true,
+                FREE,
+                false,
+            ),
+            (
+                "rows, a mirror of the cloud",
+                has_a_row,
+                SyncMode::PullOnly,
+                false,
+                FREE,
+                false,
+            ),
         ];
         for (case, change, mode, compared, verdict, entered) in rows {
             let mut fixture = Fixture::new();
@@ -7133,12 +7214,16 @@ mod tests {
                 .into_iter()
                 .collect();
             assert_eq!(walker.take_unsyncable_names(), asked, "{case}");
+            let queued = fixture.queued_kinds();
             assert_eq!(
-                fixture
-                    .queued_kinds()
-                    .contains(&(docs.join("new.txt"), PendingIntentKind::Upload)),
+                queued.contains(&(docs.join("new.txt"), PendingIntentKind::Upload)),
                 entered,
                 "{case}"
+            );
+            assert_eq!(
+                queued.contains(&(docs, PendingIntentKind::ApplyRemoteDelete)),
+                mode == SyncMode::PullOnly,
+                "{case}: the mirror of the cloud removes the folder"
             );
         }
     }

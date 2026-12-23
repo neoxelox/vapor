@@ -1459,9 +1459,9 @@ pub struct DaemonRuntime {
     /// folder goes without it, and the scan at start compares the folder
     /// that holds it.
     walks_with_holder_pass: std::collections::BTreeSet<PathBuf>,
-    /// The folder of the walk in memory, when a poll asked for its walk
-    /// after the walk listed it, and whether that walk starts with the
-    /// holder pass. The request joined the queue row of the walk, which
+    /// The folder of the walk in memory, when a poll, an event, or an
+    /// upload asked for its walk after the walk listed it, and whether
+    /// that walk starts with the holder pass. The request joined the queue row of the walk, which
     /// ends with it, so the folder is walked once more after it.
     walk_once_more: Option<(PathBuf, bool)>,
     /// A whole-scope reconcile was asked for while a whole-scope walk
@@ -2392,7 +2392,7 @@ impl DaemonRuntime {
                                     crate::safeguards::IntentSource::Fresh,
                                 )?;
                                 logging::info(
-                                    "The cloud named a folder again while its walk was under way; walking it once more",
+                                    "A folder was named again while its walk was under way; walking it once more",
                                     &[("folder", folder.display().to_string())],
                                 );
                             }
@@ -8100,6 +8100,15 @@ impl DaemonRuntime {
         if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
             self.walks_with_holder_pass.insert(folder.to_path_buf());
         }
+        // The walk under way takes the pass and the request with it when
+        // it ends, and it compared the name before either came.
+        if self
+            .reconcile_walker
+            .as_ref()
+            .is_some_and(|walk| walk.subtree_root() == folder)
+        {
+            self.walk_once_more = Some((folder.to_path_buf(), true));
+        }
     }
 
     /// Reports the files under a directory that just appeared, as the
@@ -8459,18 +8468,8 @@ impl DaemonRuntime {
                     compared: false,
                 });
             self.give_a_holder_pass(&name);
-            // With no holder pass left, the walk of the folder above
-            // compares the name.
-            let walked = if self.walks_with_holder_pass.contains(&name) {
-                name
-            } else {
-                match name.parent() {
-                    Some(holder) => holder.to_path_buf(),
-                    None => continue,
-                }
-            };
             self.state_db.enqueue_intents_coalesced(
-                &[(walked, PendingIntentKind::ReconcileSubtree, now)],
+                &[(name, PendingIntentKind::ReconcileSubtree, now)],
                 crate::safeguards::IntentSource::Fresh,
             )?;
         }
@@ -8501,7 +8500,7 @@ impl DaemonRuntime {
                 if let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(path))? {
                     self.withdraw_decision(open.id, now)?;
                     logging::info(
-                        "Closed a question about a name that the cloud folder held under another spelling: the name is free",
+                        "Closed a question about a name that the cloud folder held under another spelling: the name waits for no place there",
                         &[
                             ("path", path.display().to_string()),
                             ("decision_id", open.id.to_string()),
@@ -11008,12 +11007,7 @@ impl DaemonRuntime {
             )
             .with_merge_without_deletions(merge)
             .with_device_id(&self.device_id)
-            .with_tags(self.tags.clone())
-            .with_names_taken({
-                let mut names = crate::unsyncable::taken_names(&self.state_db)?;
-                names.extend(self.names_taken.clone());
-                names
-            });
+            .with_tags(self.tags.clone());
             if let Some(volumes) = &self.volumes {
                 walker = walker.with_volumes(volumes.clone());
             }
@@ -11028,9 +11022,17 @@ impl DaemonRuntime {
                         .state_db
                         .sync_index_has_unhidden_rows_under(&running_root)?,
                 };
-            if starts_above || self.walks_with_holder_pass.contains(&running_root) {
+            // Nor does a walk that starts inside a folder judge the name
+            // of the folder, when the cloud refused it as taken.
+            let mut names_taken = crate::unsyncable::taken_names(&self.state_db)?;
+            names_taken.extend(self.names_taken.clone());
+            if starts_above
+                || names_taken.contains_key(&running_root)
+                || self.walks_with_holder_pass.contains(&running_root)
+            {
                 walker = walker.with_holder_pass();
             }
+            walker = walker.with_names_taken(names_taken);
             if running_root == scope_root && !self.cloud_dirs_set_aside.is_empty() {
                 walker = walker.with_cloud_dirs_set_aside(self.cloud_dirs_set_aside.clone());
             }
@@ -24649,6 +24651,30 @@ mod tests {
         settle(&mut fixture);
         assert_eq!(name_questions(&fixture), asked);
         assert!(names_in(&fixture.cloud_root).contains(&"Photos".to_string()));
+    }
+
+    /// A walk of the folder is under way when the cloud folder refuses
+    /// the first file, and it goes on for longer than that. The walk
+    /// that judges the name runs after it all the same.
+    #[test]
+    fn a_long_walk_of_a_folder_does_not_hide_that_its_name_is_taken() {
+        let Some(mut fixture) = a_folder_whose_name_a_hidden_cloud_folder_holds() else {
+            return;
+        };
+        let photos = fixture.watch_root.join("photos");
+        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+            std::fs::create_dir(photos.join(format!("{number}"))).expect("folder");
+        }
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db_mut()
+            .enqueue_intent(&photos, PendingIntentKind::ReconcileSubtree, now)
+            .expect("a walk of the folder");
+        settle(&mut fixture);
+        let asked = name_questions(&fixture);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].path.as_deref(), Some(photos.as_path()));
     }
 
     #[test]
