@@ -569,64 +569,65 @@ impl FilesystemProvider {
     }
 }
 
-/// Puts back what a stopped deletion of the profile `profile_id` took
-/// out of the cloud folder `cloud_root` to compare, as
-/// [`FilesystemProvider::sweep_comparing`] does at a start: for a folder
-/// that no run of the profile syncs any more. It acts only in the folder
-/// whose marker holds `identity`, and it makes no folder at that path
-/// and no marker. Returns whether nothing of the profile waits there any
-/// more: an entry of a provider that still lives in this process stays.
-/// The error says why nobody knows that. It is permanent when another
-/// look of this process would come to the same.
-pub fn put_back_in_a_left_folder(
-    profile_id: &str,
-    cloud_root: &str,
-    identity: &str,
-) -> Result<bool, ProviderError> {
-    put_back_what_was_taken(
-        &FilesystemProvider::for_profile(profile_id),
-        cloud_root,
-        identity,
-    )
+/// A cloud folder that no run of a profile syncs any more, with what
+/// stopped deletions of the profile took out there to compare.
+pub struct LeftFolder {
+    provider: FilesystemProvider,
+    root: std::path::PathBuf,
 }
 
-fn put_back_what_was_taken(
-    provider: &FilesystemProvider,
-    cloud_root: &str,
-    identity: &str,
-) -> Result<bool, ProviderError> {
-    if !provider.comparing.install_is_stored() {
-        return Err(ProviderError::permanent(
-            "vapor.json holds no device id, which names the folder of this install there",
-        ));
+impl LeftFolder {
+    /// Takes the folder at `cloud_root` when its marker holds `identity`.
+    /// It makes no folder at that path and no marker. The error is
+    /// `NotFound` when no folder is there, or another one, and it is
+    /// permanent when another try of this process would come to the same.
+    pub fn take(profile_id: &str, cloud_root: &str, identity: &str) -> Result<Self, ProviderError> {
+        Self::take_by(
+            FilesystemProvider::for_profile(profile_id),
+            cloud_root,
+            identity,
+        )
     }
-    let found = crate::Provider::take_cloud_root(provider, cloud_root, Some(identity))?;
-    if found.as_deref() != Some(identity) {
-        return Err(ProviderError::cloud_root_unavailable(format!(
-            "the folder at {cloud_root} is not the cloud folder that the profile synced"
-        )));
-    }
-    empty_the_comparing_area(provider, &provider.canonical_root()?)
-}
 
-/// Sweeps the comparing area of `root`, which `provider` took, and says
-/// whether nothing is left in it. A disk that leaves meanwhile reads as
-/// an empty area, so the answer counts only while the root is there
-/// after the listing.
-fn empty_the_comparing_area(
-    provider: &FilesystemProvider,
-    root: &Path,
-) -> Result<bool, ProviderError> {
-    let is_empty = provider
-        .sweep_comparing(root)
-        .and_then(|()| provider.comparing.holds_no_entry(root));
-    if !provider.holds_the_root_it_took(root) {
-        return Err(ProviderError::cloud_root_unavailable(format!(
-            "the cloud folder at {} went away",
-            root.display()
-        )));
+    fn take_by(
+        provider: FilesystemProvider,
+        cloud_root: &str,
+        identity: &str,
+    ) -> Result<Self, ProviderError> {
+        if !provider.comparing.install_is_stored() {
+            return Err(ProviderError::permanent(
+                "vapor.json holds no device id, which names the folder of this install there",
+            ));
+        }
+        let found = crate::Provider::take_cloud_root(&provider, cloud_root, Some(identity))?;
+        if found.as_deref() != Some(identity) {
+            return Err(ProviderError::not_found(format!(
+                "the folder at {cloud_root} is not the cloud folder that the profile synced"
+            )));
+        }
+        let root = provider.canonical_root()?;
+        Ok(Self { provider, root })
     }
-    is_empty.map_err(|error| ProviderError::permanent(error.to_string()))
+
+    /// Puts back what waits there, as
+    /// [`FilesystemProvider::sweep_comparing`] does at a start, and
+    /// returns whether nothing of the profile waits there any more: an
+    /// entry of a provider that still lives in this process stays. A
+    /// disk that leaves meanwhile reads as an empty area, so the answer
+    /// counts only while the folder is there after the listing.
+    pub fn put_back(&self) -> Result<bool, ProviderError> {
+        let Self { provider, root } = self;
+        let is_empty = provider
+            .sweep_comparing(root)
+            .and_then(|()| provider.comparing.holds_no_entry(root));
+        if !provider.holds_the_root_it_took(root) {
+            return Err(ProviderError::cloud_root_unavailable(format!(
+                "the cloud folder at {} went away",
+                root.display()
+            )));
+        }
+        is_empty.map_err(|error| ProviderError::permanent(error.to_string()))
+    }
 }
 
 /// The one line for a record that did not note where its object went:
@@ -1184,6 +1185,7 @@ mod tests {
         for root_id in [Some("another-identity"), None] {
             let elsewhere = with_root(&record, "/another/cloud", root_id);
             let next = provider_on(&cloud.root);
+            crate::logging::seen::take_warnings();
             assert_eq!(
                 next.resume_follow_ups(vec![elsewhere.clone()]),
                 Vec::<String>::new()
@@ -1191,6 +1193,11 @@ mod tests {
             poll(&next);
             assert!(!cloud.root.join("a.txt").exists(), "{root_id:?}");
             assert_eq!(in_the_trash(&cloud), vec![b"two".to_vec()], "{root_id:?}");
+            let warned = crate::logging::seen::take_warnings();
+            assert!(
+                warned.len() == 1 && warned[0].contains(IN_ANOTHER_FOLDER),
+                "nothing proves that the object goes back: {warned:?}"
+            );
             assert_eq!(
                 next.take_follow_up_changes(),
                 vec![FollowUpChange::Finished(elsewhere)]
@@ -1698,10 +1705,10 @@ mod tests {
         let provider = |device_id_is_stored| {
             provider_on(&cloud.root).of_install("device-a", device_id_is_stored, "default")
         };
-        let look_with = |provider: &FilesystemProvider, identity: &str| {
-            put_back_what_was_taken(provider, &cloud.root.to_string_lossy(), identity)
+        let take_by = |provider, identity: &str| {
+            LeftFolder::take_by(provider, &cloud.root.to_string_lossy(), identity)
         };
-        let look = |identity: &str| look_with(&provider(true), identity);
+        let look = |identity: &str| take_by(provider(true), identity)?.put_back();
 
         assert!(
             !look(&cloud.identity).expect("a look"),
@@ -1709,13 +1716,16 @@ mod tests {
         );
         drop(ending);
         // An id of one run finds no entry of an earlier one.
-        let error = look_with(&provider(false), &cloud.identity).expect_err("no stored device id");
+        let error = take_by(provider(false), &cloud.identity)
+            .map(|_| ())
+            .expect_err("no stored device id");
         assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Permanent);
         let marker = cloud
             .root
             .join(vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME);
         let marked = fs::read(&marker).expect("marker");
-        look("another-folder").expect_err("not the folder of the profile");
+        let error = look("another-folder").expect_err("not the folder of the profile");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::NotFound);
         assert_eq!(fs::read(&marker).expect("marker"), marked);
         assert_eq!(in_the_comparing_area(&cloud), vec![b"a".to_vec()]);
 
@@ -1732,27 +1742,22 @@ mod tests {
         let before_it_left = provider(true);
         let away = cloud.root.with_extension("away");
         fs::rename(&cloud.root, &away).expect("away");
-        let error = look_with(&before_it_left, &cloud.identity).expect_err("no folder there");
+        let error = take_by(before_it_left, &cloud.identity)
+            .map(|_| ())
+            .expect_err("no folder there");
         assert_eq!(error.kind, vapor_shared::ProviderErrorKind::NotFound);
         assert!(!cloud.root.exists());
         fs::rename(&away, &cloud.root).expect("back");
 
         // It leaves after the look took it, and another disk can come to
         // its path: neither says that nothing waits.
-        let took_it = provider(true);
-        crate::Provider::take_cloud_root(
-            &took_it,
-            &cloud.root.to_string_lossy(),
-            Some(&cloud.identity),
-        )
-        .expect("taken");
-        let root = took_it.canonical_root().expect("root");
+        let took_it = take_by(provider(true), &cloud.identity).expect("taken");
         fs::rename(&cloud.root, &away).expect("away");
         for another_disk in [false, true] {
             if another_disk {
                 fs::create_dir(&cloud.root).expect("another disk");
             }
-            let error = empty_the_comparing_area(&took_it, &root).expect_err("it went away");
+            let error = took_it.put_back().expect_err("it went away");
             assert_eq!(
                 error.kind,
                 vapor_shared::ProviderErrorKind::CloudRootUnavailable

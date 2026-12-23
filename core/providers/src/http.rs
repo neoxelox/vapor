@@ -1304,6 +1304,10 @@ fn tls_in_words(error: &rustls::Error) -> &'static str {
                 "this device does not trust the issuer of the certificate of the server"
             }
             Certificate::Revoked => "the certificate of the server was revoked",
+            Certificate::UnsupportedSignatureAlgorithmContext { .. }
+            | Certificate::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+                "the certificate of the server has a signature that Vapor cannot check"
+            }
             _ => "the certificate of the server is not valid",
         },
         rustls::Error::NoCertificatesPresented => "the server sent no certificate",
@@ -1785,6 +1789,15 @@ mod tests {
             assert_eq!(refused.message, format!("Connection Failed: {fault}"));
             assert_eq!(refused.class, "Connection Failed");
         }
+        // A valid certificate whose algorithm the library does not have.
+        let not_checked = rustls::CertificateError::UnsupportedSignatureAlgorithmContext {
+            signature_algorithm_id: Vec::new(),
+            supported_algorithms: Vec::new(),
+        };
+        assert_eq!(
+            tls_in_words(&not_checked.into()),
+            "the certificate of the server has a signature that Vapor cannot check"
+        );
     }
 
     #[test]

@@ -16,13 +16,13 @@
 //! another disk at the same path gets nothing. It makes no folder there
 //! and no marker.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
+use vapor_providers::filesystem::LeftFolder;
 use vapor_providers::{Provider, ProviderError};
 use vapor_shared::{ProviderErrorKind, constants};
 
@@ -111,9 +111,7 @@ pub(crate) fn every_disk_folder(
             })
     });
     let left = notes(state_db)?.into_iter().map(|(_, folder)| folder);
-    // The new path of a moved folder comes first: its old path can be
-    // on a disk that hangs, and a look ends there.
-    Ok(moved.into_iter().chain(adopted).chain(left).collect())
+    Ok(adopted.into_iter().chain(moved).chain(left).collect())
 }
 
 /// What a look into one folder came to.
@@ -121,7 +119,8 @@ pub(crate) fn every_disk_folder(
 pub(crate) enum Look {
     /// Nothing of the profile waits there.
     Over,
-    /// No folder is at the path. A later look can find one.
+    /// No folder is at the path, or another one. A later look can find
+    /// the folder there.
     NoFolder(String),
     /// The folder is away, or something there is not over: a later look
     /// can end it.
@@ -129,80 +128,91 @@ pub(crate) enum Look {
     /// The disk does not answer, or it refuses to give the file back.
     /// The next look comes with the next start of the profile.
     NextStart(String),
-    /// Nobody looked: the look at a folder before this one did not end.
+    /// Nobody looked: no thread started for it.
     NotReached(String),
 }
 
-/// Puts back what stopped deletions of the profile took out in each of
-/// `folders`, one after the other on a thread of its own, and waits for
-/// each one for `wait` at the most. A disk that hangs keeps that thread,
-/// and the folders after it get no look.
-pub(crate) fn look_into(profile_id: &str, folders: &[DiskFolder], wait: Duration) -> Vec<Look> {
-    let profile_id = profile_id.to_string();
-    look_with(folders, wait, move |folder| {
-        vapor_providers::filesystem::put_back_in_a_left_folder(
-            &profile_id,
-            &folder.cloud_root,
-            &folder.identity,
-        )
-    })
+impl Look {
+    fn of(put_back: Result<bool, ProviderError>) -> Self {
+        match put_back {
+            Ok(true) => Self::Over,
+            Ok(false) => Self::Later("a deletion there is not over".to_string()),
+            Err(error) => match error.kind {
+                ProviderErrorKind::NotFound => Self::NoFolder(error.message),
+                ProviderErrorKind::Permanent => Self::NextStart(error.message),
+                _ => Self::Later(error.message),
+            },
+        }
+    }
 }
 
-fn look_with(
+/// Puts back what stopped deletions of the profile took out in each of
+/// `folders`, and waits for all of them for `wait` at the most. Each
+/// folder has a thread of its own, so a disk that hangs keeps its own
+/// thread and holds up no other folder.
+pub(crate) fn look_into(profile_id: &str, folders: &[DiskFolder], wait: Duration) -> Vec<Look> {
+    let profile_id = profile_id.to_string();
+    look_with(
+        folders,
+        wait,
+        move |folder| LeftFolder::take(&profile_id, &folder.cloud_root, &folder.identity),
+        LeftFolder::put_back,
+    )
+}
+
+/// `take` finds a folder, and `put_back` moves files in it. Two paths can
+/// lead to one folder, so of two folders with one identity only one is in
+/// `put_back` at a time.
+fn look_with<Taken: 'static>(
     folders: &[DiskFolder],
     wait: Duration,
-    put_back: impl Fn(&DiskFolder) -> Result<bool, ProviderError> + Send + 'static,
+    take: impl Fn(&DiskFolder) -> Result<Taken, ProviderError> + Send + Sync + 'static,
+    put_back: impl Fn(&Taken) -> Result<bool, ProviderError> + Send + Sync + 'static,
 ) -> Vec<Look> {
-    let (done, looks) = mpsc::channel();
-    let of_the_thread = folders.to_vec();
-    let spawned = std::thread::Builder::new()
-        .name("vapor-left-folders".to_string())
-        .spawn(move || {
-            for folder in &of_the_thread {
-                let look = match put_back(folder) {
-                    Ok(true) => Look::Over,
-                    Ok(false) => Look::Later("a deletion there is not over".to_string()),
-                    Err(error) if error.kind == ProviderErrorKind::NotFound => {
-                        Look::NoFolder(error.message)
-                    }
-                    Err(error) if error.kind == ProviderErrorKind::Permanent => {
-                        Look::NextStart(error.message)
-                    }
-                    Err(error) => Look::Later(error.message),
-                };
-                if done.send(look).is_err() {
-                    return;
-                }
-            }
-        });
-    let mut stopped = spawned
-        .err()
-        .map(|error| format!("cannot start the look: {error}"));
-    folders
-        .iter()
-        .map(|_| {
-            if let Some(why) = &stopped {
-                return Look::NotReached(why.clone());
-            }
-            match looks.recv_timeout(wait) {
-                Ok(look) => look,
-                Err(ended) => {
-                    stopped = Some("the look at another folder did not end".to_string());
-                    let why = match ended {
-                        mpsc::RecvTimeoutError::Timeout => "the disk does not answer",
-                        mpsc::RecvTimeoutError::Disconnected => "the look failed",
-                    };
-                    Look::NextStart(why.to_string())
-                }
-            }
-        })
+    let deadline = Instant::now() + wait;
+    let steps = Arc::new((take, put_back));
+    let mut turns: BTreeMap<&str, Arc<Mutex<()>>> = BTreeMap::new();
+    let (answer, answers) = mpsc::channel();
+    for (at, folder) in folders.iter().enumerate() {
+        let (steps, answer_of_the_thread) = (steps.clone(), answer.clone());
+        let turn = turns.entry(folder.identity.as_str()).or_default().clone();
+        let folder = folder.clone();
+        let started = std::thread::Builder::new()
+            .name("vapor-left-folder".to_string())
+            .spawn(move || {
+                let (take, put_back) = &*steps;
+                let put_back = take(&folder).and_then(|taken| {
+                    let _turn = turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    put_back(&taken)
+                });
+                let _ = answer_of_the_thread.send((at, Look::of(put_back)));
+            });
+        if let Err(error) = started {
+            let why = format!("cannot start the look: {error}");
+            let _ = answer.send((at, Look::NotReached(why)));
+        }
+    }
+    drop(answer);
+    let mut looks: Vec<Option<Look>> = vec![None; folders.len()];
+    while looks.iter().any(Option::is_none) {
+        // No answer in time, or a thread that ended with none.
+        let Ok((at, look)) =
+            answers.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        else {
+            break;
+        };
+        looks[at] = Some(look);
+    }
+    looks
+        .into_iter()
+        .map(|look| look.unwrap_or_else(|| Look::NextStart("the disk does not answer".to_string())))
         .collect()
 }
 
 /// The path of each folder in which something can still wait after
 /// `looks`, and why nobody knows. The user can have moved a folder, so it
-/// is looked for at two paths: a path with no folder says nothing when
-/// the same folder was found at the other one.
+/// is looked for at two paths: a path with no folder, or with another
+/// one, says nothing when the folder was found at the other path.
 pub(crate) fn still_open<'a>(
     folders: &'a [DiskFolder],
     looks: &'a [Look],
@@ -426,7 +436,7 @@ mod tests {
         // The user moved the folder, and no run of the profile saw it.
         assert_eq!(
             every(Some("/disk/moved")),
-            [folder("/disk/moved", "id-b"), folder("/disk/b", "id-b")]
+            [folder("/disk/b", "id-b"), folder("/disk/moved", "id-b")]
         );
     }
 
@@ -489,20 +499,33 @@ mod tests {
         }
     }
 
+    /// A wait that no test uses up: it is for a host that hangs.
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn named(names: &[&str]) -> Vec<DiskFolder> {
+        names
+            .iter()
+            .map(|name| folder(&format!("/{name}"), name))
+            .collect()
+    }
+
     #[test]
     fn a_look_says_when_the_next_one_can_help() {
-        let folders = ["over", "busy", "gone", "away", "refuses"]
-            .map(|name| folder(&format!("/{name}"), name));
-        // Each look ends at once: the wait is for a host that hangs.
-        let looks = look_with(&folders, Duration::from_secs(60), |folder| {
-            match folder.identity.as_str() {
-                "over" => Ok(true),
-                "busy" => Ok(false),
+        let folders = named(&["over", "busy", "gone", "away", "refuses"]);
+        let looks = look_with(
+            &folders,
+            LONG,
+            |folder| match folder.identity.as_str() {
                 "gone" => Err(ProviderError::not_found("gone")),
                 "away" => Err(ProviderError::cloud_root_unavailable("away")),
+                name => Ok(name.to_string()),
+            },
+            |name| match name.as_str() {
+                "over" => Ok(true),
+                "busy" => Ok(false),
                 _ => Err(ProviderError::permanent("refused")),
-            }
-        });
+            },
+        );
         assert_eq!(
             looks,
             [
@@ -513,6 +536,55 @@ mod tests {
                 Look::NextStart("refused".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_that_is_slow_holds_up_no_other_one() {
+        // The first folder answers only after the second one did.
+        let (second_is_over, waits) = mpsc::channel::<()>();
+        let (second_is_over, waits) = (Mutex::new(second_is_over), Mutex::new(waits));
+        let looks = look_with(
+            &named(&["first", "second"]),
+            LONG,
+            |folder| Ok(folder.identity.clone()),
+            move |name| {
+                if name == "first" {
+                    waits.lock().expect("lock").recv().expect("the second one");
+                } else {
+                    second_is_over.lock().expect("lock").send(()).expect("sent");
+                }
+                Ok(true)
+            },
+        );
+        assert_eq!(looks, [Look::Over, Look::Over]);
+    }
+
+    #[test]
+    fn two_paths_of_one_folder_never_move_files_at_the_same_time() {
+        let found = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let found_by_both = found.clone();
+        let inside = Mutex::new(());
+        let looks = look_with(
+            &[folder("/before", "id"), folder("/moved", "id")],
+            LONG,
+            move |_| {
+                found.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            move |()| {
+                let Ok(_inside) = inside.try_lock() else {
+                    return Ok(false);
+                };
+                // The other one is at the door, and gets many turns to
+                // come in.
+                while found_by_both.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    std::thread::yield_now();
+                }
+                (0..10_000).for_each(|_| std::thread::yield_now());
+                Ok(true)
+            },
+        );
+        assert_eq!(looks, [Look::Over, Look::Over]);
     }
 
     #[test]
@@ -528,6 +600,7 @@ mod tests {
         let none: [&str; 0] = [];
         assert_eq!(open([Look::Over, Look::Over]), none);
         assert_eq!(open([Look::Over, Look::NoFolder(why())]), none);
+        assert_eq!(open([Look::NoFolder(why()), Look::Over]), none);
         assert_eq!(
             open([Look::NoFolder(why()), Look::NoFolder(why())]),
             ["/moved", "/before"]
@@ -546,18 +619,20 @@ mod tests {
     #[test]
     fn a_disk_that_hangs_ends_the_look_at_its_wait() {
         let (hang, hangs) = mpsc::channel::<()>();
-        let folders = ["hangs", "after"].map(|name| folder(&format!("/{name}"), name));
-        // The first look never answers, so no wait is too short.
-        let looks = look_with(&folders, Duration::ZERO, move |_| {
-            let _ = hangs.recv();
-            Ok(true)
-        });
+        let hangs = Mutex::new(hangs);
+        // The look never answers, so no wait is too short.
+        let looks = look_with(
+            &named(&["hangs"]),
+            Duration::ZERO,
+            move |_| {
+                let _ = hangs.lock().expect("lock").recv();
+                Ok(())
+            },
+            |()| Ok(true),
+        );
         assert_eq!(
             looks,
-            [
-                Look::NextStart("the disk does not answer".to_string()),
-                Look::NotReached("the look at another folder did not end".to_string()),
-            ]
+            [Look::NextStart("the disk does not answer".to_string())]
         );
         drop(hang);
     }
