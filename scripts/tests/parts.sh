@@ -145,7 +145,7 @@ case_a_file_that_a_test_reads_runs_that_test() {
       parts="$(vapor_parts_of M "$path" "$CRATES")"
       vapor_has_part everything "$parts" || grep -qx "script $(basename "$test" .sh)" <<<"$parts" ||
         fail "a change of $path does not run ${test##*/}, which reads it"
-    done <<<"$(grep -oE '\$ROOT_DIR/(scripts|apps)[A-Za-z0-9_./-]*' "$test" | sed 's|^\$ROOT_DIR/||' | sort -u)"
+    done <<<"$(grep -oE '\$(ROOT_DIR|0)"?/(scripts|apps)[A-Za-z0-9_./-]*' "$test" | sed -E 's#^[^/]*/##' | sort -u)"
   done
 }
 
@@ -183,9 +183,10 @@ prepare() {
   git commit --quiet -m first
 }
 
-# What lint.sh and test.sh run for the staged files, in one line each.
+# What lint.sh and test.sh run for the staged files, in one line each, and
+# the start of the line that says it.
 expect_runs() {
-  local want_lint="$1" want_tests="$2" got
+  local want_lint="$1" want_tests="$2" says="${3:-the next commit changes}" got
   : >log
   scripts/lint.sh --changed >lint.out 2>&1 || fail "lint.sh gives $?: $(cat lint.out)"
   got="$(sort log | tr '\n' ',')"
@@ -194,7 +195,7 @@ expect_runs() {
   scripts/test.sh --changed >test.out 2>&1 || fail "test.sh gives $?: $(cat test.out)"
   got="$(sort log | tr '\n' ',')"
   [[ "$got" == "$want_tests" ]] || fail "test.sh runs $got"
-  [[ "$(grep -c 'the next commit changes' lint.out)$(grep -c 'the next commit changes' test.out)" == 11 ]] ||
+  [[ "$(grep -cF "$says" lint.out)$(grep -cF "$says" test.out)" == 11 ]] ||
     fail "no line says what runs: $(cat lint.out test.out)"
   git reset --quiet --hard
 }
@@ -252,9 +253,52 @@ case_the_staged_files_decide() {
   echo second >core/cli/src/lib.rs; git add -A
   echo second >core/daemon/src/lib.rs
   expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,tests/parts,"
+  # The file that git does not know yet is the only change of its crate.
   echo second >core/cli/src/lib.rs
-  echo new >core/cli/src/new.rs
-  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,tests/parts,"
+  echo new >core/shared/src/new.rs
+  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli vapor-shared,tests/parts,"
+}
+
+# With nothing staged in a clean checkout, the whole branch is checked: an
+# amend after a rebase has nothing else that says what to check.
+case_a_clean_checkout_checks_the_whole_branch() {
+  local whole="nothing is staged, so this checks the whole branch, which changes"
+  export LC_ALL=C
+  prepare branch
+  git update-ref refs/remotes/origin/main HEAD
+  expect_runs "" "" "$whole nothing."
+
+  git switch --quiet -c work
+  echo second >core/daemon/src/lib.rs
+  git commit --quiet -am work
+  # `main` goes on with another crate, and the branch follows it.
+  git switch --quiet main
+  echo second >core/cli/src/lib.rs
+  git commit --quiet -am other
+  git update-ref refs/remotes/origin/main HEAD
+  git switch --quiet work
+  git rebase --quiet main
+  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-daemon,tests/parts," \
+    "$whole crate vapor-daemon"
+  install_the_hook
+  : >log
+  git commit --quiet --amend --no-edit >commit.out 2>&1 || fail "$(cat commit.out)"
+  grep -qx 'rust/test run vapor-daemon' log || fail "an amend runs $(cat log)"
+  # A new fix that is staged is checked alone.
+  echo second >docs/a.md
+  git add docs/a.md
+  expect_runs "" ""
+
+  git switch --quiet -c documents main
+  rm .git/hooks/pre-commit
+  echo second >docs/a.md
+  git commit --quiet -am documents
+  expect_runs "" "" "$whole documents only"
+
+  git update-ref -d refs/remotes/origin/main
+  expect_runs "rust/format check,rust/lint clippy,rust/lint deny,swift/lint," \
+    "rust/test build,rust/test run,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,tests/parts," \
+    "$whole files of the whole repository"
 }
 
 case_with_no_option_everything_runs() {
@@ -284,11 +328,15 @@ case_the_runner_starts_the_programs_of_the_named_crates() {
   [[ "$status" == 7 ]] || fail "status $status"
 }
 
-# The hook of the repository, with a test that fails.
-case_a_commit_with_a_broken_test_is_refused() {
-  prepare refused
+# The hook of the repository, in the repository of the case.
+install_the_hook() {
   awk "/^HOOK\$/ { exit } on { print } /<<'HOOK'\$/ { on = 1 }" "$ROOT_DIR/scripts/hooks.sh" >.git/hooks/pre-commit
   chmod +x .git/hooks/pre-commit
+}
+
+case_a_commit_with_a_broken_test_is_refused() {
+  prepare refused
+  install_the_hook
   echo second >core/daemon/src/lib.rs
   echo rust/test >fails
   ! git commit -am second >commit.out 2>&1 || fail "the commit is there: $(cat commit.out)"
@@ -301,6 +349,28 @@ case_a_commit_with_a_broken_test_is_refused() {
   echo second >docs/a.md
   git commit --quiet -am third >commit.out 2>&1 || fail "$(cat commit.out)"
   [[ ! -s log ]] || fail "it runs $(cat log)"
+}
+
+# A commit of documents only compiles nothing, so its hook takes no lane.
+case_a_commit_of_documents_takes_no_lane() {
+  prepare no-lane
+  echo "vapor_heavy_script() { echo \"lane \$1\" >>\"$here/log\"; }" >scripts/heavy.sh
+  git commit --quiet -am lock
+  install_the_hook
+  : >log
+  echo second >docs/a.md
+  git commit --quiet -am second >commit.out 2>&1 || fail "$(cat commit.out)"
+  [[ ! -s log ]] || fail "a commit of a document runs $(cat log)"
+  # With a crate next to the document.
+  echo third >docs/a.md
+  echo third >core/daemon/src/lib.rs
+  git commit --quiet -am third >commit.out 2>&1 || fail "$(cat commit.out)"
+  [[ "$(head -1 log)" == "lane build" ]] || fail "a commit of a crate runs $(cat log)"
+  # Nothing is staged, and the checkout has a changed document.
+  : >log
+  echo fourth >docs/a.md
+  git commit --quiet --allow-empty -m empty >commit.out 2>&1 || fail "$(cat commit.out)"
+  [[ "$(cat log)" == "lane build" ]] || fail "an empty commit runs $(cat log)"
 }
 
 # A script that runs three parts side by side.
@@ -353,6 +423,75 @@ case_with_few_cores_the_parts_run_in_order() {
   grep -qx 'text of a' "$here/out" || fail "the output is not there"
 }
 
+# A part that mostly waits runs next to the others there too. `c` ends
+# only after `a` began, and `a` only after `c` began, and `b` comes after
+# `a`. The output holds all of it, with the time of each part.
+case_with_few_cores_a_part_that_waits_runs_next_to_the_others() {
+  local way status part
+  for way in passes light heavy; do
+    prepare_chains "beside-$way" false true
+    sed -i.bak '/^vapor_side_by_side/,$d' "$here/chains.sh"
+    cat >>"$here/chains.sh" <<CHAINS
+all_a() { say "a starts"; : >"$here/a"; until_there c; echo "text of a"; say "a ends"; [[ "$way" != heavy ]]; }
+all_b() { say "b starts"; echo "text of b"; }
+all_c() { : >"$here/c"; until_there a; echo "text of c"; sleep 1; echo "last of c"; [[ "$way" != light ]]; }
+vapor_side_by_side all a b +c
+echo "after the parts"
+CHAINS
+    status=0
+    "$BASH" "$here/chains.sh" >"$here/out" 2>&1 || status=$?
+    for part in "text of a" "text of c" "last of c"; do
+      [[ "$(grep -cx "$part" "$here/out")" == 1 ]] || fail "$way: '$part' is not there one time: $(cat "$here/out")"
+    done
+    case "$way" in
+      passes)
+        [[ "$status" == 0 ]] || fail "status $status: $(cat "$here/out")"
+        [[ "$(tr '\n' ',' <"$here/log")" == "a starts,a ends,b starts," ]] || fail "$(cat "$here/log")"
+        for part in a b c; do
+          grep -qE "^\[all\] $part passed after [0-9]+ s$" "$here/out" || fail "no time of $part: $(cat "$here/out")"
+        done
+        ;;
+      light)
+        [[ "$status" == 1 ]] || fail "status $status: $(cat "$here/out")"
+        grep -qE '^\[all\] FAILED: c$' "$here/out" || fail "$(cat "$here/out")"
+        grep -qx 'text of b' "$here/out" || fail "b did not run: $(cat "$here/out")"
+        ;;
+      heavy)
+        [[ "$status" == 1 ]] || fail "status $status: $(cat "$here/out")"
+        grep -qE '^\[all\] FAILED: a$' "$here/out" || fail "$(cat "$here/out")"
+        ! grep -qx 'text of b' "$here/out" || fail "b ran after a part that failed"
+        ;;
+    esac
+    [[ "$way" == passes ]] || ! grep -q 'after the parts' "$here/out" || fail "it went on: $(cat "$here/out")"
+  done
+}
+
+# A part of these cases ends only by the signal, so a signal that does not
+# reach it must fail the case and not hold it.
+ends_soon() {
+  local i
+  for ((i = 0; i < 600; i++)); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.05; done
+  kill -KILL "$1"
+  fail "the script does not end after the signal"
+}
+
+# The signal comes when a part runs and is not in the list yet.
+case_a_signal_reaches_a_part_that_just_started() {
+  local script status=0
+  prepare_chains starting true true
+  sed -e "s|^    VAPOR_CHAINS_GROUPS+=.*|    : >'$here/between'; sleep 1\n&|" "$ROOT_DIR/scripts/chains.sh" >"$here/slow.sh"
+  grep -q "between" "$here/slow.sh" || fail "the moment is not there"
+  sed -i.bak "s|^source .*|source '$here/slow.sh'|; /^vapor_side_by_side/,\$d" "$here/chains.sh"
+  printf 'long_a() { sleep 45; }\nlong_b() { sleep 45; }\nvapor_side_by_side long a b\n' >>"$here/chains.sh"
+  "$BASH" "$here/chains.sh" >"$here/out" 2>&1 &
+  script=$!
+  for ((i = 0; i < 1200; i++)); do [[ ! -e "$here/between" ]] || break; sleep 0.05; done
+  kill -TERM "$script"
+  ends_soon "$script"
+  wait "$script" || status=$?
+  [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
+}
+
 # A signal ends what the parts started, and not only their shells, and the
 # script ends after all of it.
 case_a_signal_ends_every_part() {
@@ -369,6 +508,7 @@ CHAINS
   for ((i = 0; i < 1200; i++)); do [[ ! -s "$here/child" ]] || break; sleep 0.05; done
   child="$(cat "$here/child")"
   kill -TERM "$script"
+  ends_soon "$script"
   wait "$script" || status=$?
   [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
   grep -qx last "$here/log" || fail "the script ended before a process of a part"
@@ -382,11 +522,15 @@ cases=(
   case_a_file_that_a_test_reads_runs_that_test
   case_a_change_runs_its_checks
   case_the_staged_files_decide
+  case_a_clean_checkout_checks_the_whole_branch
   case_with_no_option_everything_runs
   case_the_runner_starts_the_programs_of_the_named_crates
   case_a_commit_with_a_broken_test_is_refused
+  case_a_commit_of_documents_takes_no_lane
   case_the_parts_run_side_by_side
   case_with_few_cores_the_parts_run_in_order
+  case_with_few_cores_a_part_that_waits_runs_next_to_the_others
+  case_a_signal_reaches_a_part_that_just_started
   case_a_signal_ends_every_part
 )
 run_cases parts "$TEST_ROOT" "${cases[@]}"

@@ -11,9 +11,10 @@ mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 #   (none)     Tier 1
 #   --changed  the tests of what the next commit changes: the staged
 #              files, or every change of the checkout when nothing is
-#              staged. The tests of the crates that use a changed crate
-#              compile and do not run. The pre-commit hook runs this, and
-#              CI runs all of Tier 1.
+#              staged, or the whole branch when the checkout is clean. The
+#              tests of the crates that use a changed crate compile and do
+#              not run. The pre-commit hook runs this, and CI runs all of
+#              Tier 1.
 MODE="${1:-all}"
 case "$MODE" in
   all | --changed) ;;
@@ -110,9 +111,11 @@ build_swift() { "$ROOT_DIR/scripts/swift/test.sh" build; }
 run_rust() { "$ROOT_DIR/scripts/rust/test.sh" run ${crates[@]+"${crates[@]}"}; }
 run_swift() { "$ROOT_DIR/scripts/swift/test.sh" run; }
 run_scripts() {
-  local name
+  local name started
   for name in "${script_tests[@]}"; do
+    started="$(date +%s)"
     bash "$ROOT_DIR/scripts/tests/$name.sh"
+    echo "[test] scripts/tests/$name.sh took $(($(date +%s) - started)) s"
   done
 }
 
@@ -134,7 +137,9 @@ source "$ROOT_DIR/scripts/chains.sh"
 vapor_side_by_side build ${steps[@]+"${steps[@]}"}
 
 started_at="$(date +%s)"
-[[ ${#script_tests[@]} -eq 0 ]] || steps+=(scripts)
+# The script tests mostly wait, so they run next to the others on a runner
+# of CI too.
+[[ ${#script_tests[@]} -eq 0 ]] || steps+=(+scripts)
 vapor_side_by_side run ${steps[@]+"${steps[@]}"}
 elapsed=$(( $(date +%s) - started_at ))
 
