@@ -104,6 +104,18 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
 - [ ] C6-7 `core/platform/process/windows.rs`: `SetConsoleCtrlHandler` for
       interactive; `SERVICE_STOP` via `windows-service` for service runs;
       `WM_ENDSESSION` for logout.
+- [ ] P-100 Let the user rename or move a folder while Vapor reads a file
+      in it. Windows renames no folder that holds an open file, so the
+      Explorer refuses with "Access is denied" while Vapor hashes or sends
+      a file of the folder. macOS and Linux have no such rule.
+      - Seen: in a test that renames a folder during a download. The look
+        at a file next to the new one was still open on the Windows runner
+        (`step_waiting_for_hash` in `executor.rs` opens the file and gives
+        it to a worker).
+      - Done when: Vapor opens the files that it reads so that a rename of
+        their folder goes through, or gives the file up when somebody asks
+        for the rename, and a test on Windows renames a folder while a
+        file in it is hashed and while one is sent.
 - [ ] C6-8 Windows distribution trust chain doc:
       `docs/operations/windows/distribution-trust-chain.md` + task-scheduler
       policy in `docs/operations/windows/scheduled-task-policy.md`.
