@@ -186,7 +186,15 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    The sync index row of a name that a rule hides stays while the rule
    holds: when the rule goes, the row says which side changed in the
    meantime, so an edit made under the rule uploads and is not a
-   conflict.
+   conflict. The row gets a mark, and with it the row is evidence for no
+   deletion, on either side: for the sync the file did not exist in that
+   time. A file that is gone from this device comes back from the cloud,
+   and one that is gone from the cloud stays here. The scan that follows
+   the end of the rule takes the mark off a file that both sides have. A
+   file that its listing of the cloud folder does not show loses the row,
+   and goes up as a new file. Until that scan, a removal that the feed
+   reports takes no file whose row has the mark. The rows of files that a
+   mounted disk covers get the same mark, and the same holds for them.
 3. Loop prevention filters self-originated writes.
 4. Apply pipeline writes local changes and records conflict outcomes. A
    deletion leaves no tombstone: the sync index row of the path is the

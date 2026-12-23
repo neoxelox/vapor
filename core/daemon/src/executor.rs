@@ -10531,7 +10531,7 @@ fn deletion_loses_to_local_state(
         _ => return Ok(None),
     };
     let Some(index) = state_db
-        .synced_row(&intent.path)
+        .row_behind_a_cloud_removal(&intent.path)
         .map_err(|error| format!("cannot read sync index: {error}"))?
     else {
         return Ok(Some(
@@ -12243,8 +12243,8 @@ fn queue_removal_on_a_worker(
 
 /// Whether a file under a remotely-deleted directory is safe to remove:
 /// only when the sync index proves it is exactly what was last synced.
-/// Unknown provenance or any divergence fails safe to `false`
-/// (preserve).
+/// Unknown provenance, a row from before the file was out of sight, or
+/// any divergence fails safe to `false` (preserve).
 fn child_delete_is_safe(
     state_db: &mut DurableStateDb,
     path: &Path,
@@ -12252,7 +12252,7 @@ fn child_delete_is_safe(
     local_hashes: &LocalHashes,
 ) -> Result<bool, String> {
     let Some(index) = state_db
-        .synced_row(path)
+        .row_behind_a_cloud_removal(path)
         .map_err(|error| format!("cannot read sync index for {}: {error}", path.display()))?
     else {
         return Ok(false);
@@ -15109,6 +15109,37 @@ mod tests {
             std::fs::read(&local_file).expect("the file is back"),
             b"merged"
         );
+    }
+
+    /// The rule that hid the file is gone, and the feed reports that the
+    /// cloud lost the file, or its folder, before a scan took the mark off
+    /// the row. The file stays: its row is from before the rule.
+    #[test]
+    fn a_cloud_removal_takes_no_file_whose_row_has_the_mark_of_a_rule() {
+        for with_its_folder in [false, true] {
+            let mut fixture = Fixture::new();
+            let file = fixture.local_root.join("notes/first.txt");
+            std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+            std::fs::write(&file, b"hidden body").expect("file");
+            seed_synced_index(&mut fixture, &file, b"hidden body");
+            fixture
+                .state_db
+                .mark_sync_index_hidden(&file, timestamp_ms(0))
+                .expect("mark");
+            let removed = match with_its_folder {
+                true => fixture.local_root.join("notes"),
+                false => file.clone(),
+            };
+            let removal = fixture.enqueue_and_lease(&removed, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+            assert_eq!((report.completed, report.failed), (1, 0));
+            assert_eq!(
+                std::fs::read(&file).expect("the file stays"),
+                b"hidden body",
+                "with its folder: {with_its_folder}"
+            );
+        }
     }
 
     #[test]

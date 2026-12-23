@@ -1336,7 +1336,10 @@ impl ReconcileWalker {
     ) -> Result<(), WalkError> {
         let OutOfSight { hidden, left_out } = out_of_sight;
         // A file that is here with no rule on it is watched again: its
-        // row says what this device did to it from now on. The rules
+        // row says what this device did to it from now on. When this
+        // listing shows no file of the name in the cloud, the cloud lost
+        // it while it was out of sight. For the sync it is a new file, so
+        // its row goes, and the comparison below sends it. The rules
         // judge the names of a folder that the disk spells in another
         // way only under that spelling, which this walk does not list:
         // there the marks stay, and keep their rows from being evidence.
@@ -1347,12 +1350,20 @@ impl ReconcileWalker {
                 crate::name_collision::LocalSpelling::Other(_)
             );
         for name in hidden_files {
-            if spelled_as_listed
-                && !hidden.contains(&name)
-                && !self.outside_the_pass(directory, &name)
-                && pairs.get(&name).is_some_and(|pair| pair.local.is_some())
+            if !spelled_as_listed
+                || hidden.contains(&name)
+                || self.outside_the_pass(directory, &name)
             {
-                state_db.clear_sync_index_hidden(&directory.join(&name))?;
+                continue;
+            }
+            let Some(pair) = pairs.get(&name).filter(|pair| pair.local.is_some()) else {
+                continue;
+            };
+            let path = directory.join(&name);
+            if pair.remote.is_some() || left_out.contains(&name) {
+                state_db.clear_sync_index_hidden(&path)?;
+            } else {
+                state_db.remove_sync_index_of_file(&path)?;
             }
         }
         let mut removed = 0usize;
@@ -3124,6 +3135,9 @@ fn deleted_in_cloud_while_away(
     local: &LocalEntry,
 ) -> Result<bool, WalkError> {
     Ok(match state_db.sync_index(local_path)? {
+        // A row from before an ignore rule hid the file says nothing
+        // about a removal in the cloud under the rule.
+        Some(_) if state_db.sync_index_was_hidden(local_path)? => false,
         Some(index) => index.matches_local(local.size_bytes, local.modified_at),
         None => false,
     })

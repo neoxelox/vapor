@@ -334,6 +334,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(cloud_move_out_of_a_folder_with_unread_rules(ctx)),
         },
+        Scenario {
+            id: "S261",
+            name: "drive-removal-under-an-ignore-rule",
+            proves: "with Google Drive, a synced file and a synced folder that leave the cloud while an ignore rule hides them on this device stay here, and go up again when the rule goes",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_removal_under_an_ignore_rule(ctx)),
+        },
     ]
 }
 
@@ -701,6 +709,54 @@ fn cloud_move_out_of_a_folder_with_unread_rules(ctx: &mut Ctx) -> Result<(), Fai
     })?;
     ctx.settle(FROM_THE_CLOUD)?;
     nothing_leaked("when the rules can be read again")
+}
+
+fn cloud_removal_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let names = ["a.secret", "media/b.txt"];
+    for name in names {
+        let mark = ctx.mark();
+        let content = document(name);
+        write_file(&home.local.join(name), &content)?;
+        local_change_reaches_the_cloud(ctx, &cloud, &mark, name, Some(&content), "a new file")?;
+    }
+    let rules = home.local.join(".vaporignore");
+    write_file(&rules, "*.secret\nmedia/\n")?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the ignore file in the cloud", || {
+        Ok(cloud.read(".vaporignore")?.is_some())
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    cloud.remove("a.secret")?;
+    cloud.remove("media")?;
+    ctx.cli().reconcile()?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    // The feed reports the removals in this time.
+    wait::hold_for(
+        Duration::from_secs(20),
+        "the hidden files stay on this device",
+        || names.iter().all(|name| home.local.join(name).exists()),
+    )?;
+
+    fs::remove_file(&rules)?;
+    for name in names {
+        let local = home.local.join(name);
+        wait_for_the_cloud(
+            TO_THE_CLOUD,
+            "a file that a rule hid in the cloud again",
+            || {
+                ensure!(
+                    local.exists(),
+                    "{name}: the end of the rule removed the file from this device"
+                );
+                Ok(cloud.read(name)?.as_deref() == Some(document(name).as_slice()))
+            },
+        )?;
+        ensure!(
+            file_holds(&local, &document(name)),
+            "{name}: other content than before the rule"
+        );
+    }
+    ctx.settle(TO_THE_CLOUD)
 }
 
 /// The daemon says one time that it renamed an entry of this device

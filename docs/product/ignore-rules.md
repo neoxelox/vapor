@@ -138,6 +138,21 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
   removed here stays in the cloud and comes back when the rule goes: a
   rule is a way to free space on one device, and it must not become a
   deletion everywhere.
+- What another device does to such a file is no change for this device
+  either. A file that leaves the cloud in that time stays here. When the
+  rule goes, it goes up as a new file, also when somebody removed it on
+  purpose, and a hidden folder goes up with all its files. An edit in the
+  cloud comes down when the rule goes, and it is a conflict copy only
+  when you edited the file here too. A file that got another name in the
+  cloud is two files then: the new name comes down, and the old one goes
+  up. Vapor does not compare them.
+- In a one-way mode, one side decides when the rule goes. In `pull-only`,
+  a file that the cloud no longer has goes to the trash of this device.
+  In `push-only`, a file that you removed here leaves the cloud.
+- Vapor sees a rule only while it runs. After a rule that came and went
+  while Vapor was stopped, a file that left the cloud in that time goes to
+  the trash here, as any removal does. The trash keeps it for the
+  retention time, and `vapor trash restore` puts it back.
 - A folder that arrives with an ignore file of its own (a project that
   is moved in with its `.gitignore`) syncs by those rules from the
   start: Vapor loads them before it looks at the files.

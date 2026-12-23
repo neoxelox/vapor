@@ -2891,9 +2891,11 @@ impl DurableStateDb {
     /// ignore rule since `at`. While a rule hides a path nothing watches
     /// it, so the row no longer says what this device did to the file:
     /// a file that is gone when the rule goes was removed in that time,
-    /// and that is not a deletion to carry to the cloud. The mark goes
-    /// when a transfer writes the row again, or when a walk finds the
-    /// file here with no rule on it. The records of uploads at and
+    /// and that is not a deletion to carry to the cloud. A file that is
+    /// gone from the cloud then is no deletion to carry out here either:
+    /// for the sync it did not exist. The mark goes when a transfer
+    /// writes the row again, or when a walk finds the file on both sides
+    /// with no rule on it. The records of uploads at and
     /// under `path` go: for the same reason, an object that one of them
     /// sent is no evidence of what this device did to the file.
     pub fn mark_sync_index_hidden(
@@ -2915,6 +2917,19 @@ impl DurableStateDb {
         delete_upload_records(&transaction, &records)?;
         transaction.commit()?;
         Ok(marked)
+    }
+
+    /// [`Self::synced_row`] for a removal in the cloud that would remove
+    /// the file here. A row with the mark of
+    /// [`Self::mark_sync_index_hidden`] is no evidence for it.
+    pub fn row_behind_a_cloud_removal(
+        &self,
+        path: &Path,
+    ) -> Result<Option<SyncIndexEntry>, StateDbError> {
+        Ok(match self.synced_row(path)? {
+            Some(_) if self.sync_index_was_hidden(path)? => None,
+            row => row,
+        })
     }
 
     /// Whether the row of `path` carries the mark of
