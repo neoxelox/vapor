@@ -222,20 +222,30 @@ impl Landings {
         answer
     }
 
-    /// Whether the folder `folder_id` is there: the answer of the write says
-    /// that its object is in this folder now, and not in the one of `place`.
+    /// Whether the folder `folder_id` is under the cloud root now, read by the
+    /// ids on its way.
+    pub(super) fn is_there(
+        &self,
+        handle: &ProviderHandle,
+        folder_id: &str,
+        root_id: &str,
+    ) -> Result<bool, ProviderError> {
+        #[cfg(test)]
+        if self.state().off {
+            return Ok(true);
+        }
+        (handle.folder_is_under_the_root(folder_id, root_id)).map_err(no_outcome)
+    }
+
+    /// [`Self::is_there`] for the write to `place` whose answer says that its
+    /// object is in the folder `folder_id` now.
     pub(super) fn has(
         &self,
         handle: &ProviderHandle,
         place: &LandingPlace,
         folder_id: &str,
     ) -> Result<bool, ProviderError> {
-        #[cfg(test)]
-        if self.state().off {
-            return Ok(true);
-        }
-        let answer =
-            (handle.folder_is_under_the_root(folder_id, &place.root_id)).map_err(no_outcome);
+        let answer = self.is_there(handle, folder_id, &place.root_id);
         self.doubt_unless_there(&answer, place);
         answer
     }

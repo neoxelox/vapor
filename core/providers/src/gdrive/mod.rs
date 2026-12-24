@@ -2904,6 +2904,7 @@ impl GoogleDriveProvider {
                 if response.status >= 300 {
                     return Err(Self::the_copy_starts_again(classify_api_failure(&response)));
                 }
+                self.the_copy_stays(&target)?;
                 self.report_kept_copy(&target);
                 return Ok(Advance::done());
             }
@@ -2975,6 +2976,7 @@ impl GoogleDriveProvider {
                 Ok(Advance::Then(vec![ReplacedWork::Copy(Box::new(copy))]))
             }
             200 | 201 => {
+                self.the_copy_stays(&target)?;
                 self.report_kept_copy(&target);
                 Ok(Advance::done())
             }
@@ -2995,6 +2997,20 @@ impl GoogleDriveProvider {
             ))
         } else {
             error
+        }
+    }
+
+    /// A copy is a new file, and Drive makes one in a folder in the trash too
+    /// ([`landing`]). When the folder of the copy left, the copy is made again,
+    /// at the place that the file has by then. That counts as a try, and the
+    /// check stays owed until a copy landed or the tries are over.
+    fn the_copy_stays(&self, target: &CopyTarget) -> Result<(), ProviderError> {
+        let root_id = self.require_root_id()?;
+        match (self.landings).is_there(&self.handle(), &target.parent_id, &root_id)? {
+            true => Ok(()),
+            false => Err(Self::the_copy_starts_again(ProviderError::not_found(
+                "the folder went to the trash in that moment",
+            ))),
         }
     }
 
@@ -7399,24 +7415,23 @@ impl GdriveUploadSession {
         sent: Option<String>,
         sent_bytes: u64,
     ) -> Result<TransferOutcome, ProviderError> {
+        let content_hash = (file.md5_checksum.clone())
+            .filter(|md5| !md5.is_empty())
+            .or(sent)
+            .unwrap_or_default();
+        // Owed wherever the object is by now. The write can be on top of a
+        // version of another device, and in the trash nobody sees that one.
+        self.check_for_a_replaced_version(&content_hash, file.version_id());
         let counted = match self.what_became_of(&file) {
             Landed::Stays(counted) => counted,
             Landed::InTheTrash(error) => {
-                // Nothing of this write is left to check: no device sees it.
+                // No device sees the new file, so its name needs no check.
                 self.the_new_file_was_refused();
-                self.end_the_check_before_the_commit();
                 return Err(error);
             }
         };
         let remote_id = self.written_file_id(&file);
         let stored_bytes = stored_size(&file).unwrap_or(sent_bytes);
-        let version_id = file.version_id().map(str::to_string);
-        let content_hash = file
-            .md5_checksum
-            .filter(|md5| !md5.is_empty())
-            .or(sent)
-            .unwrap_or_default();
-        self.check_for_a_replaced_version(&content_hash, version_id.as_deref());
         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
         // With no answer about its folder, the write is one whose outcome
         // nobody knows: the next try finds the object, or sends it again.

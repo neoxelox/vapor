@@ -87,6 +87,8 @@ Google Drive serves My Drive (`src/gdrive/folders.rs`).
   whose folder left fails, and the next lookup asks Drive for those
   folders again. An object that moved into such a folder goes back to
   where the move found it: a folder can hold what this device does not.
+  The check of a replaced version is owed before the question, wherever
+  the file is then, and the copy that it makes asks for its own folder.
 - A note can spare a look its query for the trash. It says that each
   entry of a name in a folder went to the trash by a request of its
   own. A look writes one when the trash holds no other entry of the

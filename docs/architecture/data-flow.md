@@ -2227,8 +2227,12 @@ the index gets no row for it. The removal that the feed then reports finds
 a file that the index does not hold as it is, so the file stays on this
 device and goes up again. An edit wins over the removal of its file alone
 in the same way. A file or a folder that moved into such a folder goes back
-to where the move found it, with everything in it, and the move is made again
-when the folder is there.
+to where the move found it, with everything in it. The move of a folder is made
+again when the target folder is there. A single file is moved again too, or its
+old object goes to the trash and the file goes up as a new one. An upload into
+a file that left can be on top of a version of another device that no one saw:
+the check of a replaced version (§Conflict handling) runs for it all the same,
+and the copy goes into the cloud root when no folder is left for it.
 
 Where the volume does not tell the two apart, the files are the evidence.
 The folder is the entry when one of the first 16 indexed files of that path

@@ -174,7 +174,7 @@ fn an_edit_of_a_file_that_went_to_the_trash_did_not_land() {
             FollowUpChange::Started(_) => open + 1,
             FollowUpChange::Finished(_) => open - 1,
         });
-        assert_eq!(open, 0, "no check of a replaced version is owed");
+        assert_eq!(open, 1, "the check of a replaced version is owed");
     }
 }
 
@@ -378,6 +378,129 @@ fn an_edit_of_a_file_that_moved_meanwhile_is_judged_by_its_new_folder() {
         };
         assert_eq!(ended, wanted);
     }
+}
+
+/// Another device wrote the file right before the commit, and then the folder
+/// went to the trash. The version of that device is kept as a copy in the cloud
+/// root, also when the daemon stops before the check.
+#[test]
+fn a_version_that_an_upload_replaced_is_kept_when_the_folder_left() {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let old = r#"{"id":"id-f","name":"f.txt","mimeType":"text/plain","md5Checksum":"base-md5","parents":["id-p"]}"#;
+    let ours = md5_hex_of_bytes(b"payload");
+    for the_daemon_stops in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let mut provider = Arc::new(provider_that_asks(&transport));
+        transport.push_response(200, format!(r#"{{"files":[{old}]}}"#));
+        let mut session = provider
+            .begin_upload(an_upload_into(
+                &scratch,
+                "t/p/f.txt",
+                Some("t/p"),
+                RemotePrecondition::HashEquals("base-md5".to_string()),
+            ))
+            .expect("session");
+        transport.push_response(200, old);
+        transport.push_response(200, committed("id-f", false));
+        the_folder_above_went(&transport);
+        let refused = end_of(&mut session).expect_err("the file is in the trash");
+        assert_eq!(refused.kind, ProviderErrorKind::FolderGone, "{refused}");
+
+        let mut stored = Vec::new();
+        for change in provider.take_follow_up_changes() {
+            match change {
+                FollowUpChange::Started(record) => stored.push(record),
+                FollowUpChange::Finished(record) => stored.retain(|kept| *kept != record),
+            }
+        }
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        if the_daemon_stops {
+            provider = Arc::new(ensured_provider(transport.clone()));
+            provider.landings.ask(true);
+            assert!(provider.resume_follow_ups(stored).is_empty(), "it is taken");
+        }
+
+        let before = transport.recorded_requests().len();
+        transport.push_response(200, versions_with_their_edit(&ours, 10));
+        transport.push_response(200, committed("id-f", false));
+        transport.push_response(200, FEED);
+        provider.poll_changes(Some("t1"), 100).expect("poll");
+        // The file has no place: the folder above it is in the trash.
+        transport.push_response(200, read_of("id-p", "p", "id-t", false));
+        transport.push_response(200, read_of("id-t", "t", "root-folder", true));
+        transport.push_response(200, NONE);
+        transport.push_response(200, "their edit");
+        transport.push_response(200, r#"{"id":"copy-id"}"#);
+        run_owed_copy(&provider)
+            .expect("a copy is owed")
+            .expect("the copy ends");
+
+        let requests = transport.recorded_requests();
+        let work = &requests[before..];
+        assert!(
+            work[0].url.contains("/files/id-f/revisions?"),
+            "{}",
+            work[0].url
+        );
+        let created = created_copy(work);
+        assert!(
+            created.contains(r#""parents":["root-folder"]"#),
+            "{created}"
+        );
+        assert!(created.contains("f~conflict-replaced-"), "{created}");
+        assert!(created.contains("their edit"));
+    }
+}
+
+/// The folder of the copy itself leaves while the copy is made. The copy is made
+/// again, in the cloud root.
+#[test]
+fn a_copy_that_went_into_a_folder_that_left_is_made_again() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    let ours = landed_overwrite_in_a_folder(&provider, &transport);
+    provider.landings.ask(true);
+    let file = format!(
+        r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["notes-id"]}}"#
+    );
+    transport.push_response(200, versions_with_their_edit(&ours, 10));
+    transport.push_response(200, file.as_str());
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    transport.push_response(200, read_of("notes-id", "notes", "root-folder", false));
+    transport.push_response(200, NONE);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, read_of("notes-id", "notes", "root-folder", true));
+    let first = run_owed_copy(&provider).expect("a copy is owed");
+    // Such a failure counts as a try, so the work ends.
+    assert_eq!(
+        first.map_err(|error| error.kind).err(),
+        Some(ProviderErrorKind::Permanent)
+    );
+    let finished = |change: &FollowUpChange| matches!(change, FollowUpChange::Finished(_));
+    let changes = provider.take_follow_up_changes();
+    let still_owed = changes.len() - 2 * changes.iter().filter(|change| finished(change)).count();
+    assert_eq!(still_owed, 1, "the check stays owed: {changes:?}");
+
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, file.as_str());
+    transport.push_response(200, read_of("notes-id", "notes", "root-folder", true));
+    transport.push_response(200, NONE);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id-2"}"#);
+    run_owed_copy(&provider)
+        .expect("the copy is still owed")
+        .expect("the copy ends");
+    let created = created_copy(&transport.recorded_requests()[before..]);
+    assert!(
+        created.contains(r#""parents":["root-folder"]"#),
+        "{created}"
+    );
+    assert!(run_owed_copy(&provider).is_none(), "it is made one time");
+    let changes = provider.take_follow_up_changes();
+    assert!(changes.iter().any(finished), "nothing is owed: {changes:?}");
 }
 
 /// Three writes into three folders landed and wait for their turn. The first of
