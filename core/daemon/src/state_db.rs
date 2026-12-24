@@ -824,6 +824,18 @@ impl DurableStateDb {
         count_intents(&self.connection, Some(STATE_LEASED))
     }
 
+    /// The paths whose work waits in the queue for `reason`.
+    pub fn queued_paths_that_wait_for(&self, reason: &str) -> Result<Vec<PathBuf>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM queue_intents WHERE state = ? AND last_error = ?",
+        )?;
+        let rows = statement.query_map(
+            params![STATE_PENDING, sanitize_persisted_error(reason)],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|row| Ok(path_from_text(row?))).collect()
+    }
+
     /// Paths of the queued intents (pending or leased) of `kind`.
     pub fn queued_paths_of_kind(
         &self,
@@ -3318,6 +3330,27 @@ impl DurableStateDb {
                 "SELECT 1 FROM sync_index WHERE path_text >= ? AND path_text < ? LIMIT 1",
             )?
             .query_row(params![lower, upper], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether a synced file lies under the folder `directory` and not
+    /// under `inner`, a folder in it.
+    pub fn sync_index_has_rows_under_beside(
+        &self,
+        directory: &Path,
+        inner: &Path,
+    ) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let (inner_lower, inner_upper) = rows_under_bounds(inner)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM sync_index
+                 WHERE path_text >= ?1 AND path_text < ?2
+                   AND NOT (path_text >= ?3 AND path_text < ?4) LIMIT 1",
+            )?
+            .query_row(params![lower, upper, inner_lower, inner_upper], |_| Ok(()))
             .optional()?
             .is_some())
     }

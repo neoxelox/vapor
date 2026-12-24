@@ -176,9 +176,12 @@ pub struct StagedExecutorReport {
 /// again would cost the tick thread a quadratic amount of stats.
 #[derive(Default)]
 pub struct MoveHints {
-    /// Sizes of the local files that queued uploads name and the sync
-    /// index has no row for: a rename's new name looks like that.
-    upload_sizes: Option<std::collections::HashSet<u64>>,
+    /// The local files that queued uploads name and the sync index has
+    /// no row for, by their size: a rename's new name looks like that.
+    upload_sizes: Option<std::collections::HashMap<u64, Vec<PathBuf>>>,
+    /// The queued uploads that wait for a name that the cloud folder
+    /// holds under another spelling.
+    behind_a_taken_name: Option<std::collections::HashSet<PathBuf>>,
     /// The same local files, each by its name and its size: a folder
     /// that moved on this device has its files queued under their
     /// names.
@@ -241,14 +244,37 @@ impl MoveHints {
             })
     }
 
-    fn upload_of_size_is_queued(&mut self, state_db: &DurableStateDb, size_bytes: u64) -> bool {
-        self.upload_sizes
-            .get_or_insert_with(|| {
-                Self::new_files_in_the_queue(state_db)
-                    .map(|(_, size)| size)
-                    .collect()
-            })
-            .contains(&size_bytes)
+    /// Whether a queued upload could be the new name of the synced file
+    /// at `deleted`, of `size_bytes`. An upload that waits for the folder
+    /// of that file to leave the cloud, because its own folder is another
+    /// spelling of it, is none: the two would wait for each other.
+    fn an_upload_could_be_a_move(
+        &mut self,
+        state_db: &DurableStateDb,
+        deleted: &Path,
+        size_bytes: u64,
+    ) -> bool {
+        let queued = self.upload_sizes.get_or_insert_with(|| {
+            let mut sizes: std::collections::HashMap<u64, Vec<PathBuf>> = Default::default();
+            for (path, size) in Self::new_files_in_the_queue(state_db) {
+                sizes.entry(size).or_default().push(path);
+            }
+            sizes
+        });
+        let Some(queued) = queued.get(&size_bytes) else {
+            return false;
+        };
+        let behind = self.behind_a_taken_name.get_or_insert_with(|| {
+            state_db
+                .queued_paths_that_wait_for(constants::engine::NAME_TAKEN_WAIT_REASON)
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        });
+        queued.iter().any(|path| {
+            !(behind.contains(path)
+                && crate::name_collision::are_in_two_spellings_of_a_folder(deleted, path))
+        })
     }
 
     /// Whether a queued upload could be the new place of one of the
@@ -2883,7 +2909,13 @@ impl StagedExecutor {
                 }
                 ProviderJobOutcome::Move(Err(error)) => {
                     app.release_work(permit);
-                    self.resolve_provider_failure(app, state_db, &intent, error, now, report)?;
+                    match taken_on_the_way(env, &plan.local_path, &error) {
+                        Some(taken) => {
+                            self.settle_a_taken_name(state_db, env, &intent, &taken, now, report)?
+                        }
+                        None => self
+                            .resolve_provider_failure(app, state_db, &intent, error, now, report)?,
+                    }
                     Ok(None)
                 }
                 other => {
@@ -2973,6 +3005,7 @@ impl StagedExecutor {
                         error.kind,
                         vapor_shared::ProviderErrorKind::NotFound
                             | vapor_shared::ProviderErrorKind::PreconditionFailed
+                            | vapor_shared::ProviderErrorKind::NameTaken
                             | vapor_shared::ProviderErrorKind::Permanent
                     )
                 ) && !move_is_still_owed(state_db, &respelling);
@@ -3092,6 +3125,7 @@ impl StagedExecutor {
                             error.kind,
                             vapor_shared::ProviderErrorKind::NotFound
                                 | vapor_shared::ProviderErrorKind::PreconditionFailed
+                                | vapor_shared::ProviderErrorKind::NameTaken
                                 | vapor_shared::ProviderErrorKind::Permanent
                         ) && respelling.only_this_device_renamed() =>
                     {
@@ -3115,6 +3149,7 @@ impl StagedExecutor {
                             error.kind,
                             vapor_shared::ProviderErrorKind::NotFound
                                 | vapor_shared::ProviderErrorKind::PreconditionFailed
+                                | vapor_shared::ProviderErrorKind::NameTaken
                                 | vapor_shared::ProviderErrorKind::Permanent
                         ) =>
                     {
@@ -3509,11 +3544,7 @@ impl StagedExecutor {
                         && error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
                         && env.sync_mode == vapor_shared::SyncMode::TwoWay;
                     let folder_gone = error.kind == vapor_shared::ProviderErrorKind::FolderGone;
-                    let taken = error.taken.clone().filter(|taken| {
-                        env.local_root.is_some_and(|root| {
-                            plan.local_path.starts_with(taken.path.to_local(root))
-                        })
-                    });
+                    let taken = taken_on_the_way(env, &plan.local_path, &error);
                     if error.kind == vapor_shared::ProviderErrorKind::SourceChanged
                         || a_guard_failed
                         || folder_gone
@@ -5515,6 +5546,25 @@ impl StagedExecutor {
                 .min(Duration::from_secs(
                     constants::engine::NAME_TAKEN_WAIT_LONGEST_SECONDS,
                 ));
+            // The deletion of the other name comes with the rename that
+            // the watcher reports, or with a scan. With none in the queue
+            // after a few looks, a walk of the folder finds what is gone.
+            if intent.wait_count >= constants::engine::NAME_TAKEN_WAITS_BEFORE_A_WALK
+                && !state_db
+                    .queued_kinds_at(&stored)?
+                    .contains(&PendingIntentKind::Delete)
+                && state_db.intents_under(&stored, intent.id)? == 0
+                && let Some(holder) = name.parent()
+            {
+                state_db.enqueue_intents_coalesced(
+                    &[(
+                        holder.to_path_buf(),
+                        PendingIntentKind::ReconcileSubtree,
+                        now,
+                    )],
+                    crate::safeguards::IntentSource::Fresh,
+                )?;
+            }
             state_db.defer_leased(
                 intent.id,
                 now + delay,
@@ -6223,20 +6273,53 @@ fn respelling_to_carry(
     };
     // A move that the cloud is owed goes before everything else at the
     // path, also when the path has a row of its own: the row is right,
-    // and the cloud object is somewhere else.
-    if owed_cloud_move(state_db, &stored).is_some() {
-        return owed_move_to_make(state_db, local_root, &stored);
+    // and the cloud object is somewhere else. Only other capitals of a
+    // folder above its new place go first: the cloud holds that folder
+    // under the old ones, and the provider refuses a move into it. When
+    // nothing but the rows of this very move is under the old ones, the
+    // cloud has no such folder any more, and only this move is left.
+    if let Some(owed) = owed_cloud_move(state_db, &stored) {
+        return respelled_folder_above(env, state_db, local_root, &owed.new)
+            .filter(|(folder, ..)| {
+                owed.owed_from
+                    .as_ref()
+                    .is_some_and(|cloud_at| cloud_at.starts_with(&folder.old))
+                    || state_db
+                        .sync_index_has_rows_under_beside(&folder.old, &owed.old)
+                        .unwrap_or(false)
+            })
+            .or_else(|| owed_move_to_make(state_db, local_root, &stored));
     }
     if state_db.sync_index(&stored).ok()?.is_some() {
         return None;
     }
-    let respelling = stored
-        .parent()
-        .and_then(|folder| {
-            env.move_hints
-                .folder_respelling(state_db, local_root, folder)
-        })
-        .or_else(|| respelling_of(state_db, &stored))?;
+    if let Some(folder) = respelled_folder_above(env, state_db, local_root, &stored) {
+        return Some(folder);
+    }
+    let respelling = respelling_of(state_db, &stored)?;
+    respelling_to_make(env, state_db, local_root, respelling)
+}
+
+/// The change of capitals of a folder above `path` that the cloud does not
+/// have yet, with the two cloud paths of its move.
+fn respelled_folder_above(
+    env: &mut ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    path: &Path,
+) -> Option<(Respelling, RemotePath, RemotePath)> {
+    let respelling = env
+        .move_hints
+        .folder_respelling(state_db, local_root, path.parent()?)?;
+    respelling_to_make(env, state_db, local_root, respelling)
+}
+
+fn respelling_to_make(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    respelling: Respelling,
+) -> Option<(Respelling, RemotePath, RemotePath)> {
     // Other capitals behind a link are no change of a synced name.
     if !not_behind_a_link(Some(local_root), &respelling.new) {
         return None;
@@ -6270,6 +6353,10 @@ fn finish_respelling(
     let mut comparison_replaces_uploads = false;
     state_db.rekey_sync_index_under(&respelling.old, &respelling.new)?;
     state_db.rekey_sync_index(&respelling.old, &respelling.new)?;
+    if respelling.owed_from.is_none() {
+        // What the cloud is still owed in the folder went with it.
+        state_db.rekey_name_carries_under(&respelling.old, &respelling.new)?;
+    }
     crate::type_mismatch::after_rows_moved(state_db, &respelling.old, &respelling.new)?;
     if let Some(local_root) = env.local_root {
         remove_staged_files_moved_along(
@@ -6453,7 +6540,13 @@ fn abandon_respelling(
     } else {
         state_db.remove_sync_index_tree(&respelling.old)?
     };
-    if let Some(folder) = respelling.new.parent() {
+    // The cloud can hold the entry in another folder than this device.
+    let folders: BTreeSet<&Path> = [Some(&respelling.new), respelling.owed_from.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.parent())
+        .collect();
+    for folder in folders {
         state_db.enqueue_intents_coalesced(
             &[(
                 folder.to_path_buf(),
@@ -7461,7 +7554,7 @@ fn plan_delete(
         }
         if env
             .move_hints
-            .upload_of_size_is_queued(state_db, index.size_bytes)
+            .an_upload_could_be_a_move(state_db, &intent.path, index.size_bytes)
         {
             return rename_half_hold(env, intent, now, constants::engine::RENAME_HALF_WAIT_REASON);
         }
@@ -7889,8 +7982,12 @@ fn continue_plan_directory_delete(
     // A folder that is on this device again was not deleted: its
     // children that are gone still expand below, the folder stays.
     let local_folder_present = is_a_folder_here(env.local_root, &plan.local_path);
+    let lists_all_that_it_holds;
     let subtree = match probe.subtree.as_ref() {
-        Some(Ok(crate::provider_jobs::SubtreeListing::Settled(entries))) => entries,
+        Some(Ok(crate::provider_jobs::SubtreeListing::Settled { entries, whole })) => {
+            lists_all_that_it_holds = *whole;
+            entries
+        }
         Some(Ok(crate::provider_jobs::SubtreeListing::Unsettled)) => {
             // Other work renamed or removed folders while the listing
             // ran. What it saw decides nothing, so look again. A wait
@@ -8074,6 +8171,16 @@ fn continue_plan_directory_delete(
         batch.push((local, PendingIntentKind::Delete, now));
     }
     if batch.is_empty() {
+        if !local_folder_present
+            && lists_all_that_it_holds
+            && let Err(error) =
+                forget_rows_that_a_kept_folder_does_not_hold(state_db, env, &plan, subtree)
+        {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot clear the index under a kept folder: {error}"),
+            };
+        }
         crate::logging::info(
             "Keeping a remote directory: every remaining child exists locally or comes down",
             &[
@@ -10525,6 +10632,19 @@ fn waits_for_a_folder(
     Ok(true)
 }
 
+/// The name on the way to `path` that the provider refused because the
+/// cloud folder holds it under another spelling.
+fn taken_on_the_way(
+    env: &ExecutionEnv<'_>,
+    path: &Path,
+    error: &ProviderError,
+) -> Option<vapor_providers::TakenName> {
+    let taken = error.taken.as_deref()?;
+    env.local_root
+        .is_some_and(|root| path.starts_with(taken.path.to_local(root)))
+        .then(|| taken.clone())
+}
+
 /// The folder above `path` that this device must not make in the cloud
 /// ([`crate::folder_waits::FolderWaits::folder_to_keep`]). `None` too
 /// when the object goes to `object`, a cloud path that is not under it:
@@ -11454,6 +11574,57 @@ fn forget_deleted_entry(state_db: &mut DurableStateDb, local_path: &Path, with_f
         );
     }
     forget_upload_record(state_db, local_path);
+}
+
+/// The cloud folder of `plan` stays for what a rule hides in it, and this
+/// device has no folder at the path. A row under it whose file is not in
+/// `listed`, which names all that the cloud folder holds, is of a file that
+/// neither side holds, and it goes. While it is there, it says that this
+/// device still takes the folder out of the cloud, and an upload to another
+/// spelling of the name would wait for that without end. A row with the id
+/// of its cloud object stays: the object can have another name that the
+/// feed has not said yet. With no id nothing can pair the row with a cloud
+/// object any more. When this device moved the folder to another place, its
+/// files go up again there.
+fn forget_rows_that_a_kept_folder_does_not_hold(
+    state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    plan: &TransferPlan,
+    listed: &[vapor_providers::RemoteEntry],
+) -> Result<(), StateDbError> {
+    let Some(asked_at) = plan.probed_at else {
+        return Ok(());
+    };
+    if local_root_is_in_doubt(env, state_db) {
+        return Ok(());
+    }
+    let listed: std::collections::HashSet<PathBuf> = listed
+        .iter()
+        .filter_map(|entry| path_here_under(&plan.local_path, &plan.remote_path, &entry.path))
+        .collect();
+    let mut forgotten = 0_usize;
+    for row in state_db.sync_index_rows_under(&plan.local_path)? {
+        let is_gone_here = entry_here(env.local_root, &row.path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if is_gone_here
+            && row.remote_id.is_none()
+            && row.updated_at < asked_at
+            && !listed.contains(&row.path)
+        {
+            state_db.remove_sync_index(&row.path)?;
+            forgotten += 1;
+        }
+    }
+    if forgotten > 0 {
+        crate::logging::info(
+            "Forgot the sync index rows of files that left both sides, in a cloud folder that stays",
+            &[
+                ("path", plan.local_path.display().to_string()),
+                ("rows", forgotten.to_string()),
+            ],
+        );
+    }
+    Ok(())
 }
 
 /// The deleted `path` left this device, and the cloud, asked at
@@ -21009,13 +21180,30 @@ mod tests {
 
     /// Wraps the filesystem provider and refuses each upload to `asked`
     /// or under it while `taken` says so, as a cloud folder does that
-    /// holds `stored` in its place. The two names of a test can be any
-    /// two names, so it runs on every volume.
+    /// holds `stored` in its place. A move of `stored` itself frees the
+    /// name. The two names of a test can be any two names, so it runs
+    /// on every volume.
     struct NameIsTaken {
         inner: FilesystemProvider,
         asked: &'static str,
         stored: &'static str,
         taken: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl NameIsTaken {
+        fn takes(&self, path: &RemotePath) -> Result<(), ProviderError> {
+            let asked = RemotePath::new(self.asked).expect("path");
+            if self.taken.load(std::sync::atomic::Ordering::SeqCst) && path.is_at_or_under(&asked) {
+                return Err(ProviderError::name_taken(
+                    vapor_providers::TakenName {
+                        path: asked,
+                        stored: self.stored.to_string(),
+                    },
+                    path,
+                ));
+            }
+            Ok(())
+        }
     }
 
     impl vapor_providers::Provider for NameIsTaken {
@@ -21054,19 +21242,21 @@ mod tests {
             &self,
             request: vapor_providers::UploadRequest,
         ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
-            let asked = RemotePath::new(self.asked).expect("path");
-            if self.taken.load(std::sync::atomic::Ordering::SeqCst)
-                && request.remote_path.is_at_or_under(&asked)
-            {
-                return Err(ProviderError::name_taken(
-                    vapor_providers::TakenName {
-                        path: asked,
-                        stored: self.stored.to_string(),
-                    },
-                    &request.remote_path,
-                ));
-            }
+            self.takes(&request.remote_path)?;
             self.inner.begin_upload(request)
+        }
+        fn move_object(
+            &self,
+            from: &RemotePath,
+            to: &RemotePath,
+            op_id: &str,
+            folder_known: Option<&RemotePath>,
+        ) -> Result<(), ProviderError> {
+            if from.as_str() == self.stored {
+                self.taken.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.takes(to)?;
+            self.inner.move_object(from, to, op_id, folder_known)
         }
         fn begin_download(
             &self,
@@ -21231,6 +21421,496 @@ mod tests {
                 "{other:?}"
             );
         }
+    }
+
+    /// A synced file, or a synced folder, moves into a folder whose name
+    /// the cloud folder holds under another spelling. The refusal of the
+    /// move ends as the one of an upload does: a walk of the name says
+    /// what comes next, and no try is repeated.
+    #[test]
+    fn a_move_to_a_taken_name_ends_as_an_upload_to_it_does() {
+        use vapor_shared::SyncMode::{PushOnly, TwoWay};
+        for (mode, a_folder_moves) in [
+            (TwoWay, false),
+            (TwoWay, true),
+            (PushOnly, false),
+            (PushOnly, true),
+        ] {
+            let mut fixture = Fixture::with_provider(|cloud_root| {
+                Box::new(NameIsTaken {
+                    inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                    asked: "docs",
+                    stored: "other",
+                    taken: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                })
+            });
+            fixture.sync_mode = mode;
+            let (old, new) = if a_folder_moves {
+                ("Trip/plan.txt", "docs/Trip/plan.txt")
+            } else {
+                ("plan.txt", "docs/plan.txt")
+            };
+            let docs = fixture.local_root.join("docs");
+            let (was, is) = (fixture.local_root.join(old), fixture.local_root.join(new));
+            for file in [&fixture.cloud_root.join(old), &is] {
+                std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+                std::fs::write(file, b"a plan").expect("file");
+            }
+            seed_synced_index(&mut fixture, &was, b"a plan");
+            if a_folder_moves {
+                let (trip, there) = (docs.join("Trip"), fixture.local_root.join("Trip"));
+                owe_the_move(&mut fixture, &trip, &there, &there);
+            }
+            fixture
+                .state_db
+                .enqueue_intent(&is, PendingIntentKind::Upload, timestamp_ms(0))
+                .expect("upload");
+            let mut taken = Vec::new();
+            for _ in 0..8 {
+                let Some(intent) = fixture
+                    .state_db
+                    .lease_next_ready(fixture_now())
+                    .expect("lease")
+                else {
+                    break;
+                };
+                if intent.kind == PendingIntentKind::ReconcileSubtree {
+                    // A walk is for the runtime.
+                    fixture.state_db.complete_leased(intent.id).expect("a walk");
+                    continue;
+                }
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, timestamp_ms(0));
+                let report = fixture.run_to_quiescence(8);
+                assert_eq!(report.failed, 0, "{new}");
+                taken.extend(report.names_taken);
+            }
+            taken.dedup();
+            let left = fixture.state_db.queue_depth().expect("depth");
+            assert_eq!(left, 0, "{new}: no try is repeated");
+            assert_eq!(
+                fixture.state_db.name_carries().expect("read"),
+                Vec::new(),
+                "{new}: no move is owed"
+            );
+            assert_eq!(taken, vec![(docs, "other".to_string())], "{new}");
+            assert!(
+                fixture.cloud_root.join(old).is_file(),
+                "{new}: the refusal removes nothing"
+            );
+            assert!(!fixture.cloud_root.join("docs").exists(), "{new}");
+        }
+    }
+
+    /// The cloud folder `other` has the place of `docs`, and a rule hides a
+    /// file in it. Another device removed `other/gone.txt`, and `other`
+    /// left this device. The deletion of `other` keeps the folder for the
+    /// hidden file, and forgets the file that neither side has: its row
+    /// would say for ever that this device takes the folder away, and the
+    /// upload to `docs` would wait for that.
+    #[test]
+    fn a_folder_that_stays_for_a_hidden_file_ends_the_wait_for_its_name() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(NameIsTaken {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                asked: "docs",
+                stored: "other",
+                taken: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            })
+        });
+        hide(&mut fixture, &["*.hidden"]);
+        let at = |fixture: &Fixture, name: &str| fixture.local_root.join(name);
+        std::fs::create_dir(fixture.cloud_root.join("other")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("other/x.hidden"), b"stays").expect("hidden");
+        let gone = at(&fixture, "other/gone.txt");
+        seed_synced_index(&mut fixture, &gone, b"synced before");
+        let new = at(&fixture, "docs/new.txt");
+        std::fs::create_dir(at(&fixture, "docs")).expect("folder");
+        std::fs::write(&new, b"new here").expect("file");
+        for (path, kind) in [
+            (at(&fixture, "other"), PendingIntentKind::Delete),
+            (new, PendingIntentKind::Upload),
+        ] {
+            fixture
+                .state_db
+                .enqueue_intent(&path, kind, timestamp_ms(0))
+                .expect("intent");
+        }
+        let mut taken = Vec::new();
+        for _ in 0..64 {
+            // The deletion gets its turn while the upload waits.
+            fixture.now += Duration::from_secs(5);
+            let now = fixture.now;
+            let Some(intent) = fixture.state_db.lease_next_ready(now).expect("lease") else {
+                continue;
+            };
+            if intent.kind == PendingIntentKind::ReconcileSubtree {
+                fixture.state_db.complete_leased(intent.id).expect("a walk");
+                continue;
+            }
+            fixture.executor.try_start(&mut fixture.app, intent, now);
+            taken.extend(fixture.run_to_quiescence_at(now, 8).names_taken);
+        }
+        assert_eq!(
+            fixture.state_db.sync_index(&gone).expect("index"),
+            None,
+            "the row of the file that neither side has"
+        );
+        assert_eq!(taken, vec![(at(&fixture, "docs"), "other".to_string())]);
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+        assert!(fixture.cloud_root.join("other/x.hidden").is_file());
+    }
+
+    /// A cloud folder that stays for a hidden file forgets a row only when
+    /// both sides answered that they have no such file.
+    #[test]
+    fn a_kept_cloud_folder_keeps_each_row_that_can_still_count() {
+        use crate::provider_jobs::{LISTING_CAP, SUBTREE_LISTING_CAP};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Row {
+            OfNeitherSide,
+            WithAnId,
+            NewerThanTheQuestion,
+            NotInACappedList,
+            #[cfg(unix)]
+            InAFolderThatCannotBeRead,
+        }
+        for row in [
+            Row::OfNeitherSide,
+            Row::WithAnId,
+            Row::NewerThanTheQuestion,
+            Row::NotInACappedList,
+            #[cfg(unix)]
+            Row::InAFolderThatCannotBeRead,
+        ] {
+            let mut fixture = Fixture::new();
+            hide(&mut fixture, &["*.hidden"]);
+            let there = fixture.cloud_root.join("box/other");
+            std::fs::create_dir_all(&there).expect("cloud folder");
+            std::fs::write(there.join("x.hidden"), b"stays").expect("hidden");
+            let gone = fixture.local_root.join("box/other/gone.txt");
+            seed_synced_index(&mut fixture, &gone, b"synced");
+            let now = fixture.now;
+            let mut set = |at| {
+                fixture
+                    .state_db
+                    .set_sync_index(&gone, "hash", 6, None, None, "op-mine", at)
+                    .expect("row");
+            };
+            match row {
+                Row::WithAnId => fixture
+                    .state_db
+                    .set_sync_index_remote_id(&gone, "id-1")
+                    .expect("id"),
+                Row::NewerThanTheQuestion => set(now + Duration::from_secs(60)),
+                Row::NotInACappedList => LISTING_CAP.set(1),
+                _ => {}
+            }
+            #[cfg(unix)]
+            let above = fixture.local_root.join("box");
+            #[cfg(unix)]
+            let mode = |mode| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&above, std::fs::Permissions::from_mode(mode))
+                    .expect("mode");
+            };
+            #[cfg(unix)]
+            if row == Row::InAFolderThatCannotBeRead {
+                std::fs::create_dir(&above).expect("folder");
+                mode(0o000);
+            }
+            let folder = fixture.local_root.join("box/other");
+            let deletion = fixture.enqueue_and_lease(&folder, PendingIntentKind::Delete);
+            fixture.executor.try_start(&mut fixture.app, deletion, now);
+            let report = fixture.run_to_quiescence_at(now, 8);
+            LISTING_CAP.set(SUBTREE_LISTING_CAP);
+            #[cfg(unix)]
+            if row == Row::InAFolderThatCannotBeRead {
+                mode(0o755);
+            }
+
+            assert_eq!(report.failed, 0, "{row:?}");
+            assert!(there.join("x.hidden").is_file(), "{row:?}");
+            assert_eq!(
+                has_row(&fixture, "box/other/gone.txt"),
+                row != Row::OfNeitherSide,
+                "{row:?}"
+            );
+        }
+    }
+
+    /// Both sides gave the folder `Docs/Trip` another name, and this device
+    /// gave `Docs` other capitals too. The capitals go first, because the
+    /// provider refuses a move into the folder under the new ones, and the
+    /// owed move follows the folder. The name of this device stays, and
+    /// nothing goes up again.
+    #[test]
+    fn other_capitals_of_a_folder_go_before_the_owed_move_into_it() {
+        let mut fixture = Fixture::new();
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // `Docs` and `docs` are two folders on this volume.
+            return;
+        }
+        // The rows of an owed move that is all that is left of `Docs` say
+        // nothing about its capitals: the cloud has no such folder.
+        for (root, file) in [
+            (&fixture.cloud_root, "Travel/Voyage/plan.txt"),
+            (&fixture.local_root, "docs/Journey/plan.txt"),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+            std::fs::write(path, b"synced").expect("file");
+        }
+        let at = |fixture: &Fixture, name: &str| fixture.local_root.join(name);
+        let row = at(&fixture, "Docs/Trip/plan.txt");
+        seed_synced_index(&mut fixture, &row, b"synced");
+        let (new, rows_at, cloud_at) = (
+            at(&fixture, "docs/Journey"),
+            at(&fixture, "Docs/Trip"),
+            at(&fixture, "Travel/Voyage"),
+        );
+        owe_the_move(&mut fixture, &new, &rows_at, &cloud_at);
+        run_the_queue_to_its_end(&mut fixture);
+        assert!(fixture.cloud_root.join("docs/Journey/plan.txt").is_file());
+        assert!(
+            has_row(&fixture, "docs/Journey/plan.txt"),
+            "the rows go with the move"
+        );
+
+        let mut fixture = Fixture::new();
+        for (root, files) in [
+            (&fixture.cloud_root, ["Docs/Voyage/plan.txt", "Docs/b.txt"]),
+            (&fixture.local_root, ["docs/Journey/plan.txt", "docs/b.txt"]),
+        ] {
+            for file in files {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+                std::fs::write(path, b"synced").expect("file");
+            }
+        }
+        for row in ["Docs/Trip/plan.txt", "Docs/b.txt"] {
+            let row = at(&fixture, row);
+            seed_synced_index(&mut fixture, &row, b"synced");
+        }
+        let (new, rows_at, cloud_at) = (
+            at(&fixture, "docs/Journey"),
+            at(&fixture, "Docs/Trip"),
+            at(&fixture, "Docs/Voyage"),
+        );
+        owe_the_move(&mut fixture, &new, &rows_at, &cloud_at);
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert_eq!(stored_names_in(&fixture.cloud_root), ["docs"]);
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root.join("docs")),
+            ["Journey", "b.txt"]
+        );
+        assert_eq!(fixture.state_db.name_carries().expect("read"), Vec::new());
+        assert!(has_row(&fixture, "docs/Journey/plan.txt") && has_row(&fixture, "docs/b.txt"));
+    }
+
+    /// The user gives a synced folder another spelling, and moves a file
+    /// from outside into it. The file from outside goes first, and the
+    /// cloud folder still has the old name. The file waits, nobody is
+    /// asked, and the comparison after the move of the folder sends it.
+    #[test]
+    fn a_file_that_moves_into_a_renamed_folder_before_the_folder_waits_for_it() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(NameIsTaken {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                asked: "docs",
+                stored: "other",
+                taken: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            })
+        });
+        for (old, new) in [
+            ("notes.txt", "docs/notes.txt"),
+            ("other/kept.txt", "docs/kept.txt"),
+        ] {
+            let (there, here) = (fixture.cloud_root.join(old), fixture.local_root.join(new));
+            for file in [&there, &here] {
+                std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+                std::fs::write(file, old).expect("file");
+            }
+            let modified = std::fs::metadata(&here)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            fixture
+                .state_db
+                .set_sync_index(
+                    &fixture.local_root.join(old),
+                    &hash_hex_of_bytes(old.as_bytes()),
+                    old.len() as u64,
+                    modified,
+                    None,
+                    "op-mine",
+                    timestamp_ms(0),
+                )
+                .expect("row");
+        }
+        let run = |fixture: &mut Fixture, intent: DurableIntentRecord, now: SystemTime| {
+            let id = intent.id;
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0));
+            let report = fixture.run_to_quiescence_at(now, 8);
+            assert_eq!((report.failed, report.names_taken), (0, Vec::new()));
+            fixture.state_db.intent_record(id).expect("read")
+        };
+        let (docs, other) = (
+            fixture.local_root.join("docs"),
+            fixture.local_root.join("other"),
+        );
+        let upload = fixture.enqueue_and_lease(&docs.join("notes.txt"), PendingIntentKind::Upload);
+        let waits = run(&mut fixture, upload, fixture_now()).expect("the file waits");
+        assert_eq!(
+            waits.last_error.as_deref(),
+            Some(constants::engine::NAME_TAKEN_WAIT_REASON)
+        );
+        assert!(fixture.cloud_root.join("notes.txt").is_file());
+
+        owe_the_move(&mut fixture, &docs, &other, &other);
+        let carrier = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the intent that makes the move");
+        run(&mut fixture, carrier, fixture_now());
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root.join("docs")),
+            ["kept.txt"]
+        );
+
+        // The comparison that follows the move takes the place of the
+        // upload that waited: it finds the file, and queues it again.
+        let later = fixture_now() + Duration::from_secs(10);
+        let walk = fixture
+            .state_db
+            .lease_next_ready(later)
+            .expect("lease")
+            .expect("the comparison of the folder");
+        assert_eq!(
+            (walk.path.as_path(), walk.kind),
+            (docs.as_path(), PendingIntentKind::ReconcileSubtree)
+        );
+        fixture.state_db.complete_leased(walk.id).expect("the walk");
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+        let upload = fixture.enqueue_and_lease(&docs.join("notes.txt"), PendingIntentKind::Upload);
+        assert_eq!(run(&mut fixture, upload, later), None);
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root.join("docs")),
+            ["kept.txt", "notes.txt"]
+        );
+        assert!(!fixture.cloud_root.join("notes.txt").exists());
+    }
+
+    /// Both sides gave a folder another place, and the cloud refuses the
+    /// move for good. The folder of each place is compared: the files are
+    /// under the one here, and under the other in the cloud.
+    #[test]
+    fn a_move_of_both_sides_that_is_refused_scans_both_places() {
+        let mut fixture = Fixture::new();
+        let at = |fixture: &Fixture, name: &str| fixture.local_root.join(name);
+        let respelling = Respelling {
+            old: at(&fixture, "Docs/Trip"),
+            new: at(&fixture, "Travel/Trip"),
+            owed_from: Some(at(&fixture, "Pictures/Voyage")),
+        };
+        abandon_respelling(
+            &mut fixture.state_db,
+            &respelling,
+            &ProviderError::permanent("refused"),
+            timestamp_ms(0),
+        )
+        .expect("abandon");
+        let mut walks = fixture
+            .state_db
+            .queued_paths_of_kind(PendingIntentKind::ReconcileSubtree)
+            .expect("queue");
+        walks.sort();
+        assert_eq!(
+            walks,
+            vec![at(&fixture, "Pictures"), at(&fixture, "Travel")]
+        );
+    }
+
+    /// The upload of `docs/a.txt` waits for the folder `Docs` to leave the
+    /// cloud. The deletion of `Docs/a.txt` waits for no such upload, or
+    /// the two would wait for each other.
+    #[test]
+    fn a_deletion_waits_for_no_upload_that_waits_for_it() {
+        let mut fixture = Fixture::new();
+        let file = fixture.local_root.join("docs/a.txt");
+        std::fs::create_dir(fixture.local_root.join("docs")).expect("folder");
+        std::fs::write(&file, b"payload").expect("file");
+        let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+        let could_be = |fixture: &Fixture, deleted: &str| {
+            MoveHints::default().an_upload_could_be_a_move(
+                &fixture.state_db,
+                &fixture.local_root.join(deleted),
+                7,
+            )
+        };
+        assert!(could_be(&fixture, "Docs/a.txt"), "the upload had no try");
+        fixture
+            .state_db
+            .defer_leased(
+                upload.id,
+                timestamp_ms(0),
+                constants::engine::NAME_TAKEN_WAIT_REASON,
+            )
+            .expect("the name is taken");
+        assert!(!could_be(&fixture, "Docs/a.txt"));
+        assert!(!could_be(&fixture, "Docs/Sub/a.txt"));
+        assert!(could_be(&fixture, "other/a.txt"), "it can be a move still");
+        assert!(could_be(&fixture, "a.txt"));
+    }
+
+    /// An upload waits for another spelling of its folder to leave the
+    /// cloud, and no deletion of that one is in the queue. From the fourth
+    /// look on, each look asks for a walk of the folder above, which finds
+    /// what is gone.
+    #[test]
+    fn an_upload_that_waits_with_no_deletion_in_the_queue_asks_for_a_walk() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(NameIsTaken {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                asked: "docs",
+                stored: "other",
+                taken: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            })
+        });
+        let file = fixture.local_root.join("docs/a.txt");
+        std::fs::create_dir(fixture.local_root.join("docs")).expect("folder");
+        std::fs::write(&file, b"new here").expect("file");
+        let row = fixture.local_root.join("other/old.txt");
+        seed_synced_index(&mut fixture, &row, b"synced");
+        let mut upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+        let mut walks = Vec::new();
+        for look in 1..=5_u64 {
+            let now = fixture_now() + Duration::from_secs(1_000 * look);
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0));
+            fixture.run_to_quiescence_at(now, 8);
+            loop {
+                let next = fixture
+                    .state_db
+                    .lease_next_ready(now + Duration::from_secs(900))
+                    .expect("lease")
+                    .expect("the upload waits");
+                if next.kind != PendingIntentKind::ReconcileSubtree {
+                    upload = next;
+                    break;
+                }
+                walks.push((look, next.path.clone()));
+                fixture.state_db.complete_leased(next.id).expect("a walk");
+            }
+        }
+        let root = fixture.local_root.clone();
+        assert_eq!(walks, vec![(4, root.clone()), (5, root)]);
     }
 
     /// A name that the user was asked about asks for no other walk, also

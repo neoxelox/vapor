@@ -232,8 +232,9 @@ thread_local! {
     /// that holds another root at that moment.
     static AFTER_THE_ROOT_IS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-    /// Runs once in an upload, after its looks at the target and before
-    /// it makes the folders on the way: the cloud changes in between.
+    /// Runs once in an upload or a move, after its looks at the target
+    /// and before it makes the folders on the way: the cloud changes in
+    /// between.
     static BEFORE_THE_FOLDERS_ARE_MADE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1534,27 +1535,6 @@ impl FilesystemProvider {
         })
     }
 
-    /// Gives each folder on the way to `directory` the spelling the
-    /// path asks for. On a volume that folds names, a folder renamed
-    /// in spelling only resolves to the old folder, so a move into
-    /// `Photos/` would land in `photos/` and the rename of the folder
-    /// would never reach the cloud.
-    fn respell_folders(&self, root: &Path, directory: &Path) -> io::Result<()> {
-        let Ok(below_root) = directory.strip_prefix(root) else {
-            return Ok(());
-        };
-        let mut folder = root.to_path_buf();
-        for name in below_root.components() {
-            folder.push(name);
-            if let Some(stored) = stored_under_another_spelling(&folder)
-                && stored.parent() == folder.parent()
-            {
-                fs::rename(&stored, &folder)?;
-            }
-        }
-        Ok(())
-    }
-
     /// The first name on the way to `target`, its own included, that the
     /// cloud folder stores under another spelling than `remote` asks
     /// for. The nearest entry that exists decides: under a folder that
@@ -1808,6 +1788,16 @@ impl Provider for FilesystemProvider {
                      the move waits for that spelling"
                 )));
             }
+            // A folder gets another name by a move of its own, and never
+            // on the way of what goes into it: the one in the cloud can
+            // be another folder, which a rule hides on this device.
+            let no_name_is_taken = || match Self::taken_name(&root, parent, to) {
+                Some(taken) => Err(ProviderError::name_taken(taken, to)),
+                None => Ok(()),
+            };
+            no_name_is_taken()?;
+            #[cfg(test)]
+            BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
             make_folders_below(known.as_ref().map(|(_, path)| path.as_path()), parent).map_err(
                 |error| {
                     if let Some((known, path)) = &known
@@ -1824,14 +1814,25 @@ impl Provider for FilesystemProvider {
                     ))
                 },
             )?;
-            self.respell_folders(&root, parent).map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot rename the destination directory for {to}: {error}"
-                ))
-            })?;
+            // A folder can have come since the look.
+            no_name_is_taken()?;
         }
-        fs::rename(&resolved_from, &resolved_to).map_err(|error| {
-            ProviderError::transient(format!("cannot move {from} to {to}: {error}"))
+        // An object can have come to the new name since the look. The new
+        // name of a respelled source is the source itself.
+        let moved = if respelling_the_source {
+            fs::rename(&resolved_from, &resolved_to)
+        } else {
+            move_to_a_free_name(
+                &resolved_from,
+                &resolved_to,
+                vapor_platform::fs_ops::atomic_noclobber_rename,
+            )
+        };
+        moved.map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => {
+                ProviderError::precondition_failed(format!("move destination {to} already exists"))
+            }
+            _ => ProviderError::transient(format!("cannot move {from} to {to}: {error}")),
         })?;
         self.tags
             .relocate_side_file(&resolved_from, &resolved_to)
@@ -3194,6 +3195,22 @@ impl KnownFolder {
     /// the folder. A folder that cannot be looked at is not gone.
     fn refusal(&self, remote: &RemotePath) -> Option<ProviderError> {
         nothing_is_at(&self.path).then(|| ProviderError::folder_gone(&self.remote, remote))
+    }
+}
+
+/// Moves `from` to `to` with `rename`, which replaces nothing. A volume
+/// that has no such rename says so only when the name is free, so the
+/// plain rename follows it at once there.
+fn move_to_a_free_name(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match rename(from, to) {
+        Err(error) if vapor_platform::fs_ops::volume_has_no_noclobber_rename(&error) => {
+            fs::rename(from, to)
+        }
+        moved => moved,
     }
 }
 
@@ -6572,13 +6589,8 @@ mod tests {
         assert_eq!(names(&root.join("photos")), vec!["Report.txt"]);
 
         provider
-            .move_object(
-                &RemotePath::new("photos/Report.txt").expect("path"),
-                &RemotePath::new("Photos/Report.txt").expect("path"),
-                "op-2",
-                None,
-            )
-            .expect("a move into the folder's new spelling");
+            .move_object(&remote("photos"), &remote("Photos"), "op-2", None)
+            .expect("a change of spelling of the folder is a move of the folder");
         if fs::symlink_metadata(root.join("PHOTOS")).is_ok() {
             // A volume that folds names holds one folder; it took the
             // new spelling.
@@ -6588,6 +6600,151 @@ mod tests {
             fs::read(root.join("Photos/Report.txt")).expect("moved"),
             b"payload"
         );
+    }
+
+    /// What goes into a folder says nothing about the name of the folder,
+    /// which can be another one that a rule hides on the device. The
+    /// names of the cloud folder stay, also for a file or a folder that
+    /// comes from inside it, and no folder is made.
+    #[test]
+    fn a_move_into_a_folder_gives_it_no_other_capitals() {
+        // The folder in the cloud, the source, the target, and the name
+        // that is taken with the spelling that is stored.
+        for (stored, source, target, taken, spelling) in [
+            ("Docs", "a.txt", "docs/a.txt", "docs", "Docs"),
+            ("Docs", "a.txt", "docs/new/a.txt", "docs", "Docs"),
+            (
+                "Top/Docs",
+                "Top/a.txt",
+                "Top/docs/a.txt",
+                "Top/docs",
+                "Docs",
+            ),
+            ("Docs", "Docs/a.txt", "docs/a.txt", "docs", "Docs"),
+            ("Docs/Sub", "Docs/a.txt", "docs/sub/a.txt", "docs", "Docs"),
+        ] {
+            let dir = tempfile::TempDir::new().expect("dir");
+            let provider = provider_at(dir.path());
+            let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+            fs::create_dir_all(root.join(stored)).expect("dir");
+            if fs::symlink_metadata(root.join(stored.to_uppercase())).is_err() {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            fs::write(root.join(stored).join("hidden.txt"), b"hidden").expect("seed");
+            fs::write(root.join(source), b"payload").expect("seed");
+
+            let held = || fs::read_dir(root.join(stored)).expect("list").count();
+            let before = held();
+            let error = provider
+                .move_object(&remote(source), &remote(target), "op-1", None)
+                .expect_err("the name is taken");
+
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::NameTaken,
+                "{target}"
+            );
+            let named = error.taken.expect("the two names");
+            assert_eq!(
+                (named.path, named.stored.as_str()),
+                (remote(taken), spelling),
+                "{target}"
+            );
+            assert_eq!(
+                vapor_shared::paths::stored_spelling(&root.join(stored)),
+                vapor_shared::paths::StoredSpelling::Exact,
+                "{target}: the folder keeps its name"
+            );
+            assert!(root.join(source).is_file(), "{target}: the file stays");
+            assert_eq!(held(), before, "{target}: nothing is made in the folder");
+        }
+    }
+
+    /// The user puts a folder into a new one that differs from it in
+    /// spelling only. The cloud folder cannot go into itself, so the move
+    /// is refused before anything gets another name.
+    #[test]
+    fn a_folder_that_goes_into_another_spelling_of_itself_stays_as_it_is() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let provider = provider_at(dir.path());
+        let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+        fs::create_dir(root.join("Docs")).expect("dir");
+        fs::write(root.join("Docs/a.txt"), b"payload").expect("seed");
+        if fs::symlink_metadata(root.join("DOCS")).is_err() {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        let error = provider
+            .move_object(&remote("Docs"), &remote("docs/Docs"), "op-1", None)
+            .expect_err("the name is taken");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::NameTaken);
+        assert_eq!(
+            vapor_shared::paths::stored_spelling(&root.join("Docs/a.txt")),
+            vapor_shared::paths::StoredSpelling::Exact
+        );
+        assert_eq!(fs::read_dir(root.join("Docs")).expect("list").count(), 1);
+    }
+
+    /// On macOS, exFAT, FAT32, SMB, and NFS have no rename that replaces
+    /// nothing. Only that answer gets the plain rename.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_with_no_safe_rename_gets_the_plain_one() {
+        // `ENOTSUP`, `EEXIST`, `EACCES`, and `ENOENT`, as macOS numbers them.
+        for (answer, moves) in [(45, true), (17, false), (13, false), (2, false)] {
+            let dir = tempfile::TempDir::new().expect("dir");
+            let (from, to) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+            fs::write(&from, b"payload").expect("seed");
+            let moved =
+                move_to_a_free_name(&from, &to, |_, _| Err(io::Error::from_raw_os_error(answer)));
+            assert_eq!(moved.is_ok(), moves, "{answer}");
+            assert_eq!((from.exists(), to.exists()), (!moves, moves), "{answer}");
+        }
+    }
+
+    /// Another device changes the cloud folder between the look of a move
+    /// and its last step. The move gives a folder that came no other
+    /// name, and replaces no file that came.
+    #[test]
+    fn a_move_changes_nothing_that_came_since_its_look() {
+        for (came, kind) in [
+            ("Docs/there.txt", vapor_shared::ProviderErrorKind::NameTaken),
+            (
+                "docs/a.txt",
+                vapor_shared::ProviderErrorKind::PreconditionFailed,
+            ),
+        ] {
+            let dir = tempfile::TempDir::new().expect("dir");
+            let provider = provider_at(dir.path());
+            let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+            fs::write(root.join("a.txt"), b"payload").expect("seed");
+            if came.starts_with("Docs") && fs::symlink_metadata(root.join("A.TXT")).is_err() {
+                // Two spellings are two folders on this volume.
+                continue;
+            }
+            let file = root.join(came);
+            let comes = file.clone();
+            BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::create_dir(comes.parent().expect("folder")).expect("folder");
+                    fs::write(comes, b"another device").expect("file");
+                }));
+            });
+
+            let error = provider
+                .move_object(&remote("a.txt"), &remote("docs/a.txt"), "op-1", None)
+                .expect_err("the cloud changed");
+
+            assert_eq!(error.kind, kind, "{came}");
+            assert_eq!(fs::read(&file).expect("stays"), b"another device");
+            assert_eq!(
+                vapor_shared::paths::stored_spelling(&file),
+                vapor_shared::paths::StoredSpelling::Exact,
+                "{came}"
+            );
+            assert_eq!(fs::read(root.join("a.txt")).expect("source"), b"payload");
+        }
     }
 
     #[test]

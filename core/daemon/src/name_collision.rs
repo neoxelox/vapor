@@ -43,6 +43,21 @@ pub fn exactly_present(path: &Path) -> bool {
     local_spelling(path) == LocalSpelling::Exact
 }
 
+/// Whether the first name in which `one` and `other` differ is the same
+/// name in two spellings, and the name of a folder of both.
+pub fn are_in_two_spellings_of_a_folder(one: &Path, other: &Path) -> bool {
+    let (Some(one), Some(other)) = (one.parent(), other.parent()) else {
+        return false;
+    };
+    one.components()
+        .zip(other.components())
+        .find(|(one, other)| one != other)
+        .is_some_and(|(one, other)| {
+            let folded = |name: std::path::Component<'_>| fold(&name.as_os_str().to_string_lossy());
+            folded(one) == folded(other)
+        })
+}
+
 /// The existing local file `target` would alias, if any: the entry is
 /// there under another spelling of its own name. A parent folder that
 /// is spelled differently is not an alias of the file.

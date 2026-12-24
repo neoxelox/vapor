@@ -1198,7 +1198,10 @@ pub trait Provider: Send + Sync {
     /// content and tagging it with `op_id`, when
     /// `supports_server_side_move`. A missing source reports
     /// `NotFound`; an occupied destination reports
-    /// `PreconditionFailed` so the engine never overwrites by moving.
+    /// `PreconditionFailed` so the engine never overwrites by moving. A
+    /// folder on the way that the backend holds under another spelling
+    /// keeps its name, and the move reports `NameTaken`: only a move of
+    /// the folder itself gives it another one.
     /// `folder_known` is the deepest folder above `to` that the engine
     /// knows, with the rule of [`UploadRequest::folder_known`].
     fn move_object(
