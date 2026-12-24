@@ -2803,6 +2803,20 @@ impl StagedExecutor {
                         .and_then(|stat| stat.as_ref().ok())
                         .and_then(|entry| entry.as_ref())
                         .and_then(|entry| entry.op_id.as_deref());
+                    // The cloud can make a move whose answer was lost
+                    // after another file took the object, or after a save
+                    // went into it.
+                    let own_tag = own_op_id_prefix(env.device_id, env.profile_id);
+                    if cloud_op_id.is_some_and(|op_id| op_id.starts_with(&own_tag)) {
+                        let found = probe.stat.as_ref().and_then(|stat| stat.as_ref().ok());
+                        let found = found.and_then(|entry| entry.as_ref());
+                        send_again_what_lost_its_object(
+                            state_db,
+                            found.and_then(|entry| entry.id.as_deref()),
+                            &plan.local_path,
+                            now,
+                        )?;
+                    }
                     // Whatever the local file holds now: the object
                     // may be an upload of this device that no index
                     // row records.
@@ -2866,19 +2880,11 @@ impl StagedExecutor {
                                 &op_id,
                                 now,
                             );
-                            let id = remote_entry.and_then(|entry| entry.id.as_deref());
-                            // The cloud can make a move whose answer was
-                            // lost after another file took the object.
-                            let own_tag = own_op_id_prefix(env.device_id, env.profile_id);
-                            if cloud_op_id.is_some_and(|op_id| op_id.starts_with(&own_tag)) {
-                                send_again_what_lost_its_object(
-                                    state_db,
-                                    id,
-                                    &plan.local_path,
-                                    now,
-                                )?;
-                            }
-                            record_remote_id(state_db, &plan.local_path, id);
+                            record_remote_id(
+                                state_db,
+                                &plan.local_path,
+                                remote_entry.and_then(|entry| entry.id.as_deref()),
+                            );
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
@@ -5152,13 +5158,21 @@ impl StagedExecutor {
         // upload, and the deletion removes the old object. An object that
         // a running move takes is passed over too, one to other capitals
         // included: with ids, a second move takes it from the first new
-        // name again.
+        // name again. So is the object of a file with work in hand: an
+        // upload can write into the object after the move. And so is the
+        // object of an upload with no recorded outcome: it can hold what that
+        // upload sent, and not the content of the row. A record that cannot be
+        // read counts as one.
         let source = move_source_for(state_db, env, app, &intent, &plan, |source, from| {
             let gets_another_name = self
                 .respells_running
                 .keys()
                 .any(|old| is_at_under_or_above(&source.path, old));
-            if gets_another_name || self.a_move_takes_from(&source.path, Some(from)) {
+            if gets_another_name
+                || self.a_move_takes_from(&source.path, Some(from))
+                || self.has_work_that_can_write_at(&source.path)
+                || !matches!(state_db.upload_record(&source.path), Ok(None))
+            {
                 return false;
             }
             let deletion_on_its_way = self.deletion_is_on_its_way(&source.path, from);
@@ -5701,6 +5715,18 @@ impl StagedExecutor {
                 && !matches!(execution.stage, ActiveStage::Planner { .. })
                 && (execution.intent.path == path
                     || cloud_path_of_a_deletion(&execution.stage) == Some(from))
+        })
+    }
+
+    /// Whether work of `path` that is no deletion is in hand, in any stage. The
+    /// look of an upload finds the object, and a provider with ids then writes
+    /// into that object, also after a move gave it another name. The file can be
+    /// away for a moment, as when an editor writes it new.
+    fn has_work_that_can_write_at(&self, path: &Path) -> bool {
+        let path = path_in_work_key(path);
+        self.active.values().any(|execution| {
+            execution.intent.kind != PendingIntentKind::Delete
+                && path_in_work_key(&execution.intent.path) == path
         })
     }
 

@@ -764,6 +764,12 @@ impl GdFile {
     fn version_id(&self) -> Option<&str> {
         self.head_revision_id.as_deref().filter(|id| !id.is_empty())
     }
+
+    /// The op-id tag that the last upload or move of Vapor left.
+    fn tag(&self) -> Option<&str> {
+        let properties = self.app_properties.as_ref()?;
+        properties.get(OP_ID_PROPERTY).map(String::as_str)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1599,6 +1605,9 @@ fn epoch_millis_now() -> u64 {
 /// How many uploads this provider remembers as its own
 /// ([`GoogleDriveProvider::own_writes`]).
 const OWN_WRITES_MAX: usize = 512;
+/// How many moves of this provider it remembers
+/// ([`GoogleDriveProvider::own_moves`]).
+const OWN_MOVES_MAX: usize = 512;
 
 /// One upload that this provider made: the file, what it wrote, and
 /// the id of the version when the answer of the commit gave one.
@@ -2081,6 +2090,11 @@ pub struct GoogleDriveProvider {
     /// this device is in the list of the versions too, and it is no
     /// write of another device.
     own_writes: Arc<Mutex<std::collections::VecDeque<OwnWrite>>>,
+    /// The tags of the last moves that this provider asked for, also of one
+    /// whose answer was lost: Drive can make it later. The last check of an
+    /// overwrite reads it. A file that this device moved is another one than
+    /// the upload means, and one that another device renamed is the same.
+    own_moves: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// [`OWN_VERSION_LISTED_WITHIN`], as a value that a test can set.
     own_version_listed_within: Duration,
     /// The creates of this provider whose checks are owed, and what
@@ -2138,6 +2152,7 @@ impl GoogleDriveProvider {
             replaced: Arc::default(),
             replaced_running: Mutex::new(()),
             own_writes: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            own_moves: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             own_version_listed_within: OWN_VERSION_LISTED_WITHIN,
             twins: Arc::default(),
             twins_running: Mutex::new(()),
@@ -5151,6 +5166,16 @@ impl Provider for GoogleDriveProvider {
             OP_ID_PROPERTY: op_id,
             OP_MOVED_PROPERTY: moved_mark(op_id),
         });
+        {
+            let mut own_moves = self
+                .own_moves
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            own_moves.push_back(op_id.to_string());
+            while own_moves.len() > OWN_MOVES_MAX {
+                own_moves.pop_front();
+            }
+        }
         let _: GdFile = self.api_json("PATCH", url, Some(body))?;
         self.evict_path(from.as_str());
         self.cache_mapping(to.as_str(), &file.id);
@@ -5501,6 +5526,7 @@ impl Provider for GoogleDriveProvider {
         let overwritten = existing
             .as_ref()
             .and_then(|file| Some((file.parents.first()?.clone(), file.name.clone())));
+        let tag_before = existing.as_ref().and_then(GdFile::tag).map(str::to_string);
         let open = twins::OpenUpload::begin(
             &self.twins,
             existing.as_ref().map(|file| file.id.as_str()),
@@ -5516,6 +5542,7 @@ impl Provider for GoogleDriveProvider {
             folder_ids: folder_paths(folders),
             _open: open,
             overwritten,
+            tag_before,
             file_id: existing.map(|file| file.id),
             metadata,
             source,
@@ -5530,6 +5557,7 @@ impl Provider for GoogleDriveProvider {
             began_modified: began_with.modified().ok(),
             replaced: self.replaced.clone(),
             own_writes: self.own_writes.clone(),
+            own_moves: self.own_moves.clone(),
             op_id: request.op_id.clone(),
             reverified_at: None,
             looked_at: None,
@@ -6752,6 +6780,8 @@ struct GdriveUploadSession {
     root_id: Option<String>,
     /// Shared with the provider ([`GoogleDriveProvider::own_writes`]).
     own_writes: Arc<Mutex<std::collections::VecDeque<OwnWrite>>>,
+    /// Shared with the provider ([`GoogleDriveProvider::own_moves`]).
+    own_moves: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// The tag this upload puts on the file.
     op_id: String,
     /// When the last re-verification before a commit began, on the
@@ -6772,6 +6802,8 @@ struct GdriveUploadSession {
     /// The folder and the name of the file that is overwritten, which
     /// a copy of a replaced version is placed and named by.
     overwritten: Option<(String, String)>,
+    /// The tag of that file when the upload began.
+    tag_before: Option<String>,
     /// Shared with the provider ([`GoogleDriveProvider::twins`]).
     twins: Arc<Mutex<twins::TwinState>>,
     /// The folder and the name of the file that this upload makes: its
@@ -6838,6 +6870,11 @@ impl GdriveUploadSession {
                 "upload target changed during the transfer; keeping both",
             ));
         }
+        if self.a_move_of_this_device_took(&current) {
+            return Err(ProviderError::precondition_failed(
+                "a move of this device gave the upload target another name; it is another file now",
+            ));
+        }
         self.looked_at = Some(
             match response.header("Date").and_then(parse_http_date_millis) {
                 Some(at) => LookTime::Drive(at),
@@ -6846,6 +6883,26 @@ impl GdriveUploadSession {
         );
         self.base_revision_id = current.version_id().map(str::to_string);
         Ok(())
+    }
+
+    /// Whether the object that the upload found under its name has another name
+    /// or folder by now, by a move of this device: the object is another file
+    /// then. A rename by somebody else keeps the tag that the object had.
+    fn a_move_of_this_device_took(&self, current: &GdFile) -> bool {
+        let Some((parent_id, name)) = &self.overwritten else {
+            return false;
+        };
+        if current.name == *name && current.parents.contains(parent_id) {
+            return false;
+        }
+        let new_tag = current
+            .tag()
+            .filter(|tag| Some(*tag) != self.tag_before.as_deref());
+        let own_moves = self
+            .own_moves
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        new_tag.is_some_and(|tag| own_moves.iter().any(|own| own == tag))
     }
 
     /// The re-verification before the commit and the commit are two
