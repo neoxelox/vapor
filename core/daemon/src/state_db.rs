@@ -12,7 +12,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 13;
+const CURRENT_SCHEMA_VERSION: i64 = 14;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -3281,15 +3281,129 @@ impl DurableStateDb {
 
     /// [`Self::synced_row`] for a removal in the cloud that would remove
     /// the file here. The row of a file that an ignore rule hid is no
-    /// evidence for it.
+    /// evidence for it, and neither is one of an entry that is elsewhere
+    /// ([`Self::row_is_of_an_entry_elsewhere`]).
     pub fn row_behind_a_cloud_removal(
         &self,
         path: &Path,
     ) -> Result<Option<SyncIndexEntry>, StateDbError> {
         Ok(match self.synced_row(path)? {
-            Some(_) if self.sync_index_was_hidden_by_a_rule(path)? => None,
+            Some(_)
+                if self.sync_index_was_hidden_by_a_rule(path)?
+                    || self.row_is_of_an_entry_elsewhere(path)? =>
+            {
+                None
+            }
             row => row,
         })
+    }
+
+    /// Whether the row of `path` describes an entry that left the path, for a
+    /// caller that has a file there: the user made another one. The rows of an
+    /// entry stay where they are until the cloud made the move that it is
+    /// owed, and under a folder until something tells that another one is at
+    /// its path. Such a row says nothing about the file that is there.
+    pub(crate) fn row_is_of_an_entry_elsewhere(&self, path: &Path) -> Result<bool, StateDbError> {
+        if self.row_waits_for_an_owed_move(path)? {
+            return Ok(true);
+        }
+        for folder in path.ancestors().skip(1) {
+            if self.is_the_folder_of_the_index(folder)? == Some(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a row under `directory` is one of an entry that is elsewhere
+    /// ([`Self::row_is_of_an_entry_elsewhere`]): this device has another folder
+    /// at `directory`, above it, or at a folder below it that has rows.
+    pub(crate) fn has_rows_of_an_entry_elsewhere_under(
+        &self,
+        directory: &Path,
+    ) -> Result<bool, StateDbError> {
+        if self.row_is_of_an_entry_elsewhere(&directory.join("file"))? {
+            return self.sync_index_has_rows_under(directory);
+        }
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let below = self
+            .connection
+            .prepare_cached(
+                "SELECT path_text FROM sync_folders WHERE path_text >= ? AND path_text < ?",
+            )?
+            .query_map(params![lower, upper], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for folder in below.iter().map(Path::new) {
+            if self.is_the_folder_of_the_index(folder)? == Some(false)
+                && self.sync_index_has_rows_under(folder)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the row of `path` waits there for a move that the cloud is
+    /// owed: the entry has another path on this device.
+    pub(crate) fn row_waits_for_an_owed_move(&self, path: &Path) -> Result<bool, StateDbError> {
+        let folded =
+            |path: &Path| path_to_text(path).map(|text| vapor_shared::paths::fold_name(&text));
+        for carry in self.name_carries()? {
+            // Another spelling of a name can be the same entry.
+            if path.starts_with(&carry.rows_at) && folded(&carry.rows_at)? != folded(&carry.new)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The rows under `folder` go when they are those of a folder that left
+    /// the path on this device and in the cloud: each side has another one
+    /// there now. Left in place, they would say about the files of the new
+    /// folders that one side removed them. Rows that an owed move waits for
+    /// stay, and so does a row that was written now.
+    fn forget_the_rows_of_a_folder_that_left(
+        &mut self,
+        folder: &Path,
+        folder_here: Option<&str>,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let known = self.folder_mark(folder)?;
+        let another_one = known
+            .zip(folder_here)
+            .is_some_and(|(known, here)| known != here);
+        if !another_one {
+            return Ok(());
+        }
+        let mut owed: Vec<PathBuf> = self
+            .name_carries()?
+            .into_iter()
+            .map(|carry| carry.rows_at)
+            .collect();
+        if owed.iter().any(|rows_at| folder.starts_with(rows_at)) {
+            return Ok(());
+        }
+        owed.retain(|rows_at| rows_at.starts_with(folder));
+        if owed.is_empty() {
+            self.remove_sync_index_tree_written_before(folder, now, false)?;
+            return Ok(());
+        }
+        for row in self.sync_index_rows_under(folder)? {
+            if !owed.iter().any(|rows_at| row.path.starts_with(rows_at)) {
+                self.remove_sync_index_tree_written_before(&row.path, now, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the index holds to tell the folder at `path` from another one.
+    fn folder_mark(&self, path: &Path) -> Result<Option<String>, StateDbError> {
+        let known: Option<Option<String>> = self
+            .connection
+            .prepare_cached("SELECT folder_here FROM sync_folders WHERE path_text = ?")?
+            .query_row(params![path_to_text(path)?], |row| row.get(0))
+            .optional()?;
+        Ok(known.flatten())
     }
 
     /// Whether the row of `path` carries the mark of a rule.
@@ -3952,34 +4066,89 @@ impl DurableStateDb {
 
     /// Records the folder `path` as synced, with the id that the
     /// provider has for its cloud folder. A row that held the id for
-    /// another path goes: the folder is here now.
+    /// another path goes: the folder is here now. The row also holds what
+    /// tells the folder that this device has at the path from another one.
     pub fn record_synced_folder(
         &mut self,
         path: &Path,
         remote_id: &str,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
+        let folder_here = crate::root_identity::what_tells_a_folder_inside(path);
+        self.record_synced_folder_as(path, remote_id, folder_here, now)
+    }
+
+    /// [`Self::record_synced_folder`] for a caller that knows what told the
+    /// folder of this device at the time that counts.
+    pub(crate) fn record_synced_folder_as(
+        &mut self,
+        path: &Path,
+        remote_id: &str,
+        folder_here: Option<String>,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
         let path_text = path_to_text(path)?;
-        let known: Option<String> = self
+        let known: Option<(String, Option<String>)> = self
             .connection
-            .prepare_cached("SELECT remote_id FROM sync_folders WHERE path_text = ?")?
-            .query_row(params![path_text], |row| row.get(0))
+            .prepare_cached("SELECT remote_id, folder_here FROM sync_folders WHERE path_text = ?")?
+            .query_row(params![path_text], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        if known.as_deref() == Some(remote_id) {
-            return Ok(());
+        match known {
+            Some((id, here)) if id == remote_id && here == folder_here => return Ok(()),
+            Some((id, _)) if id != remote_id => {
+                self.forget_the_rows_of_a_folder_that_left(path, folder_here.as_deref(), now)?;
+            }
+            _ => {}
         }
         self.connection.execute(
             "DELETE FROM sync_folders WHERE remote_id = ?1 AND path_text <> ?2",
             params![remote_id, path_text],
         )?;
         self.connection.execute(
-            "INSERT INTO sync_folders (path_text, remote_id, updated_at_ms) VALUES (?1, ?2, ?3)
+            "INSERT INTO sync_folders (path_text, remote_id, folder_here, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(path_text) DO UPDATE SET
                  remote_id = excluded.remote_id,
+                 folder_here = excluded.folder_here,
                  updated_at_ms = excluded.updated_at_ms",
-            params![path_text, remote_id, system_time_to_millis(now)?],
+            params![
+                path_text,
+                remote_id,
+                folder_here,
+                system_time_to_millis(now)?
+            ],
         )?;
         Ok(())
+    }
+
+    /// Forgets the id of the cloud folder at `path`: another folder is there
+    /// now. The rows of the files under it stay, unless this device has
+    /// another folder there too.
+    pub(crate) fn forget_synced_folder_id(
+        &mut self,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let folder_here = crate::root_identity::what_tells_a_folder_inside(path);
+        self.forget_the_rows_of_a_folder_that_left(path, folder_here.as_deref(), now)?;
+        self.connection
+            .prepare_cached("DELETE FROM sync_folders WHERE path_text = ?")?
+            .execute(params![path_to_text(path)?])?;
+        Ok(())
+    }
+
+    /// Whether this device has at `path` the folder that the index knows
+    /// there. `None` when nothing tells it: the volume does not tell its
+    /// folders apart, or the folder cannot be looked at.
+    pub(crate) fn is_the_folder_of_the_index(
+        &self,
+        path: &Path,
+    ) -> Result<Option<bool>, StateDbError> {
+        let Some(known) = self.folder_mark(path)? else {
+            return Ok(None);
+        };
+        let here = crate::root_identity::what_tells_a_folder_inside(path);
+        Ok(here.map(|here| here == known))
     }
 
     /// The id that the index holds for the synced folder `path`.
@@ -4274,6 +4443,19 @@ impl DurableStateDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// When the record of the move that `new` is owed was written.
+    pub(crate) fn name_carry_made_at(
+        &self,
+        new: &Path,
+    ) -> Result<Option<SystemTime>, StateDbError> {
+        self.connection
+            .prepare_cached("SELECT created_at_ms FROM name_carries WHERE new_path_text = ?")?
+            .query_row(params![path_to_text(new)?], |row| row.get::<_, i64>(0))
+            .optional()?
+            .map(millis_to_system_time)
+            .transpose()
     }
 
     /// The names that still have to go to the cloud as one move.
@@ -6386,6 +6568,9 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          CREATE TABLE IF NOT EXISTS sync_folders (
              path_text TEXT PRIMARY KEY,
              remote_id TEXT NOT NULL,
+             -- What tells the folder of this device from another one that
+             -- takes its path. NULL where the volume does not say it.
+             folder_here TEXT,
              updated_at_ms INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_sync_folders_remote_id

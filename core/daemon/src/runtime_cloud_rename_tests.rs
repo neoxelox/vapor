@@ -25,6 +25,8 @@ use vapor_shared::SyncMode;
 
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
+#[path = "runtime_same_folder_tests.rs"]
+mod same_folder;
 #[path = "runtime_cloud_rename_wait_tests.rs"]
 mod waits;
 
@@ -505,7 +507,8 @@ impl TransferSession for IdSession {
         Ok(match step {
             TransferStep::Completed(mut outcome) => {
                 self.inner = None;
-                self.landed.pass();
+                // As Google Drive: the folders are the ones that the transfer
+                // went through, also when they move before its answer comes.
                 let mut book = self.cloud.book();
                 if !book.without_ids {
                     outcome.remote_id = Some(book.id_of(&self.path));
@@ -519,6 +522,8 @@ impl TransferSession for IdSession {
                         folder = above.parent();
                     }
                 }
+                drop(book);
+                self.landed.pass();
                 TransferStep::Completed(outcome)
             }
             step => step,
@@ -2746,17 +2751,13 @@ fn every_file_edited_here_while_the_cloud_renames_the_folder_goes_up_with_one_re
 }
 
 #[test]
-fn a_new_folder_with_one_file_of_an_old_name_is_the_folder_that_the_cloud_renamed() {
+fn a_new_folder_with_one_file_of_an_old_name_is_not_the_folder_that_the_cloud_renamed() {
     // While no daemon runs, the user removes `Photos` and makes a new
     // one with a new `a.jpg` and a new `notes.txt`, and the cloud
-    // renames the old folder. A file of the index is at its place, so
-    // the new folder is the synced one, and it takes the cloud's name:
-    // - `a.jpg` is an edit of the synced file: its new content goes up
-    //   and replaces the old one in the cloud;
-    // - `2026/b.jpg` is gone here, with its folder, and the cloud copy
-    //   is what the index saw: both removals go to the cloud;
-    // - `notes.txt` is new: it goes up;
-    // - `report.txt` is not in the folder and stays as it is.
+    // renames the old folder. The new folder stays and goes up, and the
+    // old one comes down under its new name. Taken for one folder, the
+    // new `a.jpg` would replace the old one in the cloud, and
+    // `2026/b.jpg` would leave it.
     for without_ids in [false, true] {
         let case = format!("without ids: {without_ids}");
         let mut device = Device::synced_on(SyncMode::TwoWay, PHOTOS, without_ids);
@@ -2769,30 +2770,20 @@ fn a_new_folder_with_one_file_of_an_old_name_is_the_folder_that_the_cloud_rename
         device.start();
         device.converge();
 
-        let files = vec!["Pictures/a.jpg", "Pictures/notes.txt", "report.txt"];
-        assert_eq!(files_under(&device.cloud.root), files, "{case}");
-        assert_eq!(files_under(&device.watch_root), files, "{case}");
-        assert!(!device.local("Photos").exists(), "{case}");
-        assert_eq!(
-            folders_under(&device.cloud.root),
-            vec!["Pictures"],
-            "{case}"
-        );
-        assert_eq!(
-            folders_under(&device.watch_root),
-            vec!["Pictures"],
-            "{case}"
-        );
-        for root in [&device.watch_root, &device.cloud.root] {
-            assert_eq!(
-                std::fs::read(root.join("Pictures/a.jpg")).expect("the new photo"),
-                b"a new photo",
-                "{case}"
-            );
-        }
+        let files: Vec<(String, Vec<u8>)> = [
+            ("Photos/a.jpg", &b"a new photo"[..]),
+            ("Photos/notes.txt", b"a new note"),
+            ("Pictures/2026/b.jpg", b"the second photo, a longer one"),
+            ("Pictures/a.jpg", b"the first photo"),
+            ("report.txt", b"quarterly numbers"),
+        ]
+        .map(|(name, body)| (name.to_string(), body.to_vec()))
+        .into();
+        assert_eq!(names_and_bodies(&device.cloud.root), files, "{case}");
+        assert_eq!(names_and_bodies(&device.watch_root), files, "{case}");
         let (uploads, _, deletes, moves) = device.cloud.traffic();
         assert_eq!(uploads - before.0, 2, "{case}: `a.jpg` and `notes.txt`");
-        assert_eq!(deletes - before.2, 2, "{case}: `2026/b.jpg` and `2026`");
+        assert_eq!(deletes, before.2, "{case}: nothing left the cloud");
         assert_eq!(moves, before.3, "{case}: the cloud folder stays");
         assert!(device.trash_is_empty(), "{case}");
     }
@@ -11043,4 +11034,630 @@ fn the_removal_of_a_folder_goes_on_when_a_refusal_of_the_cloud_ends() {
     device.converge();
     assert_eq!(files_under(&device.cloud.root), vec!["next.txt"]);
     assert!(folders_under(&device.cloud.root).is_empty());
+}
+
+/// The files of the tests below. The two folders hold files of the same names.
+const TWO_FOLDERS: &[(&str, &[u8])] = &[
+    ("in/a.txt", b"a of in"),
+    ("in/x.raw", b"x of in, longer"),
+    ("pics/a.txt", b"the a of pics"),
+    ("pics/x.raw", b"the x of pics, longer still"),
+    ("other/o.txt", b"the third folder"),
+];
+
+/// Each file under `root` with its content.
+fn names_and_bodies(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let read = |name: String| {
+        let body = std::fs::read(root.join(&name)).expect("file");
+        (name, body)
+    };
+    files_under(root).into_iter().map(read).collect()
+}
+
+/// What the user does with the folder `in`, which the cloud moves into
+/// `third`. Each one ends with another folder at `in`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AnotherFolder {
+    /// `in`, `other`, and `pics` change their names in a circle.
+    Circle,
+    /// `in` and `other` take the name of each other.
+    Swap,
+    /// `in` gets the name `mine`, and a new `in` holds this file.
+    MovedThenNew(&'static str),
+    /// `in` goes, and a new `in` holds this file.
+    RemovedThenNew(&'static str),
+    /// `in` goes, and `other` takes its name.
+    RemovedThenAnother,
+    /// `in` goes, and a copy of it with the times of its files comes back.
+    Restored,
+    /// The same, and only `a.txt` comes back.
+    RestoredInPart,
+    /// A program saves `in` as a whole: a new folder with a changed `a.txt`
+    /// takes its name.
+    SavedAsAWhole,
+    /// `in` held `a.txt` alone. It goes, and a new `in` holds a new `a.txt`
+    /// and one more file.
+    RemovedWithItsOnlyFile,
+}
+
+/// What says which folder of this device is the one that the cloud moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tells {
+    /// The volume tells folders apart, and the cloud gives ids.
+    TheVolume,
+    /// The volume does not: exFAT, FAT32, a network share.
+    TheFilesOnly,
+    /// The cloud gives no ids, so the index knows no folder.
+    NoIds,
+}
+
+/// When the user acts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Acts {
+    /// Some seconds before the feed names the move of the cloud.
+    BeforeTheFeed,
+    /// The feed and the watcher name both changes at once.
+    AtTheSameTime,
+    /// This device followed the move of the cloud first.
+    AfterTheMove,
+    /// Vapor does not run while the two sides change.
+    WhileVaporIsStopped,
+    /// The same, and the feed lost its place: only the scan of the start sees
+    /// what changed.
+    WhileVaporIsStoppedWithNoFeed,
+}
+
+/// Copies the files of `TWO_FOLDERS` under `in` that `names` has into `to`,
+/// with the times that they have under `from`.
+fn copy_with_times(from: &Path, to: &Path, names: &[&str]) {
+    std::fs::create_dir(to).expect("folder");
+    for name in names {
+        let body = std::fs::read(from.join(name)).expect("file");
+        let time = std::fs::metadata(from.join(name))
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        std::fs::write(to.join(name), body).expect("copy");
+        let copy = std::fs::File::options().write(true).open(to.join(name));
+        copy.and_then(|copy| copy.set_modified(time)).expect("time");
+    }
+}
+
+/// Runs one case and gives what is wrong at its end, or nothing.
+///
+/// The user keeps each file that this device has after the act, at its place.
+/// A folder that the user removed comes down at the place that the cloud gave
+/// it, with what it held. For the other cases that is allowed: the two can
+/// stay two folders. Where only the files say which folder it is, a copy of the
+/// old folder counts as that folder, and so does one with a new file at the
+/// place of each old one. Such a folder may follow the cloud. No file of the
+/// user goes to the trash in any case, and none is on one side only.
+fn another_folder_at_the_old_place(
+    how: AnotherFolder,
+    acts: Acts,
+    step_ms: u64,
+    tells: Tells,
+) -> String {
+    let mut files = TWO_FOLDERS.to_vec();
+    files.push(("third/t.txt", b"a folder that stays"));
+    if how == AnotherFolder::RemovedWithItsOnlyFile {
+        files.retain(|(name, _)| *name != "in/x.raw");
+    }
+    let mut device = Device::synced_on(SyncMode::TwoWay, &files, tells == Tells::NoIds);
+    device.start();
+    device.converge();
+    let mv = |device: &Device, from: &str, to: &str| {
+        std::fs::rename(device.local(from), device.local(to)).expect("rename");
+    };
+    let backup = device.temp.path().join("backup");
+    let held: &[&str] = match how {
+        AnotherFolder::RemovedWithItsOnlyFile => &["a.txt"],
+        _ => &["a.txt", "x.raw"],
+    };
+    copy_with_times(&device.local("in"), &backup, held);
+    match acts {
+        Acts::BeforeTheFeed => device.cloud.rename_with_no_feed_entry("in", "third/in"),
+        Acts::AtTheSameTime => device.cloud.rename("in", "third/in"),
+        Acts::AfterTheMove => {
+            device.cloud.rename("in", "third/in");
+            device.converge();
+            assert!(device.local("third/in/a.txt").exists() && !device.local("in").exists());
+        }
+        Acts::WhileVaporIsStopped | Acts::WhileVaporIsStoppedWithNoFeed => {
+            device.stop();
+            device.cloud.rename("in", "third/in");
+            if acts == Acts::WhileVaporIsStoppedWithNoFeed {
+                device.cloud.lose_the_feed_history();
+            }
+        }
+    }
+    let removed = |device: &Device| {
+        if acts != Acts::AfterTheMove {
+            std::fs::remove_dir_all(device.local("in")).expect("removal");
+        }
+    };
+    let new_folder = |device: &Device, name: &str| {
+        std::fs::create_dir(device.local("in")).expect("folder");
+        std::fs::write(device.local("in").join(name), b"a new file").expect("file");
+    };
+    match how {
+        AnotherFolder::Circle => {
+            mv(&device, "in", "free");
+            mv(&device, "other", "in");
+            mv(&device, "pics", "other");
+            mv(&device, "free", "pics");
+        }
+        AnotherFolder::Swap => {
+            mv(&device, "in", "free");
+            mv(&device, "other", "in");
+            mv(&device, "free", "other");
+        }
+        AnotherFolder::MovedThenNew(name) => {
+            mv(&device, "in", "mine");
+            new_folder(&device, name);
+        }
+        AnotherFolder::RemovedThenNew(name) => {
+            removed(&device);
+            new_folder(&device, name);
+        }
+        AnotherFolder::RemovedThenAnother => {
+            removed(&device);
+            mv(&device, "other", "in");
+        }
+        AnotherFolder::RemovedWithItsOnlyFile => {
+            removed(&device);
+            new_folder(&device, "a.txt");
+            std::fs::write(device.local("in/new.txt"), b"a new file").expect("file");
+        }
+        AnotherFolder::Restored => {
+            removed(&device);
+            copy_with_times(&backup, &device.local("in"), &["a.txt", "x.raw"]);
+        }
+        AnotherFolder::RestoredInPart => {
+            removed(&device);
+            copy_with_times(&backup, &device.local("in"), &["a.txt"]);
+        }
+        AnotherFolder::SavedAsAWhole => {
+            copy_with_times(&backup, &device.local("saved"), &["x.raw"]);
+            std::fs::write(device.local("saved/a.txt"), b"a new file").expect("file");
+            removed(&device);
+            mv(&device, "saved", "in");
+        }
+    }
+    let the_user_has = names_and_bodies(&device.watch_root);
+    match acts {
+        Acts::WhileVaporIsStopped | Acts::WhileVaporIsStoppedWithNoFeed => device.start(),
+        _ => device.deliver_local_tree_changes(),
+    }
+    if acts == Acts::BeforeTheFeed {
+        for _ in 0..24 {
+            device.tick(250);
+        }
+        device.cloud.announce("in", "third/in");
+    }
+    // A change is in its quiet window first, where no queue shows it.
+    for _ in 0..(6_000 / step_ms) {
+        device.tick(step_ms);
+    }
+    device.converge_in_steps_of(step_ms);
+    let here = names_and_bodies(&device.watch_root);
+    let cloud = names_and_bodies(&device.cloud.root);
+    let trash_is_empty = device.trash_is_empty();
+    device.scan();
+    let after_a_scan = [&device.watch_root, &device.cloud.root].map(|root| names_and_bodies(root));
+
+    let the_old_folder: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .filter(|(name, _)| name.starts_with("in/"))
+        .map(|(name, body)| (format!("third/{name}"), body.to_vec()))
+        .collect();
+    let is_a_copy = matches!(
+        how,
+        AnotherFolder::Restored | AnotherFolder::RestoredInPart | AnotherFolder::SavedAsAWhole
+    );
+    let is_like_the_old_one = is_a_copy || how == AnotherFolder::RemovedWithItsOnlyFile;
+    let follows = is_like_the_old_one && tells != Tells::TheVolume && acts != Acts::AfterTheMove;
+    let is_there = |(name, body): &&(String, Vec<u8>)| {
+        here.contains(&(name.clone(), body.clone()))
+            || follows && here.contains(&(format!("third/{name}"), body.clone()))
+    };
+    let show = |tree: &[(String, Vec<u8>)]| -> Vec<String> {
+        let new = |body: &[u8]| if body == b"a new file" { "*" } else { "" };
+        let show = |(name, body): &(String, Vec<u8>)| format!("{name}{}", new(body));
+        tree.iter().map(show).collect()
+    };
+    let mut wrong = String::new();
+    if here != cloud {
+        wrong += &format!(", the cloud has {:?}", show(&cloud));
+    }
+    if !trash_is_empty {
+        wrong += ", a file is in the trash";
+    }
+    if !the_user_has.iter().all(|file| is_there(&file)) {
+        wrong += ", a file of the user is gone";
+    }
+    let the_user_removed_it = is_a_copy
+        || matches!(
+            how,
+            AnotherFolder::RemovedThenNew(_)
+                | AnotherFolder::RemovedThenAnother
+                | AnotherFolder::RemovedWithItsOnlyFile
+        );
+    if the_user_removed_it && !follows && !the_old_folder.iter().all(|file| here.contains(file)) {
+        wrong += ", the old folder did not come down";
+    }
+    let known = |file: &(String, Vec<u8>)| {
+        the_user_has.contains(file)
+            || the_old_folder.contains(file)
+            || follows && file.0.starts_with("third/in/")
+    };
+    if !here.iter().all(known) {
+        wrong += ", a file is there that nobody made";
+    }
+    if after_a_scan != [here.clone(), here.clone()] {
+        wrong += &format!(", after a scan {:?}", after_a_scan.map(|tree| show(&tree)));
+    }
+    match wrong.is_empty() {
+        true => wrong,
+        false => format!(
+            "{acts:?} {how:?} {step_ms} {tells:?}: here {:?}{wrong}\n",
+            show(&here)
+        ),
+    }
+}
+
+/// The cloud moves `in` into `third`, and another folder is at `in` on this
+/// device by the time that Vapor reads that.
+/// What is wrong at the end of each case, or nothing.
+fn what_goes_wrong_with_another_folder(acts: Acts, tells: Tells) -> String {
+    crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(tells == Tells::TheFilesOnly);
+    let probe = TempDir::new().expect("temp dir");
+    let told = crate::root_identity::what_tells_a_folder_inside(probe.path()).is_some();
+    if tells == Tells::TheVolume && !told {
+        return String::new();
+    }
+    let steps: &[u64] = match tells {
+        Tells::TheVolume => &[250, 1_000, 6_000],
+        Tells::TheFilesOnly | Tells::NoIds => &[1_000],
+    };
+    let mut wrong = String::new();
+    for how in [
+        AnotherFolder::Circle,
+        AnotherFolder::Swap,
+        AnotherFolder::MovedThenNew("new.txt"),
+        AnotherFolder::MovedThenNew("a.txt"),
+        AnotherFolder::RemovedThenNew("new.txt"),
+        AnotherFolder::RemovedThenNew("a.txt"),
+        AnotherFolder::RemovedThenAnother,
+        AnotherFolder::Restored,
+        AnotherFolder::RestoredInPart,
+        AnotherFolder::SavedAsAWhole,
+        AnotherFolder::RemovedWithItsOnlyFile,
+    ] {
+        // The folder is not at `in` any more, so the user cannot move it.
+        let moves = matches!(
+            how,
+            AnotherFolder::Circle | AnotherFolder::Swap | AnotherFolder::MovedThenNew(_)
+        );
+        if acts == Acts::AfterTheMove && moves {
+            continue;
+        }
+        for step_ms in steps {
+            wrong += &another_folder_at_the_old_place(how, acts, *step_ms, tells);
+        }
+    }
+    wrong
+}
+
+/// Some programs save a folder as a whole: a new folder takes the name. After
+/// the changed file went up, the new folder is the synced one, and it follows
+/// the cloud in one step, also with the files that never sync.
+#[test]
+fn a_folder_that_a_program_saved_as_a_whole_follows_the_cloud_after_its_upload() {
+    let mut files = TWO_FOLDERS.to_vec();
+    files.push(("third/t.txt", b"a folder that stays"));
+    let mut device = Device::synced(SyncMode::TwoWay, &files);
+    device.start();
+    device.converge();
+    let (folder, saved) = (device.local("in"), device.local("saved"));
+    copy_with_times(&folder, &saved, &["x.raw"]);
+    std::fs::write(saved.join("a.txt"), b"a new file").expect("file");
+    std::fs::write(saved.join(".DS_Store"), b"never synced").expect("file");
+    std::fs::remove_dir_all(&folder).expect("removal");
+    std::fs::rename(&saved, &folder).expect("rename");
+    device.deliver_local_tree_changes();
+    device.converge();
+
+    let before = device.cloud.traffic();
+    device.cloud.rename("in", "third/in");
+    device.converge();
+
+    assert!(!folder.exists());
+    assert!(device.local("third/in/.DS_Store").exists());
+    let in_the_folder = |root: &Path| {
+        let mut files = names_and_bodies(root);
+        files.retain(|(name, _)| name.contains("in/") && !name.ends_with(".DS_Store"));
+        files
+    };
+    let wanted = [
+        ("third/in/a.txt".to_string(), b"a new file".to_vec()),
+        ("third/in/x.raw".to_string(), b"x of in, longer".to_vec()),
+    ];
+    assert_eq!(in_the_folder(&device.watch_root), wanted);
+    assert_eq!(in_the_folder(&device.cloud.root), wanted);
+    assert_eq!(device.cloud.traffic(), before, "one rename on this device");
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn another_folder_at_the_old_place_stays_when_the_feed_names_the_move_later() {
+    let wrong = what_goes_wrong_with_another_folder(Acts::BeforeTheFeed, Tells::TheVolume);
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+#[test]
+fn another_folder_at_the_old_place_stays_when_both_sides_change_at_once() {
+    let wrong = what_goes_wrong_with_another_folder(Acts::AtTheSameTime, Tells::TheVolume);
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+#[test]
+fn another_folder_at_the_old_place_stays_after_this_device_followed_the_cloud() {
+    let wrong = what_goes_wrong_with_another_folder(Acts::AfterTheMove, Tells::TheVolume);
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+#[test]
+fn another_folder_at_the_old_place_stays_when_both_sides_changed_before_the_start() {
+    let wrong = what_goes_wrong_with_another_folder(Acts::WhileVaporIsStopped, Tells::TheVolume);
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+#[test]
+fn another_folder_at_the_old_place_stays_when_only_a_scan_sees_the_move() {
+    let acts = Acts::WhileVaporIsStoppedWithNoFeed;
+    let wrong = what_goes_wrong_with_another_folder(acts, Tells::TheVolume);
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// What another device did with the folder `in`, in the cloud.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TheCloud {
+    /// It removed the folder.
+    RemovedIt,
+    /// It moved the folder away, and made another one with one file.
+    HasAnotherOne,
+    /// It moved the folder away, and a file has the name now.
+    HasAFile,
+}
+
+/// The cloud has something else at `in`, or nothing, and the user put a copy
+/// of the folder there from a backup. The copy has more files than Vapor sends
+/// at one time, each with its old time. All of them stay and go up.
+#[test]
+fn a_copy_from_a_backup_stays_whatever_the_cloud_has_at_its_place() {
+    let probe = TempDir::new().expect("temp dir");
+    if crate::root_identity::what_tells_a_folder_inside(probe.path()).is_none() {
+        return;
+    }
+    let names: Vec<String> = (0..40).map(|n| format!("{n:02}.txt")).collect();
+    let bodies: Vec<Vec<u8>> = (0..40).map(|n| format!("page {n}").into_bytes()).collect();
+    let paths: Vec<String> = names.iter().map(|name| format!("in/{name}")).collect();
+    let mut files: Vec<(&str, &[u8])> = paths
+        .iter()
+        .zip(&bodies)
+        .map(|(path, body)| (path.as_str(), body.as_slice()))
+        .collect();
+    files.push(("third/t.txt", b"a folder that stays"));
+    for the_cloud in [
+        TheCloud::RemovedIt,
+        TheCloud::HasAnotherOne,
+        TheCloud::HasAFile,
+    ] {
+        for acts in [
+            Acts::AtTheSameTime,
+            Acts::WhileVaporIsStopped,
+            Acts::WhileVaporIsStoppedWithNoFeed,
+        ] {
+            let case = format!("{the_cloud:?} {acts:?}");
+            let mut device = Device::synced(SyncMode::TwoWay, &files);
+            device.start();
+            device.converge();
+            if acts != Acts::AtTheSameTime {
+                device.stop();
+            }
+            match the_cloud {
+                TheCloud::RemovedIt => device.cloud.remove_folder("in"),
+                TheCloud::HasAnotherOne => {
+                    device.cloud.rename("in", "third/in");
+                    std::fs::create_dir(device.cloud.root.join("in")).expect("folder");
+                    device.cloud.create("in/theirs.txt", b"of another device");
+                }
+                TheCloud::HasAFile => {
+                    device.cloud.rename("in", "third/in");
+                    device.cloud.create("in", b"a file of another device");
+                }
+            }
+            if acts == Acts::WhileVaporIsStoppedWithNoFeed {
+                device.cloud.lose_the_feed_history();
+            }
+            let (folder, copy) = (device.local("in"), device.temp.path().join("copy"));
+            let all: Vec<&str> = names.iter().map(String::as_str).collect();
+            copy_with_times(&folder, &copy, &all);
+            std::fs::remove_dir_all(&folder).expect("removal");
+            std::fs::rename(&copy, &folder).expect("the copy comes back");
+            if acts == Acts::AtTheSameTime {
+                device.deliver_local_tree_changes();
+            } else {
+                device.start();
+            }
+            for _ in 0..12 {
+                device.tick(1_000);
+            }
+            device.converge_in_steps_of(1_000);
+            device.scan();
+
+            let here = names_and_bodies(&device.watch_root);
+            for (path, body) in &files {
+                let file = (path.to_string(), body.to_vec());
+                assert!(here.contains(&file), "{case}: {path} is gone");
+            }
+            assert!(device.trash_is_empty(), "{case}");
+            if the_cloud == TheCloud::HasAFile {
+                // Only the user can say which of the two stays.
+                assert_eq!(open_questions(&device).len(), 1, "{case}");
+                continue;
+            }
+            let there = names_and_bodies(&device.cloud.root);
+            assert_eq!(here, there, "{case}");
+            if the_cloud == TheCloud::HasAnotherOne {
+                let theirs = ("in/theirs.txt".to_string(), b"of another device".to_vec());
+                assert!(here.contains(&theirs), "{case}");
+            }
+        }
+    }
+}
+
+/// The cloud is owed the move of `in` and does not answer. The user puts the
+/// old `a.txt` back at `in/a.txt`, and another device makes a new one there.
+/// Both stay.
+#[test]
+fn a_file_at_the_old_place_of_an_owed_move_is_not_replaced_by_one_from_the_cloud() {
+    let mut files = TWO_FOLDERS.to_vec();
+    files.push(("third/t.txt", b"a folder that stays"));
+    let mut device = Device::synced(SyncMode::TwoWay, &files);
+    device.start();
+    device.converge();
+    device.cloud.rename("in", "third/in");
+    let (old, mine) = (device.local("in"), device.local("mine"));
+    std::fs::rename(&old, &mine).expect("the user moves it");
+    let owes = |device: &Device| {
+        let owed = device.runtime().state_db().name_carries();
+        !owed.expect("owed").is_empty()
+    };
+    let no_answer = |device: &mut Device| {
+        device.cloud.book().next_move = Some(MoveFault::NotMade);
+        device.tick(250);
+    };
+    for _ in 0..200 {
+        if owes(&device) {
+            break;
+        }
+        no_answer(&mut device);
+    }
+    assert!(owes(&device));
+    copy_with_times(&mine, &old, &["a.txt"]);
+    std::fs::create_dir(device.cloud.root.join("in")).expect("folder");
+    device
+        .cloud
+        .create("in/a.txt", b"the new one of another device");
+    for _ in 0..240 {
+        no_answer(&mut device);
+    }
+    device.cloud.book().next_move = None;
+    device.converge_in_steps_of(250);
+    device.converge();
+
+    let here = names_and_bodies(&device.watch_root);
+    assert_eq!(here, names_and_bodies(&device.cloud.root));
+    for body in [&b"the new one of another device"[..], b"a of in"] {
+        let at_the_place =
+            |(name, there): &(String, Vec<u8>)| name.starts_with("in/a") && there == body;
+        assert!(here.iter().any(at_the_place), "{here:?}");
+    }
+    assert!(device.trash_is_empty());
+}
+
+/// Both sides move `in`, and the cloud does not answer to the move that it is
+/// owed. Meanwhile the user puts files back at the old place: a copy of the
+/// whole folder, or one file of it. The rows that wait there for the move say
+/// nothing about them.
+#[test]
+fn files_at_the_old_place_of_a_folder_whose_move_is_owed_stay() {
+    // Where the volume does not tell folders apart, only the record of the
+    // move says that the rows wait.
+    for (copies_all, tells) in [(true, true), (false, true), (true, false), (false, false)] {
+        crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(!tells);
+        for step_ms in [250, 1_000, 6_000] {
+            let case = format!("a copy of all: {copies_all}, told: {tells}, {step_ms}");
+            let mut files = TWO_FOLDERS.to_vec();
+            files.push(("third/t.txt", b"a folder that stays"));
+            let mut device = Device::synced(SyncMode::TwoWay, &files);
+            device.start();
+            device.converge();
+            device.cloud.rename("in", "third/in");
+            let (old, mine) = (device.local("in"), device.local("mine"));
+            std::fs::rename(&old, &mine).expect("the user moves it");
+            let mut ticks = 0;
+            let no_answer = |device: &mut Device| {
+                device.cloud.book().next_move = Some(MoveFault::NotMade);
+                device.tick(step_ms);
+            };
+            while device
+                .runtime()
+                .state_db()
+                .name_carries()
+                .expect("owed")
+                .is_empty()
+            {
+                ticks += 1;
+                assert!(ticks < 200, "{case}: no move is owed");
+                no_answer(&mut device);
+            }
+            if copies_all {
+                copy_with_times(&mine, &old, &["a.txt", "x.raw"]);
+            } else {
+                std::fs::create_dir(&old).expect("folder");
+                std::fs::rename(mine.join("a.txt"), old.join("a.txt")).expect("put back");
+            }
+            for _ in 0..30_000 / step_ms {
+                no_answer(&mut device);
+            }
+            device.cloud.book().next_move = None;
+            device.converge_in_steps_of(step_ms);
+            device.converge();
+            device.scan();
+
+            let mut wanted: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .filter(|(name, _)| !name.starts_with("in/"))
+                .map(|(name, body)| (name.to_string(), body.to_vec()))
+                .collect();
+            wanted.push(("in/a.txt".to_string(), b"a of in".to_vec()));
+            wanted.push(("mine/x.raw".to_string(), b"x of in, longer".to_vec()));
+            if copies_all {
+                wanted.push(("in/x.raw".to_string(), b"x of in, longer".to_vec()));
+                wanted.push(("mine/a.txt".to_string(), b"a of in".to_vec()));
+            }
+            let here = names_and_bodies(&device.watch_root);
+            assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
+            for file in &wanted {
+                assert!(here.contains(file), "{case}: {} is gone", file.0);
+            }
+            // The provider can refuse the move of the first folder, because
+            // the cloud has another one at its old place by then. The moved
+            // one comes down as one more copy.
+            for (name, body) in here.iter().filter(|file| !wanted.contains(file)) {
+                let name = name.strip_prefix("third/");
+                let is_a_copy = |(old, held): &(&str, &[u8])| Some(*old) == name && held == body;
+                assert!(TWO_FOLDERS.iter().any(is_a_copy), "{case}: {name:?}");
+            }
+            assert!(device.trash_is_empty(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn another_folder_at_the_old_place_loses_no_file_where_only_the_files_tell_it_apart() {
+    let mut wrong = String::new();
+    for tells in [Tells::TheFilesOnly, Tells::NoIds] {
+        for acts in [
+            Acts::BeforeTheFeed,
+            Acts::AtTheSameTime,
+            Acts::AfterTheMove,
+            Acts::WhileVaporIsStopped,
+        ] {
+            wrong += &what_goes_wrong_with_another_folder(acts, tells);
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
 }

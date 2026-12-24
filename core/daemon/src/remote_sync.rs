@@ -1123,7 +1123,13 @@ impl RemotePoller {
                         // Settled above.
                         RemoteChangeKind::Moved { .. } => {}
                         RemoteChangeKind::CreatedOrModified => {
-                            env.folder_waits.seen(&local_target);
+                            let made_again = env.folder_waits.seen(&local_target);
+                            crate::folder_waits::other_folders_are_there_now(
+                                state_db,
+                                &made_again,
+                                &[],
+                                now,
+                            )?;
                             // The object is there again. A delete the
                             // daemon made at this path is over, and a
                             // later removal is someone's real one.

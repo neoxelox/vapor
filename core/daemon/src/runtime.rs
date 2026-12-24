@@ -12263,7 +12263,8 @@ impl DaemonRuntime {
         self.remote_poller
             .note_cloud_sizes(walker.take_download_sizes());
         for (folder, listed_at) in walker.take_found_in_the_cloud() {
-            self.folder_waits.seen_since(&folder, listed_at);
+            // The walk writes the id of each folder that both sides hold.
+            let _ = self.folder_waits.seen_since(&folder, listed_at);
         }
         // The slice read what is at the path of the local root. With
         // another folder there, a name that it did not find is not gone,

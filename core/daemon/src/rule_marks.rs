@@ -73,7 +73,7 @@ pub(crate) fn look_at_changes(
         };
         if metadata.is_dir() {
             let is_the_synced_one = state_db.sync_index_has_rows_under(&place)?
-                && crate::remote_move::folder_still_holds_its_rows(state_db, &place)?;
+                && crate::remote_move::is_the_synced_folder(state_db, &place)?;
             if !is_the_synced_one && let Ok(entries) = std::fs::read_dir(&place) {
                 changes
                     .places

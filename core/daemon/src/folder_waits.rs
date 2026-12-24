@@ -215,26 +215,44 @@ impl FolderWaits {
     }
 
     /// The cloud has an entry at `path`, so it has each folder above it.
-    pub(crate) fn seen(&mut self, path: &Path) {
+    ///
+    /// Returns the folders among them that had left their path before: the
+    /// cloud has another folder there now ([`other_folders_are_there_now`]).
+    #[must_use]
+    pub(crate) fn seen(&mut self, path: &Path) -> Vec<PathBuf> {
         if self.gone.is_empty() && self.told.is_empty() {
-            return;
+            return Vec::new();
         }
+        let mut made_again = Vec::new();
         for folder in path.ancestors() {
             self.gone.remove(folder);
-            self.told.remove(folder);
+            if self.told.remove(folder).is_some() {
+                made_again.push(folder.to_path_buf());
+            }
         }
+        made_again
     }
 
     /// The cloud had an entry at `path` at `when` or later. A folder that
     /// left its path after `when` can have left after that look too.
-    pub(crate) fn seen_since(&mut self, path: &Path, when: SystemTime) {
+    ///
+    /// Returns what [`Self::seen`] does.
+    #[must_use]
+    pub(crate) fn seen_since(&mut self, path: &Path, when: SystemTime) -> Vec<PathBuf> {
+        let mut made_again = Vec::new();
         for folder in path.ancestors() {
-            for record in [&mut self.gone, &mut self.told] {
-                if record.get(folder).is_some_and(|at| *at <= when) {
-                    record.remove(folder);
-                }
+            let before = |record: &BTreeMap<PathBuf, SystemTime>| {
+                record.get(folder).is_some_and(|at| *at <= when)
+            };
+            if before(&self.gone) {
+                self.gone.remove(folder);
+            }
+            if before(&self.told) {
+                self.told.remove(folder);
+                made_again.push(folder.to_path_buf());
             }
         }
+        made_again
     }
 
     /// The folder at `folder` has another path on this device now: the
@@ -389,6 +407,32 @@ pub(crate) fn wait_for_the_work(
     Ok(queued)
 }
 
+/// The cloud has another folder at each path of `made_again`: the feed said
+/// that the one that the index knew left the path, and something made one
+/// there since. The id that the index holds for the path is the one of the
+/// folder that left. A scan that finds that folder at its new place asks the
+/// index for the id, and would take the folder that this device has at the
+/// old path for it. So the path gets the id that `named` has for it, from an
+/// upload that went through the folder, with what told the folder that the
+/// file went up from. With none there it gets no id: the next scan that sees
+/// the folder on both sides writes it.
+pub(crate) fn other_folders_are_there_now(
+    state_db: &mut DurableStateDb,
+    made_again: &[PathBuf],
+    named: &[(PathBuf, &str, Option<String>)],
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    for folder in made_again {
+        match named.iter().find(|(path, ..)| path == folder) {
+            Some((_, id, folder_here)) => {
+                state_db.record_synced_folder_as(folder, id, folder_here.clone(), now)?
+            }
+            None => state_db.forget_synced_folder_id(folder, now)?,
+        }
+    }
+    Ok(())
+}
+
 /// Whether the index knows that the cloud had `folder`: a scan recorded
 /// its id, or a file synced under it.
 pub(crate) fn index_knows(state_db: &DurableStateDb, folder: &Path) -> Result<bool, StateDbError> {
@@ -515,7 +559,7 @@ mod tests {
         assert_eq!(fixture.kept_above(&deep, SyncMode::TwoWay), None);
 
         // The cloud has the folder again, so a write makes none.
-        fixture.waits.seen(&save);
+        let _ = fixture.waits.seen(&save);
         assert_eq!(
             fixture.kept_above(&save, SyncMode::TwoWay).as_deref(),
             Some("docs")
@@ -577,9 +621,9 @@ mod tests {
         let mut fixture = Fixture::new();
         let save = fixture.docs().join("a.txt");
         fixture.waits.told(&fixture.docs(), at(10));
-        fixture.waits.seen_since(&save, at(9));
+        let _ = fixture.waits.seen_since(&save, at(9));
         assert_eq!(fixture.kept_above(&save, SyncMode::TwoWay), None);
-        fixture.waits.seen_since(&save, at(10));
+        let _ = fixture.waits.seen_since(&save, at(10));
         assert_eq!(
             fixture.kept_above(&save, SyncMode::TwoWay).as_deref(),
             Some("docs")

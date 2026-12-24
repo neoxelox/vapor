@@ -99,11 +99,9 @@ impl DeviceRenames<'_> {
     ///   the move starts at `to` now.
     /// - The entry is still at `from` on this device: only the cloud
     ///   changed. `two-way` and `pull-only` rename it here. `push-only`
-    ///   keeps the device's path and owes the cloud a move back. A
-    ///   folder at `from` is the entry only when one of the first files
-    ///   of the rows is at its place in it, with any content, or the
-    ///   rows hold no file: a new folder can take the path of one that
-    ///   left.
+    ///   keeps the device's path and owes the cloud a move back. A new
+    ///   folder can take the path of one that left
+    ///   ([`is_the_synced_folder`]).
     /// - The entry is under another name in the folder of `from`, or
     ///   at a new path that the queue names: both sides changed.
     ///   `two-way` and `push-only` keep the device's name and owe the
@@ -193,8 +191,10 @@ impl DeviceRenames<'_> {
             return Ok(CloudMove::OwedToCloud(carry.new));
         }
         let here = if is_at(from, is_folder)
-            && (!is_folder || folder_still_holds_its_rows(self.state_db, from)?)
-        {
+            && match is_folder {
+                true => is_the_synced_folder(self.state_db, from)?,
+                false => !self.state_db.row_is_of_an_entry_elsewhere(from)?,
+            } {
             Some(from.to_path_buf())
         } else if self.was_out_of_sight(from, is_folder)? {
             None
@@ -229,9 +229,11 @@ impl DeviceRenames<'_> {
         let here = match here {
             None if is_folder
                 && is_at(from, true)
+                && self.state_db.is_the_folder_of_the_index(from)? != Some(false)
                 && the_user_emptied_the_folder(
                     self.state_db,
                     self.volumes,
+                    self.path_filter,
                     self.local_root,
                     from,
                 )? =>
@@ -241,6 +243,17 @@ impl DeviceRenames<'_> {
             here => here,
         };
         let Some(here) = here else {
+            // The rows under `from` are those of the folder that left, and
+            // the files of another folder there can look like them: a copy
+            // from a backup does. Read as those files, they would follow
+            // the folder in the cloud, out of the one that the user has.
+            if is_folder
+                && is_at(from, true)
+                && self.state_db.is_the_folder_of_the_index(from)? == Some(false)
+            {
+                self.state_db
+                    .remove_sync_index_tree_written_before(from, self.now, false)?;
+            }
             return Ok(CloudMove::FileByFile(
                 "no entry on this device is shown to be the one that the index holds: \
                  not at its path, not next to it under another name, and not new in \
@@ -915,20 +928,37 @@ fn folder_holds_the_rows(
     Ok(each_is_a_file && unchanged >= unchanged_rows_needed(rows.len()))
 }
 
-/// Whether the folder at `folder`, where the index holds its rows, can
-/// be the folder that they describe: one of its first indexed files at
-/// least is at its place in it, with any content, or the index holds no
-/// file under it. A folder can take the path of one that left, while
-/// the rows and the id of that one stay, and it holds none of those
-/// files. A folder that holds one of them is the synced folder, with
-/// the other files changed or removed here: an edit made here while the
-/// cloud renamed the folder goes to the folder under its new name.
-pub(crate) fn folder_still_holds_its_rows(
+/// Whether the folder that this device has at `folder` is the one that the
+/// index holds there, whatever the user did with the files in it. A folder
+/// can take the path of one that left, while the rows and the id of that one
+/// stay. Where the volume tells the two apart, the index knows it
+/// ([`DurableStateDb::is_the_folder_of_the_index`]), and the files of another
+/// one say nothing: it can be a copy that a backup put there. Elsewhere the
+/// files are the evidence ([`folder_still_holds_its_rows`]).
+pub(crate) fn is_the_synced_folder(
     state_db: &DurableStateDb,
     folder: &Path,
 ) -> Result<bool, StateDbError> {
-    let rows = state_db.synced_files_under(folder, None, TWIN_EVIDENCE_ROWS)?;
-    Ok(rows.is_empty() || rows.iter().any(|row| is_a_file_of_the_folder(folder, row)))
+    match state_db.is_the_folder_of_the_index(folder)? {
+        Some(is_the_same) => Ok(is_the_same),
+        None => folder_still_holds_its_rows(state_db, folder),
+    }
+}
+
+/// Whether the folder at `folder`, where the index holds its rows, can
+/// be the folder that they describe: one of its first indexed files is in it
+/// as it synced, or each of them is at its place with any content, or the
+/// index holds no file under it. An edit made here while the cloud renamed
+/// the folder goes to the folder under its new name. A folder with a changed
+/// file or two under the old names, and with none of the others, can be
+/// another one as well.
+fn folder_still_holds_its_rows(
+    state_db: &DurableStateDb,
+    folder: &Path,
+) -> Result<bool, StateDbError> {
+    let rows = state_db.sync_index_first_rows_under(folder, TWIN_EVIDENCE_ROWS)?;
+    Ok(holds_a_file_of_the_rows(folder, folder, &rows)
+        || holds_the_files_of_the_rows(folder, folder, &rows, |file, _| is_a_file(file)))
 }
 
 /// Whether the folder at `folder` is the one that the index holds there,
@@ -941,9 +971,15 @@ pub(crate) fn folder_still_holds_its_rows(
 /// too, and another one can be at its path by now. So none of this holds
 /// when the deletion of the folder itself is queued, or when the folder
 /// can be at another path on this device ([`can_be_at_another_place`]).
+/// The user can also have removed the folder and made a new one with its
+/// name. A changed file under an old name, or a new file with none of the
+/// synced ones next to it, says that as well as that the user worked in the
+/// emptied folder. Then the answer is no: the cloud folder comes down under
+/// its new name, and nothing of either one is lost.
 fn the_user_emptied_the_folder(
     state_db: &DurableStateDb,
     volumes: Option<&crate::volumes::VolumeBoundary>,
+    path_filter: Option<&crate::fs_events::SharedEventPathFilter>,
     local_root: &Path,
     folder: &Path,
 ) -> Result<bool, StateDbError> {
@@ -953,6 +989,7 @@ fn the_user_emptied_the_folder(
     let mut after: Option<PathBuf> = None;
     let mut removed_folder: Option<PathBuf> = None;
     let mut looked = 0;
+    let mut holds_a_synced_file = false;
     'rows: while looked < REMOVED_ROWS_READ {
         let rows = state_db.synced_files_under(folder, after.as_deref(), REMOVED_ROWS_PAGE)?;
         let Some(last) = rows.last() else {
@@ -968,6 +1005,12 @@ fn the_user_emptied_the_folder(
                 continue;
             }
             if is_a_file_of_the_folder(folder, row) {
+                // A changed one is a file of any folder.
+                let row = state_db.sync_index(row)?;
+                if !row.is_some_and(|row| file_is_what_its_row_holds(&row.path, &row)) {
+                    return Ok(false);
+                }
+                holds_a_synced_file = true;
                 break 'rows;
             }
             let mut removed = None;
@@ -984,9 +1027,52 @@ fn the_user_emptied_the_folder(
             }
         }
     }
-    Ok(!can_be_at_another_place(
-        state_db, volumes, local_root, folder,
-    )?)
+    Ok(
+        (holds_a_synced_file || !holds_a_file_that_syncs(path_filter, folder))
+            && !can_be_at_another_place(state_db, volumes, local_root, folder)?,
+    )
+}
+
+/// Whether a file that syncs is in the folder at `folder` or in a folder
+/// under it. The files that a rule hides stay in a folder that the user
+/// emptied, and so do those that a system writes there. A folder that cannot
+/// be read, or that holds very much, counts as one with such a file.
+fn holds_a_file_that_syncs(
+    path_filter: Option<&crate::fs_events::SharedEventPathFilter>,
+    folder: &Path,
+) -> bool {
+    let mut folders = vec![folder.to_path_buf()];
+    let mut read = 0;
+    while let Some(next) = folders.pop() {
+        let Ok(entries) = fs::read_dir(&next) else {
+            return true;
+        };
+        for entry in entries {
+            read += 1;
+            let kind = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
+            let Ok((kind, entry)) = kind else {
+                return true;
+            };
+            if read > TWIN_SEARCH_ENTRIES {
+                return true;
+            }
+            let path = entry.path();
+            let is_hidden =
+                path_filter.is_some_and(|filter| filter.should_ignore_kind(&path, kind.is_dir()));
+            if is_hidden {
+                continue;
+            }
+            if kind.is_dir() {
+                folders.push(path);
+            } else if !entry.file_name().to_str().is_some_and(|name| {
+                vapor_shared::constants::filtering::is_os_folder_file(name)
+                    || vapor_providers::filesystem::is_internal_file_name(name)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the folder that the index holds at `folder` can be at

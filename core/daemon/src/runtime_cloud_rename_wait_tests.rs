@@ -804,6 +804,21 @@ fn a_file_that_the_cloud_moves_into_a_folder_that_waits_goes_into_it_after_its_r
 
 #[test]
 fn a_folder_whose_first_files_the_user_removed_in_a_wait_is_still_that_folder() {
+    let probe = tempfile::TempDir::new().expect("temp dir");
+    if crate::root_identity::what_tells_a_folder_inside(probe.path()).is_some() {
+        the_user_removed_the_first_files_in_a_wait(true);
+    }
+}
+
+/// Where the volume does not tell folders apart, a new file with none of the
+/// synced ones next to it can be in another folder as well: both stay.
+#[test]
+fn a_folder_that_shows_nothing_but_a_new_file_stays_where_only_the_files_tell() {
+    crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(true);
+    the_user_removed_the_first_files_in_a_wait(false);
+}
+
+fn the_user_removed_the_first_files_in_a_wait(tells_folders_apart: bool) {
     // One file, or more files than one look at the folder reads.
     for (count, removed) in [(1_usize, 1_usize), (20, 17)] {
         for before_the_report in [true, false] {
@@ -849,7 +864,14 @@ fn a_folder_whose_first_files_the_user_removed_in_a_wait_is_still_that_folder() 
             if !before_the_report {
                 expected.push(("papers/big.bin".to_string(), b"a large file"));
             }
-            expected.push(("papers/new.txt".to_string(), b"a new page"));
+            // With nothing left of what synced, the new file is all that the
+            // folder shows.
+            if tells_folders_apart || !expected.is_empty() {
+                expected.push(("papers/new.txt".to_string(), b"a new page"));
+            } else {
+                expected.push(("docs/new.txt".to_string(), b"a new page"));
+                expected.push(("papers/00.txt".to_string(), b"page 0"));
+            }
             let expected: Vec<(&str, &[u8])> = expected
                 .iter()
                 .map(|(name, body)| (name.as_str(), *body))
@@ -1183,4 +1205,37 @@ fn a_deletion_whose_object_another_device_removed_ends_after_one_request() {
     assert!(!device.local("docs/b.txt").exists());
     assert!(nothing_waits(&device));
     assert_eq!(assert_both_sides_agree(&device).len(), 3);
+}
+
+/// A large upload from `docs` runs while the cloud gives the folder another
+/// name. The user moves `docs` away and makes a new one. The upload went up
+/// from the old folder, so it says nothing about the new one.
+#[test]
+fn a_folder_that_takes_the_name_while_an_upload_from_the_old_one_runs_stays() {
+    let mut device = device_with_docs(SyncMode::TwoWay);
+    let waker = with_workers(&mut device);
+    let landed = rename_that_waits(&mut device, &waker, "docs", "papers");
+    std::fs::rename(device.local("docs"), device.local("mine")).expect("the user moves it");
+    std::fs::create_dir(device.local("docs")).expect("a new folder");
+    std::fs::write(device.local("docs/new.txt"), b"a new page").expect("a new file");
+    for _ in 0..10 {
+        device.tick(1_000);
+    }
+    landed.release();
+    rest(&mut device, &waker);
+    scan_with_workers(&mut device, &waker);
+
+    let here = synced_content(&device.watch_root);
+    assert_eq!(here, synced_content(&device.cloud.root));
+    let holds = |name: &str, body: &[u8]| {
+        here.iter()
+            .any(|(there, bytes)| there == name && bytes == body)
+    };
+    assert!(holds("docs/new.txt", b"a new page"), "{here:?}");
+    assert!(holds("mine/big.bin", b"a large file"), "{here:?}");
+    for (name, body) in DOCS {
+        let name = name.replace("docs/", "mine/");
+        assert!(holds(&name, body), "{name}: {here:?}");
+    }
+    assert!(device.trash_is_empty());
 }

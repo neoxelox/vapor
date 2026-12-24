@@ -2792,6 +2792,78 @@ fn volume_keeps_change_times_impl(_path: &Path) -> bool {
     true
 }
 
+/// Whether the number of a folder on the volume of `path` can tell the folder
+/// from another one that takes its path. A file system of this device keeps
+/// it. FAT32 and exFAT have no such number and make one up at each mount, and
+/// on a share it belongs to the server. `false` when nobody can say.
+pub fn volume_tells_folders_apart(path: &Path) -> bool {
+    #[cfg(any(test, feature = "copy-hook"))]
+    if a_share::is_pretended(path) {
+        return false;
+    }
+    volume_tells_folders_apart_impl(path)
+}
+
+/// What tells the folder at `path` from another one that takes its path. It
+/// stays when the folder gets another name or another place on the volume.
+/// `None` where the volume does not say it ([`volume_tells_folders_apart`]),
+/// for a link, and for a folder that cannot be looked at.
+pub fn what_tells_a_folder(path: &Path) -> Option<String> {
+    if !volume_tells_folders_apart(path) {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let number = node_of_metadata(&metadata)?.number_on_the_volume();
+    metadata
+        .is_dir()
+        .then(|| what_tells_a_folder_impl(number, &metadata))?
+}
+
+/// APFS and HFS+ give no number a second time. The time when the folder was
+/// made says less: a tool that gives a folder an older modification time
+/// (`touch -t`, `rsync -a`) moves that time too.
+#[cfg(target_os = "macos")]
+fn what_tells_a_folder_impl(number: u64, _metadata: &std::fs::Metadata) -> Option<String> {
+    Some(number.to_string())
+}
+
+/// A file system can give the number of a removed folder to the next one, so
+/// the time when it was made counts too. No tool sets that time.
+#[cfg(not(target_os = "macos"))]
+fn what_tells_a_folder_impl(number: u64, metadata: &std::fs::Metadata) -> Option<String> {
+    let made = metadata.created().ok()?;
+    let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+    (!made.is_zero()).then(|| format!("{number}-{}", made.as_nanos()))
+}
+
+#[cfg(target_os = "macos")]
+fn volume_tells_folders_apart_impl(path: &Path) -> bool {
+    file_system_of(path).is_ok_and(|stats| {
+        let kind = stats.f_fstypename.map(|byte| byte as u8);
+        stats.f_flags & libc::MNT_LOCAL as u32 != 0
+            && (kind.starts_with(b"apfs\0") || kind.starts_with(b"hfs\0"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn volume_tells_folders_apart_impl(path: &Path) -> bool {
+    const KEEP_BOTH: [u32; 7] = [
+        0x0000_EF53, // ext2, ext3, ext4
+        0x5846_5342, // XFS
+        0x9123_683E, // Btrfs
+        0xCA45_1A4E, // bcachefs
+        0x2FC1_2FC1, // ZFS
+        0xF2F5_2010, // F2FS
+        0x0102_1994, // tmpfs
+    ];
+    file_system_of(path).is_ok_and(|stats| KEEP_BOTH.contains(&(stats.f_type as u32)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn volume_tells_folders_apart_impl(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn file_system_of(path: &Path) -> io::Result<libc::statfs> {
@@ -4224,6 +4296,42 @@ mod volume_tests {
         assert!(!root.join("new").exists(), "the folder made goes again");
     }
 
+    /// Gives a folder a modification time long before it was made, as
+    /// `touch -t` and `rsync -a` do.
+    #[cfg(unix)]
+    fn make_it_look_old(folder: &Path) {
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::open(folder)
+            .and_then(|open| open.set_modified(long_ago))
+            .expect("an older time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_another_name_and_an_older_time_is_still_that_folder() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [folder, moved] = ["folder", "moved"].map(|name| temp.path().join(name));
+        std::fs::create_dir(&folder).expect("folder");
+        let Some(before) = what_tells_a_folder(&folder) else {
+            return;
+        };
+        std::fs::rename(&folder, &moved).expect("rename");
+        make_it_look_old(&moved);
+        std::fs::create_dir(&folder).expect("another folder");
+        assert_eq!(what_tells_a_folder(&moved).as_ref(), Some(&before));
+        assert_ne!(what_tells_a_folder(&folder).as_ref(), Some(&before));
+    }
+
+    #[test]
+    fn a_share_never_tells_folders_apart() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        if cfg!(target_os = "macos") {
+            assert!(volume_tells_folders_apart(temp.path()));
+        }
+        a_share::pretend();
+        assert!(!volume_tells_folders_apart(temp.path()));
+    }
+
     #[test]
     fn on_a_share_a_rename_in_a_folder_takes_a_free_name_and_no_other() {
         let temp = tempfile::TempDir::new().expect("temp");
@@ -4452,6 +4560,40 @@ mod volume_tests {
                     assert!(names.contains(&"TWO".into()), "{case}: {names:?}");
                     std::fs::remove_file(at.join("TWO")).expect("clean");
                 }
+            }
+        }
+
+        /// The number and the time of a folder count only on a file system
+        /// that keeps both. There they stay with the folder under another
+        /// name, and a new folder at the old name has others.
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_disk_tells_folders_apart_by_its_file_system() {
+            let kinds = [
+                ("ExFAT", false),
+                ("MS-DOS FAT32", false),
+                ("HFS+", true),
+                ("APFS", true),
+            ];
+            for (filesystem, tells) in kinds {
+                let temp = tempfile::TempDir::new().expect("temp");
+                let at = temp.path().join("disk");
+                std::fs::create_dir(&at).expect("mount point");
+                let _disk = RealDisk::with(&temp.path().join("disk.dmg"), &at, filesystem, "64m");
+                let (folder, moved) = (at.join("folder"), at.join("moved"));
+                std::fs::create_dir(&folder).expect("folder");
+                assert_eq!(volume_tells_folders_apart(&folder), tells, "{filesystem}");
+                if !tells {
+                    continue;
+                }
+                let mark = |path: &Path| what_tells_a_folder(path).expect("a mark");
+                let before = mark(&folder);
+                std::fs::rename(&folder, &moved).expect("rename");
+                std::fs::write(moved.join("file.txt"), b"file").expect("file");
+                make_it_look_old(&moved);
+                std::fs::create_dir(&folder).expect("another folder");
+                assert_eq!(mark(&moved), before, "{filesystem}");
+                assert_ne!(mark(&folder), before, "{filesystem}");
             }
         }
 
