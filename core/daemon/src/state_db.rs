@@ -8171,6 +8171,7 @@ mod tests {
     #[test]
     fn a_row_whose_wait_ends_by_itself_is_not_blocked() {
         for reason in [
+            constants::engine::CLOUD_ROOT_WAIT_REASON,
             constants::engine::CLOUD_REMOVAL_WAIT_REASON,
             constants::engine::RENAME_HALF_WAIT_REASON,
             constants::engine::RENAME_HALF_SCAN_WAIT_REASON,

@@ -29,8 +29,9 @@
 //!   followed by a look at the root marker, or goes through the open
 //!   root. A step that takes an object of the user away from its name, or
 //!   makes a folder for it, works through the open root, and the removal
-//!   of what is in Vapor's own trash follows a look. In another folder a
-//!   call fails with `CloudRootUnavailable`.
+//!   of what is in Vapor's own trash follows a look. A restore from that
+//!   trash goes by the path. In another folder a call fails with
+//!   `CloudRootUnavailable`.
 //! - **Op-id tagging**: xattr-primary with side-file fallback via
 //!   [`OpIdTagStore`]; side-files and temp files are hidden from
 //!   enumeration and the changes feed.
@@ -1132,7 +1133,12 @@ impl FilesystemProvider {
     ) -> Result<T, ProviderError> {
         let taken = self.taken_root(&self.canonical_root()?);
         let answer = call(&taken);
-        if !answer.as_ref().is_ok_and(stands) {
+        let needs_a_look = match &answer {
+            Ok(answer) => !stands(answer),
+            // The call looked, and this answer stands.
+            Err(error) => error.kind != vapor_shared::ProviderErrorKind::CloudRootUnavailable,
+        };
+        if needs_a_look {
             taken.look()?;
         }
         answer
@@ -1389,8 +1395,11 @@ impl FilesystemProvider {
         if keep {
             return Ok(Some(taken));
         }
-        // A disk mounted in the object since the look stays, with the
-        // folders on the way to it.
+        // The removal goes by the path. A disk mounted in the object since
+        // the look stays, with the folders on the way to it.
+        cloud
+            .look()
+            .map_err(|error| io::Error::other(error.message))?;
         match fs_ops::remove_on_one_volume(&taken) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -4212,9 +4221,7 @@ impl FilesystemDownloadSession {
     }
 
     /// Ends the download of a whole version: the remote file must still
-    /// be that version, or the payload is no version at all. A payload that
-    /// came from another folder at the path of the root ends here, before
-    /// the engine puts it in the place of a file of the user.
+    /// be that version, or the payload is no version at all.
     fn finish(&mut self) -> Result<TransferStep, ProviderError> {
         if FileVersion::of(&self.source).ok() != Some(self.began_with) {
             return Err(self.changed_while_read());

@@ -1146,7 +1146,6 @@ fn cloud_root_vanishes(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.wait_run_state("running", Duration::from_secs(60))?;
     ctx.wait_exists(&home.cloud.join("during.txt"), Duration::from_secs(60))?;
     ctx.settle(CONVERGE_TIMEOUT)?;
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("cloud root");
     Ok(())
 }
@@ -1605,7 +1604,6 @@ fn another_folder_at_the_path_of_the_cloud_folder(ctx: &mut Ctx) -> Result<(), F
         );
         ctx.stop_daemon(daemon)?;
     }
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root replaced");
     Ok(())
 }
@@ -2041,7 +2039,6 @@ fn cloud_root_deleted_recreate(ctx: &mut Ctx) -> Result<(), Failure> {
         home.cloud.join(".vapor-root").is_file(),
         "the re-created root is adopted afresh"
     );
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
     Ok(())
@@ -2119,7 +2116,6 @@ fn cloud_root_removed_file_by_file(ctx: &mut Ctx) -> Result<(), Failure> {
         all_here(),
         "the answer to the question removed files of this device"
     );
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
     Ok(())
@@ -2251,7 +2247,6 @@ fn scan_after_a_new_cloud_root(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(nothing_left(), "a file left this device after the uploads");
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.keep_alive(Box::new(image));
     Ok(())
@@ -2336,7 +2331,6 @@ fn pull_only_cloud_root_missing_waits(ctx: &mut Ctx) -> Result<(), Failure> {
         "the question stays once the folder is back: {open:?}"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
     Ok(())
@@ -2409,7 +2403,6 @@ fn missing_cloud_root_under_another_spelling_waits(ctx: &mut Ctx) -> Result<(), 
         "the cloud root came back without its file"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
     Ok(())

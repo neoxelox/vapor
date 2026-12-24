@@ -2440,7 +2440,6 @@ fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         Ok(cloud.read("kept.txt")?.as_deref() == Some(document("kept").as_slice()))
     })?;
     ctx.settle(TO_THE_CLOUD)?;
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
     Ok(())
@@ -2638,7 +2637,6 @@ fn take_of_a_missing_root_makes_no_folder(ctx: &mut Ctx) -> Result<(), Failure> 
         "a take does not find the folder that is back"
     );
     ctx.settle(TO_THE_CLOUD)?;
-    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
     Ok(())

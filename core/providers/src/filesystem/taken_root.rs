@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use vapor_platform::fs_ops::{self, FileStamp, OpenFolder};
+use vapor_shared::ProviderErrorKind;
 use vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME;
 
 use crate::ProviderError;
@@ -24,9 +25,10 @@ thread_local! {
     pub(super) static AFTER_THE_ROOT_IS_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     /// Every volume is a network share while this is set.
-    static ON_A_SHARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The next read of a marker fails with this.
-    static READ_FAILS: std::cell::Cell<Option<io::ErrorKind>> =
+    pub(super) static ON_A_SHARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A read of a marker fails with this, after as many good ones as the
+    /// number says.
+    pub(super) static READ_FAILS: std::cell::Cell<Option<(usize, io::ErrorKind)>> =
         const { std::cell::Cell::new(None) };
     /// How often a marker was read.
     static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -104,13 +106,22 @@ impl TakenRoot {
     /// Opens the root for one step. The look goes through the open folder,
     /// so the step acts in the root that was taken, or not at all. The error
     /// is never `NotFound`: a root that is away says nothing about what it
-    /// holds, and a caller would take the object of its step for gone.
+    /// holds, and a caller would take the object of its step for gone. A
+    /// cause that ends by itself keeps its kind.
     pub(super) fn open(&self) -> io::Result<OpenRoot> {
         let folder = OpenFolder::open(&self.path).map_err(|error| {
-            io::Error::other(format!(
-                "cannot open the cloud root {}: {error}",
-                self.path.display()
-            ))
+            let kind = if super::ends_by_itself(&error) {
+                error.kind()
+            } else {
+                io::ErrorKind::Other
+            };
+            io::Error::new(
+                kind,
+                format!(
+                    "cannot open the cloud root {}: {error}",
+                    self.path.display()
+                ),
+            )
         })?;
         if let Some(identity) = &self.identity {
             let marker = folder.open_file(Path::new(ROOT_MARKER_FILE_NAME));
@@ -119,8 +130,13 @@ impl TakenRoot {
                 Err(error) => Err(error.kind().into()),
             };
             if !self.was_read_before(state) {
-                self.read(identity, marker)
-                    .map_err(|error| io::Error::other(error.message))?;
+                self.read(identity, marker).map_err(|error| {
+                    let kind = match error.kind {
+                        ProviderErrorKind::Transient => io::ErrorKind::TimedOut,
+                        _ => io::ErrorKind::Other,
+                    };
+                    io::Error::new(kind, error.message)
+                })?;
             }
         }
         #[cfg(test)]
@@ -147,7 +163,14 @@ impl TakenRoot {
         #[cfg(test)]
         READS.set(READS.get() + 1);
         #[cfg(test)]
-        let marker = READ_FAILS.take().map_or(marker, |kind| Err(kind.into()));
+        let marker = match READ_FAILS.take() {
+            Some((0, kind)) => Err(kind.into()),
+            Some((reads, kind)) => {
+                READ_FAILS.set(Some((reads - 1, kind)));
+                marker
+            }
+            None => marker,
+        };
         let content = marker.and_then(|mut marker| {
             let before = FileStamp::of(&marker.metadata()?);
             let mut bytes = Vec::new();
@@ -254,11 +277,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::time::{Duration, SystemTime};
-    use vapor_platform::fs_caps::{
-        CaseSensitivity, FilesystemCapabilities, InMemoryFilesystemCapabilities,
-        NativeFilesystemCapabilities,
-    };
-    use vapor_shared::ProviderErrorKind;
+    use vapor_platform::fs_caps::{FilesystemCapabilities, NativeFilesystemCapabilities};
 
     /// A cloud folder that a provider took, and another folder with the
     /// same names, sizes, and times that waits to take its path.
@@ -617,7 +636,9 @@ mod tests {
         when_the_root_is_open(move || swap(&root));
     }
 
+    #[cfg(unix)]
     fn with_no_tags() -> Arc<dyn FilesystemCapabilities> {
+        use vapor_platform::fs_caps::{CaseSensitivity, InMemoryFilesystemCapabilities};
         Arc::new(InMemoryFilesystemCapabilities::new(
             false,
             CaseSensitivity::Sensitive,
@@ -730,18 +751,28 @@ mod tests {
                 ProviderErrorKind::CloudRootUnavailable,
             ),
         ] {
-            READ_FAILS.set(Some(kind));
+            READ_FAILS.set(Some((0, kind)));
             let marker = root_marker::marker_path(&cloud.root);
             let content = fs::read(&marker).expect("marker");
             fs::write(&marker, content).expect("a new state, which is read");
             let error = cloud.provider.stat(&remote("a.txt")).expect_err("a look");
             assert_eq!(error.kind, answer, "{kind}");
         }
+        // The open root says it in the same way, for a step that is tried
+        // again.
+        ON_A_SHARE.set(true);
+        READ_FAILS.set(Some((0, io::ErrorKind::TimedOut)));
+        let open = cloud.provider.taken_root(&cloud.root).open();
+        ON_A_SHARE.set(false);
+        let error = open.map(drop).expect_err("a look");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     /// The staged file is in the root that was taken, so each form of the
     /// commit finds no source in another folder. The answer is that the
-    /// root is not there, and not a conflict.
+    /// root is not there, and not a conflict. Windows renames no folder with
+    /// an open file in it, so nothing takes the path there before the commit.
+    #[cfg(unix)]
     #[test]
     fn a_commit_lands_nothing_in_another_folder() {
         let of_a = || RemotePrecondition::HashEquals(hash_hex_of_bytes(b"adopted a.txt"));
