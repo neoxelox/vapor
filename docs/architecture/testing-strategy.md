@@ -331,6 +331,16 @@ Properties that exist:
   the slots. An answer never widens it, a halving comes only with a
   new answer after the first look, and two halvings are at least a
   second apart.
+- **Orders around an ignore rule**
+  (`core/daemon/src/runtime_rule_order_tests.rs`): a rule comes and
+  goes, the user removes, moves, and writes files, another device does
+  the same in the cloud, the cloud is away, sync is paused, a transfer
+  lands late, and the daemon stops and starts, all in any order. In
+  `two-way`, the cloud then holds each file that left this device while
+  a rule hid it, and the device comes to rest. Each case runs a daemon,
+  so Tier 1 draws 20 cases, the same ones each time, and the release
+  gate draws new ones, a quarter of the count above. An order that lost
+  a file stays in the same file as a fixed test.
 
 ### Platform trait contract tests (Tier 1; macOS CI + each shipping OS)
 

@@ -923,7 +923,7 @@ fn folder_holds_the_rows(
 /// files. A folder that holds one of them is the synced folder, with
 /// the other files changed or removed here: an edit made here while the
 /// cloud renamed the folder goes to the folder under its new name.
-fn folder_still_holds_its_rows(
+pub(crate) fn folder_still_holds_its_rows(
     state_db: &DurableStateDb,
     folder: &Path,
 ) -> Result<bool, StateDbError> {

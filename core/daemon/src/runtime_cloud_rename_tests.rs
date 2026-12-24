@@ -31,6 +31,9 @@ mod waits;
 #[path = "runtime_synced_files_tests.rs"]
 mod synced_files;
 
+#[path = "runtime_rule_order_tests.rs"]
+mod rule_orders;
+
 #[path = "runtime_under_a_file_tests.rs"]
 mod under_a_file;
 
@@ -100,6 +103,13 @@ struct CloudBook {
     uploading: Arc<CallGate>,
     /// Each read of the feed fails.
     feed_is_down: bool,
+    /// The cloud answers nothing: a device with no connection.
+    away: bool,
+    /// A read of the hash of a cloud file passes this gate before it looks.
+    looking: Arc<CallGate>,
+    /// Who changes the cloud holds this, a daemon or another device: neither
+    /// of them finds a change of the other one half made.
+    turn: Arc<Mutex<()>>,
     /// A folder that the plain look at a path still finds after it left,
     /// as a look from a record of some seconds ago does.
     folder_seen_before: Option<String>,
@@ -439,6 +449,13 @@ struct IdProvider {
 }
 
 impl IdProvider {
+    fn answers(&self) -> Result<(), ProviderError> {
+        match self.cloud.book().away {
+            true => Err(ProviderError::transient("the cloud is unreachable")),
+            false => Ok(()),
+        }
+    }
+
     fn with_id(&self, mut entry: RemoteEntry) -> RemoteEntry {
         let mut book = self.cloud.book();
         if !book.without_ids {
@@ -476,7 +493,11 @@ impl TransferSession for IdSession {
             sends.pass();
         }
         let inner = self.inner.as_mut().expect("no step after the last one");
-        Ok(match inner.step(max_bytes)? {
+        let turn = self.cloud.book().turn.clone();
+        let turn = turn.lock().expect("lock");
+        let step = inner.step(max_bytes)?;
+        drop(turn);
+        Ok(match step {
             TransferStep::Completed(mut outcome) => {
                 self.inner = None;
                 self.landed.pass();
@@ -522,6 +543,7 @@ impl Provider for IdProvider {
         self.inner.content_hash_algorithm()
     }
     fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+        self.answers()?;
         self.inner.ensure_cloud_root(dir)
     }
     fn take_cloud_root(
@@ -529,15 +551,19 @@ impl Provider for IdProvider {
         dir: &str,
         identity: Option<&str>,
     ) -> Result<Option<String>, ProviderError> {
+        self.answers()?;
         self.inner.take_cloud_root(dir, identity)
     }
     fn root_identity(&self, dir: &str) -> Result<Option<String>, ProviderError> {
+        self.answers()?;
         self.inner.root_identity(dir)
     }
     fn adopt_root(&self, dir: &str, device_id: &str) -> Result<Option<String>, ProviderError> {
+        self.answers()?;
         self.inner.adopt_root(dir, device_id)
     }
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
+        self.answers()?;
         *self
             .cloud
             .book()
@@ -561,6 +587,7 @@ impl Provider for IdProvider {
         Ok(listed)
     }
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
+        self.answers()?;
         let (written_first, change) = {
             let mut book = self.cloud.book();
             let count = book.stats.entry(path.as_str().to_string()).or_default();
@@ -623,6 +650,9 @@ impl Provider for IdProvider {
         })
     }
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
+        self.answers()?;
+        let looking = self.cloud.book().looking.clone();
+        looking.pass();
         {
             let mut book = self.cloud.book();
             book.hashes += 1;
@@ -637,8 +667,12 @@ impl Provider for IdProvider {
         &self,
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
+        self.answers()?;
         let path = request.remote_path.as_str().to_string();
+        let turn = self.cloud.book().turn.clone();
+        let turn = turn.lock().expect("lock");
         let inner = self.inner.begin_upload(request)?;
+        drop(turn);
         let (sends, landed) = {
             let mut book = self.cloud.book();
             book.uploads += 1;
@@ -656,6 +690,7 @@ impl Provider for IdProvider {
         &self,
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
+        self.answers()?;
         let path = request.remote_path.as_str().to_string();
         let begins = self.cloud.book().download_begins.clone();
         begins.pass();
@@ -679,6 +714,7 @@ impl Provider for IdProvider {
         op_id: &str,
         seen: Option<&vapor_providers::RemoteEntry>,
     ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+        self.answers()?;
         if self.cloud.root.join(path.as_str()).is_file() {
             self.cloud
                 .book()
@@ -708,6 +744,8 @@ impl Provider for IdProvider {
             std::fs::write(self.cloud.root.join(file), b"put there before the removal")
                 .expect("a file of another device");
         }
+        let turn = self.cloud.book().turn.clone();
+        let _turn = turn.lock().expect("lock");
         let outcome = self.inner.delete(path, op_id, seen)?;
         if outcome == vapor_providers::DeleteOutcome::Removed {
             let mut book = self.cloud.book();
@@ -731,11 +769,15 @@ impl Provider for IdProvider {
         op_id: &str,
         folder_known: Option<&RemotePath>,
     ) -> Result<(), ProviderError> {
+        self.answers()?;
         let fault = self.cloud.book().next_move.take();
         if matches!(fault, Some(MoveFault::NotMade)) {
             return Err(ProviderError::transient("the cloud did not answer"));
         }
+        let turn = self.cloud.book().turn.clone();
+        let turn = turn.lock().expect("lock");
         self.inner.move_object(from, to, op_id, folder_known)?;
+        drop(turn);
         let landed = self.cloud.book().landed.clone();
         landed.pass();
         let with_ids = {
@@ -764,6 +806,7 @@ impl Provider for IdProvider {
         cursor: Option<&str>,
         _max_changes: usize,
     ) -> Result<ChangesPoll, ProviderError> {
+        self.answers()?;
         let polling = self.cloud.book().polling.clone();
         polling.pass();
         let book = self.cloud.book();

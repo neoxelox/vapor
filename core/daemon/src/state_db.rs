@@ -308,6 +308,9 @@ pub struct DurableStateDb {
     pub searches_for_rows_of_a_look: usize,
 }
 
+/// The size of a file, and its modification time in milliseconds.
+pub type SizeAndTime = (u64, i64);
+
 /// Rows of the sync index that got their path, or their word on a sync, just
 /// now. No pass over the rows saw them under the ignore rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3134,13 +3137,14 @@ impl DurableStateDb {
     /// The files whose row is evidence of what this device did to them, which
     /// a row with the mark of a rule is not: all of them, or those under
     /// `folder`. In the order of their paths: the first `limit` ones behind
-    /// `after`. With each file, whether its row has no local time.
+    /// `after`. With each file, the size and the time in milliseconds that its
+    /// row holds, for a row with a local time.
     pub fn files_with_evidence(
         &self,
         folder: Option<&Path>,
         after: Option<&Path>,
         limit: usize,
-    ) -> Result<Vec<(PathBuf, bool)>, StateDbError> {
+    ) -> Result<Vec<(PathBuf, Option<SizeAndTime>)>, StateDbError> {
         // No row is at the lower bound: it ends in a separator.
         let bounds = folder.map(rows_under_bounds).transpose()?;
         let (lower, upper) = match bounds {
@@ -3149,14 +3153,18 @@ impl DurableStateDb {
         };
         let after = after.map(path_to_text).transpose()?.unwrap_or(lower);
         let mut statement = self.connection.prepare_cached(
-            "SELECT path_text, local_modified_at_ms IS NULL FROM sync_index
+            "SELECT path_text, size_bytes, local_modified_at_ms FROM sync_index
              WHERE NOT hidden_by_rule AND path_text > ?1 AND (?2 IS NULL OR path_text < ?2)
              ORDER BY path_text LIMIT ?3",
         )?;
         let files = statement
             .query_map(
                 params![after, upper, i64::try_from(limit).unwrap_or(i64::MAX)],
-                |row| Ok((path_from_text(row.get(0)?), row.get(1)?)),
+                |row| {
+                    let size = u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default();
+                    let time: Option<i64> = row.get(2)?;
+                    Ok((path_from_text(row.get(0)?), time.map(|time| (size, time))))
+                },
             )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(files)

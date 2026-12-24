@@ -979,13 +979,25 @@ The storage notes each row that it writes or moves
 those rows in the same tick: a transfer that ran when the rule came, a look
 that found the same bytes on both sides, a file that got another name. A
 transfer can also outlive the rule. The profile remembers the paths in work
-that a new rule hides, and their rows get the mark too. A folder that moved
+that a new rule hides, and their rows get the mark too. When the rule
+is gone by then, a walk of the folder follows, so the mark does not outlive
+the rule for a file that is on both sides. A folder that moved
 into a place where a rule hides something gets a pass over its rows before
-any other work of the next tick. The digest is in the database only while
+any other work of the next tick.
+The name on this device counts, and a row can have an older one: the user
+renamed the file and the cloud does not have the new name yet. So the
+profile looks at the changes that are not synced as soon as new rules are
+in force, before a pass of earlier rules goes on. A row whose file is gone
+gets the mark when a changed file that the rules hide has its size and its
+time, and so does the row of an upload that was on its way when its file
+got the new name. The rows of a folder that is owed a move in the cloud are
+asked for under the new name. The digest is in the database only while
 no pass is open. After a stop in the middle of one, the rules that it asked
-can be gone, and nobody knows which files they hid. The first scan in
-`two-way` merges both sides then and carries no removal over, as after an
-answer about a sync root. A pass leaves out the rows that an answer of the user wrote:
+can be gone, and nobody knows which files they hid. So the first pass of
+the next start in `two-way` marks every row, and the scan of the start
+takes the mark away from each file that is on both sides. A tick that
+panics after it wrote a row notes an open pass too, and an error of the
+state database keeps what is left for the next tick. A pass leaves out the rows that an answer of the user wrote:
 the question named those files, and the removal rests on their rows. The
 scan after the end of a rule takes the mark away from a file that is on
 both sides, so a later removal reaches the cloud.

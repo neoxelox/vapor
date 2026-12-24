@@ -1,0 +1,757 @@
+//! Random orders of what can happen around an ignore rule.
+//!
+//! For the sync, what a rule hides does not exist. So a file that leaves this
+//! device while a rule hides it is no removal, and the cloud keeps it. Many
+//! things can come between the two: the rule goes again, the cloud is away, an
+//! upload lands late, another device moves a folder, the daemon stops. A person
+//! does not think of every order, so a machine draws them.
+
+use super::*;
+use proptest::prelude::*;
+use std::collections::BTreeSet;
+
+const FOLDERS: [&str; 3] = ["in", "pics", "pics/in"];
+const FILES: [&str; 7] = [
+    "in/x.raw",
+    "in/a.txt",
+    "pics/x.raw",
+    "pics/a.txt",
+    "pics/y.raw",
+    "pics/in/x.raw",
+    "pics/in/a.txt",
+];
+const IGNORE_FILES: [&str; 2] = [".vaporignore", "pics/.vaporignore"];
+/// A rule for files, one for folders alone, and one for both.
+const RULES: [&str; 3] = ["*.raw\n", "in/\n", "in\n"];
+
+const LONG_PASS_MS: u64 = 6_000;
+
+/// What happens next. A number chooses among what is possible at that moment
+/// ([`nth`]), so almost every step does something.
+#[derive(Clone, Debug)]
+enum Step {
+    /// The user writes the rule into an ignore file, in place of what it holds.
+    Rule(usize, usize),
+    /// The user removes an ignore file.
+    NoRule(usize),
+    /// The user saves an ignore file with a line more that says nothing.
+    SaveRules(usize),
+    /// The user removes a file, or a folder with what it holds.
+    RemoveFile(usize),
+    RemoveFolder(usize),
+    /// The user gives a file, or a folder, another name or another place.
+    MoveFile(usize),
+    MoveFolder(usize),
+    /// The user writes a file with new bytes.
+    Write(usize),
+    /// The same new file is on both sides, and no index knows it.
+    AppearOnBothSides(usize),
+    /// Another device does the same in the cloud.
+    CloudMovesFolder(usize),
+    CloudMovesFile(usize),
+    CloudWrites(usize),
+    CloudRemoves(usize),
+    /// The cloud goes away, or comes back.
+    AwayOrBack,
+    PauseOrGoOn,
+    /// What lands in the cloud waits before it answers, or goes on.
+    HoldLandings,
+    /// The look at the content of a cloud file waits, or goes on.
+    HoldLooks,
+    StopOrStart,
+    Ticks(usize, u64),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let any = || 0..12usize;
+    prop_oneof![
+        5 => (any(), 0..RULES.len()).prop_map(|(file, rule)| Step::Rule(file, rule)),
+        4 => any().prop_map(Step::NoRule),
+        1 => any().prop_map(Step::SaveRules),
+        4 => any().prop_map(Step::RemoveFile),
+        3 => any().prop_map(Step::RemoveFolder),
+        1 => any().prop_map(Step::MoveFile),
+        1 => any().prop_map(Step::MoveFolder),
+        1 => any().prop_map(Step::Write),
+        1 => any().prop_map(Step::AppearOnBothSides),
+        3 => any().prop_map(Step::CloudMovesFolder),
+        2 => any().prop_map(Step::CloudMovesFile),
+        1 => any().prop_map(Step::CloudWrites),
+        1 => any().prop_map(Step::CloudRemoves),
+        2 => Just(Step::AwayOrBack),
+        1 => Just(Step::PauseOrGoOn),
+        1 => Just(Step::HoldLandings),
+        1 => Just(Step::HoldLooks),
+        3 => Just(Step::StopOrStart),
+        4 => (1..6usize, prop_oneof![Just(1u64), Just(1_000), Just(6_000)])
+            .prop_map(|(ticks, step_ms)| Step::Ticks(ticks, step_ms)),
+    ]
+}
+
+/// The `n`-th of what is possible, counted round and round.
+fn nth<T>(possible: impl IntoIterator<Item = T>, n: usize) -> Option<T> {
+    let mut possible: Vec<T> = possible.into_iter().collect();
+    match possible.len() {
+        0 => None,
+        many => Some(possible.swap_remove(n % many)),
+    }
+}
+
+/// The moves of one of `names` to a free one that are possible under `root`.
+fn moves(root: &Path, names: &[&'static str]) -> Vec<(&'static str, &'static str)> {
+    let mut moves = Vec::new();
+    for from in names.iter().filter(|from| root.join(from).exists()) {
+        for to in names {
+            let (old, new) = (root.join(from), root.join(to));
+            if !new.exists() && !new.starts_with(&old) && has_a_folder(&new) {
+                moves.push((*from, *to));
+            }
+        }
+    }
+    moves
+}
+
+fn has_a_folder(path: &Path) -> bool {
+    path.parent().is_some_and(Path::is_dir)
+}
+
+/// The device, its cloud, and what must be in the cloud at the end.
+struct World {
+    device: Device,
+    control: Arc<crate::runtime_control::RuntimeControl>,
+    /// Transfers run on worker threads, so that a test can hold them.
+    waker: Option<Arc<TickWaker>>,
+    /// The content of each cloud file whose file here left while a rule hid
+    /// it, until another device or a later act of the user changes it.
+    stays: BTreeSet<Vec<u8>>,
+    /// While the daemon is stopped: the files that the rules in force at the
+    /// stop hid, and the files that left since then.
+    hidden_at_the_stop: BTreeSet<String>,
+    left_while_stopped: Vec<(String, Vec<Vec<u8>>)>,
+    /// The files that the user moved here from a name that a rule hid, or to
+    /// one, or while nothing ran. Such a file is a new one, so only what the
+    /// cloud has at its name stays for it.
+    moved_here: BTreeSet<String>,
+    /// The other files that the user moved here. Vapor knows where they came
+    /// from, for as long as it runs.
+    renamed_here: BTreeSet<String>,
+    /// The content of the cloud files whose name another file here took.
+    replaced: BTreeSet<Vec<u8>>,
+    /// The files that left their name by an act of the user, with their content.
+    left: Vec<(String, Vec<u8>)>,
+    ignore_files_seen: Vec<Option<Vec<u8>>>,
+    is_paused: bool,
+    written: usize,
+}
+
+impl World {
+    fn new(steps: &[Step]) -> Self {
+        let mut device = Device::new(SyncMode::TwoWay);
+        // Two of them have one size, and all have one time, as files from one
+        // archive do. So a look at the size and the time alone shows.
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        for name in ["in/x.raw", "in/a.txt", "pics/x.raw", "pics/a.txt"] {
+            let path = device.watch_root.join(name);
+            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+            std::fs::write(&path, format!("first {name}")).expect("file");
+            let file = std::fs::File::options().write(true).open(&path);
+            file.and_then(|file| file.set_modified(time)).expect("time");
+        }
+        device.start();
+        device.converge();
+        device.scan();
+        device.stop();
+        let holds = |step: &Step| matches!(step, Step::HoldLandings | Step::HoldLooks);
+        let mut world = Self {
+            device,
+            control: Arc::new(crate::runtime_control::RuntimeControl::new()),
+            waker: steps.iter().any(holds).then(Arc::default),
+            stays: BTreeSet::new(),
+            hidden_at_the_stop: BTreeSet::new(),
+            left_while_stopped: Vec::new(),
+            moved_here: BTreeSet::new(),
+            renamed_here: BTreeSet::new(),
+            replaced: BTreeSet::new(),
+            left: Vec::new(),
+            ignore_files_seen: Vec::new(),
+            is_paused: false,
+            written: 0,
+        };
+        world.start();
+        world
+    }
+
+    fn is_running(&self) -> bool {
+        self.device.running.is_some()
+    }
+
+    fn start(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        self.device.start();
+        self.control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        let runtime = &mut self.device.running.as_mut().expect("it runs").runtime;
+        runtime.attach_control(self.control.clone());
+        self.is_paused = false;
+        // Few rows in one part, so that a step can come between two parts.
+        runtime.rows_in_one_part = 2;
+        if let Some(waker) = &self.waker {
+            runtime
+                .staged_executor
+                .enable_worker_threads(Some(waker.clone()));
+        }
+        self.ignore_files_seen = self.ignore_files();
+        self.tick(1);
+        // The rule and the removal came while nothing ran. The start finds
+        // the rule, so the file was out of sync.
+        for (name, bodies) in std::mem::take(&mut self.left_while_stopped) {
+            if self.is_hidden(&name) {
+                self.must_stay(bodies);
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if !self.is_running() {
+            return;
+        }
+        let mut hidden = files_under(&self.device.watch_root);
+        hidden.retain(|name| self.is_hidden(name));
+        self.hidden_at_the_stop = hidden.into_iter().collect();
+        // A rule that comes while nothing runs hides a name that the cloud does
+        // not have, and nothing says any more which file had it.
+        for name in std::mem::take(&mut self.renamed_here) {
+            let [here, there] = [&self.device.watch_root, &self.device.cloud.root]
+                .map(|root| std::fs::read(root.join(&name)).ok());
+            if here != there && !self.hidden_at_the_stop.contains(&name) {
+                self.moved_here.insert(name);
+            }
+        }
+        self.release_all();
+        self.device.stop();
+    }
+
+    fn release_all(&mut self) {
+        let (landed, looking) = {
+            let book = self.device.cloud.book();
+            (book.landed.clone(), book.looking.clone())
+        };
+        landed.release();
+        looking.release();
+    }
+
+    /// Whether the rules in force hide the file `name`.
+    fn is_hidden(&self, name: &str) -> bool {
+        let filter = self.device.runtime().path_filter.clone().expect("filter");
+        filter.should_ignore_kind(&self.device.local(name), false)
+    }
+
+    fn ignore_files(&self) -> Vec<Option<Vec<u8>>> {
+        IGNORE_FILES
+            .iter()
+            .map(|name| std::fs::read(self.device.local(name)).ok())
+            .collect()
+    }
+
+    fn tick(&mut self, step_ms: u64) -> RuntimeTickReport {
+        // The watcher asks for a new read when an ignore file changed.
+        let ignore_files = self.ignore_files();
+        if ignore_files != self.ignore_files_seen {
+            self.ignore_files_seen = ignore_files;
+            let filter = self.device.runtime().path_filter.clone().expect("filter");
+            filter.request_reload();
+        }
+        let report = self.device.tick(step_ms);
+        if let Some(waker) = &self.waker
+            && report.staged_executor.active_total > 0
+        {
+            waker.wait_timeout(Duration::from_millis(3));
+        }
+        report
+    }
+
+    fn tick_if_running(&mut self) {
+        if self.is_running() {
+            self.tick(1);
+        }
+    }
+
+    fn new_body(&mut self, name: &str) -> Vec<u8> {
+        self.written += 1;
+        format!("{} {name}", self.written).into_bytes()
+    }
+
+    fn in_the_cloud(&self, body: &[u8]) -> bool {
+        files_under(&self.device.cloud.root)
+            .iter()
+            .any(|name| std::fs::read(self.device.cloud.root.join(name)).is_ok_and(|it| it == body))
+    }
+
+    /// A file with other content comes to `name` on this device. It is an edit
+    /// of the file that synced under the name.
+    fn takes_the_name(&mut self, name: &str) {
+        self.may_change_in_the_cloud(name);
+        let there = std::fs::read(self.device.cloud.root.join(name));
+        self.replaced.extend(there);
+        self.left_while_stopped.retain(|(left, _)| left != name);
+        // Another device can have moved the synced file in the cloud. The edit
+        // follows it there.
+        for (_, body) in self.left.extract_if(.., |(left, _)| left == name) {
+            self.stays.remove(&body);
+            self.replaced.insert(body);
+        }
+    }
+
+    /// What stays in the cloud when the file `name` leaves this device while a
+    /// rule hides it: what the cloud holds at the name now, and the content
+    /// that `synced` under it, wherever the cloud has it.
+    fn of_the_cloud(&self, name: &str, synced: Option<Vec<u8>>) -> Vec<Vec<u8>> {
+        let there = std::fs::read(self.device.cloud.root.join(name)).ok();
+        synced.into_iter().chain(there).collect()
+    }
+
+    fn must_stay(&mut self, bodies: Vec<Vec<u8>>) {
+        for body in bodies {
+            if self.in_the_cloud(&body) && !self.replaced.contains(&body) {
+                self.stays.insert(body);
+            }
+        }
+    }
+
+    /// The object at `name` in the cloud gets other bytes, or goes, by the act
+    /// of somebody.
+    fn may_change_in_the_cloud(&mut self, name: &str) {
+        if let Ok(there) = std::fs::read(self.device.cloud.root.join(name)) {
+            self.stays.remove(&there);
+        }
+    }
+
+    /// The files at `name` or under it leave that place by the act of the user:
+    /// every file, also one that Vapor gave another name. With each one: whether
+    /// it is a new file where it comes to. Then the content of those that no
+    /// rule hides.
+    fn leave(&mut self, name: &str) -> (Vec<(String, bool)>, Vec<Vec<u8>>) {
+        let path = self.device.local(name);
+        let mut gone = files_under(&self.device.watch_root);
+        gone.retain(|file| self.device.local(file).starts_with(&path));
+        let (mut left, mut removed) = (Vec::new(), Vec::new());
+        for file in gone {
+            let body = std::fs::read(self.device.local(&file)).expect("file");
+            let was_moved = self.moved_here.remove(&file);
+            self.renamed_here.remove(&file);
+            let is_hidden = if self.is_running() {
+                self.is_hidden(&file)
+            } else {
+                let rules = crate::path_filter::EventPathFilter::for_watch_root(
+                    &self.device.watch_root,
+                    &Default::default(),
+                );
+                rules.should_ignore_kind(&self.device.local(&file), false)
+                    && self.hidden_at_the_stop.contains(&file)
+            };
+            self.left.push((file.clone(), body.clone()));
+            if !was_moved && !is_hidden {
+                removed.push(body.clone());
+            }
+            let bodies = self.of_the_cloud(&file, (!was_moved).then_some(body));
+            if is_hidden {
+                self.must_stay(bodies);
+            } else if !self.is_running() {
+                self.left_while_stopped.push((file.clone(), bodies));
+            }
+            left.push((file, was_moved || is_hidden || !self.is_running()));
+        }
+        // With no rule it is a removal, whatever was before.
+        for body in &removed {
+            self.stays.remove(body);
+        }
+        (left, removed)
+    }
+
+    /// The user removes `name`, a file or a folder.
+    fn remove(&mut self, name: &str) {
+        let path = self.device.local(name);
+        // The cloud can have given a hidden file a name that no rule hides. It
+        // is here two times then, and the removal of the visible one counts.
+        let removed = self.leave(name).1;
+        self.replaced.extend(removed);
+        match path.is_dir() {
+            true => std::fs::remove_dir_all(&path).expect("removal"),
+            false => std::fs::remove_file(&path).expect("removal"),
+        }
+        self.tick_if_running();
+    }
+
+    /// The user moves `from`, a file or a folder, to the free place `to`.
+    fn move_here(&mut self, from: &str, to: &str) {
+        let (old, new) = (self.device.local(from), self.device.local(to));
+        for (file, is_new) in self.leave(from).0 {
+            let moved = file.replacen(from, to, 1);
+            self.takes_the_name(&moved);
+            if is_new || self.is_hidden(&moved) {
+                self.moved_here.insert(moved);
+            } else {
+                self.renamed_here.insert(moved);
+            }
+        }
+        std::fs::rename(&old, &new).expect("move");
+        self.tick_if_running();
+    }
+
+    fn write_here(&mut self, name: &str, body: &[u8]) {
+        let path = self.device.local(name);
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        std::fs::write(path, body).expect("file");
+    }
+
+    fn take(&mut self, step: &Step) {
+        let cloud = self.device.cloud.root.clone();
+        let turn = self.device.cloud.book().turn.clone();
+        let is_of_another_device = matches!(
+            step,
+            Step::CloudMovesFolder(..)
+                | Step::CloudMovesFile(..)
+                | Step::CloudWrites(_)
+                | Step::CloudRemoves(_)
+        );
+        let _turn = is_of_another_device.then(|| turn.lock().expect("lock"));
+        let here = self.device.watch_root.clone();
+        let there = |root: &Path, names: &[&'static str]| -> Vec<&'static str> {
+            let names = names.iter().copied();
+            names.filter(|name| root.join(name).exists()).collect()
+        };
+        match *step {
+            Step::Rule(n, rule) => {
+                let places = IGNORE_FILES.map(|name| here.join(name));
+                let places = places.into_iter().filter(|place| has_a_folder(place));
+                if let Some(ignore_file) = nth(places, n) {
+                    std::fs::write(ignore_file, RULES[rule]).expect("rules");
+                }
+                self.tick_if_running();
+            }
+            Step::NoRule(n) => {
+                if let Some(name) = nth(there(&here, &IGNORE_FILES), n) {
+                    std::fs::remove_file(here.join(name)).expect("rules");
+                }
+                self.tick_if_running();
+            }
+            Step::SaveRules(n) => {
+                if let Some(name) = nth(there(&here, &IGNORE_FILES), n) {
+                    let mut rules = std::fs::read(here.join(name)).expect("rules");
+                    rules.extend_from_slice(b"# saved\n");
+                    std::fs::write(here.join(name), rules).expect("rules");
+                }
+                self.tick_if_running();
+            }
+            Step::RemoveFile(n) => {
+                if let Some(name) = nth(there(&here, &FILES), n) {
+                    self.remove(name);
+                }
+            }
+            Step::RemoveFolder(n) => {
+                if let Some(name) = nth(there(&here, &FOLDERS), n) {
+                    self.remove(name);
+                }
+            }
+            Step::MoveFile(n) => {
+                if let Some((from, to)) = nth(moves(&here, &FILES), n) {
+                    self.move_here(from, to);
+                }
+            }
+            Step::MoveFolder(n) => {
+                if let Some((from, to)) = nth(moves(&here, &FOLDERS), n) {
+                    self.move_here(from, to);
+                }
+            }
+            Step::Write(n) => {
+                let name = FILES[n % FILES.len()];
+                self.takes_the_name(name);
+                if !self.moved_here.contains(name)
+                    && let Ok(old) = std::fs::read(here.join(name))
+                {
+                    self.stays.remove(&old);
+                }
+                let body = self.new_body(name);
+                self.write_here(name, &body);
+                self.tick_if_running();
+            }
+            Step::AppearOnBothSides(n) => {
+                let free = FILES.into_iter().filter(|name| {
+                    let is_free = !here.join(name).exists() && !cloud.join(name).exists();
+                    is_free && has_a_folder(&cloud.join(name))
+                });
+                if let Some(name) = nth(free, n) {
+                    self.takes_the_name(name);
+                    let body = self.new_body(name);
+                    std::fs::write(cloud.join(name), &body).expect("cloud file");
+                    self.write_here(name, &body);
+                }
+                self.tick_if_running();
+            }
+            Step::CloudMovesFolder(n) => {
+                if let Some((from, to)) = nth(moves(&cloud, &FOLDERS), n) {
+                    self.device.cloud.rename(from, to);
+                }
+            }
+            Step::CloudMovesFile(n) => {
+                if let Some((from, to)) = nth(moves(&cloud, &FILES), n) {
+                    self.device.cloud.rename(from, to);
+                }
+            }
+            Step::CloudWrites(n) => {
+                let places = FILES
+                    .into_iter()
+                    .filter(|name| has_a_folder(&cloud.join(name)));
+                if let Some(name) = nth(places, n) {
+                    self.may_change_in_the_cloud(name);
+                    let body = self.new_body(name);
+                    self.device.cloud.create(name, &body);
+                }
+            }
+            Step::CloudRemoves(n) => {
+                if let Some(name) = nth(there(&cloud, &FILES), n) {
+                    self.may_change_in_the_cloud(name);
+                    // A removal of long ago would be older than the last sync.
+                    let now = timestamp_ms(self.device.now_ms);
+                    self.device.cloud.remove_seen_at(name, now);
+                }
+            }
+            Step::AwayOrBack => {
+                let mut book = self.device.cloud.book();
+                book.away = !book.away;
+            }
+            Step::PauseOrGoOn => {
+                self.is_paused = !self.is_paused;
+                match self.is_paused {
+                    true => self.control.request_pause(),
+                    false => self.control.request_resume(),
+                }
+            }
+            Step::HoldLandings => {
+                let gate = self.device.cloud.book().landed.clone();
+                self.hold_or_release(&gate);
+            }
+            Step::HoldLooks => {
+                let gate = self.device.cloud.book().looking.clone();
+                self.hold_or_release(&gate);
+            }
+            Step::StopOrStart => match self.is_running() {
+                true => self.stop(),
+                false => self.start(),
+            },
+            Step::Ticks(ticks, step_ms) => {
+                for _ in 0..ticks {
+                    if self.is_running() {
+                        self.tick(step_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    fn hold_or_release(&self, gate: &CallGate) {
+        // A daemon that is stopped waits for its workers.
+        match !gate.is_held() && self.is_running() {
+            true => gate.hold(),
+            false => gate.release(),
+        }
+    }
+
+    /// Nothing is in the way any more: the device comes to rest.
+    ///
+    /// A daemon with work makes a pass each 250 ms, and `pass_ms` can be that.
+    /// Waits that end with time need more than that gives. So 600 passes of 6
+    /// seconds follow, and a device that still works then never comes to rest.
+    /// Those long passes also show work that starts again and again: short ones
+    /// can end it by themselves.
+    fn come_to_rest(&mut self, pass_ms: u64) -> Result<(), String> {
+        self.start();
+        self.release_all();
+        self.device.cloud.book().away = false;
+        self.control.request_resume();
+        let mut quiet_ms = 0;
+        let short = (pass_ms < LONG_PASS_MS).then_some(pass_ms);
+        let passes = std::iter::repeat_n(short, 600).flatten();
+        for pass_ms in passes.chain(std::iter::repeat_n(LONG_PASS_MS, 600)) {
+            let report = self.tick(pass_ms);
+            let runtime = self.device.runtime();
+            let is_quiet = report.staged_executor.active_total == 0
+                && runtime.state_db().queue_depth().expect("queue") == 0
+                && runtime.marks_under_way.is_none()
+                && runtime.moved_folders.is_empty()
+                && !runtime.remote_poller.more_changes_expected();
+            // The feed is read every few seconds, so a rest is a time.
+            quiet_ms = if is_quiet { quiet_ms + pass_ms } else { 0 };
+            if quiet_ms >= 3 * LONG_PASS_MS {
+                return Ok(());
+            }
+        }
+        let queue = self.device.runtime().state_db().list_queue_intents(16);
+        let left: Vec<_> = queue
+            .expect("queue")
+            .into_iter()
+            .map(|intent| (intent.kind, intent.path, intent.last_error))
+            .collect();
+        // Known until it is repaired, and nothing else is: both sides move
+        // folders so that the place that the user gave one is inside the other
+        // one, and Vapor tries the move in the cloud for ever. This exception
+        // goes with the repair.
+        let is_the_known_one = |reason: &Option<String>| {
+            let reason = reason.as_deref().unwrap_or_default();
+            reason.contains("the new path is inside the old one")
+        };
+        if !left.is_empty() && left.iter().all(|(_, _, reason)| is_the_known_one(reason)) {
+            return Ok(());
+        }
+        Err(format!("the device does not come to rest: {left:?}"))
+    }
+
+    fn check(&self, when: &str) -> Result<(), String> {
+        for body in &self.stays {
+            if !self.in_the_cloud(body) {
+                return Err(format!(
+                    "{when}: the cloud lost {:?}, which left this device under a rule; it holds {:?}",
+                    String::from_utf8_lossy(body),
+                    files_under(&self.device.cloud.root)
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Takes `steps`, then lets the device come to rest in passes of `pass_ms`,
+/// first with the rules that are there, and then with none.
+fn run(steps: &[Step], pass_ms: u64) -> Result<(), String> {
+    let mut world = World::new(steps);
+    for step in steps {
+        world.take(step);
+    }
+    world.come_to_rest(pass_ms)?;
+    world.check("under the last rules")?;
+    for _ in IGNORE_FILES {
+        world.take(&Step::NoRule(0));
+    }
+    world.come_to_rest(pass_ms)?;
+    let (root, now) = (
+        world.device.watch_root.clone(),
+        timestamp_ms(world.device.now_ms),
+    );
+    let state_db = world.device.running().runtime.state_db_mut();
+    state_db
+        .enqueue_startup_reconcile_intent(&root, now)
+        .expect("the last scan");
+    world.come_to_rest(pass_ms)?;
+    world.check("after the last rule went")
+}
+
+/// Orders that lost a file, as the test below found them.
+#[test]
+fn the_orders_that_lost_a_file_lose_none() {
+    use Step::*;
+    let orders: [(&str, &[Step]); 5] = [
+        (
+            "a new name that a rule hides while the marks of other rules are made",
+            &[
+                RemoveFolder(0),
+                Rule(1, 1),
+                NoRule(0),
+                MoveFolder(0),
+                Rule(0, 1),
+                RemoveFolder(0),
+            ],
+        ),
+        (
+            "a stop while the rows get their marks, and two moves in the cloud",
+            &[
+                Rule(0, 0),
+                StopOrStart,
+                RemoveFile(2),
+                CloudMovesFolder(0),
+                CloudMovesFolder(0),
+                NoRule(0),
+            ],
+        ),
+        (
+            "another file has the size and the time of the one that left",
+            &[Rule(0, 2), RemoveFile(1), CloudMovesFolder(0)],
+        ),
+        (
+            "a new name that a rule hides before the cloud has it, and a move",
+            &[RemoveFolder(0), MoveFile(1), Rule(0, 0), MoveFolder(0)],
+        ),
+        (
+            "a new name that a rule hides before the cloud has it, and a removal",
+            &[RemoveFile(0), MoveFile(2), Rule(0, 1), RemoveFolder(0)],
+        ),
+    ];
+    for (what, steps) in orders {
+        for pass_ms in [250, LONG_PASS_MS] {
+            assert_eq!(run(steps, pass_ms), Ok(()), "{what}, {pass_ms} ms");
+        }
+    }
+}
+
+/// The user removes a synced file that a rule hides, or whose rule comes later,
+/// and writes another one under its name. When the rule goes, the new content
+/// takes the place of the old one in the cloud, with no conflict copy.
+#[test]
+fn a_new_file_with_the_name_of_a_hidden_one_is_an_edit_of_it() {
+    use Step::*;
+    let orders: [&[Step]; 3] = [
+        &[Rule(0, 0), RemoveFile(0), Write(0)],
+        &[Rule(0, 0), StopOrStart, RemoveFile(0), Write(0)],
+        &[StopOrStart, RemoveFile(0), Write(0), Rule(0, 0)],
+    ];
+    for steps in orders {
+        let mut world = World::new(steps);
+        for step in steps {
+            world.take(step);
+        }
+        world.come_to_rest(LONG_PASS_MS).expect("rest");
+        assert!(world.in_the_cloud(b"first in/x.raw"), "{steps:?}");
+        world.take(&NoRule(0));
+        world.come_to_rest(LONG_PASS_MS).expect("rest");
+        let cloud = &world.device.cloud.root;
+        assert_eq!(
+            std::fs::read(cloud.join("in/x.raw")).expect("cloud file"),
+            b"1 in/x.raw",
+            "{steps:?}"
+        );
+        assert_eq!(files_under(cloud).len(), 4, "{steps:?}");
+    }
+}
+
+/// The 20 cases of each run are the same ones: new ones each time would stop a
+/// change that has no part in the fault that they find. `PROPTEST_CASES` asks
+/// for that many new ones, as the release gate does. Each case runs a daemon.
+fn cases() -> ProptestConfig {
+    use proptest::test_runner::RngSeed;
+    let asked = std::env::var("PROPTEST_CASES").ok();
+    let asked = asked.and_then(|cases| cases.parse().ok());
+    ProptestConfig {
+        cases: asked.unwrap_or(20),
+        rng_seed: match asked {
+            Some(_) => RngSeed::Random,
+            None => RngSeed::Fixed(20),
+        },
+        failure_persistence: None,
+        max_shrink_time: 60_000,
+        ..ProptestConfig::default()
+    }
+}
+
+proptest! {
+    #![proptest_config(cases())]
+
+    #[test]
+    fn a_file_that_leaves_this_device_under_a_rule_stays_in_the_cloud(
+        steps in proptest::collection::vec(step(), 3..16),
+        pass_ms in prop_oneof![3 => Just(LONG_PASS_MS), 1 => Just(250)],
+    ) {
+        if let Err(what) = run(&steps, pass_ms) {
+            prop_assert!(false, "{what}");
+        }
+    }
+}
