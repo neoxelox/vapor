@@ -277,6 +277,20 @@ Integration tests must stay fast. Each test uses its own `TempDir`,
 cleans up automatically, and avoids real network. Fixtures with
 thousands of files belong to Tier 2 perf runs, not Tier 1.
 
+### Table of both sides at one folder (Tier 1 a third; release gate all)
+
+`core/daemon/src/runtime_same_folder_tests.rs`. Each state of the cloud (the
+folder as before, moved, emptied, or removed, with and without a new entry at
+its place) meets each state of this device (the old folder, a new one, a copy,
+a file, nothing), with and without a move that the cloud is owed, by the feed
+and by a scan, and in both mirrors. One check holds for all 406: no content
+that somebody wrote is lost, the work ends or asks, and both sides are equal.
+Tier 1 runs 143 of them, the same ones each time, with each of the 56 pairs of
+states in `two-way`. `scripts/perf.sh` runs all, and once more as on a volume
+that does not tell two folders at one path apart (exFAT, a share, and Windows
+today). A copy counts as the old folder there, so for a copy that run asks for
+less: each content is on a side or in a trash.
+
 ### Property tests (Tier 1; every PR, bounded case count)
 
 Via `proptest` (`core/daemon/tests/properties.rs`). High-value
@@ -756,7 +770,7 @@ its log before you change the test. These differences come back:
   that reads a file outside its own crate has a rule in
   `scripts/parts.sh`, so a change of that file runs it.
 - **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each,
-  one soak cell with the SLO checks, and the latency suite with the
+  the whole table of both sides at one folder, one soak cell with the SLO checks, and the latency suite with the
   budgets of the runner's class (`scripts/perf.sh`), and, in a job of
   its own, each fuzz target under libFuzzer (`scripts/fuzz.sh`). A
   release gate (`release.yml` calls it) and on demand, never a PR

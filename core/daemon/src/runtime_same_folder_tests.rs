@@ -1,0 +1,575 @@
+//! Both sides changed what is at one folder. Each state of the cloud meets each
+//! state of this device. One rule holds for all of them: no content that
+//! somebody wrote is lost, the work ends, and both sides are equal then.
+//!
+//! Each run takes a third of the combinations, the same ones each time, with
+//! each state of the cloud against each one of this device. The release gate
+//! runs all of them (`scripts/perf.sh`).
+
+use super::*;
+
+/// What another device did with `in` in the cloud.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum There {
+    AsBefore,
+    MovedAway,
+    MovedAwayWithANewOne,
+    /// Each file alone. The folder stays, with nothing in it.
+    FilesMovedAway,
+    Removed,
+    RemovedWithANewOne,
+    RemovedWithAFile,
+}
+
+/// What is at `in` on this device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Here {
+    AsBefore,
+    /// A new folder with a new file.
+    New,
+    /// A new folder with a new file of an old name.
+    NewWithAnOldName,
+    /// A copy with the old times.
+    Copy,
+    /// The same, with more files than go up at one time.
+    LargeCopy,
+    /// The folder is the old one. Only the folder `sub` in it is a copy.
+    CopyBelow,
+    AFile,
+    Nothing,
+}
+
+/// Where the old folder of this device is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OldOne {
+    /// The user removed it, or it is still at `in`.
+    NotElsewhere,
+    /// The user moved it to `mine`, and the cloud does not answer to the move
+    /// for a while.
+    Mine,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Learns {
+    Feed,
+    /// Vapor did not run, and the feed lost its place.
+    Scan,
+    /// The same, and the cloud is owed the move of one file in the folder.
+    ScanWithAFileOwed,
+}
+
+const NEW_HERE: &[u8] = b"here: a new file";
+const NEW_A_HERE: &[u8] = b"here: another a";
+const FILE_HERE: &[u8] = b"here: a file at the place";
+const NEW_THERE: &[u8] = b"there: a new file";
+const NEW_A_THERE: &[u8] = b"there: another a";
+const FILE_THERE: &[u8] = b"there: a file at the place";
+
+fn bodies_under(root: &Path) -> Vec<Vec<u8>> {
+    let mut bodies = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                bodies.push(std::fs::read(&path).expect("file"));
+            }
+        }
+    }
+    bodies
+}
+
+/// Ticks until nothing is left to do, or only a question to the user is.
+fn comes_to_rest(device: &mut Device) -> Result<(), String> {
+    let mut quiet = 0;
+    for _ in 0..900 {
+        let report = device.tick(1_000);
+        let queue = device.runtime().state_db().queue_depth().expect("depth");
+        let rests = report.staged_executor.active_total == 0
+            && !device.runtime().remote_poller.more_changes_expected()
+            && (queue == 0 || !open_questions(device).is_empty());
+        quiet = if rests { quiet + 1 } else { 0 };
+        if quiet == 15 {
+            return Ok(());
+        }
+    }
+    let queue = device.runtime().state_db().list_queue_intents(4);
+    let queue: Vec<_> = queue
+        .expect("queue")
+        .into_iter()
+        .map(|intent| {
+            (
+                intent.kind,
+                intent.path.file_name().map(ToOwned::to_owned),
+                intent.last_error,
+            )
+        })
+        .collect();
+    Err(format!("no rest: {queue:?}"))
+}
+
+/// What is wrong at the end of one combination.
+fn what_is_wrong(
+    mode: SyncMode,
+    there: There,
+    here: Here,
+    old_one: OldOne,
+    learns: Learns,
+) -> Option<String> {
+    let mut old: Vec<(String, Vec<u8>)> = vec![
+        ("a.txt".to_string(), b"old a".to_vec()),
+        ("x.raw".to_string(), b"old x, longer".to_vec()),
+    ];
+    if here == Here::CopyBelow {
+        old.push(("sub/s.txt".to_string(), b"old s, the longest".to_vec()));
+    }
+    if here == Here::LargeCopy {
+        old.extend((0..20).map(|n| (format!("f{n:02}.txt"), format!("old page {n}").into_bytes())));
+    }
+    let paths: Vec<String> = old.iter().map(|(name, _)| format!("in/{name}")).collect();
+    let mut files: Vec<(&str, &[u8])> = paths
+        .iter()
+        .zip(&old)
+        .map(|(path, (_, body))| (path.as_str(), body.as_slice()))
+        .collect();
+    files.push(("third/t.txt", b"a folder that stays"));
+    let mut device = Device::synced(mode, &files);
+    // As Google Drive.
+    device.cloud.book().lists_hashes = true;
+    device.start();
+    device.converge();
+    let names_there = |names: &[(String, Vec<u8>)]| -> Vec<String> {
+        names.iter().map(|(name, _)| name.clone()).collect()
+    };
+    let (mut in_the_cloud, mut here_now) = (names_there(&old), names_there(&old));
+    if learns == Learns::ScanWithAFileOwed {
+        device.cloud.rename("in/x.raw", "in/y.raw");
+        std::fs::rename(device.local("in/x.raw"), device.local("in/z.raw")).expect("rename");
+        the_cloud_makes_no_move(&mut device, 10);
+        (in_the_cloud[1], here_now[1]) = ("y.raw".to_string(), "z.raw".to_string());
+    }
+    if learns != Learns::Feed {
+        device.stop();
+    }
+
+    let cloud = &device.cloud;
+    let new_one = |cloud: &IdCloud| {
+        std::fs::create_dir(cloud.root.join("in")).expect("folder");
+        cloud.create("in/theirs.txt", NEW_THERE);
+        cloud.create("in/a.txt", NEW_A_THERE);
+    };
+    match there {
+        There::AsBefore => {}
+        There::MovedAway => cloud.rename("in", "third/in"),
+        There::MovedAwayWithANewOne => {
+            cloud.rename("in", "third/in");
+            new_one(cloud);
+        }
+        There::FilesMovedAway => {
+            std::fs::create_dir(cloud.root.join("third/in")).expect("folder");
+            for name in in_the_cloud.iter().filter(|name| !name.contains('/')) {
+                cloud.rename(&format!("in/{name}"), &format!("third/in/{name}"));
+            }
+        }
+        There::Removed => cloud.remove_folder("in"),
+        There::RemovedWithANewOne => {
+            cloud.remove_folder("in");
+            new_one(cloud);
+        }
+        There::RemovedWithAFile => {
+            cloud.remove_folder("in");
+            cloud.create("in", FILE_THERE);
+        }
+    }
+    // A provider gives a removal the time of the poll that names it. An older
+    // one than the last sync of a file does not count for the file.
+    let polled_at = timestamp_ms(device.now_ms + 1_000);
+    for change in &mut cloud.book().feed {
+        if change.kind == RemoteChangeKind::Removed {
+            change.observed_at = polled_at;
+        }
+    }
+    if learns != Learns::Feed {
+        cloud.lose_the_feed_history();
+    }
+
+    let (folder, backup) = (device.local("in"), device.temp.path().join("backup"));
+    if here == Here::CopyBelow {
+        copy_with_times(&folder.join("sub"), &backup, &["s.txt"]);
+        std::fs::remove_dir_all(folder.join("sub")).expect("removal");
+        std::fs::rename(&backup, folder.join("sub")).expect("copy");
+    } else {
+        let names: Vec<&str> = here_now.iter().map(String::as_str).collect();
+        copy_with_times(&folder, &backup, &names);
+    }
+    if !matches!(here, Here::AsBefore | Here::CopyBelow) {
+        match old_one {
+            OldOne::Mine => std::fs::rename(&folder, device.local("mine")).expect("move"),
+            OldOne::NotElsewhere => std::fs::remove_dir_all(&folder).expect("removal"),
+        }
+    }
+    let new_file = |name: &str, body: &[u8]| {
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join(name), body).expect("file");
+    };
+    match here {
+        Here::AsBefore | Here::CopyBelow | Here::Nothing => {}
+        Here::New => new_file("mine.txt", NEW_HERE),
+        Here::NewWithAnOldName => new_file("a.txt", NEW_A_HERE),
+        Here::Copy | Here::LargeCopy => std::fs::rename(&backup, &folder).expect("copy"),
+        Here::AFile => std::fs::write(&folder, FILE_HERE).expect("file"),
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+
+    match learns {
+        Learns::Feed => device.deliver_local_tree_changes(),
+        Learns::Scan | Learns::ScanWithAFileOwed => device.start(),
+    }
+    if old_one == OldOne::Mine || learns == Learns::ScanWithAFileOwed {
+        the_cloud_makes_no_move(&mut device, 40);
+    }
+    let mut wrong = Vec::new();
+    wrong.extend(comes_to_rest(&mut device).err());
+    let asks = !open_questions(&device).is_empty();
+    let on_the_sides = |device: &Device| {
+        (
+            names_and_bodies(&device.watch_root),
+            names_and_bodies(&device.cloud.root),
+        )
+    };
+    let sides = on_the_sides(&device);
+    if !asks {
+        if sides.0 != sides.1 {
+            wrong.push("the sides differ".to_string());
+        }
+        let now = timestamp_ms(device.now_ms);
+        let scan = (
+            device.watch_root.clone(),
+            PendingIntentKind::ReconcileSubtree,
+            now,
+        );
+        let source = crate::safeguards::IntentSource::Fresh;
+        let state_db = device.running().runtime.state_db_mut();
+        state_db
+            .enqueue_intents_coalesced(&[scan], source)
+            .expect("scan");
+        wrong.extend(comes_to_rest(&mut device).err());
+        if on_the_sides(&device) != sides {
+            wrong.push("a scan changes it".to_string());
+        }
+    }
+
+    // Who wrote what, and who removed it.
+    let moved = matches!(
+        there,
+        There::MovedAway | There::MovedAwayWithANewOne | There::FilesMovedAway
+    );
+    let removed_there = !moved && there != There::AsBefore;
+    let old_bodies = || old.iter().map(|(_, body)| body.clone());
+    let mut by_this_device: Vec<Vec<u8>> = match here {
+        Here::New => vec![NEW_HERE.to_vec()],
+        Here::NewWithAnOldName => vec![NEW_A_HERE.to_vec()],
+        Here::AFile => vec![FILE_HERE.to_vec()],
+        Here::Copy | Here::LargeCopy => old_bodies().collect(),
+        Here::CopyBelow => vec![old[2].1.clone()],
+        Here::AsBefore | Here::Nothing => Vec::new(),
+    };
+    // What the user put into a new folder is in that folder. Where the cloud
+    // still has the folder, a copy of it here counts as the same one, and its
+    // files follow those of the cloud.
+    let new_folder = match here {
+        Here::New | Here::NewWithAnOldName => true,
+        Here::Copy | Here::LargeCopy => there != There::FilesMovedAway,
+        _ => false,
+    };
+    let asks_less = only_the_files_tell(there, here);
+    if mode == SyncMode::TwoWay && new_folder && !asks && !asks_less {
+        let in_it = |body: &Vec<u8>| {
+            let there = |(name, held): &(String, Vec<u8>)| name.starts_with("in/") && held == body;
+            sides.0.iter().any(there)
+        };
+        let gone = by_this_device.iter().filter(|body| !in_it(body)).count();
+        if gone > 0 {
+            wrong.push(format!("{gone} files of the user left their folder"));
+        }
+    }
+    let mut by_the_cloud: Vec<Vec<u8>> = match there {
+        There::MovedAwayWithANewOne | There::RemovedWithANewOne => {
+            vec![NEW_THERE.to_vec(), NEW_A_THERE.to_vec()]
+        }
+        There::RemovedWithAFile => vec![FILE_THERE.to_vec()],
+        _ => Vec::new(),
+    };
+    let still_here = matches!(here, Here::AsBefore | Here::CopyBelow) || old_one == OldOne::Mine;
+    let mut in_a_trash_at_least: Vec<Vec<u8>> = Vec::new();
+    if removed_there && still_here {
+        in_a_trash_at_least.extend(old_bodies());
+        // The new `a.txt` of the cloud is a new version of this one.
+        if there == There::RemovedWithANewOne && matches!(here, Here::AsBefore | Here::CopyBelow) {
+            in_a_trash_at_least.remove(0);
+        }
+    } else if still_here {
+        by_this_device.extend(old_bodies());
+    }
+    if moved || (there == There::AsBefore && still_here) {
+        by_the_cloud.extend(old_bodies());
+    }
+    let on_a_side: Vec<Vec<u8>> = sides
+        .0
+        .iter()
+        .chain(&sides.1)
+        .map(|(_, body)| body.clone())
+        .collect();
+    let anywhere = bodies_under(device.temp.path());
+    let must_be_on_a_side: Vec<&Vec<u8>> = match mode {
+        SyncMode::TwoWay => by_this_device.iter().chain(&by_the_cloud).collect(),
+        SyncMode::PullOnly => by_the_cloud.iter().collect(),
+        SyncMode::PushOnly => by_this_device.iter().collect(),
+    };
+    let show = |body: &Vec<u8>| String::from_utf8_lossy(body).into_owned();
+    let mut lost: Vec<String> = must_be_on_a_side
+        .into_iter()
+        .filter(|body| !on_a_side.contains(body))
+        .filter(|body| !asks_less || !(anywhere.contains(body) || **body == old[0].1))
+        .map(|body| match anywhere.contains(body) {
+            true => format!("{} (in a trash)", show(body)),
+            false => show(body),
+        })
+        .collect();
+    if mode == SyncMode::TwoWay {
+        lost.extend(
+            in_a_trash_at_least
+                .iter()
+                .filter(|body| !anywhere.contains(body))
+                .map(show),
+        );
+    }
+    lost.sort();
+    lost.dedup();
+    if !lost.is_empty() {
+        let more = lost.len().saturating_sub(3);
+        lost.truncate(3);
+        wrong.push(format!("LOST {lost:?} and {more} more"));
+    }
+    (!wrong.is_empty()).then(|| {
+        let asks = if asks { ", asks" } else { "" };
+        format!(
+            "{mode:?} there {there:?}, here {here:?}, old one {old_one:?}, {learns:?}{asks}: {}",
+            wrong.join("; ")
+        )
+    })
+}
+
+const ALL_HERE: [Here; 8] = [
+    Here::AsBefore,
+    Here::New,
+    Here::NewWithAnOldName,
+    Here::Copy,
+    Here::LargeCopy,
+    Here::CopyBelow,
+    Here::AFile,
+    Here::Nothing,
+];
+
+const ALL_THERE: [There; 7] = [
+    There::AsBefore,
+    There::MovedAway,
+    There::MovedAwayWithANewOne,
+    There::FilesMovedAway,
+    There::Removed,
+    There::RemovedWithANewOne,
+    There::RemovedWithAFile,
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    AThird,
+    All,
+}
+
+/// Combinations that found a fault, and that no part leaves out.
+const ALWAYS: [(There, Here, Learns); 3] = [
+    (There::RemovedWithAFile, Here::CopyBelow, Learns::Feed),
+    (There::FilesMovedAway, Here::NewWithAnOldName, Learns::Feed),
+    (
+        There::RemovedWithANewOne,
+        Here::Copy,
+        Learns::ScanWithAFileOwed,
+    ),
+];
+
+impl Part {
+    fn has(self, there: There, here: Here, old_one: OldOne, learns: Learns) -> bool {
+        let number = there as usize + here as usize + 2 * (old_one as usize) + learns as usize;
+        self == Self::All
+            || number.is_multiple_of(3)
+            || (old_one == OldOne::NotElsewhere && ALWAYS.contains(&(there, here, learns)))
+    }
+}
+
+/// Where the volume does not tell two folders at one path apart, the files say
+/// which folder it is. A copy counts as the old folder then, and a new file with
+/// an old name counts as the old one when the cloud moves single files. The
+/// table asks for less then: each content is on a side or in a trash, but for
+/// the one of `a.txt`, which the new `a.txt` replaces as an edit does.
+fn only_the_files_tell(there: There, here: Here) -> bool {
+    let as_the_old_one = match here {
+        Here::Copy | Here::LargeCopy | Here::CopyBelow => true,
+        Here::NewWithAnOldName => there == There::FilesMovedAway,
+        _ => false,
+    };
+    let probe = tempfile::TempDir::new().expect("temp dir");
+    as_the_old_one && crate::root_identity::what_tells_a_folder_inside(probe.path()).is_none()
+}
+
+/// Every state of this device against one of the cloud, in `two-way`.
+fn all_against(there: There, part: Part) {
+    let mut wrong = Vec::new();
+    for here in ALL_HERE {
+        for old_one in [OldOne::NotElsewhere, OldOne::Mine] {
+            for learns in [Learns::Feed, Learns::Scan, Learns::ScanWithAFileOwed] {
+                // A folder that is still at its place is not at `mine`.
+                let in_place = matches!(here, Here::AsBefore | Here::CopyBelow);
+                if (in_place && old_one == OldOne::Mine) || !part.has(there, here, old_one, learns)
+                {
+                    continue;
+                }
+                let mode = SyncMode::TwoWay;
+                wrong.extend(what_is_wrong(mode, there, here, old_one, learns));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+#[test]
+fn nothing_is_lost_where_the_cloud_changed_nothing() {
+    all_against(There::AsBefore, Part::AThird);
+}
+
+#[test]
+fn nothing_is_lost_where_the_cloud_moved_the_folder_away() {
+    all_against(There::MovedAway, Part::AThird);
+}
+
+#[test]
+fn nothing_is_lost_where_the_cloud_moved_the_folder_away_and_has_a_new_one() {
+    all_against(There::MovedAwayWithANewOne, Part::AThird);
+}
+
+#[test]
+fn nothing_is_lost_where_the_cloud_moved_each_file_away() {
+    all_against(There::FilesMovedAway, Part::AThird);
+}
+
+#[test]
+fn nothing_is_lost_where_the_cloud_removed_the_folder() {
+    all_against(There::Removed, Part::AThird);
+}
+
+#[test]
+fn nothing_is_lost_where_the_cloud_removed_the_folder_and_has_a_new_one() {
+    all_against(There::RemovedWithANewOne, Part::AThird);
+}
+
+#[test]
+fn nothing_is_lost_where_the_cloud_has_a_file_at_the_place_of_the_folder() {
+    all_against(There::RemovedWithAFile, Part::AThird);
+}
+
+/// A mirror ends equal to the side that it follows, and that side keeps all.
+fn all_in_a_mirror(mode: SyncMode, part: Part) {
+    let mut wrong = Vec::new();
+    let (old_one, learns) = (OldOne::NotElsewhere, Learns::Feed);
+    for there in ALL_THERE {
+        for here in ALL_HERE {
+            if part.has(there, here, old_one, learns) {
+                wrong.extend(what_is_wrong(mode, there, here, old_one, learns));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
+}
+
+#[test]
+fn a_pull_only_mirror_ends_as_the_cloud_whatever_is_at_the_folder() {
+    all_in_a_mirror(SyncMode::PullOnly, Part::AThird);
+}
+
+#[test]
+fn a_push_only_mirror_ends_as_this_device_whatever_is_at_the_folder() {
+    all_in_a_mirror(SyncMode::PushOnly, Part::AThird);
+}
+
+fn the_whole_table(nothing_tells_folders_apart: bool) {
+    let switch = move || {
+        crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(nothing_tells_folders_apart);
+    };
+    std::thread::scope(|scope| {
+        for there in ALL_THERE {
+            scope.spawn(move || {
+                switch();
+                all_against(there, Part::All);
+            });
+        }
+        for mode in [SyncMode::PullOnly, SyncMode::PushOnly] {
+            scope.spawn(move || {
+                switch();
+                all_in_a_mirror(mode, Part::All);
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "406 combinations: the release gate runs them (scripts/perf.sh)"]
+fn the_whole_table_of_both_sides_at_one_folder() {
+    the_whole_table(false);
+}
+
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_where_only_the_files_tell_folders_apart() {
+    the_whole_table(true);
+}
+
+/// Ticks in which the cloud does not make the move that it is owed.
+fn the_cloud_makes_no_move(device: &mut Device, ticks: usize) {
+    for _ in 0..ticks {
+        device.cloud.book().next_move = Some(MoveFault::NotMade);
+        device.tick(1_000);
+    }
+    device.cloud.book().next_move = None;
+}
+
+/// Both sides moved the folder. Another device then makes a new one at the old
+/// place, with a copy of a file that has the same bytes. Nobody removed it.
+#[test]
+fn a_copy_in_the_cloud_at_the_old_place_of_an_owed_move_stays() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[
+            ("in/a.txt", b"old a"),
+            ("in/x.raw", b"old x, longer"),
+            ("third/t.txt", b"a folder that stays"),
+        ],
+    );
+    device.cloud.book().lists_hashes = true;
+    device.start();
+    device.converge();
+    device.cloud.rename("in", "third/in");
+    std::fs::rename(device.local("in"), device.local("mine")).expect("move");
+    the_cloud_makes_no_move(&mut device, 10);
+    std::fs::create_dir(device.local("in")).expect("folder");
+    std::fs::write(device.local("in/mine.txt"), NEW_HERE).expect("file");
+    std::fs::create_dir_all(device.cloud.root.join("in")).expect("folder");
+    device.cloud.create("in/a.txt", b"old a");
+    the_cloud_makes_no_move(&mut device, 40);
+    comes_to_rest(&mut device).expect("the work ends");
+
+    let there = files_under(&device.cloud.root);
+    assert!(there.contains(&"in/a.txt".to_string()), "{there:?}");
+    assert_eq!(files_under(&device.watch_root), there);
+}

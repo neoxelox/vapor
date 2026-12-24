@@ -601,6 +601,24 @@ const FOUND_FOLDER: &str = "found_folder";
 /// mark of its volume starts.
 const VOLUME_MARK_PREFIX: &str = "volume-";
 
+#[cfg(test)]
+thread_local! {
+    /// Every volume is one that does not tell its folders apart, for the code
+    /// that runs on this thread.
+    pub(crate) static NOTHING_TELLS_FOLDERS_APART: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// What tells the folder at `path`, inside a root, from another one at the
+/// same path ([`vapor_platform::fs_ops::what_tells_a_folder`]).
+pub(crate) fn what_tells_a_folder_inside(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    if NOTHING_TELLS_FOLDERS_APART.get() {
+        return None;
+    }
+    vapor_platform::fs_ops::what_tells_a_folder(path)
+}
+
 /// What tells the folder at `root` from another one at the same path:
 /// its number on the volume and the time when it was made. The number
 /// alone does not: the top folder of each volume has the same one. The

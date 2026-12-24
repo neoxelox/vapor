@@ -3597,8 +3597,16 @@ fn local_folder_as_synced(
     is_hidden: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<Vec<PathBuf>>, WalkError> {
     let rows = state_db.sync_index_rows_under(folder)?;
+    let mut folders_of_the_index = std::collections::BTreeSet::new();
     for row in &rows {
         if is_hidden(&row.path) || state_db.sync_index_was_hidden_by_a_rule(&row.path)? {
+            return Ok(None);
+        }
+        // The rows of an entry that left the path describe other files, and
+        // no removal goes by them.
+        if folders_of_the_index.insert(row.path.parent().map(Path::to_path_buf))
+            && state_db.row_is_of_an_entry_elsewhere(&row.path)?
+        {
             return Ok(None);
         }
         let unchanged = fs::symlink_metadata(&row.path).is_ok_and(|metadata| {
@@ -3653,10 +3661,11 @@ fn deleted_in_cloud_while_away(
     local: &LocalEntry,
 ) -> Result<bool, WalkError> {
     Ok(match state_db.sync_index(local_path)? {
-        // A row from before an ignore rule hid the file says nothing
-        // about a removal in the cloud under the rule.
-        Some(_) if state_db.sync_index_was_hidden_by_a_rule(local_path)? => false,
-        Some(index) => index.matches_local(local.size_bytes, local.modified_at),
+        // The guard of each removal here says whether the row is evidence.
+        Some(index) if index.matches_local(local.size_bytes, local.modified_at) => {
+            state_db.row_behind_a_cloud_removal(local_path)?.is_some()
+        }
+        Some(_) => false,
         None => false,
     })
 }

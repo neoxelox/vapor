@@ -1884,7 +1884,29 @@ no row under it but the one of the transfer. A folder whose
 rows the index holds with no id for it keeps them to compare with: a
 transfer can go into another folder that the cloud made at that path,
 and its id would pair the old rows with that folder. Such a folder
-gets its id from the next scan that sees it on both sides. Before the first poll
+gets its id from the next scan that sees it on both sides. When the feed
+said that a folder left its path, and the cloud has a folder there again,
+the old id goes: the index takes the one that a transfer into the new
+folder names, and none when nothing names it. With the old id, the folder
+at its new place would pair with the folder that this device has at the
+old path.
+
+The row of a folder also holds what tells the folder of this device from
+another one at the same path: its number on the volume
+(`sync_folders.folder_here`). It is written with the id. An upload into the
+cloud folder of that id writes it again, for the folder that this device had
+before the file was read: some programs save a folder as a whole, as a new
+one that takes the name, and the user can also put another folder there
+while the upload runs. It counts on a file system of this device: APFS and
+HFS+ on a Mac, and the native ones on Linux. A Mac gives no number a second
+time (HFS+ can, after four billion), so the number alone counts there: a tool
+that gives a folder an older time (`touch -t`, `rsync -a`) also changes the
+time when it was made. Linux can give a number again at once, so the time
+when the folder was made counts too. FAT32 and exFAT make such a number up at
+each mount, and on a share it belongs to the server, so the row holds
+nothing there.
+
+Before the first poll
 of a profile the runtime hands every stored id back to the provider
 (`Provider::restore_remote_ids`), which is how Google Drive knows the
 old path of an entry after a restart. The ids are those of one cloud
@@ -2122,17 +2144,40 @@ before its id, and for one that a move of a file made on its way:
 until the next scan sees it on both sides, a cloud rename of it goes
 file by file. The folder here is a new one then, and the old folder,
 when it holds only files that the OS wrote, goes to the trash with them
-(§Directory and symlink semantics). A folder
-that this device holds at the old path is the entry when one of the
-first 16 indexed files of that path at least is in it, at the same
-place, with any content, or when the index holds no file under that
-path. A folder that this device made again at that path, after the
-entry left it, holds none of them and keeps its name: the index rows
-and the id of the old folder can stay at the path for a time (item 13
-of §Local to remote). A change or a removal of a file here goes to
-the cloud under the new name, also when it is a change of each file.
-A new folder with a new file of an old name in it is the entry too:
-the file is a change of the old one. Else the engine finds the entry
+(§Directory and symlink semantics).
+
+A folder that this device holds at the old path is the entry when it is the
+folder that the index knows there (**Ids** above), whatever the user did
+with the files in it: a change or a removal of a file here goes to the cloud
+under the new name. Another folder at that path is never the entry, also
+when it holds the same files, as a copy from a backup does. It keeps its
+name and goes up, the index rows under the path go, and the cloud folder
+comes down under its new name. Both folders stay, and no file goes to the
+trash. A row says nothing about a file that the user put at its path while
+the row waits there for a move that the cloud is owed, or while a folder on
+the way is another one than the index knows. Such a file is a new one and
+goes up, and it stays at its path when another device moves the files of the
+old folder one by one. Every removal on this device that rests on a row asks
+for that (`DurableStateDb::row_behind_a_cloud_removal`). When the cloud has a
+file at the place of a folder, and a folder in it is another one than the
+index knows, the user is asked, as for a folder that never synced.
+
+There is one gap: Google Drive takes an upload into a folder that the
+provider found up to 5 seconds before by its id (`FOLDER_WRITE_TRUST`), and
+when another device moved the folder in these seconds, a new folder whose
+file goes up then counts as the moved one.
+
+Where the volume does not tell the two apart, the files are the evidence.
+The folder is the entry when one of the first 16 indexed files of that path
+is in it as it synced, when each of them is at its place with any content,
+or when the index holds no file under that path. With none of the indexed
+files in it, the deletions in the queue say that the user emptied it, but
+only while nothing else that syncs is in it. In each other case nobody can
+say which folder it is, and both stay. A copy of the folder counts as the
+folder there. It follows a move, and when another device removed the folder,
+the copy goes to the trash of this device.
+
+When the folder at the old path is not the entry, or nothing is there, the engine finds the entry
 that this device renamed in the folder of the old path: one entry that is new to the index and holds what the
 index rows of the old path describe (for a file its size and time, for
 a folder its first 16 indexed files, each a file at the same place

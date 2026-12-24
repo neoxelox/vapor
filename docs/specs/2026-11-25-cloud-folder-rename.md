@@ -315,6 +315,17 @@ file is kept and not sent.
   is a removal here. A folder that this device renamed needs the
   stronger evidence of "Priority" above: the engine picks it among the
   entries that are new to the index.
+- The rule above holds only where a volume does not tell two folders at
+  one path apart, and more strictly: one of the 16 files must be as it
+  synced, or each of them must be at its place (coordinator,
+  2026-12-24). Everywhere else the index knows the folder by its number
+  on the volume, on Linux with the time when it was made. The same folder is the
+  entry whatever is in it. Another one never is, also when it holds the
+  same files: a new folder, one that comes back from a backup, or one that
+  a program saved as a whole. Both folders stay then. With the rule
+  above, the files of a new folder went to the trash of this device or
+  into the moved folder, and the old files left the cloud. When nobody can
+  say which folder is here, both stay too.
 - That evidence has limits (coordinator, 2026-12-06). The first 16
   indexed files often lie in the first subfolder in path order, so
   that subfolder alone decides. When this device removes or renames

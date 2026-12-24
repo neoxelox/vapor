@@ -718,6 +718,10 @@ struct TransferPlan {
     /// For a deletion in the cloud, whether the planner's probe found a
     /// folder at the path.
     is_folder: bool,
+    /// What told each folder above the file of an upload from another one at
+    /// its path, before the file was read. By the end of the upload the user
+    /// can have another folder there.
+    folders_here: Vec<(PathBuf, String)>,
 }
 
 /// A cloud object as a probe of the planner saw it.
@@ -2904,7 +2908,14 @@ impl StagedExecutor {
             } => match outcome {
                 ProviderJobOutcome::Move(Ok(())) => {
                     app.release_work(permit);
-                    env.folder_waits.seen(&plan.local_path);
+                    let made_again = env.folder_waits.seen(&plan.local_path);
+                    // A move names no folder that it made on its way.
+                    crate::folder_waits::other_folders_are_there_now(
+                        state_db,
+                        &made_again,
+                        &[],
+                        now,
+                    )?;
                     env.remote_echoes.record_delete(from.as_str(), now);
                     env.remote_echoes.record_write(
                         plan.remote_path.as_str(),
@@ -3132,7 +3143,13 @@ impl StagedExecutor {
                         return Ok(None);
                     }
                     Ok(()) => {
-                        env.folder_waits.seen(&respelling.new);
+                        let made_again = env.folder_waits.seen(&respelling.new);
+                        crate::folder_waits::other_folders_are_there_now(
+                            state_db,
+                            &made_again,
+                            &[],
+                            now,
+                        )?;
                         self.folder_moves_waiting.remove(&respelling.new);
                         let comparison_replaces_uploads = finish_respelling(
                             env,
@@ -3626,6 +3643,7 @@ impl StagedExecutor {
                             env.local_root,
                             &plan.local_path,
                             &outcome.folder_ids,
+                            Some(&plan.folders_here),
                             now,
                         );
                         self.resolve_failure(
@@ -3656,9 +3674,38 @@ impl StagedExecutor {
                         env.local_root,
                         &plan.local_path,
                         &outcome.folder_ids,
+                        Some(&plan.folders_here),
                         now,
                     );
-                    env.folder_waits.seen(&plan.local_path);
+                    let made_again = env.folder_waits.seen(&plan.local_path);
+                    let named: Vec<_> = env
+                        .local_root
+                        .into_iter()
+                        .flat_map(|root| {
+                            let ids = outcome.folder_ids.iter();
+                            ids.map(|(path, id)| (path.to_local(root), id.as_str()))
+                        })
+                        .map(|(folder, id)| {
+                            let here = plan.folders_here.iter().find(|(path, _)| *path == folder);
+                            let here = here.map(|(_, told)| told.clone());
+                            (folder, id, here)
+                        })
+                        .collect();
+                    crate::folder_waits::other_folders_are_there_now(
+                        state_db,
+                        &made_again,
+                        &named,
+                        now,
+                    )?;
+                    // The cloud folder took a file of the folder that this
+                    // device had when the upload began. That can be a new one:
+                    // some programs save a folder as a whole, and it takes the
+                    // name.
+                    for (folder, id, here) in &named {
+                        if state_db.synced_folder_id(folder)?.as_deref() == Some(id) {
+                            state_db.record_synced_folder_as(folder, id, here.clone(), now)?;
+                        }
+                    }
                     if plan.reverts_the_cloud {
                         report.mirror_reverts += 1;
                     }
@@ -3812,7 +3859,13 @@ impl StagedExecutor {
                     let began = now
                         .checked_sub(now_inst.saturating_duration_since(stage_started_inst))
                         .unwrap_or(now);
-                    env.folder_waits.seen_since(&plan.local_path, began);
+                    let made_again = env.folder_waits.seen_since(&plan.local_path, began);
+                    crate::folder_waits::other_folders_are_there_now(
+                        state_db,
+                        &made_again,
+                        &[],
+                        now,
+                    )?;
                     // The transfer can take minutes, and the root was
                     // looked at before it began. In a root that is
                     // another folder now, the landing would make
@@ -4063,6 +4116,7 @@ impl StagedExecutor {
                                 env.local_root,
                                 &plan.local_path,
                                 &outcome.folder_ids,
+                                None,
                                 now,
                             );
                             self.complete(state_db, &intent, report)?;
@@ -6650,8 +6704,12 @@ fn finish_respelling(
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
     let mut comparison_replaces_uploads = false;
+    let of_another_folder = files_of_another_folder_at_the_old_place(state_db, respelling)?;
     state_db.rekey_sync_index_under(&respelling.old, &respelling.new)?;
     state_db.rekey_sync_index(&respelling.old, &respelling.new)?;
+    for (at_the_old_place, taken_along) in &of_another_folder {
+        state_db.rekey_sync_index(taken_along, at_the_old_place)?;
+    }
     if respelling.owed_from.is_none() {
         // What the cloud is still owed in the folder went with it.
         state_db.rekey_name_carries_under(&respelling.old, &respelling.new)?;
@@ -6765,6 +6823,41 @@ fn finish_respelling(
         ],
     );
     Ok(comparison_replaces_uploads)
+}
+
+/// The synced files that this device has under the old place of `respelling`
+/// and not under the new one, each with the path that its row gets when the
+/// rows of the folder go to the new place. The user made another folder at
+/// the old place while the cloud was owed the move, and these are its files:
+/// their rows are newer than the record of that move. An older row is one of
+/// the folder that moved, also when the user put its file back.
+fn files_of_another_folder_at_the_old_place(
+    state_db: &DurableStateDb,
+    respelling: &Respelling,
+) -> Result<Vec<(PathBuf, PathBuf)>, StateDbError> {
+    let is_a = |path: &Path, kind: fn(&fs::Metadata) -> bool| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| kind(&metadata))
+    };
+    let (old, new) = (&respelling.old, &respelling.new);
+    if respelling.owed_from.is_none()
+        || old == new
+        || !is_a(old, fs::Metadata::is_dir)
+        || !is_a(new, fs::Metadata::is_dir)
+    {
+        return Ok(Vec::new());
+    }
+    let Some(owed_since) = state_db.name_carry_made_at(new)? else {
+        return Ok(Vec::new());
+    };
+    let rows = state_db.sync_index_rows_under(old)?.into_iter();
+    Ok(rows
+        .filter(|row| row.updated_at > owed_since)
+        .filter_map(|row| {
+            let taken_along = new.join(row.path.strip_prefix(old).ok()?);
+            (is_a(&row.path, fs::Metadata::is_file) && !is_a(&taken_along, fs::Metadata::is_file))
+                .then_some((row.path, taken_along))
+        })
+        .collect())
 }
 
 /// Removes the staged files that the folder of a move took along on
@@ -7625,6 +7718,7 @@ fn plan_intent(
                 delete_only: None,
                 probed_at: None,
                 is_folder: false,
+                folders_here: Vec::new(),
             };
             // Best-effort: probe the remote object's op-id so the sync
             // index records the writer's id, not this device's download
@@ -7855,6 +7949,7 @@ fn plan_delete(
         delete_only: None,
         probed_at: None,
         is_folder: false,
+        folders_here: Vec::new(),
     };
     // Every mode probes first: the stat tells a directory (which
     // expands into per-entry deletes, since no provider deletes a tree
@@ -8807,6 +8902,22 @@ pub(crate) fn files_the_index_cannot_vouch_for(
     Ok(unvouched)
 }
 
+/// What tells each folder of this device above `path`, up to the local root,
+/// from another one at its path.
+fn what_tells_the_folders_above(local_root: Option<&Path>, path: &Path) -> Vec<(PathBuf, String)> {
+    let Some(root) = local_root else {
+        return Vec::new();
+    };
+    path.ancestors()
+        .skip(1)
+        .take_while(|folder| *folder != root && folder.starts_with(root))
+        .filter_map(|folder| {
+            let told = crate::root_identity::what_tells_a_folder_inside(folder)?;
+            Some((folder.to_path_buf(), told))
+        })
+        .collect()
+}
+
 /// Plans an upload. Two-way mode probes the remote for its conflict
 /// guard (continuing in [`continue_plan_upload`]). A `push-only` mirror
 /// probes it to send only what the cloud does not hold already
@@ -8840,6 +8951,7 @@ fn plan_upload(
         delete_only: None,
         probed_at: None,
         is_folder: false,
+        folders_here: what_tells_the_folders_above(env.local_root, &intent.path),
     };
     let mirror = match env.sync_mode {
         vapor_shared::SyncMode::TwoWay => false,
@@ -9046,10 +9158,34 @@ fn continue_plan_upload(
             // modification wins (data preservation). Either way the
             // upload, if it happens, is a guarded fresh create.
             plan.precondition = RemotePrecondition::Absent;
-            if let Some(index) = index {
-                plan.last_synced_hash = Some(index.content_hash);
-                plan.remote_gone_since_sync = true;
+            if index.is_some() {
+                // With a row that is no evidence for a removal here, the file
+                // is a new one.
+                match state_db.row_behind_a_cloud_removal(&plan.local_path) {
+                    Ok(None) => {}
+                    Ok(Some(index)) => {
+                        plan.last_synced_hash = Some(index.content_hash);
+                        plan.remote_gone_since_sync = true;
+                    }
+                    Err(error) => {
+                        return PlanOutcome::Fail {
+                            failure: RetryFailureKind::Transient,
+                            message: format!("cannot read the index of an upload: {error}"),
+                        };
+                    }
+                }
             }
+            PlanOutcome::Upload(plan)
+        }
+        // The row waits for a move that the cloud is owed, so it is the one of
+        // another file. The two that are at the path now are compared.
+        Ok(Some(_))
+            if index.is_some()
+                && state_db
+                    .row_waits_for_an_owed_move(&plan.local_path)
+                    .unwrap_or(true) =>
+        {
+            plan.verify_remote_before_upload = true;
             PlanOutcome::Upload(plan)
         }
         Ok(Some(remote_entry)) => match index {
@@ -9885,9 +10021,14 @@ fn continue_plan_download(
         // and this download waits for them to leave. Asking for the
         // walk again would make it queue this download again, a loop
         // with no pause for as long as one file stays.
+        // The files of another folder stay, also of one below: only the walk
+        // can ask the user.
         if state_db
             .sync_index_has_rows_under(&plan.local_path)
             .unwrap_or(false)
+            && !state_db
+                .has_rows_of_an_entry_elsewhere_under(&plan.local_path)
+                .unwrap_or(false)
         {
             return PlanOutcome::Defer {
                 delay: Duration::from_secs(constants::engine::TYPE_CLASH_WAIT_SECONDS),
@@ -11985,11 +12126,15 @@ fn record_remote_id(state_db: &mut DurableStateDb, local_path: &Path, remote_id:
 /// first transfer into the folder, so the folder holds what the rows
 /// under it say. A folder that has rows and no id keeps them to compare
 /// with, and gets its id from the next scan that sees it on both sides.
+///
+/// `folders_here` is what told the folders of this device before an upload
+/// read its file. A download lands in the folder that is there now.
 fn record_folder_ids(
     state_db: &mut DurableStateDb,
     local_root: Option<&Path>,
     transferred: &Path,
     folders: &[(RemotePath, String)],
+    folders_here: Option<&[(PathBuf, String)]>,
     now: SystemTime,
 ) {
     let Some(local_root) = local_root else {
@@ -12009,7 +12154,12 @@ fn record_folder_ids(
             {
                 return Ok(());
             }
-            state_db.record_synced_folder(&local, id, now)
+            let Some(folders_here) = folders_here else {
+                return state_db.record_synced_folder(&local, id, now);
+            };
+            let here = folders_here.iter().find(|(path, _)| *path == local);
+            let here = here.map(|(_, told)| told.clone());
+            state_db.record_synced_folder_as(&local, id, here, now)
         });
         if let Err(error) = recorded {
             crate::logging::warning(
@@ -13796,9 +13946,18 @@ fn apply_downloaded_payload_keep_both(
 ) -> Result<DownloadApply, String> {
     // Read the pre-apply index before renaming; it still keys off the
     // canonical path and describes the bytes we are about to displace.
-    let index = state_db
+    let mut index = state_db
         .synced_row(&plan.local_path)
         .map_err(|error| format!("cannot read sync index: {error}"))?;
+    // The row of an entry that left the path describes other bytes: the file
+    // that is there is the user's, and it gets a copy.
+    if index.is_some()
+        && state_db
+            .row_is_of_an_entry_elsewhere(&plan.local_path)
+            .map_err(|error| format!("cannot read sync index: {error}"))?
+    {
+        index = None;
+    }
 
     if let Some(index) = &index
         && known_hash(&index.content_hash) == Some(incoming_hash)
@@ -25459,6 +25618,7 @@ mod tests {
             delete_only: None,
             probed_at: None,
             is_folder: false,
+            folders_here: Vec::new(),
         };
         let mut env = ExecutionEnv {
             local_root: Some(&fixture.local_root),
@@ -31197,6 +31357,7 @@ mod tests {
                     delete_only: None,
                     probed_at: None,
                     is_folder: false,
+                    folders_here: Vec::new(),
                 };
                 let outcome = apply_local_move(
                     &mut env,
@@ -31699,6 +31860,7 @@ mod tests {
             Some(&root),
             &new_file,
             &[folder("Photos", "id-other")],
+            None,
             timestamp_ms(0),
         );
         assert_eq!(id_of(&fixture, "Photos"), None);
@@ -31715,6 +31877,7 @@ mod tests {
             Some(&root),
             &deep,
             &[folder("New", "id-new"), folder("New/Deep", "id-deep")],
+            None,
             timestamp_ms(0),
         );
         assert_eq!(id_of(&fixture, "New").as_deref(), Some("id-new"));
@@ -31730,6 +31893,7 @@ mod tests {
                 folder("New", "id-another"),
                 folder("Elsewhere", "id-elsewhere"),
             ],
+            None,
             timestamp_ms(0),
         );
         assert_eq!(id_of(&fixture, "New").as_deref(), Some("id-new"));
@@ -31754,6 +31918,46 @@ mod tests {
             held.moves(),
             vec![("Photos".to_string(), "Pics".to_string())]
         );
+    }
+
+    /// The user makes another folder at the old place while the move of the
+    /// first one is on its way. The rows of its files stay there. The row of a
+    /// file that the user put back from the first one goes with that one: the
+    /// cloud has that file in the folder that moves.
+    #[test]
+    fn an_owed_folder_move_leaves_the_rows_of_a_new_folder_at_the_old_place() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        give_the_synced_files_ids(&mut fixture, &held, 2);
+        let (photos, pics) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        );
+        std::fs::rename(&photos, &pics).expect("local rename");
+        held.state.lock().expect("held").hold_moves = true;
+        start_the_move_of_the_renamed_folder(&mut fixture);
+        fixture.run_on_worker_threads_until(|_| held.state.lock().expect("held").waiting > 0);
+        std::fs::create_dir(&photos).expect("another folder");
+        let new = photos.join("new.txt");
+        std::fs::write(&new, b"new").expect("file");
+        seed_synced_index(&mut fixture, &new, b"new");
+        fixture
+            .state_db
+            .touch_sync_index_tree(&new, fixture_now())
+            .expect("the time of the row");
+        std::fs::rename(pics.join("f00.txt"), photos.join("f00.txt")).expect("put back");
+
+        held.release();
+        fixture.run_on_worker_threads();
+
+        assert_eq!(held.moves().len(), 1);
+        let rows = fixture.state_db.sync_index_rows_under(&fixture.local_root);
+        let rows: Vec<PathBuf> = rows
+            .expect("rows")
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        assert_eq!(rows, [new, pics.join("f00.txt"), pics.join("f01.txt")]);
     }
 
     #[test]

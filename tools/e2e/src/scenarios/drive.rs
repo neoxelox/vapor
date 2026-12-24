@@ -252,6 +252,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(cloud_only_files_decision(ctx)),
         },
         Scenario {
+            id: "S288",
+            name: "drive-another-folder-where-the-cloud-moved-one-away",
+            proves: "with Google Drive, this device has another folder at the place of one that was moved in the cloud: a new folder, one with a file of an old name, one that came back from a backup, and one that the user makes while Vapor runs. Each keeps its files at its place on both sides, and the moved folder is on both sides with all that it held. A folder that a program saved as a whole, and that went up since, follows the cloud as one folder. Nothing goes to the trash of this device",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(another_folder_where_the_cloud_moved_one_away(ctx)),
+        },
+        Scenario {
             id: "S282",
             name: "drive-cloud-only-files-under-a-file",
             proves: "with Google Drive, a file takes the name of a synced folder here, and a folder in it holds a Google Docs file in the cloud: one question names the document, the daemon comes to rest while it waits, remove takes the document and the folders out of the cloud and sends the file up in their place, keep leaves them and asks at once whether the file or the folder stays, and when the user removes the document in Google Drive with no answer, a scan ends the question and sends the file up",
@@ -1716,6 +1724,121 @@ fn folder_moved_here_and_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failu
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "a rename of a folder put something in the trash of this device"
+    );
+    Ok(())
+}
+
+fn another_folder_where_the_cloud_moved_one_away(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let here = |path: &str| home.local.join(path);
+    let mut wanted = std::collections::BTreeMap::new();
+    for folder in ["back", "live", "new", "same", "saved"] {
+        for name in ["a.txt", "x.txt"] {
+            let body = document(&format!("{folder}/{name}"));
+            write_file(&here(&format!("{folder}/{name}")), &body)?;
+            wanted.insert(format!("kept/{folder}/{name}"), body);
+        }
+    }
+    write_file(&here("kept/stays.txt"), document("stays"))?;
+    wanted.insert("kept/stays.txt".to_string(), document("stays"));
+    let cloud_has =
+        |count: usize| -> Result<bool, Failure> { Ok(cloud.listing()?.files.len() == count) };
+    ctx.settle(TO_THE_CLOUD)?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the first files in the cloud", || {
+        cloud_has(11)
+    })?;
+
+    // Another folder with the files of `from`, each with its time.
+    let copy = |from: &str, to: &std::path::Path| -> Result<(), Failure> {
+        fs::create_dir_all(to)?;
+        for name in ["a.txt", "x.txt"] {
+            let file = here(from).join(name);
+            fs::write(to.join(name), fs::read(&file)?)?;
+            fs::File::options()
+                .write(true)
+                .open(to.join(name))?
+                .set_modified(fs::metadata(&file)?.modified()?)?;
+        }
+        Ok(())
+    };
+    // A program saves a folder: a new one takes its name.
+    let next_to_it = home.local.with_file_name("saved-as-a-whole");
+    copy("saved", &next_to_it)?;
+    write_file(&next_to_it.join("a.txt"), document("saved again"))?;
+    fs::remove_dir_all(here("saved"))?;
+    fs::rename(&next_to_it, here("saved"))?;
+    wanted.insert("kept/saved/a.txt".to_string(), document("saved again"));
+    wait_for_the_cloud(TO_THE_CLOUD, "the changed file of that folder", || {
+        Ok(cloud.read("saved/a.txt")? == Some(document("saved again")))
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let saved_inode = inode_of(&here("saved"))?;
+
+    // Both sides change before Vapor reads any of it.
+    let backup = home.local.with_file_name("backup");
+    copy("back", &backup)?;
+    ctx.cli().pause()?;
+    for folder in ["back", "new", "same", "saved"] {
+        cloud.rename(folder, &format!("kept/{folder}"))?;
+    }
+    for (folder, file) in [("new", "later.txt"), ("same", "a.txt")] {
+        fs::remove_dir_all(here(folder))?;
+        let path = format!("{folder}/{file}");
+        let body = document(&format!("the user's new {path}"));
+        write_file(&here(&path), &body)?;
+        wanted.insert(path, body);
+    }
+    fs::remove_dir_all(here("back"))?;
+    fs::rename(&backup, here("back"))?;
+    for name in ["back/a.txt", "back/x.txt"] {
+        wanted.insert(name.to_string(), document(name));
+    }
+    let started = Instant::now();
+    ctx.cli().resume()?;
+    // And one while it runs. Vapor can have followed the cloud by now. One
+    // rename out of the folder takes the old one whole, or finds none.
+    cloud.rename("live", "kept/live")?;
+    match fs::rename(here("live"), home.local.with_file_name("live-removed")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        removed => removed?,
+    }
+    write_file(&here("live/later.txt"), document("live/later.txt"))?;
+    wanted.insert("live/later.txt".to_string(), document("live/later.txt"));
+
+    let is_right_here = || {
+        wanted
+            .iter()
+            .all(|(path, body)| file_holds(&here(path), body))
+    };
+    ctx.wait_until(FROM_THE_CLOUD, "each folder on this device", is_right_here)?;
+    wait_for_the_cloud(TO_THE_CLOUD, "each folder in the cloud", || {
+        cloud_has(wanted.len())
+    })?;
+    measured(ctx, "another folder at the place of a moved one", started);
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.cli().reconcile()?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    ensure!(is_right_here(), "a folder on this device is not whole");
+    let there = cloud.listing()?;
+    let names: Vec<&String> = there.files.keys().collect();
+    ensure!(
+        names == wanted.keys().collect::<Vec<_>>(),
+        "the cloud holds {names:?}"
+    );
+    for (path, body) in &wanted {
+        ensure!(
+            cloud.read(path)?.as_ref() == Some(body),
+            "the cloud holds something else at {path}"
+        );
+    }
+    ensure!(
+        inode_of(&here("kept/saved"))? == saved_inode && !here("saved").exists(),
+        "the folder that a program saved as a whole did not follow the cloud"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a file went to the trash of this device"
     );
     Ok(())
 }

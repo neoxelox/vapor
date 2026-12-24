@@ -2,7 +2,8 @@
 # Tier 2 performance gate (a release gate, and on demand). Three parts,
 # all against the release profile:
 #
-#   1. the property tests at a case count that Tier 1 has no time for;
+#   1. the property tests at a case count that Tier 1 has no time for,
+#      and the whole table of what both sides did at one folder;
 #   2. one bounded soak cell, with the SLO checks asserted on its report;
 #   3. the latency suite: what a user waits for (one change at a time in
 #      both directions, bursts, large files, catch-ups, a restart, the
@@ -159,6 +160,17 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
   VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" PROPTEST_CASES="$RULE_ORDER_CASES" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-daemon --lib --release "$RULE_ORDERS"
+
+  # Tier 1 runs a third of this table.
+  FOLDER_TABLE="the_whole_table"
+  echo "[perf] the whole table of both sides at one folder"
+  if ! grep -q "fn $FOLDER_TABLE" "$ROOT_DIR/core/daemon/src/runtime_same_folder_tests.rs"; then
+    echo "[perf] no test has the name $FOLDER_TABLE any more" >&2
+    exit 1
+  fi
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-daemon --lib --release "$FOLDER_TABLE" -- --ignored
 
   for ((round = 1; round <= rounds; round++)); do
     echo "[perf] soak cell $round of $rounds: two-way, steady load, crash faults, release profile, $DURATION, seed $SEED"
