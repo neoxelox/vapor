@@ -23,6 +23,7 @@
 // `core/daemon`, `core/shared`, etc. continues to `forbid(unsafe_code)`.
 #![deny(unsafe_code)]
 
+pub mod allocator;
 pub mod app_install;
 pub mod fs_caps;
 pub mod fs_ops;

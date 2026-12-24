@@ -57,6 +57,7 @@ phases of the soak cell, after churn.
 |---|---|
 | Event/intent bookkeeping stays bounded (global pending path entries <= 20_000, per-subtree pending entries <= 5_000 before coalesce/reconcile deferral) | tested |
 | Daemon RSS p95 <= 350 MB | gated: soak cell, and `sync-10k-rss` for a sync of 10 000 files |
+| The memory of the daemon does not grow with the time that it runs: the last quarter of a run holds at most 10% and 4 MiB more than the second one | gated: the `pull-only-bulk` cell of `soak.yml` (`memory-growth`). The other cells kill the daemon, and a new one starts with fresh memory |
 | No DB, hash, or network work in the callback path | tested (the `timing_guardrail_*` tests) |
 | After pressure clears, pending intents converge to < 500 within 15 minutes | gated: `storm-drained`, for a storm of 6 000 files on an idle daemon |
 

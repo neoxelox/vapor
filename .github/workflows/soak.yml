@@ -18,6 +18,14 @@ on:
         description: "Workload seed (0 = derive from the run number)"
         type: string
         default: "0"
+      systems:
+        description: "The runners: all, macos, or linux"
+        type: string
+        default: all
+      cell:
+        description: "One cell by its name, or all"
+        type: string
+        default: all
   workflow_dispatch:
     inputs:
       duration:
@@ -28,6 +36,15 @@ on:
         description: "Workload seed (0 = derive from the run number)"
         type: string
         default: "0"
+      systems:
+        description: "The runners"
+        type: choice
+        options: [all, macos, linux]
+        default: all
+      cell:
+        description: "One cell by its name, or all"
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -51,29 +68,27 @@ jobs:
         # since its native traits landed. Windows joins when its native
         # watcher ships (docs/tasks/core.md): until then the driver
         # would skip every cell by name, so it stays out of the matrix.
-        os: [macos-latest, ubuntu-latest]
-        cell:
-          - two-way-mixed-all-faults
-          - two-way-coding-crash
-          - two-way-large-crash
-          - pull-only-bulk
-          - push-only-mixed
-        include:
-          - cell: two-way-mixed-all-faults
-            args: --mode two-way --load mixed --faults all --throttle walk --cloud-image-mb 512
-          - cell: two-way-coding-crash
-            args: --mode two-way --load coding --faults crash
-          - cell: two-way-large-crash
-            args: --mode two-way --load large --faults crash-mid-transfer,freeze
-          - cell: pull-only-bulk
-            args: --mode pull-only --load bulk --faults pause-resume,config-reload
-          - cell: push-only-mixed
-            args: --mode push-only --load mixed --faults crash,cloud-root-vanish
+        # A run by hand can choose one of the two. A release gives no
+        # choice, and every value but `macos` and `linux` runs both.
+        os: >-
+          ${{ fromJSON(inputs.systems == 'macos' && '["macos-latest"]'
+          || inputs.systems == 'linux' && '["ubuntu-latest"]'
+          || '["macos-latest", "ubuntu-latest"]') }}
+        # What each cell runs is in the step below. An `include` entry
+        # with it would become a job with no runner when `exclude` takes
+        # the cell out for the one system of the run.
+        cell: >-
+          ${{ fromJSON(inputs.cell && inputs.cell != 'all' && format('["{0}"]', inputs.cell)
+          || '["two-way-mixed-all-faults", "two-way-mixed-no-disk-full", "two-way-coding-crash",
+          "two-way-large-crash", "pull-only-bulk", "push-only-mixed"]') }}
         exclude:
           # The disk image behind the disk-full fault comes from hdiutil,
-          # macOS only; a tmpfs-backed image for Linux is open work.
+          # macOS only; a tmpfs-backed image for Linux is open work. Until
+          # then Linux runs the same cell without that fault.
           - os: ubuntu-latest
             cell: two-way-mixed-all-faults
+          - os: macos-latest
+            cell: two-way-mixed-no-disk-full
 
     steps:
       - name: Checkout
@@ -93,7 +108,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-soak-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          # Both files by their names: the end of the job counts this again,
+          # and a search would go through the sandbox that the run keeps.
+          key: ${{ runner.os }}-cargo-soak-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-soak-
 
@@ -102,8 +119,28 @@ jobs:
         env:
           DURATION: ${{ inputs.duration || '45m' }}
           SEED_INPUT: ${{ inputs.seed || '0' }}
+          CELL: ${{ matrix.cell }}
         run: |
           set -euo pipefail
+          case "$CELL" in
+            two-way-mixed-all-faults)
+              cell=(--mode two-way --load mixed --faults all --throttle walk --cloud-image-mb 512) ;;
+            two-way-mixed-no-disk-full)
+              faults=crash,crash-mid-transfer,freeze,pause-resume,config-reload
+              faults+=,cloud-root-vanish,cloud-root-permissions,throttle-walk
+              cell=(--mode two-way --load mixed --faults "$faults" --throttle walk) ;;
+            two-way-coding-crash)
+              cell=(--mode two-way --load coding --faults crash) ;;
+            two-way-large-crash)
+              cell=(--mode two-way --load large --faults crash-mid-transfer,freeze) ;;
+            pull-only-bulk)
+              cell=(--mode pull-only --load bulk --faults pause-resume,config-reload) ;;
+            push-only-mixed)
+              cell=(--mode push-only --load mixed --faults crash,cloud-root-vanish) ;;
+            *)
+              echo "no arguments for the cell $CELL" >&2
+              exit 1 ;;
+          esac
           seed="$SEED_INPUT"
           if [[ "$seed" == "0" ]]; then
             seed="$GITHUB_RUN_NUMBER"
@@ -111,7 +148,7 @@ jobs:
           # No cell of this matrix may skip: the ones that a runner cannot
           # run are excluded above. A skip would be a gate that ran nothing.
           ./scripts/soak.sh --duration "$DURATION" --seed "$seed" --release --keep --no-skip \
-            ${{ matrix.args }}
+            "${cell[@]}"
 
       - name: Upload soak artifacts
         if: always()

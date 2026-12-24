@@ -98,6 +98,12 @@ order and quote what you find:
    the doc pointer that proves it). Hand off to the `vapor-debug`
    skill for the product side.
 
+A `daemon-ended` violation (the daemon ended and no fault had done it)
+and a `memory-growth` violation freeze nothing: the run goes on to its
+end and fails there. `docs/development/soak-testing.md`
+("Health and SLOs") says how to tell a leak from memory that the
+allocator holds.
+
 States the driver expects and you should not mistake for findings: a
 `root-missing` decision while the driver has the cloud root parked (it
 withdraws itself on restore), the daemon in `Error` during that

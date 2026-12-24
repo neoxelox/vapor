@@ -363,7 +363,7 @@ fn put_back_what_waits_in_the_cloud(state_directory: &Path, order: &RemovalOrder
         }
     };
     let wait = Duration::from_secs(constants::profile::REMOVAL_DISK_WAIT_SECONDS);
-    let looks = look_into(&order.profile_id, &folders, wait, false);
+    let looks = look_into(&order.profile_id, &folders, wait, |_| false);
     for (cloud_root, reason) in still_open(&folders, &looks) {
         log_cloud_folder_left(order, Some(cloud_root), reason);
     }

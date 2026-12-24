@@ -652,6 +652,16 @@ pub(super) fn is_own_folder(name: &str) -> bool {
         .is_some_and(|(millis, attempt)| digits(millis) && digits(attempt))
 }
 
+/// When the folder of its own with the name `name` was made, in
+/// milliseconds since the Unix epoch.
+pub(super) fn own_folder_ms(name: &str) -> Option<u64> {
+    if !is_own_folder(name) {
+        return None;
+    }
+    let (millis, _) = name.strip_prefix('~')?.split_once('-')?;
+    millis.parse().ok()
+}
+
 /// The day folders of the trash folder `trash`, oldest first.
 pub(super) fn days(trash: &Path, failure: &mut FirstFailure) -> Vec<String> {
     let mut days: Vec<String> = failure

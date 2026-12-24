@@ -187,7 +187,7 @@ that stopped part of the way.
 | `crash-mid-transfer` | waits for a leased intent, SIGKILL, restart | between operations |
 | `freeze` | SIGSTOP for 3 to 15 s, then SIGCONT | between operations |
 | `pause-resume` | `vapor pause`, a few operations, `vapor resume` | between operations |
-| `config-reload` | `resourceLimits.bandwidthPercent` to 5 and back through `vapor config set` | between operations |
+| `config-reload` | `resourceLimits.bandwidthPercent` to 5 and back through `vapor config set`. The driver waits after each of the two until the daemon log says that the change is applied, and a wait of more than 30 s fails the run. The report counts the applied ones (`config_reloads_applied`) | between operations |
 | `cloud-root-vanish` | the cloud root is renamed to a folder next to it for the phase, on its own volume, and restored after it | per phase |
 | `cloud-root-permissions` | every permission is taken off the cloud root for the phase and given back after it: the root is there but unreadable, sync blocks with no question asked, and the daemon recovers on its own | per phase |
 | `throttle-walk` | with `--throttle walk`, the throttle inputs file is set to idle, battery, user-active, or overloaded for the phase | per phase |
@@ -259,6 +259,47 @@ against the release profile (`--release`); a debug daemon burns CPU no
 user sees. A run on Google Drive with `network-cut` also checks the
 failed attempts of the daemon after each cut (SLO-4, in "Google Drive
 mode").
+
+The memory of a daemon must not grow with the time that it runs. The
+driver compares the highest reading of the last quarter of the run with
+the highest of the second quarter; in the first one the daemon fills its
+caches. The last may be 10% and 4 MiB higher, which leaves room for a
+larger burst. More is a `memory-growth` violation, which fails the run
+at its end and freezes nothing. A run of less than 40 minutes is not
+judged, and neither is one in which the daemon ended: a new process
+starts with fresh memory. A daemon that ends with no fault behind it is a
+`daemon-ended` violation. So the `pull-only-bulk` cell judges it
+for a release. The report always holds an answer (`slo.memory`):
+`settled` or `grew` with both figures, or `not-judged` with the reason.
+Each phase holds its highest memory, and the memory and the threads at
+its end.
+
+A red `memory-growth` says that the process got larger, and not why. An
+allocator can hold memory that the daemon gave back. Tell the two apart
+before you call it a leak:
+
+1. Run the same cell again with the same seed, on the same system, and
+   with a longer duration. Look at the memory of the `quiet` phases in
+   the report, next to the number of files.
+2. Read the books of the allocator in two `quiet` phases of that run, one
+   early and one late. On macOS, `vmmap -summary <pid>` gives the bytes
+   that are allocated in each malloc zone. On Linux, `malloc_info` gives
+   them, and `gdb` can call it in the daemon:
+
+   ```
+   gdb -p <pid> -batch \
+     -ex 'set $f = (void*)((void*(*)(const char*, const char*))fopen)("/tmp/books.xml", "w")' \
+     -ex 'call ((int(*)(int, void*))malloc_info)(0, $f)' \
+     -ex 'call ((int(*)(void*))fclose)($f)'
+   ```
+
+   At the end of that file, `system` less the free bytes (`fast` and
+   `rest`), plus the blocks of `mmap`, is what the daemon uses.
+3. What the daemon uses grows while the number of files stays the same:
+   that is a leak, and a finding as any other. Only the free bytes grow:
+   the allocator holds them. On Linux many arenas do that, and the daemon
+   limits them to two (`core/platform/src/allocator.rs`). The run is red
+   in both cases, and the limit does not go up for it.
 
 ## Running it
 
@@ -519,18 +560,32 @@ on a virtual Mac only, and detached by the driver or by `clean.sh`.
 ## Where the long runs happen
 
 Locally, a run of a few minutes is a smoke check; the runs that find
-things are long. The `soak.yml` workflow runs the five cells on
-`macos-latest` and four of them on `ubuntu-latest` (the disk-full
-cell needs the `hdiutil` image; a `tmpfs`-backed image for Linux is
-open work), 45 minutes each, as a gate of the release pipeline:
+things are long. The `soak.yml` workflow runs five cells on
+`macos-latest` and five on `ubuntu-latest`. Four are the same. The
+fifth is `two-way` with the `mixed` load: on macOS with every fault, and
+on Linux with every fault but `disk-full`, which needs the `hdiutil`
+image (a `tmpfs`-backed image for Linux is open work). They run 45
+minutes each, as a gate of the release pipeline:
 `release.yml` calls it next to `lint`, `test`, and `perf`, and a tag
 ships only after every cell passed on every runner. The seed is the
 run number. A macOS cell has its local root on the runner's default
 volume, which folds case, and an Ubuntu cell on one that does not, so
 a change of capitals in a name is another operation on each runner.
 The workflow also runs by
-hand through `workflow_dispatch`, with a duration and a seed; it never
-runs on a schedule. `scripts/perf.sh` runs one bounded cell in the
+hand through `workflow_dispatch`, with a duration, a seed, the systems
+(`all`, `macos`, or `linux`), and one cell or all; it never runs on a
+schedule. A release always runs every cell. The cell with `disk-full`
+runs on macOS only, and the one without it on Linux only: choose the
+system that has it. `linux` alone leaves the
+macOS runners to the open pull requests, and one cell replays a seed that
+found something:
+
+```
+gh workflow run soak.yml --ref <branch> -f systems=linux -f duration=2h -f seed=42
+gh workflow run soak.yml --ref <branch> -f systems=linux -f cell=push-only-mixed -f seed=42
+```
+
+`scripts/perf.sh` runs one bounded cell in the
 same pipeline, asserts the SLO checks on its report, and then runs
 the latency suite, which shares the driver's crate and none of its
 workload
