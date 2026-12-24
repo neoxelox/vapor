@@ -218,11 +218,11 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
 - A folder named `.vapor` never syncs, at any depth, with everything
   under it. It is Vapor's own runtime state or the trash of a volume.
   `.vaporignore` is a different name and syncs like any file.
-- Vapor's own working files never sync: `.vapor-tmp-*` and the
-  `._.vapor-tmp-*` that macOS writes next to one on a network share,
-  `*.vapor-meta.json`, and `.vapor-root`. Vapor reserves these names
-  for folders too: a folder with such a name never syncs, with
-  everything in it.
+- Vapor's own working files never sync: `.vapor-tmp-*`, the
+  `._.vapor-tmp-*` that macOS writes next to one on a disk that keeps no
+  extended attributes, `*.vapor-meta.json`, and `.vapor-root`. Vapor
+  reserves these names for folders too: a folder with such a name never
+  syncs, with everything in it.
 - A file named `recovered-file~conflict-<device>-<time>` never syncs. A
   file with a very long name, from about 180 bytes, can lose it: when a
   crash stops a download, or when two devices edit the file at once and the
