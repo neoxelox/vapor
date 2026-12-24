@@ -11507,6 +11507,81 @@ const TWO_FOLDERS: &[(&str, &[u8])] = &[
     ("pics/x.raw", b"the x of pics, longer still"),
     ("other/o.txt", b"the third folder"),
 ];
+/// What the user does with an entry after both sides moved it back.
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    Nothing,
+    RemovesTheFile,
+    ChangesTheFile,
+    RenamesTheFile,
+    RemovesTheFolder,
+    MovesTheFolder,
+}
+
+/// The user moves `first` to `pics/`, the cloud takes the move, and another
+/// device moves it back in the cloud. Before this device reads that, the user
+/// moves it back too, and acts on it. `ticks`: whether a tick runs after the
+/// move back, and after the act. What is on both sides in the end.
+fn after_both_sides_moved_it_back(
+    first: &str,
+    then: Then,
+    ticks: (bool, bool),
+    step_ms: u64,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[
+            ("in/a.txt", b"first"),
+            ("in/x.raw", b"second"),
+            ("one.doc", b"the third"),
+            ("pics/p.txt", b"the fourth"),
+        ],
+    );
+    device.start();
+    device.converge();
+    let there = format!("pics/{first}");
+    let tick_or_report = |device: &mut Device, ticks: bool| match ticks {
+        true => drop(device.tick(1)),
+        false => device.deliver_local_tree_changes(),
+    };
+    std::fs::rename(device.local(first), device.local(&there)).expect("the user moves it");
+    for _ in 0..20 {
+        device.tick(1_000);
+        if device.cloud.root.join(&there).exists() {
+            break;
+        }
+    }
+    device.cloud.rename(&there, first);
+    std::fs::rename(device.local(&there), device.local(first)).expect("the user moves it back");
+    tick_or_report(&mut device, ticks.0);
+    let file = match device.local(first).is_dir() {
+        true => device.local(first).join("x.raw"),
+        false => device.local(first),
+    };
+    match then {
+        Then::Nothing => {}
+        Then::RemovesTheFile => std::fs::remove_file(&file).expect("removal"),
+        Then::ChangesTheFile => std::fs::write(&file, b"changed by the user").expect("change"),
+        Then::RenamesTheFile => {
+            std::fs::rename(&file, file.with_file_name("new.name")).expect("new name")
+        }
+        Then::RemovesTheFolder => std::fs::remove_dir_all(device.local(first)).expect("removal"),
+        Then::MovesTheFolder => {
+            std::fs::rename(device.local(first), device.local("album")).expect("move")
+        }
+    }
+    tick_or_report(&mut device, ticks.1);
+    device.converge_in_steps_of(step_ms);
+    device.converge();
+    let (here, cloud) = (
+        names_and_bodies(&device.watch_root),
+        names_and_bodies(&device.cloud.root),
+    );
+    match here == cloud {
+        true => Ok(here),
+        false => Err(format!("here {here:?}, in the cloud {cloud:?}")),
+    }
+}
 
 /// Each file under `root` with its content.
 fn names_and_bodies(root: &Path) -> Vec<(String, Vec<u8>)> {
@@ -12368,4 +12443,788 @@ fn another_folder_at_the_old_place_loses_no_file_where_only_the_files_tell_it_ap
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+#[test]
+fn what_the_user_does_after_both_sides_moved_an_entry_back_stands() {
+    use Then::*;
+    type Files = &'static [(&'static str, &'static str)];
+    let folder: Files = &[("one.doc", "the third"), ("pics/p.txt", "the fourth")];
+    let file: Files = &[
+        ("in/a.txt", "first"),
+        ("in/x.raw", "second"),
+        ("pics/p.txt", "the fourth"),
+    ];
+    let cases: [(&str, Then, Files); 9] = [
+        (
+            "in",
+            Nothing,
+            &[("in/a.txt", "first"), ("in/x.raw", "second")],
+        ),
+        ("in", RemovesTheFile, &[("in/a.txt", "first")]),
+        (
+            "in",
+            RenamesTheFile,
+            &[("in/a.txt", "first"), ("in/new.name", "second")],
+        ),
+        ("in", RemovesTheFolder, &[]),
+        (
+            "in",
+            MovesTheFolder,
+            &[("album/a.txt", "first"), ("album/x.raw", "second")],
+        ),
+        ("one.doc", Nothing, &[("one.doc", "the third")]),
+        ("one.doc", RemovesTheFile, &[]),
+        ("one.doc", RenamesTheFile, &[("new.name", "the third")]),
+        // The content is compared with nothing, so both versions stay. The
+        // one of this device is the copy, as in each conflict.
+        (
+            "one.doc",
+            ChangesTheFile,
+            &[
+                ("one.doc", "the third"),
+                ("one~conflict", "changed by the user"),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (first, then, stays) in cases {
+        let others = if first == "in" { folder } else { file };
+        let mut wanted: Vec<(String, String)> = stays
+            .iter()
+            .chain(others)
+            .map(|(name, body)| (name.to_string(), body.to_string()))
+            .collect();
+        wanted.sort();
+        for ticks in [(false, false), (false, true), (true, false), (true, true)] {
+            for step_ms in [1_000, 6_000] {
+                let ended = after_both_sides_moved_it_back(first, then, ticks, step_ms);
+                let ended = ended.map(|files| {
+                    let mut files: Vec<(String, String)> = files
+                        .into_iter()
+                        .map(|(name, body)| {
+                            let name = match name.split_once("~conflict") {
+                                Some((before, _)) => format!("{before}~conflict"),
+                                None => name,
+                            };
+                            (name, String::from_utf8(body).expect("text"))
+                        })
+                        .collect();
+                    files.sort();
+                    files
+                });
+                // A single file is compared by its content first, and it has no
+                // row in that time. With steps this long the removal of the user
+                // comes before the comparison. It is no removal of a synced file
+                // then, so the file comes back.
+                let before_the_comparison = first == "one.doc"
+                    && matches!(then, RemovesTheFile)
+                    && ticks.0
+                    && step_ms == 6_000;
+                let mut expected = wanted.clone();
+                if before_the_comparison {
+                    expected.push((first.to_string(), "the third".to_string()));
+                    expected.sort();
+                }
+                if ended != Ok(expected) {
+                    wrong.push(format!("{first} {then:?} {ticks:?} {step_ms}: {ended:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The watcher reports that `folder` went, and nothing of what it held: it
+/// can lose the events of the files.
+fn report_only_the_removal_of(device: &mut Device, folder: &str) {
+    let now_there = local_tree_state(&device.watch_root);
+    let removal = (
+        device.local(folder),
+        PendingIntentKind::Delete,
+        timestamp_ms(device.now_ms),
+    );
+    let running = device.running();
+    running.watched = now_there;
+    running
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(&[removal], crate::safeguards::IntentSource::Fresh)
+        .expect("removal");
+}
+
+/// Another device moves a file into a folder. Before this device reads that,
+/// the user removes the file at its old place, and the folder. This device
+/// never had the file in the folder, so the file comes down there.
+#[test]
+fn a_folder_that_the_user_removes_takes_no_file_along_that_it_never_held_here() {
+    for only_the_folder in [true, false] {
+        for step_ms in [250, 1_000, 6_000] {
+            let mut device = Device::synced(
+                SyncMode::TwoWay,
+                &[
+                    ("in/a.txt", b"first"),
+                    ("pics/p.txt", b"another"),
+                    ("pics/x.raw", b"moved there"),
+                ],
+            );
+            device.start();
+            device.converge();
+            device
+                .cloud
+                .rename_with_no_feed_entry("pics/x.raw", "in/x.raw");
+            std::fs::remove_file(device.local("pics/x.raw")).expect("removal");
+            std::fs::remove_dir_all(device.local("in")).expect("removal");
+            match only_the_folder {
+                true => report_only_the_removal_of(&mut device, "in"),
+                false => device.deliver_local_tree_changes(),
+            }
+            for _ in 0..30_000 / step_ms {
+                device.tick(step_ms);
+            }
+            device.cloud.announce("pics/x.raw", "in/x.raw");
+            device.converge();
+
+            let files = [
+                ("in/x.raw".to_string(), b"moved there".to_vec()),
+                ("pics/p.txt".to_string(), b"another".to_vec()),
+            ];
+            let case = format!("{only_the_folder} {step_ms}");
+            assert_eq!(names_and_bodies(&device.watch_root), files, "{case}");
+            assert_eq!(names_and_bodies(&device.cloud.root), files, "{case}");
+        }
+    }
+}
+
+/// Both sides moved a folder back, and the user removes it. The index has the
+/// folder and its files at the place before. It is the same folder by its id,
+/// so its files leave the cloud, also when the watcher names the folder only.
+#[test]
+fn a_folder_that_both_sides_moved_back_leaves_the_cloud_with_its_files() {
+    for step_ms in [250, 1_000, 6_000] {
+        let mut device = Device::synced(
+            SyncMode::TwoWay,
+            &[
+                ("in/a.txt", b"first"),
+                ("in/deep/x.raw", b"second"),
+                ("pics/p.txt", b"another"),
+            ],
+        );
+        device.start();
+        device.converge();
+        let (first, second) = (device.local("in"), device.local("pics/in"));
+        std::fs::rename(&first, &second).expect("the user moves it");
+        device.converge();
+        assert!(device.cloud.root.join("pics/in/deep/x.raw").exists());
+        device.cloud.rename_with_no_feed_entry("pics/in", "in");
+        std::fs::rename(&second, &first).expect("the user moves it back");
+        std::fs::remove_dir_all(&first).expect("and removes it");
+        report_only_the_removal_of(&mut device, "in");
+        // The files leave before the feed says anything of the folder.
+        let mut ticks = 0;
+        while device.cloud.root.join("in").exists() {
+            ticks += 1;
+            assert!(ticks < 200, "{step_ms}: the folder stays in the cloud");
+            device.tick(step_ms);
+        }
+        device.converge();
+        device.scan();
+
+        let files = ["pics/p.txt"];
+        assert_eq!(files_under(&device.watch_root), files, "{step_ms}");
+        assert_eq!(files_under(&device.cloud.root), files, "{step_ms}");
+    }
+}
+
+/// The user removes a file that both sides had moved back, and puts it back at
+/// the other place right before its deletion goes to the cloud. The deletion
+/// waits for that change, and the cloud file moves there.
+#[test]
+fn a_file_that_the_user_puts_back_before_its_deletion_went_keeps_its_cloud_file() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("in/a.txt", b"first"), ("pics/x.raw", b"moved")],
+    );
+    device.start();
+    device.converge();
+    let id = device.cloud.book().id_of("pics/x.raw");
+    let (old, new) = (device.local("pics/x.raw"), device.local("in/x.raw"));
+    device.cloud.rename("pics/x.raw", "in/x.raw");
+    std::fs::rename(&old, &new).expect("the user moves it too");
+    let kept = device.temp.path().join("kept");
+    std::fs::rename(&new, &kept).expect("and removes it");
+    device.deliver_local_tree_changes();
+    let row_is_at = |device: &Device, path: &Path| {
+        let row = device.runtime().state_db().sync_index(path);
+        row.expect("index").is_some()
+    };
+    // The changes of the user are reported at the new place.
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(
+            &[(new.clone(), PendingIntentKind::Delete, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("removal");
+    let mut ticks = 0;
+    while !row_is_at(&device, &new) {
+        ticks += 1;
+        assert!(ticks < 60, "the deletion takes no row");
+        device.tick(250);
+    }
+    for _ in 0..11 {
+        device.tick(250);
+    }
+    std::fs::rename(&kept, &old).expect("the user puts it back");
+    device.converge_in_steps_of(250);
+    for _ in 0..20 {
+        device.tick(1_000);
+    }
+    device.converge();
+
+    let names = ["in/a.txt", "pics/x.raw"];
+    assert_eq!(files_under(&device.watch_root), names);
+    assert_eq!(files_under(&device.cloud.root), names);
+    assert_eq!(device.cloud.book().id_of("pics/x.raw"), id);
+}
+
+/// A program works on this device all the time, so a change always waits. The
+/// scan of a folder found a name on neither side. When one side has the name
+/// again, its row says nothing about the other side: the file stays. And the
+/// row goes some minutes later, with no quiet moment.
+#[test]
+fn a_name_that_left_both_sides_stays_when_one_side_has_it_again() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Again {
+        Here,
+        InTheCloud,
+        Nowhere,
+    }
+    for again in [Again::Here, Again::InTheCloud, Again::Nowhere] {
+        for wait_ms in [0, 60_000] {
+            let mut device = Device::synced(
+                SyncMode::TwoWay,
+                &[("in/a.txt", b"first"), ("mine/w.txt", b"work")],
+            );
+            device.start();
+            device.converge();
+            let file = device.local("in/a.txt");
+            let kept = device.temp.path().join("kept");
+            device.cloud.remove_with_no_feed_entry("in/a.txt");
+            std::fs::rename(&file, &kept).expect("it leaves");
+            // The watcher misses it.
+            let now_there = local_tree_state(&device.watch_root);
+            device.running().watched = now_there;
+            let now = timestamp_ms(device.now_ms);
+            let scan = (device.local("in"), PendingIntentKind::ReconcileSubtree, now);
+            let source = crate::safeguards::IntentSource::Fresh;
+            let state_db = device.running().runtime.state_db_mut();
+            state_db
+                .enqueue_intents_coalesced(&[scan], source)
+                .expect("ask for the scan");
+            let mut saves = 0;
+            let mut work = |device: &mut Device, ticks: u64| {
+                for _ in 0..ticks {
+                    saves += 1;
+                    let text = format!("save {saves}");
+                    std::fs::write(device.local("mine/w.txt"), text).expect("save");
+                    device.tick(250);
+                }
+            };
+            for _ in 0..40 {
+                work(&mut device, 1);
+                if !device.runtime().names_that_left.is_empty() {
+                    break;
+                }
+            }
+            assert!(!device.runtime().names_that_left.is_empty());
+            work(&mut device, wait_ms / 250);
+            match again {
+                Again::Here => std::fs::rename(&kept, &file).expect("the user puts it back"),
+                Again::InTheCloud => device.cloud.create("in/a.txt", b"first"),
+                Again::Nowhere => {}
+            }
+            work(&mut device, 320_000 / 250 - wait_ms / 250);
+            assert!(device.runtime().names_that_left.is_empty(), "{again:?}");
+            let row = device.runtime().state_db().sync_index(&file);
+            let is_there = again != Again::Nowhere;
+            assert_eq!(
+                row.expect("index").is_some(),
+                is_there,
+                "{again:?} {wait_ms}: here {:?}, in the cloud {:?}, queue {:?}",
+                files_under(&device.watch_root),
+                files_under(&device.cloud.root),
+                device.runtime().state_db().list_queue_intents(8)
+            );
+            device.converge();
+            device.scan();
+
+            let names: &[&str] = match is_there {
+                true => &["in/a.txt", "mine/w.txt"],
+                false => &["mine/w.txt"],
+            };
+            assert_eq!(files_under(&device.watch_root), names, "{again:?}");
+            assert_eq!(files_under(&device.cloud.root), names, "{again:?}");
+            assert!(device.trash_is_empty(), "{again:?} {wait_ms}");
+        }
+    }
+}
+
+/// A device whose scan of `in` found `in/x.raw` on neither side a moment ago,
+/// and where a program works all the time. `gone` takes it out of the cloud.
+/// The file of this device is at the path that comes back.
+fn after_a_scan_found_a_name_on_neither_side(gone: impl Fn(&Device)) -> (Device, PathBuf) {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[
+            ("in/a.txt", b"first"),
+            ("in/x.raw", b"the synced file"),
+            ("mine/w.txt", b"work"),
+            ("pics/p.txt", b"another"),
+        ],
+    );
+    device.start();
+    device.converge();
+    gone(&device);
+    let kept = device.temp.path().join("kept");
+    std::fs::rename(device.local("in/x.raw"), &kept).expect("it leaves");
+    scan_of_a_folder_that_the_watcher_misses(&mut device, "in");
+    for work in 0..40 {
+        std::fs::write(device.local("mine/w.txt"), format!("save {work}")).expect("save");
+        device.tick(250);
+        if !device.runtime().names_that_left.is_empty() {
+            return (device, kept);
+        }
+    }
+    panic!("the scan finds no name");
+}
+
+/// What changed on this device is no news for the watcher, and a scan of
+/// `folder` waits in the queue.
+fn scan_of_a_folder_that_the_watcher_misses(device: &mut Device, folder: &str) {
+    let now_there = local_tree_state(&device.watch_root);
+    device.running().watched = now_there;
+    let now = timestamp_ms(device.now_ms);
+    let scan = (
+        device.local(folder),
+        PendingIntentKind::ReconcileSubtree,
+        now,
+    );
+    let source = crate::safeguards::IntentSource::Fresh;
+    let state_db = device.running().runtime.state_db_mut();
+    state_db
+        .enqueue_intents_coalesced(&[scan], source)
+        .expect("ask for the scan");
+}
+
+/// The cloud moved the file that left, and the user saves another one at its
+/// old name before the feed says so. The new file is not the moved one.
+#[test]
+fn a_new_file_at_a_name_that_left_both_sides_does_not_follow_the_moved_one() {
+    let (mut device, _) = after_a_scan_found_a_name_on_neither_side(|device| {
+        device
+            .cloud
+            .rename_with_no_feed_entry("in/x.raw", "pics/x.raw");
+    });
+    std::fs::write(device.local("in/x.raw"), b"a new file").expect("save");
+    assert!(left_both_sides(&device, "in/x.raw"));
+    device.cloud.announce("in/x.raw", "pics/x.raw");
+    device.converge_in_steps_of(250);
+    device.converge();
+
+    let here = names_and_bodies(&device.watch_root);
+    assert_eq!(here, names_and_bodies(&device.cloud.root));
+    let holds = |name: &str, body: &[u8]| here.contains(&(name.to_string(), body.to_vec()));
+    assert!(holds("in/x.raw", b"a new file"), "{here:?}");
+    assert!(holds("pics/x.raw", b"the synced file"), "{here:?}");
+}
+
+/// Both sides have a file at the name again: the user put the old one back,
+/// and another device made a new one. A second scan sees them before any other
+/// work does. Nobody replaces either one.
+#[test]
+fn two_files_at_a_name_that_left_both_sides_both_stay() {
+    let (mut device, kept) = after_a_scan_found_a_name_on_neither_side(|device| {
+        device.cloud.remove_with_no_feed_entry("in/x.raw");
+    });
+    std::fs::rename(&kept, device.local("in/x.raw")).expect("the user puts it back");
+    std::fs::write(
+        device.cloud.root.join("in/x.raw"),
+        b"of another device, longer",
+    )
+    .expect("a new file in the cloud");
+    scan_of_a_folder_that_the_watcher_misses(&mut device, "in");
+    device.converge_in_steps_of(250);
+    device.converge();
+    assert_both_versions_stay(&device);
+}
+
+/// The same while a rule hides the name for a time. When the rule goes, the old
+/// row does not say that the file of this device synced.
+#[test]
+fn two_files_at_a_name_that_left_both_sides_stay_after_a_rule() {
+    let (mut device, kept) = after_a_scan_found_a_name_on_neither_side(|device| {
+        device.cloud.remove_with_no_feed_entry("in/x.raw");
+    });
+    device.stop();
+    let rules = device.local(".vaporignore");
+    std::fs::write(&rules, "x.raw\n").expect("rules");
+    std::fs::rename(&kept, device.local("in/x.raw")).expect("the user puts it back");
+    device.start();
+    device.converge();
+    std::fs::write(
+        device.cloud.root.join("in/x.raw"),
+        b"of another device, longer",
+    )
+    .expect("a new file in the cloud");
+    std::fs::write(&rules, "").expect("rules");
+    let filter = device.runtime().path_filter.clone().expect("a filter");
+    filter.request_reload();
+    device.converge();
+    device.scan();
+    device.converge();
+    assert_both_versions_stay(&device);
+}
+
+fn assert_both_versions_stay(device: &Device) {
+    let here = names_and_bodies(&device.watch_root);
+    assert_eq!(here, names_and_bodies(&device.cloud.root));
+    for body in [&b"the synced file"[..], b"of another device, longer"] {
+        assert!(here.iter().any(|(_, there)| there == body), "{here:?}");
+    }
+}
+
+/// Another device takes the file back out of the trash of the cloud. The feed
+/// names the same bytes that this device had, and the file comes down.
+#[test]
+fn a_file_that_the_cloud_has_again_with_the_same_bytes_comes_down() {
+    let (mut device, _) = after_a_scan_found_a_name_on_neither_side(|device| {
+        device.cloud.remove_with_no_feed_entry("in/x.raw");
+    });
+    let hash = {
+        let db = device.runtime().state_db();
+        let row = db.row_that_left_both_sides(&device.local("in/x.raw"));
+        row.expect("index").expect("the row").content_hash
+    };
+    device.cloud.create("in/x.raw", b"the synced file");
+    let last = device.cloud.book().feed.len() - 1;
+    device.cloud.book().feed[last].content_hash = Some(hash);
+    device.converge_in_steps_of(250);
+
+    let file = device.local("in/x.raw");
+    assert_eq!(
+        std::fs::read(file).expect("it came down"),
+        b"the synced file"
+    );
+}
+
+/// Whether the index has the row of `name` with the mark of a name that a scan
+/// found on neither side.
+fn left_both_sides(device: &Device, name: &str) -> bool {
+    let row = device
+        .runtime()
+        .state_db()
+        .row_that_left_both_sides(&device.local(name));
+    row.expect("index").is_some()
+}
+
+/// The feed says where the cloud has a file that left this device, and nothing
+/// here pairs with it. The index row of the old name says nothing about a file
+/// that comes back there after that, on this device or in the cloud.
+#[test]
+fn a_file_that_comes_back_after_a_move_with_no_pair_stays() {
+    for here in [true, false] {
+        let (mut device, kept) = after_a_scan_found_a_name_on_neither_side(|device| {
+            device
+                .cloud
+                .rename_with_no_feed_entry("in/x.raw", "pics/x.raw");
+        });
+        let work = |device: &mut Device| {
+            for save in 0..8 {
+                std::fs::write(device.local("mine/w.txt"), format!("more {save}")).expect("save");
+                device.tick(250);
+            }
+        };
+        device.cloud.announce("in/x.raw", "pics/x.raw");
+        work(&mut device);
+        assert!(left_both_sides(&device, "in/x.raw"), "{here}");
+        if device.cloud.root.join("pics/x.raw").exists() {
+            let polled_at = timestamp_ms(device.now_ms + 1_000);
+            device.cloud.remove_seen_at("pics/x.raw", polled_at);
+        }
+        work(&mut device);
+        if here {
+            std::fs::rename(&kept, device.local("in/x.raw")).expect("the user puts it back");
+        } else {
+            let file = device.cloud.root.join("in/x.raw");
+            std::fs::write(file, b"the synced file").expect("another device puts it back");
+            scan_of_a_folder_that_the_watcher_misses(&mut device, "in");
+        }
+        device.converge_in_steps_of(250);
+        device.converge();
+
+        let both = names_and_bodies(&device.watch_root);
+        assert_eq!(both, names_and_bodies(&device.cloud.root), "{here}");
+        let back = ("in/x.raw".to_string(), b"the synced file".to_vec());
+        assert!(both.contains(&back), "{here}: {both:?}");
+    }
+}
+
+/// A folder left both sides. The user makes a new one with another file at its
+/// name, and another device makes a file there. The rows of the folder that
+/// left do not hold the question back: no file of theirs is here to leave.
+#[test]
+fn a_file_in_the_cloud_at_the_name_of_a_folder_that_left_both_sides_asks() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[
+            ("top/in/a.txt", b"first"),
+            ("top/b.txt", b"another"),
+            ("mine/w.txt", b"work"),
+        ],
+    );
+    device.start();
+    device.converge();
+    std::fs::remove_dir_all(device.cloud.root.join("top/in")).expect("it leaves the cloud");
+    device.cloud.book().forget("top/in");
+    let folder = device.local("top/in");
+    std::fs::remove_dir_all(&folder).expect("it leaves this device");
+    scan_of_a_folder_that_the_watcher_misses(&mut device, "top");
+    let mut saves = 0;
+    let mut work = |device: &mut Device| {
+        saves += 1;
+        std::fs::write(device.local("mine/w.txt"), format!("save {saves}")).expect("save");
+        device.tick(250);
+    };
+    for _ in 0..40 {
+        work(&mut device);
+        if left_both_sides(&device, "top/in/a.txt") {
+            break;
+        }
+    }
+    assert!(left_both_sides(&device, "top/in/a.txt"));
+    device.cloud.create("top/in", b"a file of another device");
+    std::fs::create_dir(&folder).expect("folder");
+    std::fs::write(folder.join("new.txt"), b"new").expect("file");
+    for _ in 0..240 {
+        work(&mut device);
+    }
+
+    assert_eq!(open_questions(&device).len(), 1);
+    let queue = device.runtime().state_db().list_queue_intents(8);
+    let queue = queue.expect("queue");
+    let waits = queue
+        .iter()
+        .find(|intent| intent.kind == PendingIntentKind::Download);
+    assert!(waits.is_none(), "{waits:?}");
+    assert_eq!(
+        std::fs::read(folder.join("new.txt")).expect("it stays"),
+        b"new"
+    );
+}
+
+/// A second scan that does not find the name either leaves its row, while the
+/// feed can still say where the cloud has the file.
+#[test]
+fn the_row_of_a_name_that_left_both_sides_stays_through_a_second_scan() {
+    let (mut device, _) = after_a_scan_found_a_name_on_neither_side(|device| {
+        device
+            .cloud
+            .rename_with_no_feed_entry("in/x.raw", "pics/x.raw");
+    });
+    scan_of_a_folder_that_the_watcher_misses(&mut device, "in");
+    for save in 0..12 {
+        std::fs::write(device.local("mine/w.txt"), format!("more {save}")).expect("save");
+        device.tick(250);
+    }
+    assert!(left_both_sides(&device, "in/x.raw"));
+}
+
+/// The cloud moves a file that this device removes at that moment under its
+/// new place too: the user moved the file to a third place, and made and
+/// removed another file at the place that the cloud gave it.
+#[test]
+fn a_file_that_the_user_moved_to_a_third_place_is_once_in_the_cloud_after_a_removal() {
+    for step_ms in [1_000, 6_000] {
+        let mut device = Device::synced(
+            SyncMode::TwoWay,
+            &[("one.doc", b"the file"), ("pics/p.txt", b"another")],
+        );
+        device.start();
+        device.converge();
+        device.cloud.rename("one.doc", "pics/one.doc");
+        std::fs::rename(device.local("one.doc"), device.local("mine.doc")).expect("move");
+        std::fs::write(device.local("pics/one.doc"), b"for a moment").expect("file");
+        device.deliver_local_tree_changes();
+        std::fs::remove_file(device.local("pics/one.doc")).expect("removal");
+        device.deliver_local_tree_changes();
+        device.converge_in_steps_of(step_ms);
+        device.converge();
+
+        let names = ["mine.doc", "pics/p.txt"];
+        assert_eq!(files_under(&device.watch_root), names, "{step_ms}");
+        assert_eq!(files_under(&device.cloud.root), names, "{step_ms}");
+    }
+}
+
+/// The user removes a file at the place that the cloud gave it, in a mirror.
+/// In `push-only` the cloud follows this device, so the file leaves it. In
+/// `pull-only` the file comes back.
+#[test]
+fn a_removal_at_the_place_that_the_cloud_gave_a_file_follows_the_mode_of_a_mirror() {
+    for (mode, stays) in [(SyncMode::PushOnly, false), (SyncMode::PullOnly, true)] {
+        let mut device = Device::synced(
+            mode,
+            &[("one.doc", b"the file"), ("pics/p.txt", b"another")],
+        );
+        device.start();
+        device.converge();
+        device.cloud.rename("one.doc", "pics/one.doc");
+        std::fs::rename(device.local("one.doc"), device.local("pics/one.doc")).expect("move");
+        device.deliver_local_tree_changes();
+        std::fs::remove_file(device.local("pics/one.doc")).expect("removal");
+        device.deliver_local_tree_changes();
+        device.converge();
+
+        let names: &[&str] = match stays {
+            true => &["pics/one.doc", "pics/p.txt"],
+            false => &["pics/p.txt"],
+        };
+        assert_eq!(files_under(&device.watch_root), names, "{mode:?}");
+        assert_eq!(files_under(&device.cloud.root), names, "{mode:?}");
+    }
+}
+
+/// The scan of one folder finds a name on neither side. Its rows stay while
+/// the feed can still say that the cloud moved the entry, and go after a read
+/// of the feed that began later. A file that the user puts back at the name is
+/// a new one then, and goes to the cloud.
+#[test]
+fn the_rows_of_a_name_that_left_both_sides_go_after_the_next_read_of_the_feed() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("in/a.txt", b"first"), ("pics/p.txt", b"another")],
+    );
+    device.start();
+    device.converge();
+    let file = device.local("in/a.txt");
+    device.cloud.remove_with_no_feed_entry("in/a.txt");
+    std::fs::rename(&file, device.temp.path().join("kept")).expect("it leaves");
+    // The watcher misses it.
+    let now_there = local_tree_state(&device.watch_root);
+    device.running().watched = now_there;
+    let now = timestamp_ms(device.now_ms);
+    let folder = device.local("in");
+    let scan = [(folder, PendingIntentKind::ReconcileSubtree, now)];
+    let source = crate::safeguards::IntentSource::Fresh;
+    let state_db = device.running().runtime.state_db_mut();
+    state_db
+        .enqueue_intents_coalesced(&scan, source)
+        .expect("ask for the scan");
+    // For its own path, the row is none from the end of the scan on.
+    let has_row = |device: &Device| {
+        let db = device.runtime().state_db();
+        let row = db.sync_index(&file).expect("index");
+        row.or(db.row_that_left_both_sides(&file).expect("index"))
+            .is_some()
+    };
+    let mut ticks = 0;
+    while device.runtime().names_that_left.is_empty() {
+        ticks += 1;
+        assert!(ticks < 60 && has_row(&device), "the scan finds no name");
+        device.tick(1);
+    }
+    assert!(has_row(&device), "the feed can still name it");
+    device.converge();
+    assert!(!has_row(&device) && device.runtime().names_that_left.is_empty());
+
+    std::fs::rename(device.temp.path().join("kept"), &file).expect("the user puts it back");
+    device.converge();
+    let names = ["in/a.txt", "pics/p.txt"];
+    assert_eq!(files_under(&device.watch_root), names);
+    assert_eq!(files_under(&device.cloud.root), names);
+}
+
+/// A download can wait for a removal of its own path that this device reported
+/// a moment ago. New files, which the index has nowhere, come down at once
+/// while the user works on other files.
+#[test]
+fn new_files_of_the_cloud_wait_for_no_change_of_other_files() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("mine/a.txt", b"first")]);
+    device.start();
+    device.converge();
+    for number in 0..100 {
+        device
+            .cloud
+            .create(&format!("theirs-{number}.txt"), b"of another device");
+    }
+    let mut ticks = 0;
+    while files_under(&device.watch_root).len() < 101 {
+        ticks += 1;
+        assert!(ticks < 60, "the files do not come");
+        // One more save, so a change is in its quiet window all the time.
+        let text = format!("save {ticks}");
+        std::fs::write(device.local("mine/a.txt"), text).expect("save");
+        device.tick(250);
+        let state_db = device.runtime().state_db();
+        for intent in state_db.list_queue_intents(200).expect("queue") {
+            if intent.kind == PendingIntentKind::Download {
+                assert_eq!(intent.wait_count, 0, "{:?}", intent.last_error);
+            }
+        }
+    }
+}
+
+/// The index has a cloud file at another place, and this device has it at
+/// neither one. A change of the folder above the new place could be the
+/// removal of the file, so its download waits. A folder that changes all the
+/// time holds the download for three waits only.
+#[test]
+fn a_download_waits_for_a_removal_that_never_comes_three_times_at_most() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("in/a.txt", b"first"), ("pics/x.raw", b"moved")],
+    );
+    device.start();
+    device.converge();
+    std::fs::remove_file(device.local("pics/x.raw")).expect("it leaves");
+    // The watcher misses it, so no deletion takes the row.
+    let now_there = local_tree_state(&device.watch_root);
+    device.running().watched = now_there;
+    device.cloud.rename("pics/x.raw", "in/x.raw");
+    let new = device.local("in/x.raw");
+    let folder = device.local("in");
+    let mut waits = std::collections::BTreeSet::new();
+    let mut ticks = 0;
+    while !new.exists() {
+        ticks += 1;
+        assert!(ticks < 240, "the file does not come: {waits:?}");
+        let at = timestamp_ms(device.now_ms);
+        let recorder = device.running().runtime.recorder.clone().expect("recorder");
+        FsEventRecording::record_event(
+            recorder.as_ref(),
+            FsEventRecord {
+                path: folder.clone(),
+                kind: FsEventKind::Modified,
+                observed_at: at,
+            },
+        );
+        device.tick(250);
+        let state_db = device.runtime().state_db();
+        for intent in state_db.list_queue_intents(16).expect("queue") {
+            if intent.kind == PendingIntentKind::Download && intent.path == new {
+                let reason = intent.last_error.unwrap_or_default();
+                if reason.contains("removed on this device a moment ago") {
+                    waits.insert(intent.wait_count);
+                }
+            }
+        }
+    }
+    assert_eq!(waits.len(), 3, "{waits:?} in {ticks} ticks");
+    device.converge();
+    let names = ["in/a.txt", "in/x.raw"];
+    assert_eq!(files_under(&device.watch_root), names);
+    assert_eq!(files_under(&device.cloud.root), names);
 }

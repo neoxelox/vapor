@@ -231,6 +231,17 @@ impl BoundedEventIntentMaps {
         self.event_map.len()
     }
 
+    /// Whether a change at `path`, or at a folder above it, was reported and
+    /// is not in the queue yet.
+    pub(crate) fn has_a_change_at_or_above(&self, path: &Path) -> bool {
+        path.ancestors().any(|path| {
+            self.event_map.contains_key(path)
+                || self.intent_map.contains_key(path)
+                || self.compacted_subtrees.contains_key(path)
+                || self.deferred_reconciles.contains_key(path)
+        })
+    }
+
     /// The files that have changed for longer than `longer_than` at
     /// `now`, the last time within their quiet window: their writer is
     /// still at work, and they wait for it. A file whose quiet window

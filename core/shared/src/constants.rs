@@ -2184,6 +2184,8 @@ pub mod engine {
     /// and the names that left both sides whose index rows can pair
     /// them. Each is one path in memory. Past this number the walk
     /// works on what it finds at once, file by file.
+    /// Also the most names that left both sides whose rows a profile keeps
+    /// after the scan of one folder, until the changes feed was read.
     pub const RECONCILE_HELD_NAMES: usize = 1_024;
     /// The link capacity the daemon uses under
     /// `VAPOR_THROTTLE_INPUTS=static`, where nothing is measured: the

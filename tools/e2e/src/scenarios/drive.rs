@@ -228,6 +228,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_moved_here_and_renamed_in_the_cloud(ctx)),
         },
         Scenario {
+            id: "S287",
+            name: "drive-removal-after-both-sides-moved-back",
+            proves: "with Google Drive, a file and a folder that this device moved, and that both sides then moved back while Vapor was paused, keep the removals that the user made after that: the file, and one file of the folder, leave the cloud, and neither one comes back to this device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(removal_after_both_sides_moved_back(ctx)),
+        },
+        Scenario {
             id: "S171",
             name: "drive-files-moved-behind-slow-uploads-are-moves",
             proves: "with Google Drive, synced files that this device moves into another folder while large uploads hold every place for an upload, for longer than the nine seconds that a deletion waited before, are moves of the same cloud objects: the deletion of each old name could take a place in the paced lane of small work at once, and it waits while the upload of its size waits; each file keeps its id, nothing is removed from the cloud, and nothing goes to the trash of this device",
@@ -1904,6 +1912,64 @@ fn another_folder_where_the_cloud_moved_one_away(ctx: &mut Ctx) -> Result<(), Fa
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "a file went to the trash of this device"
+    );
+    Ok(())
+}
+fn removal_after_both_sides_moved_back(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    for file in ["in/a.txt", "in/x.txt", "one.txt", "pics/keep.txt"] {
+        write_file(&home.local.join(file), document(file))?;
+    }
+    let cloud_holds = |files: &[&str]| -> Result<bool, Failure> {
+        let listing = cloud.listing()?;
+        Ok(listing.files.keys().map(String::as_str).collect::<Vec<_>>() == files)
+    };
+    ctx.settle(TO_THE_CLOUD)?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the first files in the cloud", || {
+        cloud_holds(&["in/a.txt", "in/x.txt", "one.txt", "pics/keep.txt"])
+    })?;
+
+    for name in ["in", "one.txt"] {
+        fs::rename(home.local.join(name), home.local.join("pics").join(name))?;
+    }
+    wait_for_the_cloud(TO_THE_CLOUD, "the two moves of this device", || {
+        cloud_holds(&[
+            "pics/in/a.txt",
+            "pics/in/x.txt",
+            "pics/keep.txt",
+            "pics/one.txt",
+        ])
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // Vapor is paused, so the moves back of both sides and the removals are
+    // in its hands before it reads any of them.
+    ctx.cli().pause()?;
+    for name in ["in", "one.txt"] {
+        cloud.rename(&format!("pics/{name}"), name)?;
+        fs::rename(home.local.join("pics").join(name), home.local.join(name))?;
+    }
+    fs::remove_file(home.local.join("in/x.txt"))?;
+    fs::remove_file(home.local.join("one.txt"))?;
+    let started = Instant::now();
+    ctx.cli().resume()?;
+
+    let left = ["in/a.txt", "pics/keep.txt"];
+    wait_for_the_cloud(FROM_THE_CLOUD, "both removals in the cloud", || {
+        cloud_holds(&left)
+    })?;
+    measured(ctx, "removals after both sides moved back", started);
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.cli().reconcile()?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ensure!(cloud_holds(&left)?, "a removed file is in the cloud again");
+    ensure!(
+        !home.local.join("in/x.txt").exists() && !home.local.join("one.txt").exists(),
+        "a removed file came back to this device"
+    );
+    ensure!(
+        file_holds(&home.local.join("in/a.txt"), &document("in/a.txt")),
+        "the file next to the removed one does not hold what it held"
     );
     Ok(())
 }
