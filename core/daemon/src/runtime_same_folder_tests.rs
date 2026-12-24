@@ -420,29 +420,19 @@ impl Part {
     }
 }
 
-/// Known gaps of a cloud whose files have no id. A file whose move is owed is
-/// seen with the next scan only. When another device moved each file away, a
-/// download can take a file of a copy along in the moment in which it goes up:
-/// the cloud keeps it at both places until the next scan. Where the folders
-/// have no id either, nothing says that the cloud folder at a path is another
-/// one than before, and a copy at its place counts as the old folder.
+/// Known gaps of a cloud whose files have no id. When another device moved each
+/// file away, a download can take a file of a copy along in the moment in which
+/// it goes up: the cloud keeps it at both places until the next scan. Where the
+/// folders have no id either, nothing says that the cloud folder at a path is
+/// another one than before, and a copy at its place counts as the old folder.
 fn is_a_known_gap(ids: Ids, there: There, here: Here, old_one: OldOne, learns: Learns) -> bool {
-    let is_a_copy = matches!(here, Here::Copy | Here::LargeCopy);
-    let moved_and_nothing_new = here == Here::Nothing && old_one == OldOne::Mine;
     match (ids, there) {
         (Ids::ForEachObject, _) => false,
-        (_, There::AsBefore) => {
-            learns == Learns::ScanWithAFileOwed
-                && matches!(here, Here::New | Here::NewWithAnOldName)
-        }
         (_, There::FilesMovedAway) => {
             here == Here::LargeCopy && old_one == OldOne::NotElsewhere && learns == Learns::Scan
         }
-        (Ids::ForFolders, _) => false,
-        (_, There::RemovedWithANewOne) => is_a_copy && learns != Learns::Feed,
-        (_, There::MovedAwayWithANewOne) => {
-            (moved_and_nothing_new && learns == Learns::ScanWithAFileOwed)
-                || (is_a_copy && learns != Learns::Feed)
+        (Ids::None, There::RemovedWithANewOne | There::MovedAwayWithANewOne) => {
+            matches!(here, Here::Copy | Here::LargeCopy) && learns != Learns::Feed
         }
         _ => false,
     }
@@ -463,7 +453,8 @@ fn only_the_files_tell(there: There, here: Here) -> bool {
     as_the_old_one && crate::root_identity::what_tells_a_folder_inside(probe.path()).is_none()
 }
 
-/// Every state of this device against one of the cloud, in `two-way`.
+/// Every state of this device against one of the cloud, in `two-way`. A named gap
+/// that is none any more is wrong too: the list would hide the next fault there.
 fn all_against(there: There, part: Part) {
     let mut wrong = Vec::new();
     for here in ALL_HERE {
@@ -475,11 +466,14 @@ fn all_against(there: There, part: Part) {
                 {
                     continue;
                 }
-                if is_a_known_gap(IDS.get(), there, here, old_one, learns) {
-                    continue;
+                let found = what_is_wrong(SyncMode::TwoWay, there, here, old_one, learns);
+                if !is_a_known_gap(IDS.get(), there, here, old_one, learns) {
+                    wrong.extend(found);
+                } else if found.is_none() {
+                    wrong.push(format!(
+                        "there {there:?}, here {here:?}, old one {old_one:?}, {learns:?}: no gap any more"
+                    ));
                 }
-                let mode = SyncMode::TwoWay;
-                wrong.extend(what_is_wrong(mode, there, here, old_one, learns));
             }
         }
     }
