@@ -17,7 +17,7 @@
 //! folder asks again.
 //! Design: `docs/architecture/data-flow.md` §Decisions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -428,10 +428,9 @@ fn last_answers(questions: &[DecisionRecord]) -> BTreeMap<&Path, &str> {
         .collect()
 }
 
-/// The cloud holds no folder at `local_path` any more. Withdraws each open
-/// question about it and about the folders that were in it, and returns how
-/// many that were.
-pub fn withdraw_questions_about_a_gone_folder(
+/// Withdraws each open question about `local_path` and about the folders in
+/// it, and returns how many that were.
+pub fn withdraw_questions(
     state_db: &mut DurableStateDb,
     local_path: &Path,
     now: SystemTime,
@@ -439,60 +438,112 @@ pub fn withdraw_questions_about_a_gone_folder(
     let at_it = state_db.open_decision_question(DECISION_KIND, local_path)?;
     let asked_by_now = now + Duration::from_millis(1);
     let under_it = state_db.open_decisions_under(DECISION_KIND, local_path, asked_by_now)?;
-    let gone: Vec<i64> = at_it
+    let open: Vec<i64> = at_it
         .filter(|question| !question.answered)
         .map(|question| question.id)
         .into_iter()
         .chain(under_it.into_iter().map(|(id, _)| id))
         .collect();
-    for id in &gone {
+    for id in &open {
         state_db.withdraw_decision(*id, now)?;
-        crate::logging::info(
-            "Withdrew a question about files that do not sync: their folder left the cloud",
-            &[("decision_id", id.to_string())],
-        );
     }
-    Ok(gone.len())
+    Ok(open.len())
 }
 
-/// When the cloud last kept each folder for files that no listing shows, or
-/// when a removal met a folder that the user keeps with such an answer.
+/// What this run knows about the removals of folders that hold files which
+/// no listing shows.
 ///
 /// A removal asks the cloud about such a folder one time. It leaves alone
-/// what was kept since it was queued: to ask again finds the same files, and
-/// without end when the folder cannot come back here.
+/// what the cloud kept, or what an answer keeps, since it was queued: to ask
+/// again finds the same files, and without end when the folder cannot come
+/// back here.
 ///
-/// In memory only: after a restart, a removal that was in the queue asks one
-/// time more. It holds no folder that no question was about.
+/// The removal by the user took all else. A removal that Vapor queues again
+/// later, for an answer or for a scan, takes only the folders in question
+/// and what leads to them: another folder is one that another device made
+/// since, and so is one of the same name with another id.
+///
+/// In memory only. After a restart, a removal that was in the queue asks one
+/// time more, and counts as one of the user. Each folder here is one that a
+/// question was about, or one above it.
 #[derive(Debug, Default)]
-pub struct KeptFolders(HashMap<PathBuf, SystemTime>);
+pub struct KeptFolders {
+    /// When each folder was kept.
+    kept: HashMap<PathBuf, SystemTime>,
+    /// The removals that Vapor queued again, by the folder that goes.
+    removed_again: HashMap<PathBuf, RemovedAgain>,
+}
+
+/// A removal that Vapor queued again.
+#[derive(Clone, Debug, Default)]
+pub struct RemovedAgain {
+    queued_at: Option<SystemTime>,
+    /// The folders that it is for: the ones in question, and the highest one
+    /// above them that is not here.
+    folders: BTreeSet<PathBuf>,
+}
+
+impl RemovedAgain {
+    /// Whether the user removed the cloud folder that is at `local` with the
+    /// id `id`. The index knows the id of a folder that this device synced,
+    /// where the provider has ids: another device can have made the folder
+    /// again. Else the folder counts that this removal is for, or that leads
+    /// to one of those.
+    pub fn is_of(&self, state_db: &DurableStateDb, local: &Path, id: Option<&str>) -> bool {
+        match (state_db.synced_folder_id(local).ok().flatten(), id) {
+            (Some(known), Some(id)) => known == id,
+            _ => self.folders.iter().any(|folder| folder.starts_with(local)),
+        }
+    }
+}
 
 impl KeptFolders {
     pub fn keep(&mut self, folder: &Path, now: SystemTime) {
-        self.0.insert(folder.to_path_buf(), now);
+        self.kept.insert(folder.to_path_buf(), now);
     }
 
     /// Whether `folder` was kept since the removal that was queued at
-    /// `removal_queued_at`. The mark then takes the time `now`, so it holds
-    /// for the deletions that this removal queues next.
-    pub fn is_kept_since(
-        &mut self,
-        folder: &Path,
-        removal_queued_at: SystemTime,
-        now: SystemTime,
-    ) -> bool {
-        match self.0.get_mut(folder) {
-            Some(kept_at) if *kept_at >= removal_queued_at => {
-                *kept_at = now.max(*kept_at);
+    /// `queued_at`. The mark then takes the time `now`, so it holds for the
+    /// deletions that this removal queues next. A mark later than `now` is
+    /// from before the clock went back, and counts for nothing: the removal
+    /// asks the cloud.
+    pub fn is_kept_since(&mut self, folder: &Path, queued_at: SystemTime, now: SystemTime) -> bool {
+        match self.kept.get_mut(folder) {
+            Some(at) if queued_at <= *at && *at <= now => {
+                *at = now;
                 true
             }
             _ => false,
         }
     }
 
+    /// Vapor queues the removal of `folder` again now, for `folders`. The
+    /// later time counts when the clock went back since the last time: the
+    /// two can be one in the queue, and such a removal takes less.
+    pub fn remove_again(&mut self, folder: &Path, folders: &BTreeSet<PathBuf>, now: SystemTime) {
+        let again = self.removed_again.entry(folder.to_path_buf()).or_default();
+        again.queued_at = again.queued_at.max(Some(now));
+        again.folders.extend(folders.iter().cloned());
+    }
+
+    /// The removal `again` queues the one of `folder` next.
+    pub fn goes_on(&mut self, folder: &Path, again: &RemovedAgain, now: SystemTime) {
+        self.remove_again(folder, &again.folders, now);
+    }
+
+    /// The removal of `folder` that was queued at `queued_at`, when Vapor
+    /// queued it again, and `None` for one of the user.
+    pub fn removed_again(&self, folder: &Path, queued_at: SystemTime) -> Option<RemovedAgain> {
+        self.removed_again
+            .get(folder)
+            .filter(|again| again.queued_at >= Some(queued_at))
+            .cloned()
+    }
+
     /// The cloud does not hold `folder` any more.
     pub fn left(&mut self, folder: &Path) {
-        self.0.remove(folder);
+        self.kept.remove(folder);
+        self.removed_again.remove(folder);
     }
 }
 
@@ -576,6 +627,26 @@ mod tests {
         assert_eq!(read_folder, folder);
         assert_eq!(read_objects, objects);
         assert!(from_evidence(&serde_json::json!({"folder": "Plans"})).is_none());
+    }
+
+    #[test]
+    fn a_mark_from_before_the_clock_went_back_makes_no_removal_take_more() {
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let folder = Path::new("/home/ana/Plans");
+        let mut folders = KeptFolders::default();
+        folders.keep(folder, at(5_000));
+        let of = BTreeSet::from([folder.join("f0")]);
+        folders.remove_again(folder, &of, at(5_000));
+        folders.remove_again(folder, &of, at(100));
+        assert!(!folders.is_kept_since(folder, at(100), at(101)));
+        assert!(folders.removed_again(folder, at(5_000)).is_some());
+
+        // A mark goes on with its removal: it holds for what that one queues
+        // at 5 002, and not for a removal after it.
+        assert!(folders.is_kept_since(folder, at(5_000), at(5_002)));
+        assert!(folders.is_kept_since(folder, at(5_002), at(5_003)));
+        assert!(!folders.is_kept_since(folder, at(5_004), at(5_005)));
+        assert!(folders.removed_again(folder, at(5_001)).is_none());
     }
 
     #[test]

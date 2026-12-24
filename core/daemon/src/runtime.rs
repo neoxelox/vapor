@@ -9238,16 +9238,23 @@ impl DaemonRuntime {
     /// Queues the removal from the cloud of `folders`, which the user removed
     /// here before, in this order: the cloud kept one of them, or a folder in
     /// it, for files that no listing shows. What the user keeps in them with an
-    /// answer stays, and nothing asks about it again.
+    /// answer stays, and nothing asks about it again. A folder that another
+    /// device made in them since stays too.
     fn remove_from_the_cloud_again(
         &mut self,
         folders: Vec<PathBuf>,
         source: crate::safeguards::IntentSource,
         now: SystemTime,
     ) -> Result<(), crate::state_db::StateDbError> {
+        let all = folders.iter().cloned().collect();
         for folder in &folders {
             for kept in crate::cloud_only_files::kept_by_an_answer(&self.state_db, folder)? {
                 self.kept_folders.keep(&kept, now);
+            }
+            // The removal by the user that still waits takes all that it finds.
+            let queued = self.state_db.queued_kinds_at(folder)?;
+            if !queued.contains(&PendingIntentKind::Delete) {
+                self.kept_folders.remove_again(folder, &all, now);
             }
         }
         let removals: Vec<_> = folders
@@ -9832,7 +9839,7 @@ impl DaemonRuntime {
             }
         }
         let asking = Asking::about_a_clash(path, local_is_dir, shown);
-        self.ask_about_a_type_mismatch(path, open, &asking, at_once, now)
+        self.ask_about_a_type_mismatch(path, open, &asking, !shown.is_empty(), at_once, now)
     }
 
     /// Asks about the link, or the special file, here at `path`, which
@@ -9855,18 +9862,20 @@ impl DaemonRuntime {
         {
             return Ok(());
         }
-        self.ask_about_a_type_mismatch(path, open, &asking, at_once, now)
+        self.ask_about_a_type_mismatch(path, open, &asking, false, at_once, now)
     }
 
     /// Opens a `type-mismatch` question at `path`, in the place of
     /// `open` when there is one. An answer that is still to act
-    /// decides, and nothing replaces it. `at_once`: see
+    /// decides, and nothing replaces it. `shows_a_file`: the question names
+    /// a cloud file that this device did not compare. `at_once`: see
     /// [`Self::open_type_mismatch_decision`].
     fn ask_about_a_type_mismatch(
         &mut self,
         path: &Path,
         open: Option<crate::state_db::QuestionAtPath>,
         asking: &crate::type_mismatch::Asking,
+        shows_a_file: bool,
         at_once: bool,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
@@ -9903,10 +9912,16 @@ impl DaemonRuntime {
         // decides whether the cloud folder stays at all. With a folder here,
         // what the cloud has at the name is a file, and it decides nothing.
         let here = std::fs::symlink_metadata(path).ok();
+        let mut goes_first = false;
         if !here.as_ref().is_some_and(std::fs::Metadata::is_dir) {
             use crate::cloud_only_files::{Standing, standing};
             match standing(&self.state_db, path)? {
                 Standing::Answered => return Ok(()),
+                // The cloud folder stays for that file, whatever the user says
+                // about the files that do not sync. So the question about the
+                // file here takes the place of the others. A removal that
+                // comes to those files asks about them again.
+                Standing::Asked(_) if shows_a_file => goes_first = true,
                 Standing::Asked(folders) => {
                     // Somebody can have removed those files in the cloud, and
                     // only a removal of their folder finds that out. The
@@ -9932,6 +9947,7 @@ impl DaemonRuntime {
             }
         }
         if !at_once
+            && !goes_first
             && self
                 .state_db
                 .decision_applied_since(DECISION_KIND, path, landing_since)?
@@ -9940,9 +9956,15 @@ impl DaemonRuntime {
             // again would be noise.
             return Ok(());
         }
-        let id = self
-            .state_db
-            .in_one_write(|db| asking.open(db, path, now))?;
+        let (id, withdrawn) = self.state_db.in_one_write(|db| {
+            let withdrawn = if goes_first {
+                crate::cloud_only_files::withdraw_questions(db, path, now)?
+            } else {
+                0
+            };
+            Ok((asking.open(db, path, now)?, withdrawn))
+        })?;
+        self.decision_changes += withdrawn as u64;
         logging::warning(
             "Reconcile found a file/directory type mismatch; asking which side wins",
             &[

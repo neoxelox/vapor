@@ -669,7 +669,9 @@ The review of those notes gave these (coordinator, 2026-12-07):
   through the compared removal of a folder, and the file goes up in
   its place; a folder that holds anything then stays, and the walk
   asks. After `keep`, a walk of the path at once asks the
-  `type-mismatch` question.
+  `type-mismatch` question. The part "the walk asks no
+  `type-mismatch` question" is replaced by the note of 2026-12-24,
+  below.
 - The grace before a second `type-mismatch` question clamps its time
   to the epoch: on Unix a time before the epoch is valid, and the
   state database refuses it.
@@ -683,6 +685,20 @@ The review of those notes gave these (coordinator, 2026-12-07):
   the summaries of this kind agree with the count: one item, it
   stays; many, they stay. The test of a file on the way runs on every
   OS, and only its part with a link is for Unix.
+- There is still one question at a time for a file here that has the
+  name of the folder, or of a folder above it. When the cloud folder
+  holds a file that this device never compared, the `type-mismatch`
+  question takes the place of the open question about the files that do
+  not sync (coordinator, 2026-12-24). The cloud folder stays for that
+  file whatever the user says about the others. With `keep-both` and
+  `prefer-cloud` the others need no question. With `prefer-local` the
+  removal comes to them and asks before it removes them. This replaces
+  the part about the walk in the note on a swap, above.
+- A removal asks the cloud one time about each folder with such files,
+  and leaves alone what the cloud kept since the removal was queued. A
+  removal that Vapor queues again, for an answer or for a scan, takes
+  only the folders in question, the folders above them, and what this
+  device synced (coordinator, 2026-12-24).
 
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the

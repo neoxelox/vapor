@@ -1107,8 +1107,20 @@ Doc. The cloud keeps it, the user is asked, and the folder comes back on
 this device. A removal asks the cloud one time about each such folder. The
 next rounds leave alone what the cloud kept since the removal was queued,
 also when the folder cannot come back: a file here took the name of the
-removed folder, or the volume refuses to make it. That record is in memory
-only (`KeptFolders`), so a restart in the middle costs one more look.
+removed folder, or the volume refuses to make it.
+
+Vapor can queue such a removal again later: for a `remove` answer, and for a
+scan that finds the question still open. The user removed nothing since. So
+that removal takes only the folders in question, the folders above them, and
+what this device synced: a file with an index row, a folder that held one,
+and a folder whose id the index holds, where the provider has ids. An empty
+folder that another device made since stays, and so does a folder with
+hidden files. So does an empty folder that another device made again under
+the name of one that this removal is for, when its id is another one. A
+cloud folder on a disk has no ids, so there it goes. This record and the one above are in memory only
+(`KeptFolders`). After a restart in the middle, the removal asks the cloud
+one time more, can ask the user again about a folder that they keep, and
+counts as a removal by the user.
 
 Two limits. Many folders that no rule hides, each with only hidden files,
 are all opened in each round, and a removal has two rounds at least: 10 000
@@ -2980,15 +2992,23 @@ say which reading is right. The rules:
   another one that the user keeps.
   While the question is
   open, or its answer is not applied yet, no `type-mismatch` question
-  opens about a file or a link at that path or at a folder above it. After
+  opens about a file or a link at that path or at a folder above it, and a
+  save of the file walks nothing. After
   `remove`, that holds
   until the deletions that the answer queued have ended. An earlier `remove`
   answer at a path also holds the question while a later deletion
-  waits there. The files can leave the cloud with no answer, which no
+  waits there. One case turns the order around: the cloud folder holds a
+  file that this device never compared. The folder then stays whatever the
+  answer is, so the `type-mismatch` question takes the place of this one,
+  which is withdrawn. After `prefer-local`, the removal comes to the files
+  that do not sync, and the user is asked about them again. The files can
+  leave the cloud with no answer, which no
   changes feed says. So a scan that finds a file here held by an open
   question removes the folder again: with nothing left in it the folder
   goes, its question is withdrawn, and the file goes up. The file waits
-  for that until the next scan, which `vapor reconcile` starts at once. A
+  for that until the next scan, which `vapor reconcile` starts at once.
+  With a link here no scan can find that out, and the question about the
+  link waits for the answer. A
   scan that finds no folder at the name in the cloud withdraws the question
   too. Such an
   object can be a folder (a name that cannot be a sync path): the

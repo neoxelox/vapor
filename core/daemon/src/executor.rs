@@ -1000,6 +1000,9 @@ enum PlanOutcome {
     /// Nothing is removed and nothing comes down: the intent completes,
     /// and the user is asked about the two one time.
     LinkInTheWay(crate::type_mismatch::LinkMet),
+    /// The folder that Vapor would remove from the cloud again is gone, and
+    /// another device made one of its name. That one stays.
+    AnotherFolder(TransferPlan),
     /// The cloud has neither the object nor a folder above it that the
     /// index knows. The object can be under another name of the folder,
     /// so nothing is taken for removed until the feed names the folder.
@@ -2348,6 +2351,7 @@ impl StagedExecutor {
             PlanOutcome::Unsyncable(_)
             | PlanOutcome::FileAgainstFolder(_)
             | PlanOutcome::LinkInTheWay(_)
+            | PlanOutcome::AnotherFolder(_)
                 if local_root_is_in_doubt(env, state_db) =>
             {
                 self.hold_for_local_root(state_db, &intent, now, report)?;
@@ -2355,6 +2359,20 @@ impl StagedExecutor {
             }
             PlanOutcome::Unsyncable(name) => {
                 report.unsyncable_names.push(name);
+                self.complete(state_db, &intent, report)?;
+                Ok(None)
+            }
+            PlanOutcome::AnotherFolder(plan) => {
+                the_cloud_folder_is_gone(state_db, env, &plan.local_path, now, report)?;
+                if let Some(name) = file_with_the_name_of_a_folder(env, &plan.local_path) {
+                    report
+                        .files_against_folders
+                        .push(crate::type_mismatch::Met {
+                            name,
+                            shown: Vec::new(),
+                            kept_by_a_deletion: true,
+                        });
+                }
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -8322,9 +8340,22 @@ fn continue_plan_directory_delete(
             reason: "what is hidden changed while the folder was listed",
         };
     }
+    let again = env
+        .kept_folders
+        .removed_again(&plan.local_path, intent.enqueued_at);
     if subtree.is_empty() && !holds_hidden {
         if local_folder_present {
             return PlanOutcome::Noop("the folder is on this device again; nothing to delete");
+        }
+        let id = plan
+            .delete_only
+            .as_ref()
+            .and_then(|seen| seen.id.as_deref());
+        if again
+            .as_ref()
+            .is_some_and(|again| !again.is_of(state_db, &plan.local_path, id))
+        {
+            return PlanOutcome::AnotherFolder(plan);
         }
         // Nothing underneath: the provider removes the empty directory.
         return PlanOutcome::RemoteDelete(plan);
@@ -8402,6 +8433,7 @@ fn continue_plan_directory_delete(
         waiting_downloads.into_iter().collect();
     let mut holds_one_that_stays = std::collections::HashSet::new();
     let mut folders_here = std::collections::HashMap::new();
+    let mut held_a_synced_file = std::collections::HashSet::new();
     for entry in entries {
         let Some(local) = path_here_under(&plan.local_path, &plan.remote_path, &entry.path) else {
             continue;
@@ -8443,12 +8475,19 @@ fn continue_plan_directory_delete(
                     };
                 }
             };
-        // The cloud kept this one for files that no listing shows.
+        // The cloud kept this one for files that no listing shows, or another
+        // device made it since the user removed the folder.
+        let came_later = again.as_ref().is_some_and(|again| {
+            is_folder
+                && !held_a_synced_file.contains(&local)
+                && !again.is_of(state_db, &local, entry.id.as_deref())
+        });
         let stays = stays
             || (is_folder
-                && env
-                    .kept_folders
-                    .is_kept_since(&local, intent.enqueued_at, now));
+                && (came_later
+                    || env
+                        .kept_folders
+                        .is_kept_since(&local, intent.enqueued_at, now)));
         if stays {
             holds_one_that_stays.extend(
                 local
@@ -8465,6 +8504,13 @@ fn continue_plan_directory_delete(
         {
             kept += 1;
             continue;
+        }
+        if let Some(again) = &again {
+            if is_folder {
+                env.kept_folders.goes_on(&local, again, now);
+            } else if matches!(state_db.sync_index(&local), Ok(Some(_))) {
+                held_a_synced_file.extend(local.ancestors().skip(1).map(Path::to_path_buf));
+            }
         }
         batch.push((local, PendingIntentKind::Delete, now));
     }
@@ -8506,6 +8552,9 @@ fn continue_plan_directory_delete(
         );
     }
     if !local_folder_present {
+        if let Some(again) = &again {
+            env.kept_folders.goes_on(&plan.local_path, again, now);
+        }
         batch.push((plan.local_path.clone(), PendingIntentKind::Delete, now));
     }
     // The children of a deletion the user answered a decision with
@@ -8989,7 +9038,8 @@ fn upload_met_a_folder(
 /// both sides made the name. Asking for the walk now, in place of a
 /// retry that fails for good, is what makes the answer come in seconds
 /// and not at the next daily scan. While the user is asked about the
-/// name, the answer decides, and a save on either side walks nothing.
+/// name, or about files that do not sync in the cloud folder of the name of
+/// a file here, the answer decides, and a save on either side walks nothing.
 fn compare_folder_of_a_type_clash(
     state_db: &mut DurableStateDb,
     local_path: &Path,
@@ -9008,6 +9058,23 @@ fn compare_folder_of_a_type_clash(
                 failure: RetryFailureKind::Transient,
                 message: format!("cannot read the open questions: {error}"),
             };
+        }
+    }
+    if fs::symlink_metadata(local_path).is_ok_and(|metadata| metadata.is_file()) {
+        use crate::cloud_only_files::{Standing, standing};
+        match standing(state_db, local_path) {
+            Ok(Standing::Over { .. }) => {}
+            Ok(Standing::Answered | Standing::Asked(_)) => {
+                return PlanOutcome::Noop(
+                    "the user is asked about files that do not sync in the cloud folder of this name; the answer or the next scan decides",
+                );
+            }
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the open questions: {error}"),
+                };
+            }
         }
     }
     let folder = local_path.parent().unwrap_or(local_path).to_path_buf();
@@ -11953,8 +12020,17 @@ fn the_cloud_folder_is_gone(
     report: &mut StagedExecutorReport,
 ) -> Result<(), StateDbError> {
     env.kept_folders.left(local_path);
-    report.questions_withdrawn +=
-        crate::cloud_only_files::withdraw_questions_about_a_gone_folder(state_db, local_path, now)?;
+    let withdrawn = crate::cloud_only_files::withdraw_questions(state_db, local_path, now)?;
+    if withdrawn > 0 {
+        report.questions_withdrawn += withdrawn;
+        crate::logging::info(
+            "Withdrew a question about files that do not sync: their folder left the cloud",
+            &[
+                ("path", local_path.display().to_string()),
+                ("questions", withdrawn.to_string()),
+            ],
+        );
+    }
     Ok(())
 }
 
