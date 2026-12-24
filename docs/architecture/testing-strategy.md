@@ -76,6 +76,13 @@ Target modules with heavy coverage expected in `core/daemon`:
   moves in seven ways, at once or some seconds later. The cloud gets what
   is here then, on a volume with numbers and on one with none. Tier 1 runs
   a part, and the release gate runs every case (`scripts/perf.sh`).
+- `runtime_change_time_tests.rs`: a program writes into a file and gives
+  it its old size and date. Its folder got another name before, or took the
+  one of another folder, and right after the write a folder above moves,
+  another folder takes the path, or it leaves and comes back. The watcher
+  reports the write, nobody does, or Vapor is stopped. The write goes up in
+  each case. A file that the user only opened is read one time, and it goes
+  when another device removes it.
 - `runtime_file_number_tests.rs`: another file with the size and the
   time of the synced one is an edit in each mode, a thousand equal
   copies ask the cloud nothing, a restore and a first number read no

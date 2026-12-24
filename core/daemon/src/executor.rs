@@ -1123,10 +1123,11 @@ enum PlanOutcome {
     /// Planning needs remote information; dispatch the probe and resume
     /// with the matching [`PendingPlan`] when it completes.
     Probe {
-        /// Boxed: a request carries the index rows of the local files
-        /// its worker reads, and this is the largest outcome by far.
+        /// Boxed, as the plan is: a request carries the index rows of the
+        /// local files its worker reads, and this is the largest outcome by
+        /// far.
         request: Box<crate::provider_jobs::ProbeRequest>,
-        pending: PendingPlan,
+        pending: Box<PendingPlan>,
     },
     Fail {
         failure: RetryFailureKind,
@@ -2188,7 +2189,7 @@ impl StagedExecutor {
                     }
                     let probe = ProbeToSend {
                         request,
-                        pending,
+                        pending: *pending,
                         asked_at: now,
                     };
                     let stage = self.send_probe(app, env, intent.id, permit, probe);
@@ -2764,26 +2765,29 @@ impl StagedExecutor {
                 // still hold, or an upload of this device it may hold.
                 // The permit stays held across it; the check stage
                 // itself never asks again.
-                if let PlanOutcome::Probe {
-                    request,
-                    pending:
-                        pending @ (PendingPlan::DownloadMoveCheck { .. }
-                        | PendingPlan::DownloadUnchangedCheck { .. }
-                        | PendingPlan::DownloadOwnWriteCheck { .. }),
-                } = plan_outcome
-                {
-                    let probe = ProbeToSend {
-                        request,
-                        pending,
-                        asked_at,
-                    };
-                    let stage = self.send_probe(app, env, intent.id, permit, probe);
-                    return Ok(Some(ActiveExecution {
-                        intent,
-                        stage,
-                        stage_started_inst: now_inst,
-                    }));
-                }
+                let plan_outcome = match plan_outcome {
+                    PlanOutcome::Probe { request, pending }
+                        if matches!(
+                            *pending,
+                            PendingPlan::DownloadMoveCheck { .. }
+                                | PendingPlan::DownloadUnchangedCheck { .. }
+                                | PendingPlan::DownloadOwnWriteCheck { .. }
+                        ) =>
+                    {
+                        let probe = ProbeToSend {
+                            request,
+                            pending: *pending,
+                            asked_at,
+                        };
+                        let stage = self.send_probe(app, env, intent.id, permit, probe);
+                        return Ok(Some(ActiveExecution {
+                            intent,
+                            stage,
+                            stage_started_inst: now_inst,
+                        }));
+                    }
+                    other => other,
+                };
                 app.release_work(permit);
                 self.apply_plan_outcome(
                     app,
@@ -4295,7 +4299,9 @@ impl StagedExecutor {
                                 &plan,
                                 &outcome.content_hash,
                                 outcome.bytes_total,
-                                landed.version,
+                                landed.version.map(|version| {
+                                    version.as_left_at(&plan.local_path, outcome.bytes_total)
+                                }),
                                 outcome.remote_modified_at,
                                 now,
                             );
@@ -8252,7 +8258,7 @@ fn plan_intent(
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                 }),
-                pending: PendingPlan::Download { plan },
+                pending: Box::new(PendingPlan::Download { plan }),
             }
         }
         PendingIntentKind::ApplyRemoteDelete => {
@@ -8353,7 +8359,7 @@ fn plan_intent(
                         cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                         folder_if_absent: None,
                     }),
-                    pending: PendingPlan::ApplyRemoteDelete,
+                    pending: Box::new(PendingPlan::ApplyRemoteDelete),
                 };
             }
             // A mirror removes whatever the cloud removed, but only on
@@ -8377,7 +8383,7 @@ fn plan_intent(
                     cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                     folder_if_absent: None,
                 }),
-                pending: PendingPlan::MirrorRemoteDelete,
+                pending: Box::new(PendingPlan::MirrorRemoteDelete),
             }
         }
         PendingIntentKind::ReconcileSubtree => PlanOutcome::Fail {
@@ -8544,11 +8550,11 @@ fn plan_delete(
             cloud_root_identity_of: None,
             folder_if_absent: None,
         }),
-        pending: PendingPlan::Delete {
+        pending: Box::new(PendingPlan::Delete {
             plan,
             index,
             queued_below,
-        },
+        }),
     }
 }
 
@@ -9601,7 +9607,7 @@ fn settle_a_comparison(
         return state_db.set_sync_index_local_version(&plan.local_path, version);
     }
     crate::logging::info(
-        "Another file with the size and the time of the synced one is here; it is compared as an edit",
+        "A file has the size and the time of the synced one and other content; it is compared as an edit",
         &[("path", plan.local_path.display().to_string())],
     );
     let kind = if sync_mode.allows_local_to_remote() {
@@ -9619,10 +9625,11 @@ fn settle_a_comparison(
     })
 }
 
-/// Plans the comparison of a file that took the place of a synced one, with
-/// its size and its time. A scan found it, and the cloud holds what the row
-/// says. Only the file here is read, and the cloud is asked nothing. A file
-/// that changed since the scan has an event of its own.
+/// Plans the comparison of a file that has the size and the time of the synced
+/// one, and that is another one or was changed since. A scan found it, or it took
+/// a new name that came from the cloud. The cloud holds what the row says. Only the
+/// file here is read, and the cloud is asked nothing. A file that changed since
+/// then has an event of its own.
 fn plan_compare(
     env: &ExecutionEnv<'_>,
     state_db: &DurableStateDb,
@@ -9631,7 +9638,7 @@ fn plan_compare(
     remote_path: RemotePath,
     op_id: String,
 ) -> PlanOutcome {
-    const NOTHING_TO_COMPARE: &str = "the file is not the one that the scan found";
+    const NOTHING_TO_COMPARE: &str = "the file is no longer the one to compare";
     if let Some(outcome) = env
         .local_root
         .and_then(|root| nothing_behind_a_link(root, &intent.path))
@@ -9654,7 +9661,7 @@ fn plan_compare(
         .ok()
         .filter(fs::Metadata::is_file)
         .zip(row)
-        .filter(|(file, row)| row.is_only_another_file(file.len(), LocalVersion::of(file)));
+        .filter(|(file, row)| row.only_the_content_tells(file.len(), LocalVersion::of(file)));
     match found {
         Some((_, row)) => PlanOutcome::Upload(TransferPlan {
             compares_with: Some(row.content_hash),
@@ -9727,7 +9734,10 @@ fn plan_upload(
     } else {
         PendingPlan::Upload { plan, index }
     };
-    PlanOutcome::Probe { request, pending }
+    PlanOutcome::Probe {
+        request,
+        pending: Box::new(pending),
+    }
 }
 
 /// Continuation of [`plan_upload`] for a `push-only` mirror. The upload
@@ -10545,7 +10555,7 @@ fn wait_for_the_file_above(
                             cloud_root_identity_of: None,
                             folder_if_absent: None,
                         }),
-                        pending: PendingPlan::UnderAFile { file },
+                        pending: Box::new(PendingPlan::UnderAFile { file }),
                     },
                     Err(error) => read_failed(error),
                 };
@@ -10842,7 +10852,7 @@ fn continue_plan_download(
                         cloud_root_identity_of: None,
                         folder_if_absent: None,
                     }),
-                    pending: PendingPlan::DownloadOwnWriteCheck { plan, index },
+                    pending: Box::new(PendingPlan::DownloadOwnWriteCheck { plan, index }),
                 };
             }
         }
@@ -10878,7 +10888,7 @@ fn continue_plan_download(
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                 }),
-                pending: PendingPlan::DownloadUnchangedCheck { plan, index },
+                pending: Box::new(PendingPlan::DownloadUnchangedCheck { plan, index }),
             },
         };
     }
@@ -10919,7 +10929,7 @@ fn continue_plan_download(
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
             }),
-            pending: PendingPlan::DownloadMoveCheck { plan, candidate },
+            pending: Box::new(PendingPlan::DownloadMoveCheck { plan, candidate }),
         };
     }
     PlanOutcome::Download(plan)
@@ -11338,7 +11348,8 @@ fn local_move_candidate(
                     || filter.unknown_rules_above(&entry.path).is_some()
             })
             && fs::symlink_metadata(&entry.path).is_ok_and(|metadata| {
-                metadata.is_file() && entry.is_the_file(&metadata)
+                let version = LocalVersion::of(&metadata);
+                metadata.is_file() && entry.is_the_same_file(metadata.len(), version)
             })
             // A copy in another folder than the synced one stays there.
             && !state_db
@@ -11480,17 +11491,20 @@ fn apply_local_move(
         Ok(false) => state_db.sync_index(&source.path).ok().flatten(),
         Ok(true) | Err(_) => None,
     };
-    let untouched = fs::symlink_metadata(&source.path).ok().filter(|metadata| {
-        metadata.is_file() && row_now.is_some_and(|row| row.is_the_file(metadata))
-    });
+    let untouched = fs::symlink_metadata(&source.path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .zip(row_now)
+        .filter(|(file, row)| row.is_the_same_file(file.len(), LocalVersion::of(file)));
     #[cfg(test)]
     hooks::run(&hooks::BEFORE_A_LOCAL_MOVE);
     // The time of the file that was compared. A program can save the file
     // before the rename or right after it: the file then differs from
     // what is recorded below, and goes up as an edit.
-    let Some(local) = untouched.map(|metadata| LocalVersion::of(&metadata)) else {
+    let Some((file, row)) = untouched else {
         return PlanOutcome::Download(plan);
     };
+    let local = LocalVersion::of(&file);
     if fs_ops::noclobber_rename_on_this_device(&source.path, &plan.local_path).is_err() {
         return PlanOutcome::Download(plan);
     }
@@ -11514,6 +11528,16 @@ fn apply_local_move(
     );
     env.local_echoes
         .note_as_left(&path_key(&plan.local_path), &plan.local_path);
+    // Something touched the file before, and nobody compared it: its row keeps
+    // the time that it has, and a comparison follows.
+    let is_as_synced = row.is_the_file(&file);
+    let local = local.map(|local| match is_as_synced {
+        true => local.as_left_at(&plan.local_path, source.size_bytes),
+        false => LocalVersion {
+            changed_at: row.local_changed_at,
+            ..local
+        },
+    });
     write_sync_index_entry(
         state_db,
         &plan,
@@ -11524,6 +11548,21 @@ fn apply_local_move(
         plan.remote_op_id.as_deref().unwrap_or(""),
         now,
     );
+    if !is_as_synced
+        && let Err(error) = state_db.enqueue_intents_coalesced(
+            &[(
+                plan.local_path.clone(),
+                PendingIntentKind::CompareContent,
+                now,
+            )],
+            crate::safeguards::IntentSource::Fresh,
+        )
+    {
+        crate::logging::warning(
+            "Could not ask for a look at a file that got another name; the next scan compares it",
+            &[("error", error.to_string())],
+        );
+    }
     forget_deleted_path(state_db, &source.path);
     // The candidate can be another object with the same content: the
     // row takes the id of the object at its name.
@@ -14879,9 +14918,9 @@ enum Displaced {
 /// the content decides, and a touched file that holds the payload or
 /// the last sync reverts nothing. The tick thread reads no file: the
 /// content is the hash that the download worker read, for the file
-/// that still has the size and the time that the worker saw. A file
-/// with no such hash (another size, larger than one hash step, written
-/// after the read) counts: nobody compared its bytes.
+/// that is still as the worker saw it. A file with no such hash
+/// (another size, a large one that was edited, written after the read)
+/// counts: nobody compared its bytes.
 fn what_a_mirror_replaces(
     index: Option<&crate::state_db::SyncIndexEntry>,
     local_path: &Path,
@@ -14977,6 +15016,9 @@ const LANDING_TRIES: usize = 3;
 struct SetAside {
     /// The name that it has for that time.
     path: PathBuf,
+    /// The version that it had right before its rename, which moves the time of
+    /// its last change.
+    was: Option<LocalVersion>,
     /// The file as it was right after its rename. An edit that came
     /// before the rename shows in it.
     seen: Option<FileAside>,
@@ -15071,11 +15113,16 @@ fn apply_downloaded_payload_keep_both(
     if landed.is_err() && !name_is_taken {
         // Give the last file its name back, so a failed apply changes
         // nothing. When a program took the name, both files stay.
-        if let Some(file) = set_aside.pop()
-            && fs_ops::noclobber_rename_on_this_device(&file.path, &plan.local_path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
-        {
-            set_aside.push(file);
+        if let Some(file) = set_aside.pop() {
+            let nobody_wrote = file.seen.as_ref().is_some_and(FileAside::is_as_it_was);
+            match fs_ops::noclobber_rename_on_this_device(&file.path, &plan.local_path) {
+                Ok(()) if nobody_wrote => note_that_it_is_back(state_db, plan, &file)?,
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    set_aside.push(file);
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -15116,9 +15163,12 @@ fn apply_downloaded_payload_keep_both(
 fn set_the_local_file_aside(plan: &TransferPlan, tries: usize) -> Result<Option<SetAside>, String> {
     // A directory or a special node at the path: the rename of the
     // payload says so. Nothing to preserve.
-    if !fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| metadata.is_file()) {
+    let Some(metadata) = fs::symlink_metadata(&plan.local_path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+    else {
         return Ok(None);
-    }
+    };
     let path = crate::conflict::aside_path(
         &plan.local_path,
         &if tries == 1 {
@@ -15129,6 +15179,7 @@ fn set_the_local_file_aside(plan: &TransferPlan, tries: usize) -> Result<Option<
     );
     match fs::rename(&plan.local_path, &path) {
         Ok(()) => Ok(Some(SetAside {
+            was: LocalVersion::of(&metadata),
             seen: FileAside::at(&path, &plan.local_path, constants::trash::REASON_REPLACED)
                 .ok()
                 .flatten(),
@@ -15137,6 +15188,23 @@ fn set_the_local_file_aside(plan: &TransferPlan, tries: usize) -> Result<Option<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot set aside local file before apply: {error}")),
     }
+}
+
+/// The two renames moved the time of the last change of the file, and its row
+/// takes that along. Each try of the download would cost a read of it.
+fn note_that_it_is_back(
+    state_db: &mut DurableStateDb,
+    plan: &TransferPlan,
+    file: &SetAside,
+) -> Result<(), String> {
+    let size_bytes = file.seen.as_ref().map(|seen| seen.size_and_time().0);
+    let Some((was, size_bytes)) = file.was.zip(size_bytes) else {
+        return Ok(());
+    };
+    let is = was.as_left_at(&plan.local_path, size_bytes);
+    state_db
+        .note_the_rename_of(&plan.local_path, was, is)
+        .map_err(|error| format!("cannot write the sync index: {error}"))
 }
 
 /// Whether the file at `path` can hold the bytes that synced last.
@@ -15164,15 +15232,16 @@ impl JudgeOfTheSetAside<'_> {
     /// touched since the last sync, or when their content is the
     /// incoming payload or the indexed content. The tick thread reads no
     /// file: the content is the hash the download worker read, and it
-    /// counts only for the file that has the size, the time, and the number
-    /// the worker saw. With no such hash (a large file, a file written after the
-    /// worker read it) the file counts as diverged.
+    /// counts only for the file that has the size, the times, and the number
+    /// the worker saw. With no such hash (a large file that was edited, a file
+    /// written after the worker read it) the file counts as diverged.
     fn needs_no_copy(&self, file: &SetAside) -> Option<Displaced> {
         let (size_bytes, modified_at) = file.seen.as_ref()?.size_and_time();
-        let version = fs::symlink_metadata(file.seen.as_ref()?.aside())
+        let moved = fs::symlink_metadata(file.seen.as_ref()?.aside())
             .ok()
             .and_then(|metadata| LocalVersion::of(&metadata))
             .filter(|version| Some(version.modified_at) == modified_at);
+        let version = file.was.and_then(|was| was.before_the_move_to(moved));
         let hash = self
             .displaced_hash
             .and_then(|hash| hash.of_file_with(size_bytes, version));
@@ -23027,6 +23096,7 @@ mod tests {
             size_bytes: 7,
             local_modified_at: None,
             local_number: None,
+            local_changed_at: None,
             remote_modified_at: Some(at),
             last_op_id: String::new(),
             updated_at: at,
@@ -32610,6 +32680,7 @@ mod tests {
                 .and_then(|metadata| metadata.modified())
                 .ok(),
             local_number: None,
+            local_changed_at: None,
             remote_modified_at: None,
             last_op_id: "op-past".to_string(),
             updated_at: timestamp_ms(0),
@@ -38596,6 +38667,75 @@ mod tests {
         assert!(nothing_waits_aside(&root));
     }
 
+    /// The file goes aside and gets its name back, which moves the time of its
+    /// last change two times. Its row takes that along, or each try of the
+    /// download would cost a read of the file. A row that said another time before
+    /// keeps it: something touched the file, and nobody compared it yet. So does the
+    /// row of a file that a program wrote into while it was aside.
+    #[test]
+    fn a_landing_that_fails_leaves_the_file_as_its_row_says() {
+        for (touched_before, written_aside) in [(false, false), (true, false), (false, true)] {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            if !fs_ops::volume_keeps_change_times(&root) || cfg!(windows) {
+                return;
+            }
+            fixture.state_db.keep_the_numbers_of_files(true);
+            fixture.state_db.keep_the_change_times_of_files(true);
+            std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+            let local = root.join("doc.txt");
+            seed_synced_file(&mut fixture, &local, b"synced");
+            let look = || {
+                let metadata = std::fs::metadata(&local).expect("the file");
+                LocalVersion::of(&metadata).expect("a version")
+            };
+            let mut synced = look();
+            crate::test_files::wait_for_another_change_time(&root, synced.changed_at);
+            if touched_before {
+                let changed_at = synced.changed_at.expect("a time");
+                synced.changed_at = Some(changed_at - Duration::from_secs(5));
+            }
+            (fixture.state_db)
+                .set_sync_index_local_version(&local, synced)
+                .expect("the row");
+            let folder = root.clone();
+            hooks::set(
+                &hooks::BEFORE_THE_LANDING,
+                one_time(move || {
+                    for name in names_in(&folder) {
+                        let file = folder.join(&name);
+                        if crate::conflict::set_aside_original_name(&name).is_some() {
+                            if written_aside {
+                                let before = std::fs::metadata(&file).expect("the file aside");
+                                let date = before.modified();
+                                let changed_at = fs_ops::change_time(&before);
+                                crate::test_files::wait_for_another_change_time(
+                                    &folder, changed_at,
+                                );
+                                std::fs::write(&file, b"edited").expect("a write");
+                                crate::test_files::set_modified(&file, date.expect("a date"))
+                                    .expect("the old date");
+                            }
+                        } else if vapor_providers::filesystem::is_internal_file_name(&name) {
+                            std::fs::remove_file(file).expect("the payload goes");
+                        }
+                    }
+                }),
+            );
+
+            let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+            assert_eq!((report.completed, report.retried), (0, 1));
+            let body: &[u8] = if written_aside { b"edited" } else { b"synced" };
+            assert_eq!(std::fs::read(&local).expect("the file"), body);
+            assert_ne!(look().changed_at, synced.changed_at, "the renames moved it");
+            let row = fixture.state_db.sync_index(&local).expect("read");
+            let row = row.expect("the row");
+            let is_as_synced = row.is_the_file(&std::fs::metadata(&local).expect("the file"));
+            assert_eq!(is_as_synced, !(touched_before || written_aside));
+        }
+    }
+
     /// The program that has the file open saves after the landing is over.
     #[test]
     fn a_landing_leaves_the_old_file_to_a_program_that_has_it_open() {
@@ -38791,6 +38931,90 @@ mod tests {
         assert!(!source.exists(), "the file moved");
         assert_eq!(std::fs::read(&target).expect("moved"), edit);
         assert_the_index_calls_it_an_edit(&fixture, &target);
+    }
+
+    /// The user opened the file, or a program wrote into it and gave it its old size
+    /// and date. Both move the time of its last change, and nobody compared it yet.
+    /// It follows the rename with no download. Its row keeps the time that it has,
+    /// and a comparison follows.
+    #[test]
+    fn a_touched_file_follows_a_rename_in_the_cloud_and_is_compared_later() {
+        let mut fixture = Fixture::new();
+        if !fs_ops::volume_keeps_change_times(&fixture.local_root) || cfg!(windows) {
+            return;
+        }
+        fixture.state_db.keep_the_numbers_of_files(true);
+        fixture.state_db.keep_the_change_times_of_files(true);
+        let (source, target) = start_download_of_a_file_renamed_in_the_cloud(&mut fixture);
+        let look = |path: &Path| {
+            let metadata = std::fs::metadata(path).expect("the file");
+            LocalVersion::of(&metadata).expect("a version")
+        };
+        let here = look(&source);
+        let changed_at = here.changed_at.expect("a time") - Duration::from_secs(5);
+        let synced = LocalVersion {
+            changed_at: Some(changed_at),
+            ..here
+        };
+        (fixture.state_db)
+            .set_sync_index_local_version(&source, synced)
+            .expect("the row");
+
+        let report = fixture.run_to_quiescence(12);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(!source.exists(), "the file moved");
+        assert_eq!(look(&target).number, here.number, "it is the same file");
+        let row = fixture.state_db.sync_index(&target).expect("read");
+        assert_eq!(row.expect("a row").local_changed_at, synced.changed_at);
+        let comparison = (PendingIntentKind::CompareContent, target);
+        assert!(
+            queued_kinds(&fixture).contains(&comparison),
+            "it comes next"
+        );
+    }
+
+    /// A program wrote into the file and gave it its old size and date, and iCloud took
+    /// the content off the disk after that. It comes back between two looks of the
+    /// rename, whichever two they are: the row never calls the file the synced one.
+    #[test]
+    fn an_edit_that_icloud_brings_back_during_a_rename_is_compared_later() {
+        use crate::local_version::CONTENT_IS_AWAY;
+        for looks in 0.. {
+            let mut fixture = Fixture::new();
+            if !fs_ops::volume_keeps_change_times(&fixture.local_root) || cfg!(windows) {
+                return;
+            }
+            fixture.state_db.keep_the_numbers_of_files(true);
+            fixture.state_db.keep_the_change_times_of_files(true);
+            let (source, target) = start_download_of_a_file_renamed_in_the_cloud(&mut fixture);
+            let here = std::fs::metadata(&source).expect("the file");
+            let version = LocalVersion::of(&here).expect("a version");
+            let changed_at = version.changed_at.expect("a time") - Duration::from_secs(5);
+            let synced = LocalVersion {
+                changed_at: Some(changed_at),
+                ..version
+            };
+            (fixture.state_db)
+                .set_sync_index_local_version(&source, synced)
+                .expect("the row");
+            let number = fs_ops::number_of_a_file(&here).expect("a number");
+            CONTENT_IS_AWAY.with_borrow_mut(|away| away.insert(number, looks));
+
+            fixture.run_to_quiescence(12);
+
+            let looks_left = CONTENT_IS_AWAY.with_borrow_mut(|away| away.remove(&number));
+            let here = std::fs::metadata(&target).expect("the file moved");
+            assert_eq!(fs_ops::number_of_a_file(&here), Some(number));
+            let row = (fixture.state_db.sync_index(&target)).expect("read");
+            let row = row.expect("a row");
+            assert!(!row.is_the_file(&here), "back after {looks} looks");
+            // It was away at each look, so there is no other pair of looks.
+            if looks_left.is_some_and(|left| left > 0) {
+                assert!(looks > 2, "a look before the rename, and one after it");
+                break;
+            }
+        }
     }
 
     /// A share of a Mac has no rename that refuses a taken name. A file there

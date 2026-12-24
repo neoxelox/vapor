@@ -1888,9 +1888,10 @@ A package tool and an archive give each file one fixed time, such as the
 of the old one too, so the size and the time do not say that the file is
 the synced one. The row of the sync index therefore holds the number that
 the volume gives the file (`sync_index.local_number`, the inode, on Linux
-with the time when the file was made). One type, `LocalVersion`, carries
-the time and the number of one look, and every writer and reader of a row
-takes it.
+with the time when the file was made), and the time of its last change
+(§The same file can have other content, below). One type, `LocalVersion`,
+carries the times and the number of one look, and every writer and reader
+of a row takes it.
 
 - **Another number makes the content decide.** A scan that finds a file
   with the size and the time of the row and another number queues a
@@ -1917,7 +1918,8 @@ takes it.
   of the sync folder to another one, each file has another number and
   none was replaced. The profile notes what gives the numbers: the number
   of the sync folder and the mark of its volume
-  (`root_identity.local_numbers`). The date of the folder is no part of
+  (`root_identity.local_numbers`). The times of the last change go with the
+  numbers, because a restore gives each file a new one. The date of the folder is no part of
   it on a Mac, because `tar` and `rsync` can give the folder that they
   fill an older one. Each check of the root compares the note. Another
   answer takes the numbers off all rows in the write that records it, and
@@ -1931,7 +1933,57 @@ takes it.
 
 **The same file can have other content.** A program can write into a file and
 set the old time back (`rsync --inplace --times`, `touch -r`). The size, the
-time, and the number stay, and only the watcher says that the file changed.
+time, and the number stay. Two things still say that the file changed: the time
+of its last change, and the report of the watcher.
+
+*The time of the last change* (`ctime`) is a mark that the file carries itself.
+The system sets it with each write, and no program can set it back. The row holds
+it (`sync_index.local_changed_at_ns`).
+
+- **Another time makes the content decide,** in the way that another number does:
+  a scan queues a comparison, a worker reads the file on this device, and the
+  cloud is asked nothing. So a write is found wherever the folder of the file is
+  by then, also when Vapor did not run, and when a storm of changes became one
+  scan. The move of a folder queues a scan of it, so it is found soon after.
+- **The price is one read.** A tag, other permissions, a hard link, and a new
+  name of the file itself move the time too, with no other content. The Finder
+  gives a file a tag when the user opens it. So a thousand photos that the user
+  opened while Vapor did not run are a thousand reads at the next scan, one time,
+  and no request to the cloud. A new name of a folder above a file does not move
+  the time, and neither does a read. The reads wait behind the changes of the
+  user, and take the pace of the throttle state.
+- **An act of Vapor costs none.** A download and a rename from the cloud give the
+  file a name and a tag. The row takes the time that the file has after that.
+- **A file that the user only opened is no version of its own.** Another device
+  removes or changes it: a look at the content says that it is what synced, and it
+  goes or gets the new version, with no conflict copy. When another device renames
+  it, it takes the new name first, also when it holds an edit, and the look comes
+  right after. The worker of a download looks at the file here when the transfer
+  is over. It reads a file of more than 8 MiB (`HASH_STAGE_STEP_BYTES`) only for
+  this, one step at a time, and asks the throttle state before each step. A hold
+  keeps the new version staged, and it is not fetched again. The end of the daemon
+  in the middle of that read is as one in the middle of the transfer: the next
+  start fetches the file again. When another device puts a folder at the place of
+  such a file, or a file at the place of its folder, a scan asks the user, as for an
+  edited file.
+- **It pairs nothing.** A file that got another name has another time, and it is
+  the synced one by its size, its time, and its number.
+- **Only a volume that keeps it gives any**
+  (`fs_ops::volume_keeps_change_times`): APFS, and the file systems of a Linux
+  disk. exFAT and FAT32 have none, HFS+ counts whole seconds, a share gives what
+  its server has, and Windows gives none here yet. The row holds none there, and
+  the report of the watcher is the only word.
+
+- **It says nothing of a file whose content is not on the disk**
+  (`fs_ops::content_is_away`). iCloud Drive takes the content of a file off a full
+  disk, which moves the time. A look at it would fetch it again, iCloud would take
+  it off again, and each scan would do the same. The size and the date decide for
+  such a file. When the content is back, one look finds what changed in the
+  meantime. A row that is written while the content is away says 0, the time of no
+  file, so that look comes there too. No test used a real folder of iCloud: the
+  flag of the system cannot be set by a program.
+
+*The report of the watcher* comes seconds later, and before any scan:
 
 - When a report says that a program wrote into a file, its row loses the time
   and the number at once, in the database. From then on the content decides:
@@ -1952,11 +2004,12 @@ time, and the number stay, and only the watcher says that the file changed.
 - It reads no file more than before: in `two-way` and `push-only` each such
   report makes an upload, which reads the file and asks the cloud about it.
 
-The limits: such an edit stays on this device until the file changes again
-when a program makes it while Vapor does not run, or in a storm of changes
-that becomes one scan of the folder. One that the system did not report yet
-can be replaced by a version from the cloud. A `pull-only` mirror does not
-put such a file back. Windows gives no time of the last change that a program
+The limits, on a volume that keeps no time of the last change: such an edit
+stays on this device until the file changes again when a program makes it while
+Vapor does not run, in a storm of changes that becomes one scan of the folder, or
+when the folder above gets another name before Vapor works the report. One that
+the system did not report yet can be replaced by a version from the cloud there. A
+`pull-only` mirror does not put such a file back there. Windows gives no time of the last change that a program
 cannot set, so such a write in the seconds after a file came down counts as
 Vapor's own there.
 

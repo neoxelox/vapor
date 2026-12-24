@@ -13,7 +13,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 16;
+const CURRENT_SCHEMA_VERSION: i64 = 17;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -309,6 +309,9 @@ pub struct DurableStateDb {
     /// The volume of the local root keeps the number of each file, so the rows
     /// hold them ([`Self::keep_the_numbers_of_files`]).
     keeps_file_numbers: bool,
+    /// The same for the time of the last change of each file
+    /// ([`Self::keep_the_change_times_of_files`]).
+    keeps_change_times: bool,
     /// How often the rows of the look of an answer were looked for
     /// under a whole folder ([`Self::remove_rows_of_a_look`]).
     #[cfg(test)]
@@ -617,6 +620,7 @@ impl DurableStateDb {
             rows_written: Vec::new(),
             scans_asked_again: std::collections::BTreeSet::new(),
             keeps_file_numbers: false,
+            keeps_change_times: false,
             #[cfg(test)]
             searches_for_rows_of_a_look: 0,
         }
@@ -2664,6 +2668,9 @@ pub struct SyncIndexEntry {
     /// `None` when the row has none yet, and on a volume that keeps no
     /// numbers: it says nothing then.
     pub local_number: Option<u64>,
+    /// The time of the last change of that file ([`LocalVersion::changed_at`]).
+    /// `None` like the number: the row has none yet, or the volume keeps none.
+    pub local_changed_at: Option<SystemTime>,
     /// The remote object's mtime as the provider reported it when the
     /// transfer completed; the same quick check for the cloud side.
     pub remote_modified_at: Option<SystemTime>,
@@ -2793,11 +2800,14 @@ impl SyncIndexEntry {
     /// every quick check into a full hash. An index row without an mtime
     /// never matches, so the caller falls through to hashing.
     ///
-    /// Another file with the same size and time does not match either. Only
-    /// its number tells it, and only its content says whether it changed
-    /// anything.
+    /// Another file with the same size and time does not match either, and
+    /// neither does the same file after something changed it. Only its number
+    /// and the time of its last change tell it, and only its content says
+    /// whether it changed anything.
     pub fn is_the_version(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
-        self.has_the_size_and_the_time(size_bytes, version) && !self.is_of_another_file(version)
+        self.has_the_size_and_the_time(size_bytes, version)
+            && !self.is_of_another_file(version)
+            && !self.was_changed_since(version)
     }
 
     /// [`Self::is_the_version`] for a look at a file.
@@ -2805,9 +2815,20 @@ impl SyncIndexEntry {
         self.is_the_version(metadata.len(), LocalVersion::of(metadata))
     }
 
-    /// Whether another file with the size and the time of this row is there.
-    pub fn is_only_another_file(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
-        self.has_the_size_and_the_time(size_bytes, version) && self.is_of_another_file(version)
+    /// Whether the file is the one of this row, with its size and its time.
+    /// Something can have changed it since: a file that got another name says
+    /// here which one it is, and [`Self::is_the_file`] whether its content needs
+    /// a look.
+    pub fn is_the_same_file(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
+        self.has_the_size_and_the_time(size_bytes, version) && !self.is_of_another_file(version)
+    }
+
+    /// Whether only its content says if the file is as it was synced. It has the
+    /// size and the time of this row, and it is another file, or something
+    /// changed it since.
+    pub fn only_the_content_tells(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
+        self.has_the_size_and_the_time(size_bytes, version)
+            && (self.is_of_another_file(version) || self.was_changed_since(version))
     }
 
     fn has_the_size_and_the_time(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
@@ -2826,6 +2847,13 @@ impl SyncIndexEntry {
             .is_some_and(|(known, found)| known != found)
     }
 
+    fn was_changed_since(&self, version: Option<LocalVersion>) -> bool {
+        let changed_at = version.and_then(|version| version.changed_at);
+        self.local_changed_at
+            .zip(changed_at)
+            .is_some_and(|(known, found)| known != found)
+    }
+
     /// [`Self::is_the_version`] for a test that has no number at hand.
     #[cfg(test)]
     pub fn matches_local(&self, size_bytes: u64, modified_at: Option<SystemTime>) -> bool {
@@ -2834,6 +2862,7 @@ impl SyncIndexEntry {
             modified_at.map(|modified_at| LocalVersion {
                 modified_at,
                 number: None,
+                changed_at: None,
             }),
         )
     }
@@ -2912,6 +2941,7 @@ impl DurableStateDb {
             local_modified_at.map(|modified_at| LocalVersion {
                 modified_at,
                 number: None,
+                changed_at: None,
             }),
             remote_modified_at,
             last_op_id,
@@ -2970,13 +3000,15 @@ impl DurableStateDb {
             .prepare_cached(
                 "INSERT INTO sync_index
                      (path_text, fold_key, content_hash, size_bytes, local_modified_at_ms,
-                      local_number, remote_modified_at_ms, last_op_id, updated_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      local_number, local_changed_at_ns, remote_modified_at_ms, last_op_id,
+                      updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(path_text) DO UPDATE SET
                      content_hash = excluded.content_hash,
                      size_bytes = excluded.size_bytes,
                      local_modified_at_ms = excluded.local_modified_at_ms,
                      local_number = excluded.local_number,
+                     local_changed_at_ns = excluded.local_changed_at_ns,
                      remote_modified_at_ms = excluded.remote_modified_at_ms,
                      last_op_id = excluded.last_op_id,
                      updated_at_ms = excluded.updated_at_ms,
@@ -2991,6 +3023,7 @@ impl DurableStateDb {
                 i64::try_from(size_bytes).unwrap_or(i64::MAX),
                 local_modified_at_ms,
                 self.number_to_keep(local),
+                self.change_time_to_keep(local),
                 remote_modified_at_ms,
                 last_op_id,
                 system_time_to_millis(now)?
@@ -3030,14 +3063,39 @@ impl DurableStateDb {
     ) -> Result<(), StateDbError> {
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET local_modified_at_ms = ?, local_number = ?
+                "UPDATE sync_index
+                 SET local_modified_at_ms = ?, local_number = ?, local_changed_at_ns = ?
                  WHERE path_text = ?",
             )?
             .execute(params![
                 system_time_to_millis(local.modified_at)?,
                 self.number_to_keep(Some(local)),
+                self.change_time_to_keep(Some(local)),
                 path_to_text(path)?
             ])?;
+        Ok(())
+    }
+
+    /// Takes the row of `path` from one time of the last change of its file to
+    /// the next one, after Vapor gave the file another name. A row with another
+    /// time than `before` stays as it is: something changed the file before the
+    /// rename, and only its content tells what.
+    pub(crate) fn note_the_rename_of(
+        &mut self,
+        path: &Path,
+        before: LocalVersion,
+        after: LocalVersion,
+    ) -> Result<(), StateDbError> {
+        if before.changed_at.is_none() || after.changed_at.is_none() {
+            return Ok(());
+        }
+        let [before, after] = [before, after].map(|local| self.change_time_to_keep(Some(local)));
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET local_changed_at_ns = ?
+                 WHERE path_text = ? AND local_changed_at_ns = ?",
+            )?
+            .execute(params![after, path_to_text(path)?, before])?;
         Ok(())
     }
 
@@ -3048,8 +3106,23 @@ impl DurableStateDb {
         Some(i64::from_ne_bytes(number.to_ne_bytes()))
     }
 
+    /// The time of the last change of `local` as a row holds it, in
+    /// nanoseconds: two writes can be less than a millisecond apart. 0 is the time
+    /// of no file. It is for a file whose content was not on this disk, so nobody
+    /// knows its time: the first look after the content is back finds another one,
+    /// and the content decides.
+    fn change_time_to_keep(&self, local: Option<LocalVersion>) -> Option<i64> {
+        let local = local.filter(|_| self.keeps_change_times)?;
+        let Some(changed_at) = local.changed_at else {
+            return local.number.map(|_| 0);
+        };
+        let since = changed_at.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        i64::try_from(since.as_nanos()).ok()
+    }
+
     /// Whether `row` can take the number of `local`, which has its size and its
-    /// time: it holds none yet, and the volume keeps numbers.
+    /// time, and the time of its last change with it: it holds none yet, and the
+    /// volume keeps numbers.
     pub fn lacks_the_number_of(&self, row: &SyncIndexEntry, local: Option<LocalVersion>) -> bool {
         row.local_number.is_none() && self.number_to_keep(local).is_some()
     }
@@ -3061,11 +3134,19 @@ impl DurableStateDb {
         self.keeps_file_numbers = keep;
     }
 
-    /// Takes the number off each row. After the restore of a disk each file has
-    /// another one, and none of them says that somebody replaced the file.
+    /// Whether the rows hold the time of the last change of each file from here
+    /// on: only on a volume that keeps it with the numbers.
+    pub fn keep_the_change_times_of_files(&mut self, keep: bool) {
+        self.keeps_change_times = keep;
+    }
+
+    /// Takes the number and the time of the last change off each row. After the
+    /// restore of a disk each file has others, and none of them says that
+    /// somebody replaced or changed the file.
     pub fn forget_the_numbers_of_files(&mut self) -> Result<usize, StateDbError> {
         Ok(self.connection.execute(
-            "UPDATE sync_index SET local_number = NULL WHERE local_number IS NOT NULL",
+            "UPDATE sync_index SET local_number = NULL, local_changed_at_ns = NULL
+             WHERE local_number IS NOT NULL OR local_changed_at_ns IS NOT NULL",
             [],
         )?)
     }
@@ -3128,7 +3209,7 @@ impl DurableStateDb {
             .connection
             .prepare_cached(
                 "SELECT content_hash, size_bytes, local_modified_at_ms, remote_modified_at_ms, local_number,
-                        last_op_id, updated_at_ms, remote_id
+                        last_op_id, updated_at_ms, remote_id, local_changed_at_ns
                  FROM sync_index WHERE path_text = ?1 AND (hidden_by_rule = 2) = ?2",
             )?
             .query_row(params![path_text, left], |row| {
@@ -3141,6 +3222,7 @@ impl DurableStateDb {
                     row.get::<_, i64>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             })
             .optional()?;
@@ -3154,6 +3236,7 @@ impl DurableStateDb {
                 updated_at_ms,
                 remote_id,
                 local_number,
+                local_changed_at_ns,
             )| {
                 Ok(SyncIndexEntry {
                     path: path.to_path_buf(),
@@ -3163,6 +3246,7 @@ impl DurableStateDb {
                         .map(millis_to_system_time)
                         .transpose()?,
                     local_number: local_number.map(number_from_row),
+                    local_changed_at: local_changed_at_ns.and_then(change_time_from_row),
                     remote_modified_at: remote_modified_at_ms
                         .map(millis_to_system_time)
                         .transpose()?,
@@ -4542,7 +4626,8 @@ impl DurableStateDb {
         let (lower, upper) = rows_under_bounds(directory)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT path_text, content_hash, size_bytes, local_modified_at_ms,
-                    remote_modified_at_ms, last_op_id, updated_at_ms, remote_id, local_number
+                    remote_modified_at_ms, last_op_id, updated_at_ms, remote_id, local_number,
+                    local_changed_at_ns
              FROM sync_index WHERE path_text >= ?1 AND path_text < ?2
              ORDER BY path_text LIMIT ?3",
         )?;
@@ -4559,6 +4644,7 @@ impl DurableStateDb {
                     row.get::<_, i64>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
                 ))
             },
         )?;
@@ -4574,6 +4660,7 @@ impl DurableStateDb {
                 updated_at_ms,
                 remote_id,
                 local_number,
+                local_changed_at_ns,
             ) = row?;
             entries.push(SyncIndexEntry {
                 path: path_from_text(path_text),
@@ -4583,6 +4670,7 @@ impl DurableStateDb {
                     .map(millis_to_system_time)
                     .transpose()?,
                 local_number: local_number.map(number_from_row),
+                local_changed_at: local_changed_at_ns.and_then(change_time_from_row),
                 remote_modified_at: remote_modified_at_ms
                     .map(millis_to_system_time)
                     .transpose()?,
@@ -7432,6 +7520,9 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              -- What tells the file of this device from another one with its
              -- size and its time. NULL where the volume does not keep it.
              local_number INTEGER,
+             -- When anything of that file changed last, in nanoseconds. No
+             -- program can set it back. NULL like the number.
+             local_changed_at_ns INTEGER,
              remote_modified_at_ms INTEGER,
              last_op_id TEXT NOT NULL,
              updated_at_ms INTEGER NOT NULL,
@@ -8101,6 +8192,11 @@ fn validate_state_value(value: &str) -> Result<(), StateDbError> {
 
 fn number_from_row(number: i64) -> u64 {
     u64::from_ne_bytes(number.to_ne_bytes())
+}
+
+fn change_time_from_row(since_ns: i64) -> Option<SystemTime> {
+    let since = Duration::from_nanos(u64::try_from(since_ns).ok()?);
+    SystemTime::UNIX_EPOCH.checked_add(since)
 }
 
 fn intent_kind_label(kind: PendingIntentKind) -> &'static str {

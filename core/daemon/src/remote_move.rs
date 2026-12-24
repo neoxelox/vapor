@@ -28,6 +28,7 @@ use vapor_providers::tags::OpIdTagStore;
 use vapor_shared::SyncMode;
 
 use crate::event_intents::PendingIntentKind;
+use crate::local_version::LocalVersion;
 use crate::state_db::{DurableStateDb, NameCarry, StateDbError};
 
 /// How many index rows of a folder say whether a local folder is the
@@ -651,6 +652,11 @@ impl DeviceRenames<'_> {
                 ));
             }
         }
+        let look = |path: &Path| {
+            let metadata = fs::symlink_metadata(path).ok().filter(|_| !is_folder)?;
+            LocalVersion::of(&metadata)
+        };
+        let before = look(here);
         let renamed = if same_entry {
             fs::rename(here, to)
         } else {
@@ -659,6 +665,9 @@ impl DeviceRenames<'_> {
         if let Err(error) = renamed {
             return refused(&format!("the rename failed: {error}"));
         }
+        // Right after the rename: what a program does to the file later is no
+        // act of Vapor.
+        let after = look(to);
         if is_folder && let Some(filter) = self.path_filter {
             filter.note_own_rename(here, to);
         }
@@ -684,6 +693,9 @@ impl DeviceRenames<'_> {
             }
         }
         self.move_rows(rows_at, to, is_folder, was_at_its_place)?;
+        if let Some((before, after)) = before.zip(after) {
+            self.state_db.note_the_rename_of(to, before, after)?;
+        }
         self.renamed.push((here.to_path_buf(), to.to_path_buf()));
         // The entry left its folder. A folder that holds nothing of
         // the user now may be gone from the cloud: it is asked about,
@@ -1183,14 +1195,17 @@ pub(crate) fn rows_that_tell_a_folder(
     state_db.sync_index_first_rows_under(folder, TWIN_EVIDENCE_ROWS)
 }
 
-/// Whether the file at `path` has the size and the modification time
-/// of `row`. A link is no file.
+/// Whether the file at `path` is the one of `row`, by its size, its
+/// modification time, and its number. A link is no file. A new name of the file
+/// moves the time of its last change, so that time is no sign of another file.
 pub(crate) fn file_is_what_its_row_holds(
     path: &Path,
     row: &crate::state_db::SyncIndexEntry,
 ) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && row.is_the_file(&metadata))
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        let version = LocalVersion::of(&metadata);
+        metadata.is_file() && row.is_the_same_file(metadata.len(), version)
+    })
 }
 
 /// How many of `rows` index rows must be unchanged in a folder that is

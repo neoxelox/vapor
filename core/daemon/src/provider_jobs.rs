@@ -707,8 +707,9 @@ pub(crate) enum ProviderJobOutcome {
     },
     /// A download finished, and only the content of the local file
     /// that it displaces can say how it lands, while the throttle
-    /// allows no hashing: nothing was read. The payload stays staged
-    /// until a [`ProviderJobKind::DisplacedRead`] job reads the file.
+    /// allows no hashing: nothing was read, or a part of a large file.
+    /// The payload stays staged until a [`ProviderJobKind::DisplacedRead`]
+    /// job reads the file from its beginning.
     LandingHeld {
         outcome: TransferOutcome,
         check: crate::local_hash::DisplacedFileCheck,

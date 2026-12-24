@@ -115,9 +115,10 @@ struct Case {
 /// Two known gaps. No content is lost in either.
 ///
 /// A mirror of the cloud puts a file of this device back when its size, its time,
-/// or its number is another one. When none of them is, the file stays as it is.
+/// its number, or the time of its last change is another one. A volume with no file
+/// numbers gives the last two to nobody, and the file stays as it is there.
 ///
-/// Without file numbers, a file gets another name, and then its folder and another
+/// On such a volume, a file gets another name, and then its folder and another
 /// one take the name of each other, before the cloud has the first change. The
 /// cloud keeps one old copy too much until the next scan.
 fn is_a_known_gap(case: Case) -> bool {
@@ -129,9 +130,7 @@ fn is_a_known_gap(case: Case) -> bool {
         }
         _ => false,
     };
-    let a_mirror_keeps_it = case.mode == SyncMode::PullOnly
-        && stays_at_its_path
-        && (!case.numbers || case.comes == Comes::WrittenInPlace);
+    let a_mirror_keeps_it = case.mode == SyncMode::PullOnly && stays_at_its_path && !case.numbers;
     let leaves_an_old_copy = case.first == First::TheFolder
         && case.then == Then::FileRenamed
         && case.comes == Comes::FoldersExchanged
