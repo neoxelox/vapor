@@ -252,6 +252,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(cloud_only_files_decision(ctx)),
         },
         Scenario {
+            id: "S282",
+            name: "drive-cloud-only-files-under-a-file",
+            proves: "with Google Drive, a file takes the name of a synced folder here, and a folder in it holds a Google Docs file in the cloud: one question names the document, the daemon comes to rest while it waits, remove takes the document and the folders out of the cloud and sends the file up in their place, and keep leaves them and asks at once whether the file or the folder stays",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_only_files_under_a_file(ctx)),
+        },
+        Scenario {
             id: "S180",
             name: "drive-folder-from-the-cloud-renamed-in-the-cloud",
             proves: "with Google Drive, a folder that the changes feed brought to this device, and that then gets another name in the cloud, is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash",
@@ -2911,6 +2919,94 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
         "no question is open: a document that changed would have one"
     );
     ctx.settle(TO_THE_CLOUD)?;
+    Ok(())
+}
+
+fn cloud_only_files_under_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    ctx.allow_warning("holds files in the cloud that do not sync");
+    ctx.allow_warning("type mismatch");
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let drive = ctx.drive()?;
+    let mut documents = Vec::new();
+    for folder in ["Remove", "Keep"] {
+        let mark = ctx.mark();
+        let name = format!("{folder}/plans/a.txt");
+        write_file(&home.local.join(&name), document(&name))?;
+        local_change_reaches_the_cloud(
+            ctx,
+            &cloud,
+            &mark,
+            &name,
+            Some(&document(&name)),
+            "a file in a folder",
+        )?;
+        let plans = drive
+            .folder_id(&format!("{}/{folder}/plans", home.cloud.to_string_lossy()))?
+            .ok_or_else(|| Failure::new(format!("the cloud has no folder {folder}/plans")))?;
+        documents.push(drive.make_google_doc(&plans, "Plan")?);
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+
+    let cli = ctx.cli_for(&home);
+    let open = |kind: &str, path: &str| -> Result<Vec<serde_json::Value>, Failure> {
+        let path = home.local.join(path).display().to_string();
+        let mut open = open_decisions(&cli)?;
+        open.retain(|decision| decision["kind"] == kind && decision["path"] == path.as_str());
+        Ok(open)
+    };
+    for (folder, choice, doc) in [
+        ("Remove", "remove", &documents[0]),
+        ("Keep", "keep", &documents[1]),
+    ] {
+        let here = home.local.join(folder);
+        fs::remove_dir_all(&here)?;
+        write_file(&here, document("a file now"))?;
+        let plans = format!("{folder}/plans");
+        wait_for_the_cloud(TO_THE_CLOUD, "a question about the document", || {
+            Ok(open("cloud-only-files", &plans)?.len() == 1)
+        })?;
+        // A removal that lists the folder again and again never settles.
+        ctx.settle(TO_THE_CLOUD)?;
+        ensure!(
+            open("type-mismatch", folder)?.is_empty(),
+            "{folder}: one question at a time"
+        );
+        let question = open("cloud-only-files", &plans)?.remove(0);
+        let started = Instant::now();
+        let id = question["id"].to_string();
+        cli.ok(&["decisions", "resolve", &id, "--choose", choice])?;
+        if choice == "remove" {
+            wait_for_the_cloud(TO_THE_CLOUD, "the file in the place of the folder", || {
+                Ok(cloud.read(folder)?.as_deref() == Some(document("a file now").as_slice()))
+            })?;
+            ensure!(
+                drive.object_state(doc)?.is_some_and(|state| state.trashed),
+                "the document is in the trash of Google Drive"
+            );
+        } else {
+            wait_for_the_cloud(TO_THE_CLOUD, "the question about the file", || {
+                Ok(open("type-mismatch", folder)?.len() == 1)
+            })?;
+            ensure!(
+                drive.object_state(doc)?.is_some_and(|state| !state.trashed),
+                "the document stays"
+            );
+        }
+        measured(ctx, &format!("{choice} to its end"), started);
+        ensure!(
+            open("cloud-only-files", &plans)?.is_empty(),
+            "{folder}: the answer ended the question"
+        );
+        ensure!(
+            fs::read(&here)? == document("a file now"),
+            "{folder}: the file here stays as it is"
+        );
+        ctx.settle(TO_THE_CLOUD)?;
+    }
+    // The two sides differ at Keep until the user answers.
+    ctx.oracle_ignore("/Keep");
     Ok(())
 }
 

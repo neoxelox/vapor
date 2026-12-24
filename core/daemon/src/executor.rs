@@ -3402,17 +3402,7 @@ impl StagedExecutor {
                                 self.hold_for_local_root(state_db, &intent, now, report)?;
                                 return Ok(None);
                             }
-                            if let Err(error) =
-                                make_kept_folder_again(env.local_root, &plan.local_path)
-                            {
-                                crate::logging::warning(
-                                    "Could not make a folder again that the cloud kept",
-                                    &[
-                                        ("path", plan.local_path.display().to_string()),
-                                        ("error", error),
-                                    ],
-                                );
-                            }
+                            bring_a_kept_folder_back(env.local_root, &plan.local_path);
                             crate::logging::info(
                                 "Kept a cloud folder: it holds files that do not sync",
                                 &[
@@ -8384,6 +8374,23 @@ fn continue_plan_directory_delete(
         waiting_downloads.into_iter().collect();
     let mut holds_one_that_stays = std::collections::HashSet::new();
     let mut folders_here = std::collections::HashMap::new();
+    // The cloud keeps such a folder for files that no listing shows, until the
+    // user answers. Its deletion would only find the same files again, and
+    // without end when the folder cannot come back here: a file has the name
+    // of a folder above it, or the volume refuses it. A mirror asks nothing.
+    let waits_for_an_answer = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
+        match crate::cloud_only_files::waiting_at_or_under(state_db, &plan.local_path) {
+            Ok(folders) => folders,
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the questions about a removed folder: {error}"),
+                };
+            }
+        }
+    } else {
+        std::collections::BTreeSet::new()
+    };
     for entry in entries {
         let Some(local) = path_here_under(&plan.local_path, &plan.remote_path, &entry.path) else {
             continue;
@@ -8425,6 +8432,11 @@ fn continue_plan_directory_delete(
                     };
                 }
             };
+        let is_asked_about = is_folder && waits_for_an_answer.contains(&local);
+        if is_asked_about && !local_root_is_in_doubt(env, state_db) {
+            bring_a_kept_folder_back(env.local_root, &local);
+        }
+        let stays = stays || is_asked_about;
         if stays {
             holds_one_that_stays.extend(
                 local
@@ -9039,6 +9051,16 @@ fn on_the_way(local_root: &Path, path: &Path) -> OnTheWay {
         .map_or(OnTheWay::TheFolder, |top| OnTheWay::NoFolder {
             top: top.to_path_buf(),
         })
+}
+
+/// The highest name above `path` that is no folder on this device: a file
+/// that took the name, or nothing at all. `None` while the folder that holds
+/// `path` is here.
+pub(crate) fn what_is_no_folder_above(local_root: &Path, path: &Path) -> Option<PathBuf> {
+    match on_the_way(local_root, path) {
+        OnTheWay::AFile(name) | OnTheWay::NoFolder { top: name } => Some(name),
+        OnTheWay::TheFolder => None,
+    }
 }
 
 /// What a download does about the folder of its file.
@@ -10587,6 +10609,16 @@ pub(crate) fn holds_nothing_of_the_user(
                 })
             })
         })
+}
+
+/// [`make_kept_folder_again`], and a line in the log when it fails.
+fn bring_a_kept_folder_back(local_root: Option<&Path>, local_path: &Path) {
+    if let Err(error) = make_kept_folder_again(local_root, local_path) {
+        crate::logging::warning(
+            "Could not make a folder again that the cloud kept",
+            &[("path", local_path.display().to_string()), ("error", error)],
+        );
+    }
 }
 
 /// Makes the folder at `local_path` again, empty, after the cloud kept
@@ -33541,6 +33573,58 @@ mod tests {
         assert_eq!(listed, 5, "two folders in each look, and one of them again");
         assert!(fixture.cloud_root.join("project/build/x.o").is_file());
         assert!(!fixture.cloud_root.join("project/a.txt").exists());
+    }
+
+    /// The user removed the folder. A folder in it holds only a file that no
+    /// listing shows, so the cloud keeps it and the user is asked. It cannot
+    /// come back here: the user made a file with the name of the folder above,
+    /// or the volume refuses to make a folder. The removal comes to its end
+    /// all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_ends_when_a_kept_folder_cannot_come_back() {
+        use std::os::unix::fs::PermissionsExt;
+        for a_file_has_the_name in [true, false] {
+            let (mut fixture, _) =
+                a_removed_project(vapor_shared::SyncMode::TwoWay, &[], &[], None);
+            let inner = fixture.cloud_root.join("project/inner");
+            std::fs::create_dir_all(&inner).expect("cloud folder");
+            std::fs::write(inner.join("odd\\name"), b"cloud only")
+                .expect("a file that does not sync");
+            let project = fixture.local_root.join("project");
+            let root = fixture.local_root.clone();
+            let mode = |mode| {
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))
+                    .expect("mode of the root");
+            };
+            if a_file_has_the_name {
+                std::fs::write(&project, b"a file now").expect("file");
+            } else {
+                mode(0o555);
+            }
+
+            let end = intents_to_the_end_of_the_queue(&mut fixture, 10, 200);
+
+            mode(0o755);
+            let what = format!("a file has the name: {a_file_has_the_name}");
+            assert_eq!(
+                end,
+                Some(3),
+                "{what}: the folder, the one in it, the folder"
+            );
+            let asked: Vec<_> = fixture
+                .state_db
+                .decisions(false)
+                .expect("decisions")
+                .into_iter()
+                .filter(|decision| decision.kind == crate::cloud_only_files::DECISION_KIND)
+                .filter_map(|decision| decision.path)
+                .collect();
+            assert_eq!(asked, [project.join("inner")], "{what}");
+            assert!(inner.join("odd\\name").is_file(), "{what}");
+            assert_eq!(project.is_file(), a_file_has_the_name, "{what}");
+            assert!(!project.is_dir(), "{what}: nothing was made here");
+        }
     }
 
     /// The removal of a folder listed its files, and each one has its own

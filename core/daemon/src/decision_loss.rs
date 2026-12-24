@@ -329,7 +329,12 @@ mod tests {
             &[false, true],
         ] {
             let objects: Vec<_> = folders.iter().map(|folder| object(*folder)).collect();
-            for here in [Here::TheFolder, Here::YourFile, Here::SomethingElse] {
+            for here in [
+                Here::TheFolder,
+                Here::YourFile,
+                Here::UnderYourFile,
+                Here::SomethingElse,
+            ] {
                 offered.push((
                     KIND_CLOUD_ONLY_FILES,
                     crate::cloud_only_files::options(&objects, here).to_vec(),

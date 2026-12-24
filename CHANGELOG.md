@@ -228,6 +228,7 @@ in its pull request and in the documents under `docs/`.
 - Four messages are right now: `vapor uninstall` says that it got no administrator rights when `sudo` ends at once, where it said "Invalid argument"; a wait for free space is no longer an error in the status when the file has a name such as `bearer draft.pdf`; the warning about two files with one name in Google Drive names the one that syncs; and Diagnostics shows no number for a folder that waits for its ignore file when its list of ignored files is cut.
 - A file that a stopped deletion took out in a cloud folder on a disk goes back also when the profile left that folder and the disk was away for a moment, where it stayed in the hidden folder of Vapor there. A download that waits for free space is no error in the status either when the name of its file ends in "bearer".
 - A folder that you delete leaves the cloud also when its cloud folder holds more than 10,000 files that an ignore rule hides, such as a `node_modules` from another device. Vapor listed that folder without end before, with thousands of requests each time.
+- When you put a file in the place of a synced folder, and the cloud folder holds a Google Docs file further down, your answer about that file now takes effect at once. The daemon listed the folder without end before, and your file did not reach the cloud after either answer.
 
 ### Docs
 

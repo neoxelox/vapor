@@ -5353,6 +5353,20 @@ impl DurableStateDb {
             .is_some())
     }
 
+    /// The decisions of `kind` at `path` and at each path under it, the
+    /// closed ones too.
+    pub fn decisions_at_or_under(
+        &self,
+        kind: &str,
+        path: &Path,
+    ) -> Result<Vec<DecisionRecord>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        self.decisions_where(
+            "d.kind = ? AND (d.path_text = ? OR (d.path_text >= ? AND d.path_text < ?))",
+            params![kind, path_to_text(path)?, lower, upper],
+        )
+    }
+
     fn decisions_where(
         &self,
         clause: &str,

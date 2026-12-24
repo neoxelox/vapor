@@ -9054,7 +9054,8 @@ impl DaemonRuntime {
     /// any deletion does: it goes when it holds nothing, and what came
     /// into it since is kept. A file that took the name of the folder
     /// here stays, and the same deletion frees the name in the cloud
-    /// for it. `Ok(None)` while a worker runs.
+    /// for it. When it took the name of a folder above, the deletion of that
+    /// folder does. `Ok(None)` while a worker runs.
     ///
     /// While a root is held, an answer about a path waits in
     /// [`Self::apply_resolved_decisions`]. This one goes to the cloud,
@@ -9143,11 +9144,36 @@ impl DaemonRuntime {
         };
         // The folder goes here at its path: a link on the way would
         // take the removal out of the sync root.
+        let mut no_folder_above = None;
         if let Some(root) = self.sync_scope.local_root.as_deref() {
-            crate::executor::verify_within_local_root(root, &path)?;
+            match vapor_shared::paths::link_above(root, &path) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Ok(Some(format!(
+                        "{}; the folder stays: a link has the name of a folder above it on this device",
+                        crate::cloud_only_files::removed_from_the_cloud(removed)
+                    )));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot verify that {} stays in the sync root: {error}",
+                        path.display()
+                    ));
+                }
+            }
+            no_folder_above = crate::executor::what_is_no_folder_above(root, &path);
         }
-        let (present, a_file_here) = match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
+        let is_a_file =
+            |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+        let a_file_above = no_folder_above.as_deref().is_some_and(is_a_file);
+        // With no folder above it, nothing is at the path. The error is
+        // another one under a file.
+        let here = match &no_folder_above {
+            Some(_) => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            None => std::fs::symlink_metadata(&path),
+        };
+        let (present, a_file_here) = match here {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, a_file_above),
             Ok(metadata) if metadata.is_dir() => {
                 // No worker reads the files here, so a `._` file keeps
                 // the folder.
@@ -9191,11 +9217,15 @@ impl DaemonRuntime {
             self.local_echoes
                 .record_delete(crate::executor::path_key(&path), now);
         }
+        // The removal of a folder above ended while this one was in question.
+        // It goes on now, behind the deletion of this one, and it frees the
+        // name in the cloud for a file here.
+        let removals: Vec<_> = std::iter::once(path)
+            .chain(no_folder_above)
+            .map(|path| (path, PendingIntentKind::Delete, now))
+            .collect();
         self.state_db
-            .enqueue_intents_coalesced(
-                &[(path.clone(), PendingIntentKind::Delete, now)],
-                crate::safeguards::IntentSource::Fresh,
-            )
+            .enqueue_intents_coalesced(&removals, crate::safeguards::IntentSource::Fresh)
             .map_err(|error| error.to_string())?;
         let file_here = if a_file_here {
             ", and the file on this device takes its place"
@@ -9210,7 +9240,8 @@ impl DaemonRuntime {
 
     /// Applies a `keep` answer about files that do not sync. The folder
     /// and the files stay in the cloud. A file that took the name of
-    /// the folder here gets a walk of its path at once, which asks
+    /// the folder here, or of a folder above it, gets a walk of its path at
+    /// once, which asks
     /// whether the file or the folder stays. The walk compares the path
     /// by its name in the folder that holds it: no folder is here to
     /// read.
@@ -9220,17 +9251,22 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<String, String> {
         let kept = "kept: the folder stays in the cloud with all that it holds";
-        let Some(path) = decision.path.as_deref().filter(|path| {
+        let is_a_file = |path: &PathBuf| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        }) else {
+        };
+        let above = decision.path.as_deref().and_then(|path| {
+            let root = self.sync_scope.local_root.as_deref()?;
+            crate::executor::what_is_no_folder_above(root, path)
+        });
+        let Some(path) = above.or_else(|| decision.path.clone()).filter(is_a_file) else {
             return Ok(kept.to_string());
         };
         if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
-            self.walks_with_holder_pass.insert(path.to_path_buf());
+            self.walks_with_holder_pass.insert(path.clone());
         }
         self.state_db
             .enqueue_intents_coalesced(
-                &[(path.to_path_buf(), PendingIntentKind::ReconcileSubtree, now)],
+                &[(path, PendingIntentKind::ReconcileSubtree, now)],
                 crate::safeguards::IntentSource::Fresh,
             )
             .map_err(|error| error.to_string())?;
@@ -35490,7 +35526,9 @@ mod tests {
             .decision(id)
             .expect("read")
             .expect("the question");
-        assert!(decision.applied_at.is_none(), "the answer waits");
+        assert!(decision.applied_at.is_some(), "the answer is over");
+        let queued = fixture.runtime.state_db().queue_depth().expect("queue");
+        assert_eq!(queued, 0, "no removal follows a link");
     }
 
     #[test]

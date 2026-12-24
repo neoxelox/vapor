@@ -1104,9 +1104,9 @@ full list left out: a scan of that folder takes the rest at once.
 
 A folder in the list can hold only what no listing shows, such as a Google
 Doc. The cloud keeps it, the user is asked, and the folder comes back on
-this device, which keeps it from the next round. The rounds do not end
-while the folder cannot come back: a file here took the name of the removed
-folder, or the volume refuses to make it.
+this device. While the question waits, the next rounds leave the folder
+alone, also when it cannot come back: a file here took the name of the
+removed folder, or the volume refuses to make it.
 
 Two limits. Many folders that no rule hides, each with only hidden files,
 are all opened in each round, and a removal has two rounds at least: 10 000
@@ -2957,21 +2957,27 @@ say which reading is right. The rules:
   that the evidence of the question in `vapor decisions list --json`
   names each one. The deletion writes the question before its intent
   completes, so a stop between the two keeps the question. A file
-  that took the name of the folder here stays, and no folder is made
+  that took the name of the folder here, or of a folder above it, stays,
+  and no folder is made
   at its path. The question then says that the file stays, and what
   each answer does to it. After `remove`, the folder goes from the
   cloud when it holds nothing more, and the file goes up in its place.
+  With the file at the name of a folder above, the removal of that folder
+  ends while the question waits, and the answer starts it again: `remove`
+  needs nothing at the path here.
   The empty folder here goes too, with the files that an OS wrote into
   it. With the trash off it first gets a temporary name, and goes only
   when it still holds nothing else. Else it gets its name back, and
   Vapor looks again after a wait that `vapor status` shows.
-  After `keep`, a walk of the path at once asks the `type-mismatch`
-  question. A link or a special file that took the name stays too:
+  After `keep`, a walk of the path of the file at once asks the
+  `type-mismatch` question. A link or a special file that took the name stays too:
   the question says so, and after either answer the folder stays in
-  the cloud while that name is taken here. While the question is
+  the cloud while that name is taken here. So it does when a link has the
+  name of a folder above: `remove` takes the files out of the cloud, and
+  touches nothing behind the link. While the question is
   open, or its answer is not applied yet, no `type-mismatch` question
-  opens at that path. After `remove`, that holds until the deletion
-  of the folder that the answer queued has ended. An earlier `remove`
+  opens at that path or at a folder above it. After `remove`, that holds
+  until the deletions that the answer queued have ended. An earlier `remove`
   answer at a path also holds the question while a later deletion
   waits there. Such an
   object can be a folder (a name that cannot be a sync path): the

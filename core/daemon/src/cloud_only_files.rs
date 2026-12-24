@@ -4,19 +4,20 @@
 //! cannot be a sync path). No deletion compared them, so they do not
 //! go with the folder. The folder stays in the cloud, it is back on
 //! this device empty, and the question names what it holds. A file
-//! that took the name of the folder here stays, and the question says
-//! so.
+//! that took the name of the folder here, or of a folder above it, stays,
+//! and the question says so.
 //!
 //! `remove` removes the named files from the cloud, each one only while
 //! it is still what the question names. A file that changed since stays
 //! and gets a question of its own. Then the folder goes on
 //! both sides, when neither side holds anything more, and a file that
-//! took its name here goes up in its place. `keep` leaves both as they
-//! are, and a file that took the name of the folder gets a walk that
+//! took its name here, or the name of a folder above it, goes up in its
+//! place. `keep` leaves both as they are, and such a file gets a walk that
 //! asks whether the file or the folder stays. A later removal of the
 //! folder asks again.
 //! Design: `docs/architecture/data-flow.md` §Decisions.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -133,6 +134,8 @@ pub enum Here {
     TheFolder,
     /// A file of the user took the name of the folder.
     YourFile,
+    /// A file of the user took the name of a folder above it.
+    UnderYourFile,
     /// A link or a special file took the name of the folder.
     SomethingElse,
 }
@@ -140,10 +143,15 @@ pub enum Here {
 impl Here {
     /// What holds `local_path` now.
     pub fn at(local_path: &Path) -> Self {
-        match std::fs::symlink_metadata(local_path) {
-            Ok(metadata) if metadata.is_file() => Self::YourFile,
-            Ok(metadata) if !metadata.is_dir() => Self::SomethingElse,
-            _ => Self::TheFolder,
+        let entry = |path: &Path| std::fs::symlink_metadata(path).ok();
+        match entry(local_path) {
+            Some(metadata) if metadata.is_file() => Self::YourFile,
+            Some(metadata) if !metadata.is_dir() => Self::SomethingElse,
+            Some(_) => Self::TheFolder,
+            None => match local_path.ancestors().skip(1).find_map(entry) {
+                Some(above) if above.is_file() => Self::UnderYourFile,
+                _ => Self::TheFolder,
+            },
         }
     }
 }
@@ -198,6 +206,15 @@ pub fn question(local_path: &Path, objects: &[UnlistedObject], here: Here) -> St
              cloud. The folder then leaves the cloud when it holds nothing more, and your file \
              takes its place there. Choose keep to keep {them} and the folder in the cloud. Vapor \
              then asks whether your file or the folder stays.{with_all}"
+        ),
+        Here::UnderYourFile => format!(
+            "The folder {path} is not on this device any more: a file of yours has the name of a \
+             folder above it. In the cloud the folder holds {what} that Vapor does not sync: \
+             {names}. {they_stay} in the cloud with the folder, and your file stays on this device. \
+             Choose remove to remove {them} from the cloud. The folders then leave the cloud when \
+             they hold nothing more, and your file takes their place there. Choose keep to keep \
+             {them} and the folder in the cloud. Vapor then asks whether your file or the folder \
+             in its place stays.{with_all}"
         ),
         Here::SomethingElse => format!(
             "You removed the folder {path} on this device, and a link or a special file has its \
@@ -282,26 +299,49 @@ pub fn evidence(folder: &RemotePath, objects: &[UnlistedObject]) -> serde_json::
     })
 }
 
-/// Whether the question about the folder `local_path` waits for an
-/// answer, or its answer is not applied yet. A `remove` answer holds
-/// until the deletion of the folder that it queued ended: until then
-/// the cloud folder can still be there.
+/// The folders at and under `folder` whose question waits for an answer, or
+/// has one that is not applied yet. The cloud keeps each of them.
+pub fn waiting_at_or_under(
+    state_db: &DurableStateDb,
+    folder: &Path,
+) -> Result<BTreeSet<PathBuf>, StateDbError> {
+    Ok(state_db
+        .decisions_at_or_under(DECISION_KIND, folder)?
+        .into_iter()
+        .filter(|decision| decision.applied_at.is_none())
+        .filter_map(|decision| decision.path)
+        .collect())
+}
+
+/// Whether a question about the folder `local_path`, or about a folder in it,
+/// decides whether the cloud folder stays: it waits for an answer, or its
+/// answer is not applied yet. A `remove` answer holds until the deletions that
+/// it queued ended: until then the cloud folder can still be there.
 pub fn is_in_question(state_db: &DurableStateDb, local_path: &Path) -> Result<bool, StateDbError> {
-    let decisions = state_db.decisions_at(DECISION_KIND, local_path)?;
-    if decisions
-        .iter()
-        .any(|decision| decision.applied_at.is_none())
-    {
-        return Ok(true);
+    let mut newest = BTreeMap::new();
+    for decision in state_db.decisions_at_or_under(DECISION_KIND, local_path)? {
+        if decision.applied_at.is_none() {
+            return Ok(true);
+        }
+        if let Some(path) = decision.path.clone() {
+            let known = newest.entry(path).or_insert_with(|| decision.clone());
+            if known.id < decision.id {
+                *known = decision;
+            }
+        }
     }
-    let removed = decisions
-        .iter()
-        .max_by_key(|decision| decision.id)
-        .is_some_and(|decision| decision.choice.as_deref() == Some(OPTION_REMOVE));
-    Ok(removed
-        && state_db
-            .queued_kinds_at(local_path)?
-            .contains(&PendingIntentKind::Delete))
+    let deletion_is_queued = |path: &Path| -> Result<bool, StateDbError> {
+        let kinds = state_db.queued_kinds_at(path)?;
+        Ok(kinds.contains(&PendingIntentKind::Delete))
+    };
+    for (path, decision) in newest {
+        if decision.choice.as_deref() == Some(OPTION_REMOVE)
+            && (deletion_is_queued(&path)? || deletion_is_queued(local_path)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Reads back what [`evidence`] wrote. `None` for evidence that does
@@ -481,6 +521,7 @@ mod tests {
         assert_eq!(Here::at(&file), Here::YourFile);
         assert_eq!(Here::at(temp.path()), Here::TheFolder);
         assert_eq!(Here::at(&temp.path().join("gone")), Here::TheFolder);
+        assert_eq!(Here::at(&file.join("a/b")), Here::UnderYourFile);
         #[cfg(unix)]
         {
             let link = temp.path().join("Linked");
@@ -506,6 +547,17 @@ mod tests {
         );
         assert!(!swap.contains("back on this device"), "{swap}");
 
+        let under = question(path, &objects, Here::UnderYourFile);
+        assert!(
+            under.contains("a file of yours has the name of a folder above it")
+                && under.contains("your file takes their place there")
+                && under.contains(
+                    "Vapor then asks whether your file or the folder in its place stays."
+                ),
+            "{under}"
+        );
+        assert!(!under.contains("back on this device"), "{under}");
+
         let taken = question(path, &objects, Here::SomethingElse);
         assert!(
             taken.contains("a link or a special file has its name there now"),
@@ -519,7 +571,12 @@ mod tests {
             taken.contains("The folder stays in the cloud while its name is taken on this device."),
             "{taken}"
         );
-        for here in [Here::TheFolder, Here::YourFile, Here::SomethingElse] {
+        for here in [
+            Here::TheFolder,
+            Here::YourFile,
+            Here::UnderYourFile,
+            Here::SomethingElse,
+        ] {
             let text = question(path, &objects, here);
             assert!(
                 !text.contains("trash"),
