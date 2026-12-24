@@ -20,7 +20,7 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "S283",
         name: "a-local-folder-on-a-share",
-        proves: "with the local folder on a network share, over SMB and over NFS, and the trash on: a file that the cloud removed goes to the trash of the share, and vapor trash restore brings it back to its name and to the cloud; a new version from the cloud lands and leaves no conflict copy; a file and a folder that get another name in the cloud get it on the share; an answer to a conflict puts the chosen version under the name on both sides; and a file that another device saves on the share under the name of a file that comes down at the same moment stays, 10 times, and so does the one that came down",
+        proves: "with the local folder on a network share, over SMB and over NFS, and the trash on: a file that the cloud removed goes to the trash of the share, and vapor trash restore brings it back to its name and to the cloud; a new version from the cloud lands and leaves no conflict copy; a file and a folder that get another name in the cloud get it on the share; an answer to a conflict puts the chosen version under the name on both sides; and a file that another device saves on the share under the name of a file that comes down at the same moment stays, 10 times, and so does the one that came down; and a file that another device saves under the name of a removed one, while this device remembers that the name is free, stays when vapor trash restore puts the removed one back, which gets a name beside it",
         needs: &[Need::NativeWatcher, Need::Filesystem, Need::Share],
         expect: Expect::Pass,
         run: a_local_folder_on_a_share,
@@ -151,6 +151,8 @@ fn a_local_folder_on_a_share(ctx: &mut Ctx) -> Result<(), Failure> {
     settle(ctx)?;
     in_each(&|p| two_files_take_one_name(p))?;
     settle(ctx)?;
+    in_each(&|p| a_restore_finds_the_name_taken(ctx, &cli, p))?;
+    settle(ctx)?;
     in_each(&|p| {
         let blocked = cli.json(&["blocked", "--profile", &p.id, "--json"])?;
         ensure!(
@@ -246,6 +248,51 @@ fn two_files_take_one_name(p: &OnAShare) -> Result<(), Failure> {
                 found == [FROM_THE_CLOUD, HERE]
             })
         })?;
+    }
+    Ok(())
+}
+
+/// The cloud removes files, and another device saves new ones on the share
+/// under their names. This device removed them itself, so it remembers that
+/// the names are free when it puts the old ones back.
+fn a_restore_finds_the_name_taken(ctx: &Ctx, cli: &Cli, p: &OnAShare) -> Result<(), Failure> {
+    const REMOVED: &str = "removed in the cloud\n";
+    const NEW: &str = "a new file of another device\n";
+    let names = ["again-1", "again-2", "again-3"];
+    let file = |name: &str| format!("{name}.txt");
+    for name in names {
+        write_file(&p.cloud(&file(name)), REMOVED)?;
+    }
+    for name in names {
+        p.both_have(&file(name), REMOVED)?;
+    }
+    ctx.settle_profile(&p.id, CONVERGE_TIMEOUT)?;
+    for name in names {
+        std::fs::remove_file(p.cloud(&file(name)))?;
+    }
+    for name in names {
+        let file = file(name);
+        ctx.wait_absent(&p.there(&file), Duration::from_secs(90))?;
+        let entry = trash_entry_of(cli, &p.id, "device", &file)
+            .ok_or_else(|| Failure::new(format!("the trash lists no {file}")))?;
+        ensure!(!p.here(&file).exists(), "{file} is there already");
+        write_file(&p.there(&file), NEW)?;
+        cli.json(&["trash", "restore", &entry, "--profile", &p.id, "--json"])?;
+        ensure!(
+            read_string(&p.there(&file))? == NEW,
+            "the restore replaced {file}, which another device had just saved"
+        );
+        let beside = format!("{name}~restored-");
+        let is_beside = std::fs::read_dir(p.there(""))?.flatten().any(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&beside)
+                && read_string(&entry.path()).is_ok_and(|text| text == REMOVED)
+        });
+        ensure!(is_beside, "{file} did not come back beside the new one");
+    }
+    // The watcher of this device tells nothing of what another one saves.
+    cli.ok(&["reconcile", "--profile", &p.id])?;
+    for name in names {
+        p.both_have(&file(name), NEW)?;
     }
     Ok(())
 }

@@ -2750,20 +2750,22 @@ This has limits:
   the folder on this device is on one, Vapor asks the server whether the
   name is free, and then renames. The question is the one of §What another
   device changes on a network share, for the folder of the name only. The
-  rename goes into that same open folder, so a new folder at the path
-  changes nothing. A volume that refuses the question, which SMB and NFS do
-  not, gets a plain look. What another device saves under the name
-  between the two is replaced, and no trash has it. They are one round trip
-  to the server apart. With no network between, 200 renames on each share
-  ended 1.3 ms after the answer on SMB in the median (2.4 ms at most), and
-  0.4 ms on NFS (3.7 ms at most). A plain look asks the memory of the Mac,
-  which is up to a minute old. The owner accepted the gap. The question
-  itself took 43 ms on SMB (93 ms at most) and 0.3 ms on NFS (13 ms at
-  most). This holds for a download, a restore from the trash, a rename that
-  follows one in the cloud, a file that gets its own name back, and an
-  answer to a conflict. No empty file claims the name here, as one does in a
-  cloud folder on a share (§A new name on a network share): a claim leaves
-  the same gap, and one that stayed would go up as an edit of the user.
+  rename goes into that same open folder, also when another device puts a
+  new folder at the path. SMB names the target by its path all the same (not
+  measured), so there the gap below holds for the new folder too. A volume
+  that refuses the question, which SMB and NFS do not, gets a plain look.
+  What another device saves under the name between the two is replaced, and
+  no trash has it. They are one round trip to the server apart. With no
+  network between, 400 renames on each share ended 1.4 ms after the answer
+  on SMB in the median (42 ms at most), and 0.5 ms on NFS (5.6 ms at most).
+  A plain look asks the memory of the Mac, which is up to a minute old. The
+  owner accepted the gap. The question itself took 43 ms on SMB (93 ms at
+  most) and 0.3 ms on NFS (13 ms at most). This holds for a download, a
+  restore from the trash, a rename that follows one in the cloud, a file
+  that gets its own name back, and an answer to a conflict. No empty file
+  claims the name here, as one does in a cloud folder on a share (§A new
+  name on a network share): a claim leaves the same gap, and one that stayed
+  would go up as an edit of the user.
 - A folder that a Mac removes when it is empty takes a file with it that
   came in that instant, when the name of the file starts with `._`. No
   call of macOS prevents it.
