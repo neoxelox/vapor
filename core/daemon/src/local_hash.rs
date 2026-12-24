@@ -5,8 +5,8 @@
 //! file, when a download displaces it, and when a walk finds a file a
 //! crash left set aside. Only a worker reads the file. The tick thread
 //! uses the answer while the file still has the size, the modification
-//! time, and the number the worker saw, which is the trust the quick
-//! check gives everywhere else. With no such answer the file counts as
+//! time, the number, and the time of the last change the worker saw,
+//! which is the trust the quick check gives everywhere else. With no such answer the file counts as
 //! changed, the side that keeps data.
 
 use std::collections::HashMap;
@@ -98,6 +98,38 @@ fn hash_small_file(path: &Path, algorithm: HashAlgorithm) -> Option<LocalFileHas
         version,
         content_hash,
     })
+}
+
+/// Reads one regular file of any size, a hash step at a time. `may_read` is
+/// asked before each step, and a read that has to stop begins again later.
+/// `None` when the file cannot be read or changed while it was read.
+fn hash_in_steps(
+    path: &Path,
+    algorithm: HashAlgorithm,
+    may_read: &dyn Fn() -> bool,
+) -> Result<Option<LocalFileHash>, HashingOnHold> {
+    let Some((size_bytes, version)) = version_in(None, path) else {
+        return Ok(None);
+    };
+    let Ok(mut hasher) = crate::executor::StreamingFileHash::open(path, algorithm) else {
+        return Ok(None);
+    };
+    let content_hash = loop {
+        if !may_read() {
+            return Err(HashingOnHold);
+        }
+        match hasher.step(constants::engine::HASH_STAGE_STEP_BYTES) {
+            Ok(Some(content_hash)) => break content_hash,
+            Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+    };
+    let is_as_it_was = file_state(path) == Some((size_bytes, version.modified_at));
+    Ok(is_as_it_was.then_some(LocalFileHash {
+        size_bytes,
+        version,
+        content_hash,
+    }))
 }
 
 /// A file here that a pair of two names rests on: it has the size and the time
@@ -213,7 +245,7 @@ pub(crate) struct DisplacedFileCheck {
 }
 
 /// Only the content of a file can answer, and the throttle puts
-/// hashing on hold: nothing was read.
+/// hashing on hold: the read did not begin, or did not come to its end.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct HashingOnHold;
 
@@ -221,7 +253,9 @@ impl DisplacedFileCheck {
     /// Reads the file when only its content can say that it equals the
     /// downloaded payload or the bytes last synced: the quick check
     /// does not clear it, and its size is the size of one of the two.
-    /// `may_read` is asked before the read.
+    /// A file of more than one hash step is read only when it has the size
+    /// and the time of its row, as one that the user opened: any other one
+    /// was edited, or is new. `may_read` is asked before each step.
     pub fn run(
         &self,
         incoming_size_bytes: u64,
@@ -237,13 +271,13 @@ impl DisplacedFileCheck {
         }
         let size_could_match = size_bytes == incoming_size_bytes
             || index.is_some_and(|index| index.size_bytes == size_bytes);
-        if !size_could_match || size_bytes > constants::engine::HASH_STAGE_STEP_BYTES {
+        let is_worth_a_long_read =
+            index.is_some_and(|index| index.only_the_content_tells(size_bytes, Some(version)));
+        let is_small = size_bytes <= constants::engine::HASH_STAGE_STEP_BYTES;
+        if !size_could_match || !(is_small || is_worth_a_long_read) {
             return Ok(None);
         }
-        if !may_read() {
-            return Err(HashingOnHold);
-        }
-        Ok(hash_small_file(&self.local_path, self.algorithm))
+        hash_in_steps(&self.local_path, self.algorithm, may_read)
     }
 }
 
@@ -330,6 +364,7 @@ mod tests {
             size_bytes: body.len() as u64,
             local_modified_at,
             local_number: None,
+            local_changed_at: None,
             remote_modified_at: None,
             last_op_id: String::new(),
             updated_at: SystemTime::UNIX_EPOCH,
@@ -458,6 +493,7 @@ mod tests {
 
         // Same size, later time: the bytes may be other bytes now.
         let version = version.expect("mtime");
+        let first = version;
         let later = LocalVersion {
             modified_at: version.modified_at + Duration::from_secs(5),
             ..version
@@ -471,7 +507,10 @@ mod tests {
         set_modified(&other, version.modified_at);
         fs::rename(&other, &file).expect("it takes the path");
         let (size, version) = state_of(&file);
-        let is_told_apart = version.expect("mtime").number.is_some();
+        // Windows gives a file no number, and can give a new one the creation
+        // time of the file that had its name.
+        let is_told_apart = version != Some(first);
+        assert!(is_told_apart || cfg!(windows));
         assert_eq!(
             hashes.hash_of(&file, size, version).is_none(),
             is_told_apart
@@ -505,6 +544,53 @@ mod tests {
         let version = state_of(&file).1.expect("a time");
         let row = index_row(&file, b"last sync!", Some(version.modified_at));
         assert!(read(check(Some(row)), 10).is_none());
+    }
+
+    /// The Finder gave a large file a tag. Only that file gets a long read: a
+    /// large one with another time was edited.
+    #[test]
+    fn a_large_displaced_file_is_read_when_only_its_content_can_say() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let file = temp.path().join("movie.bin");
+        let step = constants::engine::HASH_STAGE_STEP_BYTES;
+        fs::write(&file, vec![b'x'; step as usize + 1]).expect("seed");
+        let (size, version) = state_of(&file);
+        let version = version.expect("a time");
+        let row = |modified_at, changed_at| {
+            let mut row = index_row(&file, b"", Some(modified_at));
+            row.size_bytes = size;
+            row.local_changed_at = Some(changed_at);
+            row
+        };
+        let now = version.changed_at.unwrap_or(version.modified_at);
+        let earlier = now - Duration::from_secs(5);
+        let check = |row| DisplacedFileCheck {
+            local_root: None,
+            local_path: file.clone(),
+            index: Some(row),
+            algorithm: HashAlgorithm::Sha256,
+        };
+        let opened = check(row(version.modified_at, earlier));
+        let steps = std::cell::Cell::new(0);
+        let read = opened.run(4, &|| {
+            steps.set(steps.get() + 1);
+            true
+        });
+        let hash = read.expect("hashing is allowed").expect("a hash");
+        let whole =
+            vapor_providers::filesystem::hash_hex_of_file_with(&file, HashAlgorithm::Sha256);
+        assert!(hash.was(&whole.expect("the hash of the file")));
+        assert!(steps.get() > 1, "the hold is asked for between two steps");
+        // The hold comes in the middle of the read.
+        steps.set(0);
+        let held = opened.run(4, &|| {
+            steps.set(steps.get() + 1);
+            steps.get() < 2
+        });
+        assert_eq!(held, Err(HashingOnHold));
+
+        let edited = check(row(version.modified_at - Duration::from_secs(5), earlier));
+        assert_eq!(edited.run(4, &|| true), Ok(None));
     }
 
     #[test]

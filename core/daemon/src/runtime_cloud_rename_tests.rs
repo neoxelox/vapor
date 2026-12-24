@@ -23,6 +23,8 @@ use vapor_providers::{
 };
 use vapor_shared::SyncMode;
 
+#[path = "runtime_change_time_tests.rs"]
+mod change_times;
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
 #[path = "runtime_file_moved_over_tests.rs"]
@@ -5443,9 +5445,45 @@ fn tag_as_theirs(device: &Device, path: &str) {
     .expect("the tag of another device");
 }
 
-/// A scan compares a file whose cloud object has another tag than its row. So
-/// a row holds the tag of its object after each way in which a row comes, or
-/// each start would read the file again.
+/// Scans everything. The scan may queue no work, move no byte, and ask the cloud
+/// about no file.
+fn a_scan_asks_nothing(device: &mut Device, case: &str) {
+    {
+        let mut book = device.cloud.book();
+        book.stats.clear();
+        book.hash_reads.clear();
+    }
+    let before = device.cloud.traffic();
+
+    let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
+    let state_db = device.running().runtime.state_db_mut();
+    state_db
+        .enqueue_intent(&root, PendingIntentKind::ReconcileSubtree, now)
+        .expect("the second scan");
+    let mut quiet_ticks = 0;
+    while quiet_ticks < 3 {
+        device.tick(6_000);
+        let state_db = device.runtime().state_db();
+        let queue = state_db.list_queue_intents(100).expect("queue");
+        let work: Vec<_> = (queue.iter())
+            .filter(|intent| intent.kind != PendingIntentKind::ReconcileSubtree)
+            .map(|intent| (&intent.path, intent.kind))
+            .collect();
+        assert!(work.is_empty(), "{case}: the scan queued {work:?}");
+        quiet_ticks = if queue.is_empty() { quiet_ticks + 1 } else { 0 };
+    }
+
+    assert_eq!(device.cloud.traffic(), before, "{case}");
+    let book = device.cloud.book();
+    let asked = (book.stats.clone(), book.hash_reads.clone());
+    assert_eq!(asked, Default::default(), "{case}: what the scan asked");
+}
+
+/// A scan compares a file whose cloud object has another tag than its row, or
+/// whose time of the last change is another one. So a row holds the tag of its
+/// object and the time of its file after each way in which a row comes, or each
+/// start would read the file again. Vapor renames and tags files itself: that
+/// moves the time, and the first scan after it already reads nothing.
 #[test]
 fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
     use SyncMode::{PullOnly, PushOnly, TwoWay};
@@ -5456,7 +5494,7 @@ fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
     fn rename(device: &Device, from: &str, to: &str) {
         std::fs::rename(device.local(from), device.local(to)).expect("a rename on this device");
     }
-    let ways: [(&str, SyncMode, Act); 24] = [
+    let ways: [(&str, SyncMode, Act); 26] = [
         ("an upload", TwoWay, |d| save(d, "docs/new.txt", b"new")),
         ("an edit that goes up", TwoWay, |d| {
             save(d, "docs/a.txt", b"an edit")
@@ -5540,7 +5578,26 @@ fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
         ("a mirror that takes an edit back here", PullOnly, |d| {
             save(d, "docs/a.txt", b"an edit");
         }),
+        ("a file back from the trash", TwoWay, |d| {
+            d.cloud.remove("docs/a.txt");
+            d.converge();
+            let trash = d.runtime().trash().expect("trash");
+            let entry = trash.list().pop().expect("the file in the trash");
+            trash.restore(&entry.id).expect("it comes back");
+        }),
+        (
+            "a file that another device changed and renamed",
+            TwoWay,
+            |d| {
+                theirs(d, "docs/a.txt", b"an edit");
+                d.cloud.rename("docs/a.txt", "docs/c.txt");
+            },
+        ),
     ];
+    // Another device gave the object a new tag and the same bytes, or its tag
+    // alone: the first scan looks one time.
+    let looks_one_time =
+        |way: &str| way.starts_with("another tag") || way.starts_with("the same bytes");
     for without_ids in [false, true] {
         for (way, mode, act) in &ways {
             let case = format!("{way}, without ids: {without_ids}");
@@ -5553,6 +5610,13 @@ fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
             device.converge();
             act(&mut device);
             device.converge();
+            if !looks_one_time(way) {
+                if change_times::a_write_shows(&device) {
+                    let others = change_times::rows_that_say_another_time(&device);
+                    assert!(others.is_empty(), "{case}: {others:?}");
+                }
+                a_scan_asks_nothing(&mut device, &format!("the first scan, {case}"));
+            }
             // The first scan is the one of a start. A mirror asks at its first
             // start only, and this device answers at each one.
             if *mode == TwoWay {
@@ -5562,35 +5626,7 @@ fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
             } else {
                 device.scan();
             }
-            {
-                let mut book = device.cloud.book();
-                book.stats.clear();
-                book.hash_reads.clear();
-            }
-            let before = device.cloud.traffic();
-
-            let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
-            let state_db = device.running().runtime.state_db_mut();
-            state_db
-                .enqueue_intent(&root, PendingIntentKind::ReconcileSubtree, now)
-                .expect("the second scan");
-            let mut quiet_ticks = 0;
-            while quiet_ticks < 3 {
-                device.tick(6_000);
-                let state_db = device.runtime().state_db();
-                let queue = state_db.list_queue_intents(100).expect("queue");
-                let work: Vec<_> = (queue.iter())
-                    .filter(|intent| intent.kind != PendingIntentKind::ReconcileSubtree)
-                    .map(|intent| (&intent.path, intent.kind))
-                    .collect();
-                assert!(work.is_empty(), "{case}: the scan queued {work:?}");
-                quiet_ticks = if queue.is_empty() { quiet_ticks + 1 } else { 0 };
-            }
-
-            assert_eq!(device.cloud.traffic(), before, "{case}");
-            let book = device.cloud.book();
-            let asked = (book.stats.clone(), book.hash_reads.clone());
-            assert_eq!(asked, Default::default(), "{case}: what the scan asked");
+            a_scan_asks_nothing(&mut device, &case);
         }
     }
 }

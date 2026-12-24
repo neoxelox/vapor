@@ -443,11 +443,11 @@ fn settle_names(
     })
 }
 
-/// Says whether the rows hold the number of each file, and takes the numbers
-/// off all of them when something else gave them than the folder and the
-/// volume that are here now. After the restore of a disk each file has another
-/// number, and none was replaced. Returns whether the numbers of a folder
-/// before went. A look that fails changes nothing, and neither does a folder
+/// Says whether the rows hold the number of each file and the time of its last
+/// change, and takes both off all of them when something else gave them than the
+/// folder and the volume that are here now. After the restore of a disk each file
+/// has others, and none was replaced or changed. Returns whether the numbers of a
+/// folder before went. A look that fails changes nothing, and neither does a folder
 /// with no marker: the disk of the root can have left.
 pub fn settle_file_numbers(
     state_db: &mut DurableStateDb,
@@ -481,6 +481,10 @@ pub fn settle_file_numbers(
         })?;
     }
     state_db.keep_the_numbers_of_files(found.is_some());
+    let keeps_change_times = vapor_platform::fs_ops::volume_keeps_change_times(root);
+    #[cfg(test)]
+    let keeps_change_times = keeps_change_times && !NO_CHANGE_TIMES.get();
+    state_db.keep_the_change_times_of_files(found.is_some() && keeps_change_times);
     Ok(noted.is_some() && noted != found)
 }
 
@@ -828,6 +832,10 @@ thread_local! {
     /// Every volume is one that does not tell its folders apart, for the code
     /// that runs on this thread.
     pub(crate) static NOTHING_TELLS_FOLDERS_APART: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// The volume keeps the number of a file, and no time of its last change, as
+    /// HFS+ does.
+    pub(crate) static NO_CHANGE_TIMES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
@@ -4750,6 +4758,7 @@ mod tests {
             let version = crate::local_version::LocalVersion {
                 modified_at: at(1),
                 number: Some(u64::MAX - 1),
+                changed_at: None,
             };
             state_db
                 .record_synced_version(&file, "hash", 1, Some(version), None, "op", at(1))

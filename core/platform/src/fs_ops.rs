@@ -3158,6 +3158,27 @@ fn change_time_impl(metadata: &std::fs::Metadata) -> Option<std::time::SystemTim
     metadata.modified().ok().max(metadata.created().ok())
 }
 
+/// Whether the content of a file is not on this disk. iCloud Drive takes it off
+/// to save room, and so does each other program that keeps files with the File
+/// Provider of macOS. The file keeps its name, its size, and its date, and a read
+/// brings the content back. `false` where the system has no such state.
+pub fn content_is_away(metadata: &std::fs::Metadata) -> bool {
+    content_is_away_impl(metadata)
+}
+
+#[cfg(target_os = "macos")]
+fn content_is_away_impl(metadata: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    /// `SF_DATALESS` of `sys/stat.h`.
+    const DATALESS: u32 = 0x4000_0000;
+    metadata.st_flags() & DATALESS != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn content_is_away_impl(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// The identity of an entry on its volume: the device number and the
 /// inode on Unix. It stays with a folder that gets another name on the
 /// same volume. `None` where the metadata does not carry one (Windows).

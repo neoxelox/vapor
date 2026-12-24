@@ -2973,7 +2973,7 @@ impl ReconcileWalker {
                         let the_cloud_changed = local.size_bytes != remote.size_bytes
                             || remote_touched_since_last_sync(state_db, &local_path, &remote)?;
                         let here = file_since_last_sync(state_db, &local_path, &local)?;
-                        if here == SinceLastSync::AnotherFile && !the_cloud_changed {
+                        if here == SinceLastSync::OnlyTheContentTells && !the_cloud_changed {
                             batch.push((local_path, PendingIntentKind::CompareContent, now));
                             continue;
                         }
@@ -3636,9 +3636,10 @@ fn synced_under_a_third_spelling(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SinceLastSync {
     Unchanged,
-    /// Another file with the size and the time of the synced one is at the
-    /// path. Its content decides, and only a worker reads it.
-    AnotherFile,
+    /// The file has the size and the time of the synced one. It is another one,
+    /// or something changed it since. Its content decides, and only a worker
+    /// reads it.
+    OnlyTheContentTells,
     Touched,
 }
 
@@ -3655,8 +3656,8 @@ enum SinceLastSync {
 /// here now. The planner hashes the file one time and records its
 /// time, so the next walk passes on the quick check.
 ///
-/// A row that has no number yet takes the one of this file, which says nothing
-/// about it.
+/// A row that has no number yet takes the one of this file, and the time of its
+/// last change, which say nothing about it.
 fn file_since_last_sync(
     state_db: &mut DurableStateDb,
     local_path: &Path,
@@ -3665,8 +3666,8 @@ fn file_since_last_sync(
     let Some(row) = state_db.sync_index(local_path)? else {
         return Ok(SinceLastSync::Touched);
     };
-    if row.is_only_another_file(local.size_bytes, local.version) {
-        return Ok(SinceLastSync::AnotherFile);
+    if row.only_the_content_tells(local.size_bytes, local.version) {
+        return Ok(SinceLastSync::OnlyTheContentTells);
     }
     if !row.is_the_version(local.size_bytes, local.version) {
         return Ok(SinceLastSync::Touched);

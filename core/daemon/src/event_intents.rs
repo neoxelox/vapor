@@ -103,9 +103,10 @@ pub enum PendingIntentKind {
     /// Remote delete → remove the local replica.
     ApplyRemoteDelete,
     ReconcileSubtree,
-    /// Another file with the size and the time of the synced one is at the
-    /// path, and the cloud did not change: read it, and send it only when its
-    /// content differs. A scan finds it.
+    /// The file at the path has the size and the time of the synced one, and it
+    /// is another one, or something changed it since. The cloud holds what
+    /// synced. Read the file, and send it only when its content differs. A scan
+    /// asks for it, and so does a rename that came from the cloud.
     CompareContent,
 }
 

@@ -23,7 +23,7 @@ fn put_another_file(device: &Device, path: &str, body: &str) {
 
 /// A device in sync with `files` files of [`SYNCED`], all with one time. `None`
 /// where nothing tells its files apart.
-fn device_with(files: usize, sync_mode: SyncMode, without_ids: bool) -> Option<Device> {
+pub(super) fn device_with(files: usize, sync_mode: SyncMode, without_ids: bool) -> Option<Device> {
     let mut device = Device::new(SyncMode::TwoWay);
     device.cloud.book().without_ids = without_ids;
     if !numbers_count_at(&device.watch_root) {
@@ -43,10 +43,13 @@ fn device_with(files: usize, sync_mode: SyncMode, without_ids: bool) -> Option<D
 
 /// Puts `count` more synced files on both sides, with the rows that a sync
 /// writes: a thousand uploads would take most of the time of a test.
-fn add_synced_files(device: &Device, count: usize) {
+pub(super) fn add_synced_files(device: &Device, count: usize) {
     let mut state_db = DurableStateDb::open(device.temp.path().join("state/vapor.sqlite"))
         .expect("the state database");
     state_db.keep_the_numbers_of_files(true);
+    state_db.keep_the_change_times_of_files(vapor_platform::fs_ops::volume_keeps_change_times(
+        &device.watch_root,
+    ));
     let hash = vapor_providers::filesystem::hash_hex_of_bytes(SYNCED.as_bytes());
     let at = timestamp_ms(device.now_ms);
     let added = state_db.in_one_write(|state_db| {

@@ -667,11 +667,11 @@ Vapor's trash off, such a file is gone at once.
 - [ ] P-192 (fault) Put a changed file back in a `pull-only` profile also
       when it has the size and the date of the synced one. The user or a
       tool changes a file on this device, and the mirror compares only the
-      size, the date, and the number of the file. On exFAT, FAT32, a
-      network share, and Windows there is no number, so any other file
-      with the same size and date stays. On a normal disk only a tool that
-      writes into the same file and sets the old date does it. The cloud
-      stays right, and nothing is lost. The cases are named in
+      size, the date, the number, and the time of the last change of the
+      file. On exFAT, FAT32, a network share, and Windows there is no
+      number and no such time, so any other file with the same size and
+      date stays. HFS+ has the number only, so a write into the same file
+      with the old date stays there. On APFS nothing stays. The cloud stays right, and nothing is lost. The cases are named in
       `is_a_known_gap` in
       `core/daemon/src/runtime_file_moved_over_tests.rs`. Done when a
       report of the watcher for such a file reads its content one time,

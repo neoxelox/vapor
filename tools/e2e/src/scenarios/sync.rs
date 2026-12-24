@@ -157,6 +157,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: another_file_of_the_same_size_and_time,
         },
         Scenario {
+            id: "S302",
+            name: "write-with-the-old-date-while-stopped",
+            proves: "while Vapor does not run, a tool writes into two synced files and gives them their old size and date, and the folder of one of them gets another name; the next start sends both, and the renamed folder is still one move",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: write_with_the_old_date_while_stopped,
+        },
+        Scenario {
             id: "S299",
             name: "write-with-the-old-date-before-a-move",
             proves: "a tool writes into a synced file and gives it its old size and date while sync is paused, and the folder of the file moves into another one while Vapor does not run; after the next start the cloud has the new content at the new place, and the folder is still one move",
@@ -1428,6 +1436,68 @@ fn another_file_of_the_same_size_and_time(ctx: &mut Ctx) -> Result<(), Failure> 
     ensure!(
         [inode_of(&licences[0])?, inode_of(&licences[1])?] == sent,
         "a copy with the same content went to the cloud again"
+    );
+    Ok(())
+}
+
+fn write_with_the_old_date_while_stopped(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let mark = ctx.mark();
+    for folder in ["lib/package", "app"] {
+        write_file(
+            &home.local.join(folder).join("index.js"),
+            "module.exports = 1;",
+        )?;
+    }
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    for folder in ["lib/package", "app"] {
+        ctx.wait_same_content(
+            &home.local.join(folder).join("index.js"),
+            &home.cloud.join(folder).join("index.js"),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let folder = inode_of(&home.cloud.join("lib"))?;
+
+    // No watcher runs, and each file has its old size, its old date, and its old
+    // number. Only the time of its last change is another one.
+    ctx.stop_daemon(first)?;
+    for file in ["lib/package/index.js", "app/index.js"] {
+        let file = home.local.join(file);
+        let before = fs::metadata(&file)?;
+        let mut writer = fs::File::options().write(true).open(&file)?;
+        std::io::Write::write_all(&mut writer, b"module.exports = 2;")?;
+        writer.set_modified(before.modified()?)?;
+        drop(writer);
+        let after = fs::metadata(&file)?;
+        ensure!(
+            after.len() == before.len() && after.modified()? == before.modified()?,
+            "the write shows in the size or in the date of the file"
+        );
+    }
+    fs::rename(home.local.join("lib"), home.local.join("lib-new"))?;
+    ctx.start_daemon()?;
+
+    for file in ["lib-new/package/index.js", "app/index.js"] {
+        ctx.wait_exists(&home.cloud.join(file), CONVERGE_TIMEOUT)?;
+        ctx.wait_same_content(
+            &home.local.join(file),
+            &home.cloud.join(file),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for file in ["lib-new/package/index.js", "app/index.js"] {
+        ensure!(
+            read_string(&home.cloud.join(file))? == "module.exports = 2;",
+            "the cloud holds the old content of {file}"
+        );
+    }
+    ensure!(
+        inode_of(&home.cloud.join("lib-new"))? == folder,
+        "the folder is not one move"
     );
     Ok(())
 }
