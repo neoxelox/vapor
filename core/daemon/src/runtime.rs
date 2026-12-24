@@ -1493,6 +1493,23 @@ pub struct DaemonRuntime {
     moved_folders: std::collections::VecDeque<PathBuf>,
     /// The paths of work that ran when a rule came that hides them.
     hidden_in_work: std::collections::BTreeSet<PathBuf>,
+    /// The paths in work when new rules hid changed files, with the size and
+    /// the time of each such file. The work can be the upload of one of them
+    /// under the name that it had, and its row comes when the upload lands.
+    renamed_in_work: std::collections::BTreeMap<PathBuf, crate::rule_marks::HiddenChanges>,
+    /// The rows written that wait for the question to the rules. An error
+    /// keeps what is left for the next tick.
+    rows_to_mark: std::collections::VecDeque<crate::state_db::RowsWritten>,
+    /// The changes here that new rules can hide under a name that no row has.
+    unsynced_changes: crate::rule_marks::UnsyncedChanges,
+    /// The number of the last rules for which they were collected.
+    changes_collected_for: u64,
+    /// The last run stopped in the middle of a pass, and this one did not end
+    /// its first pass yet.
+    marks_every_row: bool,
+    /// The next tick panics after its work.
+    #[cfg(test)]
+    panics_after_its_work: bool,
     /// The number of the last ignore-rule rebuild whose landing this
     /// runtime acted on.
     seen_rules_landed: u64,
@@ -1815,6 +1832,7 @@ impl DaemonRuntime {
             || !self.walks_waiting_for_rules.is_empty()
             || self.marks_under_way.is_some()
             || !self.moved_folders.is_empty()
+            || !self.unsynced_changes.places.is_empty()
         {
             return true;
         }
@@ -1908,6 +1926,8 @@ impl DaemonRuntime {
         let mut follow_ups_written = false;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let report = self.tick_in_batch(now, throttle_inputs);
+            #[cfg(test)]
+            assert!(!self.panics_after_its_work, "a test asked for this panic");
             // After the last harvest of the tick and inside its batch:
             // a provider reports the work it owes for a write before
             // the transfer ends, so the record is saved with the sync
@@ -1928,6 +1948,9 @@ impl DaemonRuntime {
             marked?;
             Ok(report)
         }));
+        if outcome.is_err() {
+            self.note_rows_that_no_rule_saw(now);
+        }
         let committed = self.state_db.commit_batch();
         if follow_ups_written && committed.is_ok() {
             self.unsaved_follow_ups.clear();
@@ -1976,6 +1999,8 @@ impl DaemonRuntime {
         self.apply_pending_control_requests(now)?;
         self.sample_throttle_inputs(now, throttle_inputs);
         self.queue_whole_scope_scan_when_due(now)?;
+        // What an error left in the last tick, under the rules of that tick.
+        self.mark_rows_written_under_a_rule(now)?;
         self.reload_path_filter_if_requested(now)?;
         if !self.mark_what_new_rules_hide(now)? {
             self.publish_status();
@@ -2977,7 +3002,8 @@ impl DaemonRuntime {
     /// database holds the digest of the rules in force while no pass is open:
     /// a start under the same rules needs none then. After a stop in the
     /// middle of a pass, the rules that it asked can be gone, and nobody knows
-    /// which files they hid. The first scan carries no removal over then.
+    /// which files they hid. So every row gets the mark then, and the first scan
+    /// takes it away from each file that is on both sides.
     fn mark_what_new_rules_hide(&mut self, now: SystemTime) -> Result<bool, DaemonRuntimeError> {
         use std::sync::atomic::Ordering;
         let (Some(filter), Some(marked)) = (self.path_filter.clone(), self.rules_marked.clone())
@@ -2993,12 +3019,28 @@ impl DaemonRuntime {
                 && self.sync_scope.sync_mode == vapor_shared::SyncMode::TwoWay
             {
                 logging::info(
-                    "The last run ended while new ignore rules were taken in; the next scan merges both sides and removes nothing",
+                    "The last run ended while new ignore rules were taken in; no removal is carried over before the next scan compared both sides",
                     &[("profile_id", self.profile_id.clone())],
                 );
-                self.state_db
-                    .set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
+                self.marks_every_row = true;
                 self.enqueue_startup_reconstruction_reconcile(now)?;
+            }
+        }
+        // Before a pass of earlier rules goes on: a file that was renamed can
+        // leave this device at any moment, and then nothing says what it was.
+        let (last, number) = (marked.load(Ordering::Acquire), filter.rules_number());
+        if number > self.changes_collected_for {
+            let places = self.places_of_unsynced_changes()?;
+            self.unsynced_changes.places.extend(places);
+            self.changes_collected_for = number;
+        }
+        if !self.unsynced_changes.places.is_empty() {
+            let (state_db, changes) = (&self.state_db, &mut self.unsynced_changes);
+            let is_over = filter.with_rules_between(last, number, |rules| {
+                crate::rule_marks::look_at_changes(state_db, rules, changes)
+            })?;
+            if !is_over {
+                return self.leave_the_pass_open(now);
             }
         }
         loop {
@@ -3008,17 +3050,25 @@ impl DaemonRuntime {
                 None if number > last => {
                     // It looks at the rows of each folder too.
                     self.moved_folders.clear();
+                    let hidden = Arc::new(std::mem::take(&mut self.unsynced_changes.hidden));
+                    if !hidden.is_empty() {
+                        let in_work = self.staged_executor.paths_in_work();
+                        self.renamed_in_work
+                            .extend(in_work.into_iter().map(|path| (path, hidden.clone())));
+                    }
                     crate::rule_marks::Pass {
-                        folder: None,
                         upto: number,
-                        after: None,
+                        every_row: self.marks_every_row,
+                        hidden_changes: hidden,
+                        ..Default::default()
                     }
                 }
-                None => match self.moved_folders.pop_front() {
+                // It leaves the list when its pass is over.
+                None => match self.moved_folders.front().cloned() {
                     Some(folder) => crate::rule_marks::Pass {
                         folder: Some(folder),
                         upto: number,
-                        after: None,
+                        ..Default::default()
                     },
                     None => return Ok(true),
                 },
@@ -3059,51 +3109,105 @@ impl DaemonRuntime {
                     )
                 })?;
                 if !is_over {
-                    self.state_db.set_state(key, open, now)?;
                     self.marks_under_way = Some(pass);
-                    self.tick_waker.notify();
-                    if let crate::provider_jobs::ProviderCallMode::Threaded { waker: Some(waker) } =
-                        &self.provider_call_mode
-                    {
-                        waker.notify();
-                    }
-                    return Ok(false);
+                    return self.leave_the_pass_open(now);
                 }
-                if self.moved_folders.is_empty() {
+                let was_the_last = self.moved_folders.len() == usize::from(pass.folder.is_some());
+                if was_the_last {
                     self.state_db.set_state(key, &digest, now)?;
                 }
             }
-            if pass.folder.is_none() {
+            if pass.folder.is_some() {
+                self.moved_folders.pop_front();
+            } else {
+                self.marks_every_row = false;
                 marked.store(pass.upto, Ordering::Release);
                 filter.forget_marked_rules();
             }
         }
     }
 
+    /// Something is left to look at under new rules. The next tick goes on with
+    /// it at once.
+    fn leave_the_pass_open(&mut self, now: SystemTime) -> Result<bool, DaemonRuntimeError> {
+        self.state_db.set_state(
+            constants::state::RULES_MARKED_KEY,
+            constants::state::RULES_MARKED_OPEN,
+            now,
+        )?;
+        self.tick_waker.notify();
+        if let crate::provider_jobs::ProviderCallMode::Threaded { waker: Some(waker) } =
+            &self.provider_call_mode
+        {
+            waker.notify();
+        }
+        Ok(false)
+    }
+
+    /// Where something changed on this device that the cloud does not know yet:
+    /// what the watcher reported, and the newest rows of the queue.
+    fn places_of_unsynced_changes(&self) -> Result<Vec<PathBuf>, StateDbError> {
+        let mut places = std::collections::BTreeSet::new();
+        if let Some(recorder) = &self.recorder {
+            recorder.with_state(|changes| {
+                places.extend(changes.pending_paths().map(Path::to_path_buf));
+            });
+        }
+        places.extend(
+            self.events_waiting_for_rules
+                .iter()
+                .map(|event| event.path.clone()),
+        );
+        for kind in [
+            PendingIntentKind::Upload,
+            PendingIntentKind::Rename,
+            PendingIntentKind::ReconcileSubtree,
+        ] {
+            places.extend(self.state_db.queued_paths_of_kind(kind)?);
+        }
+        Ok(places.into_iter().collect())
+    }
+
     /// Marks each row that this tick wrote for a name that a rule hides, or
     /// that a rule hid while the work ran: a transfer that runs when the rule
     /// comes goes to its end. A folder that moved can hold many rows. They get
     /// their pass before any other work of the next tick.
+    ///
+    /// When the rule is gone, the scan of its end can have passed the folder
+    /// before the file landed. A walk of the folder takes the mark away from a
+    /// file that is on both sides, so the next removal here is one again.
     fn mark_rows_written_under_a_rule(
         &mut self,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         use crate::state_db::RowsWritten;
-        for rows in self.state_db.take_rows_written() {
+        self.rows_to_mark.extend(self.state_db.take_rows_written());
+        while let Some(rows) = self.rows_to_mark.front().cloned() {
             match rows {
                 RowsWritten::File(file) => {
-                    let is_hidden = self.hidden_in_work.contains(&file)
-                        || self
-                            .path_filter
-                            .as_ref()
-                            .is_some_and(|filter| filter.should_ignore_kind(&file, false));
-                    if is_hidden {
+                    let is_hidden = self
+                        .path_filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.should_ignore_kind(&file, false));
+                    let was_hidden = !is_hidden
+                        && (self.hidden_in_work.contains(&file)
+                            || self.got_a_hidden_name_in_work(&file)?);
+                    if is_hidden || was_hidden {
                         self.state_db.mark_hidden_rows(
                             &file,
                             crate::state_db::HiddenRows::At,
                             crate::state_db::HiddenBy::IgnoreRule,
                             now,
                         )?;
+                    }
+                    if was_hidden {
+                        let folder = file.parent().unwrap_or(&file).to_path_buf();
+                        self.state_db.enqueue_intents_coalesced(
+                            &[(folder, PendingIntentKind::ReconcileSubtree, now)],
+                            crate::safeguards::IntentSource::Fresh,
+                        )?;
+                        self.hidden_in_work.remove(&file);
+                        self.renamed_in_work.remove(&file);
                     }
                 }
                 RowsWritten::Under(folder) => {
@@ -3115,12 +3219,53 @@ impl DaemonRuntime {
                     self.moved_folders.push_back(folder);
                 }
             }
+            self.rows_to_mark.pop_front();
         }
-        if !self.hidden_in_work.is_empty() {
+        if !self.hidden_in_work.is_empty() || !self.renamed_in_work.is_empty() {
             let in_work = self.staged_executor.paths_in_work();
             self.hidden_in_work.retain(|path| in_work.contains(path));
+            self.renamed_in_work
+                .retain(|path, _| in_work.contains(path));
         }
         Ok(())
+    }
+
+    /// Whether the file that the row of `file` describes got a name that rules
+    /// hid, while its upload ran ([`Self::renamed_in_work`]).
+    fn got_a_hidden_name_in_work(&self, file: &Path) -> Result<bool, StateDbError> {
+        let Some(hidden) = self.renamed_in_work.get(file) else {
+            return Ok(false);
+        };
+        let row = self.state_db.sync_index(file)?;
+        let version = row.and_then(|row| {
+            let time = row
+                .local_modified_at?
+                .duration_since(SystemTime::UNIX_EPOCH);
+            Some((row.size_bytes, i64::try_from(time.ok()?.as_millis()).ok()?))
+        });
+        Ok(version.is_some_and(|version| hidden.contains(&version))
+            && !crate::name_collision::exactly_present(file))
+    }
+
+    /// A tick that panics saves the rows that it wrote, and this runtime ends
+    /// before it asked the rules about them. The next one starts as after a
+    /// stop in the middle of a pass.
+    fn note_rows_that_no_rule_saw(&mut self, now: SystemTime) {
+        self.rows_to_mark.extend(self.state_db.take_rows_written());
+        if self.rows_to_mark.is_empty() && self.moved_folders.is_empty() {
+            return;
+        }
+        let noted = self.state_db.set_state(
+            constants::state::RULES_MARKED_KEY,
+            constants::state::RULES_MARKED_OPEN,
+            now,
+        );
+        if let Err(error) = noted {
+            logging::warning(
+                "Could not note that rows wait for the question to the ignore rules",
+                &[("error", error.to_string())],
+            );
+        }
     }
 
     /// Takes in what a read of the ignore files said of the folders whose
@@ -4135,6 +4280,13 @@ impl DaemonRuntime {
             rows_in_one_part: crate::rule_marks::ROWS_IN_ONE_PART,
             moved_folders: std::collections::VecDeque::new(),
             hidden_in_work: std::collections::BTreeSet::new(),
+            renamed_in_work: std::collections::BTreeMap::new(),
+            rows_to_mark: std::collections::VecDeque::new(),
+            unsynced_changes: crate::rule_marks::UnsyncedChanges::default(),
+            changes_collected_for: 0,
+            marks_every_row: false,
+            #[cfg(test)]
+            panics_after_its_work: false,
             seen_rules_landed: 0,
             ignored_paths: None,
             cloud_full: None,
@@ -15123,6 +15275,10 @@ mod tests {
     impl CallGate {
         pub(super) fn hold(&self) {
             *self.held.lock().expect("lock") = true;
+        }
+
+        pub(super) fn is_held(&self) -> bool {
+            *self.held.lock().expect("lock")
         }
 
         pub(super) fn release(&self) {
@@ -28974,6 +29130,115 @@ mod tests {
         }
     }
 
+    /// A rule comes and goes while a file is on its way, and the file lands after
+    /// the scan of the end of the rule. It is on both sides and nothing hides
+    /// it, so its removal here is one again.
+    #[test]
+    fn a_removal_counts_again_after_a_rule_that_came_and_went_during_a_transfer() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(20);
+        let movie = fixture.watch_root.join("cut.mov");
+        fixture.runtime.staged_executor.hold_a_path_in_work(&movie);
+        change_the_rules(&mut fixture, Some("*.mov\n"));
+        change_the_rules(&mut fixture, None);
+        settle(&mut fixture);
+        assert!(fixture.runtime.hidden_in_work.contains(&movie));
+
+        std::fs::write(&movie, b"the cut").expect("file");
+        fixture.record_local_event(&movie, FsEventKind::Created, fixture.now_ms);
+        settle(&mut fixture);
+        let names = ["cut.mov"; 2];
+        assert_eq!(on_both_sides(&fixture, names), [(true, true); 2]);
+        remove_here(&mut fixture, "cut.mov");
+        settle(&mut fixture);
+        assert_eq!(on_both_sides(&fixture, names), [(false, false); 2]);
+    }
+
+    /// The state database refuses to write a mark one time, for a file that
+    /// landed under a rule or in the pass over a folder that moved. The next
+    /// tick asks the rules about the same rows.
+    #[test]
+    fn a_mark_that_the_state_database_refused_comes_with_the_next_tick() {
+        for a_folder_moved in [false, true] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.converge(20);
+            change_the_rules(&mut fixture, Some("*.mov\n"));
+            let from = fixture.watch_root.join("inbox");
+            let movie = fixture.watch_root.join("films/cut.mov");
+            let row = match a_folder_moved {
+                true => from.join("cut.mov"),
+                false => movie.clone(),
+            };
+            let state_db = &mut fixture.runtime.state_db;
+            state_db
+                .set_sync_index(&row, "hash", 1, None, None, "op", timestamp_ms(0))
+                .expect("row");
+            if a_folder_moved {
+                state_db
+                    .rekey_sync_index_under(&from, &fixture.watch_root.join("films"))
+                    .expect("the rows follow the folder");
+                // Only the folder waits for the question.
+                state_db.take_rows_written();
+                fixture
+                    .runtime
+                    .moved_folders
+                    .push_back(fixture.watch_root.join("films"));
+            }
+            let state_db = &mut fixture.runtime.state_db;
+            state_db.fail_writes("UPDATE", "sync_index", "NEW.hidden_since_ms IS NOT NULL");
+            let now = timestamp_ms(fixture.now_ms);
+            fixture
+                .runtime
+                .tick_with_inputs(now, ThrottleInputs::default())
+                .expect_err("the write of the mark fails");
+            fixture.runtime.state_db.clear_write_faults();
+
+            fixture.tick(1);
+
+            let state_db = fixture.runtime.state_db();
+            let marked = state_db.sync_index_was_hidden_by_a_rule(&movie);
+            assert!(marked.expect("row"), "a folder moved: {a_folder_moved}");
+        }
+    }
+
+    /// A tick panics after a file landed. Its row is saved, and the runtime
+    /// ends before it asked the rules about it. The next one has to look at
+    /// every row and remove nothing, as after a stop in the middle of a pass.
+    #[test]
+    fn a_panic_before_the_marks_leaves_the_note_of_an_open_pass() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(20);
+        change_the_rules(&mut fixture, Some("*.mov\n"));
+        settle(&mut fixture);
+        let note = |fixture: &BidirectionalFixture| {
+            let state_db = fixture.runtime.state_db();
+            let note = state_db.state(constants::state::RULES_MARKED_KEY);
+            note.expect("read")
+                .expect("the note of the last pass")
+                .value
+        };
+        let open = constants::state::RULES_MARKED_OPEN;
+        assert_ne!(note(&fixture), open);
+        let file = fixture.watch_root.join("a.txt");
+        std::fs::write(&file, b"a file").expect("file");
+        fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+        for _ in 0..40 {
+            let landed = fixture.runtime.state_db().sync_index(&file).expect("row");
+            assert_eq!(note(&fixture) == open, landed.is_some());
+            if landed.is_some() {
+                return;
+            }
+            // A tick that panics sends nothing, so the upload leaves in a tick
+            // that does not.
+            let is_on_its_way = fixture.runtime.staged_executor.paths_in_work();
+            let panics = is_on_its_way.contains(&file);
+            fixture.runtime.panics_after_its_work = panics;
+            let tick = std::panic::AssertUnwindSafe(|| fixture.tick(1_000));
+            assert_eq!(std::panic::catch_unwind(tick).is_err(), panics);
+        }
+        panic!("the file never landed");
+    }
+
     /// The look before an upload found the same bytes in the cloud, or a
     /// transfer ended: whatever writes the row of a hidden name in a tick, the
     /// row has its mark when the tick ends.
@@ -29044,6 +29309,138 @@ mod tests {
         settle(&mut fixture);
         let found = on_both_sides(&fixture, ["pics/inbox/x.raw", "pics/inbox/a.txt"]);
         assert_eq!(found, [(true, false), (false, false)]);
+    }
+
+    /// The user gives a folder another name, hides a part of it under that name,
+    /// and removes the part here. While the cloud does not have the new name,
+    /// the rows are at the old one. The name on this device counts: the hidden
+    /// part stays in the cloud, whether the cloud answers or not.
+    #[test]
+    fn a_hidden_part_of_a_folder_that_was_renamed_here_stays_in_the_cloud() {
+        for (cloud_answers, ticks, edited) in [
+            (true, 30, false),
+            (false, 30, false),
+            (true, 1, false),
+            (false, 1, false),
+            // The size and the time say nothing any more. The move that the
+            // cloud is owed says it.
+            (false, 30, true),
+        ] {
+            let mode = vapor_shared::SyncMode::TwoWay;
+            let (mut fixture, offline) = synced_renders_and_the_cloud_away(mode, 3);
+            offline.store(!cloud_answers, std::sync::atomic::Ordering::SeqCst);
+            let (old, new) = (
+                fixture.watch_root.join("photos"),
+                fixture.watch_root.join("album"),
+            );
+            std::fs::rename(&old, &new).expect("the user renames the folder");
+            fixture.record_local_event(&old, FsEventKind::Removed, fixture.now_ms);
+            for path in local_tree_state(&new).into_keys() {
+                fixture.record_local_event(&path, FsEventKind::Created, fixture.now_ms);
+            }
+            for _ in 0..ticks {
+                fixture.tick(1_000);
+            }
+            if edited {
+                let out = new.join("renders/out.png");
+                std::fs::write(&out, b"edited").expect("edit");
+                fixture.record_local_event(&out, FsEventKind::Modified, fixture.now_ms);
+            }
+            change_the_rules(&mut fixture, Some("album/renders/\n"));
+            remove_here(&mut fixture, "album/renders");
+            change_the_rules(&mut fixture, None);
+            offline.store(false, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..60 {
+                fixture.tick(6_000);
+            }
+            settle(&mut fixture);
+
+            let there = local_tree_state(&fixture.cloud_root);
+            let stays = there.keys().any(|path| path.ends_with("renders/out.png"));
+            assert!(
+                stays,
+                "the cloud answers: {cloud_answers}, {ticks} ticks, edited: {edited}: {:?}",
+                there.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// The same for one file that gets another name in another folder, with
+    /// nothing else that could say where it went.
+    #[test]
+    fn a_file_that_was_renamed_here_and_then_hidden_stays_in_the_cloud() {
+        for (cloud_answers, ticks) in [(true, 30), (false, 30), (true, 1), (false, 1)] {
+            let mode = vapor_shared::SyncMode::TwoWay;
+            let (mut fixture, offline) = synced_renders_and_the_cloud_away(mode, 3);
+            offline.store(!cloud_answers, std::sync::atomic::Ordering::SeqCst);
+            let (old, new) = (
+                fixture.watch_root.join("photos/renders/out.png"),
+                fixture.watch_root.join("best.png"),
+            );
+            std::fs::rename(&old, &new).expect("the user renames the file");
+            for (path, kind) in [(&old, FsEventKind::Removed), (&new, FsEventKind::Created)] {
+                fixture.record_local_event(path, kind, fixture.now_ms);
+            }
+            for _ in 0..ticks {
+                fixture.tick(1_000);
+            }
+            change_the_rules(&mut fixture, Some("best.png\n"));
+            remove_here(&mut fixture, "best.png");
+            change_the_rules(&mut fixture, None);
+            offline.store(false, std::sync::atomic::Ordering::SeqCst);
+            settle(&mut fixture);
+
+            let there = local_tree_state(&fixture.cloud_root);
+            let stays = ["photos/renders/out.png", "best.png"]
+                .iter()
+                .any(|name| there.contains_key(&fixture.cloud_root.join(name)));
+            assert!(
+                stays,
+                "the cloud answers: {cloud_answers}, {ticks} ticks: {:?}",
+                there.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// The upload of a file is on its way, and the user gives the file another
+    /// name, which a rule then hides. The row comes with the landing, under the
+    /// old name. The file under the hidden name leaves this device, and the
+    /// cloud keeps what landed.
+    #[test]
+    fn an_upload_that_lands_after_its_file_got_a_hidden_name_stays_in_the_cloud() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(20);
+        let (old, new) = (
+            fixture.watch_root.join("cut.mov"),
+            fixture.watch_root.join("final.mov"),
+        );
+        std::fs::write(&old, b"the cut").expect("file");
+        let metadata = std::fs::metadata(&old).expect("metadata");
+        fixture.runtime.staged_executor.hold_a_path_in_work(&old);
+        std::fs::rename(&old, &new).expect("the user renames it");
+        fixture.record_local_event(&new, FsEventKind::Created, fixture.now_ms);
+        change_the_rules(&mut fixture, Some("final.mov\n"));
+        std::fs::remove_file(&new).expect("the user removes it");
+
+        std::fs::write(fixture.cloud_root.join("cut.mov"), b"the cut").expect("it lands");
+        let hash = vapor_providers::filesystem::hash_hex_of_bytes(b"the cut");
+        let there = std::fs::metadata(fixture.cloud_root.join("cut.mov")).expect("metadata");
+        fixture
+            .runtime
+            .state_db
+            .set_sync_index(
+                &old,
+                &hash,
+                metadata.len(),
+                metadata.modified().ok(),
+                there.modified().ok(),
+                "op",
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("the row that the upload writes");
+        settle(&mut fixture);
+        scan_and_settle(&mut fixture);
+        assert!(fixture.cloud_root.join("cut.mov").is_file());
     }
 
     /// The daemon stops in the middle of a pass, and the hidden folder and the

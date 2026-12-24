@@ -147,6 +147,19 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-daemon --test properties --release
 
+  # Each case of this property runs a daemon, so it gets a quarter of them.
+  RULE_ORDERS="a_file_that_leaves_this_device_under_a_rule_stays_in_the_cloud"
+  RULE_ORDER_CASES="$(((PROPERTY_CASES + 3) / 4))"
+  echo "[perf] random orders around an ignore rule: $RULE_ORDER_CASES cases"
+  # A filter that names no test passes with nothing run.
+  if ! grep -q "fn $RULE_ORDERS(" "$ROOT_DIR/core/daemon/src/runtime_rule_order_tests.rs"; then
+    echo "[perf] no test has the name $RULE_ORDERS any more" >&2
+    exit 1
+  fi
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" PROPTEST_CASES="$RULE_ORDER_CASES" \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-daemon --lib --release "$RULE_ORDERS"
+
   for ((round = 1; round <= rounds; round++)); do
     echo "[perf] soak cell $round of $rounds: two-way, steady load, crash faults, release profile, $DURATION, seed $SEED"
     # A stale report from an earlier run must never stand in for this one.

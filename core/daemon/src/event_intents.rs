@@ -256,6 +256,16 @@ impl BoundedEventIntentMaps {
             .map(|record| record.path.as_path())
     }
 
+    /// The paths of all changes that did not reach the queue yet.
+    pub fn pending_paths(&self) -> impl Iterator<Item = &Path> {
+        let events = self.event_map.keys().chain(self.intent_map.keys());
+        let folders = self
+            .compacted_subtrees
+            .keys()
+            .chain(self.deferred_reconciles.keys());
+        events.chain(folders).map(PathBuf::as_path)
+    }
+
     pub fn pending_intent_count(&self) -> usize {
         self.intent_map.len()
     }
