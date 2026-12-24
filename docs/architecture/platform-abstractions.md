@@ -358,21 +358,24 @@ from the cloud. macOS has the flag `RENAME_EXCL` for it, and
 them. Vapor asks the volume first (`getattrlistat`,
 `VOL_CAP_INT_RENAME_EXCL` and `VOL_CAP_INT_RENAME_SWAP`), because the
 answer of the call is no proof: on macOS 26, FAT32 answers an exchange
-with OK and makes a plain rename. Measured in a guest with macOS 27.2:
+with OK and makes a plain rename, so one of the two files is gone. It
+says no to both questions there, as exFAT does, and refuses a taken name
+all the same. Measured in a guest with macOS 27.2:
 
 | Volume | Exchange | Refuses a taken name | What Vapor does for a new name |
 |---|---|---|---|
 | APFS | yes | yes | one call |
 | HFS+ | no | yes | one call |
 | exFAT, FAT32 | no | no | a look at the name, then a plain rename |
-| SMB, NFS | no | no | a look at the name. A new name in the same folder on this device then takes a plain rename; any other move stops there |
+| SMB, NFS | no | no | in the cloud folder, a claim of the name and then a plain rename; in the folder on this device, a look at the name and then a plain rename, and only for a new name in the same folder |
 
-A share on which nothing gets a new name in its own folder could take no
-download, so a file that lands there, that goes aside, or that gets its
-name back uses `fs_ops::noclobber_rename_in_its_folder`. It replaces a
-file that another device saved under the name and that this device does
-not know of yet: a Mac remembers what a folder of a share holds for some
-seconds, up to a minute.
+The folder on this device could take no download on a share on which
+nothing gets a new name in its own folder. So a file that lands there,
+that goes aside, or that gets its name back uses
+`fs_ops::noclobber_rename_in_its_folder`. It replaces a file that another
+device saved under the name and that this device does not know of yet: a
+Mac remembers what a folder of a share holds for some seconds, up to a
+minute.
 
 On a disk of this device a plain rename follows at once. Two moves
 through this function do not replace each other there, from two threads
@@ -429,6 +432,25 @@ trash off removes a folder. The hidden file goes too then, and the file
 that goes into that folder in the same moment can go with it. In the two
 cases of Vapor it is a file that was deleted already, or one that the
 cloud still has.
+
+A network share gives the caller the error
+`fs_ops::volume_has_no_noclobber_rename`, and so does a disk of this
+device that takes no lock. Another device can write there, and what the
+client knows of a name can be old: on NFS a file that did not change for
+a year read as unchanged for 58.7 seconds after another device had
+changed it, by `stat`, by an open, and by a read. On SMB an old answer
+lasted up to 30 seconds. `OpenFolder::look_at_file` asks the server. On
+SMB each open does that. On NFS the flush of an open file or folder does,
+with nothing written. The folder is flushed first, because another file
+can have the name by now while the old one is still there under another
+name, as after a save that keeps a backup. Then the file is opened to
+read and flushed, and the answer comes from the open file. On NFS that
+was right 24 of 24 times for an edit in the file, for a new file at the
+name, and for a file that this device may not write. Without the folder
+it was right 12 of 24 times. NFS also said that it made a hard link under a taken name, and a
+folder that another device had just made, so neither tells who was first.
+The exclusive create of a file does. The cloud folder on a share uses it
+to claim a name (`data-flow.md`, §A new name on a network share).
 
 The number of a file on its volume (`fs_ops::node_of_metadata`) does not
 name the file. A volume can give the number of a removed file to a new

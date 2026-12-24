@@ -40,7 +40,7 @@ use vapor_platform::fs_watch::{
 };
 use vapor_shared::constants;
 
-use super::{FileVersion, VolumeEdge, is_internal_file_name};
+use super::{FileVersion, VolumeEdge, claim, is_internal_file_name};
 use crate::logging;
 use crate::tags::OpIdTagStore;
 use crate::{
@@ -881,7 +881,7 @@ impl FeedRing {
                 continue;
             }
             let path = waiting.remote_path.to_local(root);
-            let found = fs::symlink_metadata(&path);
+            let found = claim::metadata_at(&path);
             match &found {
                 // Something that is not a folder is at the path: a
                 // print there is the print of a folder that left.
@@ -1884,7 +1884,7 @@ impl Batch<'_> {
         let mut first = FirstEntries::default();
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
+            let Ok(metadata) = claim::metadata_at(&path) else {
                 continue;
             };
             if metadata.file_type().is_symlink() {
@@ -1996,7 +1996,7 @@ fn normalize_watch_event(
         remote_path = RemotePath::from_local(root, &respelled)?;
     }
 
-    match fs::symlink_metadata(&event.path) {
+    match claim::metadata_at(&event.path) {
         Ok(metadata) => {
             // Regular files only: a link, a folder, a pipe, a socket,
             // and a device are not objects of the cloud folder.
@@ -2983,6 +2983,35 @@ mod tests {
             changes,
             vec![("draft.txt".to_string(), RemoteChangeKind::Removed, None)]
         );
+    }
+
+    /// The claim of another device is no file, however long it stays. The
+    /// file that takes its place is one.
+    #[test]
+    fn a_claim_of_a_name_is_never_reported_as_a_file() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let mut cursor =
+            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let file = root.join("report.txt");
+        let mut polls = |text: String, from: u64| {
+            std::fs::write(&file, text).expect("file");
+            handle.emit_created(&file, ts(from));
+            let mut files = Vec::new();
+            for after in [0, 1_500, 3_000] {
+                let changes;
+                (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(from + after));
+                files.extend(
+                    changes
+                        .into_iter()
+                        .filter(|(_, kind, _)| *kind == RemoteChangeKind::CreatedOrModified),
+                );
+            }
+            files.len()
+        };
+        assert_eq!(polls(claim::of_another_device(), 0), 0, "a claim");
+        assert_eq!(polls("the file".to_string(), 10_000), 1, "a file");
     }
 
     #[test]

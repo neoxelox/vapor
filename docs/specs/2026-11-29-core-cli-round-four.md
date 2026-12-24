@@ -500,6 +500,7 @@ under the name.
 | # | Decision |
 |---|---|
 | D70 | On an exFAT or FAT32 disk of this device, a plain rename follows right after the system said that the name is free. A file that another program makes under the name in that instant is replaced, and no trace of it stays. The owner accepts this limit (owner, 2026-12-24). A folder that holds something is never replaced. Two moves of Vapor through that rename do not meet there, because each one locks the folder first, unless another program replaces the folder between their steps. A network share is not covered, because another device writes there. |
+| D74 | On a network share a new file claims its name before it takes it: an exclusive create, a short text that says so, a look, and the rename over it. Two gaps of one round trip to the server stay there, and a file of another device can be lost in each of them with no trace. First, what another device writes under the name between the look and the rename is replaced (owner, 2026-12-24). Second, a changed file replaces what another device saves between the last look at the old file and the rename; Vapor asks the server for that look (owner, 2026-12-24). The document about the settings tells the user both. A claim that nobody ends goes when it is 24 hours old by the time of the server, so a device that restarts each day removes it too (coordinator, 2026-12-24). |
 
 An empty file that claims the name first was looked at and not taken. The
 claim and the rename over it are two steps too, and a stop between them
@@ -1132,6 +1133,8 @@ D63 is built 2026-12-23.
   idea in the backlog of `docs/tasks/core.md`.
 
 D70 is built 2026-12-24.
+
+D74 is built 2026-12-24.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.

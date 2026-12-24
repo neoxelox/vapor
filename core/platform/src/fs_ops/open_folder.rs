@@ -27,6 +27,30 @@ impl OpenFolder {
         self.0.open_file(below(name)?)
     }
 
+    /// Makes the file `name`, which nothing may have as its name, and
+    /// opens it to read and write.
+    pub fn make_file(&self, name: &Path) -> io::Result<std::fs::File> {
+        self.0.make_file(below(name)?)
+    }
+
+    /// Opens the file `name` to read it, with what it is at this moment.
+    ///
+    /// On a network share the system answers a look from its memory for a
+    /// while: on NFS a file that did not change for a year read as
+    /// unchanged for 58.7 seconds after another device had changed it, by
+    /// `stat`, by an open, and by a read. A look that decides what is
+    /// replaced has to ask the server. A flush of an open file or folder
+    /// asks it, also with nothing written, and changes nothing there. The
+    /// folder comes first: another file can have the name by now, and the
+    /// old one can still be there under another name. That was right 24 of
+    /// 24 times on NFS, and 12 of 24 times without the folder. On SMB each
+    /// open asks the server.
+    ///
+    /// A link is not followed: it is an error.
+    pub fn look_at_file(&self, name: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+        self.0.look_at_file(below(name)?)
+    }
+
     /// Whether anything has the name `name`, a link included.
     pub fn holds(&self, name: &Path) -> io::Result<bool> {
         self.0.holds(below(name)?)
@@ -125,6 +149,38 @@ mod imp {
             at::open(self.base(), name, libc::O_RDONLY | libc::O_NONBLOCK)
         }
 
+        pub(super) fn make_file(&self, name: &Path) -> io::Result<std::fs::File> {
+            at::open(
+                self.base(),
+                name,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            )
+        }
+
+        pub(super) fn look_at_file(
+            &self,
+            name: &Path,
+        ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+            let open = || {
+                let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+                at::open(self.base(), name, flags)
+            };
+            let mut file = open()?;
+            if super::super::is_on_a_shared_volume(&file) {
+                let folder = match name.parent() {
+                    Some(folder) if !folder.as_os_str().is_empty() => folder,
+                    _ => Path::new("."),
+                };
+                let folder = at::open(self.base(), folder, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                at::flush(&folder)?;
+                folder.metadata()?;
+                file = open()?;
+                at::flush(&file)?;
+            }
+            let metadata = file.metadata()?;
+            Ok((file, metadata))
+        }
+
         pub(super) fn holds(&self, name: &Path) -> io::Result<bool> {
             match stat_at(&self.0, &c_name(name.as_os_str())?) {
                 Ok(_) => Ok(true),
@@ -188,6 +244,38 @@ mod imp {
 
         pub(super) fn open_file(&self, name: &Path) -> io::Result<std::fs::File> {
             std::fs::File::open(self.0.join(name))
+        }
+
+        pub(super) fn make_file(&self, name: &Path) -> io::Result<std::fs::File> {
+            let path = self.0.join(name);
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| {
+                    // What Windows says when a folder has the name.
+                    let is_taken = error.kind() == io::ErrorKind::PermissionDenied
+                        && std::fs::symlink_metadata(&path).is_ok();
+                    if is_taken {
+                        io::ErrorKind::AlreadyExists.into()
+                    } else {
+                        error
+                    }
+                })
+        }
+
+        pub(super) fn look_at_file(
+            &self,
+            name: &Path,
+        ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+            let path = self.0.join(name);
+            if std::fs::symlink_metadata(&path)?.is_symlink() {
+                return Err(io::Error::other("the name is a link"));
+            }
+            let file = std::fs::File::open(path)?;
+            let metadata = file.metadata()?;
+            Ok((file, metadata))
         }
 
         pub(super) fn holds(&self, name: &Path) -> io::Result<bool> {
@@ -365,6 +453,46 @@ mod tests {
             .expect("a free name");
         assert!(open.holds(Path::new("three/x")).expect("look"));
         assert!(!open.holds(Path::new("one")).expect("look"));
+    }
+
+    #[test]
+    fn a_file_is_made_under_a_free_name_only() {
+        let (_temp, root) = folder_with(&[("a.txt", "a")]);
+        fs::create_dir(root.join("sub")).expect("folder");
+        let open = OpenFolder::open(&root).expect("open");
+        for name in ["a.txt", "sub"] {
+            let error = open.make_file(Path::new(name)).expect_err("a taken name");
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{name}");
+        }
+        let mut made = open.make_file(Path::new("sub/new")).expect("a free name");
+        io::Write::write_all(&mut made, b"new").expect("write");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).expect("a"), "a");
+        assert_eq!(
+            fs::read_to_string(root.join("sub/new")).expect("new"),
+            "new"
+        );
+    }
+
+    /// Also at a file that this process may only read, and never through a
+    /// link.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_at_a_file_gives_the_file_itself() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, root) = folder_with(&[("a.txt", "a text"), ("only-read", "locked")]);
+        let locked = fs::Permissions::from_mode(0o444);
+        fs::set_permissions(root.join("only-read"), locked).expect("mode");
+        std::os::unix::fs::symlink("a.txt", root.join("link")).expect("link");
+        let open = OpenFolder::open(&root).expect("open");
+        for (name, content) in [("a.txt", "a text"), ("only-read", "locked")] {
+            let (file, metadata) = open.look_at_file(Path::new(name)).expect(name);
+            assert_eq!(io::read_to_string(file).expect("read"), content);
+            assert_eq!(metadata.len(), content.len() as u64);
+        }
+        open.look_at_file(Path::new("link")).expect_err("a link");
+        let gone = open.look_at_file(Path::new("gone")).expect_err("no file");
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
     }
 
     /// What follows on a volume of Linux that does not know the call.

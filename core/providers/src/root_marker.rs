@@ -7,11 +7,14 @@
 //! the same marker; Drive-style backends use their folder id instead.
 //! Design: `docs/architecture/data-flow.md` §Root identity.
 
-use std::io::{self, Write};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use vapor_platform::fs_ops;
 use vapor_shared::constants;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -119,6 +122,9 @@ pub fn adopt_with_id(
         return Ok(marker);
     }
     let marker = marker_with_id(root_id, created_by, now);
+    if std::fs::File::open(root).is_ok_and(|root| fs_ops::is_on_a_shared_volume(&root)) {
+        return adopt_on_a_share(root, marker, &UNFINISHED);
+    }
     let staging = stage_marker(root, &marker)?;
     let target = marker_path(root);
     // A hard link fails when the name is taken, and what it publishes
@@ -147,6 +153,75 @@ pub fn adopt_with_id(
             Err(error)
         }
     }
+}
+
+/// The marker files that hold no marker, by their folder: the bytes that a
+/// look found, and when they were seen first.
+type Unfinished = Mutex<BTreeMap<PathBuf, (Vec<u8>, Instant)>>;
+static UNFINISHED: Unfinished = Mutex::new(BTreeMap::new());
+
+/// How long a marker file may hold no marker before the device that made it
+/// counts as stopped.
+const LONGEST_WRITE: Duration = Duration::from_secs(60);
+
+/// [`adopt_with_id`] on a network share, where two devices can adopt one new
+/// folder at the same moment. SMB has no hard link, and NFS can say that it
+/// made one under a taken name. The exclusive create is the one call that
+/// both servers answer rightly, so the file is made under its name and gets
+/// its content there. The marker that is there after that is the one for
+/// both devices.
+///
+/// The error is [`io::ErrorKind::ResourceBusy`] while the file holds no
+/// marker: the other device writes it at this moment. A file that stays so
+/// for a minute is replaced.
+fn adopt_on_a_share(
+    root: &Path,
+    marker: RootMarker,
+    unfinished: &Unfinished,
+) -> io::Result<RootMarker> {
+    let target = marker_path(root);
+    match std::fs::File::create_new(&target) {
+        Ok(mut file) => {
+            let written = serde_json::to_vec_pretty(&marker)
+                .map_err(io::Error::other)
+                .and_then(|bytes| file.write_all(&bytes))
+                .and_then(|()| fs_ops::make_durable(&file));
+            if let Err(error) = written {
+                let _ = std::fs::remove_file(&target);
+                return Err(error);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let (mut file, _) = fs_ops::OpenFolder::open(root)?
+        .look_at_file(Path::new(constants::provider::ROOT_MARKER_FILE_NAME))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if let Some(there) = marker_in(&bytes) {
+        return Ok(there);
+    }
+    let since = {
+        let mut unfinished = unfinished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match unfinished.get(root) {
+            Some((content, since)) if *content == bytes => *since,
+            _ => {
+                let now = Instant::now();
+                unfinished.insert(root.to_path_buf(), (bytes, now));
+                now
+            }
+        }
+    };
+    if since.elapsed() < LONGEST_WRITE {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "another device writes the marker of the cloud folder at this moment",
+        ));
+    }
+    std::fs::rename(stage_marker(root, &marker)?, &target)?;
+    Ok(marker)
 }
 
 /// A 128-bit id, hex: a hash of the time, the process, the thread, and
@@ -189,6 +264,37 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(constants::provider::TEMP_FILE_PREFIX)),
             "no staging file is left behind"
+        );
+    }
+
+    /// The file of a device that stopped before it wrote its marker, or of
+    /// one that writes it at this moment, is not taken for a minute.
+    #[test]
+    fn on_a_share_the_first_marker_stays_and_an_empty_file_waits() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let (root, unfinished) = (temp.path(), Unfinished::default());
+        let adopt = |id: &str| {
+            let marker = marker_with_id(id.to_string(), id, SystemTime::UNIX_EPOCH);
+            adopt_on_a_share(root, marker, &unfinished).map(|marker| marker.root_id)
+        };
+        assert_eq!(adopt("one").expect("a new folder"), "one");
+        assert_eq!(adopt("two").expect("the marker of the first"), "one");
+
+        std::fs::write(marker_path(root), "").expect("no marker yet");
+        let error = adopt("two").expect_err("another device writes it");
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        // Another folder with the same fault does not start the minute again.
+        let second = tempfile::TempDir::new().expect("temp");
+        std::fs::write(marker_path(second.path()), "").expect("no marker yet");
+        let marker = marker_with_id("three".to_string(), "three", SystemTime::UNIX_EPOCH);
+        adopt_on_a_share(second.path(), marker, &unfinished).expect_err("a wait of its own");
+        for (_, since) in unfinished.lock().expect("look").values_mut() {
+            *since = since.checked_sub(LONGEST_WRITE).expect("a minute ago");
+        }
+        assert_eq!(adopt("two").expect("the device has stopped"), "two");
+        assert_eq!(
+            read_marker(root).expect("read").expect("one").root_id,
+            "two"
         );
     }
 

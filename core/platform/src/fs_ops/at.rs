@@ -102,6 +102,13 @@ pub(super) fn link(base: Base<'_>, from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// A plain `fsync`. `File::sync_all` flushes the drive too on a Mac, which
+/// costs more.
+pub(super) fn flush(file: &std::fs::File) -> io::Result<()> {
+    // SAFETY: the descriptor belongs to `file`, which is open for the call.
+    answer(unsafe { libc::fsync(file.as_raw_fd()) })
+}
+
 fn answer(rc: libc::c_int) -> io::Result<()> {
     if rc == 0 {
         Ok(())

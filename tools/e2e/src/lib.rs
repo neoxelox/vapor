@@ -32,6 +32,7 @@ pub mod scenario;
 pub mod scenarios;
 pub mod secret_agent;
 pub mod secrets;
+pub mod share;
 pub mod wait;
 
 pub use failure::Failure;

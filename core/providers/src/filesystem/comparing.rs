@@ -33,12 +33,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use vapor_platform::fs_ops::atomic_noclobber_rename;
 use vapor_shared::constants;
 
 use super::cloud_trash::restored_name;
-use super::taken_root::OpenRoot;
-use super::{cloud_trash_root, no_place_in_trash, place_in_trash, remove_empty_trash_folders};
+use super::taken_root::{OpenRoot, TakenRoot};
+use super::{
+    claim, cloud_trash_root, no_place_in_trash, place_in_trash, remove_empty_trash_folders,
+};
 
 /// The folder of one install and one profile in the comparing area of
 /// a cloud folder, and the entries that this provider makes there.
@@ -139,7 +140,8 @@ impl ComparingArea {
             match root.make_folder(&entry) {
                 Ok(()) => {
                     let place = entry.join(relative);
-                    return match place_in_trash(root, source, &place) {
+                    let rename = OpenRoot::rename_to_a_name_of_its_own;
+                    return match place_in_trash(root, source, &place, rename) {
                         Ok(()) => Ok(place),
                         Err(error) => {
                             remove_empty_trash_folders(root.path(), &place);
@@ -292,7 +294,9 @@ struct Install {
 /// anything else lands next to its name, as a restore names it, with
 /// `day`. Nothing is replaced. Each path that an object went to is
 /// added to `moved`. A link is no folder here, and is not followed.
+/// `cloud` is the cloud folder, opened for each rename.
 pub(super) fn put_back_into(
+    cloud: &TakenRoot,
     from: &Path,
     to: &Path,
     day: &str,
@@ -311,35 +315,49 @@ pub(super) fn put_back_into(
             continue;
         }
         let target = to.join(&name);
-        if fs::symlink_metadata(&target).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            match atomic_noclobber_rename(&source, &target) {
+        if claim::metadata_at(&target).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            match rename_to_a_free_name(cloud, &source, &target) {
                 Ok(()) => {
                     moved.push(target);
                     continue;
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                // Taken, or claimed by another device at this moment.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }
         let both_folders = child.file_type()?.is_dir()
             && fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir());
         if both_folders {
-            put_back_into(&source, &target, day, moved)?;
+            put_back_into(cloud, &source, &target, day, moved)?;
             fs::remove_dir(&source)?;
         } else {
-            moved.push(place_beside(&source, to, &name, day)?);
+            moved.push(place_beside(cloud, &source, to, &name, day)?);
         }
     }
     Ok(())
 }
 
+fn rename_to_a_free_name(cloud: &TakenRoot, from: &Path, to: &Path) -> io::Result<()> {
+    cloud.open()?.rename_to_a_free_name(from, to)
+}
+
 /// Moves `source` to a free name next to `name` in the folder `to`, as
 /// a restore names it.
-fn place_beside(source: &Path, to: &Path, name: &OsStr, day: &str) -> io::Result<PathBuf> {
+fn place_beside(
+    cloud: &TakenRoot,
+    source: &Path,
+    to: &Path,
+    name: &OsStr,
+    day: &str,
+) -> io::Result<PathBuf> {
     for attempt in 1..=constants::provider::CLOUD_TRASH_PLACE_ATTEMPTS {
         let target = to.join(restored_name(name, day, attempt));
-        match atomic_noclobber_rename(source, &target) {
+        match rename_to_a_free_name(cloud, source, &target) {
             Ok(()) => return Ok(target),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
