@@ -5083,6 +5083,7 @@ fn disk_names(joins_capitals: bool, file_system: &str) -> vapor_providers::root_
     vapor_providers::root_marker::DiskNames {
         joins_capitals: Some(joins_capitals),
         file_system: Some(file_system.to_string()),
+        can_miss_a_name: false,
     }
 }
 
@@ -5226,6 +5227,36 @@ fn a_cloud_folder_on_a_disk_that_takes_names_in_another_way_costs_no_file() {
             files_under(&device.cloud.root),
             "{case}"
         );
+    }
+}
+
+/// The Mac answers a check of a cloud folder on a share from its memory: no
+/// file has the name of the marker in capitals. The profile keeps its cloud
+/// folder and its index, whatever the share says next.
+#[test]
+fn a_share_that_misses_a_name_for_a_while_is_no_other_disk() {
+    use crate::root_identity::{CLOUD_DISK_NAMES, DiskHooks};
+    let _hooks = DiskHooks;
+    let joined = disk_names(true, "smbfs");
+    let missed = vapor_providers::root_marker::DiskNames {
+        can_miss_a_name: true,
+        ..disk_names(false, "smbfs")
+    };
+    CLOUD_DISK_NAMES.set(Some(joined.clone()));
+    let mut device = Device::synced_on(SyncMode::TwoWay, &[("a.txt", b"one")], true);
+    device.start();
+    device.converge();
+    let file = device.local("a.txt");
+    let row = |device: &Device| device.runtime().state_db().sync_index(&file).expect("read");
+    let before = row(&device).expect("a row");
+    for (step, says) in [&missed, &joined, &missed, &missed].into_iter().enumerate() {
+        CLOUD_DISK_NAMES.set(Some(says.clone()));
+        // Two checks of the cloud folder on a long timer.
+        for _ in 0..250 {
+            device.tick(5_000);
+            assert!(device.runtime().cloud_root_ready, "step {step}");
+        }
+        assert_eq!(row(&device).as_ref(), Some(&before), "step {step}");
     }
 }
 

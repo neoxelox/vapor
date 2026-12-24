@@ -62,6 +62,11 @@ pub struct DiskNames {
     /// differ in rarer names: `Maße` and `Masse` are two on exFAT and one
     /// on APFS.
     pub file_system: Option<String>,
+    /// Whether "nothing has that name" is no proof there: a network share. A
+    /// Mac can say it from its memory for a minute and more of a file that it
+    /// finds before and after. So a share that joined capitals one time still
+    /// joins them when it seems to keep them apart. No note holds this.
+    pub can_miss_a_name: bool,
 }
 
 impl DiskNames {
@@ -70,13 +75,27 @@ impl DiskNames {
     /// or it finds nothing there.
     pub fn of(root: &Path) -> Self {
         let marker = marker_path(root);
-        Self {
-            joins_capitals: joins_capitals(
-                &marker,
-                &root.join(constants::provider::ROOT_MARKER_IN_CAPITALS),
-            ),
+        let in_capitals = root.join(constants::provider::ROOT_MARKER_IN_CAPITALS);
+        let mut names = Self {
+            joins_capitals: joins_capitals(&marker, &in_capitals),
             file_system: fs_ops::file_system_kind(&marker),
+            can_miss_a_name: false,
+        };
+        // An open found the file on SMB each time that a look by its name was
+        // wrong. The provider asks with an open too: two ways to ask that
+        // disagree would take the root for lost again and again.
+        if names.joins_capitals == Some(false)
+            && let Ok(there) = std::fs::File::open(&marker)
+            && fs_ops::is_on_a_shared_volume(&there)
+        {
+            names.can_miss_a_name = true;
+            let one_file = std::fs::File::open(&in_capitals)
+                .and_then(|found| Ok(is_one_file(&found.metadata()?, &there.metadata()?)));
+            if one_file.is_ok_and(|one_file| one_file) {
+                names.joins_capitals = Some(true);
+            }
         }
+        names
     }
 
     /// The names in the state value `text`: the word about capitals, a space,
@@ -91,6 +110,7 @@ impl DiskNames {
                 _ => None,
             },
             file_system: is_said.then(|| file_system.to_string()),
+            can_miss_a_name: false,
         }
     }
 
@@ -108,7 +128,7 @@ impl DiskNames {
     /// Whether `now` is another answer than this one. What one of the two
     /// did not say is no difference.
     pub fn differs_from(&self, now: &Self) -> bool {
-        let capitals = self.joins_capitals.zip(now.joins_capitals);
+        let capitals = self.joins_capitals.zip(now.capitals_after(self));
         let file_systems = self.file_system.as_ref().zip(now.file_system.as_ref());
         capitals.is_some_and(|(before, now)| before != now)
             || file_systems.is_some_and(|(before, now)| before != now)
@@ -117,8 +137,18 @@ impl DiskNames {
     /// These names, with what they do not say from `before`.
     pub fn or(self, before: Self) -> Self {
         Self {
-            joins_capitals: self.joins_capitals.or(before.joins_capitals),
+            joins_capitals: self.capitals_after(&before),
             file_system: self.file_system.or(before.file_system),
+            can_miss_a_name: self.can_miss_a_name,
+        }
+    }
+
+    /// What these names say about capitals to one who knows `before`.
+    fn capitals_after(&self, before: &Self) -> Option<bool> {
+        match self.joins_capitals {
+            Some(false) if self.can_miss_a_name => before.joins_capitals.or(Some(false)),
+            None => before.joins_capitals,
+            said => said,
         }
     }
 }

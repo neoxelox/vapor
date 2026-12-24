@@ -4602,7 +4602,7 @@ mod tests {
         let mut state_db = db(&temp);
         let names = |joins_capitals| DiskNames {
             joins_capitals: Some(joins_capitals),
-            file_system: None,
+            ..DiskNames::default()
         };
         let file = temp.path().join("a.txt");
         for (root, identity, found, noted) in [
@@ -4636,6 +4636,40 @@ mod tests {
             assert_eq!(dropped.expect("note"), root == "/one", "{root}");
             let kept = state_db.sync_index(&file).expect("read").is_some();
             assert_eq!(kept, root != "/one", "{root}");
+        }
+    }
+
+    /// A share says "nothing there" from the memory of the Mac, of a name that
+    /// it finds before and after. One index goes at most: when the first word
+    /// was the wrong one. A share of another type is another disk all the same.
+    #[test]
+    fn a_share_that_joined_capitals_one_time_joins_them() {
+        let share = |joins_capitals, file_system: &str| DiskNames {
+            joins_capitals: Some(joins_capitals),
+            file_system: Some(file_system.to_string()),
+            can_miss_a_name: !joins_capitals,
+        };
+        let (joined, missed) = (share(true, "smbfs"), share(false, "smbfs"));
+        let another = share(false, "nfs");
+        for (first, drops_at_the_step) in [(&joined, None), (&missed, Some(2))] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            let file = temp.path().join("a.txt");
+            let steps = [first, &missed, &joined, &missed, &joined, &another];
+            for (step, found) in steps.into_iter().enumerate() {
+                state_db
+                    .set_sync_index(&file, "hash", 3, None, None, "op", at(1))
+                    .expect("index row");
+                let dropped = settle_cloud_names(&mut state_db, "/one", found.clone(), at(2));
+                let case = format!("first {first:?}, step {step}");
+                let drops = drops_at_the_step == Some(step) || step == 5;
+                assert_eq!(dropped.expect("settle"), drops, "{case}");
+                assert_eq!(
+                    state_db.sync_index(&file).expect("read").is_none(),
+                    drops,
+                    "{case}"
+                );
+            }
         }
     }
 
@@ -4709,6 +4743,7 @@ mod tests {
         let of = |joins_capitals, file_system: &str| DiskNames {
             joins_capitals,
             file_system: Some(file_system.to_string()).filter(|name| !name.is_empty()),
+            can_miss_a_name: false,
         };
         let (apart, joined) = (of(Some(false), "apfs"), of(Some(true), "apfs"));
         let card = of(Some(true), "exfat");

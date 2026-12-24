@@ -3684,7 +3684,8 @@ fn only_the_cloud_changed(
 
 /// The cloud-side twin of [`file_since_last_sync`]: a remote edit
 /// that kept the byte count is only visible through the remote mtime
-/// the index recorded at the last transfer. A row with no remote time
+/// the index recorded at the last transfer, or through the tag of another
+/// write where the two times agree. A row with no remote time
 /// vouches for nothing either: taken for "not touched", an edit in the
 /// cloud that kept the byte count would never come down. The pair is
 /// compared by content one time, and the planner of that download
@@ -3698,7 +3699,10 @@ fn remote_touched_since_last_sync(
 ) -> Result<bool, WalkError> {
     Ok(match state_db.sync_index(local_path)? {
         None => true,
-        Some(index) => !index.matches_remote(remote.size_bytes, remote.modified_at),
+        Some(index) => {
+            !index.matches_remote(remote.size_bytes, remote.modified_at)
+                || index.has_the_tag_of_another_write(remote.op_id.as_deref())
+        }
     })
 }
 

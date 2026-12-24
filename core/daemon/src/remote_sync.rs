@@ -2052,7 +2052,9 @@ pub(crate) fn first_respelled_folder(path: &Path) -> Option<PathBuf> {
 /// - A change with the size and the remote mtime the index recorded is
 ///   the rsync quick check passing: nothing wrote the object since. It
 ///   needs no op-id. An object that no Vapor wrote has none, and a
-///   `chmod` or a `chflags` of it is still no change.
+///   `chmod` or a `chflags` of it is still no change. The op-id of another
+///   write says that the object is another one all the same: two devices
+///   that save at once can give two versions one size and one millisecond.
 /// - A change that carries the indexed op-id is our object. An in-place
 ///   edit (an append, a same-size rewrite) leaves it tagged, so the
 ///   op-id counts only while the feed has no size or mtime that says
@@ -2069,6 +2071,9 @@ fn is_durable_self_write_echo(
         && !index.content_hash.is_empty()
     {
         return hash == index.content_hash;
+    }
+    if index.has_the_tag_of_another_write(change.op_id.as_deref()) {
+        return false;
     }
     if let (Some(size), Some(modified_at)) = (change.size_bytes, change.modified_at)
         && index.matches_remote(size, modified_at)
@@ -3371,6 +3376,48 @@ mod tests {
             "the object is what the index recorded: no change"
         );
         assert_eq!(report.enqueued_intents, 0);
+    }
+
+    /// Two devices save one file in the same moment. Both versions have one
+    /// size, and the server wrote both in the same millisecond.
+    #[test]
+    fn a_version_with_the_tag_of_another_device_is_no_echo_of_the_own_one() {
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("both.txt");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local,
+                "ours",
+                22,
+                Some(ts(1)),
+                Some(ts(5)),
+                "op-ours",
+                ts(6),
+            )
+            .expect("the row of our upload");
+        for (tag, is_an_echo) in [
+            (Some("op-ours"), true),
+            (Some("op-theirs"), false),
+            // The tag of the own write cannot be read: size and time decide.
+            (None, true),
+        ] {
+            let change = vapor_providers::RemoteChange {
+                path: vapor_providers::RemotePath::new("both.txt").expect("path"),
+                kind: RemoteChangeKind::CreatedOrModified,
+                observed_at: ts(7),
+                op_id: tag.map(str::to_string),
+                content_hash: None,
+                size_bytes: Some(22),
+                modified_at: Some(ts(5)),
+                id: None,
+            };
+            assert_eq!(
+                is_durable_self_write_echo(&mut fixture.state_db, &local, &change),
+                is_an_echo,
+                "{tag:?}"
+            );
+        }
     }
 
     #[test]

@@ -164,17 +164,26 @@ impl TakenRoot {
             return Ok(());
         }
         let open = |name: &str| open_the_marker(|| fs::File::open(self.path.join(name)));
-        self.read(identity, open(self.marker_name()), open)
+        self.read(identity, self.find_the_marker(open), open)
     }
 
-    /// The name that a look opens the marker by. A disk that joins capitals
-    /// finds it by other ones too, so one open says whose marker it is, and
-    /// that the disk still joins them.
-    fn marker_name(&self) -> &'static str {
-        match self.names.joins_capitals {
-            Some(true) => ROOT_MARKER_IN_CAPITALS,
-            _ => ROOT_MARKER_FILE_NAME,
+    /// Opens the marker. A disk that joins capitals finds it by its name in
+    /// capitals too, so one open says there whose marker it is, and that the
+    /// disk still joins them. When nothing has that name, the marker is opened
+    /// by its own one, and the disk says what that means.
+    fn find_the_marker(&self, open: impl Fn(&str) -> io::Result<fs::File>) -> FoundMarker {
+        if self.names.joins_capitals == Some(true) {
+            match open(ROOT_MARKER_IN_CAPITALS) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return FoundMarker {
+                        file: open(ROOT_MARKER_FILE_NAME),
+                        only_by_its_own_name: true,
+                    };
+                }
+                file => return file.into(),
+            }
         }
+        open(ROOT_MARKER_FILE_NAME).into()
     }
 
     /// Opens the root for one step. The look goes through the open folder,
@@ -199,8 +208,8 @@ impl TakenRoot {
         })?;
         if let Some(identity) = &self.identity {
             let open = |name: &str| open_the_marker(|| folder.open_file(Path::new(name)));
-            let marker = open(self.marker_name());
-            let state = match &marker {
+            let marker = self.find_the_marker(open);
+            let state = match &marker.file {
                 Ok(marker) => marker.metadata(),
                 Err(error) => Err(error.kind().into()),
             };
@@ -228,11 +237,13 @@ impl TakenRoot {
 
     /// How the disk of the open `marker` takes names, as far as the root has
     /// an answer to compare it with. A disk that does not say it is an error:
-    /// nothing says then that this is the root.
+    /// nothing says then that this is the root. `only_by_its_own_name` is the
+    /// word of [`FoundMarker`].
     fn names_now(
         &self,
         marker: &fs::File,
-        kind: io::Result<Option<String>>,
+        only_by_its_own_name: bool,
+        volume: fs_ops::OpenVolume,
         open: impl FnOnce(&str) -> io::Result<fs::File>,
     ) -> io::Result<DiskNames> {
         #[cfg(test)]
@@ -248,15 +259,16 @@ impl TakenRoot {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
                 Err(error) => return Err(error),
             },
-            // It was opened by the other capitals.
-            joined => joined,
+            Some(true) => Some(!only_by_its_own_name),
+            None => None,
         };
         Ok(DiskNames {
             joins_capitals,
             file_system: match self.names.file_system {
-                Some(_) => kind?,
+                Some(_) => volume.kind?,
                 None => None,
             },
+            can_miss_a_name: volume.is_shared,
         })
     }
 
@@ -267,9 +279,13 @@ impl TakenRoot {
     fn read(
         &self,
         identity: &str,
-        marker: io::Result<fs::File>,
+        marker: FoundMarker,
         open: impl FnOnce(&str) -> io::Result<fs::File>,
     ) -> Result<(), ProviderError> {
+        let FoundMarker {
+            file: marker,
+            only_by_its_own_name,
+        } = marker;
         #[cfg(test)]
         READS.set(READS.get() + 1);
         #[cfg(test)]
@@ -288,7 +304,7 @@ impl TakenRoot {
             let after = FileStamp::of(&marker.metadata()?);
             let volume = volume_of(&marker);
             let counts = before.is_some() && before == after && !volume.is_shared;
-            let names = self.names_now(&marker, volume.kind, open)?;
+            let names = self.names_now(&marker, only_by_its_own_name, volume, open)?;
             Ok((bytes, after.filter(|_| counts), names))
         });
         match content {
@@ -328,6 +344,22 @@ impl TakenRoot {
                 "the folder at {} does not carry the marker of the cloud root that the profile took",
                 self.path.display()
             ))),
+        }
+    }
+}
+
+/// The marker as a look opened it.
+struct FoundMarker {
+    file: io::Result<fs::File>,
+    /// The disk joined capitals, and nothing has the name in capitals now.
+    only_by_its_own_name: bool,
+}
+
+impl From<io::Result<fs::File>> for FoundMarker {
+    fn from(file: io::Result<fs::File>) -> Self {
+        Self {
+            file,
+            only_by_its_own_name: false,
         }
     }
 }
@@ -764,6 +796,7 @@ mod tests {
         DiskNames {
             joins_capitals: Some(joins_capitals),
             file_system: Some(file_system.to_string()),
+            can_miss_a_name: false,
         }
     }
 
@@ -867,9 +900,9 @@ mod tests {
             for joined_before in [false, true] {
                 let taken = taken.clone().on_a_disk_with(DiskNames {
                     joins_capitals: Some(joined_before),
-                    file_system: None,
+                    ..DiskNames::default()
                 });
-                let look = taken.read(&identity, open(taken.marker_name()), open);
+                let look = taken.read(&identity, taken.find_the_marker(open), open);
                 let refused = look.err().map(|error| error.kind);
                 let expected =
                     (joined_before != joins_now).then_some(ProviderErrorKind::CloudRootUnavailable);
@@ -900,14 +933,55 @@ mod tests {
         let marker = fs::File::open(root_marker::marker_path(&cloud.root)).expect("marker");
         let silent = || io::Error::from(io::ErrorKind::TimedOut);
         let apart = taken.on_a_disk_with(names(false, "smbfs"));
+        let share = |kind| fs_ops::OpenVolume {
+            is_shared: true,
+            kind,
+        };
         apart
-            .names_now(&marker, Ok(None), |_| Err(silent()))
+            .names_now(&marker, false, share(Ok(None)), |_| Err(silent()))
             .expect_err("no word about capitals");
         apart
-            .names_now(&marker, Err(silent()), |_| {
+            .names_now(&marker, false, share(Err(silent())), |_| {
                 Err(io::ErrorKind::NotFound.into())
             })
             .expect_err("no word about the type");
+    }
+
+    /// A Mac says from its memory that nothing has the name in capitals, on a
+    /// share that found the marker by it before. On a disk of this device the
+    /// same word is true.
+    #[test]
+    fn a_share_that_misses_the_name_in_capitals_is_still_the_root() {
+        let cloud = cloud_with(native(), false);
+        let marker = root_marker::marker_path(&cloud.root);
+        let taken = cloud.provider.taken_root(&cloud.root);
+        let identity = taken.identity.clone().expect("an identity");
+        for (is_shared, joined_before, finds_it, is_the_root) in [
+            (true, true, false, true),
+            (true, true, true, true),
+            (true, false, false, true),
+            // The step that can cost a file of two.
+            (true, false, true, false),
+            (false, true, false, false),
+        ] {
+            ON_A_SHARE.set(is_shared);
+            let open = |name: &str| match name {
+                ROOT_MARKER_IN_CAPITALS if !finds_it => Err(io::ErrorKind::NotFound.into()),
+                _ => fs::File::open(&marker),
+            };
+            let taken = taken.clone().on_a_disk_with(DiskNames {
+                joins_capitals: Some(joined_before),
+                ..DiskNames::default()
+            });
+            let look = |identity| taken.read(identity, taken.find_the_marker(open), open);
+            let case = format!(
+                "shared: {is_shared}, joined before: {joined_before}, finds it: {finds_it}"
+            );
+            assert_eq!(look(&identity).is_ok(), is_the_root, "{case}");
+            // The marker of another folder, by whatever name it was opened.
+            assert!(look("another identity").is_err(), "{case}");
+        }
+        ON_A_SHARE.set(false);
     }
 
     /// Another folder takes the path between the look and the step. It has
