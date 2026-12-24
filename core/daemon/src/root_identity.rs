@@ -4712,6 +4712,25 @@ mod tests {
         }
     }
 
+    /// Without an answer, the copy of a folder on a disk that keeps capitals
+    /// apart would count as the disk before for good.
+    #[test]
+    fn a_disk_that_knows_no_question_to_a_server_answers_with_an_open() {
+        let temp = TempDir::new().expect("temp");
+        root_marker::adopt(temp.path(), "dev", at(0)).expect("marker");
+        let asked = || root_marker::the_server_joins_capitals(temp.path());
+        let joins = asked().expect("an answer");
+        assert_eq!(
+            DiskNames::of(temp.path()).joins_capitals,
+            Some(joins),
+            "the disk of the test"
+        );
+        vapor_platform::fs_ops::a_share::knows_no_question();
+        assert_eq!(asked().expect("the answer of an open"), joins);
+        std::fs::remove_file(root_marker::marker_path(temp.path())).expect("remove");
+        asked().expect_err("no marker");
+    }
+
     /// The numbers go when another disk or another folder gives them. An older
     /// date on the folder, which `tar` and `rsync` leave, is no other folder. A
     /// disk that left says nothing, also with an empty folder in its place.

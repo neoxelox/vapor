@@ -13501,7 +13501,8 @@ impl StagedExecutor {
 /// Whether the tick thread cannot vouch for the local root right
 /// before it moves or removes something there: the marker file is not
 /// the one that a worker read ([`crate::root_identity::local_root_is_adopted`]).
-/// It reads the size and the time of one file, and no content.
+/// It reads the size and the time of one file, and no content. On a share
+/// that keeps capitals apart it opens that file too.
 fn local_root_is_in_doubt(env: &ExecutionEnv<'_>, state_db: &DurableStateDb) -> bool {
     env.local_root
         .is_some_and(|root| !crate::root_identity::local_root_is_adopted(state_db, root))

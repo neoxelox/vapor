@@ -4772,16 +4772,17 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   was not. An open that fails is no answer. When the open finds
   nothing either, the worker asks the server. "Nothing has that name"
   from a server that has the marker is an answer: the folder is on
-  another share now, so the note says "keeps apart" and the index goes. That ends the state
-  in which the worker asks, so the question does not come at each
-  check. Without it, the user could make `A.txt` next to `a.txt` on
-  that share and copy the folder back, and the content of one file
-  would go over the other one. The guard before each step asks with a
-  `stat`, and with an open where the note says that a share keeps
-  capitals apart. The type of a network share or of a FUSE disk says
-  nothing about the disk behind it. A mirror does not ask the index
-  before it removes a file, so a `push-only` profile takes what the
-  copy does not hold out of the
+  another share now, so the note says "keeps apart" and the index
+  goes. That ends the state in which the worker asks, so the question
+  does not come at each check. A FUSE disk that does not know the
+  question answers with an open. With no answer, the user could make
+  `A.txt` next to `a.txt` on that share and copy the folder back, and
+  the content of one file would go over the other one. The guard
+  before each step asks with a `stat`, and with an open where the note
+  says that a share keeps capitals apart. The type of a network share
+  or of a FUSE disk says nothing about the disk behind it. A mirror
+  does not ask the index before it removes a file, so a `push-only`
+  profile takes what the copy does not hold out of the
   cloud, as its mode says.
 - **A cloud folder on a disk has the same note**
   (`root_identity.cloud_names`). A copy of it on another kind of disk
@@ -4797,8 +4798,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   drops the index first, and the provider takes the folder at the check
   after that, so no work of the profile meets the new disk with the old
   rows. A disk that does not say how it takes names is taken as the
-  noted one, and the provider asks again when it looks at the marker. With
-  no note yet, only the check of the root asks again.
+  noted one, and the provider asks again when it looks at the marker. A
+  root that the provider took with no note is asked only by the check of
+  the root, until the provider takes it again.
   `.VAPOR-ROOT` is the marker when it has the number of `.vapor-root`,
   or its size and its time: `sshfs` and some shares give one file a
   number for each spelling. Any other file there says that the disk
@@ -4812,8 +4814,8 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   opens the marker by its name in capitals. Where the share keeps them
   apart, it is one open more, which finds nothing. When nothing has the name
   in capitals on a share that joined them, the marker is opened by its own
-  name, and it is still the root. A call that was
-  refused waits for the check of the root, with no try spent. A folder
+  name, and it is still the root until the check asked the server. A call
+  that was refused waits for the check of the root, with no try spent. A folder
   that a cloud program keeps on this Mac (iCloud Drive, a folder in
   `~/Library/CloudStorage`) is asked in the same way: a `stat` of the
   marker, one of its name in capitals, and `statfs` for the type. On

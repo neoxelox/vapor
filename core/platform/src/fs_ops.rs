@@ -165,6 +165,17 @@ fn rename_when_free_now(from: &Path, to: &Path) -> io::Result<()> {
     folder.take_in(from, name)
 }
 
+/// Whether `error` of a question to the server ([`OpenFolder::look_at`]) says
+/// that the volume does not know a call of it. SMB and NFS know each one.
+/// Another volume says only what it says to a plain look, and that counts.
+pub fn volume_knows_no_question(error: &io::Error) -> bool {
+    volume_has_no_noclobber_rename(error)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        )
+}
+
 /// Whether nothing has the name `name` in `folder` at this moment. The
 /// system can remember for up to a minute that a name on a share is free, so
 /// this asks the server ([`OpenFolder::look_at`]).
@@ -172,21 +183,12 @@ fn is_free_now(folder: &OpenFolder, name: &Path) -> io::Result<bool> {
     match folder.look_at(name, &mut Asked::default()) {
         Ok(_) => Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) => {
-            // SMB and NFS know each call of the question. Another volume that
-            // does not says only what it says to a plain look.
-            let knows_no_question = volume_has_no_noclobber_rename(&error)
-                || matches!(
-                    error.kind(),
-                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-                );
-            match folder.holds(name) {
-                // A link, or a file that this user may not read.
-                Ok(true) => Ok(false),
-                Ok(false) if knows_no_question => Ok(true),
-                _ => Err(error),
-            }
-        }
+        Err(error) => match folder.holds(name) {
+            // A link, or a file that this user may not read.
+            Ok(true) => Ok(false),
+            Ok(false) if volume_knows_no_question(&error) => Ok(true),
+            _ => Err(error),
+        },
     }
 }
 
@@ -3353,21 +3355,15 @@ fn forget_the_names_in(folder: &std::fs::File) -> io::Result<bool> {
 }
 
 /// Asks the server for the names in `folder`, which goes when the list
-/// after this shows none. SMB and NFS know each call of the question.
-/// Another volume that does not, and a folder that this user may list and
-/// not search, say only what they say to a plain list. A refusal there
-/// would keep each such folder.
+/// after this shows none. A volume that does not know the question, and a
+/// folder that this user may list and not search, say only what they say to a
+/// plain list. A refusal there would keep each such folder.
 #[cfg(unix)]
 fn before_the_list_of(folder: &std::fs::File) -> io::Result<()> {
     match forget_the_names_in(folder) {
         Err(error)
-            if volume_has_no_noclobber_rename(&error)
-                || matches!(
-                    error.kind(),
-                    io::ErrorKind::Unsupported
-                        | io::ErrorKind::InvalidInput
-                        | io::ErrorKind::PermissionDenied
-                ) =>
+            if volume_knows_no_question(&error)
+                || error.kind() == io::ErrorKind::PermissionDenied =>
         {
             Ok(())
         }

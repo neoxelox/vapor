@@ -188,13 +188,16 @@ impl DiskNames {
 
 /// Asks the server of a share whether the root marker has its name in capitals
 /// too. A root with no marker is an error: the share left, and an empty folder
-/// is in its place.
+/// is in its place. A disk that does not know the question (FUSE) says it with
+/// an open.
 pub fn the_server_joins_capitals(root: &Path) -> io::Result<bool> {
     let folder = fs_ops::OpenFolder::open(root)?;
     let mut asked = fs_ops::Asked::default();
-    let mut look = |name: &str| {
-        let looked = folder.look_at(Path::new(name), &mut asked);
-        looked.map(|(_, metadata)| metadata)
+    let mut look = |name: &str| match folder.look_at(Path::new(name), &mut asked) {
+        Err(error) if fs_ops::volume_knows_no_question(&error) => {
+            folder.open_file(Path::new(name))?.metadata()
+        }
+        looked => looked.map(|(_, metadata)| metadata),
     };
     let in_capitals = look(constants::provider::ROOT_MARKER_IN_CAPITALS);
     let marker = look(constants::provider::ROOT_MARKER_FILE_NAME)?;
