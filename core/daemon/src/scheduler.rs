@@ -54,7 +54,6 @@ pub struct SchedulerUpdate {
 pub struct KeyedSupersedingScheduler {
     intents: BTreeMap<PathBuf, ScheduledIntentRecord>,
     pending_index: BTreeSet<(u64, PathBuf)>,
-    pending_reconcile_index: BTreeSet<(u64, PathBuf)>,
     next_sequence: u64,
 }
 
@@ -128,9 +127,12 @@ impl KeyedSupersedingScheduler {
         self.claim_path(path.as_path())
     }
 
-    pub fn claim_next_reconcile(&mut self) -> Option<ClaimedIntent> {
-        let (_, path) = self.pending_reconcile_index.iter().next()?.clone();
-        self.claim_path(path.as_path())
+    /// Claims the scan of the folder `root`, when it waits here.
+    pub fn claim_reconcile(&mut self, root: &Path) -> Option<ClaimedIntent> {
+        let record = self.intents.get(root)?;
+        let waits = record.state == ScheduledIntentState::Pending
+            && record.kind == PendingIntentKind::ReconcileSubtree;
+        waits.then(|| self.claim_path(root)).flatten()
     }
 
     pub fn discard_pending(&mut self, path: &Path) -> bool {
@@ -142,7 +144,6 @@ impl KeyedSupersedingScheduler {
         }
         let queue_key = (record.queue_sequence, record.path.clone());
         self.pending_index.remove(&queue_key);
-        self.pending_reconcile_index.remove(&queue_key);
         self.intents.remove(path);
         true
     }
@@ -167,7 +168,6 @@ impl KeyedSupersedingScheduler {
             (record.queue_sequence, record.path.clone())
         };
         self.pending_index.remove(&queue_key);
-        self.pending_reconcile_index.remove(&queue_key);
         let record = self.intents.get_mut(path)?;
         record.state = ScheduledIntentState::Running;
         record.dirty = false;
@@ -193,7 +193,7 @@ impl KeyedSupersedingScheduler {
 
         if dirty {
             let sequence = self.take_next_sequence();
-            let (queue_key, should_index_reconcile) = {
+            let queue_key = {
                 let record = self
                     .intents
                     .get_mut(path)
@@ -202,15 +202,9 @@ impl KeyedSupersedingScheduler {
                 record.dirty = false;
                 record.replay_count = replay_count + 1;
                 record.queue_sequence = sequence;
-                (
-                    (record.queue_sequence, record.path.clone()),
-                    record.kind == PendingIntentKind::ReconcileSubtree,
-                )
+                (record.queue_sequence, record.path.clone())
             };
-            self.pending_index.insert(queue_key.clone());
-            if should_index_reconcile {
-                self.pending_reconcile_index.insert(queue_key);
-            }
+            self.pending_index.insert(queue_key);
             return Some(CompletionDisposition::RequeuedDirty);
         }
 
@@ -239,7 +233,6 @@ impl KeyedSupersedingScheduler {
             };
             if was_pending {
                 self.pending_index.remove(&old_queue_key);
-                self.pending_reconcile_index.remove(&old_queue_key);
             }
 
             let record = self
@@ -263,10 +256,7 @@ impl KeyedSupersedingScheduler {
                 record.dirty = true;
             } else {
                 let queue_key = (record.queue_sequence, record.path.clone());
-                self.pending_index.insert(queue_key.clone());
-                if record.kind == PendingIntentKind::ReconcileSubtree {
-                    self.pending_reconcile_index.insert(queue_key);
-                }
+                self.pending_index.insert(queue_key);
             }
 
             return SchedulerUpdate {
@@ -291,10 +281,7 @@ impl KeyedSupersedingScheduler {
         };
         let queue_key = (record.queue_sequence, path.clone());
         self.intents.insert(path.clone(), record);
-        self.pending_index.insert(queue_key.clone());
-        if kind == PendingIntentKind::ReconcileSubtree {
-            self.pending_reconcile_index.insert(queue_key);
-        }
+        self.pending_index.insert(queue_key);
 
         SchedulerUpdate {
             path,
@@ -469,22 +456,21 @@ mod tests {
     }
 
     #[test]
-    fn claim_next_reconcile_ignores_non_reconcile_work() {
-        let upload_path = PathBuf::from("/tmp/vapor-root/a.txt");
-        let reconcile_path = PathBuf::from("/tmp/vapor-root/project");
+    fn claim_reconcile_takes_the_scan_of_that_folder_and_no_other_work() {
+        let [upload, older, folder] =
+            ["a.txt", "older", "project"].map(|name| Path::new("/tmp/vapor-root").join(name));
+        let scan = PendingIntentKind::ReconcileSubtree;
         let mut scheduler = KeyedSupersedingScheduler::default();
+        scheduler.upsert_intent(upload.clone(), PendingIntentKind::Upload, timestamp(1));
+        scheduler.upsert_intent(older, scan, timestamp(2));
+        scheduler.upsert_intent(folder.clone(), scan, timestamp(3));
 
-        scheduler.upsert_intent(upload_path, PendingIntentKind::Upload, timestamp(1));
-        scheduler.upsert_intent(
-            reconcile_path.clone(),
-            PendingIntentKind::ReconcileSubtree,
-            timestamp(2),
-        );
-
-        let claimed = scheduler.claim_next_reconcile().unwrap();
-        assert_eq!(claimed.path, reconcile_path);
-        assert_eq!(claimed.kind, PendingIntentKind::ReconcileSubtree);
-        assert_eq!(scheduler.pending_count(), 1);
+        assert!(scheduler.claim_reconcile(&upload).is_none());
+        let claimed = scheduler.claim_reconcile(&folder).expect("the scan waits");
+        assert_eq!((claimed.path.as_path(), claimed.kind), (&*folder, scan));
+        assert_eq!(scheduler.pending_count(), 2);
+        // It runs now: it is there to be claimed one time.
+        assert!(scheduler.claim_reconcile(&folder).is_none());
     }
 
     #[test]
@@ -556,7 +542,7 @@ mod tests {
         let update = scheduler.upsert_intent(root.clone(), PendingIntentKind::Upload, timestamp(2));
 
         assert_eq!(update.kind, PendingIntentKind::ReconcileSubtree);
-        let claimed = scheduler.claim_next_reconcile().expect("reconcile intent");
+        let claimed = scheduler.claim_reconcile(&root).expect("reconcile intent");
         assert_eq!(claimed.path, root);
         assert_eq!(claimed.kind, PendingIntentKind::ReconcileSubtree);
     }
