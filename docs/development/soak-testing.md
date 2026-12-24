@@ -519,18 +519,30 @@ on a virtual Mac only, and detached by the driver or by `clean.sh`.
 ## Where the long runs happen
 
 Locally, a run of a few minutes is a smoke check; the runs that find
-things are long. The `soak.yml` workflow runs the five cells on
-`macos-latest` and four of them on `ubuntu-latest` (the disk-full
-cell needs the `hdiutil` image; a `tmpfs`-backed image for Linux is
-open work), 45 minutes each, as a gate of the release pipeline:
+things are long. The `soak.yml` workflow runs five cells on
+`macos-latest` and five on `ubuntu-latest`. Four are the same. The
+fifth is `two-way` with the `mixed` load: on macOS with every fault, and
+on Linux with every fault but `disk-full`, which needs the `hdiutil`
+image (a `tmpfs`-backed image for Linux is open work). They run 45
+minutes each, as a gate of the release pipeline:
 `release.yml` calls it next to `lint`, `test`, and `perf`, and a tag
 ships only after every cell passed on every runner. The seed is the
 run number. A macOS cell has its local root on the runner's default
 volume, which folds case, and an Ubuntu cell on one that does not, so
 a change of capitals in a name is another operation on each runner.
 The workflow also runs by
-hand through `workflow_dispatch`, with a duration and a seed; it never
-runs on a schedule. `scripts/perf.sh` runs one bounded cell in the
+hand through `workflow_dispatch`, with a duration, a seed, the systems
+(`all`, `macos`, or `linux`), and one cell or all; it never runs on a
+schedule. A release always runs every cell. `linux` alone leaves the
+macOS runners to the open pull requests, and one cell replays a seed that
+found something:
+
+```
+gh workflow run soak.yml --ref <branch> -f systems=linux -f duration=2h -f seed=42
+gh workflow run soak.yml --ref <branch> -f systems=linux -f cell=push-only-mixed -f seed=42
+```
+
+`scripts/perf.sh` runs one bounded cell in the
 same pipeline, asserts the SLO checks on its report, and then runs
 the latency suite, which shares the driver's crate and none of its
 workload
