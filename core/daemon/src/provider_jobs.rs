@@ -579,6 +579,10 @@ pub(crate) enum LocalWorkError {
     /// work waits with no attempt spent for it to stay the same, and is
     /// then planned again.
     ChangedWhileCopied(String),
+    /// A folder that by its names held only files of an OS holds a file
+    /// of the user. The folder stays, and the work is over: planned again,
+    /// it would find the same names.
+    HoldsAFileOfTheUser(String),
     /// What it moves by a copy holds more entries than one copy reads:
     /// a part moved, and the rest goes when the work is planned again.
     MovedInPart,

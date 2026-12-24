@@ -324,11 +324,18 @@ enum EntryMark {
     Folder(Option<NodeId>),
 }
 
+/// Whether an OS writes files with this name into a folder by itself.
+/// They come and go with the device that looks at the folder, so they
+/// say nothing about which folder it is.
+fn is_written_by_an_os(name: &str) -> bool {
+    constants::filtering::is_os_folder_file(name) || constants::filtering::is_apple_double(name)
+}
+
 impl FirstEntries {
     /// Takes the entry `name` of the folder, which `metadata` describes
     /// with no link followed. A link, a pipe, and a socket are no entry.
     pub(crate) fn offer(&mut self, name: &str, metadata: &fs::Metadata) {
-        if constants::filtering::is_os_folder_file(name) {
+        if is_written_by_an_os(name) {
             return;
         }
         let file_type = metadata.file_type();
@@ -444,7 +451,7 @@ fn read_folder(
             continue;
         }
         children.push((name.to_string(), kind.is_some_and(|kind| kind.is_dir())));
-        if constants::filtering::is_os_folder_file(name) {
+        if is_written_by_an_os(name) {
             continue;
         }
         let Err(at) = names.binary_search_by(|held| held.as_str().cmp(name)) else {

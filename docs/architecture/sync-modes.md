@@ -330,8 +330,8 @@ and does not empty the trash of a cloud folder. The rules:
   marker of Vapor, its `.vapor` folder, and its temporary files do not
   count. Neither does what a system writes into a folder by itself
   (`OS_FOLDER_FILES`) or keeps at the top of a volume
-  (`OS_VOLUME_RULES`), which a new, empty disk has, nor the `._` file that
-  macOS writes next to one of these on FAT and exFAT. An ignore file that
+  (`OS_VOLUME_RULES`), which a new, empty disk has, nor a `._` file, which
+  macOS writes next to another file on FAT and exFAT. An ignore file that
   cannot be read hides its folder. A folder in the cloud counts for no
   file when this device has another disk at that place, or a folder that
   the system does not show. A cloud folder that fails two times while the

@@ -142,6 +142,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: local_root_on_a_read_only_card,
         },
         Scenario {
+            id: "S274",
+            name: "extended-attributes-on-a-card",
+            proves: "with the local folder on an exFAT card, the ._ file in which macOS keeps the extended attributes of a file does not reach the cloud, for a file of this device and for one that came down; the removal of the file leaves no ._ file on the card; a file that the cloud renames, and one that comes back from the trash, keeps its attributes and leaves no ._ file at the old name; and a folder that the cloud removed goes from the card although only a ._ file was left in it",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: extended_attributes_on_a_card,
+        },
+        Scenario {
             id: "S234",
             name: "local-root-on-a-full-card",
             proves: "a local folder that is the top folder of a full FAT32 card, which takes no root marker and keeps no creation time, syncs at once and is known by its volume, with no wait for room: another card at its path asks root-replaced and no file leaves the cloud, the card that comes back syncs on with no question, and the marker lands once the card has room",
@@ -308,6 +316,138 @@ fn swap_cards(
     connect(card)?;
     wait_no_open_question(&cli, "the question to go when the first card is back")?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)
+}
+
+fn extended_attributes_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::structure::stored_names;
+    let mut home = ctx.primary.clone();
+    let card = DiskImage::create(&ctx.sandbox.root, "card", 40, ImageFs::ExFat)?;
+    home.local = card.mount_point.join("sync");
+    let (here, there) = (home.local.join("Photos"), home.cloud.join("Photos"));
+    write_file(&here.join("plan.txt"), "a plan\n")?;
+    give_an_attribute(&here.join("plan.txt"))?;
+    ensure!(
+        stored_names(&here) == ["._plan.txt", "plan.txt"],
+        "macOS writes no ._ file on this card: {:?}",
+        stored_names(&here)
+    );
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    ctx.wait_same_content(
+        &here.join("plan.txt"),
+        &there.join("plan.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    write_file(&there.join("from-the-cloud.txt"), "a photo\n")?;
+    ctx.wait_same_content(
+        &there.join("from-the-cloud.txt"),
+        &here.join("from-the-cloud.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    give_an_attribute(&here.join("from-the-cloud.txt"))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        stored_names(&there) == ["from-the-cloud.txt", "plan.txt"],
+        "a ._ file reached the cloud: {:?}",
+        stored_names(&there)
+    );
+
+    // The file goes with its attributes, and the folder stays.
+    fs::remove_file(here.join("plan.txt"))?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the removal to reach the cloud", || {
+        !there.join("plan.txt").exists()
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        stored_names(&here) == ["._from-the-cloud.txt", "from-the-cloud.txt"],
+        "the removal left something: {:?}",
+        stored_names(&here)
+    );
+
+    // A rename in the cloud, and a removal there that the user takes back
+    // from the trash: the file on the card keeps its attributes.
+    let (named, other_name) = ("from-the-cloud.txt", "named-in-the-cloud.txt");
+    fs::rename(there.join(named), there.join(other_name))?;
+    ctx.wait_absent(&here.join(named), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    has_its_attribute_and_nothing_is_next_to_it(&here, other_name)?;
+    fs::remove_file(there.join(other_name))?;
+    ctx.wait_absent(&here.join(other_name), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        stored_names(&here).is_empty(),
+        "the removal in the cloud left something: {:?}",
+        stored_names(&here)
+    );
+    let cli = ctx.cli();
+    let listed = cli.json(&["trash", "list", "--json"])?;
+    let entry = listed["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| {
+            entry["originalPath"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).ends_with(other_name))
+        })
+        .and_then(|entry| entry["id"].as_str());
+    let Some(entry) = entry else {
+        return Err(Failure::new(format!("not in the trash: {listed}")));
+    };
+    cli.ok(&["trash", "restore", entry])?;
+    ctx.wait_same_content(
+        &here.join(other_name),
+        &there.join(other_name),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    has_its_attribute_and_nothing_is_next_to_it(&here, other_name)?;
+
+    // A system that knows nothing of these files removed the file of one
+    // of them. The cloud then removes the folder.
+    write_file(&here.join("._gone.txt"), b"\x00\x05\x16\x07 attributes")?;
+    fs::remove_dir_all(&there)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the folder to leave the card", || {
+        !here.exists()
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(!there.exists(), "the folder came back to the cloud");
+    ctx.keep_alive(Box::new(card));
+    Ok(())
+}
+
+/// `folder` on the card holds the file `name` with the attribute of
+/// [`give_an_attribute`], and no other file.
+fn has_its_attribute_and_nothing_is_next_to_it(folder: &Path, name: &str) -> Result<(), Failure> {
+    let stored = crate::scenarios::structure::stored_names(folder);
+    let read = std::process::Command::new("xattr")
+        .args(["-p", ATTRIBUTE])
+        .arg(folder.join(name))
+        .output()?;
+    ensure!(
+        stored == [format!("._{name}"), name.to_string()]
+            && String::from_utf8_lossy(&read.stdout).trim_end() == "a note",
+        "{name} lost its attribute, or it is not alone: {stored:?}, {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    Ok(())
+}
+
+const ATTRIBUTE: &str = "org.example.note";
+
+/// Gives the file an extended attribute, as Finder does with a tag.
+fn give_an_attribute(path: &Path) -> Result<(), Failure> {
+    let done = std::process::Command::new("xattr")
+        .args(["-w", ATTRIBUTE, "a note"])
+        .arg(path)
+        .output()?;
+    ensure!(
+        done.status.success(),
+        "xattr failed: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    Ok(())
 }
 
 /// A card that is not the one of the profile, with a file of its own.
@@ -883,12 +1023,9 @@ fn sync_root_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
             blocked["blocked"] == 0 && blocked["failed"] == 0,
             "a file cannot sync: {blocked}"
         );
-        // A card keeps no mode: each file on it reads as executable. It
-        // keeps no extended attributes either: macOS writes the ones of
-        // Vapor into a `._` file next to each file, which is no file of
-        // the user.
+        // A card keeps no mode: each file on it reads as executable.
         let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
-            extra_ignore_rules: vec![format!("{}*", constants::filtering::APPLE_DOUBLE_PREFIX)],
+            extra_ignore_rules: Vec::new(),
             compare_mode: false,
         })?;
         let report = oracle.compare(&p.local, &p.cloud)?;

@@ -2147,13 +2147,14 @@ mod tests {
         let path_filter = test_path_filter(&watch_root);
         let recorder = TestRecorder::default();
 
-        let event = WatchEvent {
-            path: PathBuf::from("node_modules/pkg/index.js"),
-            kind: WatchEventKind::Modified,
-            observed_at: SystemTime::now(),
-        };
-
-        record_watch_event(&watch_root, &path_filter, event, &recorder);
+        for path in ["node_modules/pkg/index.js", "Photos/._plan.txt"] {
+            let event = WatchEvent {
+                path: PathBuf::from(path),
+                kind: WatchEventKind::Modified,
+                observed_at: SystemTime::now(),
+            };
+            record_watch_event(&watch_root, &path_filter, event, &recorder);
+        }
 
         let events = recorder.events.lock().expect("events mutex poisoned");
         assert!(events.is_empty());

@@ -1485,9 +1485,15 @@ pub mod filtering {
     /// dotenv files (a personal sync root is exactly where a backup of
     /// local secrets belongs: project owner decision, 2026-07-13).
     pub const DEFAULT_PRE_IGNORE_RULES: &[&str] = &joined::<
-        { OS_FOLDER_FILES.len() + OS_VOLUME_RULES.len() + OTHER_PRE_IGNORE_RULES.len() },
+        {
+            OS_FOLDER_FILES.len()
+                + APPLE_DOUBLE_RULES.len()
+                + OS_VOLUME_RULES.len()
+                + OTHER_PRE_IGNORE_RULES.len()
+        },
     >(&[
         OS_FOLDER_FILES,
+        APPLE_DOUBLE_RULES,
         OS_VOLUME_RULES,
         OTHER_PRE_IGNORE_RULES,
     ]);
@@ -1505,10 +1511,21 @@ pub mod filtering {
         OS_FOLDER_FILES.contains(&name)
     }
 
-    /// The start of the name of an AppleDouble file. On a volume that
-    /// keeps no extended attributes (FAT, exFAT), macOS writes those of a
-    /// file or a folder into such a file next to it.
-    pub const APPLE_DOUBLE_PREFIX: &str = "._";
+    /// The AppleDouble files. On a volume that keeps no extended
+    /// attributes (FAT, exFAT, NFS), macOS writes those of a file or a
+    /// folder into a file `._<name>` next to it. Vapor syncs no extended
+    /// attributes, so they are ignored by default.
+    const APPLE_DOUBLE_RULES: &[&str] = &["._*"];
+
+    /// Whether `name` is the name of an AppleDouble file. A user can have
+    /// files with such names too, so the name alone does not say that a
+    /// file may go: [`APPLE_DOUBLE_MAGIC`] does.
+    pub fn is_apple_double(name: &str) -> bool {
+        name.starts_with("._")
+    }
+
+    /// The first bytes of each AppleDouble file.
+    pub const APPLE_DOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
 
     /// What an OS keeps at the root of a volume, for a sync root that is
     /// a whole external drive. A `*` stands at the end of a name only.
@@ -1551,8 +1568,7 @@ pub mod filtering {
         all
     }
 
-    /// The built-in rules after [`OS_FOLDER_FILES`] and
-    /// [`OS_VOLUME_RULES`].
+    /// The built-in rules after the ones for the files of an OS.
     const OTHER_PRE_IGNORE_RULES: &[&str] = &[
         // Editor swap / temp / partial files
         "*.tmp",

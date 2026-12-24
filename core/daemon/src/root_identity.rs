@@ -1570,17 +1570,14 @@ pub fn look_at_local_root(
 
 /// Whether an entry of a sync root says nothing about the files of the
 /// user: what Vapor itself puts there, and what an OS writes by itself
-/// into a folder or keeps at the root of a volume. An AppleDouble file is
-/// what the name after its prefix is, and `._.` is the one of the root of
-/// a volume.
+/// into a folder, next to a file, or at the root of a volume. A user who
+/// took the rule for AppleDouble files out can own a file with such a
+/// name. A folder with nothing else then gets a question more.
 pub fn is_no_file_of_the_user(name: &str) -> bool {
     use constants::filtering;
-    let name = name
-        .strip_prefix(filtering::APPLE_DOUBLE_PREFIX)
-        .unwrap_or(name);
-    name == "."
-        || crate::path_filter::is_internal_name(name)
+    crate::path_filter::is_internal_name(name)
         || filtering::is_os_folder_file(name)
+        || filtering::is_apple_double(name)
         || filtering::is_os_volume_folder(name)
 }
 
@@ -2716,11 +2713,11 @@ mod tests {
 
     /// By the name alone: Windows makes no file whose name ends in a dot.
     #[test]
-    fn an_apple_double_file_is_what_the_name_after_its_prefix_is() {
-        for name in ["._.", "._.Trashes", "._.DS_Store", "._.vapor-root"] {
+    fn an_apple_double_file_is_no_file_of_the_user() {
+        for name in ["._.", "._.Trashes", "._.vapor-root", "._plan.txt"] {
             assert!(is_no_file_of_the_user(name), "{name}");
         }
-        for name in ["._plan.txt", "._", "plan.txt"] {
+        for name in ["plan.txt", ".plan.txt", "_plan.txt", "plan._txt"] {
             assert!(!is_no_file_of_the_user(name), "{name}");
         }
     }

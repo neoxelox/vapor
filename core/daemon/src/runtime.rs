@@ -8931,7 +8931,9 @@ impl DaemonRuntime {
         let (present, a_file_here) = match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
             Ok(metadata) if metadata.is_dir() => {
-                if !crate::executor::holds_nothing_of_the_user(&path) {
+                // No worker reads the files here, so a `._` file keeps
+                // the folder.
+                if !crate::executor::holds_nothing_of_the_user(&path, None) {
                     return Ok(Some(format!(
                         "{}; the folder stays: it holds something on this device",
                         crate::cloud_only_files::removed_from_the_cloud(removed)

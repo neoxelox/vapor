@@ -72,6 +72,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Changed
 
+- The `._` files that macOS writes next to your files on exFAT, FAT32, and NFS disks no longer sync, because Vapor does not sync the Finder tags and the like that they hold. A new default rule, `._*`, hides them, and you can take it out as any other one. A folder that the cloud removed goes too when only such files are left in it.
 - The first profile is named `main`, not `default`. With Google Drive, sign in again after the update. A profile that is `"id": "default"` in the `profiles` list keeps that id and gets a new database: change the id to `main` by hand to keep its state. The old `state/vapor.sqlite` stays. If you remove that profile and add the same folders again, the new `main` opens the old database, with its index and its one-way confirmation, and asks nothing. Run `vapor profiles remove main` before you add them.
 - Small files move through Google Drive with fewer requests each, and in more lanes at once while the account gets no rate-limit answer (half as many after one). `vapor status --json` shows the lanes of each profile.
 - A fresh install syncs nothing and creates no folder until you set the two folders. `localRoot` and `cloudRoot` have no default; `vapor status` says `unconfigured` and names the command to run.

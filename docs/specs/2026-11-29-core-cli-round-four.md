@@ -495,9 +495,23 @@ An empty file that claims the name first was looked at and not taken. The
 claim and the rename over it are two steps too, and a stop between them
 leaves an empty file under a name of the user.
 
+### The `._` files of macOS
+
+On a volume that keeps no extended attributes (exFAT, FAT32, NFS), macOS
+writes those of a file into a file `._<name>` next to it. Vapor synced
+these files like files of the user, and the cloud got one for each such
+file of a card. Vapor syncs no extended attributes.
+
+| # | Decision |
+|---|---|
+| D73 | The `._*` files are ignored by default, and the user can take that rule out as each other default one (owner, 2026-12-24). A folder that the cloud no longer has, and that holds only such files on this device, goes as it does with `.DS_Store`. They count as files of the system only while a rule hides them, because without the rule they can be files of the user. A `._` file that macOS did not write stays, and its folder with it (coordinator, 2026-12-24). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.
+
+D73 is built with the default rules in `core/shared/src/constants.rs`.
+Built 2026-12-24.
 
 D7 is built with two crates. The crate that `cargo-fuzz` builds on the
 nightly (`tools/fuzz/libfuzzer`) is outside the workspace. It builds
