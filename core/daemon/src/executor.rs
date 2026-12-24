@@ -6275,9 +6275,19 @@ fn respelling_to_carry(
     // path, also when the path has a row of its own: the row is right,
     // and the cloud object is somewhere else. Only other capitals of a
     // folder above its new place go first: the cloud holds that folder
-    // under the old ones, and the provider refuses a move into it.
+    // under the old ones, and the provider refuses a move into it. When
+    // nothing but the rows of this very move is under the old ones, the
+    // cloud has no such folder any more, and only this move is left.
     if let Some(owed) = owed_cloud_move(state_db, &stored) {
         return respelled_folder_above(env, state_db, local_root, &owed.new)
+            .filter(|(folder, ..)| {
+                owed.owed_from
+                    .as_ref()
+                    .is_some_and(|cloud_at| cloud_at.starts_with(&folder.old))
+                    || state_db
+                        .sync_index_has_rows_under_beside(&folder.old, &owed.old)
+                        .unwrap_or(false)
+            })
             .or_else(|| owed_move_to_make(state_db, local_root, &stored));
     }
     if state_db.sync_index(&stored).ok()?.is_some() {
@@ -7972,8 +7982,12 @@ fn continue_plan_directory_delete(
     // A folder that is on this device again was not deleted: its
     // children that are gone still expand below, the folder stays.
     let local_folder_present = is_a_folder_here(env.local_root, &plan.local_path);
+    let lists_all_that_it_holds;
     let subtree = match probe.subtree.as_ref() {
-        Some(Ok(crate::provider_jobs::SubtreeListing::Settled(entries))) => entries,
+        Some(Ok(crate::provider_jobs::SubtreeListing::Settled { entries, whole })) => {
+            lists_all_that_it_holds = *whole;
+            entries
+        }
         Some(Ok(crate::provider_jobs::SubtreeListing::Unsettled)) => {
             // Other work renamed or removed folders while the listing
             // ran. What it saw decides nothing, so look again. A wait
@@ -8158,6 +8172,7 @@ fn continue_plan_directory_delete(
     }
     if batch.is_empty() {
         if !local_folder_present
+            && lists_all_that_it_holds
             && let Err(error) =
                 forget_rows_that_a_kept_folder_does_not_hold(state_db, env, &plan, subtree)
         {
@@ -11563,12 +11578,14 @@ fn forget_deleted_entry(state_db: &mut DurableStateDb, local_path: &Path, with_f
 
 /// The cloud folder of `plan` stays for what a rule hides in it, and this
 /// device has no folder at the path. A row under it whose file is not in
-/// `listed`, the settled listing of the folder, is of a file that neither
-/// side holds, and it goes. While it is there, it says that this device
-/// still takes the folder out of the cloud, and an upload to another
+/// `listed`, which names all that the cloud folder holds, is of a file that
+/// neither side holds, and it goes. While it is there, it says that this
+/// device still takes the folder out of the cloud, and an upload to another
 /// spelling of the name would wait for that without end. A row with the id
 /// of its cloud object stays: the object can have another name that the
-/// feed has not said yet.
+/// feed has not said yet. With no id nothing can pair the row with a cloud
+/// object any more. When this device moved the folder to another place, its
+/// files go up again there.
 fn forget_rows_that_a_kept_folder_does_not_hold(
     state_db: &mut DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -11578,10 +11595,7 @@ fn forget_rows_that_a_kept_folder_does_not_hold(
     let Some(asked_at) = plan.probed_at else {
         return Ok(());
     };
-    if env.local_changes_pending
-        || local_root_is_in_doubt(env, state_db)
-        || leaves_something_out_under(env, &plan.local_path)
-    {
+    if local_root_is_in_doubt(env, state_db) {
         return Ok(());
     }
     let listed: std::collections::HashSet<PathBuf> = listed
@@ -11611,18 +11625,6 @@ fn forget_rows_that_a_kept_folder_does_not_hold(
         );
     }
     Ok(())
-}
-
-/// Whether the provider leaves something out of sync in the cloud folder of
-/// `path`: a disk that is mounted there hides what is under it from every
-/// listing. A provider that cannot say it counts as one that does.
-fn leaves_something_out_under(env: &ExecutionEnv<'_>, path: &Path) -> bool {
-    env.volumes
-        .map(crate::volumes::VolumeBoundary::look)
-        .is_some_and(|volumes| {
-            volumes.cloud_folder_holds_what_is_left_out(path)
-                != vapor_providers::LeftOutUnder::Nothing
-        })
 }
 
 /// The deleted `path` left this device, and the cloud, asked at
@@ -11667,9 +11669,18 @@ fn forget_rows_under_a_path_that_left_both_sides(
     if env.local_changes_pending || local_root_is_in_doubt(env, state_db) {
         return;
     }
-    // The cloud holds the files that a disk there hides, and their rows
-    // are the evidence for them when the disk leaves.
-    if leaves_something_out_under(env, path) {
+    // A disk that is mounted in the cloud folder hides what is under
+    // it from every listing. The cloud holds those files, and their
+    // rows are the evidence for them when the disk leaves. A provider
+    // that cannot say what it leaves out keeps the rows too.
+    if env
+        .volumes
+        .map(crate::volumes::VolumeBoundary::look)
+        .is_some_and(|volumes| {
+            volumes.cloud_folder_holds_what_is_left_out(path)
+                != vapor_providers::LeftOutUnder::Nothing
+        })
+    {
         return;
     }
     // A folder above the path that is gone too is the one that was
@@ -21551,6 +21562,84 @@ mod tests {
         assert!(fixture.cloud_root.join("other/x.hidden").is_file());
     }
 
+    /// A cloud folder that stays for a hidden file forgets a row only when
+    /// both sides answered that they have no such file.
+    #[test]
+    fn a_kept_cloud_folder_keeps_each_row_that_can_still_count() {
+        use crate::provider_jobs::{LISTING_CAP, SUBTREE_LISTING_CAP};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Row {
+            OfNeitherSide,
+            WithAnId,
+            NewerThanTheQuestion,
+            NotInACappedList,
+            #[cfg(unix)]
+            InAFolderThatCannotBeRead,
+        }
+        for row in [
+            Row::OfNeitherSide,
+            Row::WithAnId,
+            Row::NewerThanTheQuestion,
+            Row::NotInACappedList,
+            #[cfg(unix)]
+            Row::InAFolderThatCannotBeRead,
+        ] {
+            let mut fixture = Fixture::new();
+            hide(&mut fixture, &["*.hidden"]);
+            let there = fixture.cloud_root.join("box/other");
+            std::fs::create_dir_all(&there).expect("cloud folder");
+            std::fs::write(there.join("x.hidden"), b"stays").expect("hidden");
+            let gone = fixture.local_root.join("box/other/gone.txt");
+            seed_synced_index(&mut fixture, &gone, b"synced");
+            let now = fixture.now;
+            let mut set = |at| {
+                fixture
+                    .state_db
+                    .set_sync_index(&gone, "hash", 6, None, None, "op-mine", at)
+                    .expect("row");
+            };
+            match row {
+                Row::WithAnId => fixture
+                    .state_db
+                    .set_sync_index_remote_id(&gone, "id-1")
+                    .expect("id"),
+                Row::NewerThanTheQuestion => set(now + Duration::from_secs(60)),
+                Row::NotInACappedList => LISTING_CAP.set(1),
+                _ => {}
+            }
+            #[cfg(unix)]
+            let above = fixture.local_root.join("box");
+            #[cfg(unix)]
+            let mode = |mode| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&above, std::fs::Permissions::from_mode(mode))
+                    .expect("mode");
+            };
+            #[cfg(unix)]
+            if row == Row::InAFolderThatCannotBeRead {
+                std::fs::create_dir(&above).expect("folder");
+                mode(0o000);
+            }
+            let folder = fixture.local_root.join("box/other");
+            let deletion = fixture.enqueue_and_lease(&folder, PendingIntentKind::Delete);
+            fixture.executor.try_start(&mut fixture.app, deletion, now);
+            let report = fixture.run_to_quiescence_at(now, 8);
+            LISTING_CAP.set(SUBTREE_LISTING_CAP);
+            #[cfg(unix)]
+            if row == Row::InAFolderThatCannotBeRead {
+                mode(0o755);
+            }
+
+            assert_eq!(report.failed, 0, "{row:?}");
+            assert!(there.join("x.hidden").is_file(), "{row:?}");
+            assert_eq!(
+                has_row(&fixture, "box/other/gone.txt"),
+                row != Row::OfNeitherSide,
+                "{row:?}"
+            );
+        }
+    }
+
     /// Both sides gave the folder `Docs/Trip` another name, and this device
     /// gave `Docs` other capitals too. The capitals go first, because the
     /// provider refuses a move into the folder under the new ones, and the
@@ -21563,6 +21652,33 @@ mod tests {
             // `Docs` and `docs` are two folders on this volume.
             return;
         }
+        // The rows of an owed move that is all that is left of `Docs` say
+        // nothing about its capitals: the cloud has no such folder.
+        for (root, file) in [
+            (&fixture.cloud_root, "Travel/Voyage/plan.txt"),
+            (&fixture.local_root, "docs/Journey/plan.txt"),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+            std::fs::write(path, b"synced").expect("file");
+        }
+        let at = |fixture: &Fixture, name: &str| fixture.local_root.join(name);
+        let row = at(&fixture, "Docs/Trip/plan.txt");
+        seed_synced_index(&mut fixture, &row, b"synced");
+        let (new, rows_at, cloud_at) = (
+            at(&fixture, "docs/Journey"),
+            at(&fixture, "Docs/Trip"),
+            at(&fixture, "Travel/Voyage"),
+        );
+        owe_the_move(&mut fixture, &new, &rows_at, &cloud_at);
+        run_the_queue_to_its_end(&mut fixture);
+        assert!(fixture.cloud_root.join("docs/Journey/plan.txt").is_file());
+        assert!(
+            has_row(&fixture, "docs/Journey/plan.txt"),
+            "the rows go with the move"
+        );
+
+        let mut fixture = Fixture::new();
         for (root, files) in [
             (&fixture.cloud_root, ["Docs/Voyage/plan.txt", "Docs/b.txt"]),
             (&fixture.local_root, ["docs/Journey/plan.txt", "docs/b.txt"]),
@@ -21573,7 +21689,6 @@ mod tests {
                 std::fs::write(path, b"synced").expect("file");
             }
         }
-        let at = |fixture: &Fixture, name: &str| fixture.local_root.join(name);
         for row in ["Docs/Trip/plan.txt", "Docs/b.txt"] {
             let row = at(&fixture, row);
             seed_synced_index(&mut fixture, &row, b"synced");
@@ -21754,8 +21869,9 @@ mod tests {
     }
 
     /// An upload waits for another spelling of its folder to leave the
-    /// cloud, and no deletion of that one is in the queue. A walk of the
-    /// folder above looks for what is gone, one time.
+    /// cloud, and no deletion of that one is in the queue. From the fourth
+    /// look on, each look asks for a walk of the folder above, which finds
+    /// what is gone.
     #[test]
     fn an_upload_that_waits_with_no_deletion_in_the_queue_asks_for_a_walk() {
         let mut fixture = Fixture::with_provider(|cloud_root| {

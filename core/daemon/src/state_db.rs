@@ -3334,6 +3334,27 @@ impl DurableStateDb {
             .is_some())
     }
 
+    /// Whether a synced file lies under the folder `directory` and not
+    /// under `inner`, a folder in it.
+    pub fn sync_index_has_rows_under_beside(
+        &self,
+        directory: &Path,
+        inner: &Path,
+    ) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let (inner_lower, inner_upper) = rows_under_bounds(inner)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM sync_index
+                 WHERE path_text >= ?1 AND path_text < ?2
+                   AND NOT (path_text >= ?3 AND path_text < ?4) LIMIT 1",
+            )?
+            .query_row(params![lower, upper, inner_lower, inner_upper], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     /// Whether a synced file lies under the folder `directory` whose
     /// row is evidence for what this device did to it: a row with the
     /// mark of [`Self::mark_sync_index_hidden`] is none. A folder whose

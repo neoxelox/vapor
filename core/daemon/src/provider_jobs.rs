@@ -421,7 +421,13 @@ pub(crate) enum SubtreeListing {
     /// under it out of sync (a disk is mounted there), so no removal
     /// empties it. Its files are in the list. Empty only when the
     /// cloud listed nothing else under the folder.
-    Settled(Vec<RemoteEntry>),
+    Settled {
+        entries: Vec<RemoteEntry>,
+        /// The list names all that the folder holds: it was not capped,
+        /// and nothing in the folder is out of sync. Only then a name
+        /// that is not in it is not in the cloud.
+        whole: bool,
+    },
     /// The folder changed under every pass of the walk, so what the
     /// walk saw says nothing sure about what the folder holds.
     Unsettled,
@@ -435,6 +441,21 @@ const SUBTREE_LISTING_PASSES: usize = 3;
 /// delete larger than this is expanded in slices: each expansion
 /// re-plans once the first slice has drained.
 pub(crate) const SUBTREE_LISTING_CAP: usize = 10_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The cap of the listings that this thread makes.
+    pub(crate) static LISTING_CAP: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(SUBTREE_LISTING_CAP) };
+}
+
+fn listing_cap() -> usize {
+    #[cfg(test)]
+    let cap = LISTING_CAP.get();
+    #[cfg(not(test))]
+    let cap = SUBTREE_LISTING_CAP;
+    cap
+}
 
 impl ProbeResult {
     /// The fetched hash, folded to `None` on fetch failure: matching
@@ -1654,8 +1675,8 @@ fn list_subtree_with(
     mut enumerate: impl FnMut(&RemotePath) -> Result<FolderListed, ProviderError>,
 ) -> Result<SubtreeListing, ProviderError> {
     for _ in 0..SUBTREE_LISTING_PASSES {
-        if let Some(entries) = list_subtree_pass(root, &mut enumerate)? {
-            return Ok(SubtreeListing::Settled(entries));
+        if let Some(listing) = list_subtree_pass(root, &mut enumerate)? {
+            return Ok(listing);
         }
     }
     Ok(SubtreeListing::Unsettled)
@@ -1666,8 +1687,9 @@ fn list_subtree_with(
 fn list_subtree_pass(
     root: &RemotePath,
     enumerate: &mut impl FnMut(&RemotePath) -> Result<FolderListed, ProviderError>,
-) -> Result<Option<Vec<RemoteEntry>>, ProviderError> {
+) -> Result<Option<SubtreeListing>, ProviderError> {
     let mut collected = Vec::new();
+    let mut capped = false;
     // The folders that hold what the provider leaves out of sync.
     let mut cannot_leave: Vec<RemotePath> = Vec::new();
     let mut pending = std::collections::VecDeque::from([root.clone()]);
@@ -1690,7 +1712,8 @@ fn list_subtree_pass(
                 pending.push_back(entry.path.clone());
             }
             collected.push(entry);
-            if collected.len() >= SUBTREE_LISTING_CAP {
+            if collected.len() >= listing_cap() {
+                capped = true;
                 break 'walk;
             }
         }
@@ -1706,7 +1729,10 @@ fn list_subtree_pass(
                     .any(|folder| is_at_or_under(folder, &entry.path))
         });
     }
-    Ok(Some(collected))
+    Ok(Some(SubtreeListing::Settled {
+        entries: collected,
+        whole: !capped && cannot_leave.is_empty(),
+    }))
 }
 
 /// Whether `path` is `folder` or a path inside it.
@@ -3077,7 +3103,7 @@ mod tests {
 
     fn paths(listing: &SubtreeListing) -> Vec<&str> {
         match listing {
-            SubtreeListing::Settled(entries) => {
+            SubtreeListing::Settled { entries, .. } => {
                 entries.iter().map(|entry| entry.path.as_str()).collect()
             }
             SubtreeListing::Unsettled => panic!("the walk did not settle"),
@@ -3166,6 +3192,27 @@ mod tests {
                 "tree/sub/deep/three.txt"
             ]
         );
+        assert!(matches!(
+            listing,
+            SubtreeListing::Settled { whole: false, .. }
+        ));
+    }
+
+    /// A name that a capped list does not hold can be in the cloud.
+    #[test]
+    fn a_listing_that_reached_its_cap_is_not_whole() {
+        use vapor_providers::RemoteEntryKind::File;
+        let tree: &[FolderAnswer<'_>] = &[("tree", &[("tree/a", File), ("tree/b", File)])];
+        for (cap, whole) in [(1, false), (3, true)] {
+            LISTING_CAP.set(cap);
+            let (listing, _) = walk_changing_tree(&[tree]);
+            LISTING_CAP.set(SUBTREE_LISTING_CAP);
+            let listing = listing.expect("the folder is there");
+            assert!(
+                matches!(listing, SubtreeListing::Settled { whole: found, .. } if found == whole),
+                "cap {cap}: {listing:?}"
+            );
+        }
     }
 
     #[test]
@@ -3175,7 +3222,10 @@ mod tests {
             walk_changing_tree(&[&[("tree", &[("tree/sub", Directory)])], &[("tree", &[])]]);
         assert_eq!(
             listing.expect("the folder is there"),
-            SubtreeListing::Settled(Vec::new())
+            SubtreeListing::Settled {
+                entries: Vec::new(),
+                whole: true
+            }
         );
         assert_eq!(walks, 2);
     }

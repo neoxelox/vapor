@@ -9980,7 +9980,7 @@ impl DaemonRuntime {
             (unvouched, vec![(path.to_path_buf(), entry.clone())])
         } else {
             let subtree = match &cloud.subtree {
-                Some(crate::provider_jobs::SubtreeListing::Settled(entries)) => entries,
+                Some(crate::provider_jobs::SubtreeListing::Settled { entries, .. }) => entries,
                 _ => {
                     return Err(format!(
                         "the cloud folder {} changed while Vapor listed it",
