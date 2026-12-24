@@ -217,12 +217,14 @@ Mac and Google Drive keep both versions in these cases.
 
 The first moment is there too when the local folder is on a share: another
 device writes a file there under a name in the moment in which a file with
-that name comes down.
+that name comes down, comes back from the trash, or gets the name by an
+answer to a conflict.
 
 On an SMB share, a program on another device can get a short error, such
 as "Resource temporarily unavailable", when it opens a file to write. Vapor
-holds the file for about a millisecond right before it replaces it, and
-when it has to compare its content. The next try works.
+holds the file for about a millisecond right before it replaces it, when it
+has to compare its content, and when you answer a conflict. The next try
+works.
 
 While Vapor puts a new file on a share, a small text file has the name
 for a moment. It says "Vapor is putting a file here". Vapor on another

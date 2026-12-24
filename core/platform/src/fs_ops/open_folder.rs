@@ -62,6 +62,8 @@ impl OpenFolder {
         asked: &mut Asked,
     ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
         let is_shared = self.ask_the_way_to(below(name)?, asked)?;
+        #[cfg(any(test, feature = "copy-hook"))]
+        super::a_share::the_server_is_asked_for(name);
         self.0.look_at(name, is_shared, false)
     }
 
@@ -83,6 +85,8 @@ impl OpenFolder {
     /// times in each case.
     pub fn look_at_file(&self, name: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
         let is_shared = self.ask_the_way_to(below(name)?, &mut Asked::default())?;
+        #[cfg(any(test, feature = "copy-hook"))]
+        super::a_share::the_server_is_asked_for(name);
         self.0.look_at(name, is_shared, true)
     }
 
@@ -123,7 +127,7 @@ impl OpenFolder {
     /// date from here on. An empty name is the open folder itself.
     pub fn forget_what_is_in(&self, name: &Path) -> io::Result<bool> {
         #[cfg(any(test, feature = "copy-hook"))]
-        super::a_share::the_server_is_asked();
+        super::a_share::a_folder_is_asked_for()?;
         self.0.forget_what_is_in(folder_name(name)?)
     }
 
@@ -176,6 +180,13 @@ impl OpenFolder {
     /// Gives `from` the name `to`, and replaces a file that has it.
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.0.rename(below(from)?, below(to)?)
+    }
+
+    /// Gives what is at the path `from`, in any folder, the name `to` in this
+    /// one, and replaces a file that has it.
+    pub fn take_in(&self, from: &Path, to: &Path) -> io::Result<()> {
+        // An absolute path does not start from the open folder.
+        self.0.rename(&std::path::absolute(from)?, below(to)?)
     }
 
     /// [`super::atomic_noclobber_rename_on_a_worker`] of two names in the
@@ -718,6 +729,28 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// Another folder takes the path after the open, and a file in it has the
+    /// name.
+    #[cfg(unix)]
+    #[test]
+    fn an_item_of_another_folder_goes_into_the_folder_that_was_opened() {
+        let (temp, root) = folder_with(&[]);
+        let from = temp.path().join("restored.txt");
+        fs::write(&from, "restored").expect("a file");
+        let open = OpenFolder::open(&root).expect("open");
+        let away = temp.path().join("away");
+        fs::rename(&root, &away).expect("the folder leaves");
+        fs::create_dir(&root).expect("another folder");
+        fs::write(root.join("a.txt"), "another").expect("another file");
+
+        open.take_in(&from, Path::new("a.txt")).expect("a rename");
+
+        let text = |file: PathBuf| fs::read_to_string(file).expect("a file");
+        assert_eq!(text(away.join("a.txt")), "restored");
+        assert_eq!(text(root.join("a.txt")), "another");
+        assert!(!from.exists());
     }
 
     #[test]

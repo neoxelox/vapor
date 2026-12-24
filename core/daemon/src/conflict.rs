@@ -440,9 +440,7 @@ impl std::fmt::Display for KeepError {
 /// conflict copy when the name holds other bytes. A kept copy that is gone
 /// stops the answer before anything moves. A step that fails undoes the steps
 /// before it where it can, so the question opens again with the versions it
-/// had. On a share the answer takes only a name that it freed right before,
-/// so nothing is undone there after the trash was asked. The other copies go
-/// last.
+/// had. The other copies go last.
 pub fn keep(
     conflict: &Conflict,
     choice: &str,
@@ -1211,6 +1209,31 @@ mod tests {
             .expect("the next walk finds the replaced version");
         assert_eq!(fs::read(folder.join(aside)).expect("read"), b"report.md");
         assert_eq!(names.len(), 3, "{names:?}");
+    }
+
+    /// The trash can take long to refuse a file, and another device saves over
+    /// the kept version in that time. This device still sees the old one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_undo_on_a_share_moves_no_file_of_another_device() {
+        use vapor_platform::fs_ops::a_share;
+        a_share::pretend();
+        let temp = TempDir::new().expect("temp");
+        let original = seed(temp.path(), &[THEIRS]);
+        let folder = original.parent().expect("folder");
+        let conflict = Conflict::find(&original)
+            .expect("listable")
+            .expect("a conflict");
+
+        let refused = keep(&conflict, THEIRS, |_, _| {
+            a_share::another_device_saves(&original, b"another file");
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+
+        assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
+        assert_eq!(fs::read(&original).expect("read"), b"another file");
+        assert!(!folder.join(THEIRS).exists(), "{:?}", names_in(folder));
+        assert!(waits_aside(&original), "the next walk makes it a copy");
     }
 
     /// The user removed the file under the name, and another device can save
