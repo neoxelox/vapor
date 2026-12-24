@@ -431,6 +431,48 @@ fn a_save_in_a_folder_that_another_device_removed_goes_up_with_the_report_of_the
     assert!(nothing_waits(&device));
 }
 
+/// The upload landed, and another device removes its folder or its object before
+/// the answer. The provider says so, and the content goes up again: nobody
+/// removed it.
+#[test]
+fn what_landed_in_a_folder_that_left_before_the_answer_goes_up_again() {
+    for (name, removed) in [
+        ("docs/new.txt", "docs"),
+        ("docs/a.txt", "docs"),
+        ("docs/a.txt", "docs/a.txt"),
+        ("docs/new.txt", "docs/new.txt"),
+    ] {
+        let case = format!("{name}, another device removes {removed}");
+        let mut device = device_with_docs(SyncMode::TwoWay);
+        let waker = with_workers(&mut device);
+        device.cloud.book().asks_after_uploads = true;
+        let landed = OpenAtTheEnd(device.cloud.book().landed.clone());
+        landed.hold();
+        let passes = landed.passes();
+        std::fs::write(device.local(name), b"written here").expect("file");
+        tick_until_it_holds_what_is_left(&mut device, &waker, &landed, passes);
+        assert!(device.cloud.root.join(name).is_file(), "{case}");
+        match removed {
+            "docs" => device.cloud.remove_folder("docs"),
+            file => device.cloud.remove(file),
+        }
+        landed.release();
+        rest(&mut device, &waker);
+        scan_with_workers(&mut device, &waker);
+
+        let there = synced_content(&device.cloud.root);
+        assert_eq!(synced_content(&device.watch_root), there, "{case}");
+        let written: Vec<_> = (there.iter())
+            .filter(|(_, body)| body == b"written here")
+            .map(|(at, _)| at.as_str())
+            .collect();
+        assert_eq!(written, [name], "{case}: {there:?}");
+        // What this device did not touch goes with the folder.
+        assert_eq!(there.len() == 1, removed == "docs", "{case}: {there:?}");
+        assert!(nothing_waits(&device), "{case}: {:?}", waiting(&device));
+    }
+}
+
 #[test]
 fn a_folder_removed_and_made_again_on_this_device_waits_for_nothing() {
     let mut device = device_with_docs(SyncMode::TwoWay);

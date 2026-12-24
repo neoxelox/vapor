@@ -10,6 +10,7 @@ use vapor_shared::ProviderErrorKind;
 mod deletions;
 mod echoes;
 mod folders;
+mod landing;
 mod root_twins;
 mod twins;
 
@@ -39,6 +40,8 @@ fn provider_with(transport: Arc<dyn HttpTransport>) -> GoogleDriveProvider {
     // another reason must not script them: the check runs only where a
     // test sets this wait to nothing.
     provider.twins.lock().expect("lock").wait = Some(Duration::from_secs(3_600));
+    // The same for the folders of a write that landed ([`landing`]).
+    provider.landings.ask(false);
     provider
 }
 

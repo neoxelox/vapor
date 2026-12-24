@@ -84,6 +84,9 @@ struct CloudBook {
     /// no id for a folder that this device sent up then, as for one
     /// that a move made on its way, until a scan compares the folder.
     transfers_name_no_folders: bool,
+    /// As Google Drive: an upload whose object left before the answer fails,
+    /// with what left.
+    asks_after_uploads: bool,
     /// How the next move that a daemon asks for goes wrong.
     next_move: Option<MoveFault>,
     /// The op-id that a move left on a folder, by the path that the
@@ -518,6 +521,10 @@ struct IdSession {
     /// renames no folder that holds an open file.
     inner: Option<Box<dyn TransferSession>>,
     cloud: IdCloud,
+    /// For an upload to a cloud that asks what became of its object
+    /// ([`CloudBook::asks_after_uploads`]): the folder that the engine knows,
+    /// and whether the upload replaces an object.
+    asks_after: Option<(Option<RemotePath>, bool)>,
     path: String,
     /// The gate that the transfer passes before each piece, for an
     /// upload.
@@ -556,6 +563,9 @@ impl TransferSession for IdSession {
                 }
                 drop(book);
                 self.landed.pass();
+                if let Some(left) = self.what_left() {
+                    return Err(left);
+                }
                 TransferStep::Completed(outcome)
             }
             step => step,
@@ -571,6 +581,25 @@ impl TransferSession for IdSession {
         if let Some(inner) = &mut self.inner {
             inner.abort();
         }
+    }
+}
+
+impl IdSession {
+    /// What an upload answers whose object left before its answer.
+    fn what_left(&self) -> Option<ProviderError> {
+        let (known, replaces) = self.asks_after.as_ref()?;
+        let root = &self.cloud.root;
+        if root.join(&self.path).exists() {
+            return None;
+        }
+        let path = RemotePath::new(self.path.as_str()).expect("path");
+        Some(match known {
+            Some(known) if !root.join(known.as_str()).exists() => {
+                ProviderError::folder_gone(known, &path)
+            }
+            _ if *replaces => ProviderError::precondition_failed("the object went to the trash"),
+            _ => ProviderError::transient("the file went to the trash"),
+        })
     }
 }
 
@@ -713,6 +742,12 @@ impl Provider for IdProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         self.answers()?;
         let path = request.remote_path.as_str().to_string();
+        let replaces = matches!(
+            request.precondition,
+            vapor_providers::RemotePrecondition::HashEquals(_)
+        );
+        let asks_after = (self.cloud.book().asks_after_uploads)
+            .then(|| (request.folder_known.clone(), replaces));
         let writes = self.cloud.book().writes.clone();
         writes.pass();
         let turn = self.cloud.book().turn.clone();
@@ -727,6 +762,7 @@ impl Provider for IdProvider {
         Ok(Box::new(IdSession {
             inner: Some(inner),
             cloud: self.cloud.clone(),
+            asks_after,
             path,
             sends: Some(sends),
             landed,
@@ -756,6 +792,7 @@ impl Provider for IdProvider {
         Ok(Box::new(IdSession {
             inner: Some(inner),
             cloud: self.cloud.clone(),
+            asks_after: None,
             path,
             sends: None,
             landed,

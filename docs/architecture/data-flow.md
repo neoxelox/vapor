@@ -2218,6 +2218,18 @@ provider found up to 5 seconds before by its id (`FOLDER_WRITE_TRUST`), and
 when another device moved the folder in these seconds, a new folder whose
 file goes up then counts as the moved one.
 
+A folder that another device puts in the trash in that time is no gap.
+Google Drive takes a write for an object in the trash, and makes a new file
+in a folder in the trash, and answers both with success. So the provider
+asks after each upload and each move whether the folders above the object
+are still in the cloud folder. When one left, the write did not land and
+the index gets no row for it. The removal that the feed then reports finds
+a file that the index does not hold as it is, so the file stays on this
+device and goes up again. An edit wins over the removal of its file alone
+in the same way. A file or a folder that moved into such a folder goes back
+to where the move found it, with everything in it, and the move is made again
+when the folder is there.
+
 Where the volume does not tell the two apart, the files are the evidence.
 The folder is the entry when one of the first 16 indexed files of that path
 is in it as it synced, when each of them is at its place with any content,

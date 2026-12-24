@@ -16299,14 +16299,17 @@ mod tests {
         runtime.poll_after(polls);
 
         // The poll ends: its thread wakes the tick when its answer is in.
-        waker.wait_timeout(Duration::ZERO);
+        // Other work of that runtime can wake it first.
         owed.poll_gate.release();
-        waker.wait_timeout(Duration::from_secs(30));
-        now_ms += 6_000;
-        runtime
-            .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
-            .expect("tick");
-        assert_eq!(next.poll_gate.passes(), 1, "the poll of this runtime");
+        crate::test_wait::until("the poll of this runtime", || {
+            waker.wait_timeout(Duration::from_millis(100));
+            now_ms += 6_000;
+            runtime
+                .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
+                .expect("tick");
+            next.poll_gate.passes() > 0
+        });
+        assert_eq!(next.poll_gate.passes(), 1, "one poll of this runtime");
     }
 
     #[test]

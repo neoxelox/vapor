@@ -32,6 +32,7 @@
 mod account;
 mod deletions;
 mod folders;
+mod landing;
 pub mod oauth;
 mod twins;
 
@@ -1927,9 +1928,9 @@ fn names_the_path_first(left: &GdFile, right: &GdFile) -> std::cmp::Ordering {
 const FOLDER_ID_TRUST: Duration = Duration::from_secs(60);
 
 /// The same trust for a write, and much shorter. An upload into a
-/// folder that another device trashed a moment ago would land in the
-/// trash and then be removed here as part of that deletion. A lookup
-/// finds no folder there and creates one, so the new file survives.
+/// folder that another device trashed a moment ago lands in the trash,
+/// and is sent again when the question after it says so ([`landing`]).
+/// A lookup before it finds no folder there and saves the first try.
 const FOLDER_WRITE_TRUST: Duration = Duration::from_secs(5);
 
 /// How long the answer "each entry of this name in this folder is in
@@ -2094,6 +2095,9 @@ pub struct GoogleDriveProvider {
     /// ([`deletions`]). A deletion adds to it, and the changes poll
     /// works it off.
     deletions: crate::deletion_checks::SharedChecks<deletions::DriveDeletion>,
+    /// Whether the folders above the last writes are still there
+    /// ([`landing`]).
+    landings: Arc<landing::Landings>,
 }
 
 impl GoogleDriveProvider {
@@ -2142,6 +2146,7 @@ impl GoogleDriveProvider {
             twins: Arc::default(),
             twins_running: Mutex::new(()),
             deletions: Arc::default(),
+            landings: Arc::default(),
         }
     }
 
@@ -2225,19 +2230,36 @@ impl GoogleDriveProvider {
         url: String,
         body: Option<serde_json::Value>,
     ) -> Result<T, ProviderError> {
-        let (headers, body) = match body {
-            Some(value) => (
-                vec![("Content-Type".to_string(), "application/json".to_string())],
-                serde_json::to_vec(&value).expect("json body serializes"),
-            ),
-            None => (Vec::new(), Vec::new()),
-        };
-        let response = self.execute_authed(method, url, headers, body)?;
-        if response.status >= 300 {
-            return Err(classify_api_failure(&response));
+        self.handle().api_json(method, url, body)
+    }
+
+    /// The folder that `file` moved into left in that moment, with the object in
+    /// it. The object goes back to where the move found it: a folder can hold
+    /// what this device does not, and nobody removed that. When this fails, the
+    /// object stays in the trash, and the files of this device go up again.
+    fn take_back_out(&self, file: &GdFile, from: &str, to: &str) {
+        if from == to {
+            return;
         }
-        serde_json::from_slice(&response.body)
-            .map_err(|error| unparsable("Drive API response", &error))
+        let property = |name: &str| file.app_properties.as_ref().and_then(|all| all.get(name));
+        let mut body = out_of_the_trash();
+        body["name"] = serde_json::json!(file.name);
+        body["appProperties"] = serde_json::json!({
+            OP_ID_PROPERTY: property(OP_ID_PROPERTY),
+            OP_MOVED_PROPERTY: property(OP_MOVED_PROPERTY),
+        });
+        let url = format!(
+            "{API_BASE}/files/{}?fields=id&addParents={}&removeParents={}",
+            file.id,
+            oauth::url_encode(to),
+            oauth::url_encode(from)
+        );
+        if let Err(error) = self.api_json::<GdFile>("PATCH", url, Some(body)) {
+            crate::logging::info(
+                "An object that moved into a folder in the trash of Google Drive could not go back; it stays there",
+                &[("error", error.message)],
+            );
+        }
     }
 
     // -- Versions that uploads replaced --------------------------------
@@ -2757,55 +2779,20 @@ impl GoogleDriveProvider {
             .first()
             .filter(|_| !file.trashed && is_a_path_segment(&file.name));
         if let Some(folder) = folder_now
-            && self.folder_is_under_the_root(folder, &root_id)?
+            && self.handle().folder_is_under_the_root(folder, &root_id)?
         {
             return Ok((folder.clone(), file.name));
         }
         // The folder of the upload was judged a moment ago when the
         // file is still in it.
         if folder_now != Some(&copy.parent_id)
-            && self.folder_is_under_the_root(&copy.parent_id, &root_id)?
+            && self
+                .handle()
+                .folder_is_under_the_root(&copy.parent_id, &root_id)?
         {
             return Ok((copy.parent_id.clone(), copy.file_name.clone()));
         }
         Ok((root_id, copy.file_name.clone()))
-    }
-
-    /// Whether the folder `folder_id` is under the cloud root now, with
-    /// no folder on the way in the trash or under a name that no sync
-    /// path can carry. Each folder on the way is read, because the
-    /// read of a file does not say it: Drive reports a file in a
-    /// trashed folder as not trashed, and it creates a new file in
-    /// such a folder with no error.
-    fn folder_is_under_the_root(
-        &self,
-        folder_id: &str,
-        root_id: &str,
-    ) -> Result<bool, ProviderError> {
-        let mut current = folder_id.to_string();
-        for _ in 0..64 {
-            if current == root_id {
-                return Ok(true);
-            }
-            let url = format!("{API_BASE}/files/{current}?fields=id,name,parents,trashed");
-            let folder: GdFile = match self.api_json("GET", url, None) {
-                Ok(folder) => folder,
-                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
-            // Nothing under a folder whose name cannot be a part of a
-            // sync path reaches a device.
-            if folder.trashed || !is_a_path_segment(&folder.name) {
-                return Ok(false);
-            }
-            let Some(above) = folder.parents.first() else {
-                return Ok(false);
-            };
-            current = above.clone();
-        }
-        Ok(false)
     }
 
     /// Copies one stored version into a file of its own, named as a
@@ -4307,6 +4294,7 @@ impl GoogleDriveProvider {
         from: WalkFrom,
     ) -> Result<Found, ProviderError> {
         let root_id = self.require_root_id()?;
+        self.drop_what_a_landing_doubts();
         let seen = self.trust_changes_so_far();
         if path.is_root() {
             return Ok(Found {
@@ -4556,6 +4544,7 @@ impl GoogleDriveProvider {
         if folder.is_root() {
             return Ok((root_id, Vec::new()));
         }
+        self.drop_what_a_landing_doubts();
         let use_the_cache = on_the_way == OnTheWay::TheNamedObject;
         let only_the_folder = |id: String| (id.clone(), vec![(folder.as_str().to_string(), id)]);
         // The common case: another upload into this folder a moment ago.
@@ -5133,6 +5122,7 @@ impl Provider for GoogleDriveProvider {
             )));
         }
         let new_parent = self.ensure_parent_id(to, folder_known)?;
+        let place = self.landing_place(to, &new_parent, folder_known)?;
         // The object and the folder it goes into are not taken out
         // while this request runs.
         let _open = twins::OpenUpload::begin(&self.twins, Some(&file.id), Some(&new_parent))?;
@@ -5152,7 +5142,15 @@ impl Provider for GoogleDriveProvider {
             OP_MOVED_PROPERTY: moved_mark(op_id),
         });
         let _: GdFile = self.api_json("PATCH", url, Some(body))?;
+        let landed_at = std::time::Instant::now();
         self.evict_path(from.as_str());
+        if !self
+            .landings
+            .is_still_there(&self.handle(), &place, landed_at)?
+        {
+            self.take_back_out(&file, &new_parent, &old_parent);
+            return Err(place.left());
+        }
         self.cache_mapping(to.as_str(), &file.id);
         if file.mime_type == FOLDER_MIME {
             self.reroot_under(from.as_str(), to.as_str());
@@ -5506,6 +5504,15 @@ impl Provider for GoogleDriveProvider {
             existing.as_ref().map(|file| file.id.as_str()),
             new_in.as_ref().map(|(parent_id, _)| parent_id.as_str()),
         )?;
+        let place = (new_in.as_ref().or(overwritten.as_ref()))
+            .map(|(folder_id, _)| {
+                self.landing_place(
+                    &request.remote_path,
+                    folder_id,
+                    request.folder_known.as_ref(),
+                )
+            })
+            .transpose()?;
         Ok(Box::new(GdriveUploadSession {
             state: UploadState::NotStarted,
             tokens: self.tokens.clone(),
@@ -5514,6 +5521,8 @@ impl Provider for GoogleDriveProvider {
             made: None,
             name_to_check,
             folder_ids: folder_paths(folders),
+            place,
+            landings: self.landings.clone(),
             _open: open,
             overwritten,
             file_id: existing.map(|file| file.id),
@@ -6498,6 +6507,64 @@ impl ProviderHandle {
     ) -> Result<HttpResponse, ProviderError> {
         execute_authed_with(&self.tokens, method, url, headers, body)
     }
+
+    fn api_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &'static str,
+        url: String,
+        body: Option<serde_json::Value>,
+    ) -> Result<T, ProviderError> {
+        let (headers, body) = match body {
+            Some(value) => (
+                vec![("Content-Type".to_string(), "application/json".to_string())],
+                serde_json::to_vec(&value).expect("json body serializes"),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        let response = self.execute_authed(method, url, headers, body)?;
+        if response.status >= 300 {
+            return Err(classify_api_failure(&response));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|error| unparsable("Drive API response", &error))
+    }
+
+    /// Whether the folder `folder_id` is under the cloud root now, with
+    /// no folder on the way in the trash or under a name that no sync
+    /// path can carry. Each folder on the way is read, because the
+    /// read of a file does not say it: Drive reports a file in a
+    /// trashed folder as not trashed, and it creates a new file in
+    /// such a folder with no error.
+    fn folder_is_under_the_root(
+        &self,
+        folder_id: &str,
+        root_id: &str,
+    ) -> Result<bool, ProviderError> {
+        let mut current = folder_id.to_string();
+        for _ in 0..64 {
+            if current == root_id {
+                return Ok(true);
+            }
+            let url = format!("{API_BASE}/files/{current}?fields=id,name,parents,trashed");
+            let folder: GdFile = match self.api_json("GET", url, None) {
+                Ok(folder) => folder,
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            // Nothing under a folder whose name cannot be a part of a
+            // sync path reaches a device.
+            if folder.trashed || !is_a_path_segment(&folder.name) {
+                return Ok(false);
+            }
+            let Some(above) = folder.parents.first() else {
+                return Ok(false);
+            };
+            current = above.clone();
+        }
+        Ok(false)
+    }
 }
 
 /// The one authenticated-request path, shared by the provider and every
@@ -6787,6 +6854,20 @@ struct GdriveUploadSession {
     /// object that this provider made and has not checked yet
     /// ([`Self::the_name_still_stands_for_the_target`]).
     name_to_check: Option<(String, String)>,
+    /// The folder that the object is in, asked for when the commit has its
+    /// answer ([`landing`]).
+    place: Option<landing::LandingPlace>,
+    /// Shared with the provider ([`GoogleDriveProvider::landings`]).
+    landings: Arc<landing::Landings>,
+}
+
+/// What became of a commit that Drive answered with success.
+enum Landed {
+    /// The object is under the cloud root, or nobody could say.
+    Stays(Result<(), ProviderError>),
+    /// The object is in the trash, itself or with a folder above it: the
+    /// upload counts as one that landed nothing.
+    InTheTrash(ProviderError),
 }
 
 impl GdriveUploadSession {
@@ -7300,17 +7381,46 @@ impl GdriveUploadSession {
             }
         };
         self.state = UploadState::Done;
-        let remote_id = self.written_file_id(&file);
         // The file can have another size by now than when the upload
         // began: what counts is what the object holds.
+        self.the_commit_landed(file, Some(content_md5), sent_bytes)
+    }
+
+    /// The end of a commit that Drive answered with `file`. `sent` is the
+    /// hash of the bytes that went out, and `sent_bytes` their number: they
+    /// stand in where the answer has none.
+    ///
+    /// The hash that Drive reports for the object is what the transfer
+    /// reports, also when it is not the hash of the bytes that were sent: the
+    /// object is there, and the engine must know what it holds.
+    fn the_commit_landed(
+        &mut self,
+        file: GdFile,
+        sent: Option<String>,
+        sent_bytes: u64,
+    ) -> Result<TransferOutcome, ProviderError> {
+        let counted = match self.what_became_of(&file) {
+            Landed::Stays(counted) => counted,
+            Landed::InTheTrash(error) => {
+                // Nothing of this write is left to check: no device sees it.
+                self.the_new_file_was_refused();
+                self.end_the_check_before_the_commit();
+                return Err(error);
+            }
+        };
+        let remote_id = self.written_file_id(&file);
         let stored_bytes = stored_size(&file).unwrap_or(sent_bytes);
         let version_id = file.version_id().map(str::to_string);
         let content_hash = file
             .md5_checksum
             .filter(|md5| !md5.is_empty())
-            .unwrap_or(content_md5);
+            .or(sent)
+            .unwrap_or_default();
         self.check_for_a_replaced_version(&content_hash, version_id.as_deref());
         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
+        // With no answer about its folder, the write is one whose outcome
+        // nobody knows: the next try finds the object, or sends it again.
+        counted?;
         Ok(TransferOutcome {
             bytes_total: stored_bytes,
             remote_modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
@@ -7318,6 +7428,41 @@ impl GdriveUploadSession {
             remote_id,
             folder_ids: self.folder_ids.clone(),
         })
+    }
+
+    /// Asks whether the object of a commit is still under the cloud root. Drive
+    /// takes a commit also for an object in the trash ([`landing`]).
+    fn what_became_of(&self, answer: &GdFile) -> Landed {
+        let landed_at = std::time::Instant::now();
+        let went_to_the_trash = || match (&self.file_id, &self.precondition) {
+            (Some(_), RemotePrecondition::HashEquals(_)) => ProviderError::precondition_failed(
+                "upload target went to the trash during the transfer; keeping both",
+            ),
+            _ => ProviderError::transient(
+                "the file went to the trash of Google Drive during the transfer; it is sent again",
+            ),
+        };
+        if let Some(place) = &self.place {
+            // Another device can have moved the file since the upload began.
+            let moved_to =
+                (answer.parents.first()).filter(|_| !answer.parents.contains(&place.folder_id));
+            let is_there = match moved_to {
+                Some(folder_id) => self.landings.has(&self.handle(), place, folder_id),
+                None => self
+                    .landings
+                    .is_still_there(&self.handle(), place, landed_at),
+            };
+            match is_there {
+                Ok(true) => {}
+                Ok(false) if moved_to.is_some() => return Landed::InTheTrash(went_to_the_trash()),
+                Ok(false) => return Landed::InTheTrash(place.left()),
+                Err(error) => return Landed::Stays(Err(error)),
+            }
+        }
+        match answer.trashed {
+            true => Landed::InTheTrash(went_to_the_trash()),
+            false => Landed::Stays(Ok(())),
+        }
     }
 
     fn initiate_resumable(&mut self) -> Result<String, ProviderError> {
@@ -7545,32 +7690,9 @@ impl TransferSession for GdriveUploadSession {
                             }
                         };
                         self.state = UploadState::Done;
-                        let remote_id = self.written_file_id(&file);
-                        let stored_bytes = stored_size(&file).unwrap_or(self.total_bytes);
-                        let version_id = file.version_id().map(str::to_string);
-                        // The hash that Drive reports for the object is
-                        // what the transfer reports, also when it is not
-                        // the hash of the bytes that were sent: the
-                        // object is there, and the engine must know what
-                        // it holds. The hash of the bytes that were sent
-                        // stands in when the answer carries none.
-                        let content_hash = file
-                            .md5_checksum
-                            .filter(|checksum| !checksum.is_empty())
-                            .or_else(|| self.hash_of_every_byte())
-                            .unwrap_or_default();
-                        self.check_for_a_replaced_version(&content_hash, version_id.as_deref());
-                        self.the_new_file_landed(remote_id.as_deref(), &content_hash);
-                        Ok(TransferStep::Completed(TransferOutcome {
-                            bytes_total: stored_bytes,
-                            content_hash,
-                            remote_modified_at: file
-                                .modified_time
-                                .as_deref()
-                                .and_then(parse_rfc3339_millis),
-                            remote_id,
-                            folder_ids: self.folder_ids.clone(),
-                        }))
+                        let sent = self.hash_of_every_byte();
+                        self.the_commit_landed(file, sent, self.total_bytes)
+                            .map(TransferStep::Completed)
                     }
                     _ => {
                         let error = classify_api_failure(&response);

@@ -325,7 +325,7 @@ impl GoogleDriveProvider {
     ) -> Result<PutBack, ProviderError> {
         let root_id = self.require_root_id()?;
         let (folder, moved_from) = match object.parents.first() {
-            Some(folder) if self.folder_is_under_the_root(folder, &root_id)? => {
+            Some(folder) if self.handle().folder_is_under_the_root(folder, &root_id)? => {
                 (folder.clone(), None)
             }
             was_in => {
