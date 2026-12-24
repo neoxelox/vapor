@@ -396,7 +396,7 @@ fn refusal_on(os: &str, machine: Option<String>, sudo: &str) -> Option<String> {
 const SUDO: &str = "sudo";
 
 /// Runs a command as root, and never asks for a password.
-fn sudo(command: &[&str]) -> Result<String, Failure> {
+pub(crate) fn sudo(command: &[&str]) -> Result<String, Failure> {
     as_root(SUDO, command)
 }
 
@@ -405,7 +405,7 @@ fn as_root(sudo: &str, command: &[&str]) -> Result<String, Failure> {
 }
 
 /// What the command prints, or why it failed.
-fn run(command: &mut Command) -> Result<String, Failure> {
+pub(crate) fn run(command: &mut Command) -> Result<String, Failure> {
     let output = command.output()?;
     if !output.status.success() {
         return Err(Failure::new(format!(

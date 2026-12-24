@@ -222,7 +222,7 @@ mod tests {
                 scenario
                     .needs
                     .iter()
-                    .any(|need| [Need::DiskImage, Need::Disk].contains(need)),
+                    .any(|need| [Need::DiskImage, Need::Disk, Need::Share].contains(need)),
                 "{}",
                 scenario.id
             );

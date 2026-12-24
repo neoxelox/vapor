@@ -253,12 +253,14 @@ and Linux).
 
 A disk image that is attached is a disk of the whole machine, so a
 scenario with the need `disk-image` or `disk` never runs on a
-contributor's Mac.
+contributor's Mac. The need `share` is the same: the machine serves a
+folder to itself over SMB and NFS, with an account of its own, and mounts
+it (`tools/e2e/src/share.rs`).
 It runs on a virtual one: a guest of Tier VM or a GitHub-hosted runner.
 From a Mac:
 
 ```
-./scripts/vm.sh --e2e                  # each scenario that attaches a disk image
+./scripts/vm.sh --e2e                  # each scenario that mounts a disk or a share
 ./scripts/vm.sh --e2e --only S95,S96   # these, whatever they need
 ```
 
@@ -271,7 +273,8 @@ the sandboxes of the scenarios that failed (`e2e-sandboxes.tgz`) are in
 A skip in the guest makes the run red.
 
 A scenario is chosen by its need and not by a list, so a new one with
-`Need::DiskImage` or `Need::Disk` is covered with no other change.
+`Need::DiskImage`, `Need::Disk`, or `Need::Share` is covered with no other
+change.
 
 **How the harness knows.** A virtual Mac reads 1 for
 `kern.hv_vmm_present`, and its `hw.model` starts with `VirtualMac`. A
@@ -896,6 +899,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S243 | a `pull-only` mirror removes nothing in a folder whose ignore file it cannot read: a file on this device alone stays, also when the cloud removes the folder above and the file next to the folder leaves this device, and when the ignore file can be read again the mirror removes the file that no rule hides and keeps the one that a rule hides |
 | S246 | with Google Drive, a file that the cloud moves out of a folder whose ignore file this device cannot read comes down at its new place as a new file with the content of the cloud: the edit that the rules hide stays at the old place on this device and never reaches the cloud, also when the file can be read again |
 | S248 | while a `vapor.json` does not parse, or `autoLaunch` has a value of the wrong type, `vapor service status` still answers, counts `autoLaunch` as true, and says in its note why. The daemon goes on, and `vapor status` follows its pause. After the repair the note is gone. |
+| S276 | with the cloud folder on a network share, over SMB and over NFS: a new, a changed, a moved, and a removed file, and a renamed folder, reach the server, and a restore puts the removed one back from the trash there; of a name that this device and another one take at the same moment both files stay, 30 times; an upload to a name that another device is putting a file at waits with that reason, spends no try, and keeps both files in the end; that wait is no error in the status; the claim that a stopped daemon left goes to the upload that comes next, and so does one of another device that is a day old by the server, also with no upload for it, at the first look after a start; and a file that is made while the share is away lands when it is back |
 | R01 | install registers the daemon and its supervisor with real launchd; then, with the supervisor set aside, start → status → crash-loop supervision through backoff and pause → acknowledge → stop → uninstall; then the supervisor of a new install restarting a killed daemon on its own (`--full`, disposable runners only) |
 
 ## Extending the harness

@@ -191,6 +191,27 @@ nothing with it until you answer `reattach`. Once a profile has its
 cloud folder, a folder that goes missing is waited for and never made
 again.
 
+#### A cloud folder on a network share
+
+With `filesystem` the cloud folder can be on a share that the Mac has
+mounted (SMB or NFS), and other devices can use the same share. Two
+moments stay in which a file of another device can be replaced with no
+trace. Each is one round trip to the server, some milliseconds long:
+
+- Another device writes a file under a name in the moment in which Vapor
+  puts a new file there.
+- Another device saves a file in the moment in which Vapor puts a changed
+  version of it there.
+
+A share has no call that closes them. A cloud folder on a disk of this
+Mac and Google Drive keep both versions in these cases.
+
+While Vapor puts a new file on a share, a small text file has the name
+for a moment. It says "Vapor is putting a file here". Vapor on another
+device knows it and waits. When a device stops in that moment the text
+stays, and Vapor removes it: at once on the same device, and after a day
+on another one.
+
 ### `useGitignore` and `useVaporignore`
 
 Apply the `.gitignore` and `.vaporignore` files found under the local

@@ -853,7 +853,7 @@ struct OnACard {
 
 /// The entry of the trash at `location` for the file `name` of the
 /// profile `id`.
-fn trash_entry_of(cli: &Cli, id: &str, location: &str, name: &str) -> Option<String> {
+pub(super) fn trash_entry_of(cli: &Cli, id: &str, location: &str, name: &str) -> Option<String> {
     cli.json(&["trash", "list", "--location", location, "--json"])
         .ok()?["entries"]
         .as_array()?

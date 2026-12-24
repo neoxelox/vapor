@@ -13,6 +13,7 @@ pub mod modes;
 pub mod provider;
 pub mod resilience;
 pub mod service;
+pub mod shares;
 pub mod structure;
 pub mod sync;
 pub mod uninstall;
@@ -30,6 +31,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(folders::scenarios());
     list.extend(disks::scenarios());
     list.extend(service::scenarios());
+    list.extend(shares::scenarios());
     list.extend(uninstall::scenarios());
     // Stable run order: S scenarios by their number, then the R phase.
     list.sort_by_key(|scenario| {

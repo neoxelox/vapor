@@ -316,7 +316,12 @@ impl FilesystemProvider {
                 &[("path", resolved.display().to_string())],
             ),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let kept_at = super::keep_replaced_version(taken, resolved, self.caps.as_ref())?;
+                let kept_at = super::keep_replaced_version(
+                    taken,
+                    resolved,
+                    self.caps.as_ref(),
+                    |from, to| open.rename_to_a_free_name(from, to),
+                )?;
                 crate::logging::info(
                     "Kept a cloud file that a deletion took out and did not compare as a copy next to its name: a newer file has the name",
                     &[
@@ -385,12 +390,13 @@ impl FilesystemProvider {
         };
         let mut failed = Vec::new();
         let day = cloud_trash_day(SystemTime::now());
+        let cloud = self.taken_root(root);
         for entry in entries {
             if self.an_open_record_names(root, &entry) {
                 continue;
             }
             let mut moved = Vec::new();
-            let result = super::comparing::put_back_into(&entry, root, &day, &mut moved)
+            let result = super::comparing::put_back_into(&cloud, &entry, root, &day, &mut moved)
                 .and_then(|()| fs::remove_dir(&entry))
                 .map(|()| self.comparing.remove_empty_folders(root, &entry));
             for path in &moved {
@@ -509,7 +515,7 @@ impl FilesystemProvider {
         let path = RemotePath::new(&taken_out.path).map_err(|error| {
             ProviderError::permanent(format!("{} is no sync path: {error}", taken_out.path))
         })?;
-        if holds_what_was_seen(&taken, &taken_out.seen(&path)) {
+        if holds_what_was_seen(cloud, &taken, &taken_out.seen(&path)) {
             return self
                 .end_as_seen(cloud, &taken, &relative, taken_out.keep)
                 .map_err(failed);

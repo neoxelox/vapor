@@ -451,6 +451,11 @@ pub mod provider {
     /// enumeration and every changes feed hide these; the local ingest
     /// path filter drops them unconditionally.
     pub const TEMP_FILE_PREFIX: &str = ".vapor-tmp-";
+    /// The text of the file that claims a name in a cloud folder on a
+    /// network share, up to the id of the claim: 32 hex digits and a line
+    /// end follow. Every Vapor knows a claim by these bytes, so a change
+    /// of the text makes the claims of older versions files of the user.
+    pub const NAME_CLAIM_TEXT: &str = "Vapor is putting a file here. If this text stays, the device that sends the file has stopped.\nid ";
     /// The start of the name of the empty file that keeps a folder in
     /// place while a move goes into it, on a disk that would lose the
     /// file with the folder. It starts with [`TEMP_FILE_PREFIX`], and it

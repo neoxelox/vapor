@@ -19,6 +19,8 @@ use vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME;
 use crate::ProviderError;
 use crate::root_marker;
 
+use super::claim;
+
 #[cfg(test)]
 thread_local! {
     /// Runs one time when a root was opened for a step, before the step.
@@ -130,20 +132,14 @@ impl TakenRoot {
                 Err(error) => Err(error.kind().into()),
             };
             if !self.was_read_before(state) {
-                self.read(identity, marker).map_err(|error| {
-                    let kind = match error.kind {
-                        ProviderErrorKind::Transient => io::ErrorKind::TimedOut,
-                        _ => io::ErrorKind::Other,
-                    };
-                    io::Error::new(kind, error.message)
-                })?;
+                self.read(identity, marker).map_err(as_io_error)?;
             }
         }
         #[cfg(test)]
         AFTER_THE_ROOT_IS_OPEN.with(|hook| hook.borrow_mut().take().map(|run| run()));
         Ok(OpenRoot {
             folder,
-            path: self.path.clone(),
+            taken: self.clone(),
         })
     }
 
@@ -210,16 +206,35 @@ impl TakenRoot {
     }
 }
 
+/// The error of a look for a caller of the file system. One that ends by
+/// itself keeps saying so.
+pub(super) fn as_io_error(error: ProviderError) -> io::Error {
+    let kind = match error.kind {
+        ProviderErrorKind::Transient => io::ErrorKind::TimedOut,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error.message)
+}
+
 /// The root, held open for one step that takes something away from its name.
 /// The paths of a step are under the path of the root.
 pub(super) struct OpenRoot {
     folder: OpenFolder,
-    path: PathBuf,
+    taken: TakenRoot,
 }
 
 impl OpenRoot {
     pub(super) fn path(&self) -> &Path {
-        &self.path
+        self.taken.path()
+    }
+
+    pub(super) fn make_file(&self, path: &Path) -> io::Result<fs::File> {
+        self.folder.make_file(self.below(path)?)
+    }
+
+    /// The file at `path` as the server of a share has it now.
+    pub(super) fn look_at_file(&self, path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+        self.folder.look_at_file(self.below(path)?)
     }
 
     pub(super) fn open_file(&self, path: &Path) -> io::Result<fs::File> {
@@ -249,7 +264,46 @@ impl OpenRoot {
         self.folder.rename(self.below(from)?, self.below(to)?)
     }
 
+    /// Gives the object at `from` the name `to`, and replaces nothing. A
+    /// volume with no rename that refuses a taken name, which is what a
+    /// network share is on macOS, gets a claim of the name first
+    /// ([`claim`]). A folder needs none: a rename of a folder replaces no
+    /// file and no folder that holds something.
     pub(super) fn rename_to_a_free_name(&self, from: &Path, to: &Path) -> io::Result<()> {
+        match self.rename_exclusively(from, to) {
+            Err(error) if fs_ops::volume_has_no_noclobber_rename(&error) => {}
+            moved => return moved,
+        }
+        if fs::symlink_metadata(from)?.is_dir() {
+            return if self.holds(to)? {
+                Err(io::ErrorKind::AlreadyExists.into())
+            } else {
+                self.rename(from, to)
+            };
+        }
+        claim::rename(&self.taken, self, from, to)
+    }
+
+    /// [`Self::rename_to_a_free_name`] for a name that Vapor drew by chance
+    /// in its own folder: no other device draws it, so it needs no claim.
+    pub(super) fn rename_to_a_name_of_its_own(&self, from: &Path, to: &Path) -> io::Result<()> {
+        match self.rename_exclusively(from, to) {
+            Err(error) if fs_ops::volume_has_no_noclobber_rename(&error) => self.rename(from, to),
+            moved => moved,
+        }
+    }
+
+    /// The error of a volume that has no such rename is the one of
+    /// [`fs_ops::volume_has_no_noclobber_rename`].
+    pub(super) fn rename_exclusively(&self, from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(all(test, target_os = "macos"))]
+        if ON_A_SHARE.get() {
+            return Err(if self.holds(to)? {
+                io::ErrorKind::AlreadyExists.into()
+            } else {
+                io::Error::from_raw_os_error(45)
+            });
+        }
         self.folder
             .rename_to_a_free_name(self.below(from)?, self.below(to)?)
     }
@@ -263,7 +317,7 @@ impl OpenRoot {
     }
 
     fn below<'a>(&self, path: &'a Path) -> io::Result<&'a Path> {
-        path.strip_prefix(&self.path).map_err(io::Error::other)
+        path.strip_prefix(self.path()).map_err(io::Error::other)
     }
 }
 
@@ -272,8 +326,8 @@ mod tests {
     use super::super::{FilesystemProvider, hash_hex_of_bytes};
     use super::*;
     use crate::{
-        DownloadRequest, PlannedHash, Provider, RemoteEntry, RemotePath, RemotePrecondition,
-        TransferSession, TransferStep, UnlistedObject, UploadRequest,
+        DeleteOutcome, DownloadRequest, PlannedHash, Provider, RemoteEntry, RemotePath,
+        RemotePrecondition, TransferSession, TransferStep, UnlistedObject, UploadRequest,
     };
     use std::collections::BTreeMap;
     use std::time::{Duration, SystemTime};
@@ -842,6 +896,148 @@ mod tests {
             taken.look().expect_err("another folder");
             ON_A_SHARE.set(false);
         }
+    }
+
+    /// A share has no rename that refuses a taken name, and each request
+    /// ends all the same, with no claim left.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn each_request_ends_on_a_network_share() {
+        let count = requests(&cloud_with(native(), true)).len();
+        for at in 0..count {
+            let cloud = cloud_with(native(), true);
+            let (what, request) = requests(&cloud).swap_remove(at);
+            let expected = {
+                let disk = cloud_with(native(), true);
+                requests(&disk).swap_remove(at).1(&disk).expect(what);
+                contents(&disk.root)
+            };
+            ON_A_SHARE.set(true);
+            let answer = request(&cloud);
+            ON_A_SHARE.set(false);
+            answer.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(contents(&cloud.root), expected, "{what}");
+        }
+    }
+
+    /// The paths of the synced files, and the content of each file, also of
+    /// the ones in the trash, which has places of its own on a share.
+    #[cfg(target_os = "macos")]
+    fn contents(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
+        let trash = super::super::cloud_trash_root(Path::new(""));
+        let all = tree(root);
+        let synced = all.keys().filter(|path| !path.starts_with(&trash));
+        let mut contents: Vec<String> = all
+            .values()
+            .filter(|content| *content != "a folder" && !content.contains("rootId"))
+            .cloned()
+            .collect();
+        contents.sort();
+        (synced.cloned().collect(), contents)
+    }
+
+    /// Another device puts its file at the name after the look of the move.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_move_and_an_upload_on_a_share_replace_no_file_of_another_device() {
+        for act in ["a move", "an upload"] {
+            let cloud = cloud_with(native(), true);
+            let taken = cloud.root.join("empty/report.txt");
+            let theirs = taken.clone();
+            claim::BEFORE_THE_LOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::write(&theirs, "theirs").expect("their file");
+                }));
+            });
+            let (from, to) = (remote("a.txt"), remote("empty/report.txt"));
+            ON_A_SHARE.set(true);
+            let answer = if act == "a move" {
+                cloud.provider.move_object(&from, &to, "op", None)
+            } else {
+                cloud.upload("empty/report.txt", RemotePrecondition::Absent)
+            };
+            ON_A_SHARE.set(false);
+            let error = answer.expect_err(act);
+            assert_eq!(error.kind, ProviderErrorKind::PreconditionFailed, "{act}");
+            assert_eq!(fs::read_to_string(&taken).expect(act), "theirs");
+            let left = tree(&cloud.root);
+            assert_eq!(left[Path::new("a.txt")], "adopted a.txt", "{act}");
+            let names = fs::read_dir(cloud.root.join("empty")).expect("list");
+            assert_eq!(names.count(), 1, "{act}: no claim and no temp file is left");
+        }
+    }
+
+    /// The file is not the one that the deletion compared: it gets its name
+    /// back from the trash.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_deletion_on_a_share_puts_a_changed_file_back() {
+        let cloud = cloud_with(native(), true);
+        let seen = cloud.entry("a.txt");
+        fs::write(cloud.root.join("a.txt"), "a newer version").expect("a save");
+        ON_A_SHARE.set(true);
+        let answer = cloud.provider.delete(&remote("a.txt"), "op", Some(&seen));
+        ON_A_SHARE.set(false);
+        assert_eq!(answer.expect("an answer"), DeleteOutcome::NotAsSeen);
+        let there = fs::read_to_string(cloud.root.join("a.txt")).expect("file");
+        assert_eq!(there, "a newer version");
+    }
+
+    /// A share has no exchange of two files either. A save of another device
+    /// that comes before the last look stays.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_on_a_share_replaces_no_save_that_came_before_its_last_look() {
+        for saves in [false, true] {
+            let cloud = cloud_with(native(), true);
+            let file = cloud.root.join("a.txt");
+            let saved = file.clone();
+            super::super::BEFORE_THE_LAST_LOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if saves {
+                        fs::write(&saved, "their save").expect("save");
+                    }
+                }));
+            });
+            let of_a = RemotePrecondition::HashEquals(hash_hex_of_bytes(b"adopted a.txt"));
+            ON_A_SHARE.set(true);
+            let answer = cloud.upload("a.txt", of_a);
+            ON_A_SHARE.set(false);
+            let there = fs::read_to_string(&file).expect("file");
+            if saves {
+                let error = answer.expect_err("the file changed");
+                assert_eq!(error.kind, ProviderErrorKind::PreconditionFailed);
+                assert_eq!(there, "their save");
+            } else {
+                answer.expect("the upload lands");
+                assert_eq!(there, "from this device");
+            }
+        }
+    }
+
+    /// The claim of another device is under the name: nothing is there yet.
+    #[test]
+    fn a_name_that_another_device_claims_is_free_and_waits() {
+        let cloud = cloud_with(native(), true);
+        let claimed = cloud.root.join("empty/report.txt");
+        let claim = claim::of_another_device();
+        fs::write(&claimed, &claim).expect("claim");
+        let to = "empty/report.txt";
+
+        let there = cloud.provider.stat(&remote(to)).expect("stat");
+        assert!(there.is_none(), "{there:?}");
+        let listed = cloud.provider.enumerate(&remote("empty")).expect("list");
+        assert!(listed.is_empty(), "{listed:?}");
+        let error = cloud.download(to).expect_err("no file is there");
+        assert_eq!(error.kind, ProviderErrorKind::NotFound);
+        let error = cloud
+            .begin_upload(to, RemotePrecondition::Absent)
+            .map(drop)
+            .expect_err("the other device has the name, before a byte is sent");
+        assert_eq!(error.kind, ProviderErrorKind::SourceChanged);
+        let removed = cloud.provider.delete(&remote("empty"), "", None);
+        assert_eq!(removed.expect("answer"), DeleteOutcome::NotAsSeen);
+        assert_eq!(fs::read_to_string(&claimed).expect("claim"), claim);
     }
 
     #[test]

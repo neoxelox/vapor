@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::diskimage::{DiskImage, ImageFs};
+use crate::share::Share;
 
 /// A capability a scenario requires from the host or the run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +49,9 @@ pub enum Need {
     Disk,
     /// The same with btrfs, on Linux.
     Btrfs,
+    /// This machine can serve a folder to itself over SMB and NFS. In a
+    /// virtual Mac only.
+    Share,
     /// The sandbox filesystem accepts a file name that is not UTF-8
     /// (ext4 and tmpfs do; APFS refuses).
     NonUtf8Names,
@@ -58,9 +62,9 @@ pub enum Need {
 
 impl Need {
     /// Whether a macOS guest meets it and the Mac of a contributor does
-    /// not: a disk is mounted.
+    /// not: a disk or a share is mounted.
     pub fn runs_in_a_guest(self) -> bool {
-        matches!(self, Need::DiskImage | Need::Disk)
+        matches!(self, Need::DiskImage | Need::Disk | Need::Share)
     }
 
     pub fn label(self) -> &'static str {
@@ -79,6 +83,7 @@ impl Need {
             Need::DiskImage => "disk-image",
             Need::Disk => "disk",
             Need::Btrfs => "btrfs",
+            Need::Share => "share",
             Need::NonUtf8Names => "non-utf8-names",
             Need::SecretStore => "secret-store",
         }
@@ -121,6 +126,8 @@ pub struct Host {
     pub disk_blocker: Option<String>,
     /// Why no disk with btrfs can be mounted, or `None`.
     pub btrfs_blocker: Option<String>,
+    /// Why no share can be served and mounted, or `None`.
+    pub share_blocker: Option<String>,
     pub non_utf8_names: bool,
     pub secret_store: bool,
     pub full: bool,
@@ -149,6 +156,7 @@ impl Host {
             disk_image_blocker: DiskImage::blocker(),
             disk_blocker: DiskImage::blocker_of(ImageFs::Plain),
             btrfs_blocker: DiskImage::blocker_of(ImageFs::Btrfs),
+            share_blocker: Share::blocker(),
             non_utf8_names: probe_non_utf8_names(sandbox_root),
             secret_store: probe_secret_store(),
             full,
@@ -173,6 +181,7 @@ impl Host {
             Need::DiskImage => self.disk_image_blocker.is_none(),
             Need::Disk => self.disk_blocker.is_none(),
             Need::Btrfs => self.btrfs_blocker.is_none(),
+            Need::Share => self.share_blocker.is_none(),
             Need::NonUtf8Names => self.non_utf8_names,
             Need::SecretStore => self.secret_store,
         };
@@ -187,6 +196,7 @@ impl Host {
                 Need::DiskImage => self.disk_image_blocker.clone().unwrap_or_default(),
                 Need::Disk => self.disk_blocker.clone().unwrap_or_default(),
                 Need::Btrfs => self.btrfs_blocker.clone().unwrap_or_default(),
+                Need::Share => self.share_blocker.clone().unwrap_or_default(),
                 Need::Full => "run with --full to include it".to_string(),
                 Need::Gdrive => {
                     "run with --provider gdrive, which uses the dedicated test account".to_string()

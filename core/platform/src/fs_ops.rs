@@ -77,12 +77,23 @@ fn while_no_move_goes_into_impl<T>(
     if is_refused || !is_on_a_disk_of_this_device(at::WORKING_FOLDER, folder)? {
         return action();
     }
-    alone_in(
+    let mut action = Some(action);
+    let answer = alone_in(
         at::WORKING_FOLDER,
         folder,
         std::time::Duration::from_secs(1),
-        action,
-    )
+        || {
+            action
+                .take()
+                .map_or(Err(io::ErrorKind::Other.into()), |action| action())
+        },
+    );
+    match (answer, action) {
+        // The volume takes no lock, so no move there relies on a file in
+        // the folder either.
+        (Err(error), Some(action)) if volume_has_no_noclobber_rename(&error) => action(),
+        (answer, _) => answer,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -707,7 +718,16 @@ fn alone_in<T>(
     let mut open = open_the_folder()?;
     let mut waits = 0;
     loop {
-        match open.try_lock() {
+        let lock = open.try_lock();
+        #[cfg(test)]
+        let lock = if TAKES_NO_LOCK.get() {
+            Err(std::fs::TryLockError::Error(
+                io::ErrorKind::Unsupported.into(),
+            ))
+        } else {
+            lock
+        };
+        match lock {
             Ok(()) => match is_at(&open, base, folder) {
                 Ok(true) => break,
                 Ok(false) => {
@@ -725,6 +745,11 @@ fn alone_in<T>(
                 if waits % 20 == 19 && !is_at(&open, base, folder)? {
                     open = open_the_folder()?;
                 }
+            }
+            // Without a lock there is no such rename: the caller takes the
+            // way for a network share.
+            Err(std::fs::TryLockError::Error(error)) if takes_no_lock(&error) => {
+                return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
@@ -775,6 +800,8 @@ type AtAMoment = Box<dyn FnMut(Moment)>;
 thread_local! {
     static AT_A_MOMENT: std::cell::RefCell<Option<AtAMoment>> =
         const { std::cell::RefCell::new(None) };
+    /// No folder takes a lock while this is set.
+    static TAKES_NO_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1511,6 +1538,30 @@ mod tests {
         assert_eq!(answer(), Some(libc::ENOTSUP));
         std::fs::write(&to, "of another program").expect("taken");
         assert_eq!(answer(), Some(libc::EEXIST));
+    }
+
+    /// The rename says that the volume has none, and a removal, which no
+    /// move there can meet, runs without the lock.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disk_that_takes_no_lock_has_no_safe_rename() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let to = dir.path().join("report.txt");
+        TAKES_NO_LOCK.set(true);
+        let error = noclobber_or_plain(
+            at::WORKING_FOLDER,
+            &dir.path().join("staged"),
+            &to,
+            PATIENCE,
+            || as_a_card_answers(&to),
+            || Ok(true),
+            || panic!("a plain rename without the lock"),
+        )
+        .expect_err("no such rename");
+        let removed = while_no_move_goes_into(dir.path(), || Ok("removed"));
+        TAKES_NO_LOCK.set(false);
+        assert!(volume_has_no_noclobber_rename(&error), "{error}");
+        assert_eq!(removed.expect("no lock is needed"), "removed");
     }
 
     /// Nothing is removed without the lock when nobody can say if the

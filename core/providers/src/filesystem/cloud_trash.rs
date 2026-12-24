@@ -22,6 +22,7 @@ use vapor_platform::fs_ops::{self, FirstFailure, NodeId, VolumeId, node_of_metad
 use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
 use vapor_shared::constants;
 
+use super::taken_root::{MarkerState, TakenRoot};
 use super::{
     cloud_trash_root, is_a_trash_day, is_internal_file_name, look_at_trash_folder, marker_identity,
     purge_cloud_trash, remove_empty_trash_folders, trash_folder,
@@ -536,8 +537,13 @@ fn place_back(
         (1..=constants::provider::CLOUD_TRASH_PLACE_ATTEMPTS)
             .filter_map(|attempt| restored_beside(wanted, day, attempt)),
     );
+    // Nobody says which folder this one has to be.
+    let cloud = TakenRoot::new(root.to_path_buf(), None, MarkerState::default());
     for name in names {
-        match vapor_platform::fs_ops::atomic_noclobber_rename(file, &root_path(root, &name)) {
+        match cloud
+            .open()?
+            .rename_to_a_free_name(file, &root_path(root, &name))
+        {
             Ok(()) => return Ok(name),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),

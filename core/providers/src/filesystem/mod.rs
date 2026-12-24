@@ -36,6 +36,7 @@
 //!   [`OpIdTagStore`]; side-files and temp files are hidden from
 //!   enumeration and the changes feed.
 
+mod claim;
 mod cloud_trash;
 mod comparing;
 mod deletions;
@@ -51,7 +52,8 @@ pub use deletions::LeftFolder;
 pub use feed::ManualFeedHandle;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -249,6 +251,10 @@ thread_local! {
     /// and before it makes the folders on the way: the cloud changes in
     /// between.
     static BEFORE_THE_FOLDERS_ARE_MADE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once in an upload over a file on a volume with no exchange of
+    /// two files, right before the last look at the file.
+    static BEFORE_THE_LAST_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -634,7 +640,7 @@ impl FilesystemProvider {
             .is_some_and(cloud_trash::is_own_folder);
         if !looks_own {
             let place = day.join(relative);
-            match place_in_trash(&open, source, &place) {
+            match place_in_trash(&open, source, &place, OpenRoot::rename_exclusively) {
                 // Something has the place. Every other error (no
                 // permission, a full volume) would fail in a folder of
                 // its own too, and is the answer.
@@ -646,6 +652,11 @@ impl FilesystemProvider {
                             | io::ErrorKind::IsADirectory
                             | io::ErrorKind::DirectoryNotEmpty
                     ) => {}
+                // On a network share another device can take the place at
+                // the same moment, and nothing would tell.
+                Err(error) if fs_ops::volume_has_no_noclobber_rename(&error) => {
+                    remove_empty_trash_folders(cloud.path(), &place);
+                }
                 placed => return placed.map(|()| place),
             }
         }
@@ -655,12 +666,24 @@ impl FilesystemProvider {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|since| since.as_millis())
             .unwrap_or(0);
+        // NFS can say that it made a folder that another device made in the
+        // same moment, so no two devices draw one name.
+        let first: u32 = RandomState::new().build_hasher().finish() as u32;
         for attempt in 0..constants::provider::CLOUD_TRASH_PLACE_ATTEMPTS {
-            let own = day.join(format!("~{millis}-{attempt}"));
+            let own = day.join(format!(
+                "~{millis}-{}",
+                u64::from(first) + u64::from(attempt)
+            ));
             match open.make_folder(&own) {
                 Ok(()) => {
                     let place = own.join(relative);
-                    return place_in_trash(&open, source, &place).map(|()| place);
+                    return place_in_trash(
+                        &open,
+                        source,
+                        &place,
+                        OpenRoot::rename_to_a_name_of_its_own,
+                    )
+                    .map(|()| place);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(no_place_in_trash(&error)),
@@ -742,7 +765,7 @@ impl FilesystemProvider {
             }
         };
         Self::note_the_place(&mut check, root, &taken);
-        let outcome = if holds_what_was_seen(&taken, seen) {
+        let outcome = if holds_what_was_seen(cloud, &taken, seen) {
             self.end_as_seen(cloud, &taken, relative, keep)?;
             DeleteOutcome::Removed
         } else {
@@ -1521,6 +1544,7 @@ impl FilesystemProvider {
                 continue;
             }
             let Some(metadata) = entry_metadata(&child, &child_path)? else {
+                claim::take_out_when_over(taken, &child_path);
                 continue;
             };
             if edge.entry_is_beyond(&child_path, &metadata) {
@@ -1787,16 +1811,13 @@ impl FilesystemProvider {
         }
         // An object can have come to the new name since the look. The new
         // name of a respelled source is the source itself.
-        let plain = || open.rename(&resolved_from, &resolved_to);
         let moved = if respelling_the_source {
-            plain()
+            open.rename(&resolved_from, &resolved_to)
         } else {
-            move_to_a_free_name(
-                || open.rename_to_a_free_name(&resolved_from, &resolved_to),
-                plain,
-            )
+            open.rename_to_a_free_name(&resolved_from, &resolved_to)
         };
         moved.map_err(|error| match error.kind() {
+            io::ErrorKind::ResourceBusy => on_its_way(to),
             io::ErrorKind::AlreadyExists => {
                 ProviderError::precondition_failed(format!("move destination {to} already exists"))
             }
@@ -1833,6 +1854,13 @@ impl FilesystemProvider {
         } else {
             taken.open().and_then(|open| open.open_file(&resolved))
         };
+        let opened = opened.and_then(|mut source| {
+            if claim::id_of(&mut source).is_some() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            source.rewind()?;
+            Ok(source)
+        });
         let source = match opened {
             Ok(source) => source,
             Err(error) if nothing_is_there(&error) => {
@@ -2027,6 +2055,8 @@ impl FilesystemProvider {
             {
                 Ok(DeleteOutcome::NotAsSeen)
             }
+            // A file is on its way into the folder.
+            Err(_) if claim::is_in(resolved) => Ok(DeleteOutcome::NotAsSeen),
             Err(dir_error) => match self.unlisted_in(root, path, resolved) {
                 // No listing showed these to the engine, so no
                 // deletion compared them: only the user can say
@@ -2428,7 +2458,12 @@ impl Provider for FilesystemProvider {
                 let (require_absent, hash_guard, phase) = match request.precondition {
                     RemotePrecondition::None => (false, None, UploadPhase::Streaming),
                     RemotePrecondition::Absent => {
-                        if target.exists() {
+                        // Asked before the bytes are sent: a claim of a
+                        // device that stopped can stay for a day.
+                        if claim::is_on_its_way(&taken.at(&root), &target) {
+                            return Err(on_its_way(&request.remote_path));
+                        }
+                        if target.exists() && !name_is_free(&target).unwrap_or(false) {
                             return Err(ProviderError::precondition_failed(format!(
                                 "upload target {} already exists",
                                 request.remote_path
@@ -2788,7 +2823,13 @@ fn look_at_trash_folder(root: &Path) -> io::Result<Option<PathBuf>> {
 /// Puts `source` at `destination` in the trash and replaces nothing.
 /// The error is `NotFound` only when `source` is gone: the caller
 /// reads that as a file that was already deleted.
-fn place_in_trash(root: &OpenRoot, source: &Path, destination: &Path) -> io::Result<()> {
+/// `rename` is the way that the name asks for.
+fn place_in_trash(
+    root: &OpenRoot,
+    source: &Path,
+    destination: &Path,
+    rename: impl FnOnce(&OpenRoot, &Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let placed = destination
         .parent()
         .map_or(Ok(()), |folder| root.make_folders(folder))
@@ -2796,7 +2837,7 @@ fn place_in_trash(root: &OpenRoot, source: &Path, destination: &Path) -> io::Res
         // the cloud root. A file on another volume is on a disk that
         // was mounted inside the cloud folder after the scope check,
         // and such a file is not removed.
-        .and_then(|()| root.rename_to_a_free_name(source, destination));
+        .and_then(|()| rename(root, source, destination));
     match placed {
         // Only an answer says that the object is gone, never a look that
         // fails.
@@ -2884,11 +2925,12 @@ fn remove_empty_trash_folders(root: &Path, taken: &Path) {
     }
 }
 
-/// Whether the file at `taken` is the file that `seen` describes: the
-/// size and the modification time that the caller read, which is the
-/// comparison the engine makes everywhere else.
-fn holds_what_was_seen(taken: &Path, seen: &RemoteEntry) -> bool {
-    fs::symlink_metadata(taken).is_ok_and(|metadata| {
+/// Whether the file at `taken` in the trash of `cloud` is the file that
+/// `seen` describes: the size and the modification time that the caller
+/// read, which is the comparison the engine makes everywhere else.
+fn holds_what_was_seen(cloud: &TakenRoot, taken: &Path, seen: &RemoteEntry) -> bool {
+    let there = cloud.open().and_then(|open| open.look_at_file(taken));
+    there.is_ok_and(|(_, metadata)| {
         metadata.is_file()
             && seen.kind == RemoteEntryKind::File
             && metadata.len() == seen.size_bytes
@@ -3314,8 +3356,8 @@ fn on_another_device(root: &Path, anchor: &Path) -> Result<bool, ProviderError> 
 
 /// The metadata of the entry at `resolved`, with no link followed.
 /// `None` when no object answers for exactly this spelling of the
-/// path: it is gone, or the folder stores the name under another
-/// spelling.
+/// path: it is gone, the folder stores the name under another spelling,
+/// or the name waits for a file that a device puts there ([`claim`]).
 fn entry_metadata(
     remote: &RemotePath,
     resolved: &Path,
@@ -3323,7 +3365,7 @@ fn entry_metadata(
     if stored_under_another_spelling(resolved).is_some() {
         return Ok(None);
     }
-    match fs::symlink_metadata(resolved) {
+    match claim::metadata_at(resolved) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if nothing_is_there(&error) => Ok(None),
         Err(error) => Err(ProviderError::transient(format!(
@@ -3432,23 +3474,19 @@ impl KnownFolder {
     }
 }
 
-/// Makes a move with `exclusive`, the rename that replaces nothing. A
-/// volume that has no such rename says so only when the name is free, so
-/// the `plain` one follows it at once there.
-fn move_to_a_free_name(
-    exclusive: impl FnOnce() -> io::Result<()>,
-    plain: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    match exclusive() {
-        Err(error) if vapor_platform::fs_ops::volume_has_no_noclobber_rename(&error) => plain(),
-        moved => moved,
-    }
+/// The refusal of a write to `path` while another device puts a file there.
+/// The write waits, with no try spent.
+fn on_its_way(path: &RemotePath) -> ProviderError {
+    ProviderError::new(
+        vapor_shared::ProviderErrorKind::SourceChanged,
+        format!("another device puts a file at {path} in the cloud folder at this moment"),
+    )
 }
 
-/// Whether nothing has the name `path`. A look that fails is an error, and
-/// never a free name.
+/// Whether nothing has the name `path`: a claim of it says nothing yet. A
+/// look that fails is an error, and never a free name.
 fn name_is_free(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
+    match claim::metadata_at(path) {
         Ok(_) => Ok(false),
         Err(error) if nothing_is_there(&error) => Ok(true),
         Err(error) => Err(error),
@@ -3719,11 +3757,15 @@ impl FilesystemUploadSession {
     /// `rm` that never propagated).
     fn commit(&mut self) -> Result<(), ProviderError> {
         if self.require_absent {
-            match vapor_platform::fs_ops::atomic_noclobber_rename_on_a_worker(
-                &self.temp_path,
-                &self.target,
-            ) {
+            let moved = self
+                .root
+                .open()
+                .and_then(|open| open.rename_to_a_free_name(&self.temp_path, &self.target));
+            match moved {
                 Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+                    Err(on_its_way(&self.remote_path))
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let _ = fs::remove_file(&self.temp_path);
                     Err(self.name_is_taken())
@@ -3760,12 +3802,56 @@ impl FilesystemUploadSession {
         })
     }
 
+    /// The commit over the file that the guard verified, on a volume with no
+    /// exchange of two files. The look is the last step before the rename,
+    /// and on a share it asks the server. What another writer puts there
+    /// between the two is replaced: one round trip on a share.
+    fn rename_over_the_verified_file(&mut self) -> Result<(), ProviderError> {
+        let guard = self
+            .hash_guard
+            .as_ref()
+            .expect("the caller checked the guard");
+        #[cfg(test)]
+        BEFORE_THE_LAST_LOOK.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        let there = self
+            .root
+            .open()
+            .and_then(|open| open.look_at_file(&self.target))
+            .map(|(_, metadata)| metadata);
+        match there {
+            Ok(there)
+                if file_node(&there) == guard.verified_node
+                    && there.modified().ok().map(|at| (there.len(), at))
+                        == guard.verified_size_mtime =>
+            {
+                self.rename_into_place()
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(ProviderError::transient(
+                format!("cannot look at upload target {}: {error}", self.remote_path),
+            )),
+            _ => {
+                let _ = fs::remove_file(&self.temp_path);
+                Err(ProviderError::precondition_failed(format!(
+                    "upload target {} changed at the moment of the commit; keeping both",
+                    self.remote_path
+                )))
+            }
+        }
+    }
+
     fn commit_over_verified(&mut self) -> Result<(), ProviderError> {
         let guard = self
             .hash_guard
             .as_ref()
             .expect("the caller checked the guard");
         let swap = vapor_platform::fs_ops::atomic_swap;
+        #[cfg(test)]
+        let swap = |a: &Path, b: &Path| {
+            if taken_root::ON_A_SHARE.get() {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            swap(a, b)
+        };
         match exchange_into_place(
             &self.temp_path,
             &self.target,
@@ -3784,7 +3870,7 @@ impl FilesystemUploadSession {
                 );
                 Ok(())
             }
-            Err(ExchangeError::NoExchange) => self.rename_into_place(),
+            Err(ExchangeError::NoExchange) => self.rename_over_the_verified_file(),
             Err(ExchangeError::TargetGone) => {
                 let _ = fs::remove_file(&self.temp_path);
                 Err(ProviderError::precondition_failed(format!(
@@ -3955,7 +4041,11 @@ fn exchange_into_place(
         let _ = fs::remove_file(replaced);
         return Ok(None);
     }
-    let error = match keep_replaced_version(replaced, target, caps) {
+    // A volume with an exchange has the safe rename too.
+    let keep = |replaced: &Path| {
+        keep_replaced_version(replaced, target, caps, fs_ops::atomic_noclobber_rename)
+    };
+    let error = match keep(replaced) {
         Ok(copy) => return Ok(Some(copy)),
         Err(error) => error,
     };
@@ -3972,7 +4062,7 @@ fn exchange_into_place(
         }
         // A third writer landed between the two exchanges, and its
         // file is under the temp name now. It is kept like the first.
-        if let Ok(copy) = keep_replaced_version(temp_path, target, caps) {
+        if let Ok(copy) = keep(temp_path) {
             return Ok(Some(copy));
         }
     }
@@ -4002,6 +4092,7 @@ fn keep_replaced_version(
     replaced: &Path,
     target: &Path,
     caps: &dyn FilesystemCapabilities,
+    rename_to_a_free_name: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
     let _ = caps.remove_tag(replaced, constants::provider::OP_ID_XATTR_NAME);
     let name = target
@@ -4017,7 +4108,7 @@ fn keep_replaced_version(
     let mut sequence = None;
     loop {
         let copy = target.with_file_name(copy_name_that_fits(&name, replaced_at_ms, sequence));
-        match vapor_platform::fs_ops::atomic_noclobber_rename(replaced, &copy) {
+        match rename_to_a_free_name(replaced, &copy) {
             Ok(()) => return Ok(copy),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 sequence = Some(sequence.map_or(2, |sequence| sequence + 1));
@@ -7103,25 +7194,6 @@ mod tests {
             vapor_shared::paths::StoredSpelling::Exact
         );
         assert_eq!(fs::read_dir(root.join("Docs")).expect("list").count(), 1);
-    }
-
-    /// On macOS, exFAT, FAT32, SMB, and NFS have no rename that replaces
-    /// nothing. Only that answer gets the plain rename.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_volume_with_no_safe_rename_gets_the_plain_one() {
-        // `ENOTSUP`, `EEXIST`, `EACCES`, and `ENOENT`, as macOS numbers them.
-        for (answer, moves) in [(45, true), (17, false), (13, false), (2, false)] {
-            let dir = tempfile::TempDir::new().expect("dir");
-            let (from, to) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
-            fs::write(&from, b"payload").expect("seed");
-            let moved = move_to_a_free_name(
-                || Err(io::Error::from_raw_os_error(answer)),
-                || fs::rename(&from, &to),
-            );
-            assert_eq!(moved.is_ok(), moves, "{answer}");
-            assert_eq!((from.exists(), to.exists()), (!moves, moves), "{answer}");
-        }
     }
 
     /// Another device changes the cloud folder between the look of a move
