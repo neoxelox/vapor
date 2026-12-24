@@ -114,6 +114,44 @@ pub fn conflict_copy_path(
     }
 }
 
+/// Gives the item at `from`, a file or a folder, the first name of a copy
+/// of `original` that is free, and returns that name. No rename replaces:
+/// a file that takes the name in the meantime keeps it, and the item gets
+/// the next one.
+pub fn rename_to_a_copy(
+    from: &Path,
+    original: &Path,
+    device_id: &str,
+    at: SystemTime,
+) -> io::Result<PathBuf> {
+    let timestamp_ms = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let mut taken = Vec::new();
+    loop {
+        let name = conflict_copy_path(original, device_id, timestamp_ms, |name| {
+            fs::symlink_metadata(name).is_ok() || taken.iter().any(|taken| taken == name)
+        });
+        #[cfg(test)]
+        BEFORE_THE_RENAME_TO_A_COPY.with(|hook| hook.borrow_mut().take().map(|hook| hook(&name)));
+        match vapor_platform::fs_ops::atomic_noclobber_rename(from, &name) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken.push(name),
+            renamed => return renamed.map(|()| name),
+        }
+    }
+}
+
+#[cfg(test)]
+type CopyHook = std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs one time on this thread, between the look at a copy name and
+    /// the rename to it, with that name.
+    pub(crate) static BEFORE_THE_RENAME_TO_A_COPY: CopyHook =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A conflict-copy file name decomposed back into its parts: the
 /// inverse of [`conflict_copy_path`] for names that machine derived.
 #[derive(Clone, Debug, Eq, PartialEq)]

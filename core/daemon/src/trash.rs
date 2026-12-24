@@ -79,6 +79,19 @@ pub enum Disposition {
     Removed,
 }
 
+/// The size and the modification time of a file, which tell whether it is
+/// still the file that somebody looked at.
+pub type SizeAndTime = (u64, Option<SystemTime>);
+
+/// [`SizeAndTime`] of the file at `path`; `None` for a folder and for a
+/// path with nothing at it.
+pub fn size_and_time(path: &Path) -> Option<SizeAndTime> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    metadata
+        .is_file()
+        .then(|| (metadata.len(), metadata.modified().ok()))
+}
+
 /// The `meta.json` of a managed-trash entry.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
