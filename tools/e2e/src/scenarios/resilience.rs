@@ -130,6 +130,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: cloud_root_vanishes,
         },
         Scenario {
+            id: "S290",
+            name: "mount-point-before-the-disk",
+            proves: "a sync folder that comes back in two steps, as a disk does (an empty folder at its path, and a few seconds later the folder itself), is asked about as missing only: in the seconds between, vapor status says that Vapor looks again, and no question asks which folder to sync; the same holds for the cloud folder, and what the user saved meanwhile syncs after that",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: mount_point_before_the_disk,
+        },
+        Scenario {
             id: "S75",
             name: "swapped-cloud-root-removes-nothing",
             proves: "an empty folder where the adopted cloud root was never becomes deletions on this device, also when a sync is asked for before the next check of the root: no local file goes to the trash, a root-replaced decision opens, and reattach sends the local files to the new folder",
@@ -1115,6 +1123,49 @@ fn shutdown_flushes_debounce(ctx: &mut Ctx) -> Result<(), Failure> {
         CONVERGE_TIMEOUT,
     )?;
     ctx.settle_home(&home, Duration::from_secs(6), CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn mount_point_before_the_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    write_file(&home.local.join("before.txt"), "before\n")?;
+    ctx.wait_exists(&home.cloud.join("before.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // No warning about a replaced root is allowed: the scan of the log is
+    // the proof that nobody was asked.
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("Local root is missing");
+    ctx.allow_warning("cloud root");
+    let cli = ctx.cli();
+    for (count, root) in [&home.local, &home.cloud].into_iter().enumerate() {
+        let away = ctx.sandbox.root.join(format!("away-{count}"));
+        fs::rename(root, &away)?;
+        wait_open_decision(
+            &cli,
+            constants::decision::KIND_ROOT_MISSING,
+            Duration::from_secs(60),
+        )?;
+        let saved = format!("saved-{count}.txt");
+        write_file(&away.join(&saved), "saved on the disk\n")?;
+
+        fs::create_dir(root)?;
+        ctx.wait_until(
+            Duration::from_secs(30),
+            "the status to say that Vapor looks again",
+            || {
+                cli.status()
+                    .is_some_and(|status| status.run.reason.contains("Vapor looks at it again"))
+            },
+        )?;
+        fs::remove_dir(root)?;
+        fs::rename(&away, root)?;
+        cli.wait_run_state("running", Duration::from_secs(60))?;
+        for side in [&home.local, &home.cloud] {
+            ctx.wait_exists(&side.join(&saved), CONVERGE_TIMEOUT)?;
+        }
+        ctx.settle(CONVERGE_TIMEOUT)?;
+    }
     Ok(())
 }
 

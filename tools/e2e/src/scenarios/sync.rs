@@ -189,6 +189,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: edit_under_an_ignore_rule,
         },
         Scenario {
+            id: "S289",
+            name: "conflict-copies-under-an-ignore-rule",
+            proves: "an ignore rule that names a file hides its conflict copies too: a copy that is on both sides when the rule comes and changes on this device stays as it is in the cloud, a copy that is made after the rule never goes to the cloud, vapor ignored names the rule for both, and both sync when the rule goes",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: conflict_copies_under_an_ignore_rule,
+        },
+        Scenario {
             id: "S260",
             name: "cloud-removal-under-an-ignore-rule",
             proves: "a synced file and a synced folder that another device removes from the cloud while an ignore rule hides them here stay on this device, and go up again when the rule goes: the row from before the rule is no evidence of a deletion",
@@ -1973,6 +1981,62 @@ fn removal_right_after_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     in_the_cloud(alone)
+}
+
+fn conflict_copies_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FIRST: &str = "plan~conflict-other-mac-1766000000000.txt";
+    const SECOND: &str = "plan~conflict-other-mac-1766000000001.txt";
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let sides = |name: &str| (home.local.join(name), home.cloud.join(name));
+    for (name, text) in [("plan.txt", "the plan\n"), (FIRST, "another plan\n")] {
+        let (local, cloud) = sides(name);
+        write_file(&local, text)?;
+        ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let rules = home.local.join(".vaporignore");
+    write_file(&rules, "plan.txt\n")?;
+    ctx.wait_exists(&home.cloud.join(".vaporignore"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    write_file(&sides(FIRST).0, "edited while hidden\n")?;
+    write_file(&sides(SECOND).0, "made while hidden\n")?;
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&sides(FIRST).1)? == "another plan\n",
+        "a copy of a hidden file synced"
+    );
+    ensure!(
+        !sides(SECOND).1.exists(),
+        "a new copy of a hidden file went to the cloud"
+    );
+    let ignored = ctx.cli().json(&["ignored", "--json"])?;
+    for name in [FIRST, SECOND] {
+        ensure!(
+            ignored["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with(name))
+                        && entry["rule"] == "plan.txt"
+                })
+            }),
+            "vapor ignored does not name the rule of {name}: {ignored}"
+        );
+    }
+
+    fs::remove_file(&rules)?;
+    for (name, text) in [
+        (FIRST, "edited while hidden\n"),
+        (SECOND, "made while hidden\n"),
+    ] {
+        ctx.wait_until(CONVERGE_TIMEOUT, "a copy to sync with no rule", || {
+            fs::read_to_string(sides(name).1).is_ok_and(|found| found == text)
+        })?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)
 }
 
 fn edit_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {

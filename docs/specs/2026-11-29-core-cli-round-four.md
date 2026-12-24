@@ -516,10 +516,10 @@ when the name is free asks the server.
 | # | Decision |
 |---|---|
 | D75 | Not built, to be replaced. The decision was: in a local folder on a network share, an empty file claims a free name before a file takes it, with the call that asks the server. A review of the build found seven orders of events in which a claim that stays goes up as an edit of the user, and then the version in the cloud is empty. A look that asks the server right before the plain rename leaves the same gap of one round trip and no empty file. It gets a decision of its own when the call for it is in `core/platform`. Until then a file that another device saved there in the last minute can be replaced, as before this change (coordinator, 2026-12-24). |
-| D77 | On a disk whose files keep no change time (HFS+, exFAT, FAT32) nothing shows a write through a mapping that ended. So an old version that a new one from the cloud replaced goes to the trash there at each landing, as on a share where nobody can be asked: by a rename on the same disk, and with the retention window from there. With the trash off, or on a volume that refuses a folder for the trash, the look at the size and the modification time decides. A full read of each replaced file would close that gap, and costs too much. That the old version goes to the trash loses nothing (coordinator, 2026-12-24). Whether the look alone is enough is open: the owner decides, with the other small gaps below. |
+| D77 | On a disk whose files keep no change time (HFS+, exFAT, FAT32) nothing shows a write through a mapping that ended. So an old version that a new one from the cloud replaced goes to the trash there at each landing, as on a share where nobody can be asked: by a rename on the same disk, and with the retention window from there. With the trash off, or on a volume that refuses a folder for the trash, the look at the size and the modification time decides. A full read of each replaced file would close that gap, and costs too much. That the old version goes to the trash loses nothing (coordinator, 2026-12-24). The look alone is one of the limits of D78. |
 
-Five small gaps are left around a program that has an old version open. The
-owner decides whether they are accepted limits (open):
+Some small gaps are left around a program that has an old version open, and
+one around the `._` files:
 
 - the look alone on HFS+, exFAT, and FAT32, with the trash off or on a
   volume that refuses a folder for it: a write through a mapping that ended
@@ -532,6 +532,18 @@ owner decides whether they are accepted limits (open):
 - a program that opens a file of a folder in the moment in which that folder
   goes for good
 - a program of another user
+- a file with a name that starts with `._`, which macOS removes with a
+  folder that looks empty, when it comes in that instant
+
+A conflict copy has a name of its own. So a rule that names exactly one file
+did not hide its copies, and a copy of a file that the user hid could go to
+the cloud.
+
+| # | Decision |
+|---|---|
+| D76 | A rule that hides a file or a folder hides its conflict copies too, known by the name that Vapor gives a copy, because a copy holds what the original held (owner, 2026-12-24). A copy that is in the cloud when the rule comes stays there and syncs no more, as the file itself. A `!` rule brings no copy of a hidden file back, because `!*.txt` before `secret.txt` names each copy and was not written for one. A question that is open stays open, and its answer changes this device only. |
+| D78 | The six small gaps above are accepted limits (owner, 2026-12-24). The way out that was not taken: with the trash off, a conflict copy for each old version, after each change that the cloud sends. |
+| D79 | A folder with no marker at the path of a missing root gets a second look 10 seconds later (the cloud folder with the next check after that), before anybody is asked which folder to sync. macOS makes the folder of a mount point a moment before the disk is there. The profile is held for the missing root all that time, and the status says that Vapor looks again. It holds for both roots, whatever is in the folder. An answer to the question about the missing root never waits for that look (coordinator, 2026-12-24). |
 
 ### The `._` files of macOS
 
@@ -552,6 +564,10 @@ D73 is built with the default rules in `core/shared/src/constants.rs`.
 Built 2026-12-24.
 
 D77 is built in `core/daemon/src/files_aside.rs`. Built 2026-12-24.
+
+D76 is built in `core/daemon/src/path_filter.rs`
+(`with_the_names_of_originals`), and D79 in `core/daemon/src/runtime.rs`
+(`waits_for_the_disk_at`). Built 2026-12-24.
 
 D7 is built with two crates. The crate that `cargo-fuzz` builds on the
 nightly (`tools/fuzz/libfuzzer`) is outside the workspace. It builds

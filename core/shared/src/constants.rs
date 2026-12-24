@@ -1903,6 +1903,10 @@ pub mod engine {
     /// How often a running daemon re-checks both sync roots (present,
     /// and carrying the identity the profile adopted).
     pub const ROOT_CHECK_INTERVAL_SECONDS: u64 = 15;
+    /// How long a folder with no marker is at the path of a missing root
+    /// before the profile asks about it. A system makes the folder of a
+    /// mount point before the disk is there.
+    pub const UNMARKED_ROOT_SECOND_LOOK_SECONDS: u64 = 10;
     /// How long a profile that holds while the provider merges two
     /// cloud folders of the root's name waits for its running work to
     /// end. The files of the root move only while no work of the

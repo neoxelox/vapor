@@ -1278,6 +1278,42 @@ mod tests {
         }
     }
 
+    /// The disk of the old folder is there again, and read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_the_old_folder_that_is_there_again_is_no_longer_missing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut fixture = Fixture::new();
+        let aside = fixture.an_old_file("notes.txt", 1);
+        fixture.pass_in(false);
+        let away = fixture.state.join("away");
+        fs::rename(&aside, &away).expect("the disk is away");
+        let start = |fixture: &mut Fixture| {
+            fixture.passes = Passes::start(&mut fixture.state_db, Some(Path::new("/another")))
+                .expect("the next start");
+            fixture.pass_in(true);
+            let records = fixture
+                .state_db
+                .states_with_prefix(constants::state::FILE_ASIDE_KEY_PREFIX)
+                .expect("the records");
+            let file: FileAside = serde_json::from_str(&records[0].value).expect("a record");
+            file.missing_since
+        };
+        assert_eq!(start(&mut fixture), Some(at(1_000)));
+
+        fs::rename(&away, &aside).expect("the disk is back");
+        let mode = |mode| fs::set_permissions(&fixture.folder, fs::Permissions::from_mode(mode));
+        mode(0o500).expect("read-only");
+        if fs::write(fixture.folder.join("probe"), b"").is_ok() {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        let since = start(&mut fixture);
+        fs::set_permissions(&fixture.folder, fs::Permissions::from_mode(0o700)).expect("open");
+
+        assert_eq!(since, None);
+    }
+
     /// No scan comes to the old folder any more.
     #[test]
     fn a_start_with_another_folder_ends_the_files_in_the_old_one() {
