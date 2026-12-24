@@ -18,7 +18,15 @@
 # A missing leg fails the gate: a release is not good to go until every
 # provider and the installed app have run.
 #
-# Usage: ./scripts/release.sh [--previous <installer>]
+# Usage: ./scripts/release.sh [--resume] [--previous <installer>]
+#
+# `--resume` goes on where a gate stopped. The gate writes down each leg
+# that passed, with the tree that it tested, the versions of the tools,
+# and the time, in .vapor/release/passed. With --resume a leg does not run
+# again when it passed on exactly this tree, with the same tools, in the
+# last 12 hours. A checkout with a change in it starts at the beginning,
+# and so does a gate without --resume. The checks before the first leg
+# always run. The last line names each leg that did not run.
 #
 # `--previous` gives the installer of the last release to Tier VM, for
 # its scenarios of an update and a rollback. Without it the gate stops
@@ -34,6 +42,7 @@ export VAPOR_ENV="dev"
 # The loop below uses the arguments up, and the job gets them again.
 arguments=("$@")
 previous=()
+resume=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --previous)
@@ -45,6 +54,10 @@ while [[ $# -gt 0 ]]; do
       fi
       previous=(--previous "$2")
       shift 2
+      ;;
+    --resume)
+      resume=1
+      shift
       ;;
     -h | --help)
       awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
@@ -66,6 +79,75 @@ vapor_heavy_script "guest build" "${BASH_SOURCE[0]}" ${arguments[@]+"${arguments
 step() {
   echo
   echo "[release] $1"
+}
+
+# A record is one line: when the leg passed, the tree, the tools, the
+# command of the leg, and the time in words.
+RECORDS="$ROOT_DIR/.vapor/release/passed"
+KEPT_SECONDS=$((12 * 60 * 60))
+not_run=()
+
+# The tree that is checked out. Nothing when a file differs from it, when
+# git does not know a file, or when git gives no answer: then no record is
+# about what is here.
+tree_now() {
+  [[ -z "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=normal 2>/dev/null || echo "no answer")" ]] || return 0
+  git -C "$ROOT_DIR" rev-parse --verify --quiet "HEAD^{tree}" 2>/dev/null || true
+}
+
+tools_now() {
+  local tool
+  for tool in "rustc --version" "cargo --version" "swift --version" "tart --version" sw_vers; do
+    # Two words where there are two.
+    # shellcheck disable=SC2086
+    (cd "$ROOT_DIR" && $tool 2>/dev/null) || echo "no $tool"
+  done | tr -s '\n\t' '  '
+}
+
+# Sets `passed_at` to the time in words at which the leg $1 passed on this
+# tree, or to nothing.
+look_for_a_record() {
+  passed_at=""
+  [[ -n "$tree" && -f "$RECORDS" ]] || return 0
+  # A file can change while the gate runs.
+  [[ "$(tree_now)" == "$tree" ]] || return 0
+  # A time that comes later than now says nothing.
+  passed_at="$(awk -F '\t' -v now="$(date +%s)" -v kept="$KEPT_SECONDS" \
+    -v tree="$tree" -v tools="$tools" -v leg="$1" '
+    $2 == tree && $3 == tools && $4 == leg && $1 <= now && now - $1 <= kept { at = $5 }
+    END { print at }' "$RECORDS")"
+}
+
+# leg <name> <command> [<argument>...]: runs one leg, or says that it
+# passed already.
+leg() {
+  local name="$1" what="${of_the_leg:-}" before
+  shift
+  what="$*$what"
+  look_for_a_record "$what"
+  if [[ -n "$passed_at" ]]; then
+    echo
+    echo "[release] $name: passed on this tree at $passed_at, so it does not run again"
+    not_run+=("$name ($passed_at)")
+    return 0
+  fi
+  step "$name"
+  # The leg can be red now, and the clock can go back after that.
+  if [[ -f "$RECORDS" ]]; then
+    awk -F '\t' -v leg="$what" '$4 != leg' "$RECORDS" >"$RECORDS.new"
+    mv "$RECORDS.new" "$RECORDS"
+  fi
+  before="$(tree_now)"
+  "$@"
+  if [[ -z "$tree" ]]; then
+    return 0
+  elif [[ "$before" != "$tree" || "$(tree_now)" != "$tree" ]]; then
+    echo "[release] $name: a file of the checkout changed since the start of the gate, so --resume will run this leg again"
+  else
+    mkdir -p "$(dirname "$RECORDS")"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$tree" "$tools" "$what" \
+      "$(date '+%Y-%m-%d %H:%M')" >>"$RECORDS"
+  fi
 }
 
 # With the setting on, GitHub lets nobody change the files or the tag of
@@ -96,7 +178,8 @@ if [[ ${#previous[@]} -eq 0 ]]; then
     # Not in dist/: the Tier VM leg builds the installer of this version
     # there, under the same name.
     echo "  gh release download $last --pattern $installer --dir .context/previous --clobber"
-    echo "  ./scripts/release.sh --previous .context/previous/$installer"
+    [[ "$resume" -eq 0 ]] || again=" --resume"
+    echo "  ./scripts/release.sh${again:-} --previous .context/previous/$installer"
     exit 1
   fi
   echo "[release] no published release holds an installer yet"
@@ -111,31 +194,35 @@ if ! "$ROOT_DIR/scripts/e2e.sh" --drive-check; then
   exit 1
 fi
 
+tree="$(tree_now)"
+tools="$(tools_now)"
+if [[ "$resume" -eq 0 ]]; then
+  # A leg that passed once and is red in this run must not count later.
+  rm -f "$RECORDS"
+fi
+if [[ -z "$tree" ]]; then
+  step "the checkout has a change in it, so every leg runs, and --resume will not know what passed"
+fi
+
 # check, not apply: a gate that reformats would pass on a tree that is
 # not the release commit, which is the tree that merges.
-step "format (check)"
-"$ROOT_DIR/scripts/format.sh" check
-step "lint"
-"$ROOT_DIR/scripts/lint.sh"
-step "test (Tier 1)"
-"$ROOT_DIR/scripts/test.sh"
+leg "format (check)" "$ROOT_DIR/scripts/format.sh" check
+leg "lint" "$ROOT_DIR/scripts/lint.sh"
+leg "test (Tier 1)" "$ROOT_DIR/scripts/test.sh"
 
 providers="$("$ROOT_DIR/scripts/e2e.sh" --providers)"
 
 for provider in $providers; do
-  step "e2e --provider $provider"
-  "$ROOT_DIR/scripts/e2e.sh" --provider "$provider"
+  leg "e2e --provider $provider" "$ROOT_DIR/scripts/e2e.sh" --provider "$provider"
 done
 
 # The installed app with the account of the leg above: the setup, sync in
 # both directions, a sign-out, and a sign-in that Google refuses.
-step "vm --drive (the app against Google Drive, in a guest)"
-"$ROOT_DIR/scripts/vm.sh" --drive
+leg "vm --drive (the app against Google Drive, in a guest)" "$ROOT_DIR/scripts/vm.sh" --drive
 
 # The e2e legs skip these by name: no Mac of a contributor attaches a
 # disk image for a test. A skip in the guest fails the gate.
-step "e2e in a guest (each scenario that attaches a disk image)"
-"$ROOT_DIR/scripts/vm.sh" --e2e
+leg "e2e in a guest (each scenario that attaches a disk image)" "$ROOT_DIR/scripts/vm.sh" --e2e
 
 # The same cell each release, so a change in what it costs or finds is
 # the change of the release: two-way, steady load, every fault that
@@ -144,22 +231,28 @@ step "e2e in a guest (each scenario that attaches a disk image)"
 # The network-cut fault judges SLO-4: the rate of failed attempts of
 # the daemon after its route to Google Drive comes back. A leg that this
 # host cannot run fails the gate (--no-skip), here and in perf.
-step "soak --provider gdrive (30 minutes)"
-"$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 7 \
+leg "soak --provider gdrive (30 minutes)" \
+  "$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 7 \
   --mode two-way --load steady --throttle walk --no-skip \
   --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut
 
 # What a user waits for with a cloud folder in Google Drive, gated by
 # the budgets that rounds on the maintainer's Mac measured. A figure
 # over its budget names the rate-limited answers of its run.
-step "perf --provider gdrive (the Google Drive cases)"
-"$ROOT_DIR/scripts/perf.sh" --provider gdrive --budgets maintainer-mac-gdrive --no-skip
+leg "perf --provider gdrive (the Google Drive cases)" \
+  "$ROOT_DIR/scripts/perf.sh" --provider gdrive --budgets maintainer-mac-gdrive --no-skip
 
-step "vm (Tier VM)"
-"$ROOT_DIR/scripts/vm.sh" ${previous[@]+"${previous[@]}"}
+# Another installer under the same path is another test.
+if [[ ${#previous[@]} -gt 0 ]]; then
+  of_the_leg=" $(git hash-object --no-filters -- "${previous[1]}")"
+fi
+leg "vm (Tier VM)" "$ROOT_DIR/scripts/vm.sh" ${previous[@]+"${previous[@]}"}
 
 echo
 echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, and Tier VM"
 if [[ ${#previous[@]} -eq 0 ]]; then
   echo "[release] Tier VM skipped its scenarios of an update: no published release holds an installer yet"
+fi
+if [[ ${#not_run[@]} -gt 0 ]]; then
+  echo "[release] not run in this call, because each one passed on this tree before:$(printf ' %s;' "${not_run[@]}")"
 fi

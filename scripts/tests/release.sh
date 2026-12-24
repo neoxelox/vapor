@@ -6,6 +6,17 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT_DIR/scripts/tests/cases.sh"
 explain_failures
 
+# A commit runs this test, and git tells its hook which repository it is
+# in. With those variables the git commands of a case would act on that
+# repository. The names are the ones of version.sh.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null || true) \
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX GIT_CONFIG_PARAMETERS \
+  GIT_CONFIG_COUNT
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
@@ -42,11 +53,9 @@ done
 # an installer.
 ONE_INSTALLER='[[{"tag_name": "v0.2.0", "draft": false, "published_at": "2026-01-01T00:00:00Z", "assets": [{"name": "Vapor-macos-arm64.pkg"}]}]]'
 
-# gate <case> <PATH> [<setting>] [<error of its read>] [<releases>] [<option of the gate>]...
-# Runs the gate that ships, in a tree where each leg only writes its
-# name down. With no releases GitHub does not answer that read. Sets
-# `said`, `status`, and `legs`.
-gate() {
+# make_tree <case>: a tree with the gate that ships, where each leg only
+# writes its name down. The leg whose line is in RED_LEG fails.
+make_tree() {
   local tree="$TEST_ROOT/$1" leg
   mkdir -p "$tree/scripts"
   cp "$ROOT_DIR/scripts/release.sh" "$ROOT_DIR/scripts/rollback.sh" "$tree/scripts/"
@@ -57,9 +66,21 @@ gate() {
 #!/usr/bin/env bash
 echo "$leg \$*" >>"$tree/legs"
 [[ "\$*" != "--providers" ]] || echo filesystem
+[[ "$leg" != "\${CHANGES_A_FILE:-none}" ]] || echo changed >>"$tree/file"
+[[ "$leg" != "\${TAKES_IT_BACK:-none}" ]] || git -C "$tree" checkout --quiet -- .
+[[ "$leg \$*" != "\${RED_LEG:-none}" ]]
 LEG
     chmod +x "$tree/scripts/$leg.sh"
   done
+}
+
+# gate <case> <PATH> [<setting>] [<error of its read>] [<releases>] [<option of the gate>]...
+# Runs the gate in the tree of the case, and makes that tree first when
+# it is not there. With no releases GitHub does not answer that read. Sets
+# `said`, `status`, and `legs`.
+gate() {
+  local tree="$TEST_ROOT/$1"
+  [[ -d "$tree" ]] || make_tree "$1"
   : >"$tree/legs"
   said="$(PATH="$2" FAKE_ANSWER="${3:-}" FAKE_ERROR="${4:-}" FAKE_RELEASES="${5:-}" \
     "$BASH" "$tree/scripts/release.sh" "${@:6}" 2>&1)" && status=0 || status=$?
@@ -90,6 +111,8 @@ an_installer_that_the_gate_lacks_stops_it() {
   gate lacks "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
   refuses "gh release download v0.2.0 --pattern Vapor-macos-arm64.pkg --dir .context/previous --clobber"
   refuses "./scripts/release.sh --previous .context/previous/Vapor-macos-arm64.pkg"
+  gate lacks "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER" --resume
+  refuses "./scripts/release.sh --resume --previous .context/previous/Vapor-macos-arm64.pkg"
 }
 
 # The gate has the file, so it does not read the releases.
@@ -132,6 +155,205 @@ no_gh_stops_the_gate() {
   refuses "cannot read the immutable releases setting"
 }
 
+TOOLS=(rustc cargo swift tart sw_vers)
+
+# make_checkout <case>: the tree of the case as a commit of a repository.
+# The gate finds the tools of the test there, each with the version in a
+# file of its name.
+make_checkout() {
+  local tree="$TEST_ROOT/$1" tool
+  make_tree "$1"
+  mkdir -p "$TEST_ROOT/tools-$1"
+  for tool in "${TOOLS[@]}"; do
+    echo 1 >"$TEST_ROOT/tools-$1/$tool.version"
+    printf '#!/usr/bin/env bash\necho "%s $(<"%s")"\n' "$tool" "$TEST_ROOT/tools-$1/$tool.version" \
+      >"$TEST_ROOT/tools-$1/$tool"
+    chmod +x "$TEST_ROOT/tools-$1/$tool"
+  done
+  echo first >"$tree/file"
+  printf '%s\n' .vapor/ /legs >"$tree/.gitignore"
+  git -C "$tree" init --quiet
+  commit_all "$1"
+}
+
+commit_all() {
+  git -C "$TEST_ROOT/$1" add -A
+  git -C "$TEST_ROOT/$1" -c user.name=test -c user.email=test@example.com \
+    -c commit.gpgsign=false commit --quiet -m change
+}
+
+# again <case> [<option of the gate>]...: the gate in that checkout, with
+# a repository that has no installer yet.
+again() {
+  gate "$1" "$TEST_ROOT/tools-$1:$TEST_ROOT/gh:$PATH" true "" '[[]]' "${@:2}"
+}
+
+PERF="perf --provider gdrive --budgets maintainer-mac-gdrive --no-skip"
+
+# stopped <case>: a checkout whose gate stopped at the latency cases, the
+# last leg but one.
+stopped() {
+  make_checkout "$1"
+  RED_LEG="$PERF" again "$1"
+  [[ "$status" == 1 ]] || fail "the gate went on after a red leg: $said"
+  [[ "$legs" == *"$PERF" ]] || fail "a leg ran after the red one: $legs"
+}
+
+# ran <leg>..., each with its options: these legs ran and no other one.
+# The checks before the first leg are not in the list, and always run.
+ran() {
+  local expected
+  expected="$(printf '%s\n' "e2e --drive-check" "$@")"
+  [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
+  [[ "$(grep -v -- --providers "$TEST_ROOT/$checkout/legs")" == "$expected" ]] ||
+    fail "expected the legs $expected, got $legs"
+}
+
+every_leg_ran() {
+  [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
+  [[ "$legs" == "e2e --drive-check"$'\n'"format check"*"soak "*"$PERF"$'\n'"vm " ]] ||
+    fail "expected every leg: $legs"
+  [[ "$said" != *"not run in this call"* ]] || fail "a leg did not run: $said"
+}
+
+resume_goes_on_at_the_red_leg() {
+  local checkout=goes-on
+  stopped "$checkout"
+  again "$checkout" --resume
+  ran "$PERF" "vm "
+  [[ "$said" == *"[release] lint: passed on this tree at 2"*", so it does not run again"* ]] ||
+    fail "the leg has no line: $said"
+  [[ "$said" == *"not run in this call, because each one passed on this tree before: format (check) (2"*"; lint (2"*"soak --provider gdrive (30 minutes) (2"* ]] ||
+    fail "the last line does not name the legs: $said"
+  # The end of a gate is a pass like any other.
+  again "$checkout" --resume
+  ran
+}
+
+no_option_means_every_leg() {
+  local checkout=no-option
+  stopped "$checkout"
+  again "$checkout"
+  every_leg_ran
+}
+
+# The leg passed one time, and is red in a later gate.
+a_pass_of_an_earlier_gate_hides_no_red_leg() {
+  local checkout=red-later
+  make_checkout "$checkout"
+  again "$checkout"
+  RED_LEG="lint " again "$checkout"
+  [[ "$status" == 1 ]] || fail "the gate went on after a red leg: $said"
+  again "$checkout" --resume
+  [[ "$legs" == *"lint "*"test "*"vm " ]] || fail "expected each leg from lint on: $legs"
+}
+
+another_tree_starts_at_the_beginning() {
+  local checkout=another-tree
+  stopped "$checkout"
+  echo second >"$TEST_ROOT/$checkout/file"
+  commit_all "$checkout"
+  again "$checkout" --resume
+  every_leg_ran
+}
+
+a_change_in_the_checkout_starts_at_the_beginning() {
+  local checkout=dirty change
+  stopped "$checkout"
+  for change in file a-new-file; do
+    echo second >"$TEST_ROOT/$checkout/$change"
+    again "$checkout" --resume
+    every_leg_ran
+    [[ "$said" == *"the checkout has a change in it, so every leg runs"* ]] ||
+      fail "the gate does not say why: $said"
+    git -C "$TEST_ROOT/$checkout" checkout --quiet -- .
+    git -C "$TEST_ROOT/$checkout" clean --quiet -fd
+  done
+}
+
+# What passed with a change in the checkout says nothing about the tree.
+a_leg_that_changes_a_file_gets_no_record() {
+  local checkout=changes
+  make_checkout "$checkout"
+  CHANGES_A_FILE=test RED_LEG="$PERF" again "$checkout"
+  git -C "$TEST_ROOT/$checkout" checkout --quiet -- .
+  again "$checkout" --resume
+  [[ "$legs" == "e2e --drive-check"$'\n'"test "*"vm " ]] ||
+    fail "expected each leg from test on: $legs"
+}
+
+# Tier 1 starts with the change of the leg before it, and the change is
+# gone when it ends.
+a_leg_that_starts_with_a_change_gets_no_record() {
+  local checkout=starts-with
+  make_checkout "$checkout"
+  CHANGES_A_FILE=lint TAKES_IT_BACK=test RED_LEG="$PERF" again "$checkout"
+  [[ "$said" == *"[release] test (Tier 1): a file of the checkout changed"* ]] ||
+    fail "the leg has no line: $said"
+  again "$checkout" --resume
+  ran "lint " "test " "$PERF" "vm "
+}
+
+other_tools_start_at_the_beginning() {
+  local checkout=tools
+  local tool
+  stopped "$checkout"
+  for tool in "${TOOLS[@]}"; do
+    echo 2 >"$TEST_ROOT/tools-$checkout/$tool.version"
+    again "$checkout" --resume
+    every_leg_ran
+  done
+}
+
+# The leg is red in a later call, and then the clock goes back.
+a_red_leg_takes_its_old_pass_away() {
+  local checkout=red-again
+  stopped "$checkout"
+  move_the_records "$checkout" $((13 * 60 * 60))
+  RED_LEG="lint " again "$checkout" --resume
+  move_the_records "$checkout" $((-2 * 60 * 60))
+  again "$checkout" --resume
+  [[ "$legs" == *$'\n'"lint "$'\n'* && "$legs" != *"soak "* ]] ||
+    fail "expected lint and not the soak: $legs"
+}
+
+# moves the records <seconds> back.
+move_the_records() {
+  local records="$TEST_ROOT/$1/.vapor/release/passed"
+  awk -F '\t' -v OFS='\t' -v by="$2" '{ $1 -= by; print }' "$records" >"$records.new"
+  mv "$records.new" "$records"
+}
+
+a_pass_counts_for_twelve_hours() {
+  local checkout=old
+  stopped "$checkout"
+  move_the_records "$checkout" $((12 * 60 * 60 - 600))
+  again "$checkout" --resume
+  ran "$PERF" "vm "
+  move_the_records "$checkout" 1200
+  again "$checkout" --resume
+  # The two legs of the second gate are young enough.
+  [[ "$legs" == *"format check"*"soak "* && "$legs" != *"$PERF"* ]] ||
+    fail "expected the old legs only: $legs"
+  # A clock that went back.
+  move_the_records "$checkout" $((-24 * 60 * 60))
+  again "$checkout" --resume
+  every_leg_ran
+}
+
+another_installer_is_another_test() {
+  local checkout=installer installer="$TEST_ROOT/the-last/Vapor-macos-arm64.pkg"
+  make_checkout "$checkout"
+  mkdir -p "$(dirname "$installer")"
+  echo one >"$installer"
+  again "$checkout" --previous "$installer"
+  again "$checkout" --resume --previous "$installer"
+  ran
+  echo two >"$installer"
+  again "$checkout" --previous "$installer" --resume
+  ran "vm --previous $installer"
+}
+
 run_cases release-test "$TEST_ROOT" \
   the_first_installer_passes \
   an_installer_that_the_gate_lacks_stops_it \
@@ -140,6 +362,17 @@ run_cases release-test "$TEST_ROOT" \
   the_setting_off_stops_the_gate \
   a_404_stops_the_gate \
   no_sign_in_stops_the_gate \
-  no_gh_stops_the_gate
+  no_gh_stops_the_gate \
+  resume_goes_on_at_the_red_leg \
+  no_option_means_every_leg \
+  a_pass_of_an_earlier_gate_hides_no_red_leg \
+  another_tree_starts_at_the_beginning \
+  a_change_in_the_checkout_starts_at_the_beginning \
+  a_leg_that_changes_a_file_gets_no_record \
+  a_leg_that_starts_with_a_change_gets_no_record \
+  a_red_leg_takes_its_old_pass_away \
+  other_tools_start_at_the_beginning \
+  a_pass_counts_for_twelve_hours \
+  another_installer_is_another_test
 
 echo "[release-test] OK"
