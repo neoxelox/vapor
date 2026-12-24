@@ -1109,6 +1109,15 @@ next rounds leave alone what the cloud kept since the removal was queued,
 also when the folder cannot come back: a file here took the name of the
 removed folder, or the volume refuses to make it.
 
+The same holds for a single file. This device never compared a file that
+another device added, so its deletion is refused and the file comes down.
+The removal asks about it one time, also when the file finds no place here.
+And the cloud can refuse a deletion for good, such as Google Drive for a
+shared file that the account may not remove. That failure is in the state
+database, and `vapor blocked` names the file with the reason. The removal
+leaves it alone and ends, and the folder stays in the cloud with it. The
+next scan asks one more time, and the folder goes when the cloud agrees.
+
 Vapor can queue such a removal again later: for a `remove` answer, and for a
 scan that finds the question still open. The user removed nothing since. So
 that removal takes only the folders in question, the folders above them, and

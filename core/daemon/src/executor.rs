@@ -8247,6 +8247,7 @@ fn continue_plan_delete(
                     message: format!("cannot enqueue delete-preservation download: {error}"),
                 };
             }
+            env.kept_folders.keep(&plan.local_path, now);
             if let Err(error) = state_db.remove_sync_index(&plan.local_path) {
                 crate::logging::warning(
                     "Could not clear stale sync index after refusing a remote delete",
@@ -8576,19 +8577,30 @@ fn continue_plan_directory_delete(
                     };
                 }
             };
-        // The cloud kept this one for files that no listing shows, or another
-        // device made it since the user removed the folder.
+        // Another device made this folder since the user removed the one above.
         let came_later = again.as_ref().is_some_and(|again| {
             is_folder
                 && !held_a_synced_file.contains(&local)
                 && !again.is_of(state_db, &local, entry.id.as_deref())
         });
         let stays = stays
-            || (is_folder
-                && (came_later
-                    || env
-                        .kept_folders
-                        .is_kept_since(&local, intent.enqueued_at, now)));
+            || came_later
+            || env
+                .kept_folders
+                .is_kept_since(&local, intent.enqueued_at, now);
+        // The cloud refused to remove this one for good since this removal was
+        // queued. To ask again finds the same answer, and without end. The
+        // next scan asks again.
+        let refused = match state_db.deletion_failed_since(&local, intent.enqueued_at) {
+            Ok(refused) => refused,
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the failures under a removed folder: {error}"),
+                };
+            }
+        };
+        let stays = stays || refused;
         if stays {
             holds_one_that_stays.extend(
                 local
@@ -8650,14 +8662,14 @@ fn continue_plan_directory_delete(
         }
         the_removal_is_over(state_db, env, &plan.local_path);
         crate::logging::info(
-            "Keeping a remote directory: what is left in it is hidden, exists locally, or comes down",
+            "Keeping a remote directory: what is left in it is hidden, exists locally, comes down, or is refused by the cloud",
             &[
                 ("path", plan.local_path.display().to_string()),
                 ("children", kept.to_string()),
             ],
         );
         return PlanOutcome::Noop(
-            "remote directory kept: what is left in it is hidden, exists locally, or comes down",
+            "remote directory kept: what is left in it is hidden, exists locally, comes down, or is refused by the cloud",
         );
     }
     if !local_folder_present {
@@ -12209,8 +12221,15 @@ fn the_user_removed_the_folder_with(
 /// What is known of a removal that Vapor queued again ends here, where its
 /// intent completes. The next one that waits already keeps it.
 fn the_removal_is_over(state_db: &DurableStateDb, env: &mut ExecutionEnv<'_>, local_path: &Path) {
-    if matches!(state_db.waiting_deletion_queued_at(local_path), Ok(None)) {
+    let none_waits = |folder: &Path| {
+        let waiting = state_db.waiting_deletion_queued_at(folder);
+        matches!(waiting, Ok(None))
+    };
+    if none_waits(local_path) {
         env.kept_folders.is_over(local_path);
+        if local_path.ancestors().skip(1).all(none_waits) {
+            env.kept_folders.nothing_waits_for(local_path);
+        }
     }
 }
 
@@ -34262,6 +34281,38 @@ mod tests {
             assert_eq!(project.is_file(), a_file_has_the_name, "{what}");
             assert!(!project.is_dir(), "{what}: nothing was made here");
         }
+    }
+
+    /// The user removed the folder, and another device put a file in it. The
+    /// deletion of that file is refused, and the file has no place to come
+    /// down to here, so its download ends. The removal ends too.
+    #[test]
+    fn the_removal_of_a_folder_ends_when_a_file_that_it_keeps_does_not_come_down() {
+        let (mut fixture, _) = a_removed_project(
+            vapor_shared::SyncMode::TwoWay,
+            &[],
+            &["project/a.txt"],
+            None,
+        );
+        std::fs::write(
+            fixture.cloud_root.join("project/new.txt"),
+            b"added elsewhere",
+        )
+        .expect("cloud file");
+        let new = fixture.local_root.join("project/new.txt");
+        let mut worked = 0;
+        while fixture.state_db.queue_depth().expect("queue") > 0 && worked < 60 {
+            intents_to_the_end_of_the_queue(&mut fixture, 10, 1);
+            fixture
+                .state_db
+                .discard_queued_of_kind_at(&new, PendingIntentKind::Download)
+                .expect("the download ends");
+            worked += 1;
+        }
+        assert!(worked < 60, "the removal has no end");
+        assert!(fixture.cloud_root.join("project/new.txt").is_file());
+        assert!(!fixture.cloud_root.join("project/a.txt").exists());
+        assert_eq!(fixture.kept_folders.kept(), 0, "it matters to none now");
     }
 
     /// The removal of a folder listed its files, and each one has its own

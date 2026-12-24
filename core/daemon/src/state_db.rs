@@ -966,6 +966,26 @@ impl DurableStateDb {
         Ok(count as usize)
     }
 
+    /// Whether the deletion of `path` failed for good since `since`: no try of
+    /// its own comes after that.
+    pub fn deletion_failed_since(
+        &self,
+        path: &Path,
+        since: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM failed_intents
+                 WHERE path_text = ?1 AND kind = ?2 AND failed_at_ms >= ?3 LIMIT 1",
+            )?
+            .exists(params![
+                path_to_text(path)?,
+                intent_kind_label(PendingIntentKind::Delete),
+                system_time_to_millis(since)?
+            ])?)
+    }
+
     /// The downloads in the queue whose path lies strictly under
     /// `directory`, those in work included.
     pub fn queued_downloads_under(

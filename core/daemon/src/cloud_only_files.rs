@@ -18,6 +18,7 @@
 //! Design: `docs/architecture/data-flow.md` §Decisions.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -450,13 +451,13 @@ pub fn withdraw_questions(
     Ok(open.len())
 }
 
-/// What this run knows about the removals of folders that hold files which
-/// no listing shows.
+/// What this run knows about the removals of folders that keep something.
 ///
-/// A removal asks the cloud about such a folder one time. It leaves alone
-/// what the cloud kept, or what an answer keeps, since it was queued: to ask
-/// again finds the same files, and without end when the folder cannot come
-/// back here.
+/// A removal asks about each entry one time. It leaves alone what was kept
+/// since it was queued: a folder that the cloud keeps for files which no
+/// listing shows, one that an answer keeps, and a file that this device
+/// never compared. To ask again finds the same, and without end when the
+/// entry cannot come back here.
 ///
 /// The removal by the user took all else. A removal that Vapor queues again
 /// later, for an answer or for a scan, takes only the folders in question
@@ -464,12 +465,11 @@ pub fn withdraw_questions(
 /// since, and so is one of the same name with another id.
 ///
 /// In memory only. After a restart, a removal that was in the queue asks one
-/// time more, and counts as one of the user. Each folder here is one that a
-/// question was about, or one above it.
+/// time more, and counts as one of the user.
 #[derive(Debug, Default)]
 pub struct KeptFolders {
-    /// When each folder was kept.
-    kept: HashMap<PathBuf, SystemTime>,
+    /// When each folder and file was kept.
+    kept: BTreeMap<PathBuf, SystemTime>,
     /// The removals that Vapor queued again, by the folder that goes.
     removed_again: HashMap<PathBuf, RemovedAgain>,
 }
@@ -578,14 +578,34 @@ impl KeptFolders {
     }
 
     #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize {
+        self.kept.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_a_mark(&self, folder: &Path) -> bool {
         self.removed_again.contains_key(folder)
     }
 
     /// The cloud does not hold `folder` any more.
     pub fn left(&mut self, folder: &Path) {
-        self.kept.remove(folder);
+        self.nothing_waits_for(folder);
         self.removed_again.remove(folder);
+    }
+
+    /// No removal of `folder` or of a folder above it waits any more, so what
+    /// was kept at and under it matters to none.
+    pub fn nothing_waits_for(&mut self, folder: &Path) {
+        let over: Vec<PathBuf> = self
+            .kept
+            .range::<Path, _>((Bound::Included(folder), Bound::Unbounded))
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(folder))
+            .cloned()
+            .collect();
+        for path in over {
+            self.kept.remove(&path);
+        }
     }
 }
 
@@ -697,6 +717,21 @@ mod tests {
         assert!(folders.is_kept_since(folder, at(5_002), at(5_003)));
         assert!(!folders.is_kept_since(folder, at(5_004), at(5_005)));
         assert!(folders.removed_again(folder, at(5_001)).is_none());
+    }
+
+    #[test]
+    fn what_was_kept_ends_with_the_last_removal_above_it() {
+        let (at, top) = (SystemTime::UNIX_EPOCH, Path::new("/home/ana/Top"));
+        let mut folders = KeptFolders::default();
+        let kept = ["Top", "Top/a", "Top/a/b.txt", "Top b", "Top.txt", "Zoo"];
+        for name in kept {
+            folders.keep(&Path::new("/home/ana").join(name), at);
+        }
+        folders.nothing_waits_for(&top.join("a"));
+        assert!(folders.is_kept_since(top, at, at));
+        assert!(!folders.is_kept_since(&top.join("a/b.txt"), at, at));
+        folders.left(top);
+        assert_eq!(folders.kept(), 3, "the names next to it stay");
     }
 
     #[test]
