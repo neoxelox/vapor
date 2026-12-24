@@ -1296,6 +1296,7 @@ impl ReconcileWalker {
         (listed_at, now): (SystemTime, SystemTime),
     ) -> Result<(), WalkError> {
         let mut moved = Vec::new();
+        let a_move_can_be_late = sync_mode == SyncMode::TwoWay && state_db.any_move_asked()?;
         let another_folder_since = state_db.another_folder_in_a_list_since(directory, listed_at)?;
         for (name, pair) in pairs.iter() {
             let Some(remote) = pair.remote.as_ref() else {
@@ -1318,6 +1319,15 @@ impl ReconcileWalker {
                 }
                 continue;
             };
+            if a_move_can_be_late && !is_folder {
+                crate::executor::send_again_after_a_late_move(
+                    state_db,
+                    self.path_filter.as_deref(),
+                    (Some(id), remote.op_id.as_deref()),
+                    &here,
+                    now,
+                )?;
+            }
             match &pair.local {
                 // On both sides under one name: the id is the id of
                 // this synced entry from now on.

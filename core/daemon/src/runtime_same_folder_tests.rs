@@ -420,22 +420,17 @@ impl Part {
     }
 }
 
-/// Known gaps of a cloud whose files have no id. When another device moved each
-/// file away, a download can take a file of a copy along in the moment in which
-/// it goes up: the cloud keeps it at both places until the next scan. Where the
-/// folders have no id either, nothing says that the cloud folder at a path is
-/// another one than before, and a copy at its place counts as the old folder.
-fn is_a_known_gap(ids: Ids, there: There, here: Here, old_one: OldOne, learns: Learns) -> bool {
-    match (ids, there) {
-        (Ids::ForEachObject, _) => false,
-        (_, There::FilesMovedAway) => {
-            here == Here::LargeCopy && old_one == OldOne::NotElsewhere && learns == Learns::Scan
-        }
-        (Ids::None, There::RemovedWithANewOne | There::MovedAwayWithANewOne) => {
-            matches!(here, Here::Copy | Here::LargeCopy) && learns != Learns::Feed
-        }
-        _ => false,
-    }
+/// Known gaps of a cloud that gives no ids: nothing says that the cloud folder at
+/// a path is another one than before, and a copy at its place counts as the old
+/// folder.
+fn is_a_known_gap(ids: Ids, there: There, here: Here, learns: Learns) -> bool {
+    ids == Ids::None
+        && matches!(
+            there,
+            There::RemovedWithANewOne | There::MovedAwayWithANewOne
+        )
+        && matches!(here, Here::Copy | Here::LargeCopy)
+        && learns != Learns::Feed
 }
 
 /// Where the volume does not tell two folders at one path apart, the files say
@@ -467,7 +462,7 @@ fn all_against(there: There, part: Part) {
                     continue;
                 }
                 let found = what_is_wrong(SyncMode::TwoWay, there, here, old_one, learns);
-                if !is_a_known_gap(IDS.get(), there, here, old_one, learns) {
+                if !is_a_known_gap(IDS.get(), there, here, learns) {
                     wrong.extend(found);
                 } else if found.is_none() {
                     wrong.push(format!(

@@ -193,17 +193,6 @@ fn tick_until(
     panic!("{what}: never there. Queue {left:?}, owed {owed:?}, moves {moves:?}");
 }
 
-/// Ticks until the queue is empty and no worker has anything left.
-fn rest_with_workers(device: &mut Device, waker: &TickWaker, what: &str) {
-    let mut quiet_ticks = 0;
-    tick_until(device, waker, what, |device| {
-        let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
-            && device.runtime().staged_executor.active_stages().is_empty();
-        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
-        quiet_ticks >= 3
-    });
-}
-
 /// The first move waits for the work that runs in the folder, and the other
 /// work there waits for the move. No file goes up in that time: the cloud would
 /// have it in the folder that is about to leave. All of it ends, also when a

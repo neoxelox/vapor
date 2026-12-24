@@ -938,7 +938,12 @@ impl RemotePoller {
                 // the cloud folder holds another spelling of them, read
                 // once, for a page with an entry that left its name.
                 let mut names_taken = None;
-                while let Some(change) = changes.pop_front() {
+                while let Some(mut change) = changes.pop_front() {
+                    if is_a_late_move(state_db, env, local_root, &change, now)? {
+                        // Nobody gave the file another name. What is left is
+                        // the object at its place.
+                        change = state_of_the_file(&change);
+                    }
                     let change = &change;
                     // The spelling that takes the place of a name can be
                     // one that a rule hides, so every change that takes
@@ -1630,6 +1635,33 @@ fn settle_move(
         settled,
         (now, landed),
         report,
+    )
+}
+
+/// Whether the change is a late move of this device, which took the object of a
+/// file that is here ([`crate::executor::send_again_after_a_late_move`]). After a
+/// start, the change can name the new path only.
+fn is_a_late_move(
+    state_db: &mut DurableStateDb,
+    env: &PollEnv<'_>,
+    local_root: &Path,
+    change: &RemoteChange,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let of_a_file = match &change.kind {
+        RemoteChangeKind::Moved { entry_kind, .. } => *entry_kind == RemoteEntryKind::File,
+        RemoteChangeKind::CreatedOrModified => true,
+        RemoteChangeKind::Removed | RemoteChangeKind::FolderMoved => false,
+    };
+    if !of_a_file || env.sync_mode != SyncMode::TwoWay {
+        return Ok(false);
+    }
+    crate::executor::send_again_after_a_late_move(
+        state_db,
+        env.path_filter,
+        (change.id.as_deref(), change.op_id.as_deref()),
+        &change.path.to_local(local_root),
+        now,
     )
 }
 

@@ -923,9 +923,9 @@ enum PoolMode {
 pub(crate) struct ProviderJobPool {
     gates: Arc<TransferGates>,
     mode: PoolMode,
-    /// Uploads dispatched while a hold is on, in their order. They go
-    /// to the workers at [`Self::release_uploads`].
-    held_uploads: Option<Vec<QueuedJob>>,
+    /// Uploads, and moves with a record, dispatched while a hold is on, in
+    /// their order. They go to the workers at [`Self::release_held`].
+    held: Option<Vec<QueuedJob>>,
     /// How many jobs that make a change were dispatched: those that ask
     /// for the ignore rules first ([`JobContext::rules_are_unknown`]).
     #[cfg(test)]
@@ -941,7 +941,7 @@ impl ProviderJobPool {
             mode: PoolMode::Inline {
                 pending: VecDeque::new(),
             },
-            held_uploads: None,
+            held: None,
             #[cfg(test)]
             changes_sent: 0,
         }
@@ -966,7 +966,7 @@ impl ProviderJobPool {
                 waker,
                 in_flight: 0,
             },
-            held_uploads: None,
+            held: None,
             #[cfg(test)]
             changes_sent: 0,
         }
@@ -1022,29 +1022,50 @@ impl ProviderJobPool {
         }
     }
 
-    /// Keeps each upload dispatched from now on until
-    /// [`Self::release_uploads`]. The runtime holds them while the
-    /// writes of its tick are not saved, so an upload leaves only once
+    /// Keeps each upload, and each move with a record, dispatched from
+    /// now on until [`Self::release_held`]. The runtime holds them while
+    /// the writes of its tick are not saved, so each leaves only once
     /// the record written before it is on disk.
-    pub fn hold_uploads(&mut self) {
-        self.held_uploads.get_or_insert_with(Vec::new);
+    pub fn hold_recorded(&mut self) {
+        self.held.get_or_insert_with(Vec::new);
     }
 
-    /// Ends the hold and starts the uploads it kept, in their order.
-    pub fn release_uploads(&mut self) {
-        for job in self.held_uploads.take().unwrap_or_default() {
+    /// Ends the hold and starts the jobs it kept, in their order.
+    pub fn release_held(&mut self) {
+        for job in self.held.take().unwrap_or_default() {
             self.start(job);
         }
     }
 
-    /// Ends the hold and drops the uploads it kept: the writes of the
+    /// Ends the hold and drops the jobs it kept: the writes of the
     /// tick that dispatched them were not saved, so their records are
     /// not on disk.
-    pub fn discard_held_uploads(&mut self) {
-        self.held_uploads = None;
+    pub fn discard_held(&mut self) {
+        self.held = None;
     }
 
     pub fn dispatch(&mut self, intent_id: i64, context: JobContext, kind: ProviderJobKind) {
+        let has_a_record = matches!(kind, ProviderJobKind::Upload(_));
+        self.send(intent_id, context, kind, has_a_record);
+    }
+
+    /// [`Self::dispatch`] for a move that this tick wrote a record of.
+    pub fn dispatch_recorded_move(
+        &mut self,
+        intent_id: i64,
+        context: JobContext,
+        kind: ProviderJobKind,
+    ) {
+        self.send(intent_id, context, kind, true);
+    }
+
+    fn send(
+        &mut self,
+        intent_id: i64,
+        context: JobContext,
+        kind: ProviderJobKind,
+        has_a_record: bool,
+    ) {
         #[cfg(test)]
         {
             self.changes_sent += usize::from(context.rules_are_unknown.is_some());
@@ -1056,9 +1077,7 @@ impl ProviderJobPool {
             context,
             kind,
         };
-        if matches!(job.kind, ProviderJobKind::Upload(_))
-            && let Some(held) = &mut self.held_uploads
-        {
+        if has_a_record && let Some(held) = &mut self.held {
             held.push(job);
             return;
         }
@@ -2920,7 +2939,7 @@ mod tests {
             Vec::new()
         };
         let path = RemotePath::root().join("a.txt").expect("path");
-        pool.hold_uploads();
+        pool.hold_recorded();
         pool.dispatch(
             1,
             context(provider.clone()),
@@ -2954,7 +2973,7 @@ mod tests {
         );
         assert_eq!(provider.upload_calls.load(Ordering::SeqCst), 0);
 
-        pool.release_uploads();
+        pool.release_held();
         let harvested = harvest_one(&mut pool);
         assert_eq!(
             harvested
@@ -2968,10 +2987,10 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_hold_sends_none_of_its_uploads() {
+    fn a_dropped_hold_sends_none_of_its_jobs() {
         let provider = Arc::new(StubProvider::new());
         let mut pool = ProviderJobPool::inline();
-        pool.hold_uploads();
+        pool.hold_recorded();
         pool.dispatch(
             1,
             context(provider.clone()),
@@ -2984,10 +3003,24 @@ mod tests {
                 precondition: vapor_providers::RemotePrecondition::None,
             }),
         );
-        pool.discard_held_uploads();
+        pool.dispatch_recorded_move(
+            2,
+            context(provider.clone()),
+            ProviderJobKind::Move {
+                from: RemotePath::root().join("old.txt").expect("path"),
+                to: RemotePath::root().join("new.txt").expect("path"),
+                op_id: "op-move".to_string(),
+                cloud_root_if_missing: None,
+                source: MoveSource::File(None),
+                folder_known: None,
+                rests_on: None,
+            },
+        );
+        assert!(pool.harvest().is_empty(), "both wait");
+        pool.discard_held();
         // The hold of the next tick starts empty.
-        pool.hold_uploads();
-        pool.release_uploads();
+        pool.hold_recorded();
+        pool.release_held();
         assert!(pool.harvest().is_empty());
         assert_eq!(provider.upload_calls.load(Ordering::SeqCst), 0);
     }
