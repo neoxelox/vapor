@@ -2813,6 +2813,19 @@ impl StagedExecutor {
                                 &op_id,
                                 now,
                             );
+                            let id = remote_entry.and_then(|entry| entry.id.as_deref());
+                            // The cloud can make a move whose answer was
+                            // lost after another file took the object.
+                            let own_tag = own_op_id_prefix(env.device_id, env.profile_id);
+                            if cloud_op_id.is_some_and(|op_id| op_id.starts_with(&own_tag)) {
+                                send_again_what_lost_its_object(
+                                    state_db,
+                                    id,
+                                    &plan.local_path,
+                                    now,
+                                )?;
+                            }
+                            record_remote_id(state_db, &plan.local_path, id);
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
@@ -2985,6 +2998,12 @@ impl StagedExecutor {
                         state_db,
                         &source.path,
                         false,
+                    )?;
+                    send_again_what_lost_its_object(
+                        state_db,
+                        source.remote_id.as_deref(),
+                        &plan.local_path,
+                        now,
                     )?;
                     // The object is the same one, so its id is too.
                     record_remote_id(state_db, &plan.local_path, source.remote_id.as_deref());
@@ -5054,8 +5073,18 @@ impl StagedExecutor {
         // whatever object it finds there: with ids, also the object
         // that a move gave another name in that time. Such a source is
         // passed over. With no other source, the file goes as an
-        // upload, and the deletion removes the old object.
+        // upload, and the deletion removes the old object. An object that
+        // a running move takes is passed over too, one to other capitals
+        // included: with ids, a second move takes it from the first new
+        // name again.
         let source = move_source_for(state_db, env, app, &intent, &plan, |source, from| {
+            let gets_another_name = self
+                .respells_running
+                .keys()
+                .any(|old| is_at_under_or_above(&source.path, old));
+            if gets_another_name || self.a_move_takes_from(&source.path, Some(from)) {
+                return false;
+            }
             let deletion_on_its_way = self.deletion_is_on_its_way(&source.path, from);
             if deletion_on_its_way {
                 crate::logging::info(
@@ -5596,6 +5625,19 @@ impl StagedExecutor {
                 && (execution.intent.path == path
                     || cloud_path_of_a_deletion(&execution.stage) == Some(from))
         })
+    }
+
+    /// The new names of the files whose cloud object a move takes along now.
+    #[cfg(test)]
+    pub(crate) fn moves_running(&self) -> Vec<String> {
+        let running = self.active.values();
+        let mut names: Vec<String> = running
+            .filter(|execution| matches!(execution.stage, ActiveStage::MoveRunning { .. }))
+            .filter_map(|execution| execution.intent.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     /// Whether a move in the cloud takes its object from `path` on this
@@ -12300,6 +12342,44 @@ fn write_sync_index_entry(
         );
     }
     forget_upload_record(state_db, &plan.local_path);
+}
+
+/// A move took the object `id` to `moved_to`. When the index has it at another
+/// path, the object was there by then, and the file at that path has none any
+/// more. Its row would read as a removal in the cloud, so the row goes, and the
+/// file goes up again.
+fn send_again_what_lost_its_object(
+    state_db: &mut DurableStateDb,
+    id: Option<&str>,
+    moved_to: &Path,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let Some((lost, false)) = state_db.path_of_remote_id(id)? else {
+        return Ok(());
+    };
+    if lost == moved_to {
+        return Ok(());
+    }
+    crate::logging::info(
+        "A move took the cloud object of another file; that file goes up again",
+        &[
+            ("path", lost.display().to_string()),
+            ("moved_to", moved_to.display().to_string()),
+        ],
+    );
+    state_db.remove_sync_index(&lost)?;
+    // With no file there is nothing to send. One that is only out of sight has
+    // no row now, so the next scan sends it.
+    if fs::symlink_metadata(&lost).is_ok() {
+        state_db.enqueue_intents_coalesced(
+            &[(lost, PendingIntentKind::Upload, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )?;
+    }
+    Ok(())
 }
 
 /// Records the id that the provider has for the cloud object of the
@@ -31360,6 +31440,58 @@ mod tests {
 
         assert_eq!(std::fs::read(&rules).expect("lands"), b"*.env\n*.log\n");
         assert!(filter.rebuild_pending());
+    }
+
+    /// A file left, and two new ones have its content. Its cloud object goes to
+    /// the name of one of them, and the other one goes up. A provider that moves
+    /// by the id makes a second move of the object too, and the first name loses
+    /// it.
+    #[cfg(unix)]
+    #[test]
+    fn two_new_files_with_the_content_of_one_that_left_do_not_move_one_object_twice() {
+        let mut fixture = Fixture::new();
+        let left = fixture.local_root.join("left.txt");
+        seed_synced_index(&mut fixture, &left, b"synced");
+        std::fs::write(fixture.cloud_root.join("left.txt"), b"synced").expect("object");
+        let mut slots = Vec::new();
+        for class in [WorkClass::SmallUpload, WorkClass::Upload] {
+            while let Ok(permit) = fixture.app.try_acquire_work(class) {
+                slots.push(permit);
+            }
+        }
+        let intents = ["one.txt", "two.txt"].map(|name| {
+            let new = fixture.local_root.join(name);
+            std::fs::write(&new, b"synced").expect("file");
+            let intent = fixture.enqueue_and_lease(&new, PendingIntentKind::Rename);
+            start(&mut fixture, intent.clone());
+            intent
+        });
+        for _ in 0..4 {
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+        let gate = keep_the_worker_busy(&mut fixture);
+        for permit in slots {
+            fixture.app.release_work(permit);
+        }
+        for _ in 0..4 {
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        let is_a_move = |stage: &ActiveStage| matches!(stage, ActiveStage::MoveRunning { .. });
+        let sent = intents.iter().filter(|intent| is_sent(&fixture, intent));
+        assert_eq!(sent.count(), 2, "both wait for the worker");
+        let moves = intents
+            .iter()
+            .filter(|intent| is_in_stage(&fixture, intent, is_a_move));
+        assert_eq!(moves.count(), 1, "one move of the object");
+
+        gate.send(()).expect("the worker goes on");
+        fixture.run_on_worker_threads();
+        assert_eq!(names_in(&fixture.cloud_root), ["one.txt", "two.txt"]);
+        for name in ["one.txt", "two.txt"] {
+            let here = fixture.local_root.join(name);
+            assert!(here.is_file() && has_row(&fixture, name), "{name}");
+        }
     }
 
     /// The rules that became unknown are not those of the folder of the

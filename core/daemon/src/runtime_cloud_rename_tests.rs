@@ -122,6 +122,12 @@ struct CloudBook {
     /// Who changes the cloud holds this, a daemon or another device: neither
     /// of them finds a change of the other one half made.
     turn: Arc<Mutex<()>>,
+    /// An upload and a move pass this gate before the cloud works them.
+    writes: Arc<CallGate>,
+    /// The connection breaks at each move to this name.
+    no_answer_for_moves_to: Option<String>,
+    /// The tag that the last one of these moves would have written.
+    tag_with_no_answer: Option<String>,
     /// A folder that the plain look at a path still finds after it left,
     /// as a look from a record of some seconds ago does.
     folder_seen_before: Option<String>,
@@ -690,6 +696,8 @@ impl Provider for IdProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         self.answers()?;
         let path = request.remote_path.as_str().to_string();
+        let writes = self.cloud.book().writes.clone();
+        writes.pass();
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
         let inner = self.inner.begin_upload(request)?;
@@ -802,11 +810,34 @@ impl Provider for IdProvider {
     ) -> Result<(), ProviderError> {
         self.answers()?;
         let fault = self.cloud.book().next_move.take();
-        if matches!(fault, Some(MoveFault::NotMade)) {
+        let breaks = self.cloud.book().no_answer_for_moves_to.as_deref() == Some(to.as_str());
+        if breaks {
+            self.cloud.book().tag_with_no_answer = Some(op_id.to_string());
+        }
+        if breaks || matches!(fault, Some(MoveFault::NotMade)) {
             return Err(ProviderError::transient("the cloud did not answer"));
         }
+        // Google Drive moves the object that had the old name when the
+        // request began, wherever it is by now.
+        let id = {
+            let book = self.cloud.book();
+            let ids = (!book.without_ids).then_some(&book.ids);
+            ids.and_then(|ids| ids.get(from.as_str()).cloned())
+        };
+        let writes = self.cloud.book().writes.clone();
+        writes.pass();
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
+        let is_at = id.and_then(|id| {
+            let book = self.cloud.book();
+            let mut ids = book.ids.iter();
+            ids.find(|(_, there)| **there == id)
+                .map(|(path, _)| path.clone())
+        });
+        let from = &match is_at {
+            Some(path) => RemotePath::new(path).expect("path"),
+            None => from.clone(),
+        };
         self.inner.move_object(from, to, op_id, folder_known)?;
         drop(turn);
         let landed = self.cloud.book().landed.clone();
@@ -11942,6 +11973,143 @@ fn a_copy_from_a_backup_stays_whatever_the_cloud_has_at_its_place() {
             }
         }
     }
+}
+
+/// A synced file with the text of a licence, on a device whose transfers run on
+/// worker threads, and the gate that holds each write of it.
+fn device_with_a_licence() -> (Device, Arc<TickWaker>, OpenAtTheEnd) {
+    let files: &[(&str, &[u8])] = &[("gone.txt", b"one licence"), ("stays.txt", b"stays")];
+    let mut device = Device::synced(SyncMode::TwoWay, files);
+    device.cloud.book().lists_hashes = true;
+    device.start();
+    device.converge();
+    device.scan();
+    device.converge();
+    let waker = Arc::new(TickWaker::default());
+    let runtime = &mut device.running().runtime;
+    runtime.enable_transfer_workers(Some(waker.clone()));
+    let writes = OpenAtTheEnd(device.cloud.book().writes.clone());
+    (device, waker, writes)
+}
+
+fn assert_both_licences_stay(device: &mut Device, waker: &TickWaker) {
+    assert_these_stay(device, waker, &["one.txt", "stays.txt", "two.txt"]);
+}
+
+/// Both sides hold the files `names` and no other one, also after a scan.
+fn assert_these_stay(device: &mut Device, waker: &TickWaker, names: &[&str]) {
+    let comes_to_rest = |device: &mut Device| {
+        let mut quiet = 0;
+        tick_with_workers_until(device, waker, |device| {
+            let queue = device.runtime().state_db().queue_depth().expect("depth");
+            quiet = if queue == 0 { quiet + 1 } else { 0 };
+            quiet >= 10
+        });
+    };
+    comes_to_rest(device);
+    let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
+    let scan = [(root, PendingIntentKind::ReconcileSubtree, now)];
+    let state_db = device.running().runtime.state_db_mut();
+    state_db
+        .enqueue_intents_coalesced(&scan, crate::safeguards::IntentSource::Fresh)
+        .expect("queue a scan");
+    comes_to_rest(device);
+    assert_eq!(files_under(&device.watch_root), names, "on this device");
+    assert_eq!(files_under(&device.cloud.root), names, "in the cloud");
+    assert!(device.trash_is_empty());
+}
+
+/// A tool removes a file, and makes two with its content at the same moment, as
+/// for a licence in two packages. Each of the two has its own cloud object.
+#[test]
+fn two_new_files_with_the_content_of_one_that_left_both_stay() {
+    let (mut device, waker, writes) = device_with_a_licence();
+    writes.hold();
+    let before = writes.passes();
+    std::fs::remove_file(device.local("gone.txt")).expect("removal");
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(device.local(name), b"one licence").expect("file");
+    }
+    tick_with_workers_until(&mut device, &waker, |_| writes.passes() >= before + 2);
+    writes.release();
+    assert_both_licences_stay(&mut device, &waker);
+}
+
+/// The connection breaks at the move for `one.txt`, and a second file with that
+/// content asks for the object. The cloud makes the first move after all, before
+/// the second one or after it (`after_the_second`), and the retry finds
+/// `one.txt` there. One of the two files has no object then. It goes up again,
+/// and is no file that the cloud removed.
+fn two_moves_and_a_lost_answer(after_the_second: bool) {
+    let (mut device, waker, writes) = device_with_a_licence();
+    device.cloud.book().no_answer_for_moves_to = Some("one.txt".to_string());
+    writes.hold();
+    let moves = |device: &Device| device.runtime().staged_executor.moves_running();
+    std::fs::remove_file(device.local("gone.txt")).expect("removal");
+    std::fs::write(device.local("one.txt"), b"one licence").expect("file");
+    for _ in 0..2 {
+        device.tick(250);
+    }
+    std::fs::write(device.local("two.txt"), b"one licence").expect("file");
+    crate::test_wait::until("the second move", || {
+        // The first move breaks before the time of the second one comes.
+        let step = if moves(&device).is_empty() { 250 } else { 0 };
+        device.tick(step);
+        waker.wait_timeout(Duration::from_millis(100));
+        moves(&device) == ["two.txt"]
+    });
+    let is_at = match after_the_second {
+        true => {
+            writes.release();
+            crate::test_wait::until("the answer of the second move", || {
+                device.tick(0);
+                waker.wait_timeout(Duration::from_millis(100));
+                device.has_row("two.txt")
+            });
+            "two.txt"
+        }
+        false => "gone.txt",
+    };
+    device.cloud.rename_with_no_feed_entry(is_at, "one.txt");
+    let tag = device.cloud.book().tag_with_no_answer.clone();
+    let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
+    vapor_providers::tags::OpIdTagStore::new(Arc::new(native))
+        .write_op_id(&device.cloud.root.join("one.txt"), &tag.expect("a try"))
+        .expect("the tag of the first move");
+    device.cloud.book().no_answer_for_moves_to = None;
+    tick_with_workers_until(&mut device, &waker, |device| device.has_row("one.txt"));
+    writes.release();
+    assert_both_licences_stay(&mut device, &waker);
+}
+
+#[test]
+fn a_file_whose_object_another_move_took_goes_up_again() {
+    two_moves_and_a_lost_answer(false);
+}
+
+#[test]
+fn a_file_whose_object_a_late_move_took_goes_up_again() {
+    two_moves_and_a_lost_answer(true);
+}
+
+/// This device gives a file other capitals, and copies it. The move to the other
+/// capitals runs when the copy asks for a source.
+#[test]
+fn a_copy_does_not_take_the_object_of_a_file_that_gets_other_capitals() {
+    let (mut device, waker, writes) = device_with_a_licence();
+    if !crate::name_collision::folds_case_at(&device.watch_root) {
+        return;
+    }
+    writes.hold();
+    let before = writes.passes();
+    std::fs::rename(device.local("gone.txt"), device.local("Gone.txt")).expect("capitals");
+    tick_with_workers_until(&mut device, &waker, |_| writes.passes() > before);
+    std::fs::write(device.local("copy.txt"), b"one licence").expect("file");
+    tick_with_workers_until(&mut device, &waker, |_| writes.passes() >= before + 2);
+    let moves = device.runtime().staged_executor.moves_running();
+    assert!(!moves.contains(&"copy.txt".to_string()), "{moves:?}");
+    writes.release();
+    assert_these_stay(&mut device, &waker, &["Gone.txt", "copy.txt", "stays.txt"]);
 }
 
 /// What happens after the first files of a copy went up, while the others wait.
