@@ -1191,6 +1191,30 @@ struct DeviceFullWait {
     trash_gives_later: bool,
 }
 
+/// What the runtime knows of a cloud folder that this device cannot hold.
+#[derive(Default)]
+struct FolderClash {
+    /// The entry that has the name is on this device, or was.
+    was_here: bool,
+    told: ToldOfAClash,
+    /// Since when the entry is gone, and the queue has nothing for its name.
+    quiet_since: Option<SystemTime>,
+    /// The folder waits no more, although the index still has rows of the
+    /// entry.
+    waited_long_enough: bool,
+}
+
+/// What the timeline said of a clash so far.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum ToldOfAClash {
+    #[default]
+    Nothing,
+    /// The folder waits for the removal of the entry.
+    Waits,
+    /// The entry is here, and the user can rename one of the two.
+    Clashes,
+}
+
 pub struct DaemonRuntime {
     app: DaemonApp,
     sync_scope: SyncScope,
@@ -1200,6 +1224,9 @@ pub struct DaemonRuntime {
     /// The folders on another volume that the log already named, so a
     /// walk that meets one again says nothing.
     other_volume_dirs_reported: std::collections::BTreeSet<PathBuf>,
+    /// The cloud folders that this device cannot hold, each with the entry
+    /// that has its name in another spelling.
+    folder_clashes: std::collections::BTreeMap<(PathBuf, PathBuf), FolderClash>,
     /// The folders on another volume that the walk under way has met
     /// so far, over all of its slices, each with the side of its disk.
     other_volume_seen_by_walk: std::collections::BTreeMap<PathBuf, crate::volumes::DiskSide>,
@@ -2069,6 +2096,7 @@ impl DaemonRuntime {
             // Also while an earlier poll is out: the waits of folders
             // end by what this device does, and not only by the feed.
             self.settle_folder_waits(&mut report.remote_poll, now)?;
+            self.end_folder_clashes(now)?;
             for folder in std::mem::take(&mut report.remote_poll.walks_with_holder_pass) {
                 // Past the bound, a walk goes without its holder pass,
                 // which only pairs the name of the folder sooner.
@@ -2301,6 +2329,7 @@ impl DaemonRuntime {
                             .extend(walker.take_stale_temp_folders());
                         let whole_scope = walker.is_whole_scope();
                         let collisions = walker.take_name_collisions();
+                        let folder_clashes = walker.take_folder_clashes();
                         // A folder that was not read was not compared:
                         // it is walked again later, sooner than the
                         // daily whole-scope scan.
@@ -2429,6 +2458,9 @@ impl DaemonRuntime {
                         self.reconcile_unsyncable_names(&unsyncable, false, now)?;
                         if whole_scope {
                             self.unsyncable_seen_by_walk.extend(unsyncable);
+                        }
+                        for clash in folder_clashes {
+                            self.note_folder_clash(clash)?;
                         }
                         if let Some(timeline) = &self.timeline {
                             for (wanted, existing) in collisions {
@@ -3906,6 +3938,7 @@ impl DaemonRuntime {
                 .as_deref()
                 .map(|root| crate::volumes::VolumeBoundary::new(root).with_provider(provider)),
             other_volume_dirs_reported: std::collections::BTreeSet::new(),
+            folder_clashes: std::collections::BTreeMap::new(),
             other_volume_seen_by_walk: std::collections::BTreeMap::new(),
             other_volume_folders: None,
             cloud_dirs_set_aside: std::collections::BTreeSet::new(),
@@ -11334,6 +11367,126 @@ impl DaemonRuntime {
         self.staged_executor.try_start(&mut self.app, intent, now)
     }
 
+    /// Records a cloud folder that a walk found no place for, and the entry
+    /// that has its name. Each walk finds it again.
+    fn note_folder_clash(&mut self, clash: (PathBuf, PathBuf)) -> Result<(), DaemonRuntimeError> {
+        if self.folder_clashes.contains_key(&clash) {
+            return Ok(());
+        }
+        let (wanted, existing) = &clash;
+        let was_here = crate::name_collision::colliding_local_path(wanted).as_ref()
+            == Some(existing)
+            || self
+                .state_db
+                .sync_index_has_unhidden_rows_at_or_under(existing)?;
+        let state = FolderClash {
+            was_here,
+            ..FolderClash::default()
+        };
+        self.folder_clashes.insert(clash, state);
+        Ok(())
+    }
+
+    /// Asks for the walk of each cloud folder that this device can hold now:
+    /// the entry that had its name here got another one, or left. No change
+    /// of the cloud says so. While the index or the queue has something for
+    /// the old name, the cloud can hold that entry too, and the walk would
+    /// find the same clash. The row of a file that a rule hides says nothing:
+    /// it stays as long as the rule does. The folder that has the name can be
+    /// in the cloud only, and come down later or never: until it was here, the
+    /// clash asks for no walk. The disk is asked only for folders that clash,
+    /// and most devices have none.
+    ///
+    /// While the clash lasts, no file of the other folder comes down. It
+    /// could not land, or it would take the name from a removal that is not
+    /// over. The walk at the end of the clash finds the files again.
+    ///
+    /// Some rows stay with nothing on its way to remove them: the cloud
+    /// refused the removal, or it never said what became of a file. They hold
+    /// the other folder no longer than the longest wait of a spelling.
+    fn end_folder_clashes(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        let (mut over, mut walks) = (Vec::new(), Vec::new());
+        for (clash, state) in &mut self.folder_clashes {
+            let (wanted, existing) = clash;
+            let is_here =
+                crate::name_collision::colliding_local_path(wanted).as_ref() == Some(existing);
+            state.was_here |= is_here;
+            state.waited_long_enough &= !is_here;
+            if !state.was_here {
+                continue;
+            }
+            let is_quiet = !is_here
+                && self
+                    .state_db
+                    .intents_in_the_way_at_or_under(existing, &[])?
+                    == 0;
+            if is_quiet
+                && !self
+                    .state_db
+                    .sync_index_has_unhidden_rows_at_or_under(existing)?
+            {
+                if !state.waited_long_enough {
+                    walks.push(wanted.clone());
+                }
+                over.push(clash.clone());
+                continue;
+            }
+            if state.waited_long_enough {
+                continue;
+            }
+            self.state_db
+                .discard_queued_of_kind_under(wanted, PendingIntentKind::Download)?;
+            let (news, message) = match is_here {
+                true => (
+                    ToldOfAClash::Clashes,
+                    name_collision_message(wanted, existing),
+                ),
+                false => (
+                    ToldOfAClash::Waits,
+                    format!(
+                        "{} exists in the cloud and comes down when the removal of {} is over; \
+                         this filesystem takes the two names for one",
+                        wanted.display(),
+                        existing.display()
+                    ),
+                ),
+            };
+            if state.told < news {
+                state.told = news;
+                if let Some(timeline) = &self.timeline {
+                    timeline.push(
+                        constants::timeline::KIND_COLLISION,
+                        self.profile_id.clone(),
+                        message,
+                        now,
+                    );
+                }
+            }
+            if !is_quiet {
+                state.quiet_since = None;
+                continue;
+            }
+            let since = *state.quiet_since.get_or_insert(now);
+            let longest = crate::reconcile_walk::SPELLING_WAIT_LONGEST;
+            if now.duration_since(since).unwrap_or(longest) >= longest {
+                state.waited_long_enough = true;
+                walks.push(wanted.clone());
+            }
+        }
+        for clash in over {
+            self.folder_clashes.remove(&clash);
+        }
+        let walks: Vec<_> = walks
+            .into_iter()
+            .map(|folder| (folder, PendingIntentKind::ReconcileSubtree, now))
+            .collect();
+        if !walks.is_empty() {
+            self.state_db
+                .enqueue_intents_coalesced(&walks, crate::safeguards::IntentSource::Fresh)?;
+        }
+        Ok(())
+    }
+
     /// Looks at the folders that are not at their path in the cloud: a
     /// rename that waited for work is made when that work ended, and a
     /// wait that is over ends.
@@ -11487,6 +11640,12 @@ impl DaemonRuntime {
                 self.path_filter.clone(),
             )
             .with_merge_without_deletions(merge)
+            .with_folders_that_waited(
+                (self.folder_clashes.iter())
+                    .filter(|(_, state)| state.waited_long_enough)
+                    .map(|((wanted, _), _)| wanted.clone())
+                    .collect(),
+            )
             .with_device_id(&self.device_id)
             .with_tags(self.tags.clone());
             if let Some(volumes) = &self.volumes {
@@ -11507,7 +11666,12 @@ impl DaemonRuntime {
             // of the folder, when the cloud refused it as taken.
             let mut names_taken = crate::unsyncable::taken_names(&self.state_db)?;
             names_taken.extend(self.names_taken.clone());
-            if starts_above
+            // The disk finds a folder at a path that has another spelling
+            // here, and it can be the folder of another cloud folder. The
+            // folder above says which: a rename, or two that clash.
+            if let Some(folder) = crate::remote_sync::first_respelled_folder(&running_root) {
+                walker = walker.with_holder_pass_for(&folder);
+            } else if starts_above
                 || names_taken.contains_key(&running_root)
                 || self.walks_with_holder_pass.contains(&running_root)
             {

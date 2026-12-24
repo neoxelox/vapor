@@ -611,6 +611,37 @@ proptest! {
         }
     }
 
+    /// The disk holds one file, and it is asked for by any spelling of its
+    /// name and of the folders above it. When the disk finds the file, the
+    /// answer names the stored path, and is "exact" for the stored spelling
+    /// alone. When it finds none, nothing is there.
+    #[test]
+    fn a_path_is_exact_only_as_the_disk_spells_it(
+        names in prop::collection::vec(prop::sample::select(NAMES.to_vec()), 1..4),
+        picks in prop::collection::vec(any::<(prop::sample::Index, prop::sample::Index)>(), 4),
+    ) {
+        use vapor_shared::paths::{StoredSpelling, stored_spelling};
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
+        let (mut stored, mut asked) = (root.clone(), root.clone());
+        for (name, (one, other)) in names.iter().zip(&picks) {
+            let spellings = spellings_of(name);
+            stored.push(one.get(&spellings));
+            asked.push(other.get(&spellings));
+        }
+        std::fs::create_dir_all(stored.parent().expect("folder")).expect("folders");
+        std::fs::write(&stored, b"x").expect("file");
+        let expected = match std::fs::symlink_metadata(&asked) {
+            Err(_) => StoredSpelling::Absent,
+            Ok(_) if asked == stored => StoredSpelling::Exact,
+            Ok(_) => StoredSpelling::Other(stored.clone()),
+        };
+        prop_assert_eq!(
+            stored_spelling(&asked), expected,
+            "{:?} on a disk that holds {:?}", asked, stored
+        );
+    }
+
     /// The rules can hide one spelling of a name and show another, which
     /// the volume takes for the same name. A file of the cloud under the
     /// shown one would land in the hidden entry, so the filter must ask for

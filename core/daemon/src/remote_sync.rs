@@ -1068,18 +1068,24 @@ impl RemotePoller {
                     }
                     if sync_mode != SyncMode::PushOnly
                         && change.kind == RemoteChangeKind::CreatedOrModified
-                        && let Some(folder) = respelled_folder_above(&local_target)
+                        && let Some(folder) = local_target.parent().and_then(first_respelled_folder)
                     {
                         // The cloud names a folder on the way to this
                         // file by another spelling than this device
                         // stores: the folder was renamed in the cloud,
-                        // by capitals only. A download through the new
-                        // spelling would write into the old folder and
-                        // leave its name as it is. The walk of the
-                        // folder above it renames the local folder to
-                        // the cloud's spelling, and the index rows with
-                        // it.
-                        batch.push((folder, PendingIntentKind::ReconcileSubtree, event_time));
+                        // by capitals only, or the cloud holds both. A
+                        // download through the new spelling would write
+                        // into the old folder and leave its name as it
+                        // is. The walk of the folder starts in the one
+                        // above it, where it compares this one name. It
+                        // renames the local folder to the cloud's
+                        // spelling, and the index rows with it, or finds
+                        // two folders that this device cannot hold.
+                        moved_folders.push(MovedFolder {
+                            folder,
+                            event_time,
+                            id: None,
+                        });
                         continue;
                     }
                     if change.kind == RemoteChangeKind::CreatedOrModified
@@ -1788,7 +1794,7 @@ fn finish_move(
                     "A move of a folder in the cloud is left to the walk of the folder that holds it",
                     &fields,
                 );
-                if only_the_capitals_changed(from_local, to_local) {
+                if only_the_spelling_changed(from_local, to_local) {
                     report
                         .spellings_left_to_a_walk
                         .push((to_local.to_path_buf(), landed));
@@ -1999,8 +2005,8 @@ fn folder_of_other_spelling(target: &Path) -> Option<PathBuf> {
         if wanted != found {
             match (wanted.as_os_str().to_str(), found.as_os_str().to_str()) {
                 (Some(wanted), Some(found))
-                    if crate::name_collision::fold(wanted)
-                        == crate::name_collision::fold(found) =>
+                    if crate::name_collision::widest_fold(wanted)
+                        == crate::name_collision::widest_fold(found) =>
                 {
                     folder = Some(parent.to_path_buf());
                 }
@@ -2012,11 +2018,17 @@ fn folder_of_other_spelling(target: &Path) -> Option<PathBuf> {
     folder
 }
 
-/// The folder to walk when a folder on the way to `target` is stored
-/// under another spelling than `target` gives it. `None` when every
-/// folder is spelled alike, also when only the file's own name differs.
-fn respelled_folder_above(target: &Path) -> Option<PathBuf> {
-    folder_of_other_spelling(target).filter(|folder| Some(folder.as_path()) != target.parent())
+/// The first folder on the way to `path`, `path` included, that this device
+/// stores under another spelling, as `path` spells it. The end of the path
+/// can be missing here: the last folder that is here says how this device
+/// spells the way.
+pub(crate) fn first_respelled_folder(path: &Path) -> Option<PathBuf> {
+    let here = path
+        .ancestors()
+        .find(|folder| std::fs::symlink_metadata(folder).is_ok())?;
+    let folder = folder_of_other_spelling(here)?;
+    let name = here.strip_prefix(&folder).ok()?.iter().next()?;
+    Some(folder.join(name))
 }
 
 /// Durable second-line echo correlator that outlives the live-cache TTL.
@@ -2065,17 +2077,17 @@ fn is_durable_self_write_echo(
     }
 }
 
-/// Whether `to` is `from` with other capitals in its name, on a volume
+/// Whether `to` can be `from` in another spelling of its name, on a volume
 /// that folds names: one folder there, whose rename to the cloud's
 /// spelling can wait for the work under it.
-fn only_the_capitals_changed(from: &Path, to: &Path) -> bool {
+fn only_the_spelling_changed(from: &Path, to: &Path) -> bool {
     let (Some(old), Some(new)) = (from.file_name(), to.file_name()) else {
         return false;
     };
     old != new
         && from.parent() == to.parent()
-        && crate::name_collision::fold(&old.to_string_lossy())
-            == crate::name_collision::fold(&new.to_string_lossy())
+        && crate::name_collision::widest_fold(&old.to_string_lossy())
+            == crate::name_collision::widest_fold(&new.to_string_lossy())
         && from
             .parent()
             .is_some_and(crate::name_collision::folds_case_at)
@@ -2091,6 +2103,38 @@ mod tests {
     use vapor_platform::fs_watch::WatchEventKind;
     use vapor_providers::FilesystemProvider;
     use vapor_providers::filesystem::ManualFeedHandle;
+
+    /// A path in a folder that this device stores under another spelling
+    /// names that folder, also when the end of the path is new here.
+    #[test]
+    fn a_respelled_folder_is_found_whatever_the_volume_folds() {
+        for (here, there) in [
+            ("Photos", "photos"),
+            ("Straße", "Strasse"),
+            ("οδος", "ΟΔΟΣ"),
+        ] {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
+            std::fs::create_dir_all(root.join(here).join("sub")).expect("folder");
+            std::fs::write(root.join(here).join("sub/a.txt"), b"x").expect("file");
+            if !root.join(there).exists() {
+                // Two spellings are two folders on this volume.
+                continue;
+            }
+            for folder in ["", "sub", "new", "sub/new/new"] {
+                assert_eq!(
+                    first_respelled_folder(&root.join(there).join(folder)),
+                    Some(root.join(there)),
+                    "{there}/{folder}"
+                );
+                assert_eq!(
+                    first_respelled_folder(&root.join(here).join(folder)),
+                    None,
+                    "{here}/{folder}"
+                );
+            }
+        }
+    }
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -2420,6 +2464,69 @@ mod tests {
                 PendingIntentKind::Delete
             )]
         );
+    }
+
+    /// `Masse` and `Maße` come in one page. On a disk that keeps the names
+    /// apart they are two folders, and each gets its walk.
+    #[test]
+    fn two_folders_that_only_some_volumes_join_get_two_walks() {
+        let fixture = Fixture::new();
+        let folders = ["Masse", "Maße"].map(|name| fixture.local_root.join(name));
+        let moved = folders.clone().map(|folder| MovedFolder {
+            folder,
+            event_time: ts(0),
+            id: None,
+        });
+        let walks = folders_to_walk(
+            &fixture.state_db,
+            None,
+            &fixture.local_root,
+            moved.into(),
+            (ts(0), 1),
+        )
+        .expect("the walks");
+        let walked: Vec<_> = walks.into_iter().map(|(folder, ..)| folder).collect();
+        assert_eq!(walked, folders);
+    }
+
+    /// The cloud names a new file in a folder that this device stores under
+    /// another spelling. No download is queued. One walk is, for any number
+    /// of such files, and it starts with the look at that one name in the
+    /// folder above: a walk of the folder above would list everything in it.
+    #[test]
+    fn new_files_in_a_respelled_folder_ask_for_one_walk_that_compares_its_name() {
+        for (here, there) in [("Photos", "photos"), ("Strasse", "Straße")] {
+            let mut fixture = Fixture::new();
+            std::fs::create_dir(fixture.local_root.join(here)).expect("folder here");
+            if !fixture.local_root.join(there).exists() {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            fixture.poll(ts(0)); // baseline
+            std::fs::create_dir(fixture.cloud_root.join(there)).expect("folder there");
+            for file in ["one.txt", "two.txt"] {
+                let path = fixture.cloud_root.join(there).join(file);
+                std::fs::write(&path, file).expect("cloud file");
+                fixture.feed.emit(path, WatchEventKind::Modified, ts(100));
+            }
+
+            let report = fixture.poll(ts(110));
+
+            let folder = fixture.local_root.join(there);
+            let queued: Vec<_> = fixture
+                .state_db
+                .list_queue_intents(8)
+                .expect("queue")
+                .into_iter()
+                .map(|intent| (intent.path, intent.kind))
+                .collect();
+            assert_eq!(
+                queued,
+                [(folder.clone(), PendingIntentKind::ReconcileSubtree)],
+                "{there}"
+            );
+            assert_eq!(report.walks_with_holder_pass, [folder], "{there}");
+        }
     }
 
     #[test]

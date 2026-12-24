@@ -6867,6 +6867,40 @@ mod tests {
         );
     }
 
+    /// The same for an object in a folder that the cloud folder stores under
+    /// another spelling, also one that no step to lower case joins. A
+    /// removal of `Strasse/a.txt` must not take `Straße/a.txt`.
+    #[test]
+    fn an_object_in_another_spelling_of_its_folder_is_another_object() {
+        for (stored, asked) in [
+            ("Photos", "photos"),
+            ("Straße", "Strasse"),
+            ("οδος", "ΟΔΟΣ"),
+        ] {
+            let dir = tempfile::TempDir::new().expect("dir");
+            let provider = provider_at(dir.path());
+            let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+            fs::create_dir(root.join(stored)).expect("folder");
+            fs::write(root.join(stored).join("a.txt"), b"payload").expect("seed");
+            if !root.join(asked).exists() {
+                // This volume keeps the two names apart by itself.
+                continue;
+            }
+            let other = RemotePath::new(format!("{asked}/a.txt")).expect("path");
+
+            assert_eq!(provider.stat(&other).expect("stat"), None, "{asked}");
+            assert_eq!(
+                provider
+                    .delete(&other, "op", None)
+                    .expect_err("delete")
+                    .kind,
+                vapor_shared::ProviderErrorKind::NotFound,
+                "{asked}"
+            );
+            assert!(root.join(stored).join("a.txt").exists(), "{stored} stays");
+        }
+    }
+
     #[test]
     fn an_entry_that_goes_while_its_path_is_resolved_is_looked_for_again() {
         let dir = tempfile::TempDir::new().expect("dir");

@@ -262,6 +262,19 @@ pub fn scenarios() -> Vec<Scenario> {
             run: cloud_case_rename,
         },
         Scenario {
+            id: "S278",
+            name: "folder-renamed-to-a-name-that-only-the-disk-joins",
+            proves: "a synced folder that gets the name `Straße` in the place of `Strasse`, which the disk takes for one name, is one rename of the folder and no copy: renamed on this device, the cloud folder is the same one under the new name (same inode), and back to `Strasse` in the cloud, the folder on this device is the same one too; the files are as they were on both sides, with no conflict copy, no question, and nothing in a trash",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::Unix,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: folder_renamed_to_a_name_that_only_the_disk_joins,
+        },
+        Scenario {
             id: "S145",
             name: "folder-case-rename-during-an-upload",
             proves: "a synced folder that gets a name in other capitals on this device while a large file in it uploads ends with one copy of every file under the new name on both sides: the cloud folder is the same one moved, with no conflict copy, no warning, no deletion, and nothing in a trash",
@@ -1112,6 +1125,63 @@ fn ensure_nothing_but_a_rename(ctx: &Ctx) -> Result<(), Failure> {
         decisions["decisions"].as_array().is_some_and(Vec::is_empty),
         "a rename must not ask a question: {decisions}"
     );
+    Ok(())
+}
+
+fn folder_renamed_to_a_name_that_only_the_disk_joins(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    let files = [
+        ("a.txt", "the first page\n"),
+        ("sub/b.txt", "the second page\n"),
+    ];
+    for (name, text) in files {
+        write_file(&home.local.join("Strasse").join(name), text)?;
+    }
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    for (name, _) in files {
+        ctx.wait_exists(&home.cloud.join("Strasse").join(name), CONVERGE_TIMEOUT)?;
+    }
+    settle_past_the_longest_debounce(ctx)?;
+    let here = inode_of(&home.local.join("Strasse"))?;
+    let there = inode_of(&home.cloud.join("Strasse"))?;
+
+    // This device renames the folder, then another device renames it back.
+    for (renames, follows, inode, from, to) in [
+        (&home.local, &home.cloud, there, "Strasse", "Straße"),
+        (&home.cloud, &home.local, here, "Straße", "Strasse"),
+    ] {
+        fs::rename(renames.join(from), renames.join(to))?;
+        ensure!(
+            renames.join(from).exists(),
+            "this disk must take {from} and {to} for one name"
+        );
+        ctx.wait_until(
+            Duration::from_secs(60),
+            &format!("the other side has the name {to}"),
+            || stored_names(follows) == [to],
+        )?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+        for root in [&home.local, &home.cloud] {
+            ensure!(
+                stored_names(root) == [to] && stored_names(&root.join(to)) == ["a.txt", "sub"],
+                "one folder with the name {to} on both sides: {:?}",
+                stored_names(root)
+            );
+            for (name, text) in files {
+                ensure!(
+                    read_string(&root.join(to).join(name))? == text,
+                    "{name} must stay as it was"
+                );
+            }
+        }
+        ensure!(
+            inode_of(&follows.join(to))? == inode,
+            "the folder must be the same one under its new name, and no copy"
+        );
+        ensure_nothing_but_a_rename(ctx)?;
+    }
     Ok(())
 }
 

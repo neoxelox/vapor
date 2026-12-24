@@ -367,6 +367,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_takes_the_name_of_a_synced_file(ctx)),
         },
+        Scenario {
+            id: "S281",
+            name: "drive-two-folders-that-are-one-name-here",
+            proves: "with Google Drive, two cloud folders that this device can hold only as one (Strasse and Straße, Photos and photos) are not mixed: the files of one of the two come down, the other one stays in the cloud with its files, also a file with the same name and other content, and a file that another device adds to it moves nowhere; the timeline says so one time for the folder, and the folder comes down when it or the one here gets another name",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(two_folders_that_are_one_name_here(ctx)),
+        },
     ]
 }
 
@@ -887,6 +895,123 @@ fn ensure_one_rename_on_this_device(home: &Home) -> Result<(), Failure> {
     ensure!(
         renames == 1,
         "the daemon log records {renames} renames on this device, and the cloud made one"
+    );
+    Ok(())
+}
+
+/// Google Drive tells the two names of each pair apart, and the disk of
+/// this device can take them for one. Where it does not, both come down.
+fn two_folders_that_are_one_name_here(ctx: &mut Ctx) -> Result<(), Failure> {
+    const PAIRS: [[&str; 2]; 2] = [["Strasse", "Straße"], ["Photos", "photos"]];
+    let body = |folder: &str, file: &str| document(&format!("{file} of {folder}"));
+    let (home, cloud, daemon) = signed_in_device(ctx)?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ctx.stop_daemon(daemon)?;
+    let mut in_the_cloud = BTreeMap::new();
+    for pair in PAIRS {
+        for (folder, own) in pair.into_iter().zip(["one.txt", "other.txt"]) {
+            for file in ["same.txt", own] {
+                cloud.write(&format!("{folder}/{file}"), &body(folder, file))?;
+                in_the_cloud.insert(format!("{folder}/{file}"), body(folder, file));
+            }
+        }
+    }
+    start(ctx, &home)?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "a folder of each pair on this device",
+        || {
+            PAIRS
+                .iter()
+                .all(|pair| home.local.join(pair[0]).join("same.txt").exists())
+        },
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    // The folder of each pair that is not here, when the disk joins them.
+    let names = names_in(&home.local)?;
+    let missing: Vec<&str> = PAIRS
+        .concat()
+        .into_iter()
+        .filter(|folder| !names.iter().any(|name| name == folder))
+        .collect();
+    let joins = |pair: &[&str; 2]| pair.iter().any(|folder| missing.contains(folder));
+    ctx.note(format!("not on this device: {missing:?}"));
+
+    // Another device adds a file to each folder that is not here, and one
+    // to a folder of its own that says when the feed was read.
+    for folder in &missing {
+        cloud.write(&format!("{folder}/later.txt"), &body(folder, "later.txt"))?;
+        in_the_cloud.insert(format!("{folder}/later.txt"), body(folder, "later.txt"));
+    }
+    cloud.write("after/read.txt", &document("read"))?;
+    in_the_cloud.insert("after/read.txt".to_string(), document("read"));
+    ctx.wait_until(FROM_THE_CLOUD, "the file that came last", || {
+        file_holds(&home.local.join("after/read.txt"), &document("read"))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    let listing = cloud.listing()?;
+    ensure!(
+        listing.files.keys().eq(in_the_cloud.keys()),
+        "a file changed its place in the cloud: {:?}",
+        listing.files.keys()
+    );
+    for (path, expected) in &in_the_cloud {
+        ensure!(
+            cloud.read(path)?.as_ref() == Some(expected),
+            "{path} has another content in the cloud"
+        );
+        let folder = path.split('/').next().unwrap_or_default();
+        if !missing.contains(&folder) {
+            ensure!(
+                file_holds(&home.local.join(path), expected),
+                "{path} did not come down as the cloud holds it"
+            );
+        }
+    }
+    let here: usize = names
+        .iter()
+        .map(|name| names_in(&home.local.join(name)).map(|files| files.len()))
+        .sum::<Result<usize, Failure>>()?;
+    ensure!(
+        here == 2 * names.len(),
+        "a folder of this device holds a file of another one: {here} files in {names:?}"
+    );
+    let told = timeline_of(&ctx.cli_for(&home), constants::timeline::KIND_COLLISION)?;
+    let expected = PAIRS.iter().filter(|pair| joins(pair)).count();
+    ensure!(
+        told.len() == expected && missing.len() == expected,
+        "the timeline does not name each folder one time: {told:?}"
+    );
+
+    // One folder that is not here gets another name, and so does the one
+    // here that has the name of the other. This device can hold both then.
+    let mut comes_down = Vec::new();
+    for (index, folder) in missing.iter().enumerate() {
+        let name = format!("other-{index}");
+        if index == 0 {
+            cloud.rename(folder, &name)?;
+            comes_down.push((*folder, name));
+        } else {
+            let twin = names.iter().find(|name| name.eq_ignore_ascii_case(folder));
+            let twin = twin.ok_or_else(|| Failure::new("no folder here has the name"))?;
+            fs::rename(home.local.join(twin), home.local.join(&name))?;
+            comes_down.push((*folder, folder.to_string()));
+        }
+    }
+    ctx.wait_until(FROM_THE_CLOUD, "each folder that was not here", || {
+        comes_down.iter().all(|(folder, name)| {
+            ["same.txt", "later.txt"].iter().all(|file| {
+                let path = home.local.join(name).join(file);
+                file_holds(&path, &body(folder, file))
+            })
+        })
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a clash of two folders left something in the trash of this device"
     );
     Ok(())
 }

@@ -144,7 +144,9 @@ pub fn stored_spelling(path: &Path) -> StoredSpelling {
     // difference in its own name is spelling: no table of what a volume
     // folds has to agree with the volume. A parent that differs in more
     // than spelling is a symlink the canonical form resolved (`/tmp`),
-    // and says nothing about the entry.
+    // and says nothing about the entry. The widest key joins the two
+    // spellings of a parent: with a narrow one, `Strasse/a.txt` would be
+    // exact while the volume stores `Straße/a.txt`.
     let mut differs = false;
     let pairs = path.components().rev().zip(stored.components().rev());
     for (compared, (wanted, found)) in pairs.enumerate() {
@@ -160,7 +162,9 @@ pub fn stored_spelling(path: &Path) -> StoredSpelling {
             continue;
         }
         match (wanted.as_os_str().to_str(), found.as_os_str().to_str()) {
-            (Some(wanted), Some(found)) if fold_name(wanted) == fold_name(found) => differs = true,
+            (Some(wanted), Some(found)) if fold_name_fully(wanted) == fold_name_fully(found) => {
+                differs = true;
+            }
             _ => break,
         }
     }
@@ -533,6 +537,36 @@ mod tests {
             ("PIPE", StoredSpelling::Exact),
         ] {
             assert_eq!(stored_spelling(&base.join(name)), spelled, "{name}");
+        }
+    }
+
+    /// The name of a folder above the entry is compared by each spelling
+    /// that a volume can take for it, also where no step to lower case
+    /// joins the two.
+    #[test]
+    fn a_folder_above_is_another_spelling_whatever_the_volume_folds() {
+        for (stored, asked) in [
+            ("Photos", "photos"),
+            ("Straße", "Strasse"),
+            ("οδος", "ΟΔΟΣ"),
+            ("ﬁnance", "finance"),
+            ("Cafe\u{301}", "CAF\u{c9}"),
+        ] {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let base = canonicalize(temp.path()).expect("canonicalize");
+            let file = base.join(stored).join("sub/a.txt");
+            fs::create_dir_all(base.join(stored).join("sub")).expect("folders");
+            fs::write(&file, b"x").expect("file");
+            if !base.join(asked).exists() {
+                // This volume keeps the two names apart.
+                continue;
+            }
+            assert_eq!(stored_spelling(&file), StoredSpelling::Exact, "{stored}");
+            assert_eq!(
+                stored_spelling(&base.join(asked).join("sub/a.txt")),
+                StoredSpelling::Other(file),
+                "{asked}"
+            );
         }
     }
 
