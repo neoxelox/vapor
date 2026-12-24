@@ -277,6 +277,32 @@ impl CloudSide {
         )
     }
 
+    /// Asks the cloud for a move that it has to refuse. Gives the kind of its
+    /// answer and what the provider says about it, or `None` when the cloud
+    /// made the move.
+    pub fn refusal_of_a_move(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<(ProviderErrorKind, String)>, Failure> {
+        let (source, target) = (Self::path(from)?, Self::path(to)?);
+        self.patiently(&format!("ask for a move of {from} to {to}"), |_| match self
+            .provider
+            .move_object(&source, &target, &self.op_id(), None)
+        {
+            Ok(()) => Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
+                ) =>
+            {
+                Err(error)
+            }
+            Err(error) => Ok(Some((error.kind, error.message))),
+        })
+    }
+
     /// Has the provider take the folder at `cloud_root` as its root
     /// again, after the folder that it worked in went to the trash and
     /// another one took its path. Makes the folder when none is there.

@@ -593,17 +593,6 @@ impl World {
             .into_iter()
             .map(|intent| (intent.kind, intent.path, intent.last_error))
             .collect();
-        // Known until it is repaired, and nothing else is: both sides move
-        // folders so that the place that the user gave one is inside the other
-        // one, and Vapor tries the move in the cloud for ever. This exception
-        // goes with the repair.
-        let is_the_known_one = |reason: &Option<String>| {
-            let reason = reason.as_deref().unwrap_or_default();
-            reason.contains("the new path is inside the old one")
-        };
-        if !left.is_empty() && left.iter().all(|(_, _, reason)| is_the_known_one(reason)) {
-            return Ok(());
-        }
         Err(format!("the device does not come to rest: {left:?}"))
     }
 
@@ -646,11 +635,20 @@ fn run(steps: &[Step], pass_ms: u64) -> Result<(), String> {
     world.check("after the last rule went")
 }
 
-/// Orders that lost a file, as the test below found them.
+/// Orders that lost a file, or that never ended, as the test below found them.
 #[test]
 fn the_orders_that_lost_a_file_lose_none() {
     use Step::*;
-    let orders: [(&str, &[Step]); 5] = [
+    let orders: [(&str, &[Step]); 6] = [
+        (
+            "two folders whose moves in the cloud wait for each other",
+            &[
+                CloudMovesFolder(0),
+                Ticks(3, 1),
+                CloudMovesFolder(7),
+                MoveFolder(2),
+            ],
+        ),
         (
             "a new name that a rule hides while the marks of other rules are made",
             &[

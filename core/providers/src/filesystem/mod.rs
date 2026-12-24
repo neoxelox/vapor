@@ -1894,6 +1894,13 @@ impl FilesystemProvider {
                 "move source {from} does not exist"
             )));
         }
+        // No later try can put a folder into itself. An error that can pass
+        // would have the daemon ask again and again.
+        if resolved_to != resolved_from && resolved_to.starts_with(&resolved_from) {
+            return Err(ProviderError::permanent(format!(
+                "cannot move {from} to {to}: the new place is inside the folder"
+            )));
+        }
         // On a volume that folds names, a destination that is another
         // spelling of the source's own name resolves to the source:
         // that is the rename asked for, not an occupied name.
@@ -8115,6 +8122,27 @@ mod tests {
             .expect("root listing");
         assert!(listing.entries.is_empty());
         assert_eq!(left_out, LeftOut::default());
+    }
+
+    /// The engine tries again after an error that can pass, and no later try can
+    /// put a folder into itself. Google Drive refuses it for good too.
+    #[test]
+    fn a_move_of_a_folder_into_itself_is_refused_for_good() {
+        let (_dir, cloud, provider, _mounts) = provider_with_mounts();
+        fs::create_dir_all(cloud.join("in/pics")).expect("folders");
+        fs::write(cloud.join("in/pics/a.txt"), b"a").expect("file");
+        for to in ["in/in", "in/pics/in"] {
+            let refusal = provider
+                .move_object(&remote("in"), &remote(to), "op-move", None)
+                .expect_err("the move is refused");
+            assert_eq!(
+                refusal.kind,
+                vapor_shared::ProviderErrorKind::Permanent,
+                "{to}: {refusal}"
+            );
+            assert!(!cloud.join(to).exists(), "{to}");
+        }
+        assert!(cloud.join("in/pics/a.txt").is_file());
     }
 
     #[test]
