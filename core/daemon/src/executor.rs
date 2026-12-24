@@ -2387,11 +2387,17 @@ impl StagedExecutor {
                 Ok(None)
             }
             PlanOutcome::FileAgainstFolder(met) => {
+                if intent.kind == PendingIntentKind::Delete {
+                    the_removal_is_over(state_db, env, &intent.path);
+                }
                 report.files_against_folders.push(met);
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
             PlanOutcome::LinkInTheWay(met) => {
+                if intent.kind == PendingIntentKind::Delete {
+                    the_removal_is_over(state_db, env, &intent.path);
+                }
                 report.links_in_the_way.push(met);
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
@@ -8632,12 +8638,6 @@ fn continue_plan_directory_delete(
                 .and_then(|seen| seen.id.as_deref());
             the_user_removed_the_folder_with(state_db, &plan.local_path, id, now);
         }
-        if state_db
-            .deletions_queued_at(&plan.local_path)
-            .is_ok_and(|queued| queued.len() <= 1)
-        {
-            env.kept_folders.is_over(&plan.local_path);
-        }
         // The index vouches for each file, and what is left are folders that
         // this removal cannot take out of the cloud. The file here cannot
         // take the name before the user says which side stays.
@@ -8648,6 +8648,7 @@ fn continue_plan_directory_delete(
                 kept_by_a_deletion: true,
             });
         }
+        the_removal_is_over(state_db, env, &plan.local_path);
         crate::logging::info(
             "Keeping a remote directory: what is left in it is hidden, exists locally, or comes down",
             &[
@@ -12201,6 +12202,15 @@ fn the_user_removed_the_folder_with(
             "Could not record the id of a cloud folder that stays",
             &[("error", error.to_string())],
         );
+    }
+}
+
+/// The removal of the cloud folder `local_path` ended, and the folder stays.
+/// What is known of a removal that Vapor queued again ends here, where its
+/// intent completes. The next one that waits already keeps it.
+fn the_removal_is_over(state_db: &DurableStateDb, env: &mut ExecutionEnv<'_>, local_path: &Path) {
+    if matches!(state_db.waiting_deletion_queued_at(local_path), Ok(None)) {
+        env.kept_folders.is_over(local_path);
     }
 }
 

@@ -7576,11 +7576,8 @@ fn an_answer_that_keeps_the_file_here_takes_the_whole_folder() {
     device.converge();
     let about_top = assert_asks_what_top_is(&device, "a new folder");
     let top = device.local("Top");
-    let mark = device
-        .runtime()
-        .kept_folders
-        .removed_again(&top, SystemTime::UNIX_EPOCH);
-    assert!(mark.is_none(), "the mark ends with its removal: {mark:?}");
+    let is_over = !device.runtime().kept_folders.has_a_mark(&top);
+    assert!(is_over, "the mark ends with its removal");
 
     device.now_ms -= 60_000;
     answer(
@@ -7627,6 +7624,54 @@ fn an_answer_that_joins_a_removal_that_vapor_queued_again_takes_the_whole_folder
     );
     device.converge();
     assert_the_file_took_the_place_of_top(&device, "the file here stays");
+}
+
+/// The removal of `Top` by the user is in work when the user answers about
+/// `Top/f0`. Vapor queues a second removal of `Top` then, which waits while
+/// Vapor is suspended. A folder that another device makes in that time is
+/// none that the user removed: it stays, and Vapor asks what `Top` is.
+#[cfg(unix)]
+#[test]
+fn a_removal_queued_next_to_one_in_work_leaves_a_new_folder_of_another_device() {
+    let (mut device, _) =
+        a_folder_replaced_by_a_file_while_these_hold_a_file_that_does_not_sync(&["Top/f0"]);
+    let (top, now) = (device.local("Top"), timestamp_ms(device.now_ms));
+    let state_db = device.running().runtime.state_db_mut();
+    state_db
+        .enqueue_intent(&top, PendingIntentKind::Delete, now)
+        .expect("the removal by the user");
+    let in_work = state_db.lease_next_ready(now).expect("lease");
+    let in_work = in_work.expect("the one intent in the queue").id;
+    let question = asked_about(&device, "Top/f0").id;
+    answer(&mut device, question, "remove");
+    for _ in 0..20 {
+        device.tick(100);
+        if open_questions(&device).is_empty() && !odd_in(&device, "Top/f0").exists() {
+            break;
+        }
+    }
+
+    device.host.thermal_pressure = crate::throttle::ThermalPressure::Critical;
+    device.tick(100);
+    let state_db = device.running().runtime.state_db_mut();
+    assert!(
+        state_db
+            .complete_leased(in_work)
+            .expect("the first one ends")
+    );
+    let queued = state_db.queued_kinds_at(&top).expect("queue");
+    assert_eq!(queued, [PendingIntentKind::Delete], "the second one waits");
+    std::fs::create_dir(device.cloud.root.join("Top/New")).expect("cloud folder");
+    for _ in 0..5 {
+        device.tick(6_000);
+    }
+    assert!(device.cloud.root.join("Top/New").is_dir(), "suspended");
+
+    device.host = ThrottleInputs::default();
+    device.converge();
+    assert!(device.cloud.root.join("Top/New").is_dir());
+    assert!(!device.cloud.root.join("Top/f0").exists());
+    assert_asks_what_top_is(&device, "a new folder");
 }
 
 /// The index holds the id of a folder that was there before: another device

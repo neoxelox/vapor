@@ -891,23 +891,28 @@ impl DurableStateDb {
             ])?)
     }
 
-    /// When each deletion of `path` that is in the queue, or in work, was
-    /// queued, the oldest first.
-    pub fn deletions_queued_at(&self, path: &Path) -> Result<Vec<SystemTime>, StateDbError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT enqueued_at_ms FROM queue_intents
-             WHERE path_text = ?1 AND kind = ?2 AND state IN (?3, ?4) ORDER BY enqueued_at_ms",
-        )?;
-        let rows = statement.query_map(
-            params![
-                path_to_text(path)?,
-                intent_kind_label(PendingIntentKind::Delete),
-                STATE_PENDING,
-                STATE_LEASED
-            ],
-            |row| row.get::<_, i64>(0),
-        )?;
-        rows.map(|at| millis_to_system_time(at?)).collect()
+    /// When the deletion of `path` that waits in the queue was queued. One in
+    /// work does not wait: the next deletion does not join it.
+    pub fn waiting_deletion_queued_at(
+        &self,
+        path: &Path,
+    ) -> Result<Option<SystemTime>, StateDbError> {
+        self.connection
+            .prepare_cached(
+                "SELECT enqueued_at_ms FROM queue_intents
+                 WHERE path_text = ?1 AND kind = ?2 AND state = ?3 LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    path_to_text(path)?,
+                    intent_kind_label(PendingIntentKind::Delete),
+                    STATE_PENDING
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(millis_to_system_time)
+            .transpose()
     }
 
     /// The paths of the newest queued deletions that have no sync
