@@ -98,7 +98,9 @@ pull request, like every other commit (owner, 2026-12-05).
 
 1. `./scripts/version.sh set|bump|prerelease|release` commits on
    `release/v<version>` and prints the next commands.
-2. `./scripts/release.sh` on that commit.
+2. `./scripts/release.sh` on that commit. When it stops for a cause
+   outside Vapor, `./scripts/release.sh --resume` goes on at the leg that
+   stopped, on the same tree and within 12 hours.
 3. `git push origin refs/heads/release/v<version>:refs/heads/release/v<version>`.
 4. The pull request, title `release: v<version>`, label `release`. The
    nine checks run on it. A red check stops the release as a red gate

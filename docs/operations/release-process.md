@@ -354,6 +354,24 @@ tests is the tree that merges, and the tag step checks it.
      could do that fails them. While no published release holds an
      installer, the scenarios are a skip, and the last line of the gate
      names them. No release has shipped an installer yet.
+   - A gate that stopped for a cause outside Vapor goes on with
+     `./scripts/release.sh --resume` (add `--previous` again when the
+     first call had it). Such a cause is a network that was away, a busy
+     test account, or a session that ended. The gate writes down each leg
+     that passed, in `.vapor/release/passed`: the tree that the leg
+     tested, the versions of the tools, and the time. With `--resume` a
+     leg does not run again when it passed on exactly this tree, with the
+     same tools, in the last 12 hours. The gate says so in one line for
+     each, and its last line names all of them. The checks before the
+     first leg run each time.
+     Everything runs again after a commit that changes a file, with a
+     change in the checkout (a file that git does not know counts), and
+     without `--resume`. A leg gets no record while a file differs from the
+     tree of the start, before the leg or after it. A change that comes and
+     goes within one leg is not seen, as in a gate without the option. The
+     record does not hold `.env` or an environment variable.
+     The option changes nothing about the tag: `./scripts/version.sh tag`
+     compares the tested tree with the merged one as before.
    - If the gate finds a bug, stop the release. Switch to `main` and
      delete the release branch. Fix the bug in a pull request. When
      that pull request is merged, update `main` and start again at
