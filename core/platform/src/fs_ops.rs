@@ -63,7 +63,7 @@ fn while_no_move_goes_into_impl<T>(
     // relies on a file in the folder.
     let is_refused = std::fs::File::open(folder)
         .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
-    if is_refused || !is_on_a_disk_of_this_device(folder).unwrap_or(false) {
+    if is_refused || !is_on_a_disk_of_this_device(folder)? {
         return action();
     }
     alone_in(folder, std::time::Duration::from_secs(1), action)
@@ -786,14 +786,30 @@ fn is_on_a_disk_of_this_device(folder: &Path) -> io::Result<bool> {
 /// knows the call. On another one nothing is renamed, and the answer is
 /// the one of [`look_at_the_new_name`].
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
     if !volume_knows(folder_of(to), libc::VOL_CAP_INT_RENAME_EXCL)? {
         return look_at_the_new_name(from, to);
     }
+    or_look(from, to, || call_rename_exclusively(from, to))
+}
+
+/// `call`, and a look at the name when it answers that the volume does
+/// not know it. The volume said that it does, so `ENOTSUP` is no word
+/// about the name.
+#[cfg(target_os = "macos")]
+fn or_look(from: &Path, to: &Path, call: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    match call() {
+        Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => look_at_the_new_name(from, to),
+        answer => answer,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn call_rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
     let from_c = CString::new(from.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
     let to_c = CString::new(to.as_os_str().as_bytes())
@@ -1404,6 +1420,42 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
         }
         assert!(from.exists());
+    }
+
+    /// A volume that says that it knows the call, and then answers that
+    /// it does not, says nothing about the name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_name_is_looked_at_when_a_volume_takes_its_word_back() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (from, to) = (dir.path().join("staged"), dir.path().join("report.txt"));
+        std::fs::write(&from, "new").expect("source");
+        let answer = || {
+            or_look(&from, &to, || {
+                Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            })
+            .expect_err("no such call")
+            .raw_os_error()
+        };
+        assert_eq!(answer(), Some(libc::ENOTSUP));
+        std::fs::write(&to, "of another program").expect("taken");
+        assert_eq!(answer(), Some(libc::EEXIST));
+    }
+
+    /// Nothing is removed without the lock when nobody can say if the
+    /// folder needs it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_is_removed_from_a_folder_that_cannot_be_asked() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut is_removed = false;
+        let error = while_no_move_goes_into(&dir.path().join("gone"), || {
+            is_removed = true;
+            Ok(())
+        })
+        .expect_err("no answer");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!is_removed);
     }
 
     /// macOS makes up the number of an empty file on exFAT and FAT32, so
