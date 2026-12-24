@@ -991,16 +991,41 @@ in force, before a pass of earlier rules goes on. A row whose file is gone
 gets the mark when a changed file that the rules hide has its size and its
 time, and so does the row of an upload that was on its way when its file
 got the new name. The rows of a folder that is owed a move in the cloud are
-asked for under the new name. The digest is in the database only while
-no pass is open. After a stop in the middle of one, the rules that it asked
-can be gone, and nobody knows which files they hid. So the first pass of
-the next start in `two-way` marks every row, and the scan of the start
-takes the mark away from each file that is on both sides. A tick that
-panics after it wrote a row notes an open pass too, and an error of the
-state database keeps what is left for the next tick. A pass leaves out the rows that an answer of the user wrote:
-the question named those files, and the removal rests on their rows. The
-scan after the end of a rule takes the mark away from a file that is on
-both sides, so a later removal reaches the cloud.
+asked for under the new name.
+
+Some cases are left. In each of them the user gives a file another name here,
+a rule hides that name before the cloud has it, and the user removes the file
+here. Its cloud copy goes to the trash of the cloud then, from which a person
+can put it back:
+
+- The rule comes while Vapor is stopped, and the file leaves before the start.
+- The file is edited after its rename, so its size and its time do not say any
+  more which file it was.
+- More than 256 changes of one kind wait in the queue, and the file is not
+  among the newest ones.
+- 200 files or more come into a synced folder at once, or the file got its
+  name while Vapor was stopped and the first scan is not over.
+- The state database refuses a write in the middle of the pass.
+- The rules change again while an upload of the file still runs.
+- The file leaves in the moment between the save of the rule and the read of
+  it.
+- An upload of the file landed, and Vapor stopped before it stored that.
+
+A folder that got another name here and was then hidden, before the cloud had
+the new name, comes down again under the old one, next to the hidden folder.
+
+The digest is in the database only while no pass is open. After a stop in
+the middle of one, the rules that it asked can be gone, and nobody knows
+which files they hid. So the first pass of the next start in `two-way` marks
+every row, and the scan of the start takes the mark away from each file that
+is on both sides. So a removal that waited in the queue is undone too, and a
+file that got another name before the stop can be here under both names. A
+tick that panics after it wrote a row notes an open pass too, and an error
+of the state database keeps what is left for the next tick. A pass leaves
+out the rows that an answer of the user wrote: the question named those
+files, and the removal rests on their rows. The scan after the end of a rule
+takes the mark away from a file that is on both sides, so a later removal
+reaches the cloud.
 
 A folder that the rules hide, a link, and `.git` with its folders
 hold no ignore file that is read, so nothing

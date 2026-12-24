@@ -366,16 +366,6 @@ Tasks that will be done, and that do not hold the first release
       budget for the CPU of 1 000 operations and for the highest memory,
       taken from three runs or more, and a run over one of them fails.
       2026-12-24.
-- [ ] P-125 Let the test that draws orders around an ignore rule
-      (`core/daemon/src/runtime_rule_order_tests.rs`) find each known
-      fault by itself. With the repair taken away, 1 600 orders do not
-      find three of them: a folder that the cloud moves under a rule, a
-      row that is written under a rule, and an upload that outlives its
-      rule. A fixed test holds each of the three. Draw a part of the
-      kinds of steps for each order, and the time after a step. Done when
-      4 000 orders find each of the five faults with its repair taken
-      away, and 4 000 orders find nothing in the code as it is.
-      2026-12-24.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
