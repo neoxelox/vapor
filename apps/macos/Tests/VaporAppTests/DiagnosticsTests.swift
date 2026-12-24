@@ -467,20 +467,24 @@ func aFolderWithUnreadRulesIsNamedAndNoTextSaysThatAllIsWell() async throws {
   #expect(app.viewModel.profileHold == .unknown)
 }
 
-/// The folder that waits is one of the last things in the list.
+/// The folder that waits is one of the last things in the list. With no
+/// such folder the number is right, also for a list that is cut.
 @MainActor
 @Test
 func aListThatIsCutBeforeTheFolderThatWaitsGivesNoCount() async throws {
-  let app = try await DiagnosticsApp(
-    status(homeBlocked: 1_001, unreadRules: 1), onScreen: false)
-  app.controller.cannotSync["home"] = CannotSyncList(
-    files: [cannotSync(4)], blocked: 1_001, isTruncated: true)
-  app.show()
-  await app.settle()
-  #expect(
-    app.viewModel.cannotSyncContent
-      == .files(
-        held: [], waiting: [cannotSync(4)], stopped: [], count: nil, isCut: true, unread: []))
+  let cases: [(unreadRules: UInt64, count: UInt64?)] = [(1, nil), (0, 1_001)]
+  for (unreadRules, count) in cases {
+    let app = try await DiagnosticsApp(
+      status(homeBlocked: 1_001, unreadRules: unreadRules), onScreen: false)
+    app.controller.cannotSync["home"] = CannotSyncList(
+      files: [cannotSync(4)], blocked: 1_001, isTruncated: true)
+    app.show()
+    await app.settle()
+    #expect(
+      app.viewModel.cannotSyncContent
+        == .files(
+          held: [], waiting: [cannotSync(4)], stopped: [], count: count, isCut: true, unread: []))
+  }
 }
 
 @MainActor

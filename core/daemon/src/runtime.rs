@@ -31148,11 +31148,14 @@ mod tests {
     /// wait stays in it.
     #[test]
     fn a_wait_for_the_trash_of_a_file_whose_name_reads_as_a_secret_is_no_error() {
-        let wait = a_download_that_waits_for_the_trash("bearer draft.bin");
-        let reason = &wait.fixture.runtime.app().snapshot().reason;
-        assert!(!reason.contains("draft"), "{reason}");
-        assert!(reason.contains(" needs "), "{reason}");
-        assert_eq!(times_the_user_was_told(&wait.timeline), 0);
+        // The text after the second name completes the mark of a secret.
+        for name in ["bearer draft.bin", "ring bearer"] {
+            let wait = a_download_that_waits_for_the_trash(name);
+            let reason = &wait.fixture.runtime.app().snapshot().reason;
+            assert!(!reason.contains(name), "{reason}");
+            assert!(reason.contains(" needs "), "{name}: {reason}");
+            assert_eq!(times_the_user_was_told(&wait.timeline), 0, "{name}");
+        }
     }
 
     fn times_the_user_was_told(timeline: &crate::timeline::TimelineBuffer) -> usize {

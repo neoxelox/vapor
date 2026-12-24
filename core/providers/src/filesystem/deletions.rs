@@ -348,9 +348,17 @@ impl FilesystemProvider {
     /// cloud. The first changes poll of the provider calls it, on a
     /// worker, while the provider holds the root it took; the folders of
     /// other installs and other profiles are never read. The error is of
-    /// the last entry that could not go back, which waits there.
+    /// the last entry that could not go back, which waits there, or it
+    /// says that the root is away: then nothing ran, and the sweep is
+    /// still due.
     pub(super) fn sweep_comparing(&self, root: &Path) -> io::Result<()> {
-        if !self.holds_the_root_it_took(root) || !self.comparing.sweep_is_due() {
+        if !self.holds_the_root_it_took(root) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the cloud folder is away",
+            ));
+        }
+        if !self.comparing.sweep_is_due() {
             return Ok(());
         }
         let entries = match self.comparing.entries_of_earlier_runs(root) {
@@ -619,19 +627,21 @@ impl LeftFolder {
     /// returns whether nothing of the profile waits there any more: an
     /// entry of a provider that still lives in this process stays. A
     /// disk that leaves meanwhile reads as an empty area, so the answer
-    /// counts only while the folder is there after the listing.
+    /// counts only when the folder was there for the sweep and is there
+    /// after the listing.
     pub fn put_back(&self) -> Result<bool, ProviderError> {
         let Self { provider, root } = self;
         let is_empty = provider
             .sweep_comparing(root)
             .and_then(|()| provider.comparing.holds_no_entry(root));
-        if !provider.holds_the_root_it_took(root) {
+        let went_away = matches!(&is_empty, Err(error) if error.kind() == io::ErrorKind::NotFound);
+        if went_away || !provider.holds_the_root_it_took(root) {
             return Err(ProviderError::cloud_root_unavailable(format!(
                 "the cloud folder at {} went away",
                 root.display()
             )));
         }
-        is_empty.map_err(|error| ProviderError::permanent(error.to_string()))
+        is_empty.map_err(|error| step_error(root, error.to_string(), &error))
     }
 }
 
@@ -690,11 +700,16 @@ fn holds_the_trash_of_the_deletion(
     Ok(marker_identity(root)?.as_deref() == Some(root_id))
 }
 
-/// What a failed step of the end of a lost comparison means. A cloud
-/// folder that is not there, a full volume, and a disk that does not
-/// answer in time spend no try of the check.
 fn lost_end_error(root: &Path, path: &str, error: &io::Error) -> ProviderError {
     let message = format!("cannot end the comparison of the deletion of {path}: {error}");
+    step_error(root, message, error)
+}
+
+/// What a failed step in the comparing area of `root` means. A cloud
+/// folder that is not there, a full volume, a disk that does not answer
+/// in time, and a folder that is busy spend no try of the check, and a
+/// later try of the same run can pass.
+fn step_error(root: &Path, message: String, error: &io::Error) -> ProviderError {
     if !root.is_dir() {
         return ProviderError::cloud_root_unavailable(message);
     }
@@ -1768,10 +1783,17 @@ mod tests {
                 vapor_shared::ProviderErrorKind::CloudRootUnavailable
             );
         }
+        // A sweep of a disk that is away never reads as one that ran: the
+        // disk can be back before the answer is checked.
+        let error = took_it
+            .provider
+            .sweep_comparing(&took_it.root)
+            .expect_err("nothing was swept");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
         fs::remove_dir(&cloud.root).expect("the other disk leaves");
         fs::rename(&away, &cloud.root).expect("back");
 
-        assert!(look(&cloud.identity).expect("a look"));
+        assert!(took_it.put_back().expect("a look"));
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
         assert!(in_the_comparing_area(&cloud).is_empty());
     }
