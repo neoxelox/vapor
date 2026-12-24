@@ -832,17 +832,19 @@ pub(super) fn remove_empty_at(
     name: &CStr,
     folder: &OwnedFd,
 ) -> io::Result<()> {
+    if cfg!(target_os = "macos") {
+        super::before_the_list_of(&folder.try_clone()?.into())?;
+        if !names_in(folder)?.is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+        }
+    }
+    // Last, because a share can take long to answer.
     let (there, opened) = (stat_at(parent, name)?, stat_of(folder)?);
     if there.st_dev != opened.st_dev {
         // A disk is mounted at the name.
         return Err(io::Error::from_raw_os_error(libc::EBUSY));
     }
-    let mut stays = there.st_ino != opened.st_ino;
-    if cfg!(target_os = "macos") && !stays {
-        super::forget_the_names_in(&folder.try_clone()?.into())?;
-        stays = !names_in(folder)?.is_empty();
-    }
-    if stays {
+    if there.st_ino != opened.st_ino {
         return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
     }
     unlink_at(parent, name, libc::AT_REMOVEDIR)

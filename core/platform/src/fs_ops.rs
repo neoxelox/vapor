@@ -206,25 +206,24 @@ pub mod a_share {
     }
 
     #[cfg(all(test, target_os = "macos"))]
+    type Answer = Box<dyn FnOnce() -> std::io::Result<()>>;
+
+    #[cfg(all(test, target_os = "macos"))]
     thread_local! {
-        static ANSWER: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) };
     }
 
     /// The next folder that the server is asked for is on a share, and
     /// `answer` runs at that moment: it makes what another device put there
-    /// and this one did not know yet.
+    /// and this one did not know yet, or says why the question fails.
     #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn answer_with(answer: impl FnOnce() + 'static) {
+    pub(super) fn answer_with(answer: impl FnOnce() -> std::io::Result<()> + 'static) {
         ANSWER.set(Some(Box::new(answer)));
     }
 
     #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn the_server_answers() -> bool {
-        let Some(answer) = ANSWER.take() else {
-            return false;
-        };
-        answer();
-        true
+    pub(super) fn the_server_answers() -> Option<std::io::Result<()>> {
+        ANSWER.take().map(|answer| answer())
     }
 }
 
@@ -1858,7 +1857,8 @@ pub fn is_on_another_volume(error: &io::Error) -> bool {
 pub fn remove_empty_folder(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        forget_the_names_in(&std::fs::File::open(path)?)?;
+        // A pipe at the path would hold a plain open for ever.
+        before_the_list_of(&one_volume::open_dir(path)?.into())?;
         if let Some(entry) = std::fs::read_dir(path)?.next() {
             entry?;
             return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
@@ -3076,8 +3076,8 @@ fn volume_of_open(open: &std::fs::File) -> Option<libc::statfs> {
 fn forget_the_names_in(folder: &std::fs::File) -> io::Result<bool> {
     use std::hash::{BuildHasher, Hasher, RandomState};
     #[cfg(all(test, target_os = "macos"))]
-    if a_share::the_server_answers() {
-        return Ok(true);
+    if let Some(answer) = a_share::the_server_answers() {
+        return answer.map(|()| true);
     }
     if !is_on_a_shared_volume(folder) {
         return Ok(false);
@@ -3092,6 +3092,29 @@ fn forget_the_names_in(folder: &std::fs::File) -> io::Result<bool> {
         _ => at::flush(folder)?,
     }
     Ok(true)
+}
+
+/// Asks the server for the names in `folder`, which goes when the list
+/// after this shows none. SMB and NFS know each call of the question.
+/// Another volume that does not, and a folder that this user may list and
+/// not search, say only what they say to a plain list. A refusal there
+/// would keep each such folder.
+#[cfg(unix)]
+fn before_the_list_of(folder: &std::fs::File) -> io::Result<()> {
+    match forget_the_names_in(folder) {
+        Err(error)
+            if volume_has_no_noclobber_rename(&error)
+                || matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            Ok(())
+        }
+        asked => asked.map(drop),
+    }
 }
 
 /// The first failure of a read of many folders that goes on past it. An
@@ -4363,32 +4386,88 @@ mod volume_tests {
         assert!(!root.join("docs").exists());
     }
 
+    /// Removes the folder `docs` in `root`, held open or by its path.
+    #[cfg(target_os = "macos")]
+    fn remove_docs(root: &Path, held_open: bool) -> io::Result<()> {
+        if !held_open {
+            return remove_empty_folder(&root.join("docs"));
+        }
+        let parent = one_volume::open_dir(root)?;
+        let name = one_volume::c_name(std::ffi::OsStr::new("docs"))?;
+        let open = one_volume::open_dir_at(&parent, &name)?;
+        one_volume::remove_empty_at(&parent, &name, &open)
+    }
+
     /// What this device knows of a folder on a share can be a minute old.
     #[cfg(target_os = "macos")]
     #[test]
     fn on_a_share_a_folder_goes_only_by_what_the_server_has() {
         for held_open in [true, false] {
             let temp = tempfile::TempDir::new().expect("temp");
-            let docs = temp.path().join("docs");
-            std::fs::create_dir(&docs).expect("the folder");
-            let theirs = docs.join("._notes.txt");
+            std::fs::create_dir(temp.path().join("docs")).expect("the folder");
+            let theirs = temp.path().join("docs/._notes.txt");
             let of_another_device = theirs.clone();
-            a_share::answer_with(move || {
-                std::fs::write(of_another_device, b"of another device").expect("a file");
-            });
-            let removed = if held_open {
-                let parent = one_volume::open_dir(temp.path()).expect("the folder above");
-                let name = one_volume::c_name(std::ffi::OsStr::new("docs")).expect("a name");
-                let open = one_volume::open_dir_at(&parent, &name).expect("the folder is open");
-                one_volume::remove_empty_at(&parent, &name, &open)
-            } else {
-                remove_empty_folder(&docs)
-            };
-            let error = removed.expect_err("the server has a file in it");
+            a_share::answer_with(move || std::fs::write(of_another_device, b"another device"));
+            let error = remove_docs(temp.path(), held_open).expect_err("a file is in it");
             assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}");
             let kept = std::fs::read(&theirs).expect("the file");
-            assert_eq!(kept, b"of another device", "held open: {held_open}");
+            assert_eq!(kept, b"another device", "held open: {held_open}");
         }
+    }
+
+    /// A volume that another program serves can refuse a call of the
+    /// question, and so can a folder that this user may not search. No such
+    /// folder would go. A server that does not answer
+    /// says nothing about what is in the folder, so that one stays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_that_knows_no_question_gets_a_plain_list() {
+        let refusals = [
+            (libc::ENOTSUP, true),
+            (libc::ENOSYS, true),
+            (libc::EINVAL, true),
+            (libc::EACCES, true),
+            (libc::ETIMEDOUT, false),
+        ];
+        for ((code, goes), held_open) in refusals
+            .into_iter()
+            .flat_map(|refusal| [(refusal, true), (refusal, false)])
+        {
+            let refuses = || a_share::answer_with(move || Err(io::Error::from_raw_os_error(code)));
+            let temp = tempfile::TempDir::new().expect("temp");
+            let docs = temp.path().join("docs");
+            std::fs::create_dir(&docs).expect("the folder");
+            std::fs::write(docs.join("._notes.txt"), b"of the user").expect("a file");
+            refuses();
+            remove_docs(temp.path(), held_open).expect_err("the list shows the file");
+            assert!(docs.join("._notes.txt").is_file(), "{code}, {held_open}");
+
+            std::fs::remove_file(docs.join("._notes.txt")).expect("the file goes");
+            refuses();
+            let removed = remove_docs(temp.path(), held_open);
+            assert_eq!(removed.is_ok(), goes, "{code}, {held_open}: {removed:?}");
+            assert_eq!(docs.exists(), !goes, "{code}, {held_open}");
+        }
+    }
+
+    /// A plain open of a pipe waits for a program that writes into it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_at_the_path_holds_no_removal() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let pipe = temp.path().join("docs");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "mkfifo must succeed");
+        let (tell, told) = std::sync::mpsc::channel();
+        let path = pipe.clone();
+        std::thread::spawn(move || tell.send(remove_empty_folder(&path)));
+        told.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the removal ends")
+            .expect_err("a pipe is no folder");
+        assert!(pipe.symlink_metadata().is_ok(), "it stays");
     }
 
     #[test]
