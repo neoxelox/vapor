@@ -66,6 +66,10 @@ const KEPT_RECORDS: &str = "drive-runs";
 
 /// Where the harness sends its own requests to Google Drive.
 const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
+/// Where a request of the harness sends the content of a file: a path that
+/// begins with [`UPLOAD`] goes there.
+const DRIVE_UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
+const UPLOAD: &str = "/upload";
 
 /// What a finding of the leak search calls the address of the account.
 pub const ADDRESS: &str = "the address of the test account";
@@ -869,7 +873,10 @@ impl DriveRun {
             let response = transport
                 .execute(HttpRequest {
                     method,
-                    url: format!("{DRIVE_API}{path_and_query}"),
+                    url: match path_and_query.strip_prefix(UPLOAD) {
+                        Some(path_and_query) => format!("{DRIVE_UPLOAD_API}{path_and_query}"),
+                        None => format!("{DRIVE_API}{path_and_query}"),
+                    },
                     headers,
                     body: body.clone(),
                 })
@@ -1725,6 +1732,114 @@ fn exercise_the_cloud_side(run: &DriveRun, run_root: &Path) -> Result<(), Failur
     step(
         "gave a live folder another name with the request of a move; a file that it held in \
          the trash stayed there, and the look of a removal left it there",
+        started,
+    )?;
+
+    // Another device puts a folder in the trash between the last look of
+    // a write of this device and the write. Google Drive takes the write
+    // and answers with success. The harness sends the requests of the
+    // provider with no look before them: a new file, new content for a
+    // file, and a move into the folder.
+    let started = clock();
+    cloud.write("above/inside/edited.txt", b"synced\n")?;
+    cloud.write("next/moves.txt", b"goes into the folder\n")?;
+    cloud.write("next/alone.txt", b"goes to the trash by itself\n")?;
+    let above = id("above")?;
+    let inside = id("above/inside")?;
+    let edited = id("above/inside/edited.txt")?;
+    let next = id("next")?;
+    let moves = id("next/moves.txt")?;
+    let alone = id("next/alone.txt")?;
+    // The one request with which the provider asks for all folders above a
+    // write.
+    let root = run.ask_drive("GET", &format!("/files/{above}?fields=parents"), None)?;
+    let root = root["parents"][0].as_str().unwrap_or_default().to_string();
+    let folders_there = || -> Result<usize, Failure> {
+        let query = format!(
+            "trashed = false and mimeType = 'application/vnd.google-apps.folder' and \
+             (('{root}' in parents and name = 'above') or \
+             ('{above}' in parents and name = 'inside'))"
+        );
+        let query = oauth::url_encode(&query);
+        let shown = run.ask_drive(
+            "GET",
+            &format!("/files?q={query}&fields=files(id,name,parents)&pageSize=1000"),
+            None,
+        )?;
+        Ok(shown["files"].as_array().map_or(0, Vec::len))
+    };
+    let shown_before = folders_there()?;
+    run.ask_drive(
+        "PATCH",
+        &format!("/files/{above}?fields=id"),
+        Some(serde_json::json!({ "trashed": true })),
+    )?;
+    let fields = "fields=id,trashed,explicitlyTrashed,parents";
+    let shown_after = folders_there()?;
+    let made = run.ask_drive(
+        "POST",
+        &format!("/files?{fields}"),
+        Some(serde_json::json!({ "name": "new.txt", "parents": [inside] })),
+    )?;
+    let written = run.ask_drive(
+        "PATCH",
+        &format!("{UPLOAD}/files/{edited}?uploadType=media&{fields}"),
+        Some(serde_json::json!({ "content": "of the edit" })),
+    )?;
+    let moved = run.ask_drive(
+        "PATCH",
+        &format!("/files/{moves}?{fields}&addParents={inside}&removeParents={next}"),
+        Some(serde_json::json!({ "name": "moves.txt", "trashed": false })),
+    )?;
+    // A file that went by a request of its own says so in the answer.
+    run.ask_drive(
+        "PATCH",
+        &format!("/files/{alone}?fields=id"),
+        Some(serde_json::json!({ "trashed": true })),
+    )?;
+    let alone = run.ask_drive(
+        "PATCH",
+        &format!("{UPLOAD}/files/{alone}?uploadType=media&{fields}"),
+        Some(serde_json::json!({ "content": "of the edit" })),
+    )?;
+    crate::ensure!(
+        alone["trashed"] == true,
+        "the answer of an edit of a file in the trash does not say so: {alone}"
+    );
+    let answers: Vec<String> = [("new file", &made), ("edit", &written), ("move", &moved)]
+        .into_iter()
+        .map(|(what, answer)| format!("{what}: trashed {}", answer["trashed"]))
+        .collect();
+    let made = made["id"].as_str().unwrap_or_default().to_string();
+    crate::ensure!(
+        !made.is_empty(),
+        "Google Drive named no id for a new file in a folder in the trash"
+    );
+    for entry in [&made, &edited, &moves] {
+        let mut looks = 0;
+        while trashed(entry)?["trashed"] != true {
+            looks += 1;
+            crate::ensure!(
+                looks < 180,
+                "Google Drive did not mark an entry as in the trash {looks} seconds after it was \
+                 written into a folder in the trash"
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    crate::ensure!(
+        (shown_before, shown_after) == (2, 1),
+        "one list of all folders above a write showed {shown_before} of 2 before the top one \
+         went to the trash, and {shown_after} right after it, where 1 is right"
+    );
+    cloud.remove("next")?;
+    step(
+        &format!(
+            "wrote into a folder that just went to the trash; the answers said {}; the list of \
+             the folders no longer showed the top one; the answer of an edit of a file that went \
+             by itself said trashed true",
+            answers.join(", ")
+        ),
         started,
     )?;
 

@@ -75,6 +75,20 @@ Google Drive serves My Drive (`src/gdrive/folders.rs`).
   later look for a file next to it walks the new folder and answers
   `Absent`. That file is then in the trash of Drive under the marked
   `S`, and its copy on this device is in the trash of Vapor.
+- An upload and a move of the Google Drive provider ask one time, after
+  the answer of their last request, whether the folders above the
+  object are still under the cloud root (`gdrive/landing.rs`). Drive
+  takes a write for an object in the trash and answers with success.
+  One list names all of these folders, and those of each write that
+  waits for its turn to ask, up to 20. A folder that has another name
+  or place under the cloud root is there too: its id says so. When
+  another device moved the file during its upload, the answer names the
+  folder that it is in, and the question is about that one. A write
+  whose folder left fails, and the next lookup asks Drive for those
+  folders again. An object that moved into such a folder goes back to
+  where the move found it: a folder can hold what this device does not.
+  The check of a replaced version is owed before the question, wherever
+  the file is then, and the copy that it makes asks for its own folder.
 - A note can spare a look its query for the trash. It says that each
   entry of a name in a folder went to the trash by a request of its
   own. A look writes one when the trash holds no other entry of the
