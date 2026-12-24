@@ -86,35 +86,40 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 
 ## After the first release
 
-Tasks that will be done, and that do not hold the first release
-(`README.md`). Both wait for the two Apple certificates. The first
-release is a prerelease, which ships unsigned (`AGENTS.md` §7.1).
+Tasks that will be done, and that do not hold the first release. The word
+after each id is the kind of the task (`README.md`). M5-1 and M5-7 wait
+for the two Apple certificates. The first release is a prerelease, which
+ships unsigned (`AGENTS.md` §7.1).
 
-- [ ] M5-1 Verify signed + notarized path end-to-end against a clean macOS
-      host every release cycle, for the app and for the installer.
-      `package.sh` reads the notarization status of each and checks the
-      stapled app and the stapled installer, but that path has not run:
-      no signing material exists yet. It needs two certificates in one
-      `.p12`, Developer ID Application and Developer ID Installer
+- [ ] M3-26 (gap) A button in the Diagnostics pane makes the report of
+      `vapor report`, shows the folder in the Finder, and says to read
+      it before it goes into an issue. Today a person needs a terminal
+      for it. Done when a person can make it with no terminal, and a
+      Tier VM scenario presses the button. 2026-12-24.
+- [ ] M5-1 (test) Verify signed + notarized path end-to-end against a
+      clean macOS host every release cycle, for the app and for the
+      installer. `package.sh` reads the notarization status of each and
+      checks the stapled app and the stapled installer, but that path has
+      not run: no signing material exists yet. It needs two certificates
+      in one `.p12`, Developer ID Application and Developer ID Installer
       (`docs/operations/release-process.md`). The unsigned installer is
       built and installed on a runner on every pull request. Done when a
       signed release passed these checks on a clean Mac.
-- [ ] M5-7 What a signed build shows for the background items. The
+- [ ] M5-7 (test) What a signed build shows for the background items. The
       first start gives "Login Item Added" for the app, and one "App
-      Background Activity" each for `vapor` and `vapord`. In Login
-      Items & Extensions the two jobs are items of an unknown
-      developer. Both job files name the app now
-      (`AssociatedBundleIdentifiers`, D18 of
+      Background Activity" each for `vapor` and `vapord`. In Login Items &
+      Extensions the two jobs are items of an unknown developer. Both job
+      files name the app now (`AssociatedBundleIdentifiers`, D18 of
       `docs/specs/2026-11-29-mac-app-ux.md`). On an unsigned build that
       changes nothing on the screen. Check with the Developer ID that
       macOS lists both jobs under Vapor, and count the notifications of
       the first start. Check on the same build that the administrator
       dialog of `vapor uninstall --dialog` has no line that Apple could
-      not verify `vapor`: an unsigned build has that line. Check too
-      that `vapor uninstall` removes that app from a terminal that has
-      no permission for App Management. macOS protects a notarized app
-      with it, and whether it stops root is not known. Done when each of
-      these checks has its answer from a signed build in
+      not verify `vapor`: an unsigned build has that line. Check too that
+      `vapor uninstall` removes that app from a terminal that has no
+      permission for App Management. macOS protects a notarized app with
+      it, and whether it stops root is not known. Done when each of these
+      checks has its answer from a signed build in
       `docs/operations/macos/distribution-trust-chain.md`.
 
 ## Backlog

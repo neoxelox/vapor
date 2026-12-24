@@ -369,13 +369,13 @@ moves a child that came into its folder as the folder went, and leaves
 the folder in the trash. The request that moves a child out of a
 folder in the trash sends `trashed: false` too, because of the second
 row, and so does every `move_object`, because of the fifth row. The
-last row shows that this does not bring back what a folder that is not
+sixth row shows that this does not bring back what a folder that is not
 in the trash holds there. When the folder that stays left its path, the
 merge is off and the own folder comes back from the trash; the files
 that the merge put in the trash come back with it, which keeps data.
 Measured with the same account on 2026-12-05, with requests of the e2e
 harness. Each `./scripts/e2e.sh --drive-check` reads the second row,
-the third row, and the last three rows again:
+the third row, and the fifth to the seventh row again:
 
 | Question | What Drive did | Samples |
 |---|---|---|
@@ -386,6 +386,7 @@ the third row, and the last three rows again:
 | A file and a folder of a folder that went to the trash move out with the request of `move_object` (a new name, new parents, and `trashed: false`), after Drive marked them. What is live after the move? (2026-12-06) | The moved file and the moved folder, in the new folder. The old folder stays in the trash, and so does a file of it that went to the trash by a request of its own. A file that the moved folder held in the trash by a request of its own comes back with the folder. The file that the moved folder held is live at the first look in 13 of the 14 runs that waited for its mark before the move. In 1 run it still read `trashed: true` and `explicitlyTrashed: false` 10 seconds after the move, so no listing of live entries showed it. Such an entry is what `look_for_removal` finds `Hidden`, and the check brings it back with `restore_hidden`. | 1 folder with 1 file and 1 folder of 2 files, 17 runs |
 | A folder that is not in the trash gets another name with the request of `move_object`. Does a file that it holds in the trash by a request of its own come back? (2026-12-06) | No. The file reads `explicitlyTrashed: true`, and a lookup of its path in the renamed folder does not find it, for the ten seconds of the read. | 1 folder, 1 file, 13 runs |
 | A folder goes to the trash. Right after that, a new file is made in a folder in it, a file there gets new content, and a file moves in with the request of `move_object`. What do the three answers say, and what does a list of the folders say? (2026-12-24) | Each request succeeds, and each answer says `trashed: false`. Each of the three files reads `trashed: true` some seconds later. One list with `trashed = false` that names both folders by their name and their parent no longer shows the one that went. So the answer of a write does not say that its folder is in the trash, and the list does. New content for a file that went to the trash by a request of its own is taken too, and that answer says `trashed: true`. | 1 folder with 1 folder in it, 3 files, 3 runs; the last sentence: 1 file, 1 run |
+| Does Drive list and serve the versions of a file in the trash? (2026-12-24) | Yes. For a file whose folder went to the trash and for a file that went by a request of its own, the list shows both versions, and `alt=media` gives the content of the old one. So it was right after the removal, some seconds later, when the file read `trashed: true`, and four minutes later. The check of a replaced version rests on this row. `--drive-check` does not ask it. | 2 files with 2 versions each, 3 looks, 1 run |
 
 ## What Drive does with an upload session that is given up
 

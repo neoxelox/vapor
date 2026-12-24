@@ -205,6 +205,18 @@ recorded decide as before. Vapor also reads each cloud file one time, to see
 that its content is the one it knows. In `pull-only` it copies each one again.
 It does that slowly, so a large folder takes a while.
 
+#### A folder from a backup, and a cloud folder on exFAT, FAT32, or a share
+
+Vapor knows a cloud folder on a disk by its number there. exFAT, FAT32, and
+a network share have no such number that stays, so two folders that had one
+name after each other look the same. One case can cost a file. While Vapor
+does not run, another device removes a folder in the cloud and makes a new
+one with the same name, and you put a copy of the old folder from a backup
+at its place on this device. The copy then counts as the old folder: a file
+in it gets the content of the new cloud file with the same name, and the
+other files of the copy go to Vapor's trash on this device. With the trash
+off they are gone.
+
 #### A cloud folder on a network share
 
 With `filesystem` the cloud folder can be on a share that the Mac has
