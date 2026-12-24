@@ -9,7 +9,8 @@
 //! nothing of it uses the profile any more; with no daemon the command
 //! does. The order goes last and each step can run again, so a removal
 //! that a stop cut short ends at the next start. No step touches a file
-//! of the user or a trash.
+//! of the user or a trash, but for the old files that a stop left under a
+//! temporary name ([`crate::files_aside`]).
 //!
 //! An order says whether it reached its commit. One that did stands,
 //! also when its id comes back to `vapor.json`: that is another profile,
@@ -314,6 +315,7 @@ fn try_to_carry_out(
         return Err(WaitsFor::state(&format!("'{profile_id}' is no profile id")));
     }
     put_back_what_waits_in_the_cloud(state_directory, order);
+    end_the_old_files(state_directory, order);
     delete_state(state_directory, profile_id).map_err(|error| WaitsFor::state(&error))?;
     match delete_sign_ins(profile_id, open_secrets) {
         Ok(()) => {}
@@ -364,6 +366,20 @@ fn put_back_what_waits_in_the_cloud(state_directory: &Path, order: &RemovalOrder
     let looks = look_into(&order.profile_id, &folders, wait, false);
     for (cloud_root, reason) in still_open(&folders, &looks) {
         log_cloud_folder_left(order, Some(cloud_root), reason);
+    }
+}
+
+/// Ends the old files that a stop left in the local folder until no program
+/// has them open. Only the state database names them.
+fn end_the_old_files(state_directory: &Path, order: &RemovalOrder) {
+    let now = std::time::SystemTime::now();
+    if let Err(error) =
+        crate::files_aside::end_what_a_stop_left(state_directory, &order.profile_id, now)
+    {
+        logging::info(
+            "Could not look for old files of a removed profile; one that a stop left stays in its folder under a temporary name",
+            &[("profile_id", order.profile_id.clone()), ("reason", error)],
+        );
     }
 }
 

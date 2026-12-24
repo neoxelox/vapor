@@ -415,6 +415,7 @@
   "trash_reason_cloud_delete": "Deleted in the cloud",
   "trash_reason_mirror_delete": "Not in the cloud folder",
   "trash_reason_conflict": "A version you did not keep",
+  "trash_reason_replaced": "An old version that was open",
   "trash_place_device": "Trash of this device",
   "trash_place_cloud": "Trash of the cloud folder",
   "trash_facts_format": "%@ · %@ · %@",

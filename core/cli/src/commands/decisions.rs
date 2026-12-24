@@ -476,8 +476,10 @@ pub(crate) fn answer_conflict(
                     now,
                     root_is_there,
                 )? {
-                    Disposition::Kept(_) => {
-                        Err(std::io::Error::other("a program saved it a moment ago"))
+                    Disposition::Kept { why, .. } => {
+                        Err(std::io::Error::other(why.unwrap_or_else(|| {
+                            "a program saved it a moment ago".to_string()
+                        })))
                     }
                     _ => Ok(()),
                 }
@@ -492,6 +494,9 @@ pub(crate) fn answer_conflict(
         Err(refusal) => Err(refusal),
     };
     if let Err(refusal) = outcome {
+        // A version that could not get its name back is under a temporary
+        // one. The daemon finds it there.
+        vapor_daemon::executor::walk_for_what_waits_aside(db, &original, now);
         db.reopen_decision(id, now).map_err(refused)?;
         if let Ok(Some((_, asked))) = versions_now() {
             db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence, now)
@@ -919,6 +924,40 @@ mod tests {
             // The question now shows what is there, so the next answer
             // goes through.
             answer(&mut setup, "report.md").expect("applied");
+        }
+
+        /// With no trash a version goes for good. This test is the program
+        /// that has it open.
+        #[cfg(unix)]
+        #[test]
+        fn with_no_trash_a_version_that_a_program_has_open_stays() {
+            let mut setup = setup();
+            setup.trash = setup
+                .trash
+                .with_settings(vapor_daemon::trash::TrashSettings {
+                    enabled: false,
+                    ..vapor_daemon::trash::TrashSettings::default()
+                });
+            let program = fs::File::options()
+                .append(true)
+                .open(&setup.original)
+                .expect("open to write");
+
+            let error = answer(&mut setup, THEIRS).expect_err("refused");
+
+            assert!(error.message.contains(" has "), "{}", error.message);
+            assert!(error.message.contains(" open"), "{}", error.message);
+            assert!(record(&setup).is_open());
+            assert!(setup.original.exists());
+            assert!(setup.original.with_file_name(THEIRS).exists());
+
+            drop(program);
+            answer(&mut setup, THEIRS).expect("applied");
+            assert_eq!(
+                fs::read(&setup.original).expect("read"),
+                b"the other mac's version"
+            );
+            assert!(!setup.original.with_file_name(THEIRS).exists());
         }
 
         /// The claim can wait for the daemon to end a write, and the file

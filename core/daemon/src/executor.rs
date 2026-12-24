@@ -40,6 +40,7 @@ use vapor_shared::constants;
 
 use crate::clock::{Clock, SystemClock};
 use crate::event_intents::PendingIntentKind;
+use crate::files_aside::FileAside;
 use crate::local_hash::{DisplacedFileCheck, LocalFileHash, LocalHashes, TouchedFileCheck};
 use crate::provider_jobs::{
     HiddenObject, JobContext, LocalWorkError, MoveSource, ProbeHash, ProbeRequest, ProbeResult,
@@ -411,6 +412,8 @@ pub struct ExecutionEnv<'a> {
     /// (the harness fixtures that have no runtime around them). Shared,
     /// because a discard that needs a copy runs on a worker.
     pub trash: Option<&'a Arc<crate::trash::LocalTrash>>,
+    /// Where an old file waits until nobody has it open.
+    pub files_aside: &'a crate::files_aside::WaitingFiles,
     /// Room on this device, shared by the downloads of every profile;
     /// `None` checks no room before a download (the harness fixtures
     /// that have no runtime around them).
@@ -10533,7 +10536,7 @@ fn apply_local_move(
     let Some((_, local_modified_at)) = untouched else {
         return PlanOutcome::Download(plan);
     };
-    if vapor_platform::fs_ops::atomic_noclobber_rename(&source.path, &plan.local_path).is_err() {
+    if fs_ops::noclobber_rename_on_this_device(&source.path, &plan.local_path).is_err() {
         return PlanOutcome::Download(plan);
     }
     let _ = env.tags.remove(&source.path);
@@ -10757,7 +10760,7 @@ fn the_probe_found_a_cloud_folder(probe: &ProbeResult) -> bool {
 /// Queues the walk of the folder that holds `path` when an item that had
 /// this name could not get it back. No event reports the name that it has
 /// now, and only a walk gives it another one.
-fn walk_for_what_waits_aside(state_db: &mut DurableStateDb, path: &Path, now: SystemTime) {
+pub fn walk_for_what_waits_aside(state_db: &mut DurableStateDb, path: &Path, now: SystemTime) {
     if crate::conflict::waits_aside(path)
         && let Some(folder) = path.parent()
     {
@@ -11498,7 +11501,7 @@ fn rename_to_the_conflict_name(
     local_echoes: &mut SelfWriteCache,
     tags: &OpIdTagStore,
 ) {
-    if let Err(error) = fs_ops::atomic_noclobber_rename(&rename.from, &rename.to) {
+    if let Err(error) = fs_ops::noclobber_rename_on_this_device(&rename.from, &rename.to) {
         crate::logging::warning(
             "Could not move a local file to its conflict name; the download of the cloud version keeps both",
             &[
@@ -12623,12 +12626,12 @@ fn discard_on_worker(
     }
     a_link_took_a_folder_above(local_root, path)?;
     if judged.is_some() && size_and_time(path) != judged {
-        return Err(another_file_stays(path, path.to_path_buf()));
+        return Err(item_stays(path, path.to_path_buf(), None));
     }
     let takes = judged.map_or(Takes::WhatIsThere, Takes::TheJudged);
     let (done, failed) = match trash {
         Some(trash) => match trash.discard_only(path, takes, reason, at, &may_go_on) {
-            Ok(Disposition::Kept(at)) => return Err(another_file_stays(path, at)),
+            Ok(Disposition::Kept { at, why }) => return Err(item_stays(path, at, why)),
             done => (done.map(|_| ()), "cannot move to the trash"),
         },
         // No trash: the removal itself, which never enters a disk
@@ -12641,13 +12644,17 @@ fn discard_on_worker(
     })
 }
 
-/// The answer of a worker for a file at `path` that a program saved after
-/// the look that decided for the removal, and that is `at` this path now.
-fn another_file_stays(path: &Path, at: PathBuf) -> LocalWorkError {
-    let message = format!(
-        "{} changed while its removal waited for a worker",
-        path.display()
-    );
+/// The answer of a worker for an item at `path` that stays and is `at` this
+/// path now: for the reason `why`, or because a program saved it after the
+/// look that decided for the removal.
+fn item_stays(path: &Path, at: PathBuf, why: Option<String>) -> LocalWorkError {
+    let message = match why {
+        Some(why) => format!("{} stays: {why}", path.display()),
+        None => format!(
+            "{} changed while its removal waited for a worker",
+            path.display()
+        ),
+    };
     if at == path {
         LocalWorkError::ChangedWhileCopied(message)
     } else {
@@ -12907,7 +12914,9 @@ impl OsFileWalk<'_> {
             let (done, failed) = match self.trash {
                 Some(trash) => {
                     match trash.discard_only(&file, takes, self.reason, self.at, &may_go) {
-                        Ok(Disposition::Kept(at)) => return Err(another_file_stays(&file, at)),
+                        Ok(Disposition::Kept { at, why }) => {
+                            return Err(item_stays(&file, at, why));
+                        }
                         done => (done.map(|_| ()), "cannot move to the trash"),
                     }
                 }
@@ -13261,7 +13270,7 @@ fn discard_local(
     // Never a copy here: this is the tick thread, and a copy reads
     // the file. `CrossesDevices` tells the caller to use a worker.
     match trash.discard_without_copy(path, takes, reason, now)? {
-        Disposition::Kept(at) => return Ok(Discarded::AnotherOneStays(at)),
+        Disposition::Kept { at, .. } => return Ok(Discarded::AnotherOneStays(at)),
         Disposition::Managed(id) => crate::logging::info(
             "Moved a file Vapor removed on this device to the trash",
             &[
@@ -13438,6 +13447,7 @@ fn remove_dir_preserving_unsynced(
                         queue_removal_on_a_worker(state_db, &child, now)?;
                     }
                     Err(error) => {
+                        walk_for_what_waits_aside(state_db, &child, now);
                         return Err(format!("cannot delete {}: {error}", child.display()));
                     }
                 }
@@ -13707,7 +13717,7 @@ struct SetAside {
     path: PathBuf,
     /// The file as it was right after its rename. An edit that came
     /// before the rename shows in it.
-    seen: Option<SizeAndTime>,
+    seen: Option<FileAside>,
 }
 
 /// Two-way download apply that closes the check-then-act window. The
@@ -13762,7 +13772,7 @@ fn apply_downloaded_payload_keep_both(
         if let Some(file) = set_the_local_file_aside(plan, tries)? {
             set_aside.push(file);
         }
-        match apply_downloaded_payload(env, plan, fs_ops::noclobber_rename_in_its_folder) {
+        match apply_downloaded_payload(env, plan, fs_ops::noclobber_rename_on_this_device) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists && tries < LANDING_TRIES => {}
             done => break done,
@@ -13776,7 +13786,7 @@ fn apply_downloaded_payload_keep_both(
         // Give the last file its name back, so a failed apply changes
         // nothing. When a program took the name, both files stay.
         if let Some(file) = set_aside.pop()
-            && fs_ops::noclobber_rename_in_its_folder(&file.path, &plan.local_path)
+            && fs_ops::noclobber_rename_on_this_device(&file.path, &plan.local_path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
         {
             set_aside.push(file);
@@ -13833,7 +13843,9 @@ fn set_the_local_file_aside(plan: &TransferPlan, tries: usize) -> Result<Option<
     );
     match fs::rename(&plan.local_path, &path) {
         Ok(()) => Ok(Some(SetAside {
-            seen: size_and_time(&path),
+            seen: FileAside::at(&path, &plan.local_path, constants::trash::REASON_REPLACED)
+                .ok()
+                .flatten(),
             path,
         })),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -13861,7 +13873,7 @@ impl JudgeOfTheSetAside<'_> {
     /// saw. With no such hash (a large file, a file written after the
     /// worker read it) the file counts as diverged.
     fn needs_no_copy(&self, file: &SetAside) -> Option<Displaced> {
-        let (size_bytes, modified_at) = file.seen?;
+        let (size_bytes, modified_at) = file.seen.as_ref()?.size_and_time();
         let hash = self
             .displaced_hash
             .and_then(|hash| hash.of_file_with(size_bytes, modified_at));
@@ -13880,8 +13892,9 @@ enum Settled {
     KeptAsACopy,
 }
 
-/// Ends the time of a file under the name that a landing gave it: it goes
-/// when nobody needs its bytes, and is a conflict copy otherwise.
+/// Ends what the landing has to do with a file that it moved aside: it goes
+/// when nobody needs its bytes and no program has it open
+/// ([`crate::files_aside`]), and is a conflict copy when somebody does.
 fn settle_the_set_aside(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
@@ -13892,9 +13905,8 @@ fn settle_the_set_aside(
     now: SystemTime,
 ) -> Result<Settled, String> {
     if let Some(held) = judge.needs_no_copy(file)
-        && removed_as_it_was(file)
+        && waits_to_go(env, file)
     {
-        let _ = env.tags.remove(&file.path);
         return Ok(Settled::Dropped(held));
     }
     let copy = crate::conflict::rename_to_a_copy(
@@ -13921,17 +13933,17 @@ fn settle_the_set_aside(
     Ok(Settled::KeptAsACopy)
 }
 
-/// Removes a file that a landing moved aside and whose bytes nobody
-/// needs. `false` when it is not the file that was compared: a program
-/// that has a file open writes to it under each name, and that write is
-/// an edit. A write that comes after this look is lost.
-fn removed_as_it_was(file: &SetAside) -> bool {
+/// Hands a file that a landing moved aside, and whose bytes nobody needs, to
+/// the pass that removes it. `false` when it is not the file that was
+/// compared: a program that has a file open writes to it under each name,
+/// and that write is an edit.
+fn waits_to_go(env: &ExecutionEnv<'_>, file: &SetAside) -> bool {
     #[cfg(test)]
     hooks::run(&hooks::BEFORE_AN_ASIDE_GOES);
-    if size_and_time(&file.path) != file.seen {
+    let Some(seen) = file.seen.as_ref().filter(|seen| seen.is_as_it_was()) else {
         return false;
-    }
-    let _ = fs::remove_file(&file.path);
+    };
+    env.files_aside.add(seen.clone());
     true
 }
 
@@ -14554,6 +14566,9 @@ mod tests {
         syncing_since: SystemTime,
         /// The trash of the profile, for the tests that have one.
         trash: Option<Arc<crate::trash::LocalTrash>>,
+        /// The old files that wait, and their passes. One runs after each
+        /// tick.
+        files_aside: crate::files_aside::Passes,
         /// What the runtime would know of disks at the two roots.
         volumes: Option<crate::volumes::VolumeBoundary>,
         /// The ignore rules of the profile, for the tests that have them.
@@ -14613,8 +14628,10 @@ mod tests {
             let clock = Arc::new(ManualClock::at_now());
             let provider = make(&cloud_root);
             let app = DaemonApp::new_with_clock(provider, clock.clone());
-            let state_db = DurableStateDb::open(temp.path().join("state/vapor.sqlite"))
+            let mut state_db = DurableStateDb::open(temp.path().join("state/vapor.sqlite"))
                 .expect("open state db");
+            let files_aside = crate::files_aside::Passes::start(&mut state_db, Some(&local_root))
+                .expect("no file waits");
             Self {
                 local_root,
                 cloud_root,
@@ -14641,6 +14658,7 @@ mod tests {
                 feed_reads: crate::remote_sync::FeedReads::default(),
                 syncing_since: timestamp_ms(0),
                 trash: None,
+                files_aside,
                 volumes: None,
                 synced_files: Vec::new(),
                 path_filter: None,
@@ -14741,6 +14759,7 @@ mod tests {
                 local_echoes: &mut self.local_echoes,
                 remote_echoes: &mut self.remote_echoes,
                 trash: self.trash.as_ref(),
+                files_aside: self.files_aside.files(),
                 device_room: None,
                 local_changes_pending: self.local_changes_pending,
                 walk_running: self.walk_running,
@@ -14766,7 +14785,29 @@ mod tests {
                 .expect("advance");
             admit(&mut self.app);
             self.executor.send_waiting_probes(&mut self.app, &env);
+            self.end_the_files_aside(now);
             report
+        }
+
+        fn end_the_files_aside(&mut self, now: SystemTime) {
+            self.files_aside.are_due();
+            self.files_aside
+                .tick(
+                    &mut self.state_db,
+                    &crate::files_aside::Profile {
+                        trash: self.trash.as_ref(),
+                        tags: &self.tags,
+                        device_id: self.device_id,
+                        local_root: Some(&self.local_root),
+                        sync_mode: self.sync_mode,
+                        path_filter: self.path_filter.as_deref(),
+                        mode: &crate::provider_jobs::ProviderCallMode::Inline,
+                        may_start: true,
+                        now,
+                        clock: self.clock.now(),
+                    },
+                )
+                .expect("a pass over the files that wait");
         }
 
         /// Adopts the local root as a profile does at its first contact:
@@ -14847,6 +14888,7 @@ mod tests {
                     local_echoes: &mut self.local_echoes,
                     remote_echoes: &mut self.remote_echoes,
                     trash: self.trash.as_ref(),
+                    files_aside: self.files_aside.files(),
                     device_room: None,
                     local_changes_pending: false,
                     walk_running: false,
@@ -14868,6 +14910,7 @@ mod tests {
                     .advance(&mut self.app, &mut self.state_db, &mut env, self.now)
                     .expect("advance");
                 self.executor.send_waiting_probes(&mut self.app, &env);
+                self.end_the_files_aside(self.now);
                 total.completed += report.completed;
                 total.failed += report.failed;
                 total.mirror_reverts += report.mirror_reverts;
@@ -25385,6 +25428,7 @@ mod tests {
             local_echoes: &mut fixture.local_echoes,
             remote_echoes: &mut fixture.remote_echoes,
             trash: None,
+            files_aside: fixture.files_aside.files(),
             device_room: None,
             local_changes_pending: false,
             walk_running: false,
@@ -31038,6 +31082,7 @@ mod tests {
                 local_echoes: &mut fixture.local_echoes,
                 remote_echoes: &mut fixture.remote_echoes,
                 trash: None,
+                files_aside: fixture.files_aside.files(),
                 device_room: None,
                 local_changes_pending: false,
                 walk_running: false,
@@ -36443,6 +36488,102 @@ mod tests {
         assert!(nothing_waits_aside(&root));
     }
 
+    /// The program that has the file open saves after the landing is over.
+    #[test]
+    fn a_landing_leaves_the_old_file_to_a_program_that_has_it_open() {
+        use std::io::Write as _;
+        for the_trash_is_on in [true, false] {
+            let case = format!("a trash: {the_trash_is_on}");
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            fixture.trash = Some(Arc::new(crate::trash::LocalTrash::new(
+                "default",
+                root.with_file_name("trash"),
+                crate::trash::TrashSettings {
+                    enabled: the_trash_is_on,
+                    ..crate::trash::TrashSettings::default()
+                },
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            )));
+            std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+            let local = root.join("doc.txt");
+            seed_synced_file(&mut fixture, &local, b"synced");
+            let mut program = std::fs::File::options()
+                .append(true)
+                .open(&local)
+                .expect("open since before");
+            fixture
+                .files_aside
+                .ask(Arc::new(vapor_platform::InMemoryOpenFiles::answering(
+                    |_| vapor_platform::Hold::Program(None),
+                )));
+
+            let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+            program.write_all(b" and edited").expect("a late save");
+            drop(program);
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(std::fs::read(&local).expect("landed"), b"from the cloud");
+            assert!(nothing_waits_aside(&root), "{case}");
+            let entries = fixture.trash.as_ref().expect("a trash").list();
+            if the_trash_is_on {
+                assert_eq!(bodies_in(&root), ["from the cloud"], "{case}");
+                assert_eq!(entries.len(), 1, "{case}");
+                assert_eq!(entries[0].original_path, local);
+                let entry = root.with_file_name("trash").join(&entries[0].id);
+                assert_eq!(
+                    std::fs::read(entry.join("doc.txt")).expect("the old version"),
+                    b"synced and edited"
+                );
+            } else {
+                assert!(entries.is_empty());
+                assert_eq!(bodies_in(&root), ["from the cloud", "synced and edited"]);
+                let copies = fixture.conflict_copies_of("doc");
+                assert!(
+                    queued_kinds(&fixture)
+                        .contains(&(PendingIntentKind::Upload, copies[0].clone())),
+                    "the copy goes up"
+                );
+            }
+        }
+    }
+
+    /// The files of the folder wait in it until nobody has them, so the
+    /// folder is not empty when its own removal comes.
+    #[test]
+    fn with_no_trash_a_folder_that_the_cloud_removed_goes_after_its_files() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        fixture.trash = Some(Arc::new(crate::trash::LocalTrash::new(
+            "default",
+            root.with_file_name("trash"),
+            crate::trash::TrashSettings {
+                enabled: false,
+                ..crate::trash::TrashSettings::default()
+            },
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )));
+        let trash = Arc::into_inner(fixture.trash.take().expect("a trash"))
+            .expect("one owner")
+            .with_waiting_files(fixture.files_aside.files().clone());
+        fixture.trash = Some(Arc::new(trash));
+        std::fs::create_dir_all(root.join("docs/sub")).expect("folders");
+        for name in ["docs/a.txt", "docs/sub/b.txt"] {
+            seed_synced_file(&mut fixture, &root.join(name), b"synced");
+        }
+
+        run_one(&mut fixture, "docs", PendingIntentKind::ApplyRemoteDelete);
+        for minute in 1..=3 {
+            run_the_queue_at(
+                &mut fixture,
+                fixture_now() + Duration::from_secs(60 * minute),
+            );
+        }
+
+        assert_eq!(names_in(&root), Vec::<String>::new());
+        assert!(queued_kinds(&fixture).is_empty());
+    }
+
     #[test]
     fn an_edit_written_into_a_file_that_a_landing_set_aside_is_a_conflict_copy() {
         let mut fixture = Fixture::new();
@@ -36543,6 +36684,43 @@ mod tests {
         assert!(!source.exists(), "the file moved");
         assert_eq!(std::fs::read(&target).expect("moved"), edit);
         assert_the_index_calls_it_an_edit(&fixture, &target);
+    }
+
+    /// A share of a Mac has no rename that refuses a taken name. A file there
+    /// follows a rename in the cloud all the same, with no download.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_a_share_follows_a_rename_in_the_cloud() {
+        use std::os::unix::fs::MetadataExt;
+        fs_ops::a_share::pretend();
+        let mut fixture = Fixture::new();
+        let (source, target) = start_download_of_a_file_renamed_in_the_cloud(&mut fixture);
+        let node = std::fs::metadata(&source).expect("the file").ino();
+
+        let report = fixture.run_to_quiescence(12);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(!source.exists(), "the file moved");
+        assert_eq!(std::fs::metadata(&target).expect("moved").ino(), node);
+    }
+
+    #[test]
+    fn a_file_on_a_share_that_lost_a_race_gets_its_conflict_name() {
+        fs_ops::a_share::pretend();
+        let mut fixture = Fixture::new();
+        let [from, to] = ["doc.txt", "doc~conflict-testdev-1766000000000.txt"]
+            .map(|name| fixture.local_root.join(name));
+        std::fs::write(&from, b"mine").expect("the local version");
+        let rename = ConflictRename {
+            from: from.clone(),
+            to: to.clone(),
+            at: fixture_now(),
+        };
+
+        rename_to_the_conflict_name(&rename, &mut fixture.local_echoes, &fixture.tags);
+
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).expect("the copy"), b"mine");
     }
 
     fn assert_the_index_calls_it_an_edit(fixture: &Fixture, path: &Path) {
@@ -36723,6 +36901,44 @@ mod tests {
         assert!(names_in_the_trash(&fixture).is_empty());
         assert!(
             queued_kinds(&fixture).contains(&(PendingIntentKind::Upload, local)),
+            "{:?}",
+            queued_kinds(&fixture)
+        );
+    }
+
+    /// The file is aside, it is not the one that was compared, and its folder
+    /// takes no change any more. Only a walk gives it its name back.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_get_its_name_back_in_a_removed_folder_asks_for_a_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = Fixture::new();
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir(&inbox).expect("folder");
+        let local = inbox.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let mode = |folder: &Path, mode| {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        let [_, _, (_, mut trash)] = each_kind_of_trash(&fixture);
+        assert!(!trash.settings().enabled);
+        let saved = local.clone();
+        trash.before_move = Some(Arc::new(one_time(move || save(&saved, b"saved between"))));
+        let folder = inbox.clone();
+        trash.after_move = Some(Arc::new(move || mode(&folder, 0o555)));
+        fixture.trash = Some(Arc::new(trash));
+
+        let report = run_one(&mut fixture, "Inbox", PendingIntentKind::ApplyRemoteDelete);
+
+        mode(&inbox, 0o755);
+        if local.exists() {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert!(crate::conflict::waits_aside(&local));
+        assert!(
+            queued_kinds(&fixture).contains(&(PendingIntentKind::ReconcileSubtree, inbox)),
             "{:?}",
             queued_kinds(&fixture)
         );

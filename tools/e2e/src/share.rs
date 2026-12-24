@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::Failure;
@@ -24,6 +25,20 @@ const EXPORTS: &str = "/etc/exports";
 pub enum Protocol {
     Smb,
     Nfs,
+}
+
+/// The servers, their settings, and the mounts are the ones of the whole
+/// machine, and a share that starts takes the server away from another one
+/// for a moment. So one scenario at a time has shares. It holds this for
+/// longer than each of them.
+pub struct Turn(#[expect(dead_code, reason = "held, not read")] MutexGuard<'static, ()>);
+
+impl Turn {
+    /// Waits until no other scenario of this run has a share.
+    pub fn take() -> Self {
+        static SHARES: Mutex<()> = Mutex::new(());
+        Self(SHARES.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 #[derive(Debug)]
@@ -53,7 +68,7 @@ impl Share {
     }
 
     /// Serves a new folder and mounts it under `directory`.
-    pub fn create(directory: &Path, protocol: Protocol) -> Result<Self, Failure> {
+    pub fn create(_turn: &Turn, directory: &Path, protocol: Protocol) -> Result<Self, Failure> {
         // Here too, for a caller that did not ask for the need.
         if let Some(refusal) = Self::blocker() {
             return Err(Failure::new(refusal));

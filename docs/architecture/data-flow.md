@@ -2497,9 +2497,8 @@ Nobody compared the file that it saved, so each step keeps it:
   and the download waits: `vapor status` says that it waits for its file
   to stay the same, the wait costs no attempt, and the download comes
   again after it. A file that was moved aside goes when its bytes are
-  the ones of the last sync or of the payload, and its size and its time
-  are read one more time right before that. Any other one is a conflict
-  copy.
+  the ones of the last sync or of the payload, as the next section says.
+  Any other one is a conflict copy.
 - **A landing and a removal ask the ignore rules again.** A rule can
   hide the file while it downloads, or while Vapor asks the cloud about
   its removal, and so can a new spelling of its folder. The work then
@@ -2529,21 +2528,138 @@ Nobody compared the file that it saved, so each step keeps it:
 
 This has limits:
 
-- A program that has a file open can write into it under each name. A
-  write that comes after the last look at a file that then goes is lost.
 - A save that leaves the size and the modification time as they were is
   not seen.
 - A one-way mode has one side that decides. A `pull-only` download
   replaces the file at its name, and a mirror removal takes what it
   finds there. An overwrite has no undo.
 - On a network share a Mac has no rename that refuses a taken name. When
-  the folder on this device is on one, Vapor looks at the name right
-  before a plain rename, and a file that a program saves in that instant
-  is replaced. A cloud folder there has another way (§A new name on a
-  network share).
+  the folder on this device is on one, Vapor looks at the name and then
+  renames. What the Mac knows of a folder there can be a minute old, so the
+  look can miss a file that another device saved in the last minute under a
+  name that was free before. A download, a restore from the trash, a
+  rename that follows one in the cloud, or a file that gets its own name
+  back then replaces that file, and no trash has it. An answer to a conflict takes only a name that it freed
+  itself right before. A cloud folder on a share has another way (§A new
+  name on a network share).
+- A folder that a Mac removes when it is empty takes a file with it that
+  came in that instant, when the name of the file starts with `._`. No
+  call of macOS prevents it.
 - An item whose way to the trash is a copy goes entry by entry after it,
   each while it is as the copy read it. A file that a program puts in the
   place of one between that look and the removal goes too.
+
+### A file that a program has open
+
+A program that has a file open writes on into it after Vapor renamed it,
+and also after Vapor removed it. Then nobody can reach what it wrote. So
+no file of the user goes for good right after a look at it. Four steps
+come in this order (`core/daemon/src/files_aside.rs`):
+
+1. The file gets a temporary name of Vapor in its folder. No program
+   opens it by its old path after that.
+2. Vapor asks the system which program can still write into it: one that
+   has it open to write, or that has it mapped so that a write reaches the
+   file (`OpenFiles` in `platform-abstractions.md`).
+3. Vapor reads the size and the times of the file one more time. A program
+   that closed the file before the question shows here. A write through a
+   mapping sets no modification time, but on APFS the end of the mapping
+   sets the change time.
+4. The file goes when nobody has it and nothing changed.
+
+HFS+, exFAT, and FAT32 keep no change time that shows the end of a
+mapping, so nothing there says for sure that nobody wrote. On such a disk
+each old version goes to the trash, by a rename on the same disk, and from
+there with the retention window. With the trash off, or on a volume that
+refuses a folder for the trash, the look decides. A trash that fails for
+another cause, such as a full disk, is no such case: the file gets its name
+back or is a conflict copy. A share whose server gives the trash folder and
+the local folder two file systems counts as one that refuses the folder,
+because no rename goes from one to the other.
+
+The question looks at each process of the user. That takes about 0.1
+seconds of CPU, for one file and for a thousand. So the daemon does not
+ask for each file: an old version that a download replaced, and with the
+trash off a file that the cloud removed, wait under their temporary name.
+One pass on a worker asks about all of them, at most 1,000 files with one
+question, and ends the files of a question before the next one. The
+first pass comes at once.
+The next one comes 3 seconds after it at the earliest, and never sooner
+than 50 times the time that the last question took. There is no pass under
+`Suspended`, none while the profile waits for its local folder, and none
+when no file waits. A paused profile has passes too, because they only end
+work that is done. A pass that can end no file doubles the distance to the
+next one, up to 5 minutes. When five passes could not end a file, the log
+names it. It writes one line for all such files, and one when none is left.
+
+**What becomes of a file that a program has.** It goes to the trash, by a
+rename, so the program writes on into the file there. `vapor trash list`
+gives the reason `replaced` for an old version. With the trash off, or
+when only a copy could take the file to the trash, it gets its name back.
+When another file has the name, as after a download, it gets the name of a
+conflict copy. The same happens to a file that changed while it waited.
+
+**An answer asks for itself.** `prefer-cloud` for a folder, with the trash
+off or on another volume, asks about every file in the folder. When a
+program has one open, the whole folder gets its name back, and the
+question opens again. It names the file, and the program when the system
+gives a name. It names an entry that cannot be removed, or a folder that
+cannot be read, the same way. A program that works in the folder can open
+a file by a relative path after the question. So with the trash off Vapor
+asks a second time right before the folder goes. With the trash on another
+volume it asks one time, after the copy.
+`vapor decisions resolve` for a conflict asks about its version, and the
+answer is refused with the same reason.
+
+**A folder with another name.** A file that waits goes along when its
+folder gets another name. Vapor follows a rename that it makes itself. For
+one that you make, the next scan of the folder finds the file by its
+temporary name, which no other file has. A file whose folder is nowhere is
+forgotten after 10 minutes.
+
+**A stop.** Each file that waits has an entry in the state database
+(`files_aside.`), so the next start goes on with it, however long that
+takes. No scan shows such a file, none sends it to the cloud, and the
+cleanup of old staging files leaves it alone. The last pass runs when the
+daemon stops, and when a profile leaves, but not under `Suspended` and not
+while the local folder is away. It waits 2 seconds at most, and at the stop
+of the daemon no longer than the deletions leave of their 4 seconds. A file
+that it does not end keeps its entry. `vapor profiles remove` and `vapor uninstall` end what a
+crash left. When the profile has another local folder at the next start,
+that start ends the files in the old one. A file that is not there keeps
+its entry for the next starts, until 30 days after the first one that did
+not find it. These three ask no trash. A file that a
+program can have open gets its name back or is a conflict copy, also where
+nobody can be asked. A file with no entry is one that a crash
+left before the entry was written. The next scan gives it its name back or
+makes it a conflict copy.
+
+This has limits too:
+
+- The system shows a user the programs of that user. A program of another
+  user, or of the system, that has the file open is not seen, and what it
+  writes after the removal is lost.
+- Nobody can be asked about a file on a network share, and on Windows. With
+  the trash on, each old version goes to the trash there. With the trash
+  off, or on a share that refuses a folder for it, the look at the size and
+  the times is all there is. What a program writes into the old version
+  after that is lost. The same holds
+  for HFS+, exFAT, and FAT32, where what a program wrote through a mapping
+  that it ended before the question is lost with the trash off, or on a
+  volume that refuses a folder for it.
+- On Linux a second write through one mapping can leave no trace in the
+  times of the file. When the program ends the mapping before the question,
+  that write is lost.
+- A program that works in a folder can open a file of it in the moment in
+  which the folder goes, with the trash off or on another volume. What it
+  writes after that is lost.
+- A conflict copy has a name of its own. A rule that you add while an old
+  version waits, and that names exactly that file, does not match the
+  copy, so the copy goes to the cloud. A rule with a wildcard that matches
+  both names hides both.
+- A mirror asks nobody. Its other side decides.
+- A program can have a file in the trash open when the retention of the
+  trash ends. The file goes then.
 
 ### The check after a Google Drive overwrite
 

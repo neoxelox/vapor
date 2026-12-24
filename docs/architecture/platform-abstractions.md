@@ -367,15 +367,18 @@ all the same. Measured in a guest with macOS 27.2:
 | APFS | yes | yes | one call |
 | HFS+ | no | yes | one call |
 | exFAT, FAT32 | no | no | a look at the name, then a plain rename |
-| SMB, NFS | no | no | in the cloud folder, a claim of the name and then a plain rename; in the folder on this device, a look at the name and then a plain rename, and only for a new name in the same folder |
+| SMB, NFS | no | no | in the cloud folder a claim of the name, then a plain rename; in the folder on this device a look at the name, then a plain rename |
 
-The folder on this device could take no download on a share on which
-nothing gets a new name in its own folder. So a file that lands there,
-that goes aside, or that gets its name back uses
-`fs_ops::noclobber_rename_in_its_folder`. It replaces a file that another
-device saved under the name and that this device does not know of yet: a
-Mac remembers what a folder of a share holds for some seconds, up to a
-minute.
+A share on which nothing gets a new name could take no download and give
+nothing back from the trash. So each rename of the folder on this device uses
+`fs_ops::noclobber_rename_on_this_device`: a look at the name, and then a
+plain rename. The look can be wrong there. A Mac remembers what a folder of
+a share holds for some seconds, up to a minute, so a file that another
+device just saved under the name can be replaced (`data-flow.md`, §A save
+in the middle of a step). `fs_ops::a_look_can_be_old_in` says whether a
+folder is on a share. A name of Vapor needs no look
+(`rename_to_a_name_of_vapor`): a temporary name, and a name in an entry of
+the trash.
 
 On a disk of this device a plain rename follows at once. Two moves
 through this function do not replace each other there, from two threads
@@ -397,10 +400,10 @@ does not matter for the trash and for conflict copies, whose names Vapor
 picks. A folder that holds something is never replaced, because no
 rename takes the place of one.
 
-An empty file that claims the name first would not close the gap. The
-claim and the rename over it are two steps as well, exFAT and FAT32 give
-an empty file no number that stays, and a stop between the steps leaves
-an empty file under a name of the user.
+On a disk of this device an empty file that claims the name first would
+not close the gap. The claim and the rename over it are two steps as
+well, exFAT and FAT32 give an empty file no number that stays, and a stop
+between the steps leaves an empty file under a name of the user.
 
 A move into another folder first puts an empty hidden file there
 (`.vapor-tmp-hold-`), and removes it after the move. It keeps the folder
@@ -529,6 +532,29 @@ unlink.
 The fake (`InMemoryTrashBin`) moves into a directory the test owns and
 can be told to refuse, which is how the fallback is tested. The fake
 and the native bin run the same contract test.
+
+### `OpenFiles`
+
+Which program can still write into a file: one that has it open to write,
+or that has it mapped so that a write reaches the file. A program that
+only reads does not count. `holds()` takes any number of files and looks
+at each process of the user one time, which takes about 0.1 seconds of CPU
+on a Mac with 700 processes. So it runs on a worker, and the caller
+collects its files first. An answer is one of four: nobody, a program
+(with its name when the system gives one), no answer this time, or nobody
+can be asked about this file. What Vapor does with each one is in
+`data-flow.md` (§A file that a program has open).
+
+| OS | Mechanism | Status |
+|---|---|---|
+| macOS | `libproc`: the open files of each process, and the regions of its memory that a file is behind | Shipped. It finds a file by the number of its volume and its own number. That holds on APFS, HFS+, exFAT, and FAT32, also after a rename. |
+| Linux | `/proc/<pid>/fd`, `fdinfo`, and `maps` | Shipped, for ext2 to ext4, XFS, Btrfs, F2FS, tmpfs, ZFS, and overlayfs |
+| Windows | the Restart Manager (`RmGetList`) | Planned. Nobody can be asked today. |
+
+Nobody can be asked about a file on a network share, because its numbers
+are the ones of the server. The system shows a user the processes of that
+user only. The fake (`InMemoryOpenFiles`) answers as the test says, and
+runs the same contract test as the native one.
 
 ### `ProxySettings`
 
@@ -695,6 +721,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 | `FilesystemCapabilities` | shipped (xattr) | shipped (xattr, side-file fallback) | stub |
 | `ProcessSupervisor` | shipped (signals) | shipped (signals) | stub |
 | `TrashBin` | shipped (`NSFileManager`) | shipped (freedesktop trash) | stub |
+| `OpenFiles` | shipped (`libproc`) | shipped (`/proc`) | stub |
 | `ProxySettings` | shipped (System Configuration, scripts in CFNetwork) | none to read; the environment carries it | reports none |
 | `MountTable` | shipped (`getfsstat`) | shipped (`/proc/self/mountinfo`) | reports none |
 | `VolumeSpace` | shipped (`statfs`) | shipped (`statvfs`) | stub |

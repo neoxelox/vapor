@@ -297,9 +297,10 @@ pub fn question(path: &Path, local_is_dir: bool, shown: &[Unvouched]) -> String 
 /// Whether the question `asked` about the file here at `path` shows a
 /// cloud file as its reason. A question with no reason was asked by a
 /// walk that did not list the cloud folder. Read from the text of the
-/// question, with no parse of its evidence.
+/// question, with no parse of its evidence. What [`Asking::after`] says
+/// comes before that text.
 pub fn shows_a_file(path: &Path, asked: &str) -> bool {
-    asked != question(path, false, &[])
+    !asked.ends_with(&question(path, false, &[]))
 }
 
 /// Whether the side on this device was a folder when Vapor asked, as
@@ -577,6 +578,17 @@ impl Asking {
             options: options(local_is_dir).into(),
             evidence: evidence(local_is_dir, shown),
         }
+    }
+
+    /// The same question after an answer that could not remove the side on
+    /// this device, for the reason `why`. It comes first: the same answer
+    /// ends the same way until the user changed it.
+    pub fn after(mut self, why: &str) -> Self {
+        self.question = format!(
+            "Vapor could not remove the side on this device: {why}. Change that before you choose the cloud side again. {}",
+            self.question
+        );
+        self
     }
 
     /// About the link, or the special file, that is here at `path`.

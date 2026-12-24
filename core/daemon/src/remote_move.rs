@@ -475,7 +475,7 @@ impl DeviceRenames<'_> {
         let renamed = if same_entry {
             fs::rename(here, to)
         } else {
-            vapor_platform::fs_ops::atomic_noclobber_rename(here, to)
+            vapor_platform::fs_ops::noclobber_rename_on_this_device(here, to)
         };
         if let Err(error) = renamed {
             return refused(&format!("the rename failed: {error}"));

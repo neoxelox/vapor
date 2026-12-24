@@ -135,7 +135,7 @@ implementations behind a stable trait surface, not a rewrite.
 
 ### Wave 12: Windows platform implementations (optional)
 
-- `core.md` C6-1 … C6-10, C6-12, C6-13, C6-15: Windows native impls for every trait
+- `core.md` C6-1 … C6-10, C6-12, C6-13, C6-15, C6-17: Windows native impls for every trait
   (ReadDirectoryChangesW, Task Scheduler, Credential Manager,
   power/thermal signals, `GetLastInputInfo`, NTFS ADS, console-ctrl),
   the Windows distribution trust chain doc, and the named-pipe IPC

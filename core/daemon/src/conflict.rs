@@ -115,7 +115,9 @@ pub fn conflict_copy_path(
 }
 
 /// Whether an item that had the name of `original` waits in its folder
-/// under the name that [`aside_path`] gave it.
+/// under the name that [`aside_path`] gave it. One whose name was too long
+/// for the temp name can be it. An old file that nobody needs is none
+/// ([`crate::files_aside`]).
 pub fn waits_aside(original: &Path) -> bool {
     let (Some(folder), Some(wanted)) = (original.parent(), original.file_name()) else {
         return false;
@@ -126,10 +128,35 @@ pub fn waits_aside(original: &Path) -> bool {
                 .file_name()
                 .to_str()
                 .and_then(set_aside_original_name)
-                .flatten()
-                .is_some_and(|name| wanted == name)
+                .is_some_and(|name| name.is_none_or(|name| wanted == name))
+                && !crate::files_aside::waits(&entry.path())
         })
     })
+}
+
+/// Gives the item at `aside` its name `original` back, or the one of a
+/// conflict copy when another item has its name by now. Returns where it
+/// is.
+pub fn give_its_name_back(
+    aside: &Path,
+    original: &Path,
+    device_id: &str,
+    now: SystemTime,
+) -> io::Result<PathBuf> {
+    match vapor_platform::fs_ops::noclobber_rename_on_this_device(aside, original) {
+        Ok(()) => return Ok(original.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let copy = rename_to_a_copy(aside, original, device_id, now)?;
+    crate::logging::warning(
+        "Kept both versions of a file that a program saved, or has open, while Vapor removed one",
+        &[
+            ("canonical", original.display().to_string()),
+            ("conflict_copy", copy.display().to_string()),
+        ],
+    );
+    Ok(copy)
 }
 
 /// Gives the item at `from`, a file or a folder, the first name of a copy
@@ -152,7 +179,7 @@ pub fn rename_to_a_copy(
         });
         #[cfg(test)]
         BEFORE_THE_RENAME_TO_A_COPY.with(|hook| hook.borrow_mut().take().map(|hook| hook(&name)));
-        match vapor_platform::fs_ops::noclobber_rename_in_its_folder(from, &name) {
+        match vapor_platform::fs_ops::noclobber_rename_on_this_device(from, &name) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken.push(name),
             renamed => return renamed.map(|()| name),
         }
@@ -388,18 +415,20 @@ impl std::fmt::Display for KeepError {
 /// would delete the cloud file. So the kept copy and the file under the
 /// name change places in one exchange, and the name is never empty. The
 /// replaced version then goes to the trash from the name of the kept
-/// copy, recorded under the name it had. A volume with no exchange
-/// leaves the name empty for the moment between two renames: the file
-/// under the name is set aside under a temp name that carries its name
-/// ([`aside_path`]), and the kept copy moves onto the name with a rename
-/// that never replaces anything (a file that appears there meanwhile
-/// stays, and the answer stops). Only then does the replaced version go
-/// to the trash. A crash in that moment leaves the set-aside file, which
-/// the next walk puts back at its name, or keeps as a conflict copy
-/// when the name holds other bytes. A kept copy that is gone stops the
-/// answer before anything moves. A step that fails undoes the steps
-/// before it where it can, so the question opens again with the
-/// versions it had. The other copies go last.
+/// copy, recorded under the name it had. A volume with no exchange (HFS+,
+/// exFAT, FAT32, a network share) leaves the name empty for the moment
+/// between two renames: the file under the name is set aside under a temp
+/// name that carries its name ([`aside_path`]), and the kept copy moves
+/// onto the name with a rename that never replaces anything (a file that
+/// appears there meanwhile stays, and the answer stops). Only then does
+/// the replaced version go to the trash. A crash in that moment leaves the
+/// set-aside file, which the next walk puts back at its name, or keeps as a
+/// conflict copy when the name holds other bytes. A kept copy that is gone
+/// stops the answer before anything moves. A step that fails undoes the steps
+/// before it where it can, so the question opens again with the versions it
+/// had. On a share the answer takes only a name that it freed right before,
+/// so nothing is undone there after the trash was asked. The other copies go
+/// last.
 pub fn keep(
     conflict: &Conflict,
     choice: &str,
@@ -409,7 +438,7 @@ pub fn keep(
         conflict,
         choice,
         vapor_platform::fs_ops::atomic_swap,
-        vapor_platform::fs_ops::atomic_noclobber_rename,
+        vapor_platform::fs_ops::noclobber_rename_on_this_device,
         discard,
     )
 }
@@ -455,11 +484,21 @@ fn keep_with(
             .any(|version| version == destination);
         match replaces_a_version.then(|| swap(kept, destination)) {
             Some(Ok(())) => {
+                let moved_in = node_at(destination);
                 // The replaced version stands under the kept copy's
                 // name now. When the trash refuses it, the exchange is
                 // undone, so no copy holds bytes its name does not
                 // describe.
                 if let Err(error) = discard_one(kept, destination) {
+                    if node_at(destination) != moved_in {
+                        // A program saved a file over the kept version. That
+                        // one gets no other name, and the replaced version
+                        // gets the one of a new copy at the next walk.
+                        return Err(match set_aside_as(kept, destination, &rename) {
+                            Ok(_) => error,
+                            Err(aside) => KeepError::Io(format!("{error}; {aside}")),
+                        });
+                    }
                     return Err(match swap(kept, destination) {
                         Ok(()) => error,
                         Err(undo) => KeepError::Io(format!(
@@ -497,10 +536,32 @@ fn keep_with(
                 } else {
                     None
                 };
+                let on_a_share = destination
+                    .parent()
+                    .is_some_and(vapor_platform::fs_ops::a_look_can_be_old_in);
+                // A name that this answer did not free itself can have a file
+                // that the system does not know of yet.
+                if set_aside.is_none() && on_a_share {
+                    return Err(KeepError::Io(format!(
+                        "cannot move {} to {}: on a network share Vapor cannot tell whether \
+                         another device saved a file under that name a moment ago; give the file \
+                         that name yourself, and the question ends",
+                        kept.display(),
+                        destination.display()
+                    )));
+                }
                 move_onto_the_name(kept, destination, set_aside.as_deref(), &rename)?;
+                let moved_in = node_at(destination);
                 if let Some(aside) = &set_aside
                     && let Err(error) = discard_one(aside, destination)
                 {
+                    // A program saved a file over the kept version, or
+                    // another device could have taken the name that this one
+                    // had. Then nothing moves back, and the replaced version
+                    // waits aside until the next walk makes it a copy.
+                    if on_a_share || node_at(destination) != moved_in {
+                        return Err(error);
+                    }
                     // Both versions get their names back. One that cannot
                     // waits aside, and the next walk gives it one.
                     let undone =
@@ -525,9 +586,25 @@ fn keep_with(
     Ok(())
 }
 
+/// The file at `path`, which stays the same one after a write into it, and
+/// is another one after a save that puts a new file in its place.
+fn node_at(path: &Path) -> Option<vapor_platform::fs_ops::NodeId> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    vapor_platform::fs_ops::node_of_metadata(&metadata)
+}
+
 /// Moves the file under the name aside for a volume with no exchange.
 /// `None` when it is gone already.
 fn set_aside(
+    destination: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<Option<PathBuf>, KeepError> {
+    set_aside_as(destination, destination, rename)
+}
+
+/// [`set_aside`] for a version of `destination` that is at `from`.
+fn set_aside_as(
+    from: &Path,
     destination: &Path,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<Option<PathBuf>, KeepError> {
@@ -553,12 +630,12 @@ fn set_aside(
             destination.display()
         )));
     }
-    match rename(destination, &aside) {
+    match rename(from, &aside) {
         Ok(()) => Ok(Some(aside)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(KeepError::Io(format!(
             "cannot set {} aside: {error}",
-            destination.display()
+            from.display()
         ))),
     }
 }
@@ -1051,6 +1128,143 @@ mod tests {
         assert_eq!(fs::read(folder.join(aside)).expect("read"), b"report.md");
     }
 
+    /// A share of a Mac exchanges no two files and has no rename that refuses
+    /// a taken name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_answer_on_a_share_keeps_each_version() {
+        vapor_platform::fs_ops::a_share::pretend();
+        for kept in ["report.md", THEIRS] {
+            let temp = TempDir::new().expect("temp");
+            let original = seed(temp.path(), &[THEIRS]);
+            let conflict = Conflict::find(&original)
+                .expect("listable")
+                .expect("a conflict");
+
+            let bin = temp.path().join("bin");
+            keep(&conflict, kept, trash_into(&bin)).expect("an answer");
+
+            let folder = original.parent().expect("folder");
+            assert_eq!(names_in(folder), ["report.md"], "{kept}");
+            assert_eq!(fs::read(&original).expect("read"), kept.as_bytes());
+            assert_eq!(names_in(&bin).len(), 1, "{kept}");
+        }
+    }
+
+    /// The trash can take long to refuse a file, and the name of the kept
+    /// version is free all that time.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_answer_on_a_share_that_the_trash_stops_moves_nothing_back() {
+        vapor_platform::fs_ops::a_share::pretend();
+        let temp = TempDir::new().expect("temp");
+        let original = seed(temp.path(), &[THEIRS]);
+        let folder = original.parent().expect("folder").to_path_buf();
+        let conflict = Conflict::find(&original)
+            .expect("listable")
+            .expect("a conflict");
+
+        let refused = keep(&conflict, THEIRS, |_, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+
+        assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
+        assert_eq!(fs::read(&original).expect("read"), THEIRS.as_bytes());
+        let names = names_in(&folder);
+        let [aside] = names
+            .iter()
+            .filter(|name| set_aside_original_name(name) == Some(Some("report.md")))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("the next walk finds the replaced version: {names:?}");
+        };
+        assert_eq!(fs::read(folder.join(aside)).expect("read"), b"report.md");
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_answer_on_a_share_takes_no_name_that_was_free_before() {
+        vapor_platform::fs_ops::a_share::pretend();
+        let temp = TempDir::new().expect("temp");
+        let original = seed(temp.path(), &[THEIRS]);
+        let folder = original.parent().expect("folder").to_path_buf();
+        fs::remove_file(&original).expect("the user removed it");
+        let conflict = Conflict::find(&original)
+            .expect("listable")
+            .expect("a conflict");
+
+        let refused = keep(&conflict, THEIRS, |_, _| panic!("nothing is discarded"));
+
+        let Err(KeepError::Io(text)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(text.contains("give the file that name yourself"), "{text}");
+        assert_eq!(names_in(&folder), [THEIRS]);
+    }
+
+    /// The temp name of a file with a very long name holds no part of it.
+    #[test]
+    fn a_file_with_a_long_name_that_waits_aside_is_found() {
+        let temp = TempDir::new().expect("temp");
+        let long = temp.path().join(format!("{}.md", "n".repeat(250)));
+        let short = temp.path().join("report.md");
+        assert!(!waits_aside(&long) && !waits_aside(&short));
+
+        fs::write(aside_path(&short, "one-1"), b"aside").expect("a file aside");
+        assert!(waits_aside(&short) && !waits_aside(&long));
+        fs::write(aside_path(&long, "one-2"), b"aside").expect("a file aside");
+        assert!(waits_aside(&long));
+    }
+
+    /// The kept version is under the name, a program saves a new file over
+    /// it, and only then the trash refuses the replaced version.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_over_the_kept_version_never_gets_the_name_of_that_version() {
+        for with_an_exchange in [true, false] {
+            let temp = TempDir::new().expect("temp");
+            let original = seed(temp.path(), &[THEIRS]);
+            let folder = original.parent().expect("folder").to_path_buf();
+            let conflict = Conflict::find(&original)
+                .expect("listable")
+                .expect("a conflict");
+            let refuse_after_a_save = |_: &Path, _: &Path| -> io::Result<()> {
+                let new = folder.join("new");
+                fs::write(&new, b"saved")?;
+                fs::rename(&new, &original)?;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            };
+
+            let refused = if with_an_exchange {
+                keep_with(&conflict, THEIRS, exchange, no_clobber, refuse_after_a_save)
+            } else {
+                keep_with(
+                    &conflict,
+                    THEIRS,
+                    no_exchange,
+                    no_clobber,
+                    refuse_after_a_save,
+                )
+            };
+
+            assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
+            assert_eq!(fs::read(&original).expect("read"), b"saved");
+            assert!(
+                !folder.join(THEIRS).exists(),
+                "an exchange: {with_an_exchange}"
+            );
+            assert!(waits_aside(&original), "the next walk makes it a copy");
+            let names = names_in(&folder);
+            assert_eq!(names.len(), 2, "{names:?}");
+            let aside = names
+                .iter()
+                .find(|name| set_aside_original_name(name).is_some())
+                .expect("the replaced version");
+            assert_eq!(fs::read(folder.join(aside)).expect("read"), b"report.md");
+        }
+    }
+
     /// A volume with no exchange of two files, such as an exFAT card, and
     /// a program that has a version open. It writes into it after the last
     /// look, right before the replaced version goes to the trash.
@@ -1097,7 +1311,7 @@ mod tests {
                         SystemTime::UNIX_EPOCH,
                         &|| true,
                     )? {
-                        Disposition::Kept(_) => Err(io::Error::other("a program saved it")),
+                        Disposition::Kept { .. } => Err(io::Error::other("a program saved it")),
                         _ => Ok(()),
                     }
                 },

@@ -1263,6 +1263,56 @@ fn a_folder_renamed_in_the_cloud_is_one_rename_on_this_device() {
     );
 }
 
+/// Another device edits a file and then renames its folder. The old version of
+/// the file waits here for its end when the rename comes.
+#[test]
+fn an_old_file_that_waits_goes_along_with_its_folder() {
+    let mut device = device_with_photos(SyncMode::TwoWay);
+    device.start();
+    device.converge();
+    let original = device.local("Photos/a.jpg");
+    let aside = crate::conflict::aside_path(&original, "waits-in-a-renamed-folder-1");
+    std::fs::write(&aside, b"the version before").expect("the old version");
+    let file = crate::files_aside::FileAside::at(&aside, &original, "replaced")
+        .expect("a look")
+        .expect("a file");
+    let passes = &mut device.running().runtime.files_aside;
+    passes.hold_off();
+    passes.files().add(file);
+
+    device.cloud.rename("Photos", "Pictures");
+    device.converge();
+    let moved = device
+        .local("Pictures")
+        .join(aside.file_name().expect("a name"));
+    assert!(moved.exists(), "it went along");
+    device.running().runtime.files_aside.are_due();
+    device.tick(250);
+
+    assert!(!moved.exists(), "the pass finds it in the folder of now");
+    device.scan();
+    assert_eq!(names_in(&device.local("Pictures")).len(), 4);
+}
+
+/// A share of a Mac has no rename that refuses a taken name.
+#[test]
+fn a_folder_on_a_share_follows_a_rename_in_the_cloud_as_one_rename() {
+    let mut device = device_with_photos(SyncMode::TwoWay);
+    vapor_platform::fs_ops::a_share::pretend_under(&device.watch_root);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    device.cloud.rename("Photos", "Pictures");
+    device.converge();
+
+    assert!(!device.local("Photos").exists());
+    for file in ["2026/b.jpg", "node_modules/pkg/index.js"] {
+        assert!(device.local("Pictures").join(file).exists(), "{file}");
+    }
+    assert_eq!(device.cloud.traffic(), before, "no request for the rename");
+}
+
 #[test]
 fn a_folder_moved_into_another_folder_in_the_cloud_is_one_rename_on_this_device() {
     let mut device = device_with_photos(SyncMode::TwoWay);

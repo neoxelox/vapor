@@ -1719,6 +1719,7 @@ impl MultiProfileRuntime {
             }
             if let Some(workers) = workers {
                 workers.end(&profile_id);
+                slot.runtime.end_the_old_files(None);
             }
             drop(slot);
             return;
@@ -1732,6 +1733,7 @@ impl MultiProfileRuntime {
                 }
                 if let Some(workers) = workers {
                     workers.end(&slot.profile.id);
+                    let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.end_the_old_files(None)));
                 }
                 drop(slot);
                 waker.notify();
@@ -13781,6 +13783,41 @@ mod tests {
         assert_eq!(fixture.stored_records(), [RECORD_OF_THE_DELETION]);
     }
 
+    /// The profile is turned off, or it changed. No scan comes to its folder
+    /// after that.
+    #[test]
+    fn a_profile_that_leaves_ends_its_old_files() {
+        for with_workers in [true, false] {
+            let mut fixture = held_profile();
+            let original = fixture.local.join("doc.txt");
+            let aside = crate::conflict::aside_path(
+                &original,
+                &format!("the-profile-leaves-{with_workers}"),
+            );
+            std::fs::write(&aside, b"old").expect("an old version");
+            let file = crate::files_aside::FileAside::at(&aside, &original, "replaced")
+                .expect("a look")
+                .expect("a file");
+            let passes = fixture
+                .multi
+                .runtime_for("only")
+                .expect("runtime")
+                .files_aside();
+            passes.files().add(file);
+            fixture.multi.transfer_workers = with_workers;
+
+            let slot = fixture.multi.slots.remove(0);
+            let now = fixture.clock.now_system();
+            fixture.multi.retire_slot(slot, now, Retirement::Held);
+            for (_, end) in fixture.multi.retiring.drain(..) {
+                end.join().expect("the end of the runtime");
+            }
+
+            assert!(!aside.exists(), "with workers: {with_workers}");
+            assert!(original.exists());
+        }
+    }
+
     #[test]
     fn a_stop_whose_flush_could_not_store_a_record_stores_it_at_its_end() {
         let mut fixture = held_profile();
@@ -13806,10 +13843,42 @@ mod tests {
             "the flush cannot store the record"
         );
         runtime.state_db_mut().clear_write_faults();
+
+        // The last pass over the old files comes after the record: it can
+        // take the rest of the time, and the record cannot be made again.
+        let original = runtime
+            .sync_scope()
+            .local_root
+            .clone()
+            .expect("a local folder")
+            .join("old.txt");
+        let aside = crate::conflict::aside_path(&original, "waits-at-the-stop-1");
+        std::fs::write(&aside, b"old").expect("an old version");
+        let file = crate::files_aside::FileAside::at(&aside, &original, "replaced")
+            .expect("a look")
+            .expect("a file");
+        let database = runtime.state_db().path().to_path_buf();
+        let stored_at_the_question = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let passes = runtime.files_aside();
+        passes.files().add(file);
+        passes.ask(Arc::new(vapor_platform::InMemoryOpenFiles::answering({
+            let stored = stored_at_the_question.clone();
+            move |_| {
+                let records = crate::root_identity::read_stored(&database, |state_db| {
+                    state_db
+                        .count_states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)
+                });
+                let records = records.expect("a read").expect("a database");
+                stored.store(records, std::sync::atomic::Ordering::SeqCst);
+                vapor_platform::Hold::Nobody
+            }
+        })));
         runtime
-            .end_compared_deletions(Instant::now())
+            .end_compared_deletions(Instant::now() + Duration::from_secs(60))
             .expect("the end of the stop");
         assert_eq!(fixture.stored_records(), [RECORD_OF_THE_DELETION]);
+        let stored = stored_at_the_question.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(stored, 1, "the record was there at the question");
     }
 
     /// Holds the upload of `slow.txt` at its gate, suspends the profile

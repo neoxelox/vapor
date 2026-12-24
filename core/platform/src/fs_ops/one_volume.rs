@@ -83,7 +83,7 @@ fn look_at_entry(
     };
     if found.st_mode & libc::S_IFMT != libc::S_IFDIR {
         let changed = changed(&found);
-        look.note(&Seen::entry(place, &found), changed);
+        look.note(&Seen::noted(place, &found), changed);
         return Ok(());
     }
     let inner = open_dir_at(folder, name)?;
@@ -254,7 +254,7 @@ impl TreeCopy<'_> {
                 let Some(mut target) = self.record.place(made, destination, is_the_item)? else {
                     return Ok(());
                 };
-                self.record.note(&Seen::entry(&self.place, &opened));
+                self.record.note(&Seen::noted(&self.place, &opened));
                 let copied = io::copy(&mut source, &mut target)?;
                 self.record.add_bytes(copied);
                 #[cfg(target_os = "macos")]
@@ -275,7 +275,7 @@ impl TreeCopy<'_> {
                     std::os::unix::fs::symlink(OsStr::from_bytes(&target), destination)
                 });
                 match made {
-                    Ok(()) => self.record.note(&Seen::entry(&self.place, &found)),
+                    Ok(()) => self.record.note(&Seen::noted(&self.place, &found)),
                     Err(error) => self.record.keep(destination, &error),
                 }
                 Ok(())
@@ -283,7 +283,7 @@ impl TreeCopy<'_> {
             // A special file carries no content. The record holds it,
             // so the removal takes it while it stays as it is.
             _ => {
-                self.record.note(&Seen::entry(&self.place, &found));
+                self.record.note(&Seen::noted(&self.place, &found));
                 Ok(())
             }
         }
@@ -310,11 +310,11 @@ impl TreeRemoval<'_> {
             return Err(on_another_volume(shown));
         }
         if found.st_mode & libc::S_IFMT != libc::S_IFDIR {
-            if !self.record.holds(&Seen::entry(&self.place, &found)) {
+            if !holds(self.record, &self.place, &found) {
                 self.tally.left = true;
                 return Ok(());
             }
-            unlink_at(folder, name, 0)?;
+            unlink_at(folder, name, 0).map_err(|error| super::cannot_remove(shown, error))?;
             self.tally.took = true;
             return Ok(());
         }
@@ -360,10 +360,22 @@ impl TreeRemoval<'_> {
             {
                 self.tally.left = true;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(super::cannot_remove(shown, error)),
         }
         Ok(())
     }
+}
+
+/// Whether `record` holds the entry `found` of the place `place`, which is
+/// no folder.
+fn holds(record: &CopyRecord, place: &[u8], found: &libc::stat) -> bool {
+    record.holds(&Seen::entry(place, found)) || record.holds(&Seen::with_names(place, found))
+}
+
+/// [`super::is_as_copied`].
+pub(super) fn is_as_copied(path: &Path, record: &CopyRecord) -> io::Result<bool> {
+    let (parent, name) = parent_and_name(path)?;
+    Ok(holds(record, &[], &stat_at(&parent, &name)?))
 }
 
 /// The state of an entry as a copy reads it, at its place in the tree.
@@ -388,6 +400,24 @@ impl<'a> Seen<'a> {
             size: found.st_size,
             modified: (found.st_mtime, found.st_mtime_nsec),
             changed: (found.st_ctime, found.st_ctime_nsec),
+        }
+    }
+
+    /// What a record notes of an entry that is no folder.
+    fn noted(place: &'a [u8], found: &libc::stat) -> Self {
+        if found.st_nlink > 1 {
+            Self::with_names(place, found)
+        } else {
+            Self::entry(place, found)
+        }
+    }
+
+    /// A file with more names than this one, with no change time: the
+    /// removal of one name sets it for all of them.
+    fn with_names(place: &'a [u8], found: &libc::stat) -> Self {
+        Self {
+            changed: (0, 0),
+            ..Self::entry(place, found)
         }
     }
 
