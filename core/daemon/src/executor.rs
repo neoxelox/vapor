@@ -8179,7 +8179,6 @@ fn continue_plan_directory_delete(
     // by the same rule: a file that it keeps can come down only after
     // the answer, so an expansion would only ask for it again. A
     // mirror asks nothing.
-    let a_file_has_the_name = name.is_some();
     if let Some(name) = name {
         match files_the_index_cannot_vouch_for(
             state_db,
@@ -8268,22 +8267,6 @@ fn continue_plan_directory_delete(
                     };
                 }
             };
-        // The cloud kept this folder for files that no listing shows, and the
-        // user was asked about them. It comes back here as a folder, which
-        // keeps it below. A file with the name of a folder above does not let
-        // it come back, and then the question keeps it.
-        let is_asked_about = a_file_has_the_name
-            && is_folder
-            && match crate::cloud_only_files::is_in_question(state_db, &local) {
-                Ok(is_in_question) => is_in_question,
-                Err(error) => {
-                    return PlanOutcome::Fail {
-                        failure: RetryFailureKind::Transient,
-                        message: format!("cannot read the questions about a folder: {error}"),
-                    };
-                }
-            };
-        let stays = stays || is_asked_about;
         if stays {
             holds_one_that_stays.extend(
                 local
@@ -32989,34 +32972,32 @@ mod tests {
         }
     }
 
-    /// The user removed the folder and made a file with its name. A folder in
-    /// it holds only a file that no listing shows, so the cloud keeps it and
-    /// the user is asked. It cannot come back here, because the file has the
-    /// name of the folder above. The removal comes to its end all the same.
-    #[cfg(unix)]
+    /// One listing in the middle of a look fails, and the next try of that
+    /// folder works. The look goes on, and the removal takes no step more.
     #[test]
-    fn a_removal_ends_when_a_file_stops_a_kept_folder_from_coming_back() {
-        let (mut fixture, _) = a_removed_project(vapor_shared::SyncMode::TwoWay, &[], &[], None);
-        let inner = fixture.cloud_root.join("project/inner");
-        std::fs::create_dir_all(&inner).expect("cloud folder");
-        std::fs::write(inner.join("odd\\name"), b"cloud only").expect("a file that does not sync");
-        let file = fixture.local_root.join("project");
-        std::fs::write(&file, b"a file now").expect("file");
+    fn one_failed_listing_does_not_start_the_look_again() {
+        let fails = std::sync::atomic::AtomicBool::new(true);
+        let (mut fixture, listed) = a_removed_project(
+            vapor_shared::SyncMode::TwoWay,
+            &["build/"],
+            &["project/a.txt", "project/build/x.o"],
+            Some(Box::new(move |folder| {
+                if folder.as_str() == "project/build"
+                    && fails.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(ProviderError::rate_limited(None, "slow down"));
+                }
+                Ok(())
+            })),
+        );
 
         let end = intents_to_the_end_of_the_queue(&mut fixture, 10, 200);
 
-        assert_eq!(end, Some(3), "the folder, the one in it, the folder");
-        let asked: Vec<_> = fixture
-            .state_db
-            .decisions(false)
-            .expect("decisions")
-            .into_iter()
-            .filter(|decision| decision.kind == crate::cloud_only_files::DECISION_KIND)
-            .filter_map(|decision| decision.path)
-            .collect();
-        assert_eq!(asked, [file.join("inner")]);
-        assert!(inner.join("odd\\name").is_file());
-        assert_eq!(std::fs::read(&file).expect("the file stays"), b"a file now");
+        assert_eq!(end, Some(3), "the folder, the file, the folder");
+        let listed = listed.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(listed, 5, "two folders in each look, and one of them again");
+        assert!(fixture.cloud_root.join("project/build/x.o").is_file());
+        assert!(!fixture.cloud_root.join("project/a.txt").exists());
     }
 
     /// The removal of a folder listed its files, and each one has its own

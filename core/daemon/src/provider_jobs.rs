@@ -1684,8 +1684,10 @@ pub(crate) fn list_subtree(
     look: &SubtreeLook,
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<SubtreeListing, ProviderError> {
+    let waits_left = std::cell::Cell::new(LONGEST_WAITS_OF_A_LOOK);
+    let wait = |delay| wait_in_a_look(delay, is_wanted);
     list_subtree_with(root, look, |directory| {
-        list_one_folder(is_wanted, &|delay| wait_in_a_look(delay, is_wanted), || {
+        list_one_folder(is_wanted, &wait, &waits_left, || {
             let (listing, left_out) = provider.enumerate_with_left_out(directory)?;
             Ok(FolderListed {
                 entries: listing.entries,
@@ -1705,10 +1707,15 @@ const FIRST_WAIT_FOR_A_FOLDER: Duration = Duration::from_secs(1);
 /// The longest wait inside a look, which keeps a worker. When the cloud asks
 /// for more, the look fails, and the queue waits.
 const LONGEST_WAIT_FOR_A_FOLDER: Duration = Duration::from_secs(30);
+/// The longest time that one look waits in all, without the time of its
+/// requests. The look keeps a place of the planner, which other work waits
+/// for.
+const LONGEST_WAITS_OF_A_LOOK: Duration = Duration::from_secs(120);
 
 fn list_one_folder(
     is_wanted: &dyn Fn() -> bool,
     wait: &dyn Fn(Duration),
+    waits_left: &std::cell::Cell<Duration>,
     mut enumerate: impl FnMut() -> Result<FolderListed, ProviderError>,
 ) -> Result<FolderListed, ProviderError> {
     let mut tries = 0;
@@ -1729,10 +1736,12 @@ fn list_one_folder(
             _ => None,
         };
         let next = delay.max(asked_for.unwrap_or_default());
-        if tries == TRIES_FOR_A_FOLDER || !error.passes() || next > LONGEST_WAIT_FOR_A_FOLDER {
+        let longest = LONGEST_WAIT_FOR_A_FOLDER.min(waits_left.get());
+        if tries == TRIES_FOR_A_FOLDER || !error.passes() || next > longest {
             return Err(error);
         }
         wait(next);
+        waits_left.set(waits_left.get() - next);
         delay *= 2;
     }
 }
@@ -3586,8 +3595,9 @@ mod tests {
 
     /// One failed request does not throw a look away. The folder is asked for
     /// again after a wait, the one that the cloud asks for when that is longer.
-    /// An error that stays, a wait that is too long, and the fourth failure
-    /// end the look, and so does a daemon that stops.
+    /// An error that stays, a wait that is too long, the fourth failure, and
+    /// waits that are too long in all end the look, and so does a daemon that
+    /// stops.
     #[test]
     fn a_folder_whose_listing_fails_for_a_moment_is_asked_for_again() {
         let slow_down = |seconds: u64| {
@@ -3599,6 +3609,13 @@ mod tests {
         let away = || Some(ProviderError::transient("a server error"));
         let gone = || Some(ProviderError::not_found("the folder is gone"));
         for (what, answers, wanted, waits, ends_well) in [
+            (
+                "waits that are too long in all",
+                vec![slow_down(20), slow_down(20), None],
+                9,
+                vec![20],
+                false,
+            ),
             (
                 "two failures",
                 vec![slow_down(7), away(), None],
@@ -3620,12 +3637,14 @@ mod tests {
             let mut answers = answers.into_iter();
             let asked = std::cell::Cell::new(0);
             let waited = std::cell::RefCell::new(Vec::new());
+            let waits_left = std::cell::Cell::new(Duration::from_secs(30));
             let listed = list_one_folder(
                 &|| {
                     asked.set(asked.get() + 1);
                     asked.get() <= wanted
                 },
                 &|delay| waited.borrow_mut().push(delay.as_secs()),
+                &waits_left,
                 || match answers.next().expect("no more tries than answers") {
                     Some(error) => Err(error),
                     None => Ok(FolderListed {
