@@ -2397,6 +2397,9 @@ fn a_mode_set_from_an_app_gives_its_question(ctx: &mut Ctx) -> Result<(), Failur
     );
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    // Set gives the question, or the daemon that reads the new mode asks it
+    // before that and writes its warning.
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
     Ok(())
 }
 

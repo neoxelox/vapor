@@ -1984,7 +1984,14 @@ impl StagedExecutor {
                                 now,
                             )?;
                         } else {
-                            abandon_respelling(state_db, &respelling, &refusal, now)?;
+                            abandon_respelling(
+                                state_db,
+                                env.local_root,
+                                env.folder_waits,
+                                &respelling,
+                                &refusal,
+                                now,
+                            )?;
                         }
                         state_db.requeue_leased(intent.id, now, None)?;
                         report.retried += 1;
@@ -3222,7 +3229,14 @@ impl StagedExecutor {
                         ) =>
                     {
                         self.folder_moves_waiting.remove(&respelling.new);
-                        abandon_respelling(state_db, &respelling, &error, now)?;
+                        abandon_respelling(
+                            state_db,
+                            env.local_root,
+                            env.folder_waits,
+                            &respelling,
+                            &error,
+                            now,
+                        )?;
                     }
                     Err(error) => {
                         self.resolve_provider_failure(app, state_db, &intent, error, now, report)?;
@@ -6475,20 +6489,11 @@ fn respelling_to_carry(
     // A move that the cloud is owed goes before everything else at the
     // path, also when the path has a row of its own: the row is right,
     // and the cloud object is somewhere else. Only other capitals of a
-    // folder above its new place go first: the cloud holds that folder
-    // under the old ones, and the provider refuses a move into it. When
-    // nothing but the rows of this very move is under the old ones, the
-    // cloud has no such folder any more, and only this move is left.
+    // folder above its new place go first: the cloud can hold that folder
+    // under the old ones, also an empty one or one with nothing but hidden
+    // files, and the provider refuses a move into it.
     if let Some(owed) = owed_cloud_move(state_db, &stored) {
         return respelled_folder_above(env, state_db, local_root, &owed.new)
-            .filter(|(folder, ..)| {
-                owed.owed_from
-                    .as_ref()
-                    .is_some_and(|cloud_at| cloud_at.starts_with(&folder.old))
-                    || state_db
-                        .sync_index_has_rows_under_beside(&folder.old, &owed.old)
-                        .unwrap_or(false)
-            })
             .or_else(|| owed_move_to_make(state_db, local_root, &stored));
     }
     if state_db.sync_index(&stored).ok()?.is_some() {
@@ -6570,55 +6575,58 @@ fn finish_respelling(
     }
     if respelling.owed_from.is_some() {
         state_db.remove_name_carry(&respelling.new)?;
-        // The two sides are under one name again. What changed inside
-        // while the names differed is found by a comparison now, and
-        // not at the next scan of everything: the folder is walked,
-        // and a file gets the comparison of an upload. In `two-way`
-        // that comparison sends what this device changed, fetches what
-        // the cloud changed, and moves no bytes for a file that both
-        // sides left as it was. In `push-only` it puts back what the
-        // cloud changed and moves no bytes for a file that the cloud
-        // holds as this device does.
-        let follow_up = match fs::symlink_metadata(&respelling.new) {
-            Ok(metadata) if metadata.is_dir() => Some(PendingIntentKind::ReconcileSubtree),
-            Ok(metadata) if metadata.is_file() && env.sync_mode.allows_local_to_remote() => {
-                Some(PendingIntentKind::Upload)
-            }
-            _ => None,
-        };
-        if let Some(kind) = follow_up {
-            state_db.enqueue_intents_coalesced(
-                &[(respelling.new.clone(), kind, now)],
-                crate::safeguards::IntentSource::Fresh,
-            )?;
-        }
-        if respelling.only_this_device_renamed()
-            && follow_up == Some(PendingIntentKind::ReconcileSubtree)
+    }
+    // The two sides are under one name again. What changed inside
+    // while the names differed is found by a comparison now, and
+    // not at the next scan of everything: the folder is walked,
+    // and a file gets the comparison of an upload. In `two-way`
+    // that comparison sends what this device changed, fetches what
+    // the cloud changed, and moves no bytes for a file that both
+    // sides left as it was. In `push-only` it puts back what the
+    // cloud changed and moves no bytes for a file that the cloud
+    // holds as this device does. A folder with other capitals is
+    // walked too: the user can have removed files of it just before.
+    // Their deletions name the old capitals, where no row is any more.
+    let follow_up = match fs::symlink_metadata(&respelling.new) {
+        Ok(metadata) if metadata.is_dir() => Some(PendingIntentKind::ReconcileSubtree),
+        Ok(metadata)
+            if metadata.is_file()
+                && respelling.owed_from.is_some()
+                && env.sync_mode.allows_local_to_remote() =>
         {
-            // The rename reached the queue file by file: a deletion
-            // for each path under the old name, and an upload for each
-            // file under the new one. The cloud has nothing under the
-            // old name now, and the comparison of the folder, queued
-            // above in the same write, finds what differs under the
-            // new one. What still waits is withdrawn, so a folder of
-            // many files costs one move and its listings, and not one
-            // request for each file.
-            let deletions = crate::type_mismatch::withdraw_deletions_after_a_move(
-                state_db,
-                &respelling.old,
-                true,
-            )?;
-            let uploads = state_db.withdraw_waiting_uploads_under(&respelling.new)?;
-            comparison_replaces_uploads = true;
-            crate::logging::debug(
-                "Withdrew the intents that the move of a folder made needless",
-                &[
-                    ("folder", respelling.new.display().to_string()),
-                    ("deletions", deletions.to_string()),
-                    ("uploads", uploads.to_string()),
-                ],
-            );
+            Some(PendingIntentKind::Upload)
         }
+        _ => None,
+    };
+    if let Some(kind) = follow_up {
+        state_db.enqueue_intents_coalesced(
+            &[(respelling.new.clone(), kind, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )?;
+    }
+    if respelling.only_this_device_renamed()
+        && follow_up == Some(PendingIntentKind::ReconcileSubtree)
+    {
+        // The rename reached the queue file by file: a deletion
+        // for each path under the old name, and an upload for each
+        // file under the new one. The cloud has nothing under the
+        // old name now, and the comparison of the folder, queued
+        // above in the same write, finds what differs under the
+        // new one. What still waits is withdrawn, so a folder of
+        // many files costs one move and its listings, and not one
+        // request for each file.
+        let deletions =
+            crate::type_mismatch::withdraw_deletions_after_a_move(state_db, &respelling.old, true)?;
+        let uploads = state_db.withdraw_waiting_uploads_under(&respelling.new)?;
+        comparison_replaces_uploads = true;
+        crate::logging::debug(
+            "Withdrew the intents that the move of a folder made needless",
+            &[
+                ("folder", respelling.new.display().to_string()),
+                ("deletions", deletions.to_string()),
+                ("uploads", uploads.to_string()),
+            ],
+        );
     }
     let cloud_was_at = respelling.owed_from.as_ref().unwrap_or(&respelling.old);
     if let Some(from) = env
@@ -6723,15 +6731,43 @@ fn staged_file_of(path: &Path, device_id: &str, profile_id: &str, intent_id: i64
 /// under the new one already: the rows of the old spelling describe
 /// no object that can be found. They go, so every path under the new
 /// spelling is compared as a path that never synced, which keeps the
-/// data of both sides, and the walk of the folder settles the names.
+/// data of both sides, and the walk of the folder settles the names. The
+/// rows of a move that the cloud is owed from another place stay: they go to
+/// the new spelling, and that move is next. It makes the folder: the rows
+/// name one that the cloud does not have, and no news of it can come.
 fn abandon_respelling(
     state_db: &mut DurableStateDb,
+    local_root: Option<&Path>,
+    folder_waits: &mut crate::folder_waits::FolderWaits,
     respelling: &Respelling,
     error: &ProviderError,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
     if respelling.owed_from.is_some() {
         state_db.remove_name_carry(&respelling.new)?;
+    } else {
+        for carry in state_db.name_carries()? {
+            let Ok(rest) = carry.rows_at.strip_prefix(&respelling.old) else {
+                continue;
+            };
+            if rest.as_os_str().is_empty() || carry.cloud_at.starts_with(&respelling.old) {
+                continue;
+            }
+            let rows_at = respelling.new.join(rest);
+            state_db.rekey_sync_index_under(&carry.rows_at, &rows_at)?;
+            state_db.rekey_sync_index(&carry.rows_at, &rows_at)?;
+            crate::type_mismatch::after_rows_moved(state_db, &carry.rows_at, &rows_at)?;
+            if let Some(cloud_at) =
+                local_root.and_then(|root| RemotePath::from_local(root, &carry.cloud_at))
+            {
+                let cloud_at = cloud_at.as_str();
+                state_db.rekey_name_aliases_under(&carry.rows_at, &rows_at, cloud_at, cloud_at)?;
+            }
+            folder_waits.told(&respelling.new, now);
+        }
+        // Each record names the new capitals, as the paths of this device
+        // do, or no intent finds its move.
+        state_db.rekey_name_carries_under(&respelling.old, &respelling.new)?;
     }
     // Rows under the path of this device describe what this device
     // holds: they stay, and the comparison reads the cloud against
@@ -11935,9 +11971,10 @@ fn forget_deleted_entry(state_db: &mut DurableStateDb, local_path: &Path, with_f
 /// it says that this device still takes the folder out of the cloud, and an
 /// upload to another spelling of the name would wait for that without end. A
 /// row with the id of its cloud object stays: the object can have another
-/// name that the feed has not said yet. With no id nothing can pair the row
-/// with a cloud object any more. When this device moved the folder to another
-/// place, its files go up again there.
+/// name that the feed has not said yet. When this device moved the folder to
+/// another place, its files go up again there. When the cloud moved a folder
+/// out of it that the feed has not said yet, the files of that folder are
+/// then at both places.
 fn forget_rows_that_a_kept_folder_does_not_hold(
     state_db: &mut DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -22570,36 +22607,78 @@ mod tests {
     /// nothing goes up again.
     #[test]
     fn other_capitals_of_a_folder_go_before_the_owed_move_into_it() {
-        let mut fixture = Fixture::new();
-        if !crate::name_collision::folds_case_at(&fixture.local_root) {
-            // `Docs` and `docs` are two folders on this volume.
-            return;
-        }
-        // The rows of an owed move that is all that is left of `Docs` say
-        // nothing about its capitals: the cloud has no such folder.
-        for (root, file) in [
-            (&fixture.cloud_root, "Travel/Voyage/plan.txt"),
-            (&fixture.local_root, "docs/Journey/plan.txt"),
-        ] {
-            let path = root.join(file);
-            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
-            std::fs::write(path, b"synced").expect("file");
-        }
         let at = |fixture: &Fixture, name: &str| fixture.local_root.join(name);
-        let row = at(&fixture, "Docs/Trip/plan.txt");
-        seed_synced_index(&mut fixture, &row, b"synced");
-        let (new, rows_at, cloud_at) = (
-            at(&fixture, "docs/Journey"),
-            at(&fixture, "Docs/Trip"),
-            at(&fixture, "Travel/Voyage"),
-        );
-        owe_the_move(&mut fixture, &new, &rows_at, &cloud_at);
-        run_the_queue_to_its_end(&mut fixture);
-        assert!(fixture.cloud_root.join("docs/Journey/plan.txt").is_file());
-        assert!(
-            has_row(&fixture, "docs/Journey/plan.txt"),
-            "the rows go with the move"
-        );
+        // The cloud has the entry in another folder, and nothing else of
+        // `Docs` syncs: the cloud has no such folder any more, an empty one,
+        // or one with a file that this device never saw.
+        for old_folder in [None, Some(""), Some("seen by nobody.txt")] {
+            for (new, rows_at, cloud_at, inside, recorded) in [
+                (
+                    "docs/Journey",
+                    "Docs/Trip",
+                    "Travel/Voyage",
+                    "/plan.txt",
+                    "docs/Journey",
+                ),
+                (
+                    "docs/plan.txt",
+                    "Docs/trip.txt",
+                    "Travel/voyage.txt",
+                    "",
+                    "docs/plan.txt",
+                ),
+                // The user changed the capitals after the move was owed.
+                (
+                    "docs/Journey",
+                    "Docs/Trip",
+                    "Travel/Voyage",
+                    "/plan.txt",
+                    "Docs/Journey",
+                ),
+            ] {
+                let row = format!("{old_folder:?}, {new}, recorded as {recorded}");
+                let mut fixture = Fixture::new();
+                if !crate::name_collision::folds_case_at(&fixture.local_root) {
+                    // `Docs` and `docs` are two folders on this volume.
+                    return;
+                }
+                for (root, file) in [
+                    (&fixture.cloud_root, format!("{cloud_at}{inside}")),
+                    (&fixture.local_root, format!("{new}{inside}")),
+                ] {
+                    let path = root.join(file);
+                    std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+                    std::fs::write(path, b"synced").expect("file");
+                }
+                if let Some(file) = old_folder {
+                    let folder = fixture.cloud_root.join("Docs");
+                    std::fs::create_dir(&folder).expect("folder");
+                    if !file.is_empty() {
+                        std::fs::write(folder.join(file), b"of the cloud").expect("file");
+                    }
+                }
+                let indexed = at(&fixture, &format!("{rows_at}{inside}"));
+                seed_synced_index(&mut fixture, &indexed, b"synced");
+                let owed = [recorded, rows_at, cloud_at].map(|name| at(&fixture, name));
+                owe_the_move(&mut fixture, &owed[0], &owed[1], &owed[2]);
+
+                run_the_queue_to_its_end(&mut fixture);
+
+                let moved = format!("{new}{inside}");
+                assert!(fixture.cloud_root.join(&moved).is_file(), "{row}");
+                assert!(!fixture.cloud_root.join(cloud_at).exists(), "{row}: twice");
+                assert_eq!(
+                    stored_names_in(&fixture.cloud_root),
+                    ["Travel", "docs"],
+                    "{row}"
+                );
+                assert!(
+                    has_row(&fixture, &moved),
+                    "{row}: the rows go with the move"
+                );
+                assert_eq!(fixture.state_db.name_carries().expect("read"), Vec::new());
+            }
+        }
 
         let mut fixture = Fixture::new();
         for (root, files) in [
@@ -22743,6 +22822,8 @@ mod tests {
         };
         abandon_respelling(
             &mut fixture.state_db,
+            Some(&fixture.local_root),
+            &mut fixture.folder_waits,
             &respelling,
             &ProviderError::permanent("refused"),
             timestamp_ms(0),
@@ -32654,7 +32735,10 @@ mod tests {
         {
             fixture.now += Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS + 1);
             leases_left -= 1;
-            assert!(leases_left > 0, "the queue does not come to an end");
+            assert!(
+                leases_left > 0,
+                "the queue does not come to an end: {intent:?}"
+            );
             if intent.kind == PendingIntentKind::ReconcileSubtree {
                 walks.push(intent);
                 continue;
