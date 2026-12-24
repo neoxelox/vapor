@@ -28272,31 +28272,37 @@ mod tests {
     /// upload. The two have one size, and the server gave them one time.
     #[test]
     fn a_scan_finds_the_version_that_another_device_saved_at_the_same_moment() {
-        let fixture = OfflineFixture::new();
-        let local = fixture.watch_root.join("both.txt");
-        let cloud = fixture.cloud_root.join("both.txt");
-        std::fs::write(&local, b"an edit of this device").expect("a file");
-        drop(fixture.run(&[]));
-        let ours = std::fs::metadata(&cloud).expect("it went up").modified();
-        std::fs::write(&cloud, b"an edit of another one").expect("their version");
-        std::fs::File::options()
-            .write(true)
-            .open(&cloud)
-            .and_then(|file| file.set_modified(ours?))
-            .expect("the same time");
-        OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()))
-            .write_op_id(&cloud, "op-theirs")
-            .expect("their tag");
+        for mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            let fixture = OfflineFixture::new();
+            let local = fixture.watch_root.join("both.txt");
+            let cloud = fixture.cloud_root.join("both.txt");
+            std::fs::write(&local, b"an edit of this device").expect("a file");
+            drop(fixture.run(&[]));
+            let ours = std::fs::metadata(&cloud).expect("it went up").modified();
+            std::fs::write(&cloud, b"an edit of another one").expect("their version");
+            std::fs::File::options()
+                .write(true)
+                .open(&cloud)
+                .and_then(|file| file.set_modified(ours?))
+                .expect("the same time");
+            OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()))
+                .write_op_id(&cloud, "op-theirs")
+                .expect("their tag");
 
-        let runtime = fixture.run(&[]);
+            let runtime = fixture.run_in_mode(mode);
 
-        assert_eq!(
-            std::fs::read(&local).expect("it came down"),
-            b"an edit of another one"
-        );
-        // The next scan has no question about the file.
-        let row = runtime.state_db().sync_index(&local).expect("index");
-        assert_eq!(row.expect("a row").last_op_id, "op-theirs");
+            assert_eq!(
+                std::fs::read(&local).expect("it came down"),
+                b"an edit of another one",
+                "{mode:?}"
+            );
+            // The next scan has no question about the file.
+            let row = runtime.state_db().sync_index(&local).expect("index");
+            assert_eq!(row.expect("a row").last_op_id, "op-theirs", "{mode:?}");
+        }
     }
 
     #[test]

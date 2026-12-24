@@ -300,13 +300,13 @@ pub fn settle_local_path(
     })
 }
 
-/// How the disk of the local root at `root` takes names.
-fn names_of_the_local_disk(root: &Path) -> DiskNames {
+/// How the disk of the local root at `root` takes names, as `ask` says it.
+fn names_of_the_local_disk(root: &Path, ask: fn(&Path) -> DiskNames) -> DiskNames {
     #[cfg(test)]
     if let Some(names) = DISK_NAMES.with(|names| names.borrow().clone()) {
         return names;
     }
-    DiskNames::of(root)
+    ask(root)
 }
 
 /// How the disk of the cloud root takes names, for a cloud folder on a disk.
@@ -326,11 +326,13 @@ pub(crate) fn names_of_the_cloud_disk(
 }
 
 /// Whether nothing says that the disk of `root` takes names in another way
-/// than the one that the profile noted.
+/// than the one that the profile noted. The engine asks it before each job,
+/// so it opens no file.
 fn takes_names_as_noted(state_db: &DurableStateDb, root: &Path) -> bool {
     match state_db.state(constants::state::LOCAL_ROOT_NAMES_KEY) {
         Ok(Some(noted)) => {
-            !DiskNames::read(&noted.value).differs_from(&names_of_the_local_disk(root))
+            let now = names_of_the_local_disk(root, DiskNames::at_a_look);
+            !DiskNames::read(&noted.value).differs_from(&now)
         }
         Ok(None) => true,
         Err(_) => false,
@@ -349,7 +351,7 @@ pub fn settle_local_names(
     root: &Path,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
-    let found = names_of_the_local_disk(root);
+    let found = names_of_the_local_disk(root, DiskNames::of);
     settle_names(
         state_db,
         RootSide::Local,
@@ -4580,12 +4582,12 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("Vapor");
         std::fs::create_dir_all(&root).expect("root");
-        assert_eq!(names_of_the_local_disk(&root), DiskNames::default());
+        assert_eq!(DiskNames::of(&root), DiskNames::default());
 
         let mut state_db = db(&temp);
         check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt");
         std::fs::write(root.join("Notes.txt"), b"notes").expect("file");
-        let names = names_of_the_local_disk(&root);
+        let names = DiskNames::of(&root);
         assert_eq!(names.joins_capitals, Some(root.join("NOTES.TXT").exists()));
         assert_eq!(
             names.file_system.is_some(),

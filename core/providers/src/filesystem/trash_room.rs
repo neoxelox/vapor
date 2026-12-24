@@ -541,7 +541,7 @@ mod tests {
     fn a_take_that_stops_at_a_look_starts_no_pause() {
         use super::super::taken_root::{ON_A_SHARE, READ_FAILS};
         let (_dir, provider, root) = cloud_with_trash(&["2026-01-01", "2026-01-02"], 70_000);
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         READ_FAILS.set(Some((1, std::io::ErrorKind::TimedOut)));
         let error = provider
             .make_room_for(&root, 20_000, &new_file())
@@ -553,7 +553,7 @@ mod tests {
         provider
             .make_room_for(&root, 20_000, &new_file())
             .expect("the share answers");
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
         assert_eq!(days_left(&root), vec!["2026-01-02"]);
     }
 

@@ -11030,7 +11030,8 @@ fn read_for_a_mirror_compare(
 /// cloud object and the file here both hold what the index row last
 /// saw: the mirror has nothing to undo, and nothing comes down. The
 /// cloud object has the size and the hash of the row when its stat has
-/// a hash, and else passes the quick check of the row. The file here
+/// a hash, and else passes the quick check of the row with no tag of
+/// another write. The file here
 /// passes the quick check, or a worker read the
 /// hash of the row in the file that still has the size and the time
 /// the worker saw. The row takes the times that changed, so the next
@@ -11043,7 +11044,8 @@ fn mirror_holds_the_cloud_file(
 ) -> Option<PlanOutcome> {
     let index = state_db.synced_row(local_path).ok().flatten()?;
     let synced_hash = known_hash(&index.content_hash)?;
-    let cloud_untouched = index.matches_remote(remote.size_bytes, remote.modified_at);
+    let cloud_untouched = index.matches_remote(remote.size_bytes, remote.modified_at)
+        && !index.has_the_tag_of_another_write(remote.op_id.as_deref());
     // A hash in the stat decides: a writer that sets the time of the
     // object can give other bytes the size and the time of the row.
     let cloud_holds_it = match remote.content_hash.as_deref() {

@@ -4763,11 +4763,17 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   nothing, and a root that holds no marker gets no note. On a network
   share, "nothing there" is no answer against a note that says "joins":
   a Mac says it from its memory for a minute and more, of a name that it
-  finds before and after. Only the step to "joins" can cost a file, and
-  the file itself shows that one. So a share that joined capitals one time
-  joins them, and a wrong first answer costs one index at most. Where a
-  look by the name finds nothing on a share, Vapor opens the name too,
-  because the open was right when the look was not. The type of a
+  finds before and after. The step that costs a file is the one to
+  "joins", and it has a proof: the share finds the marker under both names.
+  So a share that joined capitals one time joins them, and a wrong first
+  answer costs one index at most. One way stays open: the
+  folder goes from a share that joins capitals to one of the same type that
+  keeps them apart, gets `A.txt` next to `a.txt` there, and goes back. The
+  note says "joins" all the time, so one of the two goes to the trash of
+  the other side. Where a look by the name finds nothing on a share, the
+  check of the root opens the name too, because the open was right when the
+  look was not. An open that fails is no answer. The guard before each step
+  opens nothing. The type of a
   network share or of a FUSE disk says nothing about the disk behind
   it. A mirror does not ask the index before it removes a file, so a
   `push-only` profile takes what the copy does not hold out of the

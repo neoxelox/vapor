@@ -3,6 +3,7 @@
 //! other device: it works in the served folder, of which the mounted side
 //! gets no word.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -42,7 +43,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S298",
             name: "share-with-many-files",
-            proves: "two devices with a daemon each keep their cloud folder on one network share, over SMB and over NFS, with 100 files in it, while each device edits files two times and the rounds of looks list the folder: each edit reaches the other device, no daemon takes the cloud folder for lost, and both keep their sync index",
+            proves: "two devices with a daemon each keep their cloud folder on one network share, over SMB and over NFS, with 100 files in it. The folder is listed again and again while the daemons check their roots three times, because a Mac then forgets a name in it on SMB. Then each device edits files. Each edit reaches the other device, no daemon takes the cloud folder for lost, and both keep their sync index",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Share],
             expect: Expect::Pass,
             run: share_with_many_files,
@@ -335,8 +336,10 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The Mac remembers the folder that a round of looks listed, and answers
-/// some questions about it from that memory.
+/// On SMB, a `stat` of the root marker in capitals says "nothing there" after
+/// a listing of a folder with 60 files or more, until the folder changes.
+/// With 10 files it does not. So the folder is listed again and again while
+/// the daemons check their roots.
 fn share_with_many_files(ctx: &mut Ctx) -> Result<(), Failure> {
     const FILES: usize = 100;
     // Dropped after the shares, also when a step fails.
@@ -357,21 +360,40 @@ fn share_with_many_files(ctx: &mut Ctx) -> Result<(), Failure> {
             pair.text_on_both(until, &name(n), "of the start\n")?;
         }
     }
-    // Each device edits files of its own, two times.
-    for round in 1..=2 {
-        for pair in &pairs {
-            for (at, (device, local)) in pair.devices().into_iter().enumerate() {
-                for n in (at..FILES).step_by(10) {
-                    write_file(&local.join(name(n)), format!("{device}, {round}\n"))?;
-                }
+    let mounts = pairs.iter().flat_map(|pair| {
+        [&pair.share.mounted, &pair.of_the_second].map(|mount| (&pair.id, mount.join("cloud")))
+    });
+    let mounts: Vec<_> = mounts.collect();
+    let mut forgot = BTreeSet::new();
+    let check = Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+    let until = Instant::now() + 3 * check;
+    while Instant::now() < until {
+        for (id, cloud) in &mounts {
+            let listed = fs::read_dir(cloud)?.count();
+            ensure!(listed > FILES, "{id}: a listing has {listed} names");
+            let in_capitals = cloud.join(constants::provider::ROOT_MARKER_IN_CAPITALS);
+            if fs::symlink_metadata(in_capitals).is_err() {
+                forgot.insert(*id);
             }
         }
-        let until = Instant::now() + HEARD;
-        for pair in &pairs {
-            for (at, (device, _)) in pair.devices().into_iter().enumerate() {
-                for n in (at..FILES).step_by(10) {
-                    pair.text_on_both(until, &name(n), &format!("{device}, {round}\n"))?;
-                }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    ctx.note(format!(
+        "a stat missed the marker in capitals on: {forgot:?}"
+    ));
+    // Each device edits files of its own.
+    for pair in &pairs {
+        for (at, (device, local)) in pair.devices().into_iter().enumerate() {
+            for n in (at..FILES).step_by(10) {
+                write_file(&local.join(name(n)), format!("{device}\n"))?;
+            }
+        }
+    }
+    let until = Instant::now() + HEARD;
+    for pair in &pairs {
+        for (at, (device, _)) in pair.devices().into_iter().enumerate() {
+            for n in (at..FILES).step_by(10) {
+                pair.text_on_both(until, &name(n), &format!("{device}\n"))?;
             }
         }
     }

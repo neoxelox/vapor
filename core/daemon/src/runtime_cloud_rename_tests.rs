@@ -5260,6 +5260,173 @@ fn a_share_that_misses_a_name_for_a_while_is_no_other_disk() {
     }
 }
 
+/// Another device writes the file at `path` in the cloud, with its own tag.
+fn theirs(device: &Device, path: &str, body: &[u8]) {
+    std::fs::write(device.cloud.root.join(path), body).expect("the file of another device");
+    tag_as_theirs(device, path);
+    device.cloud.announce_file(path);
+}
+
+fn tag_as_theirs(device: &Device, path: &str) {
+    vapor_providers::tags::OpIdTagStore::new(Arc::new(
+        vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host(),
+    ))
+    .write_op_id(&device.cloud.root.join(path), "op-theirs")
+    .expect("the tag of another device");
+}
+
+/// A scan compares a file whose cloud object has another tag than its row. So
+/// a row holds the tag of its object after each way in which a row comes, or
+/// each start would read the file again.
+#[test]
+fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
+    use SyncMode::{PullOnly, PushOnly, TwoWay};
+    type Act = fn(&mut Device);
+    fn save(device: &Device, path: &str, body: &[u8]) {
+        std::fs::write(device.local(path), body).expect("a save on this device");
+    }
+    fn rename(device: &Device, from: &str, to: &str) {
+        std::fs::rename(device.local(from), device.local(to)).expect("a rename on this device");
+    }
+    let ways: [(&str, SyncMode, Act); 24] = [
+        ("an upload", TwoWay, |d| save(d, "docs/new.txt", b"new")),
+        ("an edit that goes up", TwoWay, |d| {
+            save(d, "docs/a.txt", b"an edit")
+        }),
+        ("a download", TwoWay, |d| theirs(d, "docs/new.txt", b"new")),
+        ("an edit that comes down", TwoWay, |d| {
+            theirs(d, "docs/a.txt", b"an edit")
+        }),
+        ("a download with no tag", TwoWay, |d| {
+            d.cloud.create("docs/new.txt", b"new")
+        }),
+        ("the same bytes from another device", TwoWay, |d| {
+            theirs(d, "docs/a.txt", b"one")
+        }),
+        ("equal content on both sides", TwoWay, |d| {
+            d.stop();
+            save(d, "docs/new.txt", b"new");
+            theirs(d, "docs/new.txt", b"new");
+            d.start();
+        }),
+        ("an edit on both sides", TwoWay, |d| {
+            d.stop();
+            save(d, "docs/a.txt", b"an edit here");
+            theirs(d, "docs/a.txt", b"an edit in the cloud");
+            d.start();
+        }),
+        ("a rename here", TwoWay, |d| {
+            rename(d, "docs/a.txt", "docs/c.txt")
+        }),
+        ("a rename of a folder here", TwoWay, |d| {
+            rename(d, "docs", "papers")
+        }),
+        ("other capitals here", TwoWay, |d| {
+            rename(d, "docs/a.txt", "docs/A.txt")
+        }),
+        ("a rename in the cloud", TwoWay, |d| {
+            d.cloud.rename("docs/a.txt", "docs/c.txt")
+        }),
+        ("a rename of a folder in the cloud", TwoWay, |d| {
+            d.cloud.rename("docs", "papers")
+        }),
+        ("other capitals in the cloud", TwoWay, |d| {
+            d.cloud.rename("docs/a.txt", "docs/A.txt")
+        }),
+        ("a rename in the cloud of a file of theirs", TwoWay, |d| {
+            theirs(d, "docs/new.txt", b"new");
+            d.converge();
+            d.cloud.rename("docs/new.txt", "docs/newer.txt");
+        }),
+        ("a mirror to the cloud", PushOnly, |d| {
+            save(d, "docs/a.txt", b"an edit")
+        }),
+        (
+            "a mirror that takes an edit back in the cloud",
+            PushOnly,
+            |d| {
+                theirs(d, "docs/a.txt", b"an edit");
+            },
+        ),
+        ("the same bytes for a mirror to the cloud", PushOnly, |d| {
+            theirs(d, "docs/a.txt", b"one");
+        }),
+        (
+            "the same bytes for a mirror from the cloud",
+            PullOnly,
+            |d| {
+                theirs(d, "docs/a.txt", b"one");
+            },
+        ),
+        // On a network share the tag of one version can stand next to another.
+        ("another tag", TwoWay, |d| tag_as_theirs(d, "docs/a.txt")),
+        ("another tag for a mirror to the cloud", PushOnly, |d| {
+            tag_as_theirs(d, "docs/a.txt");
+        }),
+        ("another tag for a mirror from the cloud", PullOnly, |d| {
+            tag_as_theirs(d, "docs/a.txt");
+        }),
+        ("a mirror from the cloud", PullOnly, |d| {
+            theirs(d, "docs/new.txt", b"new")
+        }),
+        ("a mirror that takes an edit back here", PullOnly, |d| {
+            save(d, "docs/a.txt", b"an edit");
+        }),
+    ];
+    for without_ids in [false, true] {
+        for (way, mode, act) in &ways {
+            let case = format!("{way}, without ids: {without_ids}");
+            let mut device = Device::synced_on(
+                *mode,
+                &[("docs/a.txt", b"one"), ("docs/b.txt", b"two")],
+                without_ids,
+            );
+            device.start();
+            device.converge();
+            act(&mut device);
+            device.converge();
+            // The first scan is the one of a start. A mirror asks at its first
+            // start only, and this device answers at each one.
+            if *mode == TwoWay {
+                device.stop();
+                device.start();
+                device.converge();
+            } else {
+                device.scan();
+            }
+            {
+                let mut book = device.cloud.book();
+                book.stats.clear();
+                book.hash_reads.clear();
+            }
+            let before = device.cloud.traffic();
+
+            let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
+            let state_db = device.running().runtime.state_db_mut();
+            state_db
+                .enqueue_intent(&root, PendingIntentKind::ReconcileSubtree, now)
+                .expect("the second scan");
+            let mut quiet_ticks = 0;
+            while quiet_ticks < 3 {
+                device.tick(6_000);
+                let state_db = device.runtime().state_db();
+                let queue = state_db.list_queue_intents(100).expect("queue");
+                let work: Vec<_> = (queue.iter())
+                    .filter(|intent| intent.kind != PendingIntentKind::ReconcileSubtree)
+                    .map(|intent| (&intent.path, intent.kind))
+                    .collect();
+                assert!(work.is_empty(), "{case}: the scan queued {work:?}");
+                quiet_ticks = if queue.is_empty() { quiet_ticks + 1 } else { 0 };
+            }
+
+            assert_eq!(device.cloud.traffic(), before, "{case}");
+            let book = device.cloud.book();
+            let asked = (book.stats.clone(), book.hash_reads.clone());
+            assert_eq!(asked, Default::default(), "{case}: what the scan asked");
+        }
+    }
+}
+
 /// The first files sync seconds after the profile adopted the cloud folder, at
 /// the start or when the cloud answers later. The profile knows how the disk
 /// takes names from the first row on, so a copy on another kind of disk costs no

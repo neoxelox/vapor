@@ -3098,19 +3098,6 @@ fn volume_keeps_numbers_impl(_path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// The type of the file system that holds `path`, as the host names it:
-/// `apfs` or `exfat` on macOS, the number of the type on Linux. `None` when
-/// the host does not say it (Windows), or `path` is not there. Two answers
-/// can be compared on one host only.
-pub fn file_system_kind(path: &Path) -> Option<String> {
-    file_system_kind_impl(path)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn file_system_kind_impl(path: &Path) -> Option<String> {
-    kind_in(&file_system_of(path).ok()?)
-}
-
 #[cfg(target_os = "macos")]
 fn kind_in(volume: &libc::statfs) -> Option<String> {
     let name = volume.f_fstypename.map(|byte| byte as u8);
@@ -3124,11 +3111,6 @@ fn kind_in(volume: &libc::statfs) -> Option<String> {
     Some(volume.f_type as u32)
         .filter(|kind| *kind != 0)
         .map(|kind| format!("{kind:x}"))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn file_system_kind_impl(_path: &Path) -> Option<String> {
-    None
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3240,32 +3222,50 @@ pub fn is_on_a_shared_volume(open: &std::fs::File) -> bool {
     open_volume(open).is_shared
 }
 
-/// The volume of an open file, from one question to the system.
+/// The volume of an open file or of a path, from one question to the system.
 pub struct OpenVolume {
     /// See [`is_on_a_shared_volume`].
     pub is_shared: bool,
-    /// The type of its file system, as [`file_system_kind`] names it. `None`
-    /// when the host does not say it, an error when it did not answer.
+    /// The type of its file system, as the host names it: `apfs` or `exfat`
+    /// on macOS, the number of the type on Linux. `None` when the host does
+    /// not say it (Windows), an error when it did not answer. Two answers can
+    /// be compared on one host only.
     pub kind: io::Result<Option<String>>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn open_volume(open: &std::fs::File) -> OpenVolume {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(volume) = volume_of_open(open) {
-        return OpenVolume {
-            is_shared: is_shared(&volume),
-            kind: Ok(kind_in(&volume)),
-        };
+    what_the_volume_says(volume_of_open(open))
+}
+
+/// [`open_volume`] for the volume that holds `path`, with no open. A path
+/// that is not there counts as shared.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn volume_at(path: &Path) -> OpenVolume {
+    what_the_volume_says(file_system_of(path))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn what_the_volume_says(volume: io::Result<libc::statfs>) -> OpenVolume {
+    OpenVolume {
+        is_shared: volume.as_ref().map_or(true, is_shared),
+        kind: volume.map(|volume| kind_in(&volume)),
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let kind = Err(io::Error::other(
-        "the volume of an open file does not answer",
-    ));
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let (_, kind) = (open, Ok(None));
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn open_volume(_open: &std::fs::File) -> OpenVolume {
     OpenVolume {
         is_shared: true,
-        kind,
+        kind: Ok(None),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn volume_at(_path: &Path) -> OpenVolume {
+    OpenVolume {
+        is_shared: true,
+        kind: Ok(None),
     }
 }
 
@@ -3279,7 +3279,7 @@ fn is_shared(volume: &libc::statfs) -> bool {
 #[cfg(target_os = "macos")]
 fn is_on_smb(open: &std::fs::File) -> bool {
     const SMB: &[u8] = b"smbfs\0";
-    volume_of_open(open).is_some_and(|volume| {
+    volume_of_open(open).is_ok_and(|volume| {
         let name = volume.f_fstypename.map(|byte| byte as u8);
         name.starts_with(SMB)
     })
@@ -3313,16 +3313,16 @@ fn is_shared(volume: &libc::statfs) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
-fn volume_of_open(open: &std::fs::File) -> Option<libc::statfs> {
+fn volume_of_open(open: &std::fs::File) -> io::Result<libc::statfs> {
     use std::os::fd::AsRawFd;
     let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: `open` is an open descriptor for the call, and `volume` has
     // room for the one `statfs` that the call writes when it returns 0.
     if unsafe { libc::fstatfs(open.as_raw_fd(), volume.as_mut_ptr()) } != 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the call returned 0, so it wrote the whole structure.
-    Some(unsafe { volume.assume_init() })
+    Ok(unsafe { volume.assume_init() })
 }
 
 /// [`OpenFolder::forget_what_is_in`] for the open `folder`.
