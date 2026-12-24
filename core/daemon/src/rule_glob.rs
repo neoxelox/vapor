@@ -6,31 +6,96 @@
 //! inside a class; and it lets a class match a `/`. Without this, a file
 //! that a rule hides in git could go to the cloud.
 
+/// A pattern of a rule, for the crate.
+pub(crate) struct PatternGlob {
+    pub glob: String,
+    pub wildcards: Wildcards,
+}
+
+/// What the wildcards of a pattern can name in a path and not in its key,
+/// the least first.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Wildcards {
+    /// Nothing: no wildcard, or a star that takes whole letters.
+    LoseNothing,
+    /// A star next to a letter can take the accent of it: `Cafe*` names
+    /// `Café` where the accent is a character of its own.
+    TakeAnAccent,
+    /// `?` and a class stand for one byte, and a key can have less bytes.
+    CountBytes,
+    /// `?`, and a class with a member that is not ASCII, can take a byte of
+    /// a letter whose key is ASCII: `???nance` names `ﬁnance`, and not its
+    /// key `finance`.
+    TakePartOfALetter,
+    /// `[!a]` names `A`, and the key of that is `a`.
+    LeaveOutALetter,
+}
+
 /// The glob for `pattern`, which has no `!` and no `/` at its ends. A NUL
 /// in it stands for a byte that is not UTF-8. An error for a pattern that
 /// names nothing in git either.
-pub(crate) fn glob_of(pattern: &str) -> Result<String, String> {
+///
+/// `key` gives the key of plain text, by how the volume folds names. A
+/// class takes no notice of capitals when the key does not.
+pub(crate) fn glob_of(pattern: &str, key: &dyn Fn(&str) -> String) -> Result<PatternGlob, String> {
     let mut glob = String::with_capacity(pattern.len());
+    let mut wildcards = Wildcards::LoseNothing;
+    // The plain text since the last wildcard. Its key is asked for the
+    // whole of it: an accent can be a letter of its own.
+    let mut plain = String::new();
     let mut rest = pattern;
     while let Some(sign) = take_sign(&mut rest) {
-        match sign {
-            '\\' => match take_sign(&mut rest) {
-                Some('/') => glob.push('/'),
-                Some(plain) => glob.extend(['\\', plain]),
-                None => return Err("nothing follows the `\\` at its end".to_string()),
-            },
-            '{' | '}' => glob.extend(['\\', sign]),
+        let (wildcard, sign) = match sign {
+            '\\' => {
+                let escaped = take_sign(&mut rest).ok_or("nothing follows the `\\` at its end")?;
+                plain.push(escaped);
+                continue;
+            }
             // Three stars are two in git.
             '*' => {
                 let after = rest.trim_start_matches('*');
-                glob.push_str(if after == rest { "*" } else { "**" });
+                let stars = if after == rest { "*" } else { "**" };
                 rest = after;
+                let next = rest.chars().find(|sign| *sign != '\\');
+                let wildcard = match (plain.chars().next_back(), next) {
+                    (Some(before), _) if takes_an_accent(before) => Wildcards::TakeAnAccent,
+                    (_, Some(after)) if !after.is_ascii() => Wildcards::TakeAnAccent,
+                    _ => Wildcards::LoseNothing,
+                };
+                (wildcard, stars.to_string())
             }
-            '[' => glob.push_str(&class(&mut rest)?),
-            plain => glob.push(plain),
-        }
+            '?' => (Wildcards::TakePartOfALetter, "?".to_string()),
+            '[' => class(&mut rest, key)?,
+            sign => {
+                plain.push(sign);
+                continue;
+            }
+        };
+        glob.push_str(&escape(&key(&plain)));
+        plain.clear();
+        glob.push_str(&sign);
+        wildcards = wildcards.max(wildcard);
     }
-    Ok(glob)
+    glob.push_str(&escape(&key(&plain)));
+    Ok(PatternGlob { glob, wildcards })
+}
+
+/// Whether an accent after `letter` can make another letter of it.
+fn takes_an_accent(letter: char) -> bool {
+    // `<`, `=`, and `>` with a stroke are letters of their own too.
+    letter.is_alphabetic() || !letter.is_ascii() || matches!(letter, '<'..='>')
+}
+
+/// `text` as a glob that matches it and nothing else.
+pub(crate) fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 fn take_sign(rest: &mut &str) -> Option<char> {
@@ -43,8 +108,9 @@ fn take_sign(rest: &mut &str) -> Option<char> {
 /// a class of git never matches (`/`). In the order of their codes.
 const SIGNS_OF_A_CLASS: [char; 5] = ['!', '-', '/', ']', '^'];
 
-/// The class at the start of `rest`, after its `[`. Takes it off `rest`.
-fn class(rest: &mut &str) -> Result<String, String> {
+/// The class at the start of `rest`, after its `[`, and what it can lose.
+/// Takes it off `rest`.
+fn class(rest: &mut &str, key: &dyn Fn(&str) -> String) -> Result<(Wildcards, String), String> {
     let next = |rest: &mut &str| take_sign(rest).ok_or("a `[` has no `]`");
     let negated = rest.starts_with(['!', '^']);
     if negated {
@@ -105,6 +171,30 @@ fn class(rest: &mut &str) -> Result<String, String> {
         };
     }
 
+    // A NUL stands for a byte that is not UTF-8.
+    let is_ascii = |(_, to): &(char, char)| to.is_ascii() && *to != '\0';
+    let wildcard = match (negated, ranges.iter().all(is_ascii)) {
+        (true, _) => Wildcards::LeaveOutALetter,
+        (false, true) => Wildcards::CountBytes,
+        (false, false) => Wildcards::TakePartOfALetter,
+    };
+
+    // The other members that the volume takes for one of these.
+    for (from, to) in ranges.clone() {
+        for capital in ('A'..='Z').filter(|letter| (from..=to).contains(letter)) {
+            let small = key(capital.encode_utf8(&mut [0; 4])).chars().next();
+            ranges.extend(
+                small
+                    .filter(|small| *small != capital)
+                    .map(|small| (small, small)),
+            );
+        }
+        if from == to && !from.is_ascii() {
+            let other = key(from.encode_utf8(&mut [0; 4]));
+            ranges.extend(other.chars().map(|letter| (letter, letter)));
+        }
+    }
+
     let mut plain = String::new();
     let mut signs = std::collections::BTreeSet::new();
     for (mut from, to) in ranges {
@@ -144,7 +234,7 @@ fn class(rest: &mut &str) -> Result<String, String> {
         class.push('-');
     }
     class.push(']');
-    Ok(class)
+    Ok((wildcard, class))
 }
 
 /// Adds the characters from `from` to `to` to the text of a class; none
@@ -182,7 +272,7 @@ mod tests {
     use super::*;
 
     fn matches(pattern: &str, name: &str) -> bool {
-        glob_of(pattern).is_ok_and(|glob| {
+        glob_of(pattern, &str::to_string).is_ok_and(|PatternGlob { glob, .. }| {
             globset::GlobBuilder::new(&glob)
                 .literal_separator(true)
                 .backslash_escape(true)

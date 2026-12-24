@@ -282,6 +282,20 @@ pub fn fold_name(name: &str) -> String {
     name.nfc().flat_map(char::to_lowercase).collect()
 }
 
+/// `name` in the composed form (NFC): the key that the two Unicode forms of
+/// a name share on a volume that keeps capitals apart.
+pub fn compose_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect()
+}
+
+/// `name` in the other form (NFD), with each accent as a character of its
+/// own.
+pub fn take_name_apart(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfd().collect()
+}
+
 /// The key that two spellings of one name share on APFS, which folds more
 /// than [`fold_name`]: the full case folding of Unicode. `straße` and
 /// `STRASSE` share it, and so do the two small sigmas. Another volume folds
@@ -292,22 +306,22 @@ pub fn fold_name_fully(name: &str) -> String {
     if name.is_ascii() {
         return name.to_ascii_lowercase();
     }
-    let lower = |name: &str| -> String { name.chars().flat_map(char::to_lowercase).collect() };
-    // Taken apart first, as APFS does: the iota below `ῃ` is a mark there,
-    // which comes after each other mark, and its capital is a letter.
-    let apart: String = name.nfd().collect();
-    // The way through upper case gives the full folding.
-    let mut upper = String::with_capacity(name.len());
-    for letter in lower(&apart).chars() {
+    let upper = |letter: char| {
         // The one letter that folds to itself and has the capital of
         // another one, `i`.
-        if letter == 'ı' {
-            upper.push(letter);
-        } else {
-            upper.extend(letter.to_uppercase());
-        }
-    }
-    lower(&upper).nfc().collect()
+        let stays = (letter == 'ı').then_some(letter);
+        let capital = stays.is_none().then(|| letter.to_uppercase());
+        stays.into_iter().chain(capital.into_iter().flatten())
+    };
+    // Taken apart first, as APFS does: the iota below `ῃ` is a mark there,
+    // which comes after each other mark, and its capital is a letter. The
+    // way through upper case gives the full folding.
+    name.nfd()
+        .flat_map(char::to_lowercase)
+        .flat_map(upper)
+        .flat_map(char::to_lowercase)
+        .nfc()
+        .collect()
 }
 
 /// Two stored names are the text that was asked for, each in a Unicode

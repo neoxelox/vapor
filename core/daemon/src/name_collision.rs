@@ -16,6 +16,7 @@
 //! to the same key only counts when the filesystem resolves the target
 //! onto it.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub use vapor_shared::paths::StoredSpelling as LocalSpelling;
@@ -108,6 +109,78 @@ pub fn folds_names_at(directory: &Path) -> bool {
     use vapor_platform::fs_caps::{FilesystemCapabilities, NativeFilesystemCapabilities};
     NativeFilesystemCapabilities::for_current_host().folds_unicode_forms_at(directory)
         || folds_case_at(directory)
+}
+
+/// How a volume takes two spellings of a name for one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NameFold {
+    /// Each spelling is a name of its own.
+    Nothing,
+    /// The two Unicode forms of a name are one name.
+    Forms,
+    /// So are capitals and small letters.
+    FormsAndCapitals,
+}
+
+impl NameFold {
+    /// The answer of the volume that holds `directory`, and that of the
+    /// OS by default when the volume gives none.
+    pub(crate) fn at(directory: &Path) -> Self {
+        if folds_case_at(directory) {
+            Self::FormsAndCapitals
+        } else if folds_names_at(directory) {
+            Self::Forms
+        } else {
+            Self::Nothing
+        }
+    }
+
+    /// The key of each spelling that such a volume can take for `name`, or
+    /// for a path of names with `/` between them.
+    /// Not each volume takes all of them: exFAT holds `Maße` and `Masse`
+    /// side by side. So an equal key is a doubt, and no proof.
+    pub(crate) fn widest(self, name: &str) -> Cow<'_, str> {
+        self.key(name, vapor_shared::paths::fold_name_fully)
+    }
+
+    /// The key of the spellings that each such volume takes for `name`.
+    pub(crate) fn surest(self, name: &str) -> Cow<'_, str> {
+        self.key(name, vapor_shared::paths::fold_name)
+    }
+
+    /// `path` with `fold` on each of its names. Most names are ASCII, and
+    /// those need no table.
+    fn key(self, path: &str, fold: fn(&str) -> String) -> Cow<'_, str> {
+        let folds_capitals = self == Self::FormsAndCapitals;
+        let stays = |path: &str| {
+            path.is_ascii() && !(folds_capitals && path.bytes().any(|b| b.is_ascii_uppercase()))
+        };
+        if self == Self::Nothing || stays(path) {
+            return path.into();
+        }
+        let mut key = String::with_capacity(path.len());
+        for (index, name) in path.split('/').enumerate() {
+            if index > 0 {
+                key.push('/');
+            }
+            match (name.is_ascii(), folds_capitals) {
+                (true, true) => key.extend(name.chars().map(|letter| letter.to_ascii_lowercase())),
+                (true, false) => key.push_str(name),
+                (false, true) => key.push_str(&fold(name)),
+                (false, false) => key.push_str(&vapor_shared::paths::compose_name(name)),
+            }
+        }
+        key.into()
+    }
+
+    /// Whether the volume finds an entry with the name `stored` when it is
+    /// asked for `wanted`, an ASCII name of small letters.
+    pub(crate) fn finds(self, stored: &std::ffi::OsStr, wanted: &str) -> bool {
+        match self {
+            Self::FormsAndCapitals => stored.eq_ignore_ascii_case(wanted),
+            Self::Nothing | Self::Forms => stored == wanted,
+        }
+    }
 }
 
 #[cfg(test)]

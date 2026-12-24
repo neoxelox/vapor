@@ -25207,7 +25207,8 @@ mod tests {
             .collect()
     }
 
-    /// The rule `Photos/` keeps a folder on each side out of sync, and
+    /// The volume of this device keeps capitals apart. The rule `Photos/`
+    /// keeps a folder on each side out of sync, and
     /// the user gave the folder here the name `photos`. The cloud folder
     /// folds case, so it holds `Photos` in the place of that name.
     /// `None` on a volume that keeps the two names apart.
@@ -25223,7 +25224,7 @@ mod tests {
             .path_filter
             .clone()
             .expect("the fixture has a path filter")
-            .request_reload();
+            .keep_spellings_apart();
         for (root, file) in [
             (&fixture.watch_root, "here.jpg"),
             (&fixture.cloud_root, "there.jpg"),
@@ -25283,6 +25284,45 @@ mod tests {
         settle(&mut fixture);
         assert_eq!(name_questions(&fixture), asked);
         assert!(names_in(&fixture.cloud_root).contains(&"Photos".to_string()));
+    }
+
+    /// The built-in rules hide the cloud folder `Build`, and this device has
+    /// a file `build`. A cloud folder that folds case cannot hold both, so
+    /// the user is asked one time and nothing runs after that. The hidden
+    /// folder stays as it is.
+    #[test]
+    fn a_file_with_the_name_of_a_hidden_cloud_folder_in_other_capitals_is_one_question() {
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        if !crate::name_collision::folds_case_at(&fixture.cloud_root) {
+            return;
+        }
+        let folder = fixture.cloud_root.join("Build");
+        std::fs::create_dir(&folder).expect("folder in the cloud");
+        std::fs::write(folder.join("out.o"), b"object").expect("its file");
+        let file = fixture.watch_root.join("build");
+        std::fs::write(&file, b"a script").expect("file");
+        settle(&mut fixture);
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("scan");
+        settle(&mut fixture);
+
+        let asked = fixture
+            .runtime
+            .state_db()
+            .decisions(false)
+            .expect("decisions");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].kind, crate::unsyncable::DECISION_KIND);
+        assert_eq!(asked[0].path.as_deref(), Some(file.as_path()));
+        let started: usize = (0..40)
+            .map(|_| fixture.tick(6_000).started_staged_intents)
+            .sum();
+        assert_eq!(started, 0, "nothing runs after the question");
+        assert_eq!(names_in(&fixture.cloud_root), vec!["Build"]);
+        assert_eq!(names_in(&folder), vec!["out.o"]);
+        assert_eq!(names_in(&fixture.watch_root), vec!["build"]);
     }
 
     /// A walk of the folder is under way when the cloud folder refuses

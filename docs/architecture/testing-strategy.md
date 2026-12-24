@@ -99,7 +99,8 @@ Target modules with heavy coverage expected in `core/daemon`:
   name.
 - `path_filter.rs`: gitignore/vaporignore precedence; nested discovery;
   an ignore file is read exactly where its folder syncs, and a hidden
-  folder is never listed.
+  folder is never listed; one table of spellings for a volume that folds
+  nothing, the Unicode forms, and capitals too.
 - `rule_glob.rs`: each sign of a rule means what it means in git; the
   table of the test holds the answers of `git check-ignore`.
 - `event_intents.rs`: compaction; deferred markers; bounded caps.
@@ -313,6 +314,11 @@ Properties that exist:
   that order, so the place a rule is written changes only its place
   in the list; the last rule that names a path decides it, and nothing
   under an excluded folder comes back, as in Git.
+- **Spellings of one name**: when the rules hide one spelling of a name
+  and show another that a volume takes for the same name, the filter asks
+  for a look at how the disk spells the path. It runs on a volume that
+  folds capitals, over rules of each form and names with capitals, both
+  Unicode forms, and letters that fold to others (`ß`, the sigmas, `ﬁ`).
 - **IPC handshake**: the daemon serves a peer exactly when each side
   reads the other: the peer's version is one the daemon supports, the
   peer supports the daemon's version, and the two are at most one

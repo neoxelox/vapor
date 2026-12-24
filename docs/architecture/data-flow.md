@@ -1705,49 +1705,90 @@ walk of the folder that held it and of the one that holds it now, for
 a file the removal of the old name and the download of the new one,
 where the planner still turns a moved file into a local rename. A move
 to a name that an ignore rule hides, or from one, is a removal or a
-new entry, never a move in the cloud. That holds for a change of
-capitals only, for a move that the cloud is owed, for a move that an
+new entry, never a move in the cloud. That holds
+for a move that the cloud is owed, for a move that an
 upload or a download finds, and when both sides renamed the entry.
 Vapor reads the rules when it would make the move, so a rule that
 comes after the rename still stops it. The removal and the new entry
 then do what any removal and any new file do in the mode of the
 profile (`sync-modes.md`).
 
-On a volume that folds case or Unicode forms, a path is that hidden
-entry, and syncs in no direction, when the disk spells a name of it in
-another way (capitals or a Unicode form) and, with the spellings of the
-disk put in, the rules or Vapor's own names hide it. From the sync root
+**One answer for each spelling.** The rules compare a path as the volume
+of the local root takes its name (`name_collision::NameFold`): each
+spelling apart, the two Unicode forms as one, or capitals too. The filter
+asks the volume at each read of the rules, and takes the default of the OS
+when the volume gives no answer. A rule and a path are both turned into a
+key, and the globs compare the keys. So a path that the cloud, the
+watcher, or the queue spells in another way than the disk gets the same
+answer, and no look at the disk is needed for it. Two kinds of rule are
+the exception (below).
+
+- An ignore rule takes the widest key (`fold_name_fully`). Two names that
+  only some volumes take for one share it, so a rule can hide one name
+  too many, and never one too few.
+- A `!` rule takes the key of the spellings that are one name on every
+  such volume (`fold_name`).
+- A key can lose what a wildcard names. `ﬁ` is three bytes and its key
+  two, so `?` and a class count another number. `[!a]` names `A` and not
+  its key. A star right after a letter can take an accent that is a
+  character of its own (`Cafe*`). An ignore rule with such a wildcard is
+  asked with the path as it is written too, in both Unicode forms, and one
+  match is enough. A `!` rule with `?` or a class shows a name that is not
+  ASCII only when both match.
+- Most rules, such as `*.log` and `[Dd]ebug/`, lose nothing for an ASCII
+  path, so it costs one match. The second one is there only for a rule with
+  a negated class.
+
+**Rules that tell two spellings apart.** A rule that is asked with the
+path as it is written can hide one spelling of a name and not another:
+`Cafe*/` hides `Café` and not `CAFÉ`, and `[!a-z]*/` hides `Photos` and
+not `photos`. A `!` rule takes the narrow key, so `/*` with `!/Strasse/`
+shows `Strasse` and hides `Straße`. On a volume that takes the two for one
+name, a path is the hidden entry, and syncs in no direction, when the
+rules hide it with the spellings of the disk put in. From the sync root
 down, an entry that is here is judged with the kind that it has on the
 disk: a link or a special file is no folder, and nothing below it is on
-the way, so the planner meets it as under any name. The part that is
-not here is judged as folders down to the last name, which is a file
-for a transfer, and a file or a folder for a cloud removal of a path
-that is not here. No download lands in the hidden entry, and nothing is
-sent from it. A removal in the cloud leaves it here, and its row gets
-the mark that a scan gives the row of a name that a rule hides as it
-is written. A scan that lists a folder under a spelling other than the
-one of the disk keeps the marks of its rows. A removal that this device
-made while the path synced still reaches the cloud on the evidence of
-its row. In `two-way`, the expansion of a removed folder leaves in the
-cloud each file under it with no row and no record of its upload, or
-with a marked row, and each folder that holds such a file. In
-`push-only`, the folder leaves the cloud whole. The planner first
-matches the globs of the rules in memory, with ASCII capitals folded,
-and checks whether a name folds to one of Vapor's own; a rule that is
-left out as too large to match is left out there too. A path with a
-name that is not ASCII always passes this check, because the globs
-fold no other letter and no Unicode form. Only a path that passes costs
-a question to the volume, a read of how the disk spells the deepest
-entry on the way that is here, a look for a link above it, and one
-`lstat` for each name down to it. An entry behind a link reads as
-spelled as written, so the check then reads the folders above the
-link. In `two-way`, a scan that finds a synced folder under
-capitals that a rule hides queues the removal of the cloud folder,
-except in the merge after an answer about a root. In the one-way
-modes, in that merge, and when no row under the folder is left, the
-scan reports a `collision` event that names both spellings. A file
-that the rename took out of its folder leaves the folder to the check
-of §Directory and symlink semantics.
+the way, so the planner meets it as under any name. The part that is not
+here is judged as folders down to the last name, which is a file for a
+transfer, and a file or a folder for a cloud removal of a path that is not
+here. No download lands in the hidden entry, and nothing is sent from it.
+In `two-way`, a scan that finds a synced folder under a spelling that such
+a rule hides queues the removal of the cloud folder, except in the merge
+after an answer about a root. In the one-way modes, in that merge, and
+when no row under the folder is left, the scan reports a `collision` event
+that names both spellings.
+
+The disk is asked only when a rule with such a wildcard is in force, or
+when an ignore rule names the path and a `!` rule brings it back
+(`may_hide_another_spelling_of`). That is a check in memory, and the
+built-in rules alone never pass it. A path of ASCII letters passes it for
+fewer wildcards: `?`, a class with a member that is not ASCII, and a
+negated class. The look is a question to the volume, then a read of how
+the disk spells each entry on the way up, to the first one with another
+spelling, and one `lstat` for each name down to it. Each entry is asked
+for its own name, because the answer for one tells two spellings of a
+folder above it by a key that can fold less than the volume does. The
+rename that follows a move in the cloud asks the same for the folders of
+the new path, and is not made when one has another spelling here. The last
+step before a download judges a path as it is written. So a download that
+waited while the user gave its folder a spelling that such rules hide can
+still land in that folder.
+
+A change of only the capitals of a hidden name is nothing: both names are
+hidden. The removal of the old spelling, which can wait in the queue from
+before the rule, ends when the entry is here under another one that the
+rules hide too. That holds while each folder above the hidden name is here
+as the removal spells it. A folder that syncs and has other capitals here
+leaves the cloud under the old ones as any folder that got another name
+does. The hidden files in it go by the evidence below. A removal in the
+cloud leaves a hidden entry here, and its row gets the mark that a scan
+gives the row of a hidden name. A scan that lists a folder under a
+spelling other than the one of the disk keeps the marks of its rows. A
+removal that this device made while the path synced still reaches the
+cloud on the evidence of its row. In `two-way`, the expansion of a removed
+folder leaves in the cloud each hidden file with no row and no record of
+its upload, or with a marked row, and each folder that holds such a file.
+In `push-only`, the folder leaves the cloud whole.
 
 **Work under the folder.** A folder that gets another name in the
 cloud while a file in it uploads, or just before a save in it goes up,
@@ -2971,11 +3012,7 @@ So does an upload that waits at a checkpoint, for the throttle or for its
 share of the link. When a rule hides its file by then, or its folder
 waits, the upload is given up: nothing of it is a file in the cloud yet. A
 folder that the cloud renamed waits for the read too, because file by file
-a mirror would take its hidden files to the trash. The last step
-judges a path as it is written. So a download that waited while the user
-gave its folder capitals that a rule hides can still land in that folder;
-no file is lost.
-Work that goes back is due 1 second later at
+a mirror would take its hidden files to the trash. Work that goes back is due 1 second later at
 the earliest, never at once: work that the planner does not hold would
 otherwise be sent and refused at each tick. A new function that changes
 something in the local root needs both checks, and a place in the test

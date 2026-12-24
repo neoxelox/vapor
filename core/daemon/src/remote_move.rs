@@ -393,15 +393,18 @@ impl DeviceRenames<'_> {
         {
             return refused("the new path is taken on this device");
         }
-        if let Some(folder) = to.parent()
-            && matches!(
-                crate::name_collision::local_spelling(folder),
-                crate::name_collision::LocalSpelling::Other(_)
-            )
-        {
-            return refused(
-                "this device stores the folder above the new path under another spelling",
-            );
+        // Asked for each folder on the way: the last ones may not be here
+        // yet, and would be made in a folder that a rule hides as the disk
+        // spells it.
+        if let Some(folder) = to.parent() {
+            let spelling = crate::name_collision::local_spelling(folder);
+            let stored =
+                crate::executor::spelled_as_on_the_disk(self.local_root, folder, || &spelling);
+            if stored.is_some() {
+                return refused(
+                    "this device stores the folder above the new path under another spelling",
+                );
+            }
         }
         let takes_the_work_along = is_folder && !same_entry;
         if takes_the_work_along {

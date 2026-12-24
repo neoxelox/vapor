@@ -89,6 +89,18 @@ pub fn scenarios() -> Vec<Scenario> {
             run: ignore_file_in_a_folder_that_a_rule_shows,
         },
         Scenario {
+            id: "S270",
+            name: "ignore-rules-take-capitals-as-the-volume-does",
+            proves: "on a disk that ignores capitals, the rule `*.KEY` hides `id.key`, a rule with an accent hides the file in the other Unicode form, and the ignore file can be named `.GitIgnore`; in the three sync modes, synced folders `Build` and `Vendor` that the built-in rules hide from now on stay on both sides, with no removal and no trash, and `!Build/` brings `Build` back with the edit made in between",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: ignore_rules_take_capitals_as_the_volume_does,
+        },
+        Scenario {
             id: "S144",
             name: "ignore-file-with-a-line-that-is-not-text",
             proves: "an ignore file with a byte that is not UTF-8 still hides what its rules name, at the start and for a live write, and the daemon log names the file",
@@ -988,6 +1000,113 @@ fn ignore_file_in_a_folder_that_a_rule_shows(ctx: &mut Ctx) -> Result<(), Failur
         );
     }
     Ok(())
+}
+
+fn ignore_rules_take_capitals_as_the_volume_does(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    write_file(
+        &home.local.join(".GitIgnore"),
+        "secret.env\n*.KEY\ncontrase\u{f1}as.txt\n",
+    )?;
+    let hidden = ["secret.env", "id.key", "contrasen\u{303}as.txt"];
+    for name in hidden {
+        write_file(&home.local.join(name), "not for the cloud\n")?;
+        ctx.oracle_ignore(name);
+    }
+    write_file(&home.local.join("notes.txt"), "notes\n")?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&home.cloud.join("notes.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let in_the_cloud: Vec<&str> = hidden
+        .into_iter()
+        .filter(|name| home.cloud.join(name).exists())
+        .collect();
+    ensure!(
+        in_the_cloud.is_empty(),
+        "a rule hides these files, and they went to the cloud: {in_the_cloud:?}"
+    );
+    for mode in ["two-way", "pull-only", "push-only"] {
+        synced_folders_that_the_built_in_rules_hide_stay(ctx, mode)?;
+    }
+    Ok(())
+}
+
+/// `Build` and `Vendor` sync in `mode` while two rules show them. The rules
+/// go, as in an update that brings rules which hide the folders.
+fn synced_folders_that_the_built_in_rules_hide_stay(
+    ctx: &mut Ctx,
+    mode: &str,
+) -> Result<(), Failure> {
+    let home = ctx.new_home(mode)?;
+    ctx.configure_scope(&home)?;
+    let cli = ctx.cli_for(&home);
+    let show = |rules: &str| cli.config_set("postIgnoreRules", rules);
+    show("[\"!Build/\",\"!Vendor/\"]")?;
+    cli.config_set("syncMode", mode)?;
+    let decides = if mode == "pull-only" {
+        &home.cloud
+    } else {
+        &home.local
+    };
+    let app = PathBuf::from("Build/app.txt");
+    let contract = PathBuf::from("Vendor/contract.txt");
+    write_file(&decides.join(&app), "one\n")?;
+    write_file(&decides.join(&contract), "signed\n")?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, mode == "two-way")?;
+    if mode != "two-way" {
+        ctx.confirm_one_way(&home)?;
+    }
+    let arrives = |ctx: &Ctx, name: &PathBuf| {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )
+    };
+    arrives(ctx, &app)?;
+    arrives(ctx, &contract)?;
+    let quiet = Duration::from_secs(3);
+    ctx.settle_home(&home, quiet, CONVERGE_TIMEOUT)?;
+
+    show("[]")?;
+    let hides = |rule: &str| {
+        cli.json(&["ignored", "--json"])
+            .is_ok_and(|report| report.to_string().contains(rule))
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "the built-in rules hide Build", || {
+        hides("build/") && hides("vendor/")
+    })?;
+    write_file(&decides.join("control.txt"), "control\n")?;
+    arrives(ctx, &PathBuf::from("control.txt"))?;
+    write_file(&decides.join(&app), "two, while a rule hides it\n")?;
+    cli.reconcile()?;
+    ctx.settle_home(&home, quiet, CONVERGE_TIMEOUT)?;
+    let follows = if mode == "pull-only" {
+        &home.local
+    } else {
+        &home.cloud
+    };
+    wait::hold_for(
+        Duration::from_secs(4),
+        &format!("in {mode}, both folders stay on both sides as they are"),
+        || {
+            let reads = |path: PathBuf, text: &str| read_string(&path).is_ok_and(|is| is == text);
+            reads(follows.join(&app), "one\n")
+                && reads(follows.join(&contract), "signed\n")
+                && reads(decides.join(&contract), "signed\n")
+        },
+    )?;
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "in {mode}, nothing goes to a trash: {trash}"
+    );
+
+    show("[\"!Build/\"]")?;
+    arrives(ctx, &app)?;
+    ctx.settle_home(&home, quiet, CONVERGE_TIMEOUT)
 }
 
 fn ignore_file_with_a_line_that_is_not_text(ctx: &mut Ctx) -> Result<(), Failure> {

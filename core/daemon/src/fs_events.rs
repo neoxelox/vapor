@@ -192,6 +192,9 @@ pub struct SharedEventPathFilter {
     /// Makes the next rebuild fail, to test what a failure does.
     #[cfg(test)]
     fail_next_rebuild: AtomicBool,
+    /// Set by [`Self::keep_spellings_apart`].
+    #[cfg(test)]
+    keeps_spellings_apart: AtomicBool,
 }
 
 /// The tries, on a worker, to read what keeps the rules of a folder
@@ -262,6 +265,8 @@ impl SharedEventPathFilter {
             folder_answers: std::sync::Mutex::new(FolderAnswers::default()),
             #[cfg(test)]
             fail_next_rebuild: AtomicBool::new(false),
+            #[cfg(test)]
+            keeps_spellings_apart: AtomicBool::new(false),
         }
     }
 
@@ -332,6 +337,7 @@ impl SharedEventPathFilter {
         if self.covers(path, state) {
             return true;
         }
+        let path = &self.rules().ignore_file_as_named(path);
         let mut awaited = self
             .awaited_ignore_files
             .lock()
@@ -656,10 +662,7 @@ impl SharedEventPathFilter {
 
     /// [`EventPathFilter::may_hide_another_spelling_of`].
     pub fn may_hide_another_spelling_of(&self, path: &Path) -> bool {
-        self.filter
-            .read()
-            .expect("SharedEventPathFilter lock poisoned")
-            .may_hide_another_spelling_of(path)
+        self.rules().may_hide_another_spelling_of(path)
     }
 
     /// Whether a rule keeps `path` out of sync
@@ -697,16 +700,17 @@ impl SharedEventPathFilter {
 
     /// Whether `path` names an ignore file of a kind that is turned on.
     pub(crate) fn is_ignore_file(&self, path: &Path) -> bool {
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            return false;
+        let (use_gitignore, use_vaporignore) = {
+            let options = self
+                .options
+                .read()
+                .expect("SharedEventPathFilter options lock poisoned");
+            (options.use_gitignore, options.use_vaporignore)
         };
-        let options = self
-            .options
-            .read()
-            .expect("SharedEventPathFilter options lock poisoned");
-        (options.use_gitignore && file_name == constants::filtering::GIT_IGNORE_FILE_NAME)
-            || (options.use_vaporignore
-                && file_name == constants::filtering::VAPOR_IGNORE_FILE_NAME)
+        let rules = self.rules();
+        (use_gitignore && rules.is_named(path, constants::filtering::GIT_IGNORE_FILE_NAME))
+            || (use_vaporignore
+                && rules.is_named(path, constants::filtering::VAPOR_IGNORE_FILE_NAME))
     }
 
     /// How many rebuilds changed what the rules decide.
@@ -750,11 +754,18 @@ impl SharedEventPathFilter {
             let number = self.rebuilds_started.fetch_add(1, Ordering::AcqRel) + 1;
             #[cfg(test)]
             let fail = self.fail_next_rebuild.swap(false, Ordering::AcqRel);
+            #[cfg(test)]
+            let apart = self.keeps_spellings_apart.load(Ordering::Acquire);
             *rebuild = Some((
                 number,
                 crate::provider_jobs::ProviderCall::start(mode, "ignore-rules", move || {
                     #[cfg(test)]
                     assert!(!fail, "a rebuild that a test made fail");
+                    #[cfg(test)]
+                    if apart {
+                        let fold = crate::name_collision::NameFold::Nothing;
+                        return EventPathFilter::on_a_volume(&watch_root, &options, fold);
+                    }
                     EventPathFilter::for_watch_root(&watch_root, &options)
                 }),
             ));
@@ -909,6 +920,14 @@ impl SharedEventPathFilter {
         }
         *last = Some(reason.to_string());
         true
+    }
+
+    /// From the next rebuild on, the rules take each spelling for a name of
+    /// its own, as on a volume that keeps capitals apart.
+    #[cfg(test)]
+    pub(crate) fn keep_spellings_apart(&self) {
+        self.keeps_spellings_apart.store(true, Ordering::Release);
+        self.request_reload();
     }
 
     /// Makes the next rebuild fail, as a fault in the code would.
@@ -1595,6 +1614,36 @@ mod tests {
         assert!(path_filter.holds_the_rules_above(&watch_root.join("hidden/file.txt")));
         assert!(path_filter.holds_the_rules_above(&watch_root.join(".git/pkg/file.txt")));
         assert!(!path_filter.rebuild_pending());
+    }
+
+    /// An ignore file with capitals in its name is read one time, as git
+    /// reads it on such a volume, and nothing waits for it after that.
+    #[test]
+    fn an_ignore_file_with_capitals_in_its_name_is_not_waited_for_again() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(&watch_root).expect("create watch root");
+        if !crate::name_collision::folds_case_at(&watch_root) {
+            // It is a file like each other one on this volume.
+            return;
+        }
+        let file = watch_root.join(".GitIgnore");
+        fs::write(&file, "secret.env\n").expect("write the ignore file");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        assert!(path_filter.should_ignore(&watch_root.join("secret.env")));
+        assert!(path_filter.is_ignore_file(&file));
+        let state = ignore_file_state(&file).expect("a state");
+        assert!(path_filter.covers_or_requests(&file, state));
+        assert!(path_filter.holds_the_rules_above(&watch_root.join("notes.txt")));
+        assert!(!path_filter.rebuild_pending());
+
+        fs::write(&file, "notes.txt\n").expect("write other rules");
+        path_filter.note_observed_path(&file);
+        assert!(path_filter.rebuild_if_requested());
+        assert!(path_filter.should_ignore(&watch_root.join("notes.txt")));
     }
 
     /// A rule that shows a folder which is hidden by default brings the

@@ -444,6 +444,40 @@ each of these names could cause it.
 |---|---|
 | D67 | A file whose name a hidden cloud folder has is a question, as a file against a folder is (owner, 2026-11-25). It is the `unsyncable-name` question that exists, with its one answer `skip`. The question names the hidden folder as the reason. No answer removes, renames, or shows that folder: the user hid it. The file does not go up until the user renames it, the rule changes, or the folder leaves the cloud, and the question then goes by itself with the next scan (coordinator, 2026-12-23). |
 
+### Capitals in ignore rules
+
+The rule `*.LOG` did not hide `app.log`, and the built-in `build/` did not
+hide `Build`. git on a Mac hides both, because `git init` sets
+`core.ignorecase` on a disk that ignores capitals. The question to the
+owner was whether Vapor does the same, and whether it holds for the
+built-in rules too.
+
+| # | Decision |
+|---|---|
+| D69 | Capitals count in an ignore rule as they do in git: on a volume that ignores them, `*.LOG` hides `app.log`, and the built-in `build/` hides `Build`. On a volume that keeps them apart, they count (owner, 2026-12-23). |
+
+What follows from it (coordinator, 2026-12-23):
+
+- The volume of the local folder decides. A volume that gives no answer
+  counts as the default of its OS.
+- Vapor folds more than git, which folds A to Z only: a rule takes each
+  spelling that the volume takes for one name, with accents and the two
+  Unicode forms. So one entry gets one answer under each spelling.
+- An ignore rule never hides less than before or than in git. It takes the
+  widest folding, so on a volume that folds less it can hide one name too
+  many. A rule with a wildcard is asked with the name as it is written too.
+- So a rule with some wildcards can hide one spelling of a name and not
+  another (`Cafe*/` and `CAFÉ`), and so can a `!` rule (`/*` with
+  `!/Strasse/`, and `Straße`). There the spelling of the disk decides.
+- A `!` rule shows only what is the same name on each such volume, so
+  `!Masse/` does not show `Maße`. On exFAT the two are two folders. In
+  doubt a file stays hidden.
+- `.GitIgnore` is an ignore file on such a volume, as in git.
+- Two readings of git are not taken over: with `ignorecase`, `[A]x` hides
+  neither `ax` nor `Ax`, and `[!A]x` hides both.
+- A folder that synced before and that a rule hides from now on stays on
+  both sides.
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -1068,6 +1102,14 @@ D64 is built as the coordinator approved it on 2026-12-23. Built
   take the other name away. It looks again after 2 seconds, then after
   twice as long each time, up to 5 minutes. These are design values of
   the build.
+
+D69 is built 2026-12-23.
+
+- The rules know each spelling themselves. The check that looks at how the
+  disk spells a path stays only for rules that tell two spellings apart. The
+  built-in rules do not.
+- A removal of the old capitals of a name that waited in the queue when a
+  rule came ends, because the entry is still here.
 
 ## Verification
 

@@ -1721,3 +1721,132 @@ fn a_synced_file_that_a_rule_hides_from_now_on_stays_on_both_sides_in_each_mode(
         assert!(device.trash_is_empty(), "{sync_mode:?}");
     }
 }
+
+/// A rule, a name in the cloud, and a name on this device, each in another
+/// spelling of one hidden name. Nothing goes up, nothing comes down, and
+/// nothing is removed, in any mode.
+#[test]
+fn a_hidden_name_has_one_answer_under_three_spellings() {
+    const HIDDEN: &[(&str, &str, &str)] = &[
+        // The rule, the file here, and the file in the cloud.
+        ("straße/", "Straße/here.txt", "STRASSE/there.txt"),
+        ("οδος/", "Οδος/here.txt", "ΟΔΟΣ/there.txt"),
+        (
+            "contrase\u{f1}as.txt",
+            "work/contrasen\u{303}as.txt",
+            "work/CONTRASE\u{d1}AS.txt",
+        ),
+    ];
+    for sync_mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
+        let mut device = Device::synced(sync_mode, PROJECT);
+        if !crate::name_collision::folds_case_at(&device.watch_root) {
+            // Three spellings are three names on this volume.
+            return;
+        }
+        device.start();
+        let rules = HIDDEN.iter().map(|(rule, _, _)| rule.to_string());
+        device
+            .runtime()
+            .path_filter
+            .as_ref()
+            .expect("filter")
+            .replace_options(EventPathFilterOptions {
+                post_user_rules: rules.collect(),
+                ..EventPathFilterOptions::default()
+            });
+        device.converge();
+        for (_, here, there) in HIDDEN {
+            device.write(here, SECRET);
+            let folder = device.cloud.root.join(there);
+            std::fs::create_dir_all(folder.parent().expect("folder")).expect("cloud folder");
+            device.cloud.create(there, b"of another device");
+        }
+        device.converge();
+        device.scan();
+        device.converge();
+
+        let with = |other: fn(&(&str, &str, &str)) -> String| {
+            let synced = PROJECT.iter().map(|(name, _)| name.to_string());
+            let mut all: Vec<_> = synced.chain(HIDDEN.iter().map(other)).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(
+            files_under(&device.watch_root),
+            with(|(_, here, _)| here.to_string()),
+            "{sync_mode:?}"
+        );
+        assert_eq!(
+            files_under(&device.cloud.root),
+            with(|(_, _, there)| there.to_string()),
+            "{sync_mode:?}"
+        );
+        for (_, here, _) in HIDDEN {
+            assert_eq!(std::fs::read(device.local(here)).expect(here), SECRET);
+        }
+        assert!(device.trash_is_empty(), "{sync_mode:?}");
+    }
+}
+
+/// Another device moves a synced file into a folder that this device holds
+/// under another spelling, and the rules hide only that one. The move is no
+/// rename here: the file would land in the hidden folder, and its row would
+/// take it out of the cloud later. That is so when the last folder on the
+/// way is not here yet, and when it is.
+#[test]
+fn a_cloud_move_into_a_folder_hidden_under_another_spelling_lands_nowhere() {
+    let cases: [(&[&str], &str, &str); 2] = [
+        (&["[!a-z]hotos/"], "Photos", "photos"),
+        (&["/*", "!/work/", "!/Strasse/"], "Straße", "Strasse"),
+    ];
+    for sync_mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+        for (rules, hidden, there) in cases {
+            for is_the_last_folder_here in [false, true] {
+                let case = format!("{sync_mode:?} {rules:?} {is_the_last_folder_here}");
+                let mut device = Device::synced(sync_mode, &PROJECT[..2]);
+                if !crate::name_collision::folds_case_at(&device.watch_root) {
+                    // Two spellings are two folders on this volume.
+                    return;
+                }
+                device.start();
+                device
+                    .runtime()
+                    .path_filter
+                    .as_ref()
+                    .expect("filter")
+                    .replace_options(EventPathFilterOptions {
+                        post_user_rules: rules.iter().map(|rule| rule.to_string()).collect(),
+                        ..EventPathFilterOptions::default()
+                    });
+                device.converge();
+                device.write(&format!("{hidden}/mine.txt"), SECRET);
+                if is_the_last_folder_here {
+                    device.write(&format!("{hidden}/new/notes.txt"), SECRET);
+                }
+                device.converge();
+                let before = files_under(&device.local(hidden));
+
+                let moved = format!("{there}/new/notes.txt");
+                device.cloud.rename("work/project/notes.txt", &moved);
+                device.converge();
+                device.scan();
+                device.converge();
+
+                assert_eq!(files_under(&device.local(hidden)), before, "{case}");
+                for name in &before {
+                    let file = device.local(hidden).join(name);
+                    assert_eq!(std::fs::read(file).expect(name), SECRET, "{case}: {name}");
+                }
+                assert_eq!(
+                    device.cloud_file(&moved).as_deref(),
+                    Some(&b"the notes"[..]),
+                    "{case}: the cloud keeps the file"
+                );
+                // The file left its old place in the cloud, so it leaves it
+                // here too, for the trash.
+                assert!(!device.local("work/project/notes.txt").exists(), "{case}");
+                assert!(!device.trash_is_empty(), "{case}");
+            }
+        }
+    }
+}
