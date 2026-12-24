@@ -556,6 +556,23 @@ file of a card. Vapor syncs no extended attributes.
 |---|---|
 | D73 | The `._*` files are ignored by default, and the user can take that rule out as each other default one (owner, 2026-12-24). A folder that the cloud no longer has, and that holds only such files on this device, goes as it does with `.DS_Store`. They count as files of the system only while a rule hides them, because without the rule they can be files of the user. A `._` file that macOS did not write stays, and its folder with it (coordinator, 2026-12-24). |
 
+### A sync folder copied to another kind of disk, 2026-12-24
+
+The user can copy a sync folder, root marker and all, to another disk at the
+same path. A disk that takes `A.txt` and `a.txt` for one name holds one file
+of the two, with the name of one and the content of the other. Read against
+the sync index, the missing name is a removal and the content is an edit, and
+the other side loses a file.
+
+| # | Decision |
+|---|---|
+| D80 | A sync folder or a cloud folder on a disk that takes names in another way starts from an empty index, with no question to the user (coordinator, 2026-12-24). The profile notes whether the disk joins capitals, and the type of its file system. A disk that does not answer changes nothing. |
+| D83 | Two network shares of one type can differ in rarer names: the server of one keeps `Straße.txt` and `Strasse.txt` apart, and the server of the other joins them. The note does not see that. When the user copies the sync folder from the first to the second, at the same path, Vapor can send the content of one file over the other one in the cloud, and the other name goes to the trash of the cloud. The owner accepts this limit (owner, 2026-12-24). |
+
+The address of the share could be a part of the note. It was looked at and
+not taken: a server can change its disk under the same address, so the gap
+would get smaller and not close.
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -1196,6 +1213,9 @@ D63 is built 2026-12-23.
 D70 is built 2026-12-24.
 
 D74 is built 2026-12-24.
+
+D80 is built for the local folder 2026-12-24. The cloud folder on a disk
+follows in a change of its own.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.

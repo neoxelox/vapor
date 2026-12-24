@@ -7451,17 +7451,19 @@ impl DaemonRuntime {
     /// Records the place of the local root, once for each runtime. When
     /// the user moved the folder there, the sync index and the queue
     /// still name the path before, and they go before anything reads
-    /// them: the scan of the start with them. Returns whether they went.
+    /// them: the scan of the start with them. Each look asks how the disk
+    /// takes names, because a disk can change while the daemon runs, and
+    /// the index goes when that changed. Returns whether anything went.
     fn settle_the_local_place(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
-        if self.local_place_settled {
-            return Ok(false);
-        }
         let Some(local_root) = self.sync_scope.local_root.clone() else {
             return Ok(false);
         };
-        let moved = crate::root_identity::settle_local_path(&mut self.state_db, &local_root, now)?;
+        let moved = !self.local_place_settled
+            && crate::root_identity::settle_local_path(&mut self.state_db, &local_root, now)?;
         self.local_place_settled = true;
-        Ok(moved)
+        let is_on_another_disk =
+            crate::root_identity::settle_local_names(&mut self.state_db, &local_root, now)?;
+        Ok(moved || is_on_another_disk)
     }
 
     /// Acts on what a look at the local root found: the hold it starts

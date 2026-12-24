@@ -33384,6 +33384,44 @@ mod tests {
         }
     }
 
+    /// The user removed `Photos`, and `photos` has the name here. Another device
+    /// put a new file into `Photos`. Its deletion is refused, and it cannot come
+    /// down while `photos` is here. The removal ends all the same: the files
+    /// that the user removed leave the cloud, and the new one stays.
+    #[test]
+    fn a_removal_ends_when_a_file_that_it_keeps_cannot_come_down() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.state.lock().expect("held").names_there = vec!["photos".to_string()];
+        held.release();
+        let (photos, other) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        let there = fixture.cloud_root.join("Photos");
+        std::fs::write(there.join("new.txt"), b"of another device").expect("cloud");
+        std::fs::remove_dir_all(&photos).expect("removal");
+        std::fs::create_dir(&other).expect("folder");
+        fixture
+            .state_db
+            .enqueue_intent(&photos, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert_eq!(
+            std::fs::read(there.join("new.txt")).expect("the new file stays"),
+            b"of another device"
+        );
+        for file in ["f00.txt", "f01.txt"] {
+            assert!(!there.join(file).exists(), "{file}");
+        }
+        assert!(!other.join("new.txt").exists(), "it is no file of `photos`");
+    }
+
     /// The cloud folder under the old name is another one than the index knows:
     /// another device removed `Photos` and made it again. Its files are not the
     /// ones that this device removed. The rows go, and the files stay, also

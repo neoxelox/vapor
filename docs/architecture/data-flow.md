@@ -4465,6 +4465,27 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the root. Everything
   that an answer writes to the state database is one write, so no
   start finds a new identity next to the index of the folder before.
+- **A disk that takes names in another way starts from an empty sync
+  index too.** The user can copy the sync folder, marker and all, to
+  another disk at the same path. Where the new disk joins `A.txt` and
+  `a.txt`, the copy holds one of the two, and the row of the other one
+  would read as a removal. So the profile notes whether the disk joins
+  capitals, and the type of its file system
+  (`root_identity.local_names`). Two disks that both join capitals can
+  differ in rarer names: `Straße.txt` and `Strasse.txt` are two files
+  on exFAT and one on APFS. The profile compares the note at the
+  start, at each check of the root, and in the guard that a scan and a
+  deletion ask before they act: a copy can keep the time of the
+  marker. The disk answers for the root marker: it finds `.vapor-root`
+  under other capitals, or it finds nothing. When one of the two
+  answers changed, the index goes in the write that records the new
+  one, the queue stays, and a scan compares each file. The first note
+  drops nothing. An answer that the disk does not give changes
+  nothing, and a root that holds no marker gets no note. The type of a
+  network share or of a FUSE disk says nothing about the disk behind
+  it. A mirror does not ask the index before it removes a file, so a
+  `push-only` profile takes what the copy does not hold out of the
+  cloud, as its mode says.
 - **An answer acts only while the profile holds for its question.**
   An answer can wait for its turn: `recreate` for the cloud root needs
   the cloud, and the device may have no network. The root can settle

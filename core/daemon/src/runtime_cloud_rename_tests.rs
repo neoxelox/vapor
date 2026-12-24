@@ -4942,6 +4942,95 @@ fn a_clash_of_two_folders_ends_when_the_cloud_has_the_change_of_one() {
     }
 }
 
+/// What a disk with the file system `file_system` says of its names.
+fn disk_names(joins_capitals: bool, file_system: &str) -> crate::root_identity::DiskNames {
+    crate::root_identity::DiskNames {
+        joins_capitals: Some(joins_capitals),
+        file_system: Some(file_system.to_string()),
+    }
+}
+
+/// The user copies the sync folder to another disk, at the same path, and a
+/// file is not in the copy. Where the disk takes names in another way than the
+/// one before, that is no removal: the copy can hold one file of two that are
+/// one name there. The file stays in the cloud and comes down. On a disk of the
+/// same kind the file was removed, as with no copy.
+#[test]
+fn a_sync_folder_on_a_disk_that_takes_names_in_another_way_removes_nothing() {
+    use crate::root_identity::{DISK_NAMES, DiskHooks};
+    let _hooks = DiskHooks;
+    let (apart, joined) = (disk_names(false, "apfs"), disk_names(true, "apfs"));
+    let card = disk_names(true, "exfat");
+    for (before, now) in [
+        (&apart, &joined),
+        (&joined, &apart),
+        (&card, &joined),
+        (&joined, &joined),
+        (&apart, &apart),
+    ] {
+        DISK_NAMES.set(Some(before.clone()));
+        let mut device = Device::synced(
+            SyncMode::TwoWay,
+            &[("Photos/a.txt", b"the one"), ("Photos/b.txt", b"another")],
+        );
+        std::fs::remove_file(device.local("Photos/a.txt")).expect("not in the copy");
+        DISK_NAMES.set(Some(now.clone()));
+
+        device.start();
+        device.converge();
+
+        let expected: &[&str] = if before == now {
+            &["Photos/b.txt"]
+        } else {
+            &["Photos/a.txt", "Photos/b.txt"]
+        };
+        for root in [&device.watch_root, &device.cloud.root] {
+            assert_eq!(files_under(root), expected, "{before:?}, then {now:?}");
+        }
+    }
+}
+
+/// The disk changes while the daemon runs, with a copy that lost a file and
+/// kept the time of the root marker. The user asks for a scan at once. The next
+/// check of the root comes 15 seconds after the last one, and the scan with the
+/// deletion that it queues would be over by then. So the scan waits for a look
+/// at the root, and the file stays in the cloud and comes down.
+#[test]
+fn a_scan_waits_for_a_look_at_a_disk_that_takes_names_in_another_way() {
+    use crate::root_identity::{DISK_NAMES, DiskHooks};
+    let _hooks = DiskHooks;
+    DISK_NAMES.set(Some(disk_names(false, "apfs")));
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("Photos/a.txt", b"the one"), ("Photos/b.txt", b"another")],
+    );
+    device.start();
+    device.converge();
+    // A check of the root, right before the disk changes.
+    device.tick(1_000 * vapor_shared::constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+
+    DISK_NAMES.set(Some(disk_names(true, "apfs")));
+    std::fs::remove_file(device.local("Photos/a.txt")).expect("not in the copy");
+    // No watcher follows a disk that took the path.
+    let now_here = local_tree_state(&device.watch_root);
+    device.running().watched = now_here;
+    let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(
+            &[(root, PendingIntentKind::ReconcileSubtree, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("the scan of the user");
+    device.converge_in_steps_of(500);
+
+    for root in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(files_under(root), ["Photos/a.txt", "Photos/b.txt"]);
+    }
+}
+
 /// The user removes the folder that is here, and the cloud keeps it for good:
 /// it holds a file that a rule hides, one that synced before the rule or one
 /// that never did. The clash ends all the same, when the removal is over.

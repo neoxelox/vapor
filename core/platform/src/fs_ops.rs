@@ -2864,6 +2864,36 @@ fn volume_tells_folders_apart_impl(_path: &Path) -> bool {
     false
 }
 
+/// The type of the file system that holds `path`, as the host names it:
+/// `apfs` or `exfat` on macOS, the number of the type on Linux. `None` when
+/// the host does not say it (Windows), or `path` is not there. Two answers
+/// can be compared on one host only.
+pub fn file_system_kind(path: &Path) -> Option<String> {
+    file_system_kind_impl(path)
+}
+
+#[cfg(target_os = "macos")]
+fn file_system_kind_impl(path: &Path) -> Option<String> {
+    let stats = file_system_of(path).ok()?;
+    let name = stats.f_fstypename.map(|byte| byte as u8);
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+    Some(name.to_str().ok()?.to_string()).filter(|name| !name.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn file_system_kind_impl(path: &Path) -> Option<String> {
+    let stats = file_system_of(path).ok()?;
+    // No file system has the number 0.
+    Some(stats.f_type as u32)
+        .filter(|kind| *kind != 0)
+        .map(|kind| format!("{kind:x}"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn file_system_kind_impl(_path: &Path) -> Option<String> {
+    None
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn file_system_of(path: &Path) -> io::Result<libc::statfs> {
