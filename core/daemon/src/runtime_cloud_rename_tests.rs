@@ -5235,8 +5235,9 @@ fn a_cloud_folder_on_a_disk_that_takes_names_in_another_way_costs_no_file() {
 /// folder and its index, whatever the share says next.
 #[test]
 fn a_share_that_misses_a_name_for_a_while_is_no_other_disk() {
-    use crate::root_identity::{CLOUD_DISK_NAMES, DiskHooks};
+    use crate::root_identity::{CLOUD_DISK_NAMES, DiskHooks, SERVER_SAYS};
     let _hooks = DiskHooks;
+    SERVER_SAYS.set(Some(Ok(true)));
     let joined = disk_names(true, "smbfs");
     let missed = vapor_providers::root_marker::DiskNames {
         can_miss_a_name: true,
@@ -5257,6 +5258,77 @@ fn a_share_that_misses_a_name_for_a_while_is_no_other_disk() {
             assert!(device.runtime().cloud_root_ready, "step {step}");
         }
         assert_eq!(row(&device).as_ref(), Some(&before), "step {step}");
+    }
+}
+
+/// The user copies a folder from a share that joins capitals to one of the same
+/// type that keeps them apart, makes a second file there that is one name with
+/// the first one on the share before, and copies the folder back. The copy
+/// holds one file of the two. `a.txt` and `b.txt` stand for the two names.
+/// Each content stays on both sides, and nothing goes to a trash.
+#[test]
+fn a_folder_that_was_on_a_share_that_keeps_capitals_apart_comes_back_with_no_loss() {
+    use crate::root_identity::{CLOUD_DISK_NAMES, DISK_NAMES, DiskHooks, SERVER_SAYS};
+    let _hooks = DiskHooks;
+    let joined = disk_names(true, "smbfs");
+    let apart = vapor_providers::root_marker::DiskNames {
+        can_miss_a_name: true,
+        ..disk_names(false, "smbfs")
+    };
+    for of_the_cloud in [true, false] {
+        let case = if of_the_cloud {
+            "the cloud folder"
+        } else {
+            "the sync folder"
+        };
+        let on = |names: &vapor_providers::root_marker::DiskNames, server| {
+            let hook = if of_the_cloud {
+                &CLOUD_DISK_NAMES
+            } else {
+                &DISK_NAMES
+            };
+            hook.set(Some(names.clone()));
+            SERVER_SAYS.set(Some(Ok(server)));
+        };
+        // 1. The share that joins capitals.
+        on(&joined, true);
+        let mut device = Device::synced_on(SyncMode::TwoWay, &[("Photos/a.txt", b"the one")], true);
+        // 2. The share that keeps them apart: its server finds nothing.
+        on(&apart, false);
+        device.start();
+        device.converge();
+        // 3. The second file.
+        std::fs::write(device.local("Photos/b.txt"), b"another").expect("the second file");
+        device.converge();
+        device.stop();
+        for root in [&device.watch_root, &device.cloud.root] {
+            assert_eq!(
+                files_under(root),
+                ["Photos/a.txt", "Photos/b.txt"],
+                "{case}"
+            );
+        }
+        // 4. Back on the first share, which keeps one of the two.
+        if of_the_cloud {
+            device.cloud.remove_with_no_feed_entry("Photos/a.txt");
+            std::fs::write(device.cloud.root.join("Photos/b.txt"), b"the one").expect("the copy");
+        } else {
+            std::fs::remove_file(device.local("Photos/a.txt")).expect("not in the copy");
+            std::fs::write(device.local("Photos/b.txt"), b"the one").expect("the copy");
+        }
+        on(&joined, true);
+        device.start();
+        device.converge();
+
+        let both = [b"another".to_vec(), b"the one".to_vec()]
+            .into_iter()
+            .collect();
+        for root in [&device.watch_root, &device.cloud.root] {
+            assert_eq!(contents_under(root), both, "{case}");
+        }
+        assert!(device.trash_is_empty(), "{case}");
+        let (_, _, deletes, _) = device.cloud.traffic();
+        assert_eq!(deletes, 0, "{case}: nothing leaves the cloud");
     }
 }
 

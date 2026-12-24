@@ -572,7 +572,7 @@ the other side loses a file.
 | D80 | A sync folder or a cloud folder on a disk that takes names in another way starts from an empty index, with no question to the user (coordinator, 2026-12-24). The profile notes whether the disk joins capitals, and the type of its file system. A disk that does not answer changes nothing. |
 | D83 | Two network shares of one type can differ in rarer names: the server of one keeps `Straße.txt` and `Strasse.txt` apart, and the server of the other joins them. The note does not see that. When the user copies the sync folder from the first to the second, at the same path, Vapor can send the content of one file over the other one in the cloud, and the other name goes to the trash of the cloud. The owner accepts this limit (owner, 2026-12-24). |
 | D85 | The sync index keeps the number of each local file next to its size and time (coordinator, 2026-12-24). npm, `tar`, and other tools give each file one fixed time, so a new version can have the size and the time of the old one. Another number makes Vapor read the file on this device. It asks the cloud only when the content differs. |
-| D87 | On a network share, only the step from "keeps capitals apart" to "joins them" is another disk (coordinator, 2026-12-24). That is the step that can cost a file of two. A Mac says "nothing there" from its memory for a minute and more, of a name that it finds before and after. So "nothing there" says nothing against a share that joined capitals one time. "Joins" has a proof: the share finds the marker under both names. Measured on SMB with 100 files in the cloud folder: a profile took its cloud folder for lost 480 times in five minutes and dropped its index five times. |
+| D87 | On a network share, the step from "keeps capitals apart" to "joins them" is another disk (coordinator, 2026-12-24). That is the step that can cost a file of two. The step back is another disk only when the server says it. A Mac says "nothing there" from its memory for a minute and more, of a name that it finds before and after. So "nothing there" from the Mac says nothing against a share that joined capitals one time, and "nothing there" from the server does (coordinator, 2026-12-24). "Joins" has a proof: the share finds the marker under both names. Measured on SMB with 100 files in the cloud folder: a profile took its cloud folder for lost 480 times in five minutes and dropped its index five times. |
 
 The address of the share could be a part of the note. It was looked at and
 not taken: a server can change its disk under the same address, so the gap
@@ -1243,10 +1243,15 @@ D85 is built 2026-12-24.
   mode set it too, and each of them would cost a read of every file.
 
 D87 is built 2026-12-24.
-- The limit: the user copies the folder from a share that joins capitals to
-  one of the same type that keeps them apart, makes `A.txt` next to `a.txt`
-  there, and copies it back. The note says "joins" all the time, so one of
-  the two goes to the trash of the other side.
+
+- A Mac answers a `stat` from its memory after a listing of a folder with 60
+  files or more. Measured on SMB: a `stat` missed the name in capitals in 47
+  of 76 looks, and an open in none. So the check of the root opens the name.
+- When the note says "joins" and the open finds nothing, a worker asks the
+  server. When nothing has the name there either, the share is another one,
+  and the note changes. That ends the state in which the worker asks. Without the question, a copy to a share
+  that keeps capitals apart and back could put the content of one file over
+  another one.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.
