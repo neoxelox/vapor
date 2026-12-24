@@ -8045,8 +8045,8 @@ fn work_under_a_deleted_folder(
 /// under it are still being deleted (or preserved through a download):
 /// it comes back once they have settled. This is a wait and not a
 /// failure: counted as tries, a large folder would read as a file that
-/// cannot sync while its removal is under way. Each look lists the
-/// folder in the cloud, so the wait grows with what is left.
+/// cannot sync while its removal is under way. Each look counts the work
+/// and asks the cloud for the folder, so the wait grows with what is left.
 fn folder_delete_wait(queued_below: usize) -> PlanOutcome {
     let delay = match queued_below {
         0..=99 => constants::engine::FOLDER_DELETE_WAIT_SECONDS,
@@ -8179,6 +8179,7 @@ fn continue_plan_directory_delete(
     // by the same rule: a file that it keeps can come down only after
     // the answer, so an expansion would only ask for it again. A
     // mirror asks nothing.
+    let a_file_has_the_name = name.is_some();
     if let Some(name) = name {
         match files_the_index_cannot_vouch_for(
             state_db,
@@ -8267,6 +8268,22 @@ fn continue_plan_directory_delete(
                     };
                 }
             };
+        // The cloud kept this folder for files that no listing shows, and the
+        // user was asked about them. It comes back here as a folder, which
+        // keeps it below. A file with the name of a folder above does not let
+        // it come back, and then the question keeps it.
+        let is_asked_about = a_file_has_the_name
+            && is_folder
+            && match crate::cloud_only_files::is_in_question(state_db, &local) {
+                Ok(is_in_question) => is_in_question,
+                Err(error) => {
+                    return PlanOutcome::Fail {
+                        failure: RetryFailureKind::Transient,
+                        message: format!("cannot read the questions about a folder: {error}"),
+                    };
+                }
+            };
+        let stays = stays || is_asked_about;
         if stays {
             holds_one_that_stays.extend(
                 local
@@ -8285,6 +8302,11 @@ fn continue_plan_directory_delete(
             continue;
         }
         batch.push((local, PendingIntentKind::Delete, now));
+    }
+    if local_folder_present && !lists_all_that_it_holds {
+        // The deletion of a folder that is here again does not come back for
+        // what the list has no place for. A scan of the folder finds it.
+        walk_the_folder(state_db, &plan.local_path, now);
     }
     if batch.is_empty() {
         if !local_folder_present
@@ -10307,7 +10329,8 @@ fn the_probe_found_a_cloud_folder(probe: &ProbeResult) -> bool {
 
 /// Queues the walk of a folder whose name was in question: it took the
 /// name of a file here, and its files come down now that the name is
-/// free, or it was removed in the cloud and is there again.
+/// free, or it was removed in the cloud and is there again. Or its deletion
+/// found it here again, and more in the cloud than one list holds.
 fn walk_the_folder(state_db: &mut DurableStateDb, path: &Path, now: SystemTime) {
     if let Err(error) = state_db.enqueue_intents_coalesced(
         &[(path.to_path_buf(), PendingIntentKind::ReconcileSubtree, now)],
@@ -11773,18 +11796,11 @@ fn forget_rows_that_a_kept_folder_does_not_hold(
         .filter_map(|entry| path_here_under(&plan.local_path, &plan.remote_path, &entry.path))
         .collect();
     let mut forgotten = 0_usize;
-    for row in state_db.sync_index_rows_under(&plan.local_path)? {
-        let is_gone_here = entry_here(env.local_root, &row.path)
+    for file in state_db.files_with_no_id_written_before(&plan.local_path, asked_at)? {
+        let is_gone_here = entry_here(env.local_root, &file)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if is_gone_here
-            && row.remote_id.is_none()
-            && row.updated_at < asked_at
-            && !listed.contains(&row.path)
-            && !env
-                .path_filter
-                .is_some_and(|filter| filter.should_ignore_kind(&row.path, false))
-        {
-            state_db.remove_sync_index(&row.path)?;
+        if is_gone_here && !listed.contains(&file) {
+            state_db.remove_sync_index(&file)?;
             forgotten += 1;
         }
     }
@@ -22064,10 +22080,13 @@ mod tests {
             Row::InAFolderThatCannotBeRead,
         ] {
             let mut fixture = Fixture::new();
-            hide(&mut fixture, &["*.hidden"]);
             let there = fixture.cloud_root.join("box/other");
             std::fs::create_dir_all(&there).expect("cloud folder");
             std::fs::write(there.join("x.hidden"), b"stays").expect("hidden");
+            // No list names the hidden file, and it is in the cloud.
+            let hidden = fixture.local_root.join("box/other/x.hidden");
+            seed_synced_index(&mut fixture, &hidden, b"stays");
+            hide_and_mark(&mut fixture, &["*.hidden"]);
             let gone = fixture.local_root.join("box/other/gone.txt");
             seed_synced_index(&mut fixture, &gone, b"synced");
             let now = fixture.now;
@@ -22126,6 +22145,7 @@ mod tests {
 
             assert_eq!(report.failed, 0, "{row:?}");
             assert!(there.join("x.hidden").is_file(), "{row:?}");
+            assert!(has_row(&fixture, "box/other/x.hidden"), "{row:?}");
             assert_eq!(
                 has_row(&fixture, "box/other/gone.txt"),
                 row != Row::OfNeitherSide,
@@ -32871,7 +32891,12 @@ mod tests {
             let (mut fixture, listed) = a_removed_project(
                 vapor_shared::SyncMode::TwoWay,
                 &[],
-                &["project/a.txt", "project/sub/x.raw", "project/sub/x.txt"],
+                &[
+                    "project/a.txt",
+                    "project/sub/x.raw",
+                    "project/sub/x.txt",
+                    "project/zoo/b.txt",
+                ],
                 Some(Box::new(move |folder| {
                     if folder.as_str() == "project/sub"
                         && let Some((file, filter)) = during_the_look.lock().expect("rules").take()
@@ -32899,7 +32924,7 @@ mod tests {
             assert_eq!(
                 listed.load(std::sync::atomic::Ordering::SeqCst),
                 2,
-                "{case}"
+                "{case}: the walk ends with its rules"
             );
             assert_eq!(
                 fixture.state_db.queue_depth().expect("queue"),
@@ -32925,6 +32950,73 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A mirror removed the folder, and it is here again without one of its
+    /// files. The hidden entries in it stay and fill the list, so the file
+    /// has no place in it. A scan of the folder is queued, which finds it. A
+    /// list that names all needs no scan.
+    #[test]
+    fn a_full_list_of_a_folder_that_is_here_again_asks_for_a_scan_of_it() {
+        for (cap, queued) in [
+            (4, PendingIntentKind::ReconcileSubtree),
+            (100, PendingIntentKind::Delete),
+        ] {
+            let mut files = [0, 1, 2, 3]
+                .map(|n| format!("project/node_modules/p{n}/x.js"))
+                .to_vec();
+            files.push("project/src/gone.txt".to_string());
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let (mut fixture, _) = a_removed_project(
+                vapor_shared::SyncMode::PushOnly,
+                &["node_modules/"],
+                &files,
+                None,
+            );
+            let project = fixture.local_root.join("project");
+            std::fs::create_dir(&project).expect("the folder is here again");
+
+            assert_eq!(intents_to_the_end_of_the_queue(&mut fixture, cap, 1), None);
+
+            let gone = project.join("src/gone.txt");
+            let kinds = |path: &Path| fixture.state_db.queued_kinds_at(path).expect("queue");
+            let (at_the_folder, at_the_file) = match queued {
+                PendingIntentKind::Delete => (vec![], vec![queued]),
+                _ => (vec![queued], vec![]),
+            };
+            assert_eq!(kinds(&project), at_the_folder, "cap {cap}");
+            assert_eq!(kinds(&gone), at_the_file, "cap {cap}");
+        }
+    }
+
+    /// The user removed the folder and made a file with its name. A folder in
+    /// it holds only a file that no listing shows, so the cloud keeps it and
+    /// the user is asked. It cannot come back here, because the file has the
+    /// name of the folder above. The removal comes to its end all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_ends_when_a_file_stops_a_kept_folder_from_coming_back() {
+        let (mut fixture, _) = a_removed_project(vapor_shared::SyncMode::TwoWay, &[], &[], None);
+        let inner = fixture.cloud_root.join("project/inner");
+        std::fs::create_dir_all(&inner).expect("cloud folder");
+        std::fs::write(inner.join("odd\\name"), b"cloud only").expect("a file that does not sync");
+        let file = fixture.local_root.join("project");
+        std::fs::write(&file, b"a file now").expect("file");
+
+        let end = intents_to_the_end_of_the_queue(&mut fixture, 10, 200);
+
+        assert_eq!(end, Some(3), "the folder, the one in it, the folder");
+        let asked: Vec<_> = fixture
+            .state_db
+            .decisions(false)
+            .expect("decisions")
+            .into_iter()
+            .filter(|decision| decision.kind == crate::cloud_only_files::DECISION_KIND)
+            .filter_map(|decision| decision.path)
+            .collect();
+        assert_eq!(asked, [file.join("inner")]);
+        assert!(inner.join("odd\\name").is_file());
+        assert_eq!(std::fs::read(&file).expect("the file stays"), b"a file now");
     }
 
     /// The removal of a folder listed its files, and each one has its own

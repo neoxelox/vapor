@@ -390,7 +390,8 @@ pub(crate) struct ProbeRequest {
 pub(crate) enum SubtreeLook {
     /// Each one.
     All,
-    /// Each one that no ignore rule hides.
+    /// Each one that is not hidden, and the hidden folders with no file in
+    /// them.
     NotHidden(HiddenFrom),
 }
 
@@ -458,8 +459,8 @@ pub(crate) enum SubtreeListing {
         /// what they hide.
         rules: Option<u64>,
     },
-    /// The folder changed under every pass of the walk, so what the
-    /// walk saw says nothing sure about what the folder holds.
+    /// The folder changed under every pass of the walk, or the rules did, so
+    /// what the walk saw says nothing sure about what the folder holds.
     Unsettled,
 }
 
@@ -1684,17 +1685,72 @@ pub(crate) fn list_subtree(
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<SubtreeListing, ProviderError> {
     list_subtree_with(root, look, |directory| {
+        list_one_folder(is_wanted, &|delay| wait_in_a_look(delay, is_wanted), || {
+            let (listing, left_out) = provider.enumerate_with_left_out(directory)?;
+            Ok(FolderListed {
+                entries: listing.entries,
+                holds_what_is_left_out: left_out.directory || !left_out.names.is_empty(),
+            })
+        })
+    })
+}
+
+/// How many times a look asks for one folder, while the cloud answers with
+/// an error that goes away by itself. A look can be thousands of requests,
+/// and one failed request would throw all of them away.
+const TRIES_FOR_A_FOLDER: u32 = 4;
+/// The wait before the second of these tries. Each further one is two times
+/// as long, and as long as the cloud asks for at least.
+const FIRST_WAIT_FOR_A_FOLDER: Duration = Duration::from_secs(1);
+/// The longest wait inside a look, which keeps a worker. When the cloud asks
+/// for more, the look fails, and the queue waits.
+const LONGEST_WAIT_FOR_A_FOLDER: Duration = Duration::from_secs(30);
+
+fn list_one_folder(
+    is_wanted: &dyn Fn() -> bool,
+    wait: &dyn Fn(Duration),
+    mut enumerate: impl FnMut() -> Result<FolderListed, ProviderError>,
+) -> Result<FolderListed, ProviderError> {
+    let mut tries = 0;
+    let mut delay = FIRST_WAIT_FOR_A_FOLDER;
+    loop {
         if !is_wanted() {
             return Err(ProviderError::transient(
                 "the look at the folder was stopped",
             ));
         }
-        let (listing, left_out) = provider.enumerate_with_left_out(directory)?;
-        Ok(FolderListed {
-            entries: listing.entries,
-            holds_what_is_left_out: left_out.directory || !left_out.names.is_empty(),
-        })
-    })
+        let error = match enumerate() {
+            Ok(listed) => return Ok(listed),
+            Err(error) => error,
+        };
+        tries += 1;
+        let asked_for = match error.kind {
+            vapor_shared::ProviderErrorKind::RateLimited { retry_after } => retry_after,
+            _ => None,
+        };
+        let next = delay.max(asked_for.unwrap_or_default());
+        if tries == TRIES_FOR_A_FOLDER || !error.passes() || next > LONGEST_WAIT_FOR_A_FOLDER {
+            return Err(error);
+        }
+        wait(next);
+        delay *= 2;
+    }
+}
+
+/// Waits for `delay` on a worker, and no longer than the look is wanted. A
+/// test does not wait.
+fn wait_in_a_look(delay: Duration, is_wanted: &dyn Fn() -> bool) {
+    if cfg!(test) {
+        return;
+    }
+    let end = std::time::Instant::now() + delay;
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || !is_wanted() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
 }
 
 /// What the cloud answered for one folder of the walk.
@@ -1727,8 +1783,11 @@ fn list_subtree_with(
     // before their number is, so a walk that met them has an old number.
     let number = rules.map(|rules| rules.filter.rules_generation());
     for _ in 0..SUBTREE_LISTING_PASSES {
+        if rules.map(|rules| rules.filter.rules_generation()) != number {
+            break;
+        }
         if let Some((entries, whole, holds_hidden)) =
-            list_subtree_pass(root, rules, &mut enumerate)?
+            list_subtree_pass(root, rules, number, &mut enumerate)?
         {
             return Ok(SubtreeListing::Settled {
                 entries,
@@ -1756,20 +1815,23 @@ struct OpenFolder {
 
 /// One pass of the walk: the entries, whether they are all, and whether a
 /// hidden file is in the folder. `None` when a folder below `root` was gone
-/// at its turn.
+/// at its turn, or when other rules than the ones with `number` came.
 ///
 /// The walk goes into the depth and names a folder when it saw all that is
 /// in it. A folder that a cap cut off is not named: nobody knows what is in
 /// it, and a removal that finds only what stays would come back without
 /// end. What a rule hides takes no place in the list. The first file in a
 /// hidden folder ends the look at that folder: the file stays, so the folder
-/// does, and nothing else in it counts.
+/// does, and nothing else in it counts. Only when more empty folders than
+/// the cap come before that file are these named: they go, and the next
+/// round goes on behind them.
 ///
 /// It holds the list, the answer for one folder, and the names of the
 /// folders beside the way that it did not open yet.
 fn list_subtree_pass(
     root: &RemotePath,
     rules: Option<&HiddenFrom>,
+    number: Option<u64>,
     enumerate: &mut impl FnMut(&RemotePath) -> Result<FolderListed, ProviderError>,
 ) -> Result<Option<(Vec<RemoteEntry>, bool, bool)>, ProviderError> {
     let hides = |path: &RemotePath, is_folder: bool| {
@@ -1781,6 +1843,10 @@ fn list_subtree_pass(
     let mut next = Some(None);
     while let Some(entry) = next.take() {
         let entry: Option<RemoteEntry> = entry;
+        if rules.map(|rules| rules.filter.rules_generation()) != number {
+            // Nobody uses a list by these rules.
+            return Ok(None);
+        }
         let path = entry.as_ref().map_or(root, |entry| &entry.path);
         let answer = match enumerate(path) {
             Ok(answer) => answer,
@@ -3516,6 +3582,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// One failed request does not throw a look away. The folder is asked for
+    /// again after a wait, the one that the cloud asks for when that is longer.
+    /// An error that stays, a wait that is too long, and the fourth failure
+    /// end the look, and so does a daemon that stops.
+    #[test]
+    fn a_folder_whose_listing_fails_for_a_moment_is_asked_for_again() {
+        let slow_down = |seconds: u64| {
+            Some(ProviderError::rate_limited(
+                Some(Duration::from_secs(seconds)),
+                "slow down",
+            ))
+        };
+        let away = || Some(ProviderError::transient("a server error"));
+        let gone = || Some(ProviderError::not_found("the folder is gone"));
+        for (what, answers, wanted, waits, ends_well) in [
+            (
+                "two failures",
+                vec![slow_down(7), away(), None],
+                9,
+                vec![7, 2],
+                true,
+            ),
+            (
+                "four failures",
+                vec![away(), away(), away(), away(), None],
+                9,
+                vec![1, 2, 4],
+                false,
+            ),
+            ("a long wait", vec![slow_down(31), None], 9, vec![], false),
+            ("an error that stays", vec![gone(), None], 9, vec![], false),
+            ("a stop", vec![away(), None], 1, vec![1], false),
+        ] {
+            let mut answers = answers.into_iter();
+            let asked = std::cell::Cell::new(0);
+            let waited = std::cell::RefCell::new(Vec::new());
+            let listed = list_one_folder(
+                &|| {
+                    asked.set(asked.get() + 1);
+                    asked.get() <= wanted
+                },
+                &|delay| waited.borrow_mut().push(delay.as_secs()),
+                || match answers.next().expect("no more tries than answers") {
+                    Some(error) => Err(error),
+                    None => Ok(FolderListed {
+                        entries: Vec::new(),
+                        holds_what_is_left_out: false,
+                    }),
+                },
+            );
+            assert_eq!(listed.is_ok(), ends_well, "{what}");
+            assert_eq!(waited.into_inner(), waits, "{what}");
+        }
+    }
+
+    /// The daemon stops, and nobody reads the list any more: the walk opens no
+    /// further folder.
+    #[test]
+    fn a_walk_that_is_not_wanted_any_more_opens_no_folder() {
+        let cloud = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(cloud.path().join("tree/a/b")).expect("cloud folders");
+        let provider = vapor_providers::filesystem::FilesystemProvider::with_root(cloud.path())
+            .expect("provider");
+        let asked = std::cell::Cell::new(0);
+        let is_wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        let root = RemotePath::new("tree").expect("root");
+        list_subtree(&provider, &root, &SubtreeLook::All, &is_wanted)
+            .expect_err("a part of a folder is no list of it");
+        assert_eq!(asked.get(), 2);
     }
 
     /// A folder that cannot be read says nothing about what is in it, also in

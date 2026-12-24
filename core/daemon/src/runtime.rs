@@ -21549,6 +21549,49 @@ mod tests {
         assert_eq!(reverts(&fixture), 1);
     }
 
+    /// A `push-only` folder is on this device again when its deletion runs,
+    /// and the hidden entries in the cloud fill the list. One scan of the
+    /// folder finds the file that has no place in the list. The scan queues no
+    /// deletion of the folder, so no second scan comes.
+    #[test]
+    fn a_full_list_asks_for_one_scan_of_a_folder_that_is_here_again() {
+        use crate::provider_jobs::{LISTING_CAP, SUBTREE_LISTING_CAP};
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PushOnly);
+        fixture.converge(24);
+        let project = fixture.watch_root.join("project");
+        std::fs::create_dir(&project).expect("the folder is here again");
+        let there = fixture.cloud_root.join("project");
+        let hidden = [0, 1, 2, 3].map(|n| there.join(format!("node_modules/p{n}/x.js")));
+        for file in hidden.iter().chain([&there.join("src/gone.txt")]) {
+            std::fs::create_dir_all(file.parent().expect("folder")).expect("cloud folder");
+            std::fs::write(file, b"in the cloud").expect("cloud file");
+        }
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db_mut()
+            .enqueue_intent(&project, PendingIntentKind::Delete, now)
+            .expect("the deletion of the folder");
+
+        LISTING_CAP.set(4);
+        let (mut scans, mut was_queued) = (0, false);
+        for _ in 0..240 {
+            fixture.tick(500);
+            let kinds = fixture.runtime.state_db().queued_kinds_at(&project);
+            let is_queued = kinds
+                .expect("queue")
+                .contains(&PendingIntentKind::ReconcileSubtree);
+            scans += usize::from(is_queued && !was_queued);
+            was_queued = is_queued;
+        }
+        LISTING_CAP.set(SUBTREE_LISTING_CAP);
+
+        assert_eq!(scans, 1);
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("queue"), 0);
+        assert!(!there.join("src").exists(), "the scan found the file");
+        assert!(hidden.iter().all(|file| file.is_file()));
+    }
+
     #[test]
     fn pull_only_removes_a_local_only_folder_without_a_folder_download() {
         // A folder created locally in pull-only is local-only content:

@@ -3586,6 +3586,30 @@ impl DurableStateDb {
         self.sync_index_first_rows_under(directory, usize::MAX)
     }
 
+    /// The files under the folder `directory` whose row was written before
+    /// `before` and holds no id of a cloud object. The rows of what a rule
+    /// hides are left out: a hidden tree can have very many.
+    pub fn files_with_no_id_written_before(
+        &self,
+        directory: &Path,
+        before: SystemTime,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index
+             WHERE path_text >= ?1 AND path_text < ?2 AND NOT hidden_by_rule
+               AND remote_id IS NULL AND updated_at_ms < ?3
+             ORDER BY path_text",
+        )?;
+        let files = statement
+            .query_map(
+                params![lower, upper, system_time_to_millis(before)?],
+                |row| row.get(0).map(path_from_text),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(files)
+    }
+
     /// The rows of the first `limit` synced files under the folder
     /// `directory`, in the order of their paths.
     pub fn sync_index_first_rows_under(

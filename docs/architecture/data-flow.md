@@ -1094,19 +1094,30 @@ hidden file stays, so it takes no place in the list. A hidden folder is
 opened up to its first file, because one file is enough to keep it: a
 `node_modules` costs a few requests, whatever its size. A hidden folder
 with no file in it goes with the folder that the user removed. The list is
-for the rules of its moment. With other rules when it comes in, the folder
+for the rules of its moment. With other rules the walk ends, and the folder
 is listed again. The hidden files are in the list where they count: in a
 mirror, for the question about a file that took the name of the folder, and
 for a deletion that an answer of the user made. With work under the folder
-in the queue, the removal waits and lists nothing.
+in the queue, the removal waits and lists nothing. A folder that is on this
+device again is not removed, so its deletion does not come back for what a
+full list left out: a scan of that folder takes the rest at once.
+
+A folder in the list can hold only what no listing shows, such as a Google
+Doc. The cloud keeps it, the user is asked, and the folder comes back on
+this device, which keeps it from the next round. When a file here has the
+name of a folder above it, it cannot come back. Then the open question
+keeps it.
 
 Two limits. Many folders that no rule hides, each with only hidden files,
-are all opened in one look: 10 000 of them are 10 000 requests, one time.
-And a file that comes down at that moment takes a place in the list. With
-more than 10 000 of those the removal ends early, and the next scan of the
-folder takes the rest. The walk holds the list, the answer for one folder,
-and the entries of the folders beside its way that it did not open yet, so
-at most the entries of the tree one time.
+are all opened in each round, and a removal has two rounds at least: 10 000
+of them are 20 000 requests or more. A folder whose listing fails for a
+moment (a rate limit, a server error) is asked for four times, with a wait
+in between. Only the fourth failure ends the look, and the next one starts
+at the top. And a file that comes down at that moment takes a place in the
+list. With more than 10 000 of those the removal ends early, and the next
+scan of the folder takes the rest. The walk holds the list, the answer for
+one folder, and the entries of the folders beside its way that it did not
+open yet, so at most the entries of the tree one time.
 
 **Names that differ only by case are one name on the filesystems Vapor
 ships on today.** Whether a root folds case is read from the volume
