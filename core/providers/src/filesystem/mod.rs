@@ -3511,7 +3511,14 @@ impl FilesystemUploadSession {
             .hash_guard
             .as_ref()
             .expect("the caller checked the guard");
-        match exchange_into_place(&self.temp_path, &self.target, guard, self.caps.as_ref()) {
+        let swap = vapor_platform::fs_ops::atomic_swap;
+        match exchange_into_place(
+            &self.temp_path,
+            &self.target,
+            guard,
+            self.caps.as_ref(),
+            swap,
+        ) {
             Ok(None) => Ok(()),
             Ok(Some(copy)) => {
                 crate::logging::warning(
@@ -3656,11 +3663,12 @@ fn exchange_into_place(
     target: &Path,
     guard: &HashGuard,
     caps: &dyn FilesystemCapabilities,
+    swap: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<Option<PathBuf>, ExchangeError> {
     let upload = fs::symlink_metadata(temp_path)
         .ok()
         .and_then(|metadata| file_node(&metadata));
-    match vapor_platform::fs_ops::atomic_swap(temp_path, target) {
+    match swap(temp_path, target) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             return Err(ExchangeError::NoExchange);
@@ -3669,6 +3677,12 @@ fn exchange_into_place(
             return Err(ExchangeError::TargetGone);
         }
         Err(error) => return Err(ExchangeError::Commit(error)),
+    }
+    if nothing_is_at(temp_path) {
+        // The system said OK to a call that the volume does not know, and
+        // made a plain rename. The upload is in place, and no other
+        // writer is seen, as on each volume with no exchange.
+        return Ok(None);
     }
     let replaced = temp_path;
     let is_the_verified_file = fs::symlink_metadata(replaced).ok().is_some_and(|metadata| {
@@ -3691,7 +3705,7 @@ fn exchange_into_place(
     // that name when it ends, and the sweep of stale temp files removes
     // it later. Undo the exchange, so that the version is under the
     // name again and the upload loses the race in the usual way.
-    if vapor_platform::fs_ops::atomic_swap(temp_path, target).is_ok() {
+    if swap(temp_path, target).is_ok() {
         let holds_the_upload = fs::symlink_metadata(temp_path)
             .ok()
             .is_some_and(|metadata| upload.is_some() && file_node(&metadata) == upload);
@@ -4631,10 +4645,16 @@ mod tests {
         let ours = cloud.join("our-upload.tmp");
         fs::write(&ours, b"our edit").expect("stage ours");
 
-        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref())
-            .ok()
-            .expect("the commit lands")
-            .expect("the replaced version is kept");
+        let copy = exchange_into_place(
+            &ours,
+            &target,
+            &guard,
+            provider.caps.as_ref(),
+            vapor_platform::fs_ops::atomic_swap,
+        )
+        .ok()
+        .expect("the commit lands")
+        .expect("the replaced version is kept");
 
         assert_eq!(fs::read(&target).expect("target"), b"our edit");
         assert_eq!(fs::read(&copy).expect("copy"), b"their edit");
@@ -4647,6 +4667,31 @@ mod tests {
             "{name} is not the name of a copy of doc.txt"
         );
         assert!(!ours.exists(), "nothing stays under the temp name");
+    }
+
+    /// macOS 26 answers an exchange on a FAT32 card with OK and makes a
+    /// plain rename: the upload is in place, and no other writer came.
+    #[test]
+    fn an_exchange_that_was_a_plain_rename_is_no_other_writer() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let (target, ours) = (cloud.join("doc.txt"), cloud.join("our-upload.tmp"));
+        fs::write(&target, b"base").expect("seed target");
+        fs::write(&ours, b"our edit").expect("stage ours");
+        let verified = fs::metadata(&target).expect("stat");
+        let guard = HashGuard {
+            expected: hash_hex_of_bytes(b"base"),
+            verified_size_mtime: Some((verified.len(), verified.modified().expect("mtime"))),
+            verified_node: file_node(&verified),
+        };
+        let rename = |from: &Path, to: &Path| fs::rename(from, to);
+        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref(), rename)
+            .ok()
+            .expect("the commit lands");
+        assert_eq!(copy, None);
+        assert_eq!(fs::read(&target).expect("target"), b"our edit");
+        assert_eq!(fs::read_dir(&cloud).expect("cloud").count(), 1);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4673,10 +4718,16 @@ mod tests {
         let ours = cloud.join("our-upload.tmp");
         fs::write(&ours, b"our edit").expect("stage ours");
 
-        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref())
-            .ok()
-            .expect("the commit lands")
-            .expect("the replaced version is kept");
+        let copy = exchange_into_place(
+            &ours,
+            &target,
+            &guard,
+            provider.caps.as_ref(),
+            vapor_platform::fs_ops::atomic_swap,
+        )
+        .ok()
+        .expect("the commit lands")
+        .expect("the replaced version is kept");
 
         assert_eq!(fs::read(&target).expect("target"), b"our edit");
         assert_eq!(fs::read(&copy).expect("copy"), b"their edit");
@@ -4705,9 +4756,15 @@ mod tests {
         let ours = cloud.join("our-upload.tmp");
         fs::write(&ours, b"our edit").expect("stage ours");
 
-        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref())
-            .ok()
-            .expect("the commit lands");
+        let copy = exchange_into_place(
+            &ours,
+            &target,
+            &guard,
+            provider.caps.as_ref(),
+            vapor_platform::fs_ops::atomic_swap,
+        )
+        .ok()
+        .expect("the commit lands");
 
         assert_eq!(copy, None);
         assert_eq!(fs::read(&target).expect("target"), b"our edit");

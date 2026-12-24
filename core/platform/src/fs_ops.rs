@@ -118,13 +118,16 @@ pub fn atomic_swap(a: &Path, b: &Path) -> io::Result<()> {
     atomic_swap_impl(a, b)
 }
 
-/// `renamex_np(RENAME_SWAP)`, native on APFS and HFS+.
+/// `renamex_np(RENAME_SWAP)`, which APFS knows.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn atomic_swap_impl(a: &Path, b: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
+    if !volume_knows(folder_of(b), libc::VOL_CAP_INT_RENAME_SWAP) {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
     let a_c = CString::new(a.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
     let b_c = CString::new(b.as_os_str().as_bytes())
@@ -454,8 +457,8 @@ fn with_owner_write_impl<T>(_path: &Path, action: impl FnOnce() -> T) -> T {
     action()
 }
 
-/// `renamex_np(RENAME_EXCL)` on APFS and HFS+, and a plain rename on a
-/// disk of this device that does not know the call.
+/// `renamex_np(RENAME_EXCL)` on APFS and HFS+. On a disk of this device
+/// that does not know the call: a look at the name and a plain rename.
 #[cfg(target_os = "macos")]
 fn atomic_noclobber_rename_impl(
     from: &Path,
@@ -472,9 +475,42 @@ fn atomic_noclobber_rename_impl(
     )
 }
 
+/// What `RENAME_EXCL` answers on macOS 27 where the volume does not know
+/// it: `EEXIST` for a taken name, and `ENOTSUP` for a free one, or when
+/// only the capitals of the name change. macOS 26 is not trusted to
+/// answer so ([`volume_knows`]), so the look is made here.
+#[cfg(target_os = "macos")]
+fn look_at_the_new_name(from: &Path, to: &Path) -> io::Result<()> {
+    let source = std::fs::symlink_metadata(from)?;
+    match std::fs::symlink_metadata(to) {
+        Ok(there) if !is_one_entry(from, &source, to, &there) => {
+            Err(io::Error::from_raw_os_error(libc::EEXIST))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+    }
+}
+
+/// Whether `from` and `to` are two spellings of one entry. The number of
+/// an empty file on exFAT and FAT32 is made up, so the names count too.
+#[cfg(target_os = "macos")]
+fn is_one_entry(
+    from: &Path,
+    source: &std::fs::Metadata,
+    to: &Path,
+    there: &std::fs::Metadata,
+) -> bool {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|name| vapor_shared::paths::fold_name_fully(&name.to_string_lossy()))
+    };
+    folder_of(from) == folder_of(to)
+        && name(from) == name(to)
+        && node_of_metadata(source) == node_of_metadata(there)
+}
+
 /// `exclusive`, and `plain` when the volume does not know that call.
 ///
-/// The kernel looks at the new name before it asks the filesystem, so
 /// `ENOTSUP` says that the name is free, or that it is the same entry in
 /// other capitals: a taken one gives `EEXIST` on every volume. A name
 /// claimed with an empty file would close no more of the gap, because
@@ -663,6 +699,53 @@ fn tell_the_test(moment: Moment) {
     });
 }
 
+/// Whether the volume of `folder` says that it knows `call`, one of the
+/// `VOL_CAP_INT_RENAME_*` flags. The answer of the call itself is no
+/// proof: on macOS 26, FAT32 answers an exchange of two files with OK and
+/// makes a plain rename, and one of the two files is gone.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Reply {
+        length: u32,
+        abilities: libc::vol_capabilities_attr_t,
+    }
+    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut asked = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut reply = std::mem::MaybeUninit::<Reply>::zeroed();
+    // SAFETY: `path` is NUL-terminated, `asked` is a whole attribute list,
+    // and `reply` has room for the bytes that the call may write. All
+    // three live for the duration of the call.
+    let rc = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            std::ptr::from_mut(&mut asked).cast(),
+            reply.as_mut_ptr().cast(),
+            size_of::<Reply>(),
+            0,
+        )
+    };
+    // SAFETY: the buffer began as zeroes, which is a valid `Reply`, a
+    // struct of integers.
+    let reply = unsafe { reply.assume_init() };
+    let (said, valid) = (reply.abilities.capabilities, reply.abilities.valid);
+    let calls = libc::VOL_CAPABILITIES_INTERFACES;
+    rc == 0 && reply.length as usize >= size_of::<Reply>() && said[calls] & valid[calls] & call != 0
+}
+
 /// Whether the volume of `folder` is local, as the system says. A volume
 /// that cannot be asked is not.
 #[cfg(target_os = "macos")]
@@ -685,12 +768,18 @@ fn is_on_a_disk_of_this_device(folder: &Path) -> bool {
     volume.f_flags & libc::MNT_LOCAL as u32 != 0
 }
 
+/// `renamex_np(RENAME_EXCL)`, and only on a volume that says that it
+/// knows the call. On another one nothing is renamed, and the answer is
+/// the one of [`look_at_the_new_name`].
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
+    if !volume_knows(folder_of(to), libc::VOL_CAP_INT_RENAME_EXCL) {
+        return look_at_the_new_name(from, to);
+    }
     let from_c = CString::new(from.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
     let to_c = CString::new(to.as_os_str().as_bytes())
@@ -1254,6 +1343,55 @@ mod tests {
         });
         rename(PATIENCE).expect("rename after the wait");
         assert_eq!(held.take(), Some(true));
+    }
+
+    /// The answers on a volume that does not know `RENAME_EXCL`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_look_at_the_new_name_tells_a_taken_one_from_a_free_one() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let at = |name: &str| dir.path().join(name);
+        for name in ["one", "two"] {
+            std::fs::write(at(name), "").expect("an empty file");
+        }
+        std::os::unix::fs::symlink(at("nowhere"), at("link")).expect("link");
+        let look = |from: &str, to: &str| {
+            look_at_the_new_name(&at(from), &at(to))
+                .expect_err("a look renames nothing")
+                .raw_os_error()
+        };
+        assert_eq!(look("one", "free"), Some(libc::ENOTSUP));
+        assert_eq!(look("one", "two"), Some(libc::EEXIST));
+        assert_eq!(look("one", "link"), Some(libc::EEXIST));
+        assert_eq!(look("gone", "two"), Some(libc::ENOENT));
+        // The one entry on a volume that folds case, and a free name on
+        // another one.
+        assert_eq!(look("one", "ONE"), Some(libc::ENOTSUP));
+    }
+
+    /// macOS makes up the number of an empty file on exFAT and FAT32, so
+    /// two of them can have one number.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn two_files_with_one_number_are_one_entry_only_under_one_name() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let same = std::fs::symlink_metadata(dir.path()).expect("metadata");
+        let one_entry = |from: &str, to: &str| {
+            is_one_entry(&dir.path().join(from), &same, &dir.path().join(to), &same)
+        };
+        assert!(one_entry("Report.txt", "report.TXT"));
+        assert!(!one_entry("one.txt", "two.txt"));
+        assert!(!one_entry("docs/one.txt", "one.txt"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_disk_of_a_temp_folder_knows_both_calls() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        for call in [libc::VOL_CAP_INT_RENAME_SWAP, libc::VOL_CAP_INT_RENAME_EXCL] {
+            assert!(volume_knows(dir.path(), call));
+            assert!(!volume_knows(&dir.path().join("gone"), call));
+        }
     }
 
     /// Another folder takes the path before the lock is there: the
@@ -3560,6 +3698,78 @@ mod volume_tests {
             fn drop(&mut self) {
                 self.detach();
                 let _ = std::fs::remove_file(&self.image);
+            }
+        }
+
+        /// The call itself, with no question to the volume before it.
+        #[allow(unsafe_code)]
+        fn raw_rename(from: &Path, to: &Path, flags: libc::c_uint) -> Option<io::Error> {
+            let c = |path: &Path| {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path")
+            };
+            let (from, to) = (c(from), c(to));
+            // SAFETY: both pointers reference NUL-terminated buffers that
+            // live for the duration of the call.
+            let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) };
+            (rc != 0).then(io::Error::last_os_error)
+        }
+
+        /// What a card says that it can do, and what the calls do there:
+        /// a macOS can answer OK to a call that the card does not know.
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn no_taken_name_and_no_exchange_loses_a_file_on_a_card() {
+            for filesystem in ["ExFAT", "MS-DOS FAT32"] {
+                let temp = tempfile::TempDir::new().expect("temp");
+                let at = temp.path().join("card");
+                std::fs::create_dir(&at).expect("mount point");
+                let _disk = RealDisk::with(&temp.path().join("card.dmg"), &at, filesystem, "64m");
+                let (one, two) = (at.join("one"), at.join("two"));
+                let write = || {
+                    std::fs::write(&one, "one").expect("file");
+                    std::fs::write(&two, "two").expect("file");
+                };
+                let texts =
+                    || [&one, &two].map(|path| std::fs::read_to_string(path).unwrap_or("-".into()));
+                for (what, flag, call) in [
+                    ("exchange", libc::RENAME_SWAP, libc::VOL_CAP_INT_RENAME_SWAP),
+                    (
+                        "refuse a taken name",
+                        libc::RENAME_EXCL,
+                        libc::VOL_CAP_INT_RENAME_EXCL,
+                    ),
+                ] {
+                    write();
+                    println!(
+                        "{filesystem}, {what}: the volume says {}, the call says {:?}, then {:?}",
+                        volume_knows(&at, call),
+                        raw_rename(&one, &two, flag),
+                        texts()
+                    );
+                }
+
+                write();
+                let error = atomic_noclobber_rename(&one, &two).expect_err("a taken name");
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{filesystem}");
+                assert_eq!(texts(), ["one", "two"], "{filesystem}");
+                match atomic_swap(&one, &two) {
+                    Ok(()) => assert_eq!(texts(), ["two", "one"], "{filesystem}"),
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{filesystem}");
+                        assert_eq!(texts(), ["one", "two"], "{filesystem}");
+                    }
+                }
+                write();
+                std::fs::remove_file(&two).expect("a free name");
+                atomic_noclobber_rename(&one, &two).expect("renamed");
+                assert_eq!(texts(), ["-", "one"], "{filesystem}");
+                atomic_noclobber_rename(&two, &at.join("TWO")).expect("other capitals");
+                let names: Vec<_> = std::fs::read_dir(&at)
+                    .expect("card")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect();
+                assert!(names.contains(&"TWO".into()), "{filesystem}: {names:?}");
             }
         }
 

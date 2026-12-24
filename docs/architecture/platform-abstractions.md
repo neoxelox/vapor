@@ -353,17 +353,20 @@ both exist; side-files are hidden from provider enumeration).
 A file or a folder gets its name with a rename that refuses a taken one
 (`fs_ops::atomic_noclobber_rename`): the last step of an upload into a
 cloud folder on a disk, the trash, a conflict copy, a rename that comes
-from the cloud. macOS has the flag `RENAME_EXCL` for it, and not
-every filesystem knows it. Measured in a guest with macOS 27.2:
+from the cloud. macOS has the flag `RENAME_EXCL` for it, and
+`RENAME_SWAP` for the exchange of two files. Not every filesystem knows
+them. Vapor asks the volume first (`getattrlist`,
+`VOL_CAP_INT_RENAME_EXCL` and `VOL_CAP_INT_RENAME_SWAP`), because the
+answer of the call is no proof: on macOS 26, FAT32 answers an exchange
+with OK and makes a plain rename. Measured in a guest with macOS 27.2:
 
-| Volume | Name taken | Name free |
-|---|---|---|
-| APFS, HFS+ | refused (`EEXIST`) | one call renames |
-| exFAT, FAT32 | refused (`EEXIST`) | `ENOTSUP`, then a plain rename |
-| SMB, NFS | refused (`EEXIST`) | `ENOTSUP`, and Vapor stops there |
+| Volume | Exchange | Refuses a taken name | What Vapor does for a new name |
+|---|---|---|---|
+| APFS | yes | yes | one call |
+| HFS+ | no | yes | one call |
+| exFAT, FAT32 | no | no | a look at the name, then a plain rename |
+| SMB, NFS | no | no | a look at the name, and Vapor stops there when it is free |
 
-The kernel looks at the name before it asks the filesystem, so
-`ENOTSUP` says that the name is free, or that only its capitals change.
 On a disk of this device a plain rename follows at once. Two moves
 through this function do not replace each other there, from two threads
 or from the CLI and the daemon: a move locks the folder (`flock`), makes
