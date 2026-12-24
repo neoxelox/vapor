@@ -646,6 +646,65 @@ fn multipart_upload_reverifies_hash_precondition_and_aborts_on_drift() {
     );
 }
 
+/// The answer of a move was lost, and Drive made it. An upload that found the
+/// object under the old name does not write into it: another file has it now.
+/// When somebody else renamed the file, the save goes along with it, also when
+/// this device moved the file before.
+#[test]
+fn an_upload_does_not_write_into_an_object_that_a_move_of_this_device_took() {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let path = |name: &str| RemotePath::new(name).expect("path");
+    for (tag_before, moved_by, refused) in [
+        ("dev-op1", "dev-op-move", true),
+        ("dev-op1", "another-op7", false),
+        ("dev-op-move", "dev-op-move", false),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let named = r#"{"files":[{"id":"x","name":"doc.txt","mimeType":"text/plain","md5Checksum":"m-old","size":"5","parents":["root-folder"]}]}"#;
+        transport.push_response(200, named);
+        transport.push_response(200, r#"{"files":[]}"#);
+        transport.push_transport_error("the connection broke");
+        provider
+            .move_object(&path("doc.txt"), &path("doc.copy"), "dev-op-move", None)
+            .expect_err("no answer");
+
+        // The provider knows the id by now, and asks for the object.
+        transport.push_response(
+            200,
+            format!(
+                r#"{{"id":"x","name":"doc.txt","mimeType":"text/plain","md5Checksum":"m-old","size":"5","parents":["root-folder"],"appProperties":{{"vaporOpId":"{tag_before}"}}}}"#
+            ),
+        );
+        transport.push_response(
+            200,
+            format!(
+                r#"{{"id":"x","name":"doc.copy","mimeType":"text/plain","md5Checksum":"m-old","size":"5","parents":["root-folder"],"appProperties":{{"vaporOpId":"{moved_by}"}}}}"#
+            ),
+        );
+        transport.push_response(200, r#"{"id":"x","md5Checksum":"m-new"}"#);
+        let mut session = provider
+            .begin_upload(an_upload_into(
+                &scratch,
+                "doc.txt",
+                None,
+                RemotePrecondition::HashEquals("m-old".to_string()),
+            ))
+            .expect("the look still shows the old name");
+        let step = session.step(u64::MAX);
+        let sent = transport
+            .recorded_requests()
+            .iter()
+            .any(|request| request.url.contains("uploadType=multipart"));
+        assert_eq!(sent, !refused, "{tag_before}, then {moved_by}");
+        assert_eq!(
+            step.err().map(|error| error.kind),
+            refused.then_some(ProviderErrorKind::PreconditionFailed),
+            "{tag_before}, then {moved_by}"
+        );
+    }
+}
+
 #[test]
 fn resumable_upload_reverifies_hash_precondition_before_the_final_chunk() {
     let transport = Arc::new(ScriptedHttpTransport::new());

@@ -131,6 +131,8 @@ struct CloudBook {
     no_answer_for_moves_to: Option<String>,
     /// The tag that the last one of these moves would have written.
     tag_with_no_answer: Option<String>,
+    /// The next upload to this name lands, and its answer is lost.
+    no_answer_for_an_upload_to: Option<String>,
     /// A folder that the plain look at a path still finds after it left,
     /// as a look from a record of some seconds ago does.
     folder_seen_before: Option<String>,
@@ -218,6 +220,14 @@ struct IdCloud {
 }
 
 impl IdCloud {
+    /// Where the object `id` is now.
+    fn path_of(&self, id: &str) -> Option<String> {
+        let book = self.book();
+        let mut ids = book.ids.iter();
+        ids.find(|(_, there)| *there == id)
+            .map(|(path, _)| path.clone())
+    }
+
     /// The time of the test clock.
     fn now(&self) -> SystemTime {
         timestamp_ms(self.book().now_ms)
@@ -516,6 +526,24 @@ struct IdSession {
     sends: Option<Arc<CallGate>>,
     /// The gate that the transfer passes when it lands.
     landed: Arc<CallGate>,
+    /// The object that had the name when an upload began. Google Drive writes
+    /// into it, wherever it is by now.
+    writes_into: Option<String>,
+}
+
+impl IdSession {
+    /// One step of an upload into an object that has another place by now, at
+    /// `place`.
+    fn step_at(&mut self, place: &str, max_bytes: u64) -> Result<TransferStep, ProviderError> {
+        let [named, place] = [self.path.as_str(), place].map(|name| self.cloud.root.join(name));
+        std::fs::rename(&place, &named).expect("the object, under the name of the upload");
+        carry_the_tag(&place, Some(&named));
+        let inner = self.inner.as_mut().expect("no step after the last one");
+        let step = inner.step(max_bytes);
+        std::fs::rename(&named, &place).expect("the object, at its place");
+        carry_the_tag(&named, Some(&place));
+        step
+    }
 }
 
 impl TransferSession for IdSession {
@@ -523,18 +551,34 @@ impl TransferSession for IdSession {
         if let Some(sends) = &self.sends {
             sends.pass();
         }
-        let inner = self.inner.as_mut().expect("no step after the last one");
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
-        let step = inner.step(max_bytes)?;
+        let object = self.writes_into.clone();
+        let place = object
+            .as_ref()
+            .and_then(|id| self.cloud.path_of(id))
+            .filter(|place| *place != self.path && !self.cloud.root.join(&self.path).exists());
+        let step = match &place {
+            Some(place) => self.step_at(place, max_bytes),
+            None => {
+                let inner = self.inner.as_mut().expect("no step after the last one");
+                inner.step(max_bytes)
+            }
+        }?;
         drop(turn);
         Ok(match step {
             TransferStep::Completed(mut outcome) => {
                 self.inner = None;
+                if let Some(place) = &place {
+                    self.cloud.announce_file(place);
+                }
                 // As Google Drive: the folders are the ones that the transfer
                 // went through, also when they move before its answer comes.
                 let mut book = self.cloud.book();
-                outcome.remote_id = book.id_for(&self.path, false);
+                outcome.remote_id = match place {
+                    Some(_) => object,
+                    None => book.id_for(&self.path, false),
+                };
                 outcome.folder_ids.clear();
                 let mut folder = RemotePath::new(self.path.as_str())
                     .expect("path")
@@ -545,6 +589,10 @@ impl TransferSession for IdSession {
                         outcome.folder_ids.insert(0, (above.clone(), id));
                     }
                     folder = above.parent();
+                }
+                let answer = &mut book.no_answer_for_an_upload_to;
+                if answer.take_if(|name| *name == self.path).is_some() {
+                    return Err(ProviderError::transient("the answer was lost"));
                 }
                 drop(book);
                 self.landed.pass();
@@ -709,10 +757,12 @@ impl Provider for IdProvider {
         let turn = turn.lock().expect("lock");
         let inner = self.inner.begin_upload(request)?;
         drop(turn);
-        let (sends, landed) = {
+        let (sends, landed, writes_into) = {
             let mut book = self.cloud.book();
             book.uploads += 1;
-            (book.uploading.clone(), book.landed.clone())
+            let object = (!book.without_ids && self.cloud.root.join(&path).exists())
+                .then(|| book.id_of(&path));
+            (book.uploading.clone(), book.landed.clone(), object)
         };
         Ok(Box::new(IdSession {
             inner: Some(inner),
@@ -720,6 +770,7 @@ impl Provider for IdProvider {
             path,
             sends: Some(sends),
             landed,
+            writes_into,
         }))
     }
     fn begin_download(
@@ -742,6 +793,7 @@ impl Provider for IdProvider {
             path,
             sends: None,
             landed,
+            writes_into: None,
         }))
     }
     fn delete(
@@ -835,12 +887,7 @@ impl Provider for IdProvider {
         writes.pass();
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
-        let is_at = id.and_then(|id| {
-            let book = self.cloud.book();
-            let mut ids = book.ids.iter();
-            ids.find(|(_, there)| **there == id)
-                .map(|(path, _)| path.clone())
-        });
+        let is_at = id.and_then(|id| self.cloud.path_of(&id));
         let from = &match is_at {
             Some(path) => RemotePath::new(path).expect("path"),
             None => from.clone(),
@@ -12088,6 +12135,14 @@ fn assert_both_licences_stay(device: &mut Device, waker: &TickWaker) {
 
 /// Both sides hold the files `names` and no other one, also after a scan.
 fn assert_these_stay(device: &mut Device, waker: &TickWaker, names: &[&str]) {
+    rest_and_scan(device, waker);
+    assert_eq!(files_under(&device.watch_root), names, "on this device");
+    assert_eq!(files_under(&device.cloud.root), names, "in the cloud");
+    assert!(device.trash_is_empty());
+}
+
+/// The queue gets empty, and a scan of the whole root finds what is left.
+fn rest_and_scan(device: &mut Device, waker: &TickWaker) {
     let comes_to_rest = |device: &mut Device| {
         let mut quiet = 0;
         tick_with_workers_until(device, waker, |device| {
@@ -12104,9 +12159,6 @@ fn assert_these_stay(device: &mut Device, waker: &TickWaker, names: &[&str]) {
         .enqueue_intents_coalesced(&scan, crate::safeguards::IntentSource::Fresh)
         .expect("queue a scan");
     comes_to_rest(device);
-    assert_eq!(files_under(&device.watch_root), names, "on this device");
-    assert_eq!(files_under(&device.cloud.root), names, "in the cloud");
-    assert!(device.trash_is_empty());
 }
 
 /// A tool removes a file, and makes two with its content at the same moment, as
@@ -12180,6 +12232,151 @@ fn a_file_whose_object_another_move_took_goes_up_again() {
 #[test]
 fn a_file_whose_object_a_late_move_took_goes_up_again() {
     two_moves_and_a_lost_answer(true);
+}
+
+/// An editor keeps the old text of a file in a copy and writes the file new, so
+/// the file is away for a moment. Its upload runs in that moment, into its cloud
+/// object. The copy does not take that object, and each file keeps its text.
+#[test]
+fn a_copy_does_not_take_the_object_that_an_upload_writes_into() {
+    let (mut device, waker, _) = device_with_a_licence();
+    let sends = OpenAtTheEnd(device.cloud.book().uploading.clone());
+    sends.hold();
+    let before = sends.passes();
+    let file = device.local("gone.txt");
+    std::fs::write(&file, b"the new text").expect("a save");
+    tick_with_workers_until(&mut device, &waker, |_| sends.passes() > before);
+    std::fs::remove_file(&file).expect("it is away");
+    std::fs::write(device.local("copy.txt"), b"one licence").expect("the old text");
+    tick_with_workers_until(&mut device, &waker, |device| {
+        !device.cloud.book().moves.is_empty() || sends.passes() >= before + 2
+    });
+    std::fs::write(&file, b"the new text").expect("it is written new");
+    sends.release();
+    assert_these_stay(&mut device, &waker, &["copy.txt", "gone.txt", "stays.txt"]);
+    assert_the_copy_keeps_the_old_text(&device);
+}
+
+/// The same with a save that is only planned: its look at the cloud is on its
+/// way when the copy asks for a source.
+#[test]
+fn a_copy_does_not_take_the_object_that_a_planned_save_will_write_into() {
+    let (mut device, waker, writes) = device_with_a_licence();
+    let look = OpenAtTheEnd(Arc::new(CallGate::default()));
+    look.hold();
+    {
+        let mut book = device.cloud.book();
+        let next = book.stats.get("gone.txt").map_or(1, |looks| looks + 1);
+        let gate = look.0.clone();
+        let waits = Box::new(move |_: &Path| gate.pass());
+        book.on_stat = Some(("gone.txt".to_string(), next, waits));
+    }
+    let file = device.local("gone.txt");
+    std::fs::write(&file, b"a save").expect("a save");
+    tick_with_workers_until(&mut device, &waker, |_| look.passes() > 0);
+    writes.hold();
+    let before = writes.passes();
+    std::fs::remove_file(&file).expect("it is away");
+    std::fs::write(device.local("copy.txt"), b"one licence").expect("the old text");
+    tick_with_workers_until(&mut device, &waker, |_| writes.passes() > before);
+    let moves = device.runtime().staged_executor.moves_running();
+    assert!(!moves.contains(&"copy.txt".to_string()), "{moves:?}");
+    std::fs::write(&file, b"the new text").expect("it is written new");
+    look.release();
+    writes.release();
+    assert_these_stay(&mut device, &waker, &["copy.txt", "gone.txt", "stays.txt"]);
+    assert_the_copy_keeps_the_old_text(&device);
+}
+
+/// The same with a save that is in the cloud, and whose answer was lost. No work
+/// is left of it when the copy asks. The object holds the save, and the index
+/// row still has the old text.
+#[test]
+fn a_copy_does_not_take_the_object_of_a_save_with_a_lost_answer() {
+    let (mut device, waker, writes) = device_with_a_licence();
+    device.cloud.book().no_answer_for_an_upload_to = Some("gone.txt".to_string());
+    let file = device.local("gone.txt");
+    std::fs::write(&file, b"a save").expect("a save");
+    tick_with_workers_until(&mut device, &waker, |device| {
+        device.cloud.book().no_answer_for_an_upload_to.is_none()
+            && device.runtime().staged_executor.snapshot().active_total == 0
+    });
+    writes.hold();
+    let before = writes.passes();
+    std::fs::remove_file(&file).expect("it is away");
+    device.tick(1_000);
+    let copy = device.local("copy.txt");
+    std::fs::write(&copy, b"one licence").expect("the old text");
+    tick_with_workers_until(&mut device, &waker, |device| {
+        device
+            .runtime()
+            .staged_executor
+            .paths_in_work()
+            .contains(&copy)
+    });
+    let left = device.runtime().state_db().queued_kinds_at(&file);
+    let left = left.expect("the work of the file");
+    assert_eq!(left, [PendingIntentKind::Delete], "no try of the save");
+    tick_with_workers_until(&mut device, &waker, |_| writes.passes() > before);
+    let moves = device.runtime().staged_executor.moves_running();
+    assert!(!moves.contains(&"copy.txt".to_string()), "{moves:?}");
+    std::fs::write(&file, b"the new text").expect("it is written new");
+    writes.release();
+    assert_these_stay(&mut device, &waker, &["copy.txt", "gone.txt", "stays.txt"]);
+    assert_the_copy_keeps_the_old_text(&device);
+}
+
+fn assert_the_copy_keeps_the_old_text(device: &Device) {
+    for root in [&device.watch_root, &device.cloud.root] {
+        let text = |name: &str| std::fs::read(root.join(name)).expect("the file");
+        assert_eq!(text("copy.txt"), b"one licence", "the old text");
+        assert_eq!(text("gone.txt"), b"the new text");
+    }
+}
+
+/// The connection breaks at the move for the copy, and the save goes into the
+/// object. The cloud makes the move after that. The file has no object then, and
+/// it goes up again: nobody removed it.
+#[test]
+fn a_save_whose_object_a_late_move_took_goes_up_again() {
+    let (mut device, waker, _) = device_with_a_licence();
+    device.cloud.book().no_answer_for_moves_to = Some("copy.txt".to_string());
+    let file = device.local("gone.txt");
+    std::fs::remove_file(&file).expect("it is away");
+    std::fs::write(device.local("copy.txt"), b"one licence").expect("the old text");
+    tick_with_workers_until(&mut device, &waker, |device| {
+        device.cloud.book().tag_with_no_answer.is_some()
+    });
+    // The retry for the copy waits for the end of the save.
+    device.cloud.book().stat_fails_at = Some("copy.txt".to_string());
+    std::fs::write(&file, b"the new text").expect("it is written new");
+    let in_the_cloud = |device: &Device| std::fs::read(device.cloud.root.join("gone.txt"));
+    tick_with_workers_until(&mut device, &waker, |device| {
+        in_the_cloud(device).is_ok_and(|text| text == b"the new text")
+            && device.runtime().staged_executor.snapshot().active_total == 0
+    });
+    assert!(!device.cloud.root.join("copy.txt").exists());
+    device
+        .cloud
+        .rename_with_no_feed_entry("gone.txt", "copy.txt");
+    let tag = device.cloud.book().tag_with_no_answer.clone();
+    let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
+    vapor_providers::tags::OpIdTagStore::new(Arc::new(native))
+        .write_op_id(&device.cloud.root.join("copy.txt"), &tag.expect("a try"))
+        .expect("the tag of the move");
+    device.cloud.book().no_answer_for_moves_to = None;
+    device.cloud.book().stat_fails_at = None;
+    rest_and_scan(&mut device, &waker);
+
+    let here = names_and_bodies(&device.watch_root);
+    assert_eq!(here, names_and_bodies(&device.cloud.root));
+    let holds = |name: &str, text: &[u8]| {
+        here.iter()
+            .any(|(at, body)| at.starts_with(name) && body == text)
+    };
+    assert!(holds("gone.txt", b"the new text"), "{here:?}");
+    assert!(holds("copy", b"one licence"), "{here:?}");
+    assert!(device.trash_is_empty());
 }
 
 /// This device gives a file other capitals, and copies it. The move to the other
