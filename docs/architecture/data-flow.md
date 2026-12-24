@@ -864,20 +864,26 @@ folder any more (it was renamed or removed there), and it stays when the
 cloud still has it. So is the folder of a download that ends because
 its cloud object is gone. The staging file of the download has no index
 row, so a removal of the folder that ran while it was there (after a
-crash cut the download, or while the download was in flight) folder for it. A folder that holds only files which an OS writes into a
+crash cut the download, or while the download was in flight) kept the
+folder for it. A folder that holds only files which an OS writes into a
 folder by itself (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `.directory`;
 the list is `OS_FOLDER_FILES` in `core/shared/src/constants.rs`) is asked
 about like an empty one. So is one with the `._<name>` files of macOS
 (AppleDouble), while a rule hides them: a user who took the default rule
 `._*` out can own files with such names, and those stay. A worker reads
-the first four bytes of a `._` file before it goes. Without the mark of
-AppleDouble (`00 05 16 07`) the file is one of the user: it stays with
-its folder, and the removal is over. When the cloud has no such folder, those
+the first four bytes of a `._` file, and again right before it goes.
+Without the mark of AppleDouble (`00 05 16 07`), or when Vapor may not
+read it, the file is one of the user: it stays with its folder, and the
+removal is over. Any other error is tried again. macOS removes a folder
+that holds only `._` files, with those files and whatever is in them, on
+each volume. So Vapor lists a folder right before it removes it as an
+empty one (`fs_ops::remove_empty_folder`). When the cloud has no such folder, those
 files go to the trash and the folder is removed. They go only when
 nothing else stays in the folder: a folder with any other entry (an
 ignored build tree, a file that is not synced yet) is not changed.
 Where the way of those files to the trash is a copy (the volume of the
-folder refuses a trash folder), one job of a worker takes them: each
+folder refuses a trash folder), or where one of them is a `._` file that
+has to be read, one job of a worker takes them: each
 file of an OS in the folder and in the folders under it that hold
 nothing else, each by a copy of its own, and then each folder once it
 is empty. The job reads each entry without following a link. A file or

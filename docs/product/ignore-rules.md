@@ -176,9 +176,16 @@ again and that would otherwise dominate the sync:
 Two things are left in on purpose: repositories (`.git/`) and dotenv
 files sync like any other content.
 
-A file of your own whose name starts with `._` is hidden too. To sync
-such files, take `._*` out of `preIgnoreRules`, or show one of them with
-a `!rule` such as `!._notes.txt`.
+A file or a folder of your own whose name starts with `._` is hidden too,
+the folder with all that is in it. To sync them, take `._*` out of
+`preIgnoreRules`, or show one of them with a `!rule` such as
+`!._notes.txt`.
+
+When a folder leaves the cloud, Vapor removes it here too once only files
+of the system are left in it. It reads each `._` file first, and one that
+macOS did not write stays, with its folder. One gap is left: macOS removes
+a folder together with the `._` files in it. So a `._` file of your own
+that you save in the instant in which the empty folder goes is lost.
 
 A value of your own replaces the whole list. To add to it, put the
 extra rules in `postIgnoreRules` or in a `.vaporignore`. To bring back

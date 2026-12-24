@@ -382,17 +382,7 @@ fn extended_attributes_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     let cli = ctx.cli();
     let listed = cli.json(&["trash", "list", "--json"])?;
-    let entry = listed["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|entry| {
-            entry["originalPath"]
-                .as_str()
-                .is_some_and(|path| Path::new(path).ends_with(other_name))
-        })
-        .and_then(|entry| entry["id"].as_str());
-    let Some(entry) = entry else {
+    let Some(entry) = in_the_trash(&listed, other_name) else {
         return Err(Failure::new(format!("not in the trash: {listed}")));
     };
     cli.ok(&["trash", "restore", entry])?;
@@ -413,8 +403,25 @@ fn extended_attributes_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(!there.exists(), "the folder came back to the cloud");
+    // macOS itself removes a `._` file with the folder, and then nothing is
+    // in the trash.
+    let listed = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        in_the_trash(&listed, "._gone.txt").is_some(),
+        "the ._ file is not in the trash: {listed}"
+    );
     ctx.keep_alive(Box::new(card));
     Ok(())
+}
+
+/// The id of the item that `vapor trash list --json` gives for the name.
+fn in_the_trash<'a>(listed: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    let entry = listed["entries"].as_array()?.iter().find(|entry| {
+        entry["originalPath"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).ends_with(name))
+    })?;
+    entry["id"].as_str()
 }
 
 /// `folder` on the card holds the file `name` with the attribute of
