@@ -3917,12 +3917,14 @@ impl StagedExecutor {
                 ProviderJobOutcome::NoRoom(no_room) => {
                     app.release_work(permit);
                     // Only the name is redacted. A redaction of the whole
-                    // reason would take the kind of the wait with it.
-                    let shown = vapor_shared::logging::sanitize_diagnostic_text(&shown_in_root(
-                        env,
-                        &plan.local_path,
+                    // reason would take the kind of the wait with it. The
+                    // space that follows the name in the reason counts too:
+                    // it completes a mark such as `bearer `.
+                    let shown = vapor_shared::logging::sanitize_diagnostic_text(&format!(
+                        "{} ",
+                        shown_in_root(env, &plan.local_path)
                     ));
-                    let message = no_room.describe(&shown);
+                    let message = no_room.describe(shown.strip_suffix(' ').unwrap_or(&shown));
                     wait_for_device_room(
                         state_db,
                         &intent,

@@ -4329,6 +4329,51 @@ mod tests {
         .expect("multi runtime")
     }
 
+    /// Runs `pass` until `done`: `passes` times, then until 60 seconds of
+    /// real time are over, so a test that fails ends. The feed of a cloud
+    /// folder on a disk has a real watcher, and it asks the system clock
+    /// if a file there is still being written: a download that waits for
+    /// that needs real time, and then a later time of the manual clock.
+    /// So each pass moves the manual clock, and the ones after `passes`
+    /// also wait a moment.
+    fn passes_until<S>(
+        state: &mut S,
+        passes: usize,
+        mut pass: impl FnMut(&mut S),
+        mut done: impl FnMut(&mut S) -> bool,
+    ) -> bool {
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut passed = 0;
+        while passed < passes || Instant::now() < end {
+            if done(state) {
+                return true;
+            }
+            if passed >= passes {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pass(state);
+            passed += 1;
+        }
+        done(state)
+    }
+
+    /// Whether `file` comes to its place, in passes 6 seconds apart. They
+    /// go on for the first 30 while the profile has work.
+    fn arrives(multi: &mut MultiProfileRuntime, clock: &ManualClock, file: &Path) -> bool {
+        let mut state = (multi, 0, true);
+        passes_until(
+            &mut state,
+            30,
+            |(multi, passed, has_work)| {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                *has_work = multi.tick_all(clock.now_system()).any_pending_work;
+                *passed += 1;
+            },
+            |(_, passed, has_work)| file.exists() && (!*has_work || *passed >= 30),
+        )
+    }
+
     /// A profile in `sync_mode` that adopted its roots and synced
     /// `kept.txt`, and whose daemon stopped.
     fn synced_profile_in(sync_mode: SyncMode) -> (TempDir, Arc<ManualClock>, PathBuf) {
@@ -4354,15 +4399,10 @@ mod tests {
                     .expect("runtime")
                     .acknowledge_one_way_mode(clock.now_system());
             }
-            for _ in 0..30 {
-                clock.advance(Duration::from_secs(6));
-                clock.advance_system(Duration::from_secs(6));
-                let report = multi.tick_all(clock.now_system());
-                if !report.any_pending_work && to.join("kept.txt").exists() {
-                    break;
-                }
-            }
-            assert!(to.join("kept.txt").exists(), "baseline sync");
+            assert!(
+                arrives(&mut multi, &clock, &to.join("kept.txt")),
+                "baseline sync"
+            );
         }
         (temp, clock, local_root)
     }
@@ -4489,13 +4529,7 @@ mod tests {
         );
         assert_eq!(multi.failed_profile_count(), 0);
         // The cloud fills the empty folder: nothing is deleted anywhere.
-        for _ in 0..30 {
-            clock.advance(Duration::from_secs(6));
-            let report = multi.tick_all(clock.now_system());
-            if !report.any_pending_work && local_root.join("kept.txt").exists() {
-                break;
-            }
-        }
+        assert!(arrives(&mut multi, &clock, &local_root.join("kept.txt")));
         assert_eq!(
             std::fs::read(local_root.join("kept.txt")).expect("downloaded"),
             b"kept"
@@ -4601,13 +4635,10 @@ mod tests {
                     };
                     text(&cloud_file) == wanted && text(&local_root.join("kept.txt")) == wanted
                 };
-                for _ in 0..30 {
-                    if settled() {
-                        break;
-                    }
-                    check(&mut multi);
-                }
-                assert!(settled(), "{case}: the change has to sync");
+                assert!(
+                    passes_until(&mut multi, 30, |multi| check(multi), |_| settled()),
+                    "{case}: the change has to sync"
+                );
                 let status = run_status(&mut multi);
                 assert_eq!(status.run_state, RunState::Running, "{case}: {status:?}");
                 assert_eq!(multi.failed_profile_count(), 0, "{case}");
@@ -4760,7 +4791,10 @@ mod tests {
             }
             assert!(cloud_root.join("kept.txt").exists(), "{sync_mode:?}");
             assert_eq!(questions(), vec![], "{sync_mode:?}");
-            assert!(local_root.join("kept.txt").exists(), "{sync_mode:?}");
+            assert!(
+                arrives(&mut multi, &clock, &local_root.join("kept.txt")),
+                "{sync_mode:?}"
+            );
         }
     }
 
@@ -5159,14 +5193,7 @@ mod tests {
             .runtime_for("default")
             .expect("composed")
             .acknowledge_one_way_mode(clock.now_system());
-        for _ in 0..30 {
-            clock.advance(Duration::from_secs(6));
-            clock.advance_system(Duration::from_secs(6));
-            let report = multi.tick_all(clock.now_system());
-            if !report.any_pending_work && local_root.join("kept.txt").exists() {
-                break;
-            }
-        }
+        assert!(arrives(&mut multi, &clock, &local_root.join("kept.txt")));
         assert_eq!(
             std::fs::read(local_root.join("kept.txt")).expect("downloaded"),
             b"kept"
@@ -5286,6 +5313,10 @@ mod tests {
                 clock.advance_system(Duration::from_secs(6));
                 multi.tick_all(clock.now_system());
             }
+            assert!(
+                arrives(&mut multi, &clock, &local_root.join("kept.txt")),
+                "the cloud's file comes"
+            );
             let runtime = multi.runtime_for("default").expect("runtime");
             assert_eq!(
                 runtime.app().snapshot().run_state,
@@ -5294,10 +5325,6 @@ mod tests {
             );
             assert_eq!(runtime.state_db().decisions_tally().expect("tally").open, 0);
             assert!(cloud_root.join("kept.txt").is_file(), "nothing is deleted");
-            assert!(
-                local_root.join("kept.txt").is_file(),
-                "the cloud's file comes"
-            );
             let merges = mode == SyncMode::TwoWay;
             assert_eq!(cloud_root.join("chosen.txt").is_file(), merges, "{mode:?}");
             assert_eq!(local_root.join("chosen.txt").is_file(), merges, "{mode:?}");
@@ -6348,18 +6375,21 @@ mod tests {
 
         // The scan of the start syncs the other folder and sets the
         // refused one aside.
-        for _ in 0..200 {
-            if local.join("other").join("new.txt").is_file() && tries(&mut fixture).is_some() {
-                break;
-            }
-            fixture.tick(1_000);
-            fixture
-                .multi
-                .tick_waker
-                .wait_timeout(Duration::from_millis(5));
-        }
         assert!(
-            local.join("other").join("new.txt").is_file(),
+            passes_until(
+                &mut fixture,
+                200,
+                |fixture| {
+                    fixture.tick(1_000);
+                    fixture
+                        .multi
+                        .tick_waker
+                        .wait_timeout(Duration::from_millis(5));
+                },
+                |fixture| {
+                    local.join("other").join("new.txt").is_file() && tries(fixture).is_some()
+                },
+            ),
             "the scan goes on"
         );
         assert!(
@@ -7914,15 +7944,16 @@ mod tests {
         mut done: impl FnMut() -> bool,
     ) -> bool {
         use crate::clock::Clock as _;
-        for _ in 0..40 {
-            if done() {
-                return true;
-            }
-            clock.advance(Duration::from_secs(6));
-            clock.advance_system(Duration::from_secs(6));
-            multi.tick_all(clock.now_system());
-        }
-        done()
+        passes_until(
+            multi,
+            40,
+            |multi| {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                multi.tick_all(clock.now_system());
+            },
+            |_| done(),
+        )
     }
 
     #[test]
@@ -9484,14 +9515,8 @@ mod tests {
             self.multi.tick_all(self.clock.now_system());
         }
 
-        fn tick_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
-            for _ in 0..80 {
-                if done(self) {
-                    return true;
-                }
-                self.tick();
-            }
-            done(self)
+        fn tick_until(&mut self, done: impl FnMut(&mut Self) -> bool) -> bool {
+            passes_until(self, 80, Self::tick, done)
         }
 
         /// A second handle on the state database of the profile, as a
@@ -11656,10 +11681,10 @@ mod tests {
             profile.multi.tick_all(profile.clock.now_system());
         }
         assert!(
-            profile.path("cloud-c/first.txt").is_file()
-                && profile.path("home/theirs.txt").is_file(),
+            profile.path("cloud-c/first.txt").is_file(),
             "the two sides merge in the ticks after the answer"
         );
+        assert!(profile.tick_until(|profile| profile.path("home/theirs.txt").is_file()));
         assert!(profile.runs());
         assert_eq!(profile.database().failed_depth().expect("failed"), 0);
         assert!(profile.path("cloud-a/first.txt").is_file());
@@ -14118,13 +14143,13 @@ mod tests {
         }
 
         fn tick_until(&mut self, done: impl Fn(&Self) -> bool) -> bool {
-            for _ in 0..60 {
-                if done(self) {
-                    return true;
-                }
+            passes_until(self, 60, Self::tick, |fixture| done(fixture))
+        }
+
+        fn tick_times(&mut self, ticks: usize) {
+            for _ in 0..ticks {
                 self.tick();
             }
-            done(self)
         }
 
         fn write_profiles(&mut self, profiles: &[serde_json::Value]) {
@@ -14244,7 +14269,7 @@ mod tests {
             .app()
             .provider_arc();
         fixture.remove("work", "gdrive");
-        fixture.tick_until(|_| false);
+        fixture.tick_times(60);
         assert!(!fixture.runs("work"));
         assert!(
             fixture.has_state("work") && fixture.is_signed_in("work"),
@@ -14293,7 +14318,7 @@ mod tests {
         let entries = fixture.profiles.clone();
         fixture.store_refuses.store(true, Ordering::Relaxed);
         fixture.remove("work", "gdrive");
-        fixture.tick_until(|_| false);
+        fixture.tick_times(60);
         let order = fixture.ordered("work").expect("still open");
         let waits_for = order.waits_for.expect("the reason");
         assert_eq!(
@@ -14316,7 +14341,7 @@ mod tests {
         // status says so.
         fixture.write_profiles(&entries);
         for _ in 0..2 {
-            fixture.tick_until(|_| false);
+            fixture.tick_times(60);
             assert!(!fixture.runs("work") && fixture.runs("home"));
             assert!(fixture.ordered("work").is_some() && fixture.is_signed_in("work"));
             let status = fixture.status();
@@ -14329,7 +14354,7 @@ mod tests {
             fixture.restart();
         }
 
-        fixture.tick_until(|_| false);
+        fixture.tick_times(60);
         fixture.store_refuses.store(false, Ordering::Relaxed);
         fixture.order("work", "gdrive", true);
         assert!(fixture.tick_until(|fixture| fixture.ordered("work").is_none()));
@@ -14418,23 +14443,23 @@ mod tests {
         // nothing about its profiles.
         let held = std::fs::read(&fixture.config_path).expect("config");
         std::fs::write(&fixture.config_path, b"").expect("emptied");
-        fixture.tick_until(|_| false);
+        fixture.tick_times(60);
         assert!(fixture.ordered("work").is_some() && fixture.has_state("work"));
         std::fs::remove_file(&fixture.config_path).expect("taken away");
-        fixture.tick_until(|_| false);
+        fixture.tick_times(60);
         assert!(fixture.ordered("work").is_some() && fixture.has_state("work"));
         std::fs::write(&fixture.config_path, held).expect("config");
         // While the command holds the lock, it can still write the
         // file: the order is not judged.
         let config_path = fixture.config_path.clone();
         vapor_shared::runtime_paths::with_config_lock::<_, std::io::Error>(&config_path, || {
-            fixture.tick_until(|_| false);
+            fixture.tick_times(60);
             assert!(fixture.ordered("work").is_some());
             Ok(())
         })
         .expect("lock");
         assert!(fixture.tick_until(|fixture| fixture.ordered("work").is_none()));
-        fixture.tick_until(|_| false);
+        fixture.tick_times(60);
         assert!(fixture.runs("work") && fixture.has_state("work") && fixture.is_signed_in("work"));
     }
 
