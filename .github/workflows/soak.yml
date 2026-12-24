@@ -1,15 +1,16 @@
 name: soak
 
 # A measurement on a branch of its own, never merged: the CPU of the
-# daemon in the `pull-only` bulk cell of the soak, second by second, for
-# the daemon of this branch, for one of 2026-11-22, with no fault, and
-# with a profile.
+# daemon in the `pull-only` bulk cell of the soak, for the daemon of this
+# branch and for one of 2026-11-22, one after the other on one machine and
+# in both orders. The runners have different processors, so two jobs do
+# not compare. Both daemons are built with the same flags.
 on:
   workflow_dispatch:
     inputs:
       duration:
         type: string
-        default: "12m"
+        default: "8m"
       seed:
         type: string
         default: "20261224"
@@ -22,14 +23,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  cpu:
-    name: cpu (${{ matrix.case }})
+  pair:
+    name: pair (${{ matrix.order }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        case: [today, today-no-faults, today-profile, november]
+        order: [november today, today november]
 
     steps:
       - name: Checkout
@@ -42,31 +43,25 @@ jobs:
         with:
           cache: false
 
-      - name: Build the driver of today and the daemon of the case
+      - name: Build the driver and both daemons
         shell: bash
-        env:
-          CASE: ${{ matrix.case }}
         run: |
           set -euo pipefail
-          nproc; lscpu | grep -E '^(Model name|CPU\(s\))'
-          export VAPOR_ENV=dev VAPOR_DIR="$PWD/.vapor"
-          cargo build --quiet -p vapor-soak
-          case "$CASE" in
-            november)
-              git worktree add --quiet "$RUNNER_TEMP/november" 80c842ad3
-              (cd "$RUNNER_TEMP/november" && VAPOR_DIR="$PWD/.vapor" cargo build --quiet --release -p vapor-cli -p vapor-daemon)
-              mkdir -p target/release
-              cp "$RUNNER_TEMP/november/target/release/vapor" "$RUNNER_TEMP/november/target/release/vapord" target/release/ ;;
-            today-profile)
-              CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" \
-                cargo build --quiet --release -p vapor-cli -p vapor-daemon ;;
-            *)
-              cargo build --quiet --release -p vapor-cli -p vapor-daemon ;;
-          esac
-          target/release/vapord --version || true
+          lscpu | grep -E '^(Model name|CPU\(s\))'
+          wc -l </proc/self/mountinfo
+          export VAPOR_ENV=dev
+          VAPOR_DIR="$PWD/.vapor" cargo build --quiet -p vapor-soak
+          git worktree add --quiet "$RUNNER_TEMP/november" 80c842ad3
+          export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+          export RUSTFLAGS="-C force-frame-pointers=yes"
+          mkdir -p "$RUNNER_TEMP/bin/november" "$RUNNER_TEMP/bin/today"
+          VAPOR_DIR="$PWD/.vapor" cargo build --quiet --release -p vapor-cli -p vapor-daemon
+          cp target/release/vapor target/release/vapord "$RUNNER_TEMP/bin/today/"
+          cd "$RUNNER_TEMP/november"
+          VAPOR_DIR="$PWD/.vapor" cargo build --quiet --release -p vapor-cli -p vapor-daemon
+          cp target/release/vapor target/release/vapord "$RUNNER_TEMP/bin/november/"
 
       - name: Install perf
-        if: matrix.case == 'today-profile'
         shell: bash
         run: |
           set -euo pipefail
@@ -74,65 +69,51 @@ jobs:
           sudo apt-get install --yes --no-install-recommends linux-tools-common "linux-tools-$(uname -r)"
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
 
-      - name: Run the cell and read the CPU each second
+      - name: Run the cell with one daemon after the other
         shell: bash
         env:
-          CASE: ${{ matrix.case }}
-          DURATION: ${{ inputs.duration || '12m' }}
+          ORDER: ${{ matrix.order }}
+          DURATION: ${{ inputs.duration || '8m' }}
           SEED: ${{ inputs.seed || '20261224' }}
         run: |
           set -euo pipefail
-          mkdir -p cpu
-          faults=pause-resume,config-reload
-          [[ "$CASE" != today-no-faults ]] || faults=none
-          getconf CLK_TCK >cpu/ticks-per-second
-          (
-            while :; do
-              for pid in $(pgrep -x vapord || true); do
-                stat="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null)" || continue
-                read -r -a f <<<"$stat"
-                echo "$(date +%s.%N) $pid ${f[11]} ${f[12]} ${f[17]} ${f[21]}" >>cpu/process.txt
-                for task in /proc/"$pid"/task/*; do
-                  line="$(cat "$task/stat" 2>/dev/null)" || continue
-                  name="$(cat "$task/comm" 2>/dev/null | tr ' ' '_')" || continue
-                  read -r -a f <<<"${line##*) }"
-                  echo "$(date +%s) ${task##*/} $name ${f[11]} ${f[12]}"
-                done >>cpu/threads.txt
-              done
-              sleep 1
-            done
-          ) &
-          sampler=$!
-          if [[ "$CASE" == today-profile ]]; then
+          events=""
+          for call in openat close read pread64 pwrite64 write statx newfstatat newfstat getdents64 \
+            fsync fdatasync renameat2 unlinkat futex fcntl lseek; do
+            events+="${events:+,}syscalls:sys_enter_$call"
+          done
+          for daemon in $ORDER; do
+            out="cpu/$daemon"
+            mkdir -p "$out"
+            cp "$RUNNER_TEMP/bin/$daemon/vapor" "$RUNNER_TEMP/bin/$daemon/vapord" target/release/
+            rm -rf .vapor/e2e
             (
-              until pid="$(pgrep -x vapord | head -n 1)" && [[ -n "$pid" ]]; do sleep 1; done
-              sleep 60
-              perf record -F 99 -g -p "$pid" -o cpu/perf.data -- sleep 480 >cpu/perf-record.txt 2>&1
+              pid=""
+              until [[ -n "$pid" && "$pid" != null ]]; do
+                sleep 1
+                pid="$(cat .vapor/e2e/soak-*/soak-status.json 2>/dev/null | jq -r .daemon_pid 2>/dev/null || true)"
+              done
+              echo "$pid" >"$out/pid"
+              sleep 45
+              perf record -F 199 -g -p "$pid" -o "$out/perf.data" -- sleep 300 >"$out/perf-record.txt" 2>&1 &
+              sudo perf stat -x, -e "$events" -p "$pid" -o "$out/syscalls.csv" -- sleep 300 || true
+              wait
             ) &
             recorder=$!
-          fi
-          status=0
-          ./scripts/soak.sh --skip-build --duration "$DURATION" --seed "$SEED" --release --keep --no-skip \
-            --mode pull-only --load bulk --faults "$faults" || status=$?
-          kill "$sampler" || true
-          if [[ "$CASE" == today-profile ]]; then
+            ./scripts/soak.sh --skip-build --duration "$DURATION" --seed "$SEED" --release --keep --no-skip \
+              --mode pull-only --load bulk --faults pause-resume,config-reload || echo "the driver ended with $?" | tee "$out/failed"
             wait "$recorder" || true
-            perf report -i cpu/perf.data --no-children --percent-limit 0.3 -g none --sort comm,dso,symbol --stdio >cpu/self.txt 2>/dev/null || true
-            perf report -i cpu/perf.data --children --percent-limit 0.8 -g none --sort symbol --stdio >cpu/children.txt 2>/dev/null || true
-            perf report -i cpu/perf.data --no-children --percent-limit 1.5 -g caller,0.5,callee --max-stack 24 --sort symbol --stdio >cpu/callers.txt 2>/dev/null || true
-            rm -f cpu/perf.data
-          fi
-          exit "$status"
+            perf report -i "$out/perf.data" --no-children --percent-limit 0.3 -g none --sort dso,symbol --stdio >"$out/self.txt" 2>/dev/null || true
+            perf report -i "$out/perf.data" --children --percent-limit 0.4 -g none --sort symbol --stdio >"$out/children.txt" 2>/dev/null || true
+            perf report -i "$out/perf.data" --no-children --percent-limit 0 -g none --sort dso --stdio >"$out/parts.txt" 2>/dev/null || true
+            rm -f "$out/perf.data"
+            cp .vapor/e2e/soak-*/soak-report.json .vapor/e2e/soak-*/ops.jsonl "$out/" || true
+          done
 
       - name: Upload the figures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: cpu-${{ matrix.case }}
-          path: |
-            cpu/
-            .vapor/e2e/soak-*/soak-report.json
-            .vapor/e2e/soak-*/soak-status.json
-            .vapor/e2e/soak-*/ops.jsonl
-            .vapor/e2e/soak-*/home/logs/
+          name: pair-${{ strategy.job-index }}
+          path: cpu/
           if-no-files-found: ignore
