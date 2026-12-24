@@ -950,8 +950,47 @@ the new rules decide. A queued upload, rename, download, or removal on
 this device whose path they hide completes with nothing done, as the
 walk leaves a hidden name alone on both sides; that also covers a queue
 that an earlier run left, and a rule added while a transfer waited. A
-removal that this device made while the path synced still reaches the
-cloud. A folder that the rules hide, a link, and `.git` with its folders
+removal that this device made is judged with what the cloud has at the
+path (§Directory and symlink semantics): what a rule hides there stays.
+
+When a set of rules comes into force, each profile first marks every row
+of its sync index that the set hides (`rule_marks.rs`), and drops the
+records of uploads under those names. A row with this mark is evidence for
+no removal, on either side: for the sync the file did not exist. It does not
+say either that another file on this device is the one that left, under a new
+name: a move would give that file the cloud object. The scan
+marks the same rows, but it can come late (a cloud that is away, a pause, a
+large tree), and the rule can be gone by then. Nothing else would say that
+the rule was there, because the watcher reports no event of a hidden name.
+So the profile does no other work before each row has its mark: 2 000 rows
+in one tick (`ROWS_IN_ONE_PART`), with the next tick at once. Profiles with
+one local folder share the rules, and one of them can bring newer rules
+into force meanwhile. The replaced rules are kept until each profile marked
+its rows with them. The next pass asks all of them together, so many saves
+of an ignore file cost one pass more, and a suspended profile keeps none.
+The first rules of a start are such a set too, and the pass runs before the
+queue of the last run goes on. A digest of the rules of the last pass is in
+the state database (`ignore_rules.marked`), so a start under the same rules
+looks at no row. Transfers that run go on during a pass, and `vapor status`
+answers.
+
+The storage notes each row that it writes or moves
+(`DurableStateDb::take_rows_written`), and the profile asks the rules about
+those rows in the same tick: a transfer that ran when the rule came, a look
+that found the same bytes on both sides, a file that got another name. A
+transfer can also outlive the rule. The profile remembers the paths in work
+that a new rule hides, and their rows get the mark too. A folder that moved
+into a place where a rule hides something gets a pass over its rows before
+any other work of the next tick. The digest is in the database only while
+no pass is open. After a stop in the middle of one, the rules that it asked
+can be gone, and nobody knows which files they hid. The first scan in
+`two-way` merges both sides then and carries no removal over, as after an
+answer about a sync root. A pass leaves out the rows that an answer of the user wrote:
+the question named those files, and the removal rests on their rows. The
+scan after the end of a rule takes the mark away from a file that is on
+both sides, so a later removal reaches the cloud.
+
+A folder that the rules hide, a link, and `.git` with its folders
 hold no ignore file that is read, so nothing
 waits for one there, and nothing behind a link is looked at. The answer
 for each folder is kept until the end of the tick, or until a reload is
@@ -1014,7 +1053,9 @@ synced, stays while the folder of its hidden name is on this device. When
 that folder is gone too, `two-way` still keeps each hidden file with the
 folders that hold it, and a `push-only` mirror removes the folder whole.
 The expansion and the deletion of the entry ask the same function, so
-neither waits for the other. A subfolder counts
+neither waits for the other. A deletion that waits for a slot or a worker
+asks it again right before its request, for a rule that came meanwhile. A
+subfolder counts
 by the files that it holds: the index has no row for each folder that
 this device synced (a folder that a move made has none until a scan
 sees it), so an empty folder is no evidence of another device. That is
@@ -1799,8 +1840,8 @@ does. The hidden files in it go by the evidence below. A removal in the
 cloud leaves a hidden entry here, and its row gets the mark that a scan
 gives the row of a hidden name. A scan that lists a folder under a
 spelling other than the one of the disk keeps the marks of its rows. A
-removal that this device made while the path synced still reaches the
-cloud on the evidence of its row. In `two-way`, the expansion of a removed
+removal of a name that the rules hide stays on this device: its row got
+the mark when the rules came into force. In `two-way`, the expansion of a removed
 folder leaves in the cloud each hidden file with no row and no record of
 its upload, or with a marked row, and each folder that holds such a file.
 In `push-only`, the folder leaves the cloud whole.

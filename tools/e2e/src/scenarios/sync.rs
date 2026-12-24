@@ -197,6 +197,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: cloud_removal_under_an_ignore_rule,
         },
         Scenario {
+            id: "S273",
+            name: "removal-right-after-an-ignore-rule",
+            proves: "a synced folder that the user hides and removes on this device in the same moment, before any scan saw the rule, stays in the cloud, also when it left with the folder above it, whose other files leave the cloud; it comes back here when the rule goes, also when the rule goes before the removal was looked at",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: removal_right_after_an_ignore_rule,
+        },
+        Scenario {
             id: "S81",
             name: "burst-starts-in-seconds",
             proves: "a burst of new files that the watcher folds into one scan of their folder starts to reach the cloud a few seconds after the burst ends, not at the end of the 30 s that the scan may be put off for",
@@ -1819,6 +1827,77 @@ fn cloud_removal_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
+}
+
+fn removal_right_after_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let (above, alone) = ("photos/renders/out.png", "work/renders/cut.mov");
+    let not_hidden = "photos/a.txt";
+    let sides = |name: &str| (home.local.join(name), home.cloud.join(name));
+    for name in [above, alone, not_hidden] {
+        let (local, cloud) = sides(name);
+        write_file(&local, format!("{name}, synced\n"))?;
+        ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    let db = ctx.db_for(&home);
+    let the_removal_waits = |folder: &str| {
+        db.scalar_i64(&format!(
+            "SELECT count(*) FROM queue_intents WHERE kind = 'delete' AND path_text LIKE '%/{folder}'"
+        ))
+        .is_some_and(|queued| queued > 0)
+    };
+    let in_the_cloud = |name: &str| -> Result<(), Failure> {
+        ensure!(
+            read_string(&sides(name).1)? == format!("{name}, synced\n"),
+            "{name}: hidden, and the cloud lost it"
+        );
+        Ok(())
+    };
+
+    // The pause keeps every scan and every removal back, as a cloud that is
+    // away does.
+    let rules = home.local.join(".vaporignore");
+    cli.pause()?;
+    write_file(&rules, "renders/\n")?;
+    fs::remove_dir_all(home.local.join("photos"))?;
+    fs::remove_dir_all(home.local.join("work/renders"))?;
+    for folder in ["photos", "work/renders"] {
+        ctx.wait_until(CONVERGE_TIMEOUT, "the removals to reach the queue", || {
+            the_removal_waits(folder)
+        })?;
+    }
+    cli.resume()?;
+    ctx.wait_absent(&sides(not_hidden).1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in [above, alone] {
+        in_the_cloud(name)?;
+        ensure!(!sides(name).0.exists(), "{name}: hidden, and it came down");
+    }
+
+    fs::remove_file(&rules)?;
+    for name in [above, alone] {
+        let (local, cloud) = sides(name);
+        ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
+        in_the_cloud(name)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The rule goes before anything looked at the removal.
+    cli.pause()?;
+    write_file(&rules, "renders/\n")?;
+    fs::remove_dir_all(home.local.join("work/renders"))?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the removal to reach the queue", || {
+        the_removal_waits("work/renders")
+    })?;
+    fs::remove_file(&rules)?;
+    cli.resume()?;
+    let (local, cloud) = sides(alone);
+    ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    in_the_cloud(alone)
 }
 
 fn edit_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {

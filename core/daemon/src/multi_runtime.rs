@@ -3002,6 +3002,7 @@ fn suspend_profile(
     // lifetime. Best-effort: guarded against a panic in the post-panic
     // suspension path (the runtime may be half-mutated).
     let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release(now)));
+    slot.runtime.leave_the_shared_rules();
     slot.failed = Some(reason);
     // A worker that acts in the cloud goes on after the suspension, and
     // its provider holds the record of what it does. No part of the

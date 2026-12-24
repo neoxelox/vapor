@@ -216,7 +216,16 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
   conflict copy while the cloud copy is unchanged. A file that you
   removed here stays in the cloud and comes back when the rule goes: a
   rule is a way to free space on one device, and it must not become a
-  deletion everywhere.
+  deletion everywhere. That is so from the moment of the rule, also with
+  no connection to the cloud. A folder that you removed just before you
+  hid it stays in the cloud too, when the removal did not reach the cloud
+  yet. When the rule goes, it comes back here, and you remove it one more
+  time.
+- A new file with the name of a synced one counts as an edit of it, also
+  when you removed the old one first and a rule hides the name now. When
+  the rule goes, the new content replaces the old one in the cloud.
+- To remove a hidden file from the cloud, remove it there. Or take the
+  rule away, let the file come down, and remove it then.
 - What another device does to such a file is no change for this device
   either. A file that leaves the cloud in that time stays here. When the
   rule goes, it goes up as a new file, also when somebody removed it on

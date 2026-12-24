@@ -190,6 +190,12 @@ pub mod state {
     /// whole-scope reconcile merges the two roots without propagating
     /// any deletion.
     pub const MERGE_WITHOUT_DELETIONS_KEY: &str = "reconcile.merge_without_deletions";
+    /// The digest of the ignore rules whose hidden files all have their mark
+    /// in the sync index: a start under the same rules looks at no row.
+    pub const RULES_MARKED_KEY: &str = "ignore_rules.marked";
+    /// In its place while rows still wait for their mark. A start that finds
+    /// it knows no more which rules those were.
+    pub const RULES_MARKED_OPEN: &str = "open";
     /// What the user accepted to lose with an answer, under this prefix
     /// and the number of the question, until the answer is applied. An
     /// answer with no record was given with no mark of its question.

@@ -109,7 +109,10 @@ impl DeviceRenames<'_> {
     ///   `two-way` and `push-only` keep the device's name and owe the
     ///   cloud a move to it. `pull-only` renames the device's entry to
     ///   the cloud's name.
-    /// - None of these: no pairing.
+    /// - None of these: no pairing. The same holds for an entry that is
+    ///   gone from `from` and whose rows an ignore rule hid: such a row says
+    ///   nothing about what this device did to its file. Another file with
+    ///   the size and the time of the row would take its cloud object.
     ///
     /// `id` is the id that the provider gives the object that moved.
     /// When the index holds another id where it holds the entry, the
@@ -193,6 +196,8 @@ impl DeviceRenames<'_> {
             && (!is_folder || folder_still_holds_its_rows(self.state_db, from)?)
         {
             Some(from.to_path_buf())
+        } else if self.was_out_of_sight(from, is_folder)? {
+            None
         } else if no_entry_at_to.is_none()
             && holds_what_the_index_describes(self.state_db, to, from, is_folder)?
         {
@@ -280,6 +285,16 @@ impl DeviceRenames<'_> {
             Err(NotRenamed::WorkRuns) => CloudMove::WaitsForWork,
             Err(NotRenamed::Refused(reason)) => CloudMove::FileByFile(reason),
         })
+    }
+
+    /// Whether an ignore rule hid the entry that the index holds at
+    /// `rows_at`: every synced file of it, for a folder.
+    fn was_out_of_sight(&self, rows_at: &Path, is_folder: bool) -> Result<bool, StateDbError> {
+        if is_folder {
+            let saw_one = self.state_db.sync_index_has_unhidden_rows_under(rows_at)?;
+            return Ok(!saw_one);
+        }
+        self.state_db.sync_index_was_hidden(rows_at)
     }
 
     /// Why the object that the cloud moved does not pair with the entry
@@ -2530,6 +2545,50 @@ mod tests {
                         }]
                     );
                 }
+            }
+        }
+    }
+
+    /// A rule hid the entry, it left this device, and another device moved it
+    /// in the cloud. What is here with the size and the time of its rows is
+    /// not the entry, wherever it is: a move would give it the cloud object.
+    #[test]
+    fn an_entry_that_left_under_a_rule_is_no_other_one_with_its_size_and_time() {
+        for is_folder in [true, false] {
+            for new_place in [
+                "next to it",
+                "in another folder",
+                "at the place in the cloud",
+            ] {
+                let mut fixture = Fixture::new();
+                let root = fixture.root.clone();
+                let (old, moved) = moved_into_another_folder(&mut fixture, is_folder);
+                let cloud = root.join("Pictures");
+                let other = match new_place {
+                    "next to it" => old.with_file_name("other"),
+                    "in another folder" => moved.clone(),
+                    _ => cloud.clone(),
+                };
+                fs::rename(&moved, &other).expect("the other entry");
+                fixture.queue(&other, PendingIntentKind::Upload);
+                let settle = |fixture: &mut Fixture| {
+                    fixture
+                        .renames(SyncMode::TwoWay)
+                        .settle(&old, &cloud, is_folder, None)
+                        .expect("settle")
+                };
+                fixture
+                    .state_db
+                    .mark_sync_index_hidden(&old, now())
+                    .expect("mark");
+
+                let outcome = settle(&mut fixture);
+
+                assert!(
+                    matches!(outcome, CloudMove::FileByFile(_)),
+                    "{new_place}, folder: {is_folder}: {outcome:?}"
+                );
+                assert!(fixture.state_db.name_carries().expect("read").is_empty());
             }
         }
     }
