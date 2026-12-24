@@ -1076,10 +1076,37 @@ subfolder that is gone when its turn comes may have left, or may be
 under another name with its files in it, so that pass decides nothing
 and the listing starts again. A folder counts as empty only when the
 cloud lists it as empty, and as removed only when it is gone itself.
-A folder that changes under every pass is looked at again later. The reconcile walk takes the same route
+A folder that changes under every pass is looked at again later. A folder
+that cannot be read, or a page of a list that fails, makes the whole look
+fail: nothing leaves on its word, and it is tried again. The reconcile walk takes the same route
 for a folder it finds gone from this device while the index holds rows
 under it: one `Delete` of the folder, not a walk into it, which would
 delete the files and leave every folder behind in the cloud.
+
+**The list of a removed folder** ends at 10 000 entries
+(`SUBTREE_LISTING_CAP`), and a larger folder leaves in several rounds. The
+walk goes into the depth. It names a folder only after it saw all that is
+in it, and only when nothing in it stays. So a folder that the cap cut off
+gets no deletion, and each round takes at least one entry out of the cloud
+or finds that it stays. The removal ends with the first round that has
+nothing to take. In `two-way` the walk goes by the ignore rules too. A
+hidden file stays, so it takes no place in the list. A hidden folder is
+opened up to its first file, because one file is enough to keep it: a
+`node_modules` costs a few requests, whatever its size. A hidden folder
+with no file in it goes with the folder that the user removed. The list is
+for the rules of its moment. With other rules when it comes in, the folder
+is listed again. The hidden files are in the list where they count: in a
+mirror, for the question about a file that took the name of the folder, and
+for a deletion that an answer of the user made. With work under the folder
+in the queue, the removal waits and lists nothing.
+
+Two limits. Many folders that no rule hides, each with only hidden files,
+are all opened in one look: 10 000 of them are 10 000 requests, one time.
+And a file that comes down at that moment takes a place in the list. With
+more than 10 000 of those the removal ends early, and the next scan of the
+folder takes the rest. The walk holds the list, the answer for one folder,
+and the entries of the folders beside its way that it did not open yet, so
+at most the entries of the tree one time.
 
 **Names that differ only by case are one name on the filesystems Vapor
 ships on today.** Whether a root folds case is read from the volume

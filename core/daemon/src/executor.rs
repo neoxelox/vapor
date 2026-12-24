@@ -4815,7 +4815,7 @@ impl StagedExecutor {
                 want_stat: true,
                 hidden: HiddenObject::Unasked,
                 hash: crate::provider_jobs::ProbeHash::Always,
-                want_subtree_listing: false,
+                subtree: None,
                 stat_also: None,
                 local_hashes_if_absent: None,
                 local_hashes_if_a_file: None,
@@ -6004,7 +6004,7 @@ fn acquire_planning_place(
 /// size, so it may go in the lane of small work.
 fn probe_reads_no_content(request: &ProbeRequest) -> bool {
     matches!(request.hash, ProbeHash::Never)
-        && !request.want_subtree_listing
+        && request.subtree.is_none()
         && request.local_hashes_if_absent.is_none()
         && request.local_hashes_if_a_file.is_none()
 }
@@ -7354,7 +7354,7 @@ fn plan_intent(
                         HiddenObject::Unasked
                     },
                     hash: ProbeHash::Never,
-                    want_subtree_listing: false,
+                    subtree: None,
                     stat_also: None,
                     local_hashes_if_absent: None,
                     local_hashes_if_a_file: (env.sync_mode == vapor_shared::SyncMode::PullOnly)
@@ -7459,7 +7459,7 @@ fn plan_intent(
                         want_stat: true,
                         hidden: HiddenObject::Restore,
                         hash: ProbeHash::Never,
-                        want_subtree_listing: false,
+                        subtree: None,
                         stat_also: None,
                         local_hashes_if_absent: Some(touched_file_check(
                             state_db,
@@ -7488,7 +7488,7 @@ fn plan_intent(
                     want_stat: true,
                     hidden: HiddenObject::Report,
                     hash: ProbeHash::Never,
-                    want_subtree_listing: false,
+                    subtree: None,
                     stat_also: None,
                     local_hashes_if_absent: None,
                     local_hashes_if_a_file: None,
@@ -7651,7 +7651,9 @@ fn plan_delete(
             hash,
             // A deleted local directory arrives as one Delete intent;
             // the remote subtree tells the continuation what to expand.
-            want_subtree_listing: true,
+            // With work under the folder it waits for that, and needs no
+            // list.
+            subtree: (queued_below == 0).then(|| look_at_a_removed_folder(env, intent)),
             stat_also: None,
             local_hashes_if_absent: None,
             local_hashes_if_a_file: None,
@@ -7663,6 +7665,46 @@ fn plan_delete(
             index,
             queued_below,
         },
+    }
+}
+
+/// What the list of the cloud folder names that the deletion `intent`
+/// removes. In `two-way` a hidden file stays, so it is not in the list, and
+/// it takes no place in it. The list names each file where the hidden ones
+/// count too: a mirror removes them, a question about a file that took the
+/// name of the folder shows them, and an answer of the user removes the ones
+/// that its question showed.
+fn look_at_a_removed_folder(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+) -> crate::provider_jobs::SubtreeLook {
+    use crate::provider_jobs::{HiddenFrom, SubtreeLook};
+    match env.path_filter {
+        Some(filter)
+            if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                && !intent.approved
+                && file_with_the_name_of_a_folder(env, &intent.path).is_none() =>
+        {
+            SubtreeLook::NotHidden(HiddenFrom {
+                filter: filter.clone(),
+                folder: intent.path.clone(),
+            })
+        }
+        _ => SubtreeLook::All,
+    }
+}
+
+/// The file here that took the name of the removed folder `folder`, or the
+/// name of a folder above it. In a mirror no file counts: it asks nothing.
+fn file_with_the_name_of_a_folder(env: &ExecutionEnv<'_>, folder: &Path) -> Option<PathBuf> {
+    if env.sync_mode != vapor_shared::SyncMode::TwoWay {
+        None
+    } else if fs::symlink_metadata(folder).is_ok_and(|metadata| !metadata.is_dir())
+        && crate::name_collision::exactly_present(folder)
+    {
+        Some(folder.to_path_buf())
+    } else {
+        env.local_root.and_then(|root| a_file_above(root, folder))
     }
 }
 
@@ -8046,10 +8088,15 @@ fn continue_plan_directory_delete(
     // A folder that is on this device again was not deleted: its
     // children that are gone still expand below, the folder stays.
     let local_folder_present = is_a_folder_here(env.local_root, &plan.local_path);
-    let lists_all_that_it_holds;
+    let (lists_all_that_it_holds, holds_hidden, rules_of_the_list);
     let subtree = match probe.subtree.as_ref() {
-        Some(Ok(crate::provider_jobs::SubtreeListing::Settled { entries, whole })) => {
-            lists_all_that_it_holds = *whole;
+        Some(Ok(crate::provider_jobs::SubtreeListing::Settled {
+            entries,
+            whole,
+            holds_hidden: hidden,
+            rules,
+        })) => {
+            (lists_all_that_it_holds, holds_hidden, rules_of_the_list) = (*whole, *hidden, *rules);
             entries
         }
         Some(Ok(crate::provider_jobs::SubtreeListing::Unsettled)) => {
@@ -8084,7 +8131,22 @@ fn continue_plan_directory_delete(
             };
         }
     };
-    if subtree.is_empty() {
+    let name = file_with_the_name_of_a_folder(env, &plan.local_path);
+    // The list went by the rules of its moment, and left out what they hide.
+    // With other rules now, or with a file here that took the name since,
+    // it says too little.
+    if let Some(rules) = rules_of_the_list
+        && (name.is_some()
+            || env
+                .path_filter
+                .is_none_or(|filter| filter.rules_generation() != rules))
+    {
+        return PlanOutcome::Defer {
+            delay: Duration::from_secs(constants::engine::FOLDER_DELETE_WAIT_SECONDS),
+            reason: "what is hidden changed while the folder was listed",
+        };
+    }
+    if subtree.is_empty() && !holds_hidden {
         if local_folder_present {
             return PlanOutcome::Noop("the folder is on this device again; nothing to delete");
         }
@@ -8117,16 +8179,6 @@ fn continue_plan_directory_delete(
     // by the same rule: a file that it keeps can come down only after
     // the answer, so an expansion would only ask for it again. A
     // mirror asks nothing.
-    let name = if env.sync_mode != vapor_shared::SyncMode::TwoWay {
-        None
-    } else if fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| !metadata.is_dir())
-        && crate::name_collision::exactly_present(&plan.local_path)
-    {
-        Some(intent.path.clone())
-    } else {
-        env.local_root
-            .and_then(|root| a_file_above(root, &plan.local_path))
-    };
     if let Some(name) = name {
         match files_the_index_cannot_vouch_for(
             state_db,
@@ -8246,14 +8298,14 @@ fn continue_plan_directory_delete(
             };
         }
         crate::logging::info(
-            "Keeping a remote directory: every remaining child exists locally or comes down",
+            "Keeping a remote directory: what is left in it is hidden, exists locally, or comes down",
             &[
                 ("path", plan.local_path.display().to_string()),
                 ("children", kept.to_string()),
             ],
         );
         return PlanOutcome::Noop(
-            "remote directory kept: its remaining children exist locally or come down",
+            "remote directory kept: what is left in it is hidden, exists locally, or comes down",
         );
     }
     if !local_folder_present {
@@ -8459,7 +8511,7 @@ fn plan_upload(
             HiddenObject::Unasked
         },
         hash,
-        want_subtree_listing: false,
+        subtree: None,
         stat_also: None,
         local_hashes_if_absent: None,
         local_hashes_if_a_file: None,
@@ -9141,7 +9193,7 @@ fn wait_for_the_file_above(
                             want_stat: true,
                             hidden: HiddenObject::Unasked,
                             hash: ProbeHash::Never,
-                            want_subtree_listing: false,
+                            subtree: None,
                             stat_also: None,
                             local_hashes_if_absent: None,
                             local_hashes_if_a_file: None,
@@ -9410,7 +9462,7 @@ fn continue_plan_download(
                         want_stat: true,
                         hidden: HiddenObject::Unasked,
                         hash: ProbeHash::Always,
-                        want_subtree_listing: false,
+                        subtree: None,
                         stat_also: None,
                         local_hashes_if_absent: None,
                         local_hashes_if_a_file: None,
@@ -9446,7 +9498,7 @@ fn continue_plan_download(
                     want_stat: true,
                     hidden: HiddenObject::Unasked,
                     hash: ProbeHash::Always,
-                    want_subtree_listing: false,
+                    subtree: None,
                     stat_also: None,
                     local_hashes_if_absent: None,
                     local_hashes_if_a_file: None,
@@ -9487,7 +9539,7 @@ fn continue_plan_download(
                 } else {
                     ProbeHash::Always
                 },
-                want_subtree_listing: false,
+                subtree: None,
                 stat_also: Some(old_name),
                 local_hashes_if_absent: None,
                 local_hashes_if_a_file: None,
@@ -11695,14 +11747,15 @@ fn forget_deleted_entry(state_db: &mut DurableStateDb, local_path: &Path, with_f
 
 /// The cloud folder of `plan` stays for what a rule hides in it, and this
 /// device has no folder at the path. A row under it whose file is not in
-/// `listed`, which names all that the cloud folder holds, is of a file that
-/// neither side holds, and it goes. While it is there, it says that this
-/// device still takes the folder out of the cloud, and an upload to another
-/// spelling of the name would wait for that without end. A row with the id
-/// of its cloud object stays: the object can have another name that the
-/// feed has not said yet. With no id nothing can pair the row with a cloud
-/// object any more. When this device moved the folder to another place, its
-/// files go up again there.
+/// `listed`, which names all that the cloud folder holds and that no rule
+/// hides, is of a file that neither side holds, and it goes. The row of a
+/// hidden file stays, because the file can be there. While a row is there,
+/// it says that this device still takes the folder out of the cloud, and an
+/// upload to another spelling of the name would wait for that without end. A
+/// row with the id of its cloud object stays: the object can have another
+/// name that the feed has not said yet. With no id nothing can pair the row
+/// with a cloud object any more. When this device moved the folder to another
+/// place, its files go up again there.
 fn forget_rows_that_a_kept_folder_does_not_hold(
     state_db: &mut DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -11727,6 +11780,9 @@ fn forget_rows_that_a_kept_folder_does_not_hold(
             && row.remote_id.is_none()
             && row.updated_at < asked_at
             && !listed.contains(&row.path)
+            && !env
+                .path_filter
+                .is_some_and(|filter| filter.should_ignore_kind(&row.path, false))
         {
             state_db.remove_sync_index(&row.path)?;
             forgotten += 1;
@@ -14057,6 +14113,7 @@ mod tests {
                 total.mirror_reverts += report.mirror_reverts;
                 total.conflict_paths.extend(report.conflict_paths);
                 total.downloads_ended.extend(report.downloads_ended);
+                total.names_taken.extend(report.names_taken);
                 done(self)
             });
             total
@@ -22026,7 +22083,22 @@ mod tests {
                     .set_sync_index_remote_id(&gone, "id-1")
                     .expect("id"),
                 Row::NewerThanTheQuestion => set(now + Duration::from_secs(60)),
-                Row::NotInACappedList => LISTING_CAP.set(1),
+                Row::NotInACappedList => {
+                    // A file that comes down stays, and takes the one place
+                    // of the list.
+                    std::fs::write(there.join("new.txt"), b"new").expect("cloud file");
+                    let new = fixture.local_root.join("box/other/new.txt");
+                    let download = fixture.enqueue_and_lease(&new, PendingIntentKind::Download);
+                    fixture
+                        .state_db
+                        .defer_leased(
+                            download.id,
+                            now + Duration::from_secs(3_600),
+                            constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
+                        )
+                        .expect("the download waits for its folder");
+                    LISTING_CAP.set(1);
+                }
                 _ => {}
             }
             #[cfg(unix)]
@@ -23218,13 +23290,19 @@ mod tests {
         );
     }
 
-    /// Wraps a provider and counts the downloads that began.
-    struct CountedDownloads {
+    /// Wraps a provider and counts the downloads that began and the folders
+    /// that were listed.
+    struct CountedCalls {
         inner: Box<dyn vapor_providers::Provider>,
         begun: Arc<std::sync::atomic::AtomicUsize>,
+        listed: Arc<std::sync::atomic::AtomicUsize>,
+        /// Runs before each listing, with the folder.
+        before_a_listing: Option<BeforeAListing>,
     }
 
-    impl vapor_providers::Provider for CountedDownloads {
+    type BeforeAListing = Box<dyn Fn(&RemotePath) -> Result<(), ProviderError> + Send + Sync>;
+
+    impl vapor_providers::Provider for CountedCalls {
         fn name(&self) -> &'static str {
             self.inner.name()
         }
@@ -23245,6 +23323,11 @@ mod tests {
             &self,
             directory: &RemotePath,
         ) -> Result<Vec<vapor_providers::RemoteEntry>, ProviderError> {
+            self.listed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(run) = &self.before_a_listing {
+                run(directory)?;
+            }
             self.inner.enumerate(directory)
         }
         fn stat(
@@ -23307,7 +23390,9 @@ mod tests {
         let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = begun.clone();
         let fixture = Fixture::with_provider(move |cloud_root| {
-            Box::new(CountedDownloads {
+            Box::new(CountedCalls {
+                listed: Arc::default(),
+                before_a_listing: None,
                 inner: Box::new(MeddlingProvider {
                     inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                     at,
@@ -32058,6 +32143,14 @@ mod tests {
         ));
     }
 
+    /// [`hide`], and the rows of what the rules hide get their mark, as in
+    /// the daemon when rules come into force.
+    fn hide_and_mark(fixture: &mut Fixture, rules: &[&str]) {
+        hide(fixture, rules);
+        let filter = fixture.path_filter.clone().expect("rules");
+        crate::rule_marks::mark_all(&mut fixture.state_db, &filter, timestamp_ms(0));
+    }
+
     /// This device gave a synced file capitals that a rule hides, and the
     /// rule does not hide the ones that the file had. A
     /// name that a rule hides never syncs: the change is a removal, and
@@ -32379,14 +32472,19 @@ mod tests {
     }
 
     /// This device gave a synced folder other capitals, and the provider can
-    /// move no object. The old spelling leaves the cloud with the synced file
-    /// in it that a rule hides since, and the removal comes to its end: the
-    /// folder has the other spelling, and not only the hidden name.
+    /// move no object. A rule hides a file in it since. The old spelling
+    /// leaves the cloud, and the removal comes to its end. A mirror takes the
+    /// hidden file along, because the folder has the other spelling here. In
+    /// `two-way` the file stays with its folder.
     #[test]
-    fn the_old_spelling_of_a_folder_leaves_the_cloud_with_its_hidden_file() {
-        for mode in [
-            vapor_shared::SyncMode::TwoWay,
-            vapor_shared::SyncMode::PushOnly,
+    fn the_old_spelling_of_a_folder_leaves_the_cloud_and_a_mirror_takes_its_hidden_file() {
+        for (mode, folders, files) in [
+            (
+                vapor_shared::SyncMode::TwoWay,
+                vec!["Photos"],
+                vec!["f00.txt"],
+            ),
+            (vapor_shared::SyncMode::PushOnly, vec![], vec![]),
         ] {
             let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
             if !crate::name_collision::folds_case_at(&fixture.local_root) {
@@ -32399,7 +32497,7 @@ mod tests {
             let old = fixture.local_root.join("Photos");
             let new = fixture.local_root.join("photos");
             std::fs::rename(&old, &new).expect("local rename");
-            hide(&mut fixture, &["f00.txt"]);
+            hide_and_mark(&mut fixture, &["f00.txt"]);
             fixture
                 .state_db
                 .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
@@ -32407,11 +32505,11 @@ mod tests {
 
             run_the_queue_to_its_end(&mut fixture);
 
-            assert_eq!(
-                stored_names_in(&fixture.cloud_root),
-                Vec::<String>::new(),
-                "{mode:?}"
-            );
+            assert_eq!(stored_names_in(&fixture.cloud_root), folders, "{mode:?}");
+            if !folders.is_empty() {
+                let there = stored_names_in(&fixture.cloud_root.join("Photos"));
+                assert_eq!(there, files, "{mode:?}");
+            }
             assert_eq!(
                 stored_names_in(&new),
                 vec!["f00.txt", "f01.txt"],
@@ -32465,10 +32563,10 @@ mod tests {
 
     /// [`the_removal_of_a_folder_leaves_its_hidden_cloud_files_and_ends`]
     /// with a hidden file whose last upload has no recorded outcome: no
-    /// row, and the record of that upload. The record is evidence, so the
-    /// file leaves the cloud with its folder.
+    /// row, and the record of that upload. The record ends when the rule
+    /// comes, so the file stays too.
     #[test]
-    fn a_removed_folder_takes_a_hidden_file_that_the_record_of_its_upload_vouches_for() {
+    fn a_removed_folder_leaves_a_hidden_file_whose_upload_has_no_outcome() {
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         held.release();
         // The upload reached the cloud, and the daemon stopped before it
@@ -32489,7 +32587,7 @@ mod tests {
             .tags
             .write_op_id(&fixture.cloud_root.join("Photos/f01.txt"), "op-sent")
             .expect("the tag of the upload that landed");
-        hide(&mut fixture, &["f01.txt"]);
+        hide_and_mark(&mut fixture, &["f01.txt"]);
         let photos = fixture.local_root.join("Photos");
         std::fs::remove_dir_all(&photos).expect("local removal");
         fixture
@@ -32499,9 +32597,10 @@ mod tests {
 
         run_the_queue_to_its_end(&mut fixture);
 
-        assert!(
-            !fixture.cloud_root.join("Photos").exists(),
-            "a row or the record of an upload vouches for each file: the folder left the cloud"
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root.join("Photos")),
+            ["f01.txt"],
+            "nothing vouches for the hidden file any more"
         );
     }
 
@@ -32579,6 +32678,330 @@ mod tests {
         let cloud = fixture.cloud_root.join("photos");
         assert_eq!(stored_names_in(&cloud), vec!["build", "today.log"]);
         assert_eq!(stored_names_in(&cloud.join("build")), vec!["out.o"]);
+    }
+
+    /// A fixture whose user removed `project`, which the cloud holds with
+    /// `files`. The files that no rule of `rules` hides synced before. The
+    /// counter says how many folders of the cloud were listed.
+    fn a_removed_project(
+        sync_mode: vapor_shared::SyncMode,
+        rules: &[&str],
+        files: &[&str],
+        before_a_listing: Option<BeforeAListing>,
+    ) -> (Fixture, Arc<std::sync::atomic::AtomicUsize>) {
+        let listed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = listed.clone();
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(CountedCalls {
+                inner: Box::new(FilesystemProvider::with_root(cloud_root).expect("provider")),
+                begun: Arc::default(),
+                listed: counter,
+                before_a_listing,
+            })
+        });
+        fixture.sync_mode = sync_mode;
+        hide(&mut fixture, rules);
+        for file in files {
+            let local = fixture.local_root.join(file);
+            let filter = fixture.path_filter.clone().expect("rules");
+            if !filter.should_ignore_kind(&local, false) {
+                seed_synced_index(&mut fixture, &local, b"in the cloud");
+            }
+        }
+        delete_with_cloud_files(&mut fixture, files, &["project"]);
+        (fixture, listed)
+    }
+
+    /// Works the queue to its end with lists of `cap` entries, and answers
+    /// how many intents that took. `None` after `most` of them.
+    fn intents_to_the_end_of_the_queue(
+        fixture: &mut Fixture,
+        cap: usize,
+        most: usize,
+    ) -> Option<usize> {
+        use crate::provider_jobs::{LISTING_CAP, SUBTREE_LISTING_CAP};
+        LISTING_CAP.set(cap);
+        let mut worked = 0;
+        let end = loop {
+            // Past the wait of a folder for the entries under it.
+            fixture.now += Duration::from_secs(16 * constants::engine::FOLDER_DELETE_WAIT_SECONDS);
+            let now = fixture.now;
+            if worked == most {
+                break None;
+            }
+            worked += 1;
+            let Some(intent) = fixture.state_db.lease_next_ready(now).expect("lease") else {
+                match fixture.state_db.queue_depth().expect("queue") {
+                    0 => break Some(worked - 1),
+                    // Each intent waits for longer.
+                    _ => continue,
+                }
+            };
+            let started = fixture.executor.try_start(&mut fixture.app, intent, now);
+            assert_eq!(started, StartDecision::Started);
+            let report = fixture.run_to_quiescence_at(now, 8);
+            assert_eq!(report.failed, 0);
+        };
+        LISTING_CAP.set(SUBTREE_LISTING_CAP);
+        end
+    }
+
+    /// The cloud folder holds more hidden entries than one list has places,
+    /// in a hidden folder, or as hidden files in folders that no rule hides.
+    /// What synced leaves the cloud, and the removal comes to its end. The
+    /// folder is looked at two times, and a hidden one in it up to its first
+    /// file.
+    #[test]
+    fn the_removal_of_a_folder_ends_with_more_hidden_entries_than_a_list_holds() {
+        for (rule, hidden, folders_in_one_look) in [
+            (
+                "node_modules/",
+                [0, 1, 2, 3, 4, 5].map(|n| format!("project/node_modules/p{n}/x.log")),
+                3,
+            ),
+            (
+                "*.log",
+                [0, 1, 2, 3, 4, 5].map(|n| format!("project/p{n}/x.log")),
+                7,
+            ),
+        ] {
+            let mut files: Vec<&str> = hidden.iter().map(String::as_str).collect();
+            files.push("project/a.txt");
+            let (mut fixture, listed) =
+                a_removed_project(vapor_shared::SyncMode::TwoWay, &[rule], &files, None);
+
+            let end = intents_to_the_end_of_the_queue(&mut fixture, 4, 200);
+
+            assert_eq!(end, Some(3), "{rule}: the folder, the file, the folder");
+            assert_eq!(
+                listed.load(std::sync::atomic::Ordering::SeqCst),
+                2 * folders_in_one_look,
+                "{rule}"
+            );
+            assert!(!fixture.cloud_root.join("project/a.txt").exists(), "{rule}");
+            for file in &hidden {
+                assert!(fixture.cloud_root.join(file).is_file(), "{rule}: {file}");
+            }
+        }
+    }
+
+    /// The hidden files of the folder come first and would fill the list. A
+    /// synced file behind them leaves the cloud.
+    #[test]
+    fn the_removal_of_a_folder_takes_a_synced_file_behind_many_hidden_ones() {
+        let logs = ["0.log", "1.log", "2.log", "3.log", "4.log", "5.log"];
+        let mut files = logs.map(|log| format!("project/{log}")).to_vec();
+        files.push("project/z.txt".to_string());
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let (mut fixture, _) =
+            a_removed_project(vapor_shared::SyncMode::TwoWay, &["*.log"], &files, None);
+
+        let end = intents_to_the_end_of_the_queue(&mut fixture, 4, 200);
+
+        assert!(end.is_some(), "the removal has no end");
+        assert_eq!(stored_names_in(&fixture.cloud_root.join("project")), logs);
+    }
+
+    /// A mirror removes the folder whole, with what a rule hides in it, also
+    /// when it holds more than one list has places for.
+    #[test]
+    fn a_mirror_removes_a_folder_with_more_hidden_entries_than_a_list_holds() {
+        let mut files = [0, 1, 2, 3, 4, 5]
+            .map(|n| format!("project/node_modules/p{n}/x.log"))
+            .to_vec();
+        files.push("project/a.txt".to_string());
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let (mut fixture, _) = a_removed_project(
+            vapor_shared::SyncMode::PushOnly,
+            &["node_modules/"],
+            &files,
+            None,
+        );
+
+        let end = intents_to_the_end_of_the_queue(&mut fixture, 4, 200);
+
+        assert!(end.is_some(), "the removal has no end");
+        assert!(!fixture.cloud_root.join("project").exists());
+    }
+
+    /// A hidden folder with no file in it holds nothing to keep, so it goes
+    /// with the folder that the user removed. Beside that folder, and in one
+    /// that is on this device again, it stays.
+    #[test]
+    fn an_empty_hidden_cloud_folder_goes_only_with_the_folder_that_was_removed() {
+        for is_here_again in [false, true] {
+            let (mut fixture, _) = a_removed_project(
+                vapor_shared::SyncMode::TwoWay,
+                &["build/"],
+                &["project/a.txt"],
+                None,
+            );
+            for folder in ["project/build/deep", "beside/build"] {
+                std::fs::create_dir_all(fixture.cloud_root.join(folder)).expect("cloud folder");
+            }
+            if is_here_again {
+                std::fs::create_dir(fixture.local_root.join("project")).expect("folder");
+            }
+
+            let end = intents_to_the_end_of_the_queue(&mut fixture, 4, 200);
+
+            assert!(end.is_some(), "{is_here_again}: the removal has no end");
+            let there = |path: &str| fixture.cloud_root.join(path).exists();
+            assert!(!there("project/a.txt"), "{is_here_again}");
+            assert_eq!(there("project"), is_here_again);
+            assert_eq!(there("project/build/deep"), is_here_again);
+            assert!(there("beside/build"), "{is_here_again}");
+        }
+    }
+
+    /// The rules change while the cloud folder is listed: one hides a file
+    /// then, or goes. A list by rules that are not in force any more decides
+    /// nothing, and the folder is listed again. The hidden file stays in the
+    /// cloud, and it comes down when its rule went.
+    #[test]
+    fn a_folder_is_listed_again_when_the_rules_change_during_the_look() {
+        use crate::fs_events::SharedEventPathFilter;
+        for (before, after) in [("", "*.raw\n"), ("*.raw\n", "")] {
+            let case = format!("{before:?} to {after:?}");
+            // The file of the rules and the filter that reads it.
+            let rules = Arc::new(std::sync::Mutex::new(
+                None::<(PathBuf, Arc<SharedEventPathFilter>)>,
+            ));
+            let during_the_look = rules.clone();
+            let (mut fixture, listed) = a_removed_project(
+                vapor_shared::SyncMode::TwoWay,
+                &[],
+                &["project/a.txt", "project/sub/x.raw", "project/sub/x.txt"],
+                Some(Box::new(move |folder| {
+                    if folder.as_str() == "project/sub"
+                        && let Some((file, filter)) = during_the_look.lock().expect("rules").take()
+                    {
+                        std::fs::write(&file, after).expect("new rules");
+                        filter.request_reload();
+                        assert!(filter.rebuild_if_requested(), "the rules are read");
+                    }
+                    Ok(())
+                })),
+            );
+            let file = fixture.local_root.join(".gitignore");
+            std::fs::write(&file, before).expect("rules");
+            let filter = Arc::new(SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                Default::default(),
+            ));
+            fixture.path_filter = Some(filter.clone());
+            crate::rule_marks::mark_all(&mut fixture.state_db, &filter, timestamp_ms(0));
+            *rules.lock().expect("rules") = Some((file, filter.clone()));
+
+            assert_eq!(intents_to_the_end_of_the_queue(&mut fixture, 10, 1), None);
+
+            let project = fixture.local_root.join("project");
+            assert_eq!(
+                listed.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "{case}"
+            );
+            assert_eq!(
+                fixture.state_db.queue_depth().expect("queue"),
+                1,
+                "{case}: the list put nothing in the queue"
+            );
+            assert_eq!(
+                fixture.state_db.queued_kinds_at(&project).expect("queue"),
+                [PendingIntentKind::Delete],
+                "{case}"
+            );
+            crate::rule_marks::mark_all(&mut fixture.state_db, &filter, timestamp_ms(0));
+
+            let end = intents_to_the_end_of_the_queue(&mut fixture, 10, 200);
+
+            assert!(end.is_some(), "{case}: the removal has no end");
+            let there = |file: &str| fixture.cloud_root.join("project").join(file).exists();
+            assert!(there("sub/x.raw"), "{case}");
+            assert!(!there("sub/x.txt") && !there("a.txt"), "{case}");
+            assert_eq!(
+                project.join("sub/x.raw").exists(),
+                after.is_empty(),
+                "{case}"
+            );
+        }
+    }
+
+    /// The removal of a folder listed its files, and each one has its own
+    /// deletion in the queue. Then a rule hides one of them. It stays in the
+    /// cloud with its folder, and the removal comes to its end.
+    #[test]
+    fn a_rule_between_the_list_and_the_deletion_of_a_file_keeps_it() {
+        let (mut fixture, _) = a_removed_project(
+            vapor_shared::SyncMode::TwoWay,
+            &[],
+            &["project/a.txt", "project/sub/x.raw"],
+            None,
+        );
+        assert_eq!(
+            intents_to_the_end_of_the_queue(&mut fixture, 10, 1),
+            None,
+            "only the folder was looked at"
+        );
+        let hidden = fixture.local_root.join("project/sub/x.raw");
+        assert_eq!(
+            fixture.state_db.queued_kinds_at(&hidden).expect("queue"),
+            [PendingIntentKind::Delete]
+        );
+        let there = fixture.cloud_root.join("project");
+        assert!(there.join("a.txt").exists(), "nothing left yet");
+        hide_and_mark(&mut fixture, &["*.raw"]);
+
+        let end = intents_to_the_end_of_the_queue(&mut fixture, 10, 200);
+
+        assert!(end.is_some(), "the removal has no end");
+        assert!(there.join("sub/x.raw").is_file(), "a rule hides it now");
+        assert!(!there.join("a.txt").exists());
+    }
+
+    /// A folder under the removed one cannot be listed. That says nothing
+    /// about what is in it: the removal fails, removes nothing, and is tried
+    /// again.
+    #[test]
+    fn a_folder_that_cannot_be_listed_whole_is_not_removed() {
+        for unreadable in ["project/build", "project/sub"] {
+            let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let still = fails.clone();
+            let files = ["project/a.txt", "project/build/x.o", "project/sub/b.txt"];
+            let (mut fixture, _) = a_removed_project(
+                vapor_shared::SyncMode::TwoWay,
+                &["build/"],
+                &files,
+                Some(Box::new(move |folder| {
+                    let fails = still.load(std::sync::atomic::Ordering::SeqCst);
+                    if fails && folder.as_str() == unreadable {
+                        return Err(ProviderError::transient("a page of the list failed"));
+                    }
+                    Ok(())
+                })),
+            );
+
+            assert_eq!(intents_to_the_end_of_the_queue(&mut fixture, 10, 1), None);
+
+            let project = fixture.local_root.join("project");
+            assert_eq!(fixture.state_db.queue_depth().expect("queue"), 1);
+            assert_eq!(
+                fixture.state_db.queued_kinds_at(&project).expect("queue"),
+                [PendingIntentKind::Delete],
+                "{unreadable}"
+            );
+            for file in files {
+                let stays = fixture.cloud_root.join(file).is_file();
+                assert!(stays, "{unreadable}: {file}");
+            }
+
+            fails.store(false, std::sync::atomic::Ordering::SeqCst);
+            fixture.now += Duration::from_secs(3_600);
+            let end = intents_to_the_end_of_the_queue(&mut fixture, 10, 200);
+            assert!(end.is_some(), "{unreadable}: the removal has no end");
+            let there = |file: &str| fixture.cloud_root.join(file).exists();
+            assert_eq!(files.map(there), [false, true, false], "{unreadable}");
+        }
     }
 
     /// The folder is on this device again when its deletion runs. In a mirror
@@ -32871,18 +33294,18 @@ mod tests {
     }
 
     /// The same, and the removal of the old name that the watcher reports
-    /// runs to its end. The folder has a name that syncs now, so the old one
-    /// left this device: each file that the index vouches for leaves the
-    /// cloud, and one with no row stays.
+    /// runs to its end. What a rule hides is no evidence for a removal, so the
+    /// cloud keeps the folder with each file in it. The files go up under the
+    /// new name, and where the cloud folds the two names, the user is asked.
     #[test]
-    fn a_folder_given_capitals_from_hidden_ones_leaves_the_cloud_by_its_rows() {
+    fn a_folder_given_capitals_from_hidden_ones_stays_in_the_cloud() {
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         if !crate::name_collision::folds_case_at(&fixture.local_root) {
             // Two spellings are two folders on this volume.
             return;
         }
         held.release();
-        hide(&mut fixture, &["[!a-z]hotos/"]);
+        hide_and_mark(&mut fixture, &["[!a-z]hotos/"]);
         let cloud = fixture.cloud_root.join("Photos");
         std::fs::write(cloud.join("new.txt"), b"new in the cloud").expect("cloud file");
         let old = fixture.local_root.join("Photos");
@@ -32895,20 +33318,33 @@ mod tests {
         run_the_queue_to_its_end(&mut fixture);
 
         assert!(held.moves().is_empty(), "no move from the hidden name");
-        assert_eq!(stored_names_in(&cloud), vec!["new.txt"]);
+        assert_eq!(
+            stored_names_in(&cloud),
+            vec!["f00.txt", "f01.txt", "new.txt"]
+        );
+        let new = fixture.local_root.join("photos");
+        let upload = fixture.enqueue_and_lease(&new.join("f00.txt"), PendingIntentKind::Upload);
+        fixture
+            .executor
+            .try_start(&mut fixture.app, upload, timestamp_ms(0));
+        let report = fixture.run_on_worker_threads();
+        assert_eq!(report.names_taken, [(new, "Photos".to_string())]);
     }
 
     /// This device removed a synced folder and made a file of its name in
     /// other capitals, and a rule for folders came before the removal ran.
-    /// The file is another entry, so the folder leaves the cloud.
+    /// Where the volume folds case, the rule hides the folder too, so the
+    /// cloud keeps it. Where it does not, the folder has another name than the
+    /// hidden one, and it leaves the cloud.
     #[test]
-    fn a_file_in_the_place_of_a_folder_does_not_keep_the_folder_in_the_cloud() {
+    fn a_rule_for_folders_keeps_the_cloud_folder_whose_place_a_file_took() {
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         held.release();
+        let folds = crate::name_collision::folds_case_at(&fixture.local_root);
         let old = fixture.local_root.join("Photos");
         std::fs::remove_dir_all(&old).expect("local removal");
         std::fs::write(fixture.local_root.join("photos"), b"a file now").expect("file");
-        hide(&mut fixture, &["photos/"]);
+        hide_and_mark(&mut fixture, &["photos/"]);
         fixture
             .state_db
             .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
@@ -32916,8 +33352,9 @@ mod tests {
 
         run_the_queue_to_its_end(&mut fixture);
 
-        assert!(!fixture.cloud_root.join("Photos/f00.txt").exists());
-        assert!(!fixture.cloud_root.join("Photos/f01.txt").exists());
+        for file in ["Photos/f00.txt", "Photos/f01.txt"] {
+            assert_eq!(fixture.cloud_root.join(file).exists(), folds, "{file}");
+        }
     }
 
     /// This device holds a file under other capitals of a cloud folder,

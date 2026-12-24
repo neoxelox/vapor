@@ -10084,6 +10084,8 @@ impl DaemonRuntime {
                                 Some(crate::provider_jobs::list_subtree(
                                     provider.as_ref(),
                                     &remote,
+                                    &crate::provider_jobs::SubtreeLook::All,
+                                    &|| true,
                                 )?)
                             }
                             _ => None,
