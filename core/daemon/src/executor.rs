@@ -999,10 +999,11 @@ enum PlanOutcome {
         delay: Duration,
         reason: &'static str,
     },
-    /// The local removal that a cloud deletion asked for needs a copy:
-    /// the volume of the item has no trash folder, so the item goes to
-    /// the trash of the runtime directory on another volume. A copy
-    /// reads the file, so a worker makes it. `cloud_folder_waits` says
+    /// The local removal that a cloud deletion asked for reads a file, so
+    /// a worker makes it. The volume of the item has no trash folder, and
+    /// the item goes to the trash of the runtime directory on another
+    /// volume by a copy. Or the first bytes of a file have to say whether
+    /// macOS wrote it. `cloud_folder_waits` says
     /// that the cloud holds a folder under the name: its files come
     /// down when the name is free here.
     DiscardOnWorker {
@@ -1601,7 +1602,8 @@ impl StagedExecutor {
                     && execution.intent.path.starts_with(&folder)
             }) {
                 self.folders_made_for_nothing.insert(folder);
-            } else if not_behind_a_link(env.local_root, &folder) && fs::remove_dir(&folder).is_ok()
+            } else if not_behind_a_link(env.local_root, &folder)
+                && fs_ops::remove_empty_folder(&folder).is_ok()
             {
                 env.local_echoes.record_delete(path_key(&folder), now);
             }
@@ -3237,6 +3239,18 @@ impl StagedExecutor {
                     report.retried += 1;
                     Ok(None)
                 }
+                // The folder rests with the file: a scan goes into it and
+                // finds nothing to send.
+                ProviderJobOutcome::LocalWork(Err(LocalWorkError::HoldsAFileOfTheUser(
+                    message,
+                ))) => {
+                    crate::logging::info(
+                        "A folder that the cloud removed stays on this device",
+                        &[("reason", message)],
+                    );
+                    self.complete(state_db, &intent, report)?;
+                    Ok(None)
+                }
                 ProviderJobOutcome::LocalWork(Err(LocalWorkError::MovedInPart)) => {
                     state_db.requeue_leased(intent.id, now, None)?;
                     report.retried += 1;
@@ -4839,6 +4853,7 @@ impl StagedExecutor {
         let removed = os_files.clone();
         // The worker can get to it later, and a copy takes its time: it
         // asks for the rules before each step that moves or removes.
+        let hides = env.path_filter.cloned();
         let rules_are_unknown = {
             let (filter, path, kind) = (env.path_filter.cloned(), path.clone(), intent.kind);
             move || {
@@ -4859,6 +4874,7 @@ impl StagedExecutor {
                     adopted.as_ref(),
                     local_root.as_deref(),
                     &removed,
+                    hides.as_deref(),
                     &rules_are_unknown,
                 ),
                 None => discard_on_worker(
@@ -10225,26 +10241,77 @@ fn is_empty_folder(path: &Path) -> bool {
 }
 
 /// Whether `path` is a file with one of the names that an OS writes
-/// into a folder by itself (`.DS_Store` and the like).
-fn is_os_folder_file(path: &Path, metadata: &fs::Metadata) -> bool {
+/// into a folder by itself (`.DS_Store` and the like), or the AppleDouble
+/// file of another one. The second counts only while a rule hides it: a
+/// user who took that rule out can own files with such names. This looks
+/// at names only. A worker reads an AppleDouble file before it removes it
+/// ([`macos_wrote`]).
+fn is_os_folder_file(
+    path: &Path,
+    metadata: &fs::Metadata,
+    filter: Option<&crate::fs_events::SharedEventPathFilter>,
+) -> bool {
     metadata.is_file()
-        && path
+        && (path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(constants::filtering::is_os_folder_file)
+            || (has_an_apple_double_name(path)
+                && filter.is_some_and(|filter| filter.should_ignore_kind(path, false))))
 }
 
-/// Whether the folder at `path` holds nothing that a user put there:
-/// it is empty, or every entry in it is a file that an OS writes into
-/// a folder by itself. A folder with any other entry (an ignored
+/// Whether an AppleDouble file at `path` is one that macOS wrote: it
+/// starts as each of them does. One that this process may not read is one
+/// of the user, because nobody knows better. Any other error says nothing
+/// about the file. Reads the file, so it runs on a worker.
+fn macos_wrote(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let mut start = [0; constants::filtering::APPLE_DOUBLE_MAGIC.len()];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut start));
+    is_apple_double_content(read.map(|()| start))
+}
+
+/// The judgement of [`macos_wrote`] about the first bytes of a file.
+fn is_apple_double_content(
+    start: std::io::Result<[u8; constants::filtering::APPLE_DOUBLE_MAGIC.len()]>,
+) -> std::io::Result<bool> {
+    match start {
+        Ok(start) => Ok(start == constants::filtering::APPLE_DOUBLE_MAGIC),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn has_an_apple_double_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(constants::filtering::is_apple_double)
+}
+
+/// Whether the folder at `path` holds nothing that a user put there, by
+/// the names in it: it is empty, or every entry in it is a file that an
+/// OS writes into a folder by itself. A folder with any other entry (an ignored
 /// build tree, a file that is not synced yet, a link) holds something.
-pub(crate) fn holds_nothing_of_the_user(path: &Path) -> bool {
+pub(crate) fn holds_nothing_of_the_user(
+    path: &Path,
+    filter: Option<&crate::fs_events::SharedEventPathFilter>,
+) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
         && fs::read_dir(path).is_ok_and(|entries| {
             entries.into_iter().all(|entry| {
                 entry.is_ok_and(|entry| {
                     fs::symlink_metadata(entry.path())
-                        .is_ok_and(|metadata| is_os_folder_file(&entry.path(), &metadata))
+                        .is_ok_and(|metadata| is_os_folder_file(&entry.path(), &metadata, filter))
                 })
             })
         })
@@ -10291,7 +10358,8 @@ fn ask_about_emptied_folder(
     gone: &Path,
     now: SystemTime,
 ) {
-    ask_about_folder_that_lost(state_db, env.local_root, env.sync_mode, gone, now);
+    let filter = env.path_filter.map(Arc::as_ref);
+    ask_about_folder_that_lost(state_db, env.local_root, env.sync_mode, filter, gone, now);
 }
 
 /// [`ask_about_emptied_folder`] for a caller with no execution
@@ -10301,6 +10369,7 @@ pub(crate) fn ask_about_folder_that_lost(
     state_db: &mut DurableStateDb,
     local_root: Option<&Path>,
     sync_mode: vapor_shared::SyncMode,
+    filter: Option<&crate::fs_events::SharedEventPathFilter>,
     gone: &Path,
     now: SystemTime,
 ) {
@@ -10310,7 +10379,7 @@ pub(crate) fn ask_about_folder_that_lost(
     let (Some(folder), Some(root)) = (gone.parent(), local_root) else {
         return;
     };
-    if folder == root || !folder.starts_with(root) || !holds_nothing_of_the_user(folder) {
+    if folder == root || !folder.starts_with(root) || !holds_nothing_of_the_user(folder, filter) {
         return;
     }
     if let Err(error) = state_db.enqueue_intents_coalesced(
@@ -12057,14 +12126,16 @@ fn discard_outcome(
 
 /// What a worker does for a folder of `two-way` that the cloud removed
 /// and in which the planner found only files that an OS writes into a
-/// folder by itself, whose discard needs a copy. Each such file goes
+/// folder by itself, when their discard needs a copy or one of them has
+/// to be read. Each such file goes
 /// to the trash on its own, as on one volume, and each folder goes
 /// once it is empty, the deepest first. The folder itself goes to no
 /// entry of the trash.
 ///
 /// A folder that holds anything else now (a file of the user, a link,
 /// a folder of another volume) stops the walk: nothing more moves in
-/// it, and the removal is planned again. So the worker removes only a
+/// it, and the removal is planned again. An AppleDouble file that macOS
+/// did not write keeps its folder too, and that is the end. So the worker removes only a
 /// file with the name of an OS file that it copied, and only a folder
 /// that is empty. `root` and `rules_are_unknown` are asked as
 /// [`discard_on_worker`] asks them. Each removal goes into `removed` when
@@ -12078,6 +12149,7 @@ fn discard_os_files_on_worker(
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
     local_root: Option<&Path>,
     removed: &RemovedByWorker,
+    filter: Option<&crate::fs_events::SharedEventPathFilter>,
     rules_are_unknown: &dyn Fn() -> bool,
 ) -> Result<(), LocalWorkError> {
     let may_go_on = || {
@@ -12107,6 +12179,7 @@ fn discard_os_files_on_worker(
         may_go_on: &may_go_on,
         local_root,
         removed,
+        filter,
     };
     walk.discard(path).map_err(|error| match error {
         LocalWorkError::NotTheAdoptedRoot => why_a_worker_stopped(rules_are_unknown),
@@ -12125,6 +12198,7 @@ struct OsFileWalk<'a> {
     may_go_on: &'a dyn Fn() -> bool,
     local_root: Option<&'a Path>,
     removed: &'a RemovedByWorker,
+    filter: Option<&'a crate::fs_events::SharedEventPathFilter>,
 }
 
 impl OsFileWalk<'_> {
@@ -12170,6 +12244,8 @@ impl OsFileWalk<'_> {
         };
         let mut folders = Vec::new();
         let mut os_files = Vec::new();
+        // A file of the user under the name of an AppleDouble file.
+        let mut of_the_user = None;
         for entry in entries {
             let child = entry
                 .map_err(|error| {
@@ -12180,7 +12256,16 @@ impl OsFileWalk<'_> {
             // file and no folder, so it stays, and the folder with it.
             match fs::symlink_metadata(&child) {
                 Ok(metadata) if metadata.is_dir() => folders.push(child),
-                Ok(metadata) if is_os_folder_file(&child, &metadata) => os_files.push(child),
+                Ok(metadata) if is_os_folder_file(&child, &metadata, self.filter) => {
+                    match written_by_an_os(&child) {
+                        Err(LocalWorkError::HoldsAFileOfTheUser(what)) => of_the_user = Some(what),
+                        judged => {
+                            if judged? {
+                                os_files.push(child);
+                            }
+                        }
+                    }
+                }
                 Ok(_) => return Err(holds_more_than_os_files(folder, &child)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -12192,26 +12277,52 @@ impl OsFileWalk<'_> {
             }
         }
         for child in folders {
-            self.discard(&child)?;
+            match self.discard(&child) {
+                Err(LocalWorkError::HoldsAFileOfTheUser(what)) => of_the_user = Some(what),
+                done => done?,
+            }
+        }
+        // The files of an OS go only when nothing else stays with them.
+        if let Some(what) = of_the_user {
+            return Err(LocalWorkError::HoldsAFileOfTheUser(what));
         }
         for file in os_files {
+            // The files of the folders below went first, and a discard looks
+            // at more than this file: another one can have the name now. So
+            // the last question before the file goes is what is in it.
+            let judged = std::cell::RefCell::new(Ok(true));
+            let may_go = || {
+                (self.may_go_on)() && {
+                    let now = written_by_an_os(&file);
+                    let goes = matches!(now, Ok(true));
+                    *judged.borrow_mut() = now;
+                    goes
+                }
+            };
             let (done, failed) = match self.trash {
                 Some(trash) => (
                     trash
-                        .discard(&file, self.reason, self.at, self.may_go_on)
+                        .discard(&file, self.reason, self.at, &may_go)
                         .map(|_| ()),
                     "cannot move to the trash",
                 ),
-                None => (
+                None => {
                     if (self.may_go_on)() {
                         a_link_took_a_folder_above(self.local_root, &file)?;
-                        fs_ops::remove_on_one_volume(&file)
-                    } else {
-                        Err(crate::root_identity::not_the_adopted_root())
-                    },
-                    "cannot remove",
-                ),
+                    }
+                    (
+                        if may_go() {
+                            fs_ops::remove_on_one_volume(&file)
+                        } else {
+                            Err(crate::root_identity::not_the_adopted_root())
+                        },
+                        "cannot remove",
+                    )
+                }
             };
+            if !judged.into_inner()? {
+                continue;
+            }
             discard_outcome(done, failed, &file)?;
             self.removed.add(&file);
         }
@@ -12220,7 +12331,7 @@ impl OsFileWalk<'_> {
         }
         // The copies above took time.
         a_link_took_a_folder_above(self.local_root, folder)?;
-        match fs::remove_dir(folder) {
+        match fs_ops::remove_empty_folder(folder) {
             Ok(()) => {
                 self.removed.add(folder);
                 Ok(())
@@ -12235,6 +12346,28 @@ impl OsFileWalk<'_> {
                 folder.display()
             ))),
         }
+    }
+}
+
+/// Whether the file at `path`, which has the name of one that an OS writes
+/// into a folder, is still there. For the name of an AppleDouble file its
+/// content decides too: one that macOS did not write is a file of the user,
+/// and ends the removal.
+fn written_by_an_os(path: &Path) -> Result<bool, LocalWorkError> {
+    if !has_an_apple_double_name(path) {
+        return Ok(true);
+    }
+    match macos_wrote(path) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(LocalWorkError::HoldsAFileOfTheUser(format!(
+            "nothing shows that macOS wrote {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(LocalWorkError::Failed(format!(
+            "cannot read {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -12470,7 +12603,7 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
 /// Returns `AppliedLocally` when the whole subtree (including the root
 /// directory) was removed, a `Noop` describing the preservation when
 /// at least one entry was kept, or `DiscardOnWorker` when only files
-/// that an OS wrote are left and their way to the trash is a copy.
+/// that an OS wrote are left and a worker has to take them.
 fn guarded_remove_dir(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
@@ -12479,7 +12612,7 @@ fn guarded_remove_dir(
     now: SystemTime,
 ) -> PlanOutcome {
     match remove_dir_preserving_unsynced(env, state_db, dir, local_hashes, now) {
-        Ok(Left::Nothing) => match fs::remove_dir(dir) {
+        Ok(Left::Nothing) => match fs_ops::remove_empty_folder(dir) {
             Ok(()) => {
                 let _ = env.tags.remove(dir);
                 env.local_echoes.record_delete(path_key(dir), now);
@@ -12488,8 +12621,8 @@ fn guarded_remove_dir(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 PlanOutcome::Noop("local directory already gone")
             }
-            // Something reappeared under the directory between the walk and
-            // this rmdir: leave it, the next reconcile converges.
+            // Something reappeared under the directory since the walk: leave
+            // it, the next reconcile converges.
             Err(_) => PlanOutcome::Noop(
                 "preserved local content that reappeared under a deleted directory",
             ),
@@ -12497,7 +12630,7 @@ fn guarded_remove_dir(
         Ok(Left::Kept) => {
             PlanOutcome::Noop("preserved unsynced local content under a remotely-deleted directory")
         }
-        Ok(Left::OsFilesThatNeedACopy) => PlanOutcome::DiscardOnWorker {
+        Ok(Left::OsFilesForAWorker) => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: false,
             what: DiscardOf::OsFilesOfAFolder,
         },
@@ -12516,9 +12649,9 @@ enum Left {
     /// Something that stays: content of the user, a link, a disk.
     Kept,
     /// Only files that an OS wrote into a folder by itself, in it or in
-    /// folders under it that hold nothing else, and the way of those
-    /// files to the trash is a copy, which a worker makes.
-    OsFilesThatNeedACopy,
+    /// folders under it that hold nothing else, and a worker takes them:
+    /// their way to the trash is a copy, or one of them has to be read.
+    OsFilesForAWorker,
 }
 
 /// Depth-first guarded delete. Returns what is left inside the
@@ -12536,8 +12669,8 @@ fn remove_dir_preserving_unsynced(
     let entries = fs::read_dir(dir)
         .map_err(|error| format!("cannot read directory for remote-delete apply: {error}"))?;
     let mut kept = false;
-    // The folders in this one that hold only files of an OS, whose way
-    // to the trash is a copy.
+    // The folders in this one that hold only files of an OS, which a
+    // worker has to take.
     let mut left_by_the_os = Vec::new();
     // The files that an OS wrote into this folder by itself. They are
     // not synced, so no index row vouches for them, and they are no
@@ -12562,13 +12695,15 @@ fn remove_dir_preserving_unsynced(
             kept = true;
             continue;
         }
-        if is_os_folder_file(&child, &metadata) && matches!(state_db.sync_index(&child), Ok(None)) {
+        if is_os_folder_file(&child, &metadata, env.path_filter.map(Arc::as_ref))
+            && matches!(state_db.sync_index(&child), Ok(None))
+        {
             os_files.push(child);
             continue;
         }
         if metadata.is_dir() {
             match remove_dir_preserving_unsynced(env, state_db, &child, local_hashes, now)? {
-                Left::Nothing => match fs::remove_dir(&child) {
+                Left::Nothing => match fs_ops::remove_empty_folder(&child) {
                     Ok(()) => {
                         let _ = env.tags.remove(&child);
                         env.local_echoes.record_delete(path_key(&child), now);
@@ -12578,7 +12713,7 @@ fn remove_dir_preserving_unsynced(
                     Err(_) => kept = true,
                 },
                 Left::Kept => kept = true,
-                Left::OsFilesThatNeedACopy => left_by_the_os.push(child),
+                Left::OsFilesForAWorker => left_by_the_os.push(child),
             }
         } else if metadata.is_file() {
             if env
@@ -12637,8 +12772,13 @@ fn remove_dir_preserving_unsynced(
             kept = true;
         }
     }
-    let mut need_a_copy = !left_by_the_os.is_empty();
-    if !kept {
+    // Only a worker reads whether macOS wrote an AppleDouble file, so it
+    // takes the files of this folder.
+    let has_to_be_read = os_files.iter().any(|file| has_an_apple_double_name(file));
+    let mut need_a_worker = !left_by_the_os.is_empty() || has_to_be_read;
+    // With a folder below that a worker has to take, the files of this one
+    // go with it: something can stay there, and then they stay too.
+    if !kept && !need_a_worker {
         for os_file in os_files {
             match discard_local(env, &os_file, now) {
                 Ok(()) => env.local_echoes.record_delete(path_key(&os_file), now),
@@ -12647,7 +12787,7 @@ fn remove_dir_preserving_unsynced(
                 // other files of an OS here go the same way, so none is
                 // tried here: a worker takes them all.
                 Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                    need_a_copy = true;
+                    need_a_worker = true;
                     break;
                 }
                 Err(_) => kept = true,
@@ -12663,15 +12803,15 @@ fn remove_dir_preserving_unsynced(
         }
         return Ok(Left::Kept);
     }
-    Ok(if need_a_copy {
-        Left::OsFilesThatNeedACopy
+    Ok(if need_a_worker {
+        Left::OsFilesForAWorker
     } else {
         Left::Nothing
     })
 }
 
 /// Queues a removal of its own for `path`, which the cloud removed and
-/// whose way to the trash is a copy: its plan hands it to a worker.
+/// which a worker has to take: its plan hands it to one.
 fn queue_removal_on_a_worker(
     state_db: &mut DurableStateDb,
     path: &Path,
@@ -12815,8 +12955,8 @@ fn apply_downloaded_payload(
     if is_empty_folder(&plan.local_path) {
         // The cloud put a file where a folder was, and the folder's
         // files are gone already. An empty folder holds nothing to
-        // lose; `remove_dir` refuses one that holds anything.
-        let _ = fs::remove_dir(&plan.local_path);
+        // lose, and one that holds anything stays.
+        let _ = fs_ops::remove_empty_folder(&plan.local_path);
     }
     fs::rename(staging, &plan.local_path)?;
     // Tag after the rename: the side-file fallback must name the final
@@ -18141,6 +18281,7 @@ mod tests {
                 may_go_on: &|| root_is_there,
                 local_root: path.starts_with(&root).then_some(root.as_path()),
                 removed: &removed,
+                filter: None,
             };
             assert_eq!(walk.discard(path), answer);
             assert_eq!(folder.exists(), answer.is_err());
@@ -19392,6 +19533,236 @@ mod tests {
         }
     }
 
+    /// A user who takes the rule for AppleDouble files out can own files
+    /// with such names. Then they are content of the folder.
+    #[test]
+    fn an_apple_double_file_is_one_of_the_os_only_while_a_rule_hides_it() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        let folder = root.join("Docs");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join(".DS_Store"), b"a view").expect("a file of the OS");
+        let filter_with = |pre_user_rules: Vec<String>| {
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &root,
+                crate::path_filter::EventPathFilterOptions {
+                    pre_user_rules,
+                    ..Default::default()
+                },
+            )
+        };
+        let defaults = filter_with(vapor_shared::config::default_pre_ignore_rules());
+        let without_the_rule = filter_with(vec![".DS_Store".to_string()]);
+        for filter in [None, Some(&defaults), Some(&without_the_rule)] {
+            assert!(holds_nothing_of_the_user(&folder, filter));
+        }
+
+        std::fs::write(folder.join("._plan.txt"), b"attributes").expect("next to a file");
+        assert!(holds_nothing_of_the_user(&folder, Some(&defaults)));
+        assert!(!holds_nothing_of_the_user(&folder, Some(&without_the_rule)));
+        assert!(!holds_nothing_of_the_user(&folder, None));
+    }
+
+    /// What macOS writes first into each AppleDouble file.
+    const OF_MACOS: &[u8] = b"\x00\x05\x16\x07 attributes";
+
+    /// `Inbox` with a folder `views` in it, and a file of the OS in each.
+    fn an_inbox_with_files_of_the_os(fixture: &mut Fixture, trash_is_on: bool) -> PathBuf {
+        keep_vapor_files_out(fixture);
+        fixture.trash = trash_is_on.then(|| {
+            let mut trash = a_trash_on_another_volume(fixture);
+            trash.rename_crosses_devices = false;
+            Arc::new(trash)
+        });
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(inbox.join("views")).expect("local folders");
+        for folder in [&inbox, &inbox.join("views")] {
+            std::fs::write(folder.join(".DS_Store"), b"a view").expect("file of the OS");
+        }
+        inbox
+    }
+
+    /// By its name a file is one of macOS, and its first bytes decide.
+    /// One of the user stays, with its folder and each folder above it, and
+    /// the files of the OS in those. The removal is over.
+    #[test]
+    fn a_worker_removes_an_apple_double_file_only_when_macos_wrote_it() {
+        for trash_is_on in [true, false] {
+            for macos_wrote_it in [true, false] {
+                for place in ["", "views"] {
+                    let what = format!("trash {trash_is_on}, macOS {macos_wrote_it}, {place:?}");
+                    let mut fixture = Fixture::new();
+                    let inbox = an_inbox_with_files_of_the_os(&mut fixture, trash_is_on);
+                    let content: &[u8] = match macos_wrote_it {
+                        true => OF_MACOS,
+                        false => b"notes of the user",
+                    };
+                    let folder = inbox.join(place);
+                    std::fs::write(folder.join("._plan.txt"), content).expect("next to a file");
+
+                    let removal =
+                        fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+                    start(&mut fixture, removal);
+                    let report = fixture.run_to_quiescence(16);
+
+                    assert_eq!(
+                        (report.completed, report.failed, report.retried),
+                        (1, 0, 0),
+                        "{what}"
+                    );
+                    assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0, "{what}");
+                    if macos_wrote_it {
+                        assert!(!inbox.exists(), "{what}");
+                    } else {
+                        assert_eq!(names_in(&folder), [".DS_Store", "._plan.txt"], "{what}");
+                        assert!(inbox.join(".DS_Store").exists(), "{what}");
+                        assert_eq!(
+                            std::fs::read(folder.join("._plan.txt")).expect("stays"),
+                            content,
+                            "{what}"
+                        );
+                    }
+                    if trash_is_on {
+                        let trashed = names_in_the_trash(&fixture);
+                        assert_eq!(
+                            trashed.contains(&"._plan.txt".to_string()),
+                            macos_wrote_it,
+                            "{what}: {trashed:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// While the files of the OS go to the trash, the user saves a file with
+    /// the name of an AppleDouble file: a new one, or in the place of one
+    /// that macOS wrote and that the worker read before, also at the last
+    /// step before that one goes. It stays, although macOS removes a folder
+    /// that holds only such files.
+    #[test]
+    fn a_file_of_the_user_that_comes_during_the_removal_of_the_files_of_the_os_stays() {
+        for (name, at_the_last_step, trash_is_on) in [
+            ("._late.txt", false, true),
+            ("._plan.txt", false, true),
+            ("._plan.txt", true, true),
+            ("._plan.txt", true, false),
+        ] {
+            let what = format!("{name}, last step {at_the_last_step}, trash {trash_is_on}");
+            let mut fixture = Fixture::new();
+            let inbox = an_inbox_with_files_of_the_os(&mut fixture, true);
+            std::fs::write(inbox.join("._plan.txt"), OF_MACOS).expect("next to a file");
+            if at_the_last_step {
+                // The first file to go is the one that the user replaces.
+                std::fs::remove_dir_all(inbox.join("views")).expect("no other folder");
+                std::fs::remove_file(inbox.join(".DS_Store")).expect("no other file");
+            }
+            let saved = inbox.join(name);
+            let mut trash = crate::trash::LocalTrash::new(
+                "default",
+                fixture.local_root.with_file_name("trash"),
+                crate::trash::TrashSettings {
+                    enabled: trash_is_on,
+                    ..Default::default()
+                },
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            );
+            // Without the last step, the file in `views` goes first.
+            trash.before_move = Some(Arc::new({
+                let saved = saved.clone();
+                let done = std::sync::atomic::AtomicBool::new(false);
+                move || {
+                    if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        std::fs::write(&saved, b"mine").expect("the user saves a file");
+                    }
+                }
+            }));
+            fixture.trash = Some(Arc::new(trash));
+            fixture
+                .state_db
+                .enqueue_intent(
+                    &inbox,
+                    PendingIntentKind::ApplyRemoteDelete,
+                    timestamp_ms(0),
+                )
+                .expect("the cloud removed the folder");
+
+            run_the_queue_to_its_end(&mut fixture);
+
+            assert_eq!(std::fs::read(&saved).expect("stays"), b"mine", "{what}");
+            assert!(
+                !names_in_the_trash(&fixture).contains(&name.to_string()),
+                "{what}"
+            );
+        }
+    }
+
+    /// A file that this process may not read is one of the user. An error
+    /// that says nothing about the file is no answer: the removal is tried
+    /// again.
+    #[test]
+    fn only_the_first_bytes_show_that_macos_wrote_a_file() {
+        let error = |kind| Err(std::io::Error::from(kind));
+        for (read, answer) in [
+            (Ok([0x00, 0x05, 0x16, 0x07]), Some(true)),
+            (Ok(*b"mine"), Some(false)),
+            (error(std::io::ErrorKind::UnexpectedEof), Some(false)),
+            (error(std::io::ErrorKind::PermissionDenied), Some(false)),
+            (error(std::io::ErrorKind::TimedOut), None),
+            (error(std::io::ErrorKind::NotFound), None),
+        ] {
+            let what = format!("{read:?}");
+            assert_eq!(is_apple_double_content(read).ok(), answer, "{what}");
+        }
+
+        let folder = tempfile::TempDir::new().expect("temp");
+        let gone = written_by_an_os(&folder.path().join("._gone.txt"));
+        assert!(matches!(gone, Ok(false)), "{gone:?}");
+        let file = folder.path().join("a.txt");
+        std::fs::write(&file, b"a file").expect("file");
+        #[cfg(unix)]
+        {
+            let unknown = written_by_an_os(&file.join("._under_a_file.txt"));
+            assert!(
+                matches!(unknown, Err(LocalWorkError::Failed(_))),
+                "{unknown:?}"
+            );
+        }
+    }
+
+    /// A `._` file that macOS wrote stays too when it is content of the
+    /// folder: no rule hides it, because the user took the default one out,
+    /// or it synced before the rule came.
+    #[test]
+    fn an_apple_double_file_that_no_rule_hides_or_that_synced_stays() {
+        for synced in [false, true] {
+            let mut fixture = Fixture::new();
+            let inbox = an_inbox_with_files_of_the_os(&mut fixture, true);
+            let file = inbox.join("._plan.txt");
+            std::fs::write(&file, OF_MACOS).expect("next to a file");
+            if synced {
+                seed_synced_index(&mut fixture, &file, OF_MACOS);
+            } else {
+                fixture.path_filter = Some(Arc::new(
+                    crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                        &fixture.local_root,
+                        crate::path_filter::EventPathFilterOptions {
+                            pre_user_rules: vec![".DS_Store".to_string()],
+                            ..Default::default()
+                        },
+                    ),
+                ));
+            }
+
+            let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+
+            assert_eq!(report.failed, 0, "synced: {synced}");
+            assert_eq!(std::fs::read(&file).expect("stays"), OF_MACOS, "{synced}");
+        }
+    }
+
     /// A removal waits for a worker, and a folder above its path becomes
     /// a link in that time. With the trash off, and in a root with no
     /// identity, the worker still removes nothing where the link leads.
@@ -19424,6 +19795,7 @@ mod tests {
             None,
             Some(&root),
             &removed,
+            None,
             &|| false,
         );
         assert!(
@@ -19463,6 +19835,7 @@ mod tests {
                 may_go_on: &root_is_there,
                 local_root: Some(&root),
                 removed: &removed,
+                filter: None,
             };
 
             let done = walk.discard(&views);

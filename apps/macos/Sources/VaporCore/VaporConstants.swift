@@ -61,6 +61,9 @@ public enum VaporConstants {
       "Thumbs.db",
       "desktop.ini",
       ".directory",
+      // What macOS writes next to a file on a volume that keeps no
+      // extended attributes
+      "._*",
       // What an OS keeps at the root of a volume, for a sync root that
       // is a whole external drive
       ".fseventsd/",

@@ -858,13 +858,6 @@ is not counted as open work (`README.md`).
       hash it in the streaming hash stage of uploads, which reads any
       size. Found by the fix that compares a file before such a
       download, 2026-12-14.
-- [ ] P-91 Ignore the AppleDouble files that macOS writes on FAT and
-      exFAT. Such a volume keeps no extended attributes, so macOS puts
-      those of a file into a `._<name>` file next to it. Vapor syncs
-      these files today like any other file, and the cloud gets one
-      for each such file of a card. The idea: a default ignore rule for
-      them, which the owner decides. Found by the e2e scenarios of the
-      cards, 2026-12-14.
 - [ ] P-93 Let the settings store of `core/lifecycle` put back an
       absent `autoLaunch` key. To turn start at login off, `vapor`
       first writes the value that it read, to test that `vapor.json`

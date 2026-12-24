@@ -915,6 +915,7 @@ mod tests {
         assert!(has("node_modules/"));
         assert!(has("target/"));
         assert!(has("__pycache__/"));
+        assert!(has("._*"), "the files of macOS for extended attributes");
         assert!(
             !rules.iter().any(|rule| rule.contains(".git/")),
             "repositories sync whole by default (owner decision)"

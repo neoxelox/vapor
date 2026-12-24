@@ -56,7 +56,7 @@ What was true when the design started.
 
 | # | Decision |
 |---|---|
-| D4 | `.directory`, the file that KDE writes into a folder for its view settings, joins the built-in ignore rules next to `.DS_Store`, `Thumbs.db`, and `desktop.ini`, and behaves as they do. The list of D3 has these four names (owner, 2026-11-25). D4 replaces the list of D3. |
+| D4 | `.directory`, the file that KDE writes into a folder for its view settings, joins the built-in ignore rules next to `.DS_Store`, `Thumbs.db`, and `desktop.ini`, and behaves as they do. The list of D3 has these four names (owner, 2026-11-25). D4 replaces the list of D3. D73 of `2026-11-29-core-cli-round-four.md` adds the `._*` files that macOS wrote (coordinator, 2026-12-24). |
 
 ### Round 3, 2026-11-25
 

@@ -499,6 +499,7 @@ impl DeviceRenames<'_> {
                 self.state_db,
                 Some(self.local_root),
                 self.sync_mode,
+                self.path_filter,
                 here,
                 self.now,
             );

@@ -917,6 +917,26 @@ fn folder_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Any name keeps a folder, also one that macOS takes for its own.
+    #[test]
+    fn only_an_empty_folder_is_removed_as_one() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let folder = dir.path().join("Docs");
+        for name in ["._notes.txt", ".DS_Store", "a.txt"] {
+            std::fs::create_dir(&folder).expect("folder");
+            std::fs::write(folder.join(name), b"mine").expect("file");
+            let error = remove_empty_folder(&folder).expect_err("the folder holds a file");
+            assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{name}");
+            let kept = std::fs::read(folder.join(name)).expect("the file stays");
+            assert_eq!(kept, b"mine", "{name}");
+            std::fs::remove_file(folder.join(name)).expect("clean up");
+            remove_empty_folder(&folder).expect("nothing is in it");
+            assert!(!folder.exists(), "{name}");
+        }
+        let error = remove_empty_folder(&folder).expect_err("no folder is there");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_entry_may_be_made_only_in_a_folder_that_lets_this_process_write() {
@@ -1657,6 +1677,25 @@ pub fn is_on_another_volume(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<OnAnotherVolume>())
+}
+
+/// Removes the folder at `path` when nothing is in it. One that holds
+/// anything stays, and the error is [`io::ErrorKind::DirectoryNotEmpty`].
+///
+/// `remove_dir` alone does not do that on macOS, on any volume. It takes a
+/// file or a link with a name `._*` for a leftover of its own, whatever is
+/// in it, and removes a folder that holds nothing else, with those entries.
+/// So the folder is listed right before. An entry with such a name that
+/// comes in between the two calls can still be lost: no call of macOS
+/// closes that gap.
+pub fn remove_empty_folder(path: &Path) -> io::Result<()> {
+    if cfg!(target_os = "macos")
+        && let Some(entry) = std::fs::read_dir(path)?.next()
+    {
+        entry?;
+        return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+    }
+    std::fs::remove_dir(path)
 }
 
 /// Removes `path`, a file or a folder with everything in it, and

@@ -165,13 +165,27 @@ again and that would otherwise dominate the sync:
   like;
 - build output: `dist/`, `build/`, `out/`, `target/`, `_build/`;
 - tool caches: `__pycache__/`, `.gradle/`, `.terraform/`, `.cache/`;
-- OS and editor junk: `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.directory`, swap, temporary and
-  partial files, logs;
+- OS and editor junk: `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+  `.directory`, swap, temporary and partial files, logs;
+- `._*`, the files that macOS writes next to a file on a disk that keeps
+  no extended attributes (exFAT, FAT32, NFS): they hold Finder tags and
+  the like, which Vapor does not sync;
 - what an OS keeps at the root of a volume: `.fseventsd/`,
   `.Spotlight-V100/`, `System Volume Information/`.
 
 Two things are left in on purpose: repositories (`.git/`) and dotenv
 files sync like any other content.
+
+A file or a folder of your own whose name starts with `._` is hidden too,
+the folder with all that is in it. To sync them, take `._*` out of
+`preIgnoreRules`, or show one of them with a `!rule` such as
+`!._notes.txt`.
+
+When a folder leaves the cloud, Vapor removes it here too once only files
+of the system are left in it. It reads each `._` file first, and one that
+macOS did not write stays, with its folder. One gap is left: macOS removes
+a folder together with the `._` files in it. So a `._` file of your own
+that you save in the instant in which the empty folder goes is lost.
 
 A value of your own replaces the whole list. To add to it, put the
 extra rules in `postIgnoreRules` or in a `.vaporignore`. To bring back
@@ -263,12 +277,15 @@ there, or it got another name and Vapor moved its files one by one.
 
 - A folder that holds only `.DS_Store`, `Thumbs.db`, `desktop.ini`, or
   `.directory` is removed. These are the files that Finder, Windows
-  Explorer, and KDE write into a folder by themselves. They go to the
-  trash, so `vapor trash restore` brings one back.
+  Explorer, and KDE write into a folder by themselves. The same goes for
+  a `._` file of macOS, while a rule hides it. They go to the trash, so
+  `vapor trash restore` brings one back. A `._` file that macOS did not
+  write stays, and its folder with it.
 - A folder that holds anything else stays as it is, with every file in
   it: an ignored `node_modules/`, a log, a file that has not synced
   yet. Vapor does not judge what an ignored file is worth.
-- The four names count whatever your own rules say.
+- The four names count whatever your own rules say. A `._` file counts
+  only while a rule hides it: without the rule, it is a file of yours.
 
 With Google Drive this is rare. A folder that gets another name there
 is renamed on this device in one step, with everything in it, so no

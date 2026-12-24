@@ -8931,7 +8931,9 @@ impl DaemonRuntime {
         let (present, a_file_here) = match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
             Ok(metadata) if metadata.is_dir() => {
-                if !crate::executor::holds_nothing_of_the_user(&path) {
+                // No worker reads the files here, so a `._` file keeps
+                // the folder.
+                if !crate::executor::holds_nothing_of_the_user(&path, None) {
                     return Ok(Some(format!(
                         "{}; the folder stays: it holds something on this device",
                         crate::cloud_only_files::removed_from_the_cloud(removed)
@@ -8948,10 +8950,9 @@ impl DaemonRuntime {
             }
             Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
         };
-        // An empty folder holds nothing to lose: `remove_dir` refuses
-        // one that holds anything. One with files that an OS writes into
-        // a folder goes to the trash with them.
-        if present && std::fs::remove_dir(&path).is_err() {
+        // An empty folder holds nothing to lose. One with files that an OS
+        // writes into a folder goes to the trash with them.
+        if present && vapor_platform::fs_ops::remove_empty_folder(&path).is_err() {
             let moved = self.local_side_in_the_trash(decision.id, &path, now);
             if !matches!(moved, Ok(true)) {
                 self.cloud_only_removals
@@ -32608,6 +32609,27 @@ mod tests {
         let history = cloud_only_questions(&fixture.runtime, true);
         assert_eq!(history.len(), 1);
         assert!(history[0].applied_at.is_some());
+    }
+
+    /// The answer removes the files in the cloud. The folder on this device
+    /// got a `._` file of the user since the question. No worker reads it
+    /// here, so it counts as one of the user, and the folder stays with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_remove_answer_leaves_a_folder_with_an_apple_double_name_on_this_device() {
+        let (mut fixture, plans, odd, question) = a_folder_kept_for_a_file_that_does_not_sync();
+        let notes = plans.join("._notes.txt");
+        std::fs::write(&notes, b"mine").expect("a file of the user");
+
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "remove", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        fixture.converge(40);
+
+        assert!(!odd.exists(), "the file left the cloud");
+        assert_eq!(std::fs::read(&notes).expect("stays"), b"mine");
     }
 
     #[cfg(unix)]

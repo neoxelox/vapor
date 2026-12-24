@@ -324,11 +324,18 @@ enum EntryMark {
     Folder(Option<NodeId>),
 }
 
+/// Whether an OS writes files with this name into a folder by itself.
+/// They come and go with the device that looks at the folder, so they
+/// say nothing about which folder it is.
+fn is_written_by_an_os(name: &str) -> bool {
+    constants::filtering::is_os_folder_file(name) || constants::filtering::is_apple_double(name)
+}
+
 impl FirstEntries {
     /// Takes the entry `name` of the folder, which `metadata` describes
     /// with no link followed. A link, a pipe, and a socket are no entry.
     pub(crate) fn offer(&mut self, name: &str, metadata: &fs::Metadata) {
-        if constants::filtering::is_os_folder_file(name) {
+        if is_written_by_an_os(name) {
             return;
         }
         let file_type = metadata.file_type();
@@ -444,7 +451,7 @@ fn read_folder(
             continue;
         }
         children.push((name.to_string(), kind.is_some_and(|kind| kind.is_dir())));
-        if constants::filtering::is_os_folder_file(name) {
+        if is_written_by_an_os(name) {
             continue;
         }
         let Err(at) = names.binary_search_by(|held| held.as_str().cmp(name)) else {
@@ -3329,15 +3336,20 @@ mod tests {
             std::fs::create_dir_all(root.join("Photos/2026")).expect("folders");
             std::fs::write(root.join("Photos/beach.jpg"), b"sand").expect("file");
             std::fs::write(root.join("Photos/2026/snow.jpg"), b"cold").expect("file");
-            std::fs::write(root.join("Photos/.DS_Store"), b"view").expect("file");
+            let of_the_system = [".DS_Store", "._beach.jpg"];
+            for name in of_the_system {
+                std::fs::write(root.join("Photos").join(name), b"view").expect("file");
+            }
             handle.set_poll_time(ts(0));
             let cursor =
                 expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
             listed(&feed, root, "Photos");
             std::fs::rename(root.join("Photos"), root.join("Pictures")).expect("rename");
-            // The OS writes its file of the view into the folder: no
-            // entry of the print.
-            std::fs::write(root.join("Pictures/.DS_Store"), b"another view").expect("file");
+            // The OS writes its files into the folder: no entries of the
+            // print.
+            for name in of_the_system {
+                std::fs::write(root.join("Pictures").join(name), b"another view").expect("file");
+            }
             let mut halves = [root.join("Photos"), root.join("Pictures")];
             if new_first {
                 halves.reverse();

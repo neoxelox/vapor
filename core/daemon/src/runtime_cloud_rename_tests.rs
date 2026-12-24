@@ -2975,9 +2975,16 @@ fn offline_fixture_with_albums() -> OfflineFixture {
 fn a_folder_left_with_only_the_files_an_os_wrote_is_removed_and_they_go_to_the_trash() {
     let fixture = offline_fixture_with_albums();
     // While no daemon runs: Finder and Explorer write their files into
-    // the folder, and the cloud gives the folder another name.
-    for name in [".DS_Store", "Thumbs.db", "desktop.ini", ".directory"] {
-        std::fs::write(fixture.watch_root.join("albums").join(name), b"a view").expect("os file");
+    // the folder, on a card macOS also writes one next to each file, and
+    // the cloud gives the folder another name.
+    for (name, content) in [
+        (".DS_Store", &b"a view"[..]),
+        ("Thumbs.db", b"a view"),
+        ("desktop.ini", b"a view"),
+        (".directory", b"a view"),
+        ("._first.txt", b"\x00\x05\x16\x07 attributes"),
+    ] {
+        std::fs::write(fixture.watch_root.join("albums").join(name), content).expect("os file");
     }
     std::fs::rename(
         fixture.cloud_root.join("albums"),
@@ -2992,7 +2999,7 @@ fn a_folder_left_with_only_the_files_an_os_wrote_is_removed_and_they_go_to_the_t
         names_in(&fixture.watch_root.join("archive")),
         vec!["first.txt", "second.txt"]
     );
-    // The synced files were moved, so only the four files are in the
+    // The synced files were moved, so only the files of an OS are in the
     // trash, and each can be put back.
     let mut trashed: Vec<String> = runtime
         .trash()
@@ -3004,7 +3011,13 @@ fn a_folder_left_with_only_the_files_an_os_wrote_is_removed_and_they_go_to_the_t
     trashed.sort();
     assert_eq!(
         trashed,
-        vec![".DS_Store", ".directory", "Thumbs.db", "desktop.ini"]
+        vec![
+            ".DS_Store",
+            "._first.txt",
+            ".directory",
+            "Thumbs.db",
+            "desktop.ini"
+        ]
     );
     assert_eq!(names_in(&fixture.cloud_root), vec!["archive"]);
     assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
@@ -3060,6 +3073,28 @@ fn a_folder_left_with_anything_else_stays_as_it_is() {
             runtime.trash().expect("trash").list().is_empty(),
             "nothing of the folder went to the trash: {kept}"
         );
+        assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
+    }
+}
+
+/// A file of the user can have the name of a file of macOS. Its folder
+/// stays with it, no later scan removes it, and nothing waits.
+#[test]
+fn a_folder_left_with_a_file_that_macos_did_not_write_stays_and_comes_to_rest() {
+    let fixture = offline_fixture_with_albums();
+    let notes = fixture.watch_root.join("albums/._notes.txt");
+    std::fs::write(&notes, b"notes of the user").expect("a file of the user");
+    std::fs::remove_dir_all(fixture.cloud_root.join("albums")).expect("cloud removal");
+
+    for _ in 0..3 {
+        let runtime = fixture.run(&[]);
+        assert_eq!(std::fs::read(&notes).expect("stays"), b"notes of the user");
+        assert_eq!(
+            names_in(&fixture.watch_root.join("albums")),
+            ["._notes.txt"]
+        );
+        assert!(!fixture.cloud_root.join("albums").exists());
+        assert_eq!(runtime.state_db().queue_depth().expect("queue"), 0);
         assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
     }
 }

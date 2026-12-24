@@ -451,6 +451,7 @@ impl LocalTrash {
             None
         };
         if !self.settings.enabled {
+            self.run_before_move();
             still_at_its_path()?;
             fs_ops::remove_on_volume(path, &volume)?;
             return Ok(Disposition::Removed);
