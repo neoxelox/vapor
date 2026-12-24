@@ -498,6 +498,10 @@ pub mod provider {
     /// enumeration and every changes feed hide these; the local ingest
     /// path filter drops them unconditionally.
     pub const TEMP_FILE_PREFIX: &str = ".vapor-tmp-";
+    /// The AppleDouble file of such a temp file. On a volume that keeps no
+    /// extended attributes (NFS, exFAT), macOS writes the tag of the file
+    /// into it.
+    pub const TEMP_FILE_APPLE_DOUBLE_PREFIX: &str = "._.vapor-tmp-";
     /// The time between two rounds of looks at a cloud folder on a network
     /// share, where no event tells what another device changed. macOS keeps
     /// an old answer about a folder on SMB for 29.9 seconds (measured), so a
@@ -1566,7 +1570,10 @@ pub mod filtering {
     /// rule set. The names come from the provider constants, which
     /// define them. The marker is matched as a whole name: a user file
     /// named `.vapor-roots.txt` syncs.
-    pub const INTERNAL_IGNORE_FILE_PREFIXES: &[&str] = &[super::provider::TEMP_FILE_PREFIX];
+    pub const INTERNAL_IGNORE_FILE_PREFIXES: &[&str] = &[
+        super::provider::TEMP_FILE_PREFIX,
+        super::provider::TEMP_FILE_APPLE_DOUBLE_PREFIX,
+    ];
     pub const INTERNAL_IGNORE_FILE_SUFFIXES: &[&str] = &[super::provider::OP_ID_SIDE_FILE_SUFFIX];
     pub const INTERNAL_IGNORE_FILE_NAMES: &[&str] = &[super::provider::ROOT_MARKER_FILE_NAME];
     /// Directory names that are Vapor's own state wherever they sit

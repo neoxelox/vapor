@@ -164,7 +164,9 @@ fn hex_encode(digest: &[u8]) -> String {
 /// side-files, in-flight temp files, the root marker, and the `.vapor`
 /// runtime directory.
 pub fn is_internal_file_name(name: &str) -> bool {
-    name.starts_with(constants::provider::TEMP_FILE_PREFIX)
+    constants::filtering::INTERNAL_IGNORE_FILE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         || name.ends_with(constants::provider::OP_ID_SIDE_FILE_SUFFIX)
         || name == constants::provider::ROOT_MARKER_FILE_NAME
         || constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES.contains(&name)
