@@ -54,6 +54,17 @@ pub fn while_no_move_goes_into<T>(
     while_no_move_goes_into_impl(folder, action)
 }
 
+/// Both systems have each call for a path that starts from an open folder,
+/// so a rename by path is the one that starts from the working folder.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn atomic_noclobber_rename_impl(
+    from: &Path,
+    to: &Path,
+    longest_wait: std::time::Duration,
+) -> io::Result<()> {
+    rename_to_a_free_name_at(at::WORKING_FOLDER, from, to, longest_wait)
+}
+
 #[cfg(target_os = "macos")]
 fn while_no_move_goes_into_impl<T>(
     folder: &Path,
@@ -63,10 +74,15 @@ fn while_no_move_goes_into_impl<T>(
     // relies on a file in the folder.
     let is_refused = std::fs::File::open(folder)
         .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
-    if is_refused || !is_on_a_disk_of_this_device(folder)? {
+    if is_refused || !is_on_a_disk_of_this_device(at::WORKING_FOLDER, folder)? {
         return action();
     }
-    alone_in(folder, std::time::Duration::from_secs(1), action)
+    alone_in(
+        at::WORKING_FOLDER,
+        folder,
+        std::time::Duration::from_secs(1),
+        action,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -80,17 +96,22 @@ fn while_no_move_goes_into_impl<T>(
 fn rename_within(from: &Path, to: &Path, longest_wait: std::time::Duration) -> io::Result<()> {
     // A folder cannot go into itself. Refused here, before a fallback
     // that claims the new name could make a folder inside the old one.
+    goes_not_into_itself(from, to)?;
+    atomic_noclobber_rename_impl(from, to, longest_wait)
+}
+
+fn goes_not_into_itself(from: &Path, to: &Path) -> io::Result<()> {
     if to != from && to.starts_with(from) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the new path is inside the old one",
         ));
     }
-    atomic_noclobber_rename_impl(from, to, longest_wait)
+    Ok(())
 }
 
 /// Whether `error` of [`atomic_noclobber_rename`] says that the volume has
-/// no such rename. macOS gives that for exFAT, FAT32, SMB, and NFS, and
+/// no such rename. macOS gives that for a network share (SMB, NFS), and
 /// only when the name is free: a taken one gives
 /// [`io::ErrorKind::AlreadyExists`] there too. The other systems give a
 /// file its new name as a hard link then, and a volume with no hard links
@@ -125,7 +146,11 @@ fn atomic_swap_impl(a: &Path, b: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if !volume_knows(folder_of(b), libc::VOL_CAP_INT_RENAME_SWAP)? {
+    if !volume_knows(
+        at::WORKING_FOLDER,
+        folder_of(b),
+        libc::VOL_CAP_INT_RENAME_SWAP,
+    )? {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
     let a_c = CString::new(a.as_os_str().as_bytes())
@@ -460,18 +485,20 @@ fn with_owner_write_impl<T>(_path: &Path, action: impl FnOnce() -> T) -> T {
 /// `renamex_np(RENAME_EXCL)` on APFS and HFS+. On a disk of this device
 /// that does not know the call: a look at the name and a plain rename.
 #[cfg(target_os = "macos")]
-fn atomic_noclobber_rename_impl(
+fn rename_to_a_free_name_at(
+    base: at::Base<'_>,
     from: &Path,
     to: &Path,
     longest_wait: std::time::Duration,
 ) -> io::Result<()> {
     noclobber_or_plain(
+        base,
         from,
         to,
         longest_wait,
-        || rename_exclusively(from, to),
-        || is_on_a_disk_of_this_device(folder_of(to)),
-        || std::fs::rename(from, to),
+        || rename_exclusively(base, from, to),
+        || is_on_a_disk_of_this_device(base, folder_of(to)),
+        || at::rename(base, from, to),
     )
 }
 
@@ -480,9 +507,9 @@ fn atomic_noclobber_rename_impl(
 /// only the capitals of the name change. macOS 26 is not trusted to
 /// answer so ([`volume_knows`]), so the look is made here.
 #[cfg(target_os = "macos")]
-fn look_at_the_new_name(from: &Path, to: &Path) -> io::Result<()> {
-    let source = std::fs::symlink_metadata(from)?;
-    match std::fs::symlink_metadata(to) {
+fn look_at_the_new_name(base: at::Base<'_>, from: &Path, to: &Path) -> io::Result<()> {
+    let source = at::stat(base, from)?;
+    match at::stat(base, to) {
         Ok(there) if !is_one_entry(from, &source, to, &there) => {
             Err(io::Error::from_raw_os_error(libc::EEXIST))
         }
@@ -496,21 +523,19 @@ fn look_at_the_new_name(from: &Path, to: &Path) -> io::Result<()> {
 /// count too: `straße` and `strasse` have one key here and are two files
 /// there.
 #[cfg(target_os = "macos")]
-fn is_one_entry(
-    from: &Path,
-    source: &std::fs::Metadata,
-    to: &Path,
-    there: &std::fs::Metadata,
-) -> bool {
+fn is_one_entry(from: &Path, source: &libc::stat, to: &Path, there: &libc::stat) -> bool {
     let name = |path: &Path| {
         path.file_name()
             .map(|name| vapor_shared::paths::fold_name_fully(&name.to_string_lossy()))
     };
-    folder_of(from) == folder_of(to)
-        && name(from) == name(to)
-        && node_of_metadata(source) == node_of_metadata(there)
-        && source.created().ok() == there.created().ok()
-        && source.modified().ok() == there.modified().ok()
+    let state = |entry: &libc::stat| {
+        (
+            (entry.st_dev, entry.st_ino),
+            (entry.st_birthtime, entry.st_birthtime_nsec),
+            (entry.st_mtime, entry.st_mtime_nsec),
+        )
+    };
+    folder_of(from) == folder_of(to) && name(from) == name(to) && state(source) == state(there)
 }
 
 /// `exclusive`, and `plain` when the volume does not know that call.
@@ -529,13 +554,16 @@ fn is_one_entry(
 ///
 /// A file of Vapor holds the folder meanwhile. When a folder is removed
 /// in the moment of a rename into it, exFAT answers that the rename
-/// worked, and the file is gone. The same holds for a rename into an
-/// open folder, so both calls go by path.
+/// worked, and the file is gone. The same holds for a rename with the open
+/// folder that gets the file, so both names are paths from `base`, and the
+/// system looks the folder up at the rename. When `base` gets the file
+/// itself, the source is under it, so nobody can have removed it.
 ///
 /// A network share keeps the error. Another device can write there at
 /// the same moment, and what the client knows about a name can be old.
 #[cfg(target_os = "macos")]
 fn noclobber_or_plain(
+    base: at::Base<'_>,
     from: &Path,
     to: &Path,
     longest_wait: std::time::Duration,
@@ -550,12 +578,12 @@ fn noclobber_or_plain(
                 return Err(error);
             }
             let folder = folder_of(to);
-            alone_in(folder, longest_wait, || {
+            alone_in(base, folder, longest_wait, || {
                 // The file itself holds the folder when it is there.
                 let _hold = if folder_of(from) == folder {
                     None
                 } else {
-                    Some(Hold::on(folder)?)
+                    Some(Hold::on(base, folder)?)
                 };
                 match exclusive() {
                     Err(error) if lacks_the_call(&error) => plain(),
@@ -571,11 +599,14 @@ fn noclobber_or_plain(
 /// that holds something. It goes when this is dropped. One that a stop
 /// leaves is a temp file like the others.
 #[cfg(target_os = "macos")]
-struct Hold(PathBuf);
+struct Hold<'a> {
+    base: at::Base<'a>,
+    path: PathBuf,
+}
 
 #[cfg(target_os = "macos")]
-impl Hold {
-    fn on(folder: &Path) -> io::Result<Self> {
+impl<'a> Hold<'a> {
+    fn on(base: at::Base<'a>, folder: &Path) -> io::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let hold = loop {
             let path = folder.join(format!(
@@ -584,8 +615,9 @@ impl Hold {
                 std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
-            match std::fs::File::create_new(&path) {
-                Ok(_) => break Self(path),
+            let new = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+            match at::open(base, &path, new) {
+                Ok(_) => break Self { base, path },
                 // Left by a process that had this number before.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -593,15 +625,16 @@ impl Hold {
         };
         // A file that is made in the moment in which its folder goes is
         // lost in the same way, and the answer is no error either.
-        std::fs::symlink_metadata(&hold.0)?;
+        at::open(base, &hold.path, libc::O_RDONLY)?;
         Ok(hold)
     }
 }
 
 #[cfg(target_os = "macos")]
-impl Drop for Hold {
+impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = one_volume::c_name(self.path.as_os_str())
+            .and_then(|path| one_volume::unlink_at(&self.base, &path, 0));
     }
 }
 
@@ -615,13 +648,14 @@ impl Drop for Hold {
 /// folder is opened again.
 #[cfg(target_os = "macos")]
 fn alone_in<T>(
+    base: at::Base<'_>,
     folder: &Path,
     longest_wait: std::time::Duration,
     action: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     let start = std::time::Instant::now();
     let open_the_folder = || {
-        let open = std::fs::File::open(folder);
+        let open = at::open(base, folder, libc::O_RDONLY);
         #[cfg(test)]
         tell_the_test(Moment::Opened);
         open
@@ -630,7 +664,7 @@ fn alone_in<T>(
     let mut waits = 0;
     loop {
         match open.try_lock() {
-            Ok(()) => match is_at(&open, folder) {
+            Ok(()) => match is_at(&open, base, folder) {
                 Ok(true) => break,
                 Ok(false) => {
                     let _ = open.unlock();
@@ -644,7 +678,7 @@ fn alone_in<T>(
             // The folder that another program locks can be moved away
             // meanwhile, and the one at the path is free.
             Err(std::fs::TryLockError::WouldBlock) => {
-                if waits % 20 == 19 && !is_at(&open, folder)? {
+                if waits % 20 == 19 && !is_at(&open, base, folder)? {
                     open = open_the_folder()?;
                 }
             }
@@ -675,8 +709,9 @@ fn alone_in<T>(
 /// number of one that was removed, so the times of their making count
 /// too.
 #[cfg(target_os = "macos")]
-fn is_at(open: &std::fs::File, path: &Path) -> io::Result<bool> {
-    let (open, there) = (open.metadata()?, std::fs::metadata(path)?);
+fn is_at(open: &std::fs::File, base: at::Base<'_>, path: &Path) -> io::Result<bool> {
+    let there = at::open(base, path, libc::O_RDONLY)?.metadata()?;
+    let open = open.metadata()?;
     Ok(node_of_metadata(&open) == node_of_metadata(&there)
         && open.created().ok() == there.created().ok())
 }
@@ -714,16 +749,15 @@ fn tell_the_test(moment: Moment) {
 /// that fails is no answer: the error comes back, and nothing is renamed.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> io::Result<bool> {
-    use std::os::unix::ffi::OsStrExt;
+fn volume_knows(base: at::Base<'_>, folder: &Path, call: libc::attrgroup_t) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
 
     #[repr(C)]
     struct Reply {
         length: u32,
         abilities: libc::vol_capabilities_attr_t,
     }
-    let path = std::ffi::CString::new(folder.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    let path = one_volume::c_name(folder.as_os_str())?;
     let mut asked = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -735,10 +769,11 @@ fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> io::Result<bool> {
     };
     let mut reply = std::mem::MaybeUninit::<Reply>::zeroed();
     // SAFETY: `path` is NUL-terminated, `asked` is a whole attribute list,
-    // and `reply` has room for the bytes that the call may write. All
-    // three live for the duration of the call.
+    // and `reply` has room for the bytes that the call may write. These
+    // three and `base` live for the duration of the call.
     let rc = unsafe {
-        libc::getattrlist(
+        libc::getattrlistat(
+            base.as_raw_fd(),
             path.as_ptr(),
             std::ptr::from_mut(&mut asked).cast(),
             reply.as_mut_ptr().cast(),
@@ -764,64 +799,38 @@ fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> io::Result<bool> {
 
 /// Whether the volume of `folder` is local, as the system says.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn is_on_a_disk_of_this_device(folder: &Path) -> io::Result<bool> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `folder` is a NUL-terminated buffer that lives for the
-    // call, and `volume` has room for one `statfs`, which the call fills
-    // when it returns 0.
-    if unsafe { libc::statfs(folder.as_ptr(), volume.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call returned 0, so it wrote the whole struct.
-    let volume = unsafe { volume.assume_init() };
-    Ok(volume.f_flags & libc::MNT_LOCAL as u32 != 0)
+fn is_on_a_disk_of_this_device(base: at::Base<'_>, folder: &Path) -> io::Result<bool> {
+    at::open(base, folder, libc::O_RDONLY).map(|open| !is_on_a_shared_volume(&open))
 }
 
-/// `renamex_np(RENAME_EXCL)`, and only on a volume that says that it
-/// knows the call. On another one nothing is renamed, and the answer is
-/// the one of [`look_at_the_new_name`].
+/// The rename that fails when `to` has a file or a folder, and only on a
+/// volume that says that it knows the call. On another one nothing is
+/// renamed, and the answer is the one of [`look_at_the_new_name`].
 #[cfg(target_os = "macos")]
-fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
-    if !volume_knows(folder_of(to), libc::VOL_CAP_INT_RENAME_EXCL)? {
-        return look_at_the_new_name(from, to);
+fn rename_exclusively(base: at::Base<'_>, from: &Path, to: &Path) -> io::Result<()> {
+    if !volume_knows(base, folder_of(to), libc::VOL_CAP_INT_RENAME_EXCL)? {
+        return look_at_the_new_name(base, from, to);
     }
-    or_look(from, to, || call_rename_exclusively(from, to))
+    or_look(base, from, to, || {
+        at::call_rename_exclusively(base, from, to)
+    })
 }
 
 /// `call`, and a look at the name when it answers that the volume does
 /// not know it. The volume said that it does, so `ENOTSUP` is no word
 /// about the name.
 #[cfg(target_os = "macos")]
-fn or_look(from: &Path, to: &Path, call: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn or_look(
+    base: at::Base<'_>,
+    from: &Path,
+    to: &Path,
+    call: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     match call() {
-        Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => look_at_the_new_name(from, to),
+        Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => {
+            look_at_the_new_name(base, from, to)
+        }
         answer => answer,
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn call_rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let from_c = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    let to_c = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    // SAFETY: both pointers reference NUL-terminated buffers that live
-    // for the duration of the call; `renamex_np` reads them and has no
-    // other memory effects.
-    let rc = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 
@@ -831,39 +840,40 @@ fn call_rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
 /// guarantee (inotify does not share FSEvents' node-bound tracking, so
 /// the fallback is watch-safe there).
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn atomic_noclobber_rename_impl(
+fn rename_to_a_free_name_at(
+    base: at::Base<'_>,
     from: &Path,
     to: &Path,
     _longest_wait: std::time::Duration,
 ) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    match at::call_rename_exclusively(base, from, to) {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+            claim_and_rename(base, from, to)
+        }
+        answer => answer,
+    }
+}
 
-    let from_c = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    let to_c = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    // SAFETY: both pointers reference NUL-terminated buffers that live
-    // for the duration of the call; `renameat2` reads them and has no
-    // other memory effects.
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from_c.as_ptr(),
-            libc::AT_FDCWD,
-            to_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        return Ok(());
+/// A file gets its new name as a hard link. A folder has none: the name is
+/// claimed with an empty folder, and the rename takes the place of that
+/// one. Both fail when the name is taken, and a rename that fails gives
+/// the claim up.
+#[cfg(target_os = "linux")]
+fn claim_and_rename(base: at::Base<'_>, from: &Path, to: &Path) -> io::Result<()> {
+    let (from_name, to_name) = (
+        one_volume::c_name(from.as_os_str())?,
+        one_volume::c_name(to.as_os_str())?,
+    );
+    let mode = one_volume::stat_at(&base, &from_name)?.st_mode;
+    if mode & libc::S_IFMT == libc::S_IFDIR {
+        one_volume::mkdir_at(&base, &to_name)?;
+        return at::rename(base, from, to).inspect_err(|_| {
+            let _ = one_volume::unlink_at(&base, &to_name, libc::AT_REMOVEDIR);
+        });
     }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => link_based_noclobber(from, to),
-        _ => Err(error),
-    }
+    at::link(base, from, to)?;
+    let _ = one_volume::unlink_at(&base, &from_name, 0);
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -875,11 +885,10 @@ fn atomic_noclobber_rename_impl(
     link_based_noclobber(from, to)
 }
 
-/// Portable fallback: `link` + `unlink` is atomic no-clobber everywhere
-/// hard links exist, at the cost of node-bound watcher tracking (see
-/// the module docs): acceptable only where no atomic-rename API is
-/// available.
-#[cfg(not(target_os = "macos"))]
+/// `link` + `unlink` is atomic no-clobber everywhere hard links exist, at
+/// the cost of node-bound watcher tracking (see the module docs):
+/// acceptable only where no atomic-rename API is available.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn link_based_noclobber(from: &Path, to: &Path) -> io::Result<()> {
     if std::fs::symlink_metadata(from)?.is_dir() {
         return folder_noclobber(from, to);
@@ -887,18 +896,6 @@ fn link_based_noclobber(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::hard_link(from, to)?;
     let _ = std::fs::remove_file(from);
     Ok(())
-}
-
-/// A folder has no hard link. The name is claimed with an empty
-/// folder, which fails when the name is taken, and the rename then
-/// takes the place of that empty folder. A rename that fails gives the
-/// claim up.
-#[cfg(not(any(target_os = "macos", windows)))]
-fn folder_noclobber(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::create_dir(to)?;
-    std::fs::rename(from, to).inspect_err(|_| {
-        let _ = std::fs::remove_dir(to);
-    })
 }
 
 /// On Windows a rename does not take the place of a folder. The claim
@@ -1005,6 +1002,9 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_fallback_for_a_folder_moves_it_whole_and_refuses_a_taken_name() {
+        #[cfg(target_os = "linux")]
+        let folder_noclobber =
+            |from: &Path, to: &Path| claim_and_rename(at::WORKING_FOLDER, from, to);
         let dir = tempfile::TempDir::new().expect("temp dir");
         let from = dir.path().join("photos");
         std::fs::create_dir_all(from.join("2026")).expect("folder");
@@ -1223,6 +1223,7 @@ mod tests {
             };
             let renamed = std::cell::Cell::new(false);
             let answer = noclobber_or_plain(
+                at::WORKING_FOLDER,
                 &dir.path().join("staged"),
                 &dir.path().join("report.txt"),
                 std::time::Duration::ZERO,
@@ -1294,6 +1295,7 @@ mod tests {
                     scope.spawn(move || {
                         let heard = std::cell::Cell::new(false);
                         let answer = noclobber_or_plain(
+                            at::WORKING_FOLDER,
                             &from,
                             to,
                             PATIENCE,
@@ -1343,6 +1345,7 @@ mod tests {
         let held = std::cell::Cell::new(None);
         let rename = |longest_wait| {
             noclobber_or_plain(
+                at::WORKING_FOLDER,
                 &dir.path().join("staged"),
                 &to,
                 longest_wait,
@@ -1386,7 +1389,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(at("nowhere"), at("link")).expect("link");
         let look = |from: &str, to: &str| {
-            look_at_the_new_name(&at(from), &at(to))
+            look_at_the_new_name(at::WORKING_FOLDER, &at(from), &at(to))
                 .expect_err("a look renames nothing")
                 .raw_os_error()
         };
@@ -1412,6 +1415,10 @@ mod tests {
         for error in [
             atomic_noclobber_rename(&from, &to).expect_err("no folder"),
             atomic_swap(&from, &to).expect_err("no folder"),
+            OpenFolder::open(dir.path())
+                .expect("open")
+                .rename_to_a_free_name(Path::new("staged"), Path::new("gone/report.txt"))
+                .expect_err("no folder"),
         ] {
             #[cfg(windows)]
             if error.kind() == io::ErrorKind::Unsupported {
@@ -1431,7 +1438,7 @@ mod tests {
         let (from, to) = (dir.path().join("staged"), dir.path().join("report.txt"));
         std::fs::write(&from, "new").expect("source");
         let answer = || {
-            or_look(&from, &to, || {
+            or_look(at::WORKING_FOLDER, &from, &to, || {
                 Err(io::Error::from_raw_os_error(libc::ENOTSUP))
             })
             .expect_err("no such call")
@@ -1466,13 +1473,14 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let path = dir.path().join("Report.txt");
         let file = std::fs::File::create(&path).expect("file");
-        let first = file.metadata().expect("metadata");
+        let look = || at::stat(at::WORKING_FOLDER, &path).expect("stat");
+        let first = look();
         // An earlier time would take the creation time back with it.
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
         file.set_modified(later).expect("another time");
-        let second = file.metadata().expect("metadata");
-        assert_eq!(first.created().ok(), second.created().ok());
-        let one_entry = |from: &str, to: &str, there: &std::fs::Metadata| {
+        let second = look();
+        assert_eq!(first.st_birthtime, second.st_birthtime);
+        let one_entry = |from: &str, to: &str, there: &libc::stat| {
             is_one_entry(&dir.path().join(from), &first, &dir.path().join(to), there)
         };
         assert!(one_entry("Report.txt", "report.TXT", &first));
@@ -1486,9 +1494,9 @@ mod tests {
     fn a_volume_says_which_of_the_two_calls_it_knows() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         for call in [libc::VOL_CAP_INT_RENAME_SWAP, libc::VOL_CAP_INT_RENAME_EXCL] {
-            assert!(volume_knows(dir.path(), call).expect("an answer"));
+            assert!(volume_knows(at::WORKING_FOLDER, dir.path(), call).expect("an answer"));
             // The folder of the devices is no disk, and says so.
-            assert!(!volume_knows(Path::new("/dev"), call).expect("an answer"));
+            assert!(!volume_knows(at::WORKING_FOLDER, Path::new("/dev"), call).expect("an answer"));
         }
     }
 
@@ -1516,6 +1524,7 @@ mod tests {
         });
         let held = std::cell::Cell::new(None);
         noclobber_or_plain(
+            at::WORKING_FOLDER,
             &folder.join("staged"),
             &folder.join("report.txt"),
             PATIENCE,
@@ -1546,6 +1555,7 @@ mod tests {
             }));
         });
         let error = noclobber_or_plain(
+            at::WORKING_FOLDER,
             &folder.join("staged"),
             &folder.join("report.txt"),
             PATIENCE,
@@ -1568,6 +1578,7 @@ mod tests {
         for answer in [None, Some(libc::EIO)] {
             let removal = std::cell::Cell::new(None);
             let renamed = noclobber_or_plain(
+                at::WORKING_FOLDER,
                 &dir.path().join("staged"),
                 &folder.join("report.txt"),
                 PATIENCE,
@@ -1592,13 +1603,19 @@ mod tests {
     #[test]
     fn the_disk_of_a_temp_folder_is_one_of_this_device() {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        assert!(is_on_a_disk_of_this_device(dir.path()).expect("an answer"));
-        is_on_a_disk_of_this_device(&dir.path().join("gone")).expect_err("no answer");
+        assert!(is_on_a_disk_of_this_device(at::WORKING_FOLDER, dir.path()).expect("an answer"));
+        is_on_a_disk_of_this_device(at::WORKING_FOLDER, &dir.path().join("gone"))
+            .expect_err("no answer");
     }
 }
 
 #[cfg(unix)]
+mod at;
+#[cfg(unix)]
 mod one_volume;
+mod open_folder;
+
+pub use open_folder::OpenFolder;
 
 /// What an operation answers when it stopped at an entry on another
 /// volume than the one it works on: a disk mounted inside the folder.
@@ -2485,6 +2502,97 @@ impl NodeId {
     }
 }
 
+/// What a look at a file says of its state, with no read of its content.
+/// Two looks with one stamp saw one file that nobody wrote, renamed, or
+/// linked in between. FAT keeps the time of a write in steps of two
+/// seconds: a write of the same size within them is not seen there. The number of the volume is in it: a disk that takes
+/// the mount point of another one can have a file with the same number, the
+/// same size, and the same times. `None` where the metadata does not say
+/// enough (Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    node: NodeId,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    #[cfg(unix)]
+    pub fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            node: node_of_metadata(metadata)?,
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn of(_metadata: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+/// Whether another device can change the volume of the open file or folder
+/// `open`: a network share. What the client knows of a file there can be
+/// seconds old, so a `stat` does not say how the file is now. An open asks
+/// the server. A volume that does not say what it is counts as shared.
+pub fn is_on_a_shared_volume(open: &std::fs::File) -> bool {
+    is_on_a_shared_volume_impl(open)
+}
+
+#[cfg(target_os = "macos")]
+fn is_on_a_shared_volume_impl(open: &std::fs::File) -> bool {
+    volume_of_open(open).is_none_or(|volume| volume.f_flags & libc::MNT_LOCAL as u32 == 0)
+}
+
+/// Linux has no mark for a local volume, so the types that keep their data
+/// on a disk or in the memory of this device are named, by the number that
+/// `statfs(2)` gives. FUSE is not one of them: `sshfs` is FUSE too.
+#[cfg(target_os = "linux")]
+fn is_on_a_shared_volume_impl(open: &std::fs::File) -> bool {
+    const ON_THIS_DEVICE: [u32; 16] = [
+        0x0000_EF53, // ext2, ext3, ext4
+        0x5846_5342, // XFS
+        0x9123_683E, // Btrfs
+        0xCA45_1A4E, // bcachefs
+        0x2FC1_2FC1, // ZFS
+        0xF2F5_2010, // F2FS
+        0x0102_1994, // tmpfs
+        0x8584_58F6, // ramfs
+        0x794C_7630, // overlayfs
+        0x0000_4D44, // FAT
+        0x2011_BAB0, // exFAT
+        0x7366_746E, // NTFS
+        0x0000_482B, // HFS+
+        0x0000_9660, // ISO 9660
+        0x1501_3346, // UDF
+        0x7371_7368, // SquashFS
+    ];
+    volume_of_open(open).is_none_or(|volume| !ON_THIS_DEVICE.contains(&(volume.f_type as u32)))
+}
+
+#[cfg(windows)]
+fn is_on_a_shared_volume_impl(_open: &std::fs::File) -> bool {
+    true
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn volume_of_open(open: &std::fs::File) -> Option<libc::statfs> {
+    use std::os::fd::AsRawFd;
+    let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `open` is an open descriptor for the call, and `volume` has
+    // room for the one `statfs` that the call writes when it returns 0.
+    if unsafe { libc::fstatfs(open.as_raw_fd(), volume.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the call returned 0, so it wrote the whole structure.
+    Some(unsafe { volume.assume_init() })
+}
+
 /// The first failure of a read of many folders that goes on past it. An
 /// entry that went between two looks is none: what was there is gone.
 #[derive(Debug, Default)]
@@ -2884,6 +2992,16 @@ fn mark_in_links(
 
 #[cfg(test)]
 mod volume_tests {
+    /// The temporary folder of a test is on a disk of this device. Windows
+    /// does not say so yet, and the safe answer is a share.
+    #[test]
+    fn a_disk_of_this_device_is_no_share() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("file");
+        let file = std::fs::File::create(&path).expect("file");
+        assert_eq!(super::is_on_a_shared_volume(&file), cfg!(windows));
+    }
+
     use super::*;
 
     #[test]
@@ -3731,8 +3849,8 @@ mod volume_tests {
         use super::*;
         use std::process::Command;
 
-        /// A disk image of 16 MB attached over a folder, with a file on
-        /// it, detached and removed on drop.
+        /// A disk image attached over a folder, with a file on it,
+        /// detached and removed on drop.
         struct RealDisk {
             image: PathBuf,
             device: Option<String>,
@@ -3840,17 +3958,14 @@ mod volume_tests {
                 ] {
                     write();
                     println!(
-                        "{filesystem}, {what}: the volume says {}, the call says {:?}, then {:?}",
-                        volume_knows(&at, call).expect("an answer"),
+                        "{filesystem}, {what}: the volume says {:?}, the call says {:?}, then {:?}",
+                        volume_knows(at::WORKING_FOLDER, &at, call),
                         raw_rename(&one, &two, flag),
                         texts()
                     );
                 }
 
                 write();
-                let error = atomic_noclobber_rename(&one, &two).expect_err("a taken name");
-                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{filesystem}");
-                assert_eq!(texts(), ["one", "two"], "{filesystem}");
                 match atomic_swap(&one, &two) {
                     Ok(()) => assert_eq!(texts(), ["two", "one"], "{filesystem}"),
                     Err(error) => {
@@ -3858,16 +3973,32 @@ mod volume_tests {
                         assert_eq!(texts(), ["one", "two"], "{filesystem}");
                     }
                 }
-                write();
-                std::fs::remove_file(&two).expect("a free name");
-                atomic_noclobber_rename(&one, &two).expect("renamed");
-                assert_eq!(texts(), ["-", "one"], "{filesystem}");
-                atomic_noclobber_rename(&two, &at.join("TWO")).expect("other capitals");
-                let names: Vec<_> = std::fs::read_dir(&at)
-                    .expect("card")
-                    .map(|entry| entry.expect("entry").file_name())
-                    .collect();
-                assert!(names.contains(&"TWO".into()), "{filesystem}: {names:?}");
+
+                let by_path =
+                    |from: &str, to: &str| atomic_noclobber_rename(&at.join(from), &at.join(to));
+                let below = |from: &str, to: &str| {
+                    OpenFolder::open(&at)?.rename_to_a_free_name(Path::new(from), Path::new(to))
+                };
+                type Rename<'a> = &'a dyn Fn(&str, &str) -> io::Result<()>;
+                let forms: [(&str, Rename<'_>); 2] =
+                    [("by path", &by_path), ("below an open folder", &below)];
+                for (form, rename) in forms {
+                    let case = format!("{filesystem}, {form}");
+                    write();
+                    let error = rename("one", "two").expect_err("a taken name");
+                    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{case}");
+                    assert_eq!(texts(), ["one", "two"], "{case}");
+                    std::fs::remove_file(&two).expect("a free name");
+                    rename("one", "two").expect("renamed");
+                    assert_eq!(texts(), ["-", "one"], "{case}");
+                    rename("two", "TWO").expect("other capitals");
+                    let names: Vec<_> = std::fs::read_dir(&at)
+                        .expect("card")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect();
+                    assert!(names.contains(&"TWO".into()), "{case}: {names:?}");
+                    std::fs::remove_file(at.join("TWO")).expect("clean");
+                }
             }
         }
 
@@ -3914,6 +4045,124 @@ mod volume_tests {
                 println!("{filesystem}: {landed} moves landed, {stayed} stayed");
                 assert!(landed > 0, "{filesystem}: no move found the folder");
             }
+        }
+
+        /// exFAT answers "done" to a rename into a folder that is open and
+        /// was removed, and the file is gone. An `OpenFolder` names both
+        /// ends by a path below the open one, so the system looks the
+        /// folder up at the rename, and the file is at one of the two
+        /// places after it on each kind of disk.
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_rename_below_an_open_folder_loses_no_file_on_a_card() {
+            type Rename = fn(&OpenFolder, &Path, &Path) -> std::io::Result<()>;
+            let renames: [(&str, Rename); 2] = [
+                ("to a free name", |open, from, to| {
+                    match open.rename_to_a_free_name(from, to) {
+                        Err(error) if volume_has_no_noclobber_rename(&error) => {
+                            open.rename(from, to)
+                        }
+                        renamed => renamed,
+                    }
+                }),
+                ("plain", |open, from, to| open.rename(from, to)),
+            ];
+            for format in ["ExFAT", "MS-DOS FAT32", "APFS"] {
+                let temp = tempfile::TempDir::new().expect("temp");
+                let card = temp.path().join("card");
+                std::fs::create_dir(&card).expect("mount point");
+                let _disk = RealDisk::with(&temp.path().join("card.dmg"), &card, format, "64m");
+                for (how, rename) in renames {
+                    let case = format!("{format}, {how}");
+                    let (root, away) = (card.join("root"), card.join("away"));
+                    let (from, to) = (Path::new("a.txt"), Path::new("sub/a.txt"));
+                    std::fs::create_dir_all(root.join("sub")).expect("folders");
+                    std::fs::write(root.join(from), b"adopted").expect("file");
+                    let open = OpenFolder::open(&root).expect("open");
+
+                    std::fs::remove_dir(root.join("sub")).expect("the folder goes");
+                    let error = rename(&open, from, to).expect_err(&case);
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{case}");
+                    let kept = std::fs::read(root.join(from)).expect(&case);
+                    assert_eq!(kept, b"adopted", "{case}");
+
+                    std::fs::create_dir(root.join("sub")).expect("the folder is back");
+                    std::fs::rename(&root, &away).expect("the root leaves");
+                    std::fs::create_dir_all(root.join("sub")).expect("another root");
+                    std::fs::write(root.join(from), b"another").expect("its file");
+                    rename(&open, from, to).expect(&case);
+                    let moved = std::fs::read(away.join(to)).expect(&case);
+                    assert_eq!(moved, b"adopted", "{case}");
+                    assert!(!away.join(from).exists(), "{case}");
+                    let other = std::fs::read(root.join(from)).expect(&case);
+                    assert_eq!(other, b"another", "{case}");
+                    assert!(!root.join(to).exists(), "{case}");
+
+                    drop(open);
+                    for folder in [&root, &away] {
+                        std::fs::remove_dir_all(folder).expect("clean");
+                    }
+                }
+            }
+        }
+
+        /// Another thread makes and removes the folder that gets the file,
+        /// while moves below an open folder go into it for `seconds` on each
+        /// filesystem.
+        fn moves_below_an_open_folder_race(filesystems: &[&str], seconds: u64) {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            for filesystem in filesystems {
+                let temp = tempfile::TempDir::new().expect("temp");
+                let at = temp.path().join("card");
+                std::fs::create_dir(&at).expect("mount point");
+                let _disk = RealDisk::with(&temp.path().join("card.dmg"), &at, filesystem, "64m");
+                let folder = at.join("docs");
+                let stop = AtomicBool::new(false);
+                let (mut landed, mut stayed, mut lost) = (0, 0, 0);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            let _ = std::fs::create_dir(&folder);
+                            // Time for a move to find the folder.
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            let _ = std::fs::remove_dir(&folder);
+                        }
+                    });
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+                    while std::time::Instant::now() < end {
+                        let (from, to) = (at.join("staged"), folder.join("report.txt"));
+                        std::fs::write(&from, "the file").expect("source");
+                        let _ = OpenFolder::open(&at).expect("open").rename_to_a_free_name(
+                            Path::new("staged"),
+                            Path::new("docs/report.txt"),
+                        );
+                        match (from.exists(), to.exists()) {
+                            (true, _) => stayed += 1,
+                            (false, true) => landed += 1,
+                            (false, false) => lost += 1,
+                        }
+                        let _ = std::fs::remove_file(&to);
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                });
+                println!("{filesystem}: {landed} landed, {stayed} stayed, {lost} lost");
+                assert_eq!(lost, 0, "{filesystem}: {landed} landed, {stayed} stayed");
+                assert!(landed > 0 && stayed > 0, "{filesystem}: no race");
+            }
+        }
+
+        /// Short, because the jobs of CI on a Mac run it too.
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_move_below_an_open_folder_into_one_that_goes_loses_no_file_on_a_card() {
+            moves_below_an_open_folder_race(&["ExFAT", "MS-DOS FAT32"], 10);
+        }
+
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_long_race_of_moves_below_an_open_folder_loses_no_file() {
+            moves_below_an_open_folder_race(&["ExFAT", "MS-DOS FAT32", "APFS"], 30);
         }
 
         #[test]

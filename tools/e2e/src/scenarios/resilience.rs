@@ -2,6 +2,7 @@
 //! disappears, the cloud root vanishes under it, and the shipped
 //! `vapord` binary does the same job as `vapor run`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -14,7 +15,8 @@ use crate::host::Need;
 use crate::logs;
 use crate::oracle::sha256_of;
 use crate::scenario::{
-    CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string, write_file,
+    CONVERGE_TIMEOUT, Ctx, Expect, SETTLE_QUIET, Scenario, conflict_copy_exists, read_string,
+    write_file,
 };
 use crate::scenarios::cli::{answer_with_its_mark, refusal_code};
 use crate::scenarios::sync::{set_mode, start_primary};
@@ -134,6 +136,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: swapped_cloud_root_removes_nothing,
+        },
+        Scenario {
+            id: "S272",
+            name: "another-folder-at-the-path-of-the-cloud-folder",
+            proves: "another folder takes the path of the cloud folder of a profile that runs, and a sync is asked for before the next check of the root: in two-way, pull-only, and push-only each file of that folder keeps its content and its name, no file on this device changes or goes to the trash, and nothing of either side reaches the other; when the cloud folder is back, an edit and a new file that the user made meanwhile sync with it as the mode says",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: another_folder_at_the_path_of_the_cloud_folder,
         },
         Scenario {
             id: "S43",
@@ -1481,6 +1491,121 @@ fn swapped_cloud_root_removes_nothing(ctx: &mut Ctx) -> Result<(), Failure> {
             "{name} is gone from this device or from the parked volume"
         );
     }
+    ctx.allow_warning("Sync root replaced");
+    Ok(())
+}
+
+/// Everything in `folder` by its name, with the content of each file.
+fn everything_in(folder: &Path) -> Result<BTreeMap<String, String>, Failure> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let content = if path.is_dir() {
+            "a folder".to_string()
+        } else {
+            read_string(&path)?
+        };
+        found.insert(name.into_owned(), content);
+    }
+    Ok(found)
+}
+
+fn another_folder_at_the_path_of_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    for mode in ["two-way", "pull-only", "push-only"] {
+        let home = match mode {
+            "two-way" => ctx.primary.clone(),
+            other => ctx.new_home(other)?,
+        };
+        let synced = if mode == "pull-only" {
+            &home.cloud
+        } else {
+            &home.local
+        };
+        for name in ["synced.txt", "edited.txt"] {
+            write_file(&synced.join(name), "of the profile\n")?;
+        }
+        ctx.configure_scope(&home)?;
+        let cli = ctx.cli_for(&home);
+        cli.config_set("syncMode", mode)?;
+        let kind = ctx.paths.daemon_kind;
+        let daemon = ctx.start_daemon_in(&home, kind, mode == "two-way")?;
+        if mode != "two-way" {
+            ctx.confirm_one_way(&home)?;
+            cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+        }
+        for name in ["synced.txt", "edited.txt"] {
+            ctx.wait_same_content(
+                &home.local.join(name),
+                &home.cloud.join(name),
+                CONVERGE_TIMEOUT,
+            )?;
+        }
+        ctx.settle_home(&home, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+
+        // A disk with files of its own mounts where the cloud folder was.
+        // The user works on, and asks for a sync at once.
+        let other = ctx.sandbox.root.join(format!("other-{mode}"));
+        let parked = ctx.sandbox.root.join(format!("parked-{mode}"));
+        for name in ["synced.txt", "edited.txt", "theirs.txt"] {
+            write_file(&other.join(name), "of another folder\n")?;
+        }
+        let theirs = everything_in(&other)?;
+        fs::rename(&home.cloud, &parked)?;
+        fs::rename(&other, &home.cloud)?;
+        write_file(&home.local.join("edited.txt"), "an edit\n")?;
+        write_file(&home.local.join("new.txt"), "a new file\n")?;
+        let ours = everything_in(&home.local)?;
+        cli.reconcile()?;
+        let decision = wait_open_decision(&cli, "root-replaced", Duration::from_secs(60))?;
+        ensure!(
+            decision["evidence"]["side"] == "cloud",
+            "{mode}: wrong side: {decision}"
+        );
+        std::thread::sleep(Duration::from_secs(5));
+        let (there, here) = (everything_in(&home.cloud)?, everything_in(&home.local)?);
+        ensure!(
+            there == theirs,
+            "{mode}: the other folder changed: {theirs:?} is now {there:?}"
+        );
+        ensure!(
+            here == ours,
+            "{mode}: this device took something of the other folder: {ours:?} is now {here:?}"
+        );
+        let trash = cli.json(&["trash", "list", "--json"])?;
+        ensure!(
+            trash["entries"].as_array().is_some_and(Vec::is_empty),
+            "{mode}: the other folder put files in the trash: {trash}"
+        );
+
+        // The disk leaves, and the cloud folder is back.
+        fs::rename(&home.cloud, &other)?;
+        fs::rename(&parked, &home.cloud)?;
+        cli.wait_run_state("running", Duration::from_secs(60))?;
+        let (edited, new_file) = match mode {
+            // The device has no rights over the content.
+            "pull-only" => ("of the profile\n", None),
+            _ => ("an edit\n", Some("a new file\n")),
+        };
+        let as_the_mode_says = |root: &Path| {
+            read_string(&root.join("synced.txt")).is_ok_and(|text| text == "of the profile\n")
+                && read_string(&root.join("edited.txt")).is_ok_and(|text| text == edited)
+                && read_string(&root.join("new.txt")).ok().as_deref() == new_file
+                && !root.join("theirs.txt").exists()
+        };
+        ctx.wait_until(
+            Duration::from_secs(90),
+            &format!("{mode}: what the user did meanwhile is on both sides"),
+            || as_the_mode_says(&home.local) && as_the_mode_says(&home.cloud),
+        )?;
+        ctx.settle_home(&home, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+        ensure!(
+            everything_in(&other)? == theirs,
+            "{mode}: the other folder changed after it left"
+        );
+        ctx.stop_daemon(daemon)?;
+    }
+    ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root replaced");
     Ok(())
 }

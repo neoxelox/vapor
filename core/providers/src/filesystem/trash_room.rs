@@ -176,7 +176,9 @@ impl FilesystemProvider {
         };
         let (gone, bytes) = days[..count]
             .iter()
-            .filter(|day| edge.remove_counted_day(&day.folder))
+            // The count walked the whole trash, and each removal takes its
+            // time: another folder can be at the path by now.
+            .filter(|day| self.holds_the_root_it_took(root) && edge.remove_counted_day(&day.folder))
             .fold((0usize, 0u64), |(gone, bytes), day| {
                 (gone + 1, bytes.saturating_add(day.bytes))
             });

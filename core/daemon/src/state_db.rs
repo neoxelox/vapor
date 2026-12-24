@@ -4567,12 +4567,14 @@ const FOLDER_WAIT_REASONS: [&str; 3] = [
     constants::engine::FOLDER_RENAME_WAITS_FOR_WORK_REASON,
 ];
 
-/// The stored reasons of the waits that end by themselves: those of a
+/// The stored reasons of the waits that end by themselves: the one for
+/// the look at the cloud root, those of a
 /// deletion, the wait of work for the capitals of its folder, the
 /// wait of a download for the move of its folder, the waits for a
 /// folder that is not at its path in the cloud, and the wait for the
 /// ignore rules of a folder.
-const SELF_ENDING_WAIT_REASONS: [&str; 9] = [
+const SELF_ENDING_WAIT_REASONS: [&str; 10] = [
+    constants::engine::CLOUD_ROOT_WAIT_REASON,
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
     constants::engine::IGNORE_RULES_WAIT_REASON,
     constants::engine::RENAME_HALF_WAIT_REASON,

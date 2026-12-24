@@ -71,6 +71,9 @@ pub struct RemotePollReport {
     /// The page holds a change that can move the cloud root
     /// ([`vapor_providers::RemoteChangesPage::root_changed`]).
     pub root_changed: bool,
+    /// Why the provider says that the folder at the path of the cloud root
+    /// is not the one that it works in.
+    pub cloud_root_unavailable: Option<String>,
     /// The folders that moved in the cloud, and the names of questions
     /// about a file against a folder that a change can end, that this
     /// poll queued a walk for. The walk of each starts with the holder
@@ -760,6 +763,14 @@ impl RemotePoller {
                 self.last_poll_failed = true;
                 report.sign_in_refused = true;
                 self.refused_sign_in = Some(error.message);
+                None
+            }
+            // The runtime holds the profile and says why, one time.
+            Ok(Err(error))
+                if error.kind == vapor_shared::ProviderErrorKind::CloudRootUnavailable =>
+            {
+                self.last_poll_failed = true;
+                report.cloud_root_unavailable = Some(error.message);
                 None
             }
             Ok(Err(error)) => {

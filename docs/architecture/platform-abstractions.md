@@ -355,7 +355,7 @@ A file or a folder gets its name with a rename that refuses a taken one
 cloud folder on a disk, the trash, a conflict copy, a rename that comes
 from the cloud. macOS has the flag `RENAME_EXCL` for it, and
 `RENAME_SWAP` for the exchange of two files. Not every filesystem knows
-them. Vapor asks the volume first (`getattrlist`,
+them. Vapor asks the volume first (`getattrlistat`,
 `VOL_CAP_INT_RENAME_EXCL` and `VOL_CAP_INT_RENAME_SWAP`), because the
 answer of the call is no proof: on macOS 26, FAT32 answers an exchange
 with OK and makes a plain rename. Measured in a guest with macOS 27.2:
@@ -426,7 +426,24 @@ cloud still has.
 The number of a file on its volume (`fs_ops::node_of_metadata`) does not
 name the file. A volume can give the number of a removed file to a new
 one, as ext4 does, and Windows gives none. Compare the size and the
-modification time with it.
+modification time with it. `fs_ops::FileStamp` holds all that a `stat`
+says of the state of a file, the volume and the change time included.
+On a network share that answer can be seconds old:
+`fs_ops::is_on_a_shared_volume` says whether a file is on one, by
+`MNT_LOCAL` on macOS and by the type of the filesystem on Linux. A volume
+that is not known counts as shared, and on Windows every volume does.
+
+`fs_ops::OpenFolder` holds a folder open for one step: a read, a new
+folder, a rename, or a removal below it. The step acts in the folder that was opened, also
+when another one takes the path in between. Each name is a path below the
+open folder, and a rename is the one of `atomic_noclobber_rename` with
+that folder as its start in place of the working folder. The system looks
+up the folder that gets the file at the rename. A rename into a folder
+that is itself held open loses the file on exFAT when that folder was
+removed; the open folder here holds the source, so nobody can remove it.
+A folder is listed right before its removal: macOS takes one that holds
+nothing but `._` files for an empty one, and removes it with them.
+Windows goes by the path.
 
 `fs_ops::volume_mark` gives the UUID of a volume only when it is on the
 disk. macOS makes the one of a FAT or exFAT volume from its serial number

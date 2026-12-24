@@ -23,6 +23,11 @@ impl LogReport {
     }
 }
 
+/// A line of a routine level that a run with its cloud folder in place
+/// never writes. It counts as a warning, or a daemon that loses its cloud
+/// folder for no reason, and finds it again, would pass.
+const NOT_IN_A_QUIET_RUN: &str = "Cloud root became unavailable";
+
 /// Scans one daemon log. `allowed` are substrings of warning lines the
 /// caller expects on top of [`ROUTINE_WARNINGS`]; `allowed_errors` the
 /// same for errors (only a scenario that provokes an error uses it).
@@ -40,7 +45,7 @@ pub fn scan(path: &Path, allowed: &[String], allowed_errors: &[String]) -> LogRe
             {
                 report.errors.push(line.to_string());
             }
-        } else if line.contains("[WARNING]") {
+        } else if line.contains("[WARNING]") || line.contains(NOT_IN_A_QUIET_RUN) {
             report.warning_count += 1;
             let routine = ROUTINE_WARNINGS
                 .iter()

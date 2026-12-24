@@ -685,7 +685,7 @@ fn open_file_at(folder: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
     owned(fd)
 }
 
-fn mkdir_at(folder: &OwnedFd, name: &CStr) -> io::Result<()> {
+pub(super) fn mkdir_at(folder: &impl AsRawFd, name: &CStr) -> io::Result<()> {
     // SAFETY: `folder` is an open descriptor and `name` a NUL-terminated
     // buffer, both alive for the call.
     let rc = unsafe { libc::mkdirat(folder.as_raw_fd(), name.as_ptr(), 0o777) };
@@ -695,7 +695,7 @@ fn mkdir_at(folder: &OwnedFd, name: &CStr) -> io::Result<()> {
     Ok(())
 }
 
-fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
+pub(super) fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -720,7 +720,7 @@ fn stat_of(open: &impl AsRawFd) -> io::Result<libc::stat> {
     Ok(unsafe { found.assume_init() })
 }
 
-fn stat_at(folder: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+pub(super) fn stat_at(folder: &impl AsRawFd, name: &CStr) -> io::Result<libc::stat> {
     let mut found = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `folder` is an open descriptor, `name` a NUL-terminated
     // buffer, and `found` has room for the `stat` that the call writes.
@@ -739,7 +739,7 @@ fn stat_at(folder: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
     Ok(unsafe { found.assume_init() })
 }
 
-pub(super) fn unlink_at(folder: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+pub(super) fn unlink_at(folder: &impl AsRawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     // SAFETY: `folder` is an open descriptor and `name` a NUL-terminated
     // buffer, both alive for the call.
     let rc = unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), flags) };
@@ -750,7 +750,7 @@ pub(super) fn unlink_at(folder: &OwnedFd, name: &CStr, flags: libc::c_int) -> io
 }
 
 /// The names in `folder`, without `.` and `..`.
-fn names_in(folder: &OwnedFd) -> io::Result<Vec<CString>> {
+pub(super) fn names_in(folder: &OwnedFd) -> io::Result<Vec<CString>> {
     // `fdopendir` owns the descriptor that it gets, and `closedir`
     // closes it: it gets a copy.
     // SAFETY: `folder` is an open descriptor; `fcntl` returns a new

@@ -1367,7 +1367,7 @@ mod tests {
         cloud
             .provider
             .move_to_trash(
-                &cloud.root,
+                &cloud.provider.taken_root(&cloud.root),
                 &folder.join("a.txt"),
                 Path::new("~1765000000000-0/a.txt"),
                 SystemTime::now(),

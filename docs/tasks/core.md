@@ -101,6 +101,12 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
 - [ ] C6-6 `core/platform/fs_caps/windows.rs`: NTFS Alternate Data Streams
       via `CreateFileW` with `filename:streamname`; side-file fallback on
       ReFS/FAT; case sensitivity read for the directory.
+      `fs_ops::OpenFolder` goes by the path on Windows: a cloud folder
+      that another one replaces between the look and a move or a
+      deletion is not noticed. It needs `NtSetInformationFile` with the
+      handle of the root (`FILE_RENAME_INFORMATION.RootDirectory`), and
+      `fs_ops::FileStamp` needs the file id. `fs_ops::is_on_a_shared_volume`
+      says "shared" for each volume until it asks `GetDriveTypeW`.
 - [ ] C6-7 `core/platform/process/windows.rs`: `SetConsoleCtrlHandler` for
       interactive; `SERVICE_STOP` via `windows-service` for service runs;
       `WM_ENDSESSION` for logout.

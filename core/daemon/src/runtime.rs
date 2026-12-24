@@ -2068,6 +2068,9 @@ impl DaemonRuntime {
             {
                 self.mark_sign_in_required(&message, now);
             }
+            if let Some(reason) = report.remote_poll.cloud_root_unavailable.take() {
+                self.mark_cloud_root_unavailable(&reason, now);
+            }
             if report.remote_poll.root_changed {
                 self.probe_the_cloud_root_now(now)?;
                 // A probe that landed at once can have found another
@@ -2094,12 +2097,8 @@ impl DaemonRuntime {
         // or its probe held the root, or the feed refused the sign-in:
         // no new work is leased. In the daemon the probe runs on a
         // worker, and the root stays in question until it lands.
-        let paused = paused
-            || !self.cloud_root_ready
-            || self.root_holds.any().is_some()
-            || self.cloud_root_in_question
-            || self.cloud_ancestry_unjudged
-            || self.sign_in_hold;
+        let paused =
+            paused || self.waits_for_a_root() || self.cloud_ancestry_unjudged || self.sign_in_hold;
 
         // One view of the renames in flight for the whole tick.
         let mut move_hints = crate::executor::MoveHints::default();
@@ -4746,9 +4745,13 @@ impl DaemonRuntime {
             || self.local_root_unknown.is_some()
     }
 
-    /// [`Self::waits_for_the_local_root`], or the cloud root is held.
+    /// [`Self::waits_for_the_local_root`], or the cloud root is held, is
+    /// not ready, or is in question: no answer about a path counts then.
     fn waits_for_a_root(&self) -> bool {
-        self.waits_for_the_local_root() || self.root_holds.any().is_some()
+        self.waits_for_the_local_root()
+            || self.root_holds.any().is_some()
+            || !self.cloud_root_ready
+            || self.cloud_root_in_question
     }
 
     /// Whether the tick releases and leases no new work: the user
@@ -4756,9 +4759,7 @@ impl DaemonRuntime {
     /// wait of the profile stands.
     fn admits_no_work(&self) -> bool {
         self.app.snapshot().run_state == RunState::Paused
-            || !self.cloud_root_ready
             || self.waits_for_a_root()
-            || self.cloud_root_in_question
             || self.local_root_rules_unknown.is_some()
             || self.cloud_ancestry_unjudged
             || self.neighbour_wait.is_some()
@@ -4783,8 +4784,10 @@ impl DaemonRuntime {
             return;
         }
         self.cloud_root_ready = false;
-        // A cloud that answers that the root is gone is not away.
+        // A cloud that answers that the root is gone is not away. The
+        // next probe says the cause, also when it is the one of before.
         self.cloud_root_away = false;
+        self.cloud_root_error = None;
         // The provider said that the root it works in is not there: the
         // next probe has it take the root again. A check on its way read
         // the root before that news, and what it found is not taken.
@@ -4793,7 +4796,10 @@ impl DaemonRuntime {
         self.cloud_answer_call = None;
         // Retry immediately on the next tick, then at the ensure cadence.
         self.last_cloud_root_attempt_inst = None;
-        logging::warning(
+        // That probe writes the WARNING, with the cause: the root is
+        // missing, it is another folder, or it cannot be read. A root that
+        // it finds in order needs nothing of the user.
+        logging::info(
             "Cloud root became unavailable; blocking sync work until it is re-ensured",
             &[
                 ("cloud_root", self.sync_scope.cloud_root.clone()),
@@ -4845,9 +4851,9 @@ impl DaemonRuntime {
             return Ok(());
         }
         let now_inst = self.clock.now();
-        // A root that was adopted is probed at the root-check cadence
-        // (a stat, cheap); creating one that never existed retries at
-        // the slower ensure cadence. A probe held by the sign-in fails
+        // A root that is missing or was replaced is probed at the
+        // root-check cadence (a stat, cheap); one that cannot be asked, or
+        // that never existed, at the slower ensure cadence. A probe held by the sign-in fails
         // before any request, so it runs at the fast cadence too and a
         // new sign-in is noticed quickly.
         let interval = if self
@@ -4870,6 +4876,7 @@ impl DaemonRuntime {
         let outcome = self.note_the_made_cloud_folder(outcome, answer, now);
         self.cloud_root_seen_missing = matches!(outcome, CloudRootOutcome::Missing);
         let was_away = self.cloud_root_away;
+        let cause_before = self.cloud_root_error.clone();
         self.note_the_probe_of_a_root_not_ready(&outcome);
         self.note_store_answer(&outcome);
         // A probe that read the root got through with the sign-in. The
@@ -5093,8 +5100,14 @@ impl DaemonRuntime {
                 let sign_in_is_stored =
                     self.store_unavailable.is_none() && self.note_stored_sign_in(now);
                 // A cloud that was away and now refuses, or the other
-                // way round, changes what the state says.
-                if first_probe || sign_in_is_stored || was_away != self.cloud_root_away {
+                // way round, changes what the state says, and so does
+                // another cause: the state names it.
+                let says_more =
+                    was_away != self.cloud_root_away || cause_before != self.cloud_root_error;
+                if first_probe
+                    || sign_in_is_stored
+                    || (says_more && self.app.snapshot().run_state != RunState::Paused)
+                {
                     self.restore_run_state_after_root_recovery("cloud root checked");
                 }
             }
@@ -5485,7 +5498,7 @@ impl DaemonRuntime {
         let (changed, warned) = self.note_the_cloud_cause(
             failure,
             away,
-            "The cloud folder cannot be checked for a cause that stays; sync goes on",
+            "The cloud folder cannot be checked for a cause that stays; the check is tried again",
         );
         if changed && self.app.snapshot().run_state != RunState::Paused {
             self.restore_run_state_after_root_recovery("the cloud answers again");
@@ -9157,7 +9170,17 @@ impl DaemonRuntime {
             // adopted one, and an answer about a path would act on it.
             // The answer waits: for the root that comes back, or for the
             // answer about the root, which closes it.
-            if decision.scope == crate::state_db::DecisionScope::Path && self.waits_for_a_root() {
+            // One that only leaves things as they are asks nothing of the
+            // cloud, and does not wait for one that is offline.
+            let waits = match (decision.kind.as_str(), decision.choice.as_deref()) {
+                (crate::unsyncable::DECISION_KIND, Some(crate::unsyncable::OPTION_SKIP))
+                | (
+                    crate::cloud_only_files::DECISION_KIND,
+                    Some(crate::cloud_only_files::OPTION_KEEP),
+                ) => self.waits_for_the_local_root() || self.root_holds.any().is_some(),
+                _ => self.waits_for_a_root(),
+            };
+            if decision.scope == crate::state_db::DecisionScope::Path && waits {
                 continue;
             }
             // The answer would move or remove what an ignore rule may
@@ -23477,14 +23500,10 @@ mod tests {
         assert_eq!(asked[0].kind, crate::type_mismatch::DECISION_KIND);
     }
 
-    /// An answer about a path waits behind a hold of either root, also
-    /// one that touches no file.
-    #[test]
-    fn an_answer_about_a_path_waits_while_the_cloud_root_is_held() {
-        let mut fixture = BidirectionalFixture::new();
-        fixture.tick(6_000);
+    /// The question about a name that cannot sync.
+    fn ask_about_a_name(fixture: &mut BidirectionalFixture) -> i64 {
         let name = crate::unsyncable::UnsyncableName::backslash(&fixture.watch_root.join("a name"));
-        let id = fixture
+        fixture
             .runtime
             .state_db_mut()
             .create_decision(
@@ -23496,7 +23515,36 @@ mod tests {
                 &serde_json::json!({}),
                 timestamp_ms(fixture.now_ms),
             )
-            .expect("question");
+            .expect("question")
+    }
+
+    /// The cloud is offline and no root is held. `skip` leaves things as
+    /// they are and asks nothing of the cloud, so it is applied at once.
+    #[test]
+    fn an_answer_that_changes_nothing_does_not_wait_for_a_cloud_that_is_offline() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let id = ask_about_a_name(&mut fixture);
+        fixture.runtime.cloud_root_ready = false;
+        fixture.runtime.last_cloud_root_attempt_inst = Some(fixture.runtime.clock.now());
+        let now = timestamp_ms(fixture.now_ms);
+        let state_db = fixture.runtime.state_db_mut();
+        state_db
+            .resolve_decision(id, crate::unsyncable::OPTION_SKIP, now)
+            .expect("answer");
+        fixture.tick(1_000);
+        assert!(!fixture.runtime.cloud_root_ready, "the cloud is still away");
+        let decision = fixture.runtime.state_db().decision(id).expect("read");
+        assert!(decision.is_some_and(|decision| decision.applied_at.is_some()));
+    }
+
+    /// An answer about a path waits behind a hold of either root, also
+    /// one that touches no file.
+    #[test]
+    fn an_answer_about_a_path_waits_while_the_cloud_root_is_held() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let id = ask_about_a_name(&mut fixture);
         let away = fixture._temp.path().join("away");
         std::fs::rename(&fixture.cloud_root, &away).expect("the cloud folder leaves");
         for _ in 0..6 {
@@ -23577,6 +23625,40 @@ mod tests {
                 && fixture.runtime.running_reconcile_intent_id.is_none()
                 && fixture.runtime.state_db().queue_depth().expect("depth") == 0
         });
+    }
+
+    /// The cloud root is in question, or not ready, and no hold stands yet.
+    /// A walk that got a listing meanwhile judges nothing by it until the
+    /// root is known, and then goes on from its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_judges_nothing_while_the_cloud_root_is_in_doubt() {
+        for in_question in [true, false] {
+            let (mut fixture, hold) = BidirectionalFixture::new_with_listing_hold();
+            let asked = a_walk_that_waits_for_the_cloud(&mut fixture, &hold);
+            std::fs::remove_dir_all(fixture.cloud_root.join("Top")).expect("the folder goes");
+            hold.set(false);
+            the_listing_lands(&mut fixture);
+            fixture.root_check_just_ran();
+            fixture.runtime.last_cloud_root_attempt_inst = Some(fixture.runtime.clock.now());
+            fixture.runtime.cloud_root_in_question = in_question;
+            fixture.runtime.cloud_root_ready = in_question;
+            for _ in 0..5 {
+                fixture.tick(1);
+                assert_eq!(
+                    path_questions(&fixture),
+                    asked,
+                    "in question: {in_question}"
+                );
+            }
+
+            fixture.runtime.cloud_root_in_question = false;
+            fixture.runtime.cloud_root_ready = true;
+            crate::test_wait::until("the walk goes on", || {
+                fixture.tick(1);
+                path_questions(&fixture).len() == asked.len() - 1
+            });
+        }
     }
 
     /// A command that died between the two renames of its answer, on a
@@ -37039,5 +37121,212 @@ mod tests {
                 .any(|entry| entry.kind == constants::timeline::KIND_RECONCILE),
             "a reconcile request must land on the activity timeline"
         );
+    }
+
+    /// The name and the content of each file of the user under `root`.
+    fn files_of_the_user(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+        local_tree_state(root)
+            .into_iter()
+            .filter(|(_, (is_folder, _, _))| !is_folder)
+            .filter_map(|(path, _)| {
+                let name = path.strip_prefix(root).ok()?.to_str()?.to_string();
+                let text = std::fs::read(&path).ok()?;
+                (!name.starts_with(".vapor") && !name.contains("vapor-meta"))
+                    .then(|| (name, String::from_utf8_lossy(&text).into_owned()))
+            })
+            .collect()
+    }
+
+    /// A synced profile, with a scan of everything behind it.
+    fn a_synced_profile(
+        mode: vapor_shared::SyncMode,
+        names: &[&str],
+    ) -> (BidirectionalFixture, impl Fn(&mut BidirectionalFixture)) {
+        let mut fixture = BidirectionalFixture::new_with_mode(mode).watching_the_local_tree();
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        for name in names {
+            for root in [&fixture.watch_root, &fixture.cloud_root] {
+                std::fs::write(root.join(name), b"of the profile").expect("seed");
+            }
+        }
+        let scan = |fixture: &mut BidirectionalFixture| {
+            fixture
+                .runtime
+                .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+                .expect("schedule a scan");
+        };
+        scan(&mut fixture);
+        fixture.converge(30);
+        for name in names {
+            let path = fixture.watch_root.join(name);
+            let row = fixture.runtime.state_db().sync_index(&path);
+            assert!(row.expect("index").is_some(), "{mode:?}: {name} is synced");
+        }
+        (fixture, scan)
+    }
+
+    /// No try of an intent was spent, and none failed.
+    fn assert_no_try_was_spent(fixture: &BidirectionalFixture, case: &str) {
+        let state_db = fixture.runtime.state_db();
+        for intent in state_db.list_queue_intents(64).expect("queue") {
+            assert_eq!(intent.attempt_count, 0, "{case}: {intent:?}");
+            assert!(intent.wait_count <= 4, "{case}, in a circle: {intent:?}");
+        }
+        assert_eq!(state_db.failed_depth().expect("failed"), 0, "{case}");
+    }
+
+    /// Another folder takes the path of the cloud folder, and a scan or the
+    /// changes feed reads it before the check of the root does. Nothing of
+    /// it comes to this device, and nothing of this device goes there. What
+    /// the user changed meanwhile syncs with the adopted folder when that
+    /// is back.
+    #[test]
+    fn another_folder_at_the_path_of_the_cloud_folder_syncs_nothing() {
+        use vapor_shared::SyncMode;
+        let of = |files: &[(&str, &str)]| {
+            files
+                .iter()
+                .map(|(name, text)| (name.to_string(), text.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        for by_a_scan in [true, false] {
+            for mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
+                let case = format!("{mode:?}, by a scan: {by_a_scan}");
+                let (mut fixture, scan) =
+                    a_synced_profile(mode, &["synced.txt", "edited.txt", "not-there.txt"]);
+                let away = fixture._temp.path().join("away");
+                std::fs::rename(&fixture.cloud_root, &away).expect("the cloud folder leaves");
+                std::fs::create_dir(&fixture.cloud_root).expect("another cloud folder");
+                for name in ["synced.txt", "edited.txt", "theirs.txt"] {
+                    std::fs::write(fixture.cloud_root.join(name), b"of another folder")
+                        .expect("another file");
+                }
+                fixture.root_check_just_ran();
+                fixture.runtime.last_cloud_root_attempt_inst = Some(fixture.runtime.clock.now());
+                for (name, text) in [("edited.txt", "an edit"), ("new.txt", "a new file")] {
+                    std::fs::write(fixture.watch_root.join(name), text).expect("the user");
+                }
+                let here = files_of_the_user(&fixture.watch_root);
+                let there = files_of_the_user(&fixture.cloud_root);
+                if by_a_scan {
+                    scan(&mut fixture);
+                } else {
+                    for name in ["synced.txt", "edited.txt", "theirs.txt"] {
+                        fixture.feed.emit_modified(
+                            fixture.cloud_root.join(name),
+                            timestamp_ms(fixture.now_ms),
+                        );
+                    }
+                }
+
+                // The check of the root is due after the second part, and
+                // a request that meets the other folder says so before.
+                for (ticks, advance_ms) in [(5, 1_000), (9, 1_000), (8, 6_000)] {
+                    for _ in 0..ticks {
+                        let now = timestamp_ms(fixture.now_ms + advance_ms);
+                        fixture.feed.set_poll_time(now);
+                        fixture.tick(advance_ms);
+                    }
+                    assert_eq!(files_of_the_user(&fixture.watch_root), here, "{case}");
+                    assert_eq!(files_of_the_user(&fixture.cloud_root), there, "{case}");
+                    let trash = fixture.runtime.trash().expect("trash").list();
+                    assert!(trash.is_empty(), "{case}: {trash:?}");
+                    assert_no_try_was_spent(&fixture, &case);
+                    assert!(!fixture.runtime.cloud_root_ready, "{case}: work goes on");
+                }
+                assert!(
+                    !fixture.cloud_root.join(".vapor").exists(),
+                    "{case}: no trash is made there"
+                );
+                assert!(
+                    open_root_question(&fixture, crate::root_identity::DECISION_KIND),
+                    "{case}: the user is asked about the folder"
+                );
+
+                std::fs::rename(&fixture.cloud_root, fixture._temp.path().join("other"))
+                    .expect("the other folder leaves");
+                std::fs::rename(&away, &fixture.cloud_root).expect("the cloud folder is back");
+                let both = if mode == SyncMode::PullOnly {
+                    of(&[
+                        ("synced.txt", "of the profile"),
+                        ("edited.txt", "of the profile"),
+                        ("not-there.txt", "of the profile"),
+                    ])
+                } else {
+                    of(&[
+                        ("synced.txt", "of the profile"),
+                        ("edited.txt", "an edit"),
+                        ("not-there.txt", "of the profile"),
+                        ("new.txt", "a new file"),
+                    ])
+                };
+                for _ in 0..60 {
+                    let now = timestamp_ms(fixture.now_ms + 6_000);
+                    fixture.feed.set_poll_time(now);
+                    fixture.tick(6_000);
+                }
+                assert_eq!(files_of_the_user(&fixture.watch_root), both, "{case}");
+                assert_eq!(files_of_the_user(&fixture.cloud_root), both, "{case}");
+            }
+        }
+    }
+
+    /// The changes feed meets the other folder with no work in the queue:
+    /// the profile holds then, and not only at the next check of the root.
+    #[test]
+    fn a_poll_that_meets_another_cloud_folder_holds_the_profile_at_once() {
+        let (mut fixture, _) = a_synced_profile(vapor_shared::SyncMode::TwoWay, &["synced.txt"]);
+        std::fs::rename(&fixture.cloud_root, fixture._temp.path().join("away"))
+            .expect("the cloud folder leaves");
+        std::fs::create_dir(&fixture.cloud_root).expect("another cloud folder");
+        fixture.root_check_just_ran();
+        fixture.runtime.last_cloud_root_attempt_inst = Some(fixture.runtime.clock.now());
+        for _ in 0..3 {
+            fixture.tick(1_000);
+        }
+        assert!(!fixture.runtime.cloud_root_ready);
+    }
+
+    /// The marker of the cloud folder cannot be read. That says nothing
+    /// about another folder: nobody is asked, nothing syncs, the status is
+    /// an error, and the work goes on when the marker can be read.
+    #[cfg(unix)]
+    #[test]
+    fn work_waits_with_no_try_spent_while_the_marker_of_the_cloud_root_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut fixture, _) = a_synced_profile(vapor_shared::SyncMode::TwoWay, &["synced.txt"]);
+        let marker = vapor_providers::root_marker::marker_path(&fixture.cloud_root);
+        let mode = |mode| {
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        mode(0o000);
+        if std::fs::read(&marker).is_ok() {
+            // No permission stops this user.
+            return;
+        }
+        std::fs::write(fixture.watch_root.join("new.txt"), b"a new file").expect("new file");
+        for _ in 0..180 {
+            fixture.tick(1_000);
+        }
+        assert!(!fixture.cloud_root.join("new.txt").exists());
+        assert_no_try_was_spent(&fixture, "an unreadable marker");
+        let status = fixture.runtime.app.snapshot();
+        assert_eq!(status.run_state, vapor_shared::RunState::Error);
+        assert!(
+            status.reason.contains("cannot read the root marker"),
+            "the status says why: {}",
+            status.reason
+        );
+        let open = fixture.runtime.state_db().decisions(false).expect("read");
+        assert!(open.is_empty(), "nobody is asked: {open:?}");
+
+        mode(0o644);
+        let sent = fixture.cloud_root.join("new.txt");
+        assert!(fixture.tick_until(6_000, |_| sent.exists()));
     }
 }

@@ -37,6 +37,7 @@ use vapor_platform::fs_ops::atomic_noclobber_rename;
 use vapor_shared::constants;
 
 use super::cloud_trash::restored_name;
+use super::taken_root::OpenRoot;
 use super::{cloud_trash_root, no_place_in_trash, place_in_trash, remove_empty_trash_folders};
 
 /// The folder of one install and one profile in the comparing area of
@@ -122,25 +123,26 @@ impl ComparingArea {
     /// is `NotFound` only when the object is gone.
     pub(super) fn take_in(
         &self,
-        root: &Path,
+        root: &OpenRoot,
         source: &Path,
         relative: &Path,
     ) -> io::Result<PathBuf> {
-        let folder = self.folder(root);
+        let folder = self.folder(root.path());
         for _ in 0..constants::provider::CLOUD_TRASH_PLACE_ATTEMPTS {
-            fs::create_dir_all(&folder).map_err(|error| no_place_in_trash(&error))?;
+            root.make_folders(&folder)
+                .map_err(|error| no_place_in_trash(&error))?;
             let entry = folder.join(format!(
                 "{}-{}",
                 self.run,
                 self.next.fetch_add(1, Ordering::Relaxed)
             ));
-            match fs::create_dir(&entry) {
+            match root.make_folder(&entry) {
                 Ok(()) => {
                     let place = entry.join(relative);
-                    return match place_in_trash(source, &place) {
+                    return match place_in_trash(root, source, &place) {
                         Ok(()) => Ok(place),
                         Err(error) => {
-                            remove_empty_trash_folders(root, &place);
+                            remove_empty_trash_folders(root.path(), &place);
                             Err(error)
                         }
                     };

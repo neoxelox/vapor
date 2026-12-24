@@ -47,7 +47,6 @@ const EXPECTED_WARNINGS: &[&str] = &[
     "Kept both versions on download-apply",
     "Remote changed since last sync; preserving it over a local deletion",
     "A one-way mode needs the user's confirmation",
-    "Cloud root became unavailable",
     "Sync root is missing",
     "Cloud root",
     "Configuration keys changed",
@@ -2814,10 +2813,7 @@ mod tests {
             "a run with no fill"
         );
         assert!(
-            !explained_by_a_full_cloud(
-                "1500 [WARNING] (vapord): Cloud root became unavailable",
-                &spans
-            ),
+            !explained_by_a_full_cloud("1500 [WARNING] (vapord): Sync root is missing", &spans),
             "another warning in the span"
         );
     }
