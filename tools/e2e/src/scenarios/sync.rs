@@ -149,6 +149,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: offline_same_size_edit,
         },
         Scenario {
+            id: "S297",
+            name: "another-file-of-the-same-size-and-time",
+            proves: "a package folder that a tool replaced while the daemon was down, and a file that tar put over the old one, sync although each file has the size and the time of the one before; a new copy with the same content is not sent again",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: another_file_of_the_same_size_and_time,
+        },
+        Scenario {
             id: "S41",
             name: "offline-same-size-cloud-edit",
             proves: "a cloud edit made while the daemon was down that keeps the byte count is found by the startup reconcile and downloaded, with no conflict copy",
@@ -1333,6 +1341,86 @@ fn offline_same_size_edit(ctx: &mut Ctx) -> Result<(), Failure> {
         "the cloud copy does not carry the offline edit"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn another_file_of_the_same_size_and_time(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The date that npm gives each file of a package.
+    let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(499_162_500);
+    let package = |folder: &std::path::Path, version: &str| -> Result<(), Failure> {
+        for (name, body) in [
+            ("LICENSE", "the same for all".to_string()),
+            ("index.js", format!("module.exports = '{version}';")),
+        ] {
+            let file = folder.join(name);
+            write_file(&file, &body)?;
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(time)?;
+        }
+        Ok(())
+    };
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let mark = ctx.mark();
+    package(&home.local.join("replaced"), "1.0")?;
+    package(&home.local.join("unpacked"), "1.0")?;
+    ctx.converge_from(&mark, 4, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+    let licences = ["replaced/LICENSE", "unpacked/LICENSE"].map(|path| home.cloud.join(path));
+    let sent = [inode_of(&licences[0])?, inode_of(&licences[1])?];
+    // A file system can give the inode of a removed file to the next one, so
+    // the time when the file was made counts too.
+    let which_file = |path: &std::path::Path| -> Result<_, Failure> {
+        Ok((inode_of(path)?, fs::metadata(path)?.created().ok()))
+    };
+    let old = which_file(&home.local.join("unpacked/index.js"))?;
+
+    let new = ctx.sandbox.root.join("new");
+    package(&new.join("replaced"), "1.1")?;
+    fs::remove_dir_all(home.local.join("replaced"))?;
+    fs::rename(new.join("replaced"), home.local.join("replaced"))?;
+    package(&new.join("unpacked"), "1.1")?;
+    let archive = new.join("package.tar");
+    let tar = |action: &str, folder: &std::path::Path| -> Result<(), Failure> {
+        let mut command = std::process::Command::new("tar");
+        command.arg(action).arg(&archive).arg("-C").arg(folder);
+        if action == "-cf" {
+            command.arg("unpacked");
+        }
+        let status = command.status()?;
+        ensure!(status.success(), "tar {action} ended with {status}");
+        Ok(())
+    };
+    tar("-cf", &new)?;
+    tar("-xf", &home.local)?;
+    let unpacked = home.local.join("unpacked/index.js");
+    let (now, modified) = (which_file(&unpacked)?, fs::metadata(&unpacked)?.modified()?);
+    ensure!(
+        now != old && modified == time,
+        "tar did not put another file of the same time there: {old:?}, then {now:?} of {modified:?}"
+    );
+
+    ctx.start_daemon()?;
+    for folder in ["replaced", "unpacked"] {
+        let path = std::path::Path::new(folder).join("index.js");
+        ctx.wait_same_content(
+            &home.local.join(&path),
+            &home.cloud.join(&path),
+            Duration::from_secs(60),
+        )?;
+        ensure!(
+            read_string(&home.cloud.join(&path))? == "module.exports = '1.1';",
+            "the cloud does not hold the new version of {folder}"
+        );
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        [inode_of(&licences[0])?, inode_of(&licences[1])?] == sent,
+        "a copy with the same content went to the cloud again"
+    );
     Ok(())
 }
 

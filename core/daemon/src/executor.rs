@@ -42,6 +42,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::event_intents::PendingIntentKind;
 use crate::files_aside::FileAside;
 use crate::local_hash::{DisplacedFileCheck, LocalFileHash, LocalHashes, TouchedFileCheck};
+use crate::local_version::LocalVersion;
 use crate::provider_jobs::{
     FileMark, HiddenObject, JobContext, LocalWorkError, MoveSource, ProbeHash, ProbeRequest,
     ProbeResult, ProviderJobKind, ProviderJobOutcome, TransferDirection, TransferPhase,
@@ -681,7 +682,7 @@ struct TransferPlan {
     /// (size, mtime) captured when the hash stage opened the file. Lets
     /// the post-upload index write detect a mid-transfer edit and decline
     /// to record a stale mtime.
-    hashed_local_state: Option<(u64, Option<SystemTime>)>,
+    hashed_local_state: Option<(u64, Option<LocalVersion>)>,
     /// For a download, the op-id tag on the remote object being fetched
     /// (the id of whichever device wrote it). Recorded as the sync
     /// index's `last_op_id` so a later upload of this path can correlate
@@ -722,6 +723,9 @@ struct TransferPlan {
     /// For a deletion in the cloud, whether the planner's probe found a
     /// folder at the path.
     is_folder: bool,
+    /// The hash of the row, for work that only compares the file here with it
+    /// ([`PendingIntentKind::CompareContent`]).
+    compares_with: Option<String>,
     /// What told each folder above the file of an upload from another one at
     /// its path, before the file was read. By the end of the upload the user
     /// can have another folder there.
@@ -2985,7 +2989,7 @@ impl StagedExecutor {
                         &plan,
                         &source.content_hash,
                         source.size_bytes,
-                        local_time_of_the_hashed_file(&plan),
+                        local_version_of_the_hashed_file(&plan),
                         source.remote_modified_at,
                         &plan.op_id,
                         now,
@@ -4091,11 +4095,11 @@ impl StagedExecutor {
                             displaced.as_ref(),
                         );
                         apply_downloaded_payload(env, &plan, rename_over)
-                            .map(|modified_at| {
+                            .map(|version| {
                                 DownloadApply::Landed(Landed {
                                     displaced: replaced,
                                     kept_both: false,
-                                    modified_at,
+                                    version,
                                 })
                             })
                             .map_err(|error| {
@@ -4188,7 +4192,7 @@ impl StagedExecutor {
                                 Some(plan.op_id.clone()),
                                 Some(outcome.content_hash.clone()),
                                 Some(outcome.bytes_total),
-                                landed.modified_at,
+                                landed.version.map(|version| version.modified_at),
                                 now,
                             );
                             record_download_index(
@@ -4196,7 +4200,7 @@ impl StagedExecutor {
                                 &plan,
                                 &outcome.content_hash,
                                 outcome.bytes_total,
-                                landed.modified_at,
+                                landed.version,
                                 outcome.remote_modified_at,
                                 now,
                             );
@@ -4635,7 +4639,7 @@ impl StagedExecutor {
         match StreamingFileHash::open(&plan.local_path, env.hash_algorithm) {
             Ok(hasher) => {
                 plan.hashed_local_state =
-                    metadata.map(|metadata| (metadata.len(), metadata.modified().ok()));
+                    metadata.map(|metadata| (metadata.len(), LocalVersion::of(&metadata)));
                 Ok(Some(self.dispatch_hash(
                     app, env, intent, permit, plan, hasher, now_inst,
                 )))
@@ -4797,6 +4801,12 @@ impl StagedExecutor {
         match outcome {
             ProviderJobOutcome::Hashed(Ok(content_hash)) => {
                 app.release_work(permit);
+                if let Some(synced_hash) = &plan.compares_with {
+                    let holds_what_synced = *synced_hash == content_hash;
+                    settle_a_comparison(state_db, env.sync_mode, &plan, holds_what_synced, now)?;
+                    self.complete(state_db, &intent, report)?;
+                    return Ok(None);
+                }
                 plan.content_hash = Some(content_hash);
                 self.step_waiting_for_upload(
                     app, state_db, env, intent, plan, now_inst, now, now_inst, report,
@@ -4990,8 +5000,8 @@ impl StagedExecutor {
             );
             // The deletion trusts the size and the time of the row, and reads
             // no large file again.
-            if let Some(modified_at) = local_time_of_the_hashed_file(&plan) {
-                state_db.set_sync_index_local_time(&plan.local_path, modified_at)?;
+            if let Some(version) = local_version_of_the_hashed_file(&plan) {
+                state_db.set_sync_index_local_version(&plan.local_path, version)?;
             }
             state_db.enqueue_intents_coalesced(
                 &[(
@@ -5379,7 +5389,8 @@ impl StagedExecutor {
         // refuses it by the hash.
         if let Some(hashed) = plan.hashed_local_state
             && let Ok(current) = fs::symlink_metadata(&plan.local_path)
-            && (current.len(), current.modified().ok()) != hashed
+            && (current.len(), current.modified().ok())
+                != (hashed.0, hashed.1.map(|version| version.modified_at))
         {
             app.release_work(permit);
             let changed = ProviderError::new(
@@ -6766,8 +6777,10 @@ fn respelling_to_carry(
     refused: &BTreeSet<(PathBuf, PathBuf)>,
 ) -> Option<(Respelling, RemotePath, RemotePath)> {
     let local_root = env.local_root?;
-    if intent.kind == PendingIntentKind::ReconcileSubtree
-        || intent.remote_path.is_some()
+    if matches!(
+        intent.kind,
+        PendingIntentKind::ReconcileSubtree | PendingIntentKind::CompareContent
+    ) || intent.remote_path.is_some()
         || !env.sync_mode.allows_local_to_remote()
         || !app.provider().capabilities().supports_server_side_move
         || !intent.path.starts_with(local_root)
@@ -7798,6 +7811,7 @@ fn plan_intent(
             | PendingIntentKind::Delete
             | PendingIntentKind::Download
             | PendingIntentKind::ApplyRemoteDelete
+            | PendingIntentKind::CompareContent
     ) && path_here.outside
     {
         return PlanOutcome::Noop(ON_ANOTHER_VOLUME);
@@ -7857,6 +7871,9 @@ fn plan_intent(
     }
 
     match intent.kind {
+        PendingIntentKind::CompareContent => {
+            plan_compare(env, state_db, intent, path_here, remote_path, op_id)
+        }
         PendingIntentKind::Upload | PendingIntentKind::Rename => {
             if let Some(outcome) = nothing_behind_a_link(local_root, &intent.path) {
                 return outcome;
@@ -7952,6 +7969,7 @@ fn plan_intent(
                 delete_only: None,
                 probed_at: None,
                 is_folder: false,
+                compares_with: None,
                 folders_here: Vec::new(),
             };
             // Best-effort: probe the remote object's op-id so the sync
@@ -8183,6 +8201,7 @@ fn plan_delete(
         delete_only: None,
         probed_at: None,
         is_folder: false,
+        compares_with: None,
         folders_here: Vec::new(),
     };
     // Every mode probes first: the stat tells a directory (which
@@ -9152,19 +9171,14 @@ fn what_tells_the_folders_above(local_root: Option<&Path>, path: &Path) -> Vec<(
         .collect()
 }
 
-/// Plans an upload. Two-way mode probes the remote for its conflict
-/// guard (continuing in [`continue_plan_upload`]). A `push-only` mirror
-/// probes it to send only what the cloud does not hold already
-/// (continuing in [`continue_plan_mirror_upload`]), and overwrites with
-/// no guard: strict mirror overwrites by design.
-fn plan_upload(
+/// The plan of an upload before anything is known of the two sides.
+fn new_upload_plan(
     env: &ExecutionEnv<'_>,
-    state_db: &mut DurableStateDb,
     intent: &DurableIntentRecord,
     remote_path: RemotePath,
     op_id: String,
-) -> PlanOutcome {
-    let plan = TransferPlan {
+) -> TransferPlan {
+    TransferPlan {
         remote_path,
         op_id,
         local_path: intent.path.clone(),
@@ -9185,8 +9199,106 @@ fn plan_upload(
         delete_only: None,
         probed_at: None,
         is_folder: false,
+        compares_with: None,
         folders_here: what_tells_the_folders_above(env.local_root, &intent.path),
+    }
+}
+
+/// The end of a comparison ([`plan_compare`]). The same content is what synced:
+/// the row takes the version of this file. Other content is an edit: the row
+/// loses its time, so no quick check passes on it, and the file goes the way of
+/// each edit. Of a file that changed while it was read, nothing is known: its
+/// event is on its way.
+fn settle_a_comparison(
+    state_db: &mut DurableStateDb,
+    sync_mode: vapor_shared::SyncMode,
+    plan: &TransferPlan,
+    holds_what_synced: bool,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let Some(version) = local_version_of_the_hashed_file(plan) else {
+        return Ok(());
     };
+    if holds_what_synced {
+        return state_db.set_sync_index_local_version(&plan.local_path, version);
+    }
+    crate::logging::info(
+        "Another file with the size and the time of the synced one is here; it is compared as an edit",
+        &[("path", plan.local_path.display().to_string())],
+    );
+    let kind = if sync_mode.allows_local_to_remote() {
+        PendingIntentKind::Upload
+    } else {
+        PendingIntentKind::Download
+    };
+    state_db.in_one_write(|state_db| {
+        state_db.compare_the_content_of(&plan.local_path)?;
+        state_db.enqueue_intents_coalesced(
+            &[(plan.local_path.clone(), kind, now)],
+            crate::safeguards::IntentSource::ReconcileBacklog,
+        )?;
+        Ok(())
+    })
+}
+
+/// Plans the comparison of a file that took the place of a synced one, with
+/// its size and its time. A scan found it, and the cloud holds what the row
+/// says. Only the file here is read, and the cloud is asked nothing. A file
+/// that changed since the scan has an event of its own.
+fn plan_compare(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    intent: &DurableIntentRecord,
+    path_here: &PathOnThisDevice<'_>,
+    remote_path: RemotePath,
+    op_id: String,
+) -> PlanOutcome {
+    const NOTHING_TO_COMPARE: &str = "the file is not the one that the scan found";
+    if let Some(outcome) = env
+        .local_root
+        .and_then(|root| nothing_behind_a_link(root, &intent.path))
+    {
+        return outcome;
+    }
+    if let crate::name_collision::LocalSpelling::Other(_) = path_here.spelling() {
+        return PlanOutcome::Noop(NOTHING_TO_COMPARE);
+    }
+    let row = match state_db.synced_row(&intent.path) {
+        Ok(row) => row,
+        Err(error) => {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot read sync index: {error}"),
+            };
+        }
+    };
+    let found = fs::symlink_metadata(&intent.path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .zip(row)
+        .filter(|(file, row)| row.is_only_another_file(file.len(), LocalVersion::of(file)));
+    match found {
+        Some((_, row)) => PlanOutcome::Upload(TransferPlan {
+            compares_with: Some(row.content_hash),
+            ..new_upload_plan(env, intent, remote_path, op_id)
+        }),
+        None => PlanOutcome::Noop(NOTHING_TO_COMPARE),
+    }
+}
+
+/// Plans an upload. Two-way mode probes the remote for its conflict
+/// guard (continuing in [`continue_plan_upload`]). A `push-only` mirror
+/// probes it to send only what the cloud does not hold already
+/// (continuing in [`continue_plan_mirror_upload`]), and overwrites with
+/// no guard: strict mirror overwrites by design.
+fn plan_upload(
+    env: &ExecutionEnv<'_>,
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    remote_path: RemotePath,
+    op_id: String,
+) -> PlanOutcome {
+    let plan = new_upload_plan(env, intent, remote_path, op_id);
     let mirror = match env.sync_mode {
         vapor_shared::SyncMode::TwoWay => false,
         vapor_shared::SyncMode::PushOnly => true,
@@ -10598,7 +10710,7 @@ fn read_for_a_mirror_compare(
         .filter(fs::Metadata::is_file)?;
     (metadata.len() == row.size_bytes
         && metadata.len() <= constants::engine::HASH_STAGE_STEP_BYTES
-        && !row.matches_local(metadata.len(), metadata.modified().ok()))
+        && !row.is_the_file(&metadata))
     .then(|| TouchedFileCheck {
         local_root: Some(local_root.to_path_buf()),
         rows: vec![row],
@@ -10639,10 +10751,10 @@ fn mirror_holds_the_cloud_file(
     if !crate::name_collision::exactly_present(local_path) {
         return None;
     }
-    let (size_bytes, modified_at) = (local.len(), local.modified().ok());
-    let local_untouched = index.matches_local(size_bytes, modified_at);
+    let version = LocalVersion::of(&local);
+    let local_untouched = index.is_the_file(&local);
     if !local_untouched
-        && local_hashes.hash_of(local_path, size_bytes, modified_at) != Some(synced_hash)
+        && local_hashes.hash_of(local_path, local.len(), version) != Some(synced_hash)
     {
         if local_hashes.cut_short() {
             return Some(PlanOutcome::Defer {
@@ -10661,9 +10773,9 @@ fn mirror_holds_the_cloud_file(
             remote.op_id.as_deref().unwrap_or(""),
         )
     })
-    .and_then(|()| match modified_at {
-        Some(modified_at) if !local_untouched => {
-            state_db.set_sync_index_local_time(local_path, modified_at)
+    .and_then(|()| match version {
+        Some(version) if !local_untouched => {
+            state_db.set_sync_index_local_version(local_path, version)
         }
         _ => Ok(()),
     })
@@ -10748,9 +10860,8 @@ fn record_unchanged_remote(
     {
         return a_scan_decides_the_removal(state_db, local_path, now);
     }
-    let local_changed = local.is_ok_and(|metadata| {
-        metadata.is_file() && !index.matches_local(metadata.len(), metadata.modified().ok())
-    });
+    let local_changed =
+        local.is_ok_and(|metadata| metadata.is_file() && !index.is_the_file(&metadata));
     if local_changed {
         state_db
             .enqueue_intents_coalesced(
@@ -10825,7 +10936,7 @@ fn local_move_candidate(
                     || filter.unknown_rules_above(&entry.path).is_some()
             })
             && fs::symlink_metadata(&entry.path).is_ok_and(|metadata| {
-                metadata.is_file() && entry.matches_local(metadata.len(), metadata.modified().ok())
+                metadata.is_file() && entry.is_the_file(&metadata)
             })
             // A copy in another folder than the synced one stays there.
             && !state_db
@@ -10948,14 +11059,15 @@ fn apply_local_move(
     // source that changed in that time is not the cloud object any
     // more, and a file that appeared at the target must not be
     // replaced: the download takes over, and it keeps both.
-    let untouched = size_and_time(&source.path)
-        .filter(|(size_bytes, modified_at)| source.matches_local(*size_bytes, *modified_at));
+    let untouched = fs::symlink_metadata(&source.path)
+        .ok()
+        .filter(|metadata| metadata.is_file() && source.is_the_file(metadata));
     #[cfg(test)]
     hooks::run(&hooks::BEFORE_A_LOCAL_MOVE);
     // The time of the file that was compared. A program can save the file
     // before the rename or right after it: the file then differs from
     // what is recorded below, and goes up as an edit.
-    let Some((_, local_modified_at)) = untouched else {
+    let Some(local) = untouched.map(|metadata| LocalVersion::of(&metadata)) else {
         return PlanOutcome::Download(plan);
     };
     if fs_ops::noclobber_rename_on_this_device(&source.path, &plan.local_path).is_err() {
@@ -10976,7 +11088,7 @@ fn apply_local_move(
         plan.remote_op_id.clone(),
         Some(source.content_hash.clone()),
         Some(source.size_bytes),
-        local_modified_at,
+        local.map(|local| local.modified_at),
         now,
     );
     write_sync_index_entry(
@@ -10984,7 +11096,7 @@ fn apply_local_move(
         &plan,
         &source.content_hash,
         source.size_bytes,
-        local_modified_at,
+        local,
         Some(remote.modified_at),
         plan.remote_op_id.as_deref().unwrap_or(""),
         now,
@@ -11995,14 +12107,14 @@ fn differs_from_indexed_content(
     index: &crate::state_db::SyncIndexEntry,
     local_hashes: &LocalHashes,
 ) -> bool {
-    let (size_bytes, modified_at) = (metadata.len(), metadata.modified().ok());
+    let (size_bytes, version) = (metadata.len(), LocalVersion::of(metadata));
     if size_bytes != index.size_bytes {
         return true;
     }
-    if index.matches_local(size_bytes, modified_at) {
+    if index.is_the_file(metadata) {
         return false;
     }
-    local_hashes.hash_of(path, size_bytes, modified_at) != Some(index.content_hash.as_str())
+    local_hashes.hash_of(path, size_bytes, version) != Some(index.content_hash.as_str())
 }
 
 /// The index rows a cloud deletion of `path` is checked against: the
@@ -12177,7 +12289,7 @@ fn record_upload_index(
         plan,
         content_hash,
         size_bytes,
-        local_time_of_the_hashed_file(plan),
+        local_version_of_the_hashed_file(plan),
         remote_modified_at,
         last_op_id,
         now,
@@ -12251,34 +12363,31 @@ fn size_of_the_hashed_file(plan: &TransferPlan) -> u64 {
         .map_or_else(|| local_size(&plan.local_path), |(size, _)| size)
 }
 
-/// The local modification time for an index row that holds the hash
-/// which `plan` read: the time of the file now, when the file is as it
-/// was at that read. A file that changed since (a save during the
-/// transfer) gets no time. With the time of the save next to the hash
+/// The version of the file here for an index row that holds the hash
+/// which `plan` read: the one that was read, when the file still has its
+/// size and its time. A file that changed since (a save during the
+/// transfer) gives none. With the time of the save next to the hash
 /// from before it, the quick check would pass on the row, and the save
 /// would stay on this device. A row with no time makes the next look
-/// read the file. A file that is gone gives the time that it had at the
-/// read: with its folder it can be under another name here, and the
-/// size and the time of the row are what pairs the two names.
-fn local_time_of_the_hashed_file(plan: &TransferPlan) -> Option<SystemTime> {
+/// read the file. The number is the one of the file that was read, never of
+/// the file now: another file with the same size and time can have taken the
+/// path, and the next scan finds it by its number. A file that is gone gives
+/// the version that it had at the read: with its folder it can be under
+/// another name here, and the size and the time of the row are what pairs the
+/// two names.
+fn local_version_of_the_hashed_file(plan: &TransferPlan) -> Option<LocalVersion> {
     let current = fs::symlink_metadata(&plan.local_path);
-    let current_mtime = current
-        .as_ref()
-        .ok()
-        .and_then(|metadata| metadata.modified().ok());
-    let current_size = current.as_ref().ok().map(fs::Metadata::len);
-    match (plan.hashed_local_state, current) {
-        (Some((_, hashed_mtime)), Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            hashed_mtime
+    let Some((hashed_size, hashed)) = plan.hashed_local_state else {
+        return LocalVersion::of(&current.ok()?);
+    };
+    let is_as_it_was = match current {
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(metadata) => {
+            metadata.len() == hashed_size
+                && metadata.modified().ok() == hashed.map(|version| version.modified_at)
         }
-        (Some((hashed_size, hashed_mtime)), _)
-            if current_size == Some(hashed_size) && current_mtime == hashed_mtime =>
-        {
-            current_mtime
-        }
-        (Some(_), _) => None,
-        (None, _) => current_mtime,
-    }
+    };
+    hashed.filter(|_| is_as_it_was)
 }
 
 /// The op-id for the index row of a file whose cloud object this
@@ -12308,7 +12417,7 @@ fn record_download_index(
     plan: &TransferPlan,
     content_hash: &str,
     size_bytes: u64,
-    local_modified_at: Option<SystemTime>,
+    local: Option<LocalVersion>,
     remote_modified_at: Option<SystemTime>,
     now: SystemTime,
 ) {
@@ -12322,7 +12431,7 @@ fn record_download_index(
         plan,
         content_hash,
         size_bytes,
-        local_modified_at,
+        local,
         remote_modified_at,
         last_op_id,
         now,
@@ -12335,16 +12444,16 @@ fn write_sync_index_entry(
     plan: &TransferPlan,
     content_hash: &str,
     size_bytes: u64,
-    local_modified_at: Option<SystemTime>,
+    local: Option<LocalVersion>,
     remote_modified_at: Option<SystemTime>,
     last_op_id: &str,
     now: SystemTime,
 ) {
-    if let Err(error) = state_db.set_sync_index(
+    if let Err(error) = state_db.record_synced_version(
         &plan.local_path,
         content_hash,
         size_bytes,
-        local_modified_at,
+        local,
         remote_modified_at,
         last_op_id,
         now,
@@ -14141,10 +14250,10 @@ struct Landed {
     displaced: Displaced,
     /// A local file that it displaced is next to it as a conflict copy.
     kept_both: bool,
-    /// The modification time of the payload, read before it got its
+    /// The version of the payload, read before it got its
     /// name. A file that a program saves right after the landing has
     /// another one, so the index does not call that file synced.
-    modified_at: Option<SystemTime>,
+    version: Option<LocalVersion>,
 }
 
 /// The file that a downloaded payload took the place of.
@@ -14181,12 +14290,12 @@ fn what_a_mirror_replaces(
         return (Displaced::Nothing, true);
     }
     let synced_hash = index.and_then(|index| known_hash(&index.content_hash));
-    let (size_bytes, modified_at) = (metadata.len(), metadata.modified().ok());
-    let untouched = index.is_some_and(|index| index.matches_local(size_bytes, modified_at));
+    let untouched = index.is_some_and(|index| index.is_the_file(&metadata));
     let held = if untouched {
         synced_hash
     } else {
-        displaced_hash.and_then(|hash| hash.of_file_with(size_bytes, modified_at))
+        displaced_hash
+            .and_then(|hash| hash.of_file_with(metadata.len(), LocalVersion::of(&metadata)))
     };
     let replaced = if held == Some(incoming_hash) {
         Displaced::SameBytes
@@ -14208,13 +14317,13 @@ fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Moves a fully-downloaded staging payload into place atomically and
 /// tags it with the operation id so the watcher echo correlates.
 /// `rename` says whether the payload may replace a file at its path: a
-/// mirror replaces, and `two-way` never does. Returns the modification
-/// time of the payload.
+/// mirror replaces, and `two-way` never does. Returns the version of the
+/// payload.
 fn apply_downloaded_payload(
     env: &mut ExecutionEnv<'_>,
     plan: &TransferPlan,
     rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
-) -> std::io::Result<Option<SystemTime>> {
+) -> std::io::Result<Option<LocalVersion>> {
     let staging = plan
         .staging_path
         .as_ref()
@@ -14222,7 +14331,7 @@ fn apply_downloaded_payload(
     // The staged file sits in the folder of the file. A folder that the
     // user renamed took it along, and is never made again here: the old
     // name would stop the move of the renamed folder to the cloud.
-    let modified_at = fs::symlink_metadata(staging)?.modified().ok();
+    let version = LocalVersion::of(&fs::symlink_metadata(staging)?);
     if is_empty_folder(&plan.local_path) {
         // The cloud put a file where a folder was, and the folder's
         // files are gone already. An empty folder holds nothing to
@@ -14253,7 +14362,7 @@ fn apply_downloaded_payload(
             ],
         );
     }
-    Ok(modified_at)
+    Ok(version)
 }
 
 /// How many times a landing tries to give the payload its name.
@@ -14370,10 +14479,10 @@ fn apply_downloaded_payload_keep_both(
         }
     }
     match landed {
-        Ok(modified_at) => Ok(DownloadApply::Landed(Landed {
+        Ok(version) => Ok(DownloadApply::Landed(Landed {
             displaced,
             kept_both,
-            modified_at,
+            version,
         })),
         Err(_) if name_is_taken => Ok(DownloadApply::NameTaken { kept_both }),
         Err(error) => Err(format!("local apply of downloaded payload failed: {error}")),
@@ -14426,19 +14535,23 @@ impl JudgeOfTheSetAside<'_> {
     /// touched since the last sync, or when their content is the
     /// incoming payload or the indexed content. The tick thread reads no
     /// file: the content is the hash the download worker read, and it
-    /// counts only for the file that has the size and the time the worker
-    /// saw. With no such hash (a large file, a file written after the
+    /// counts only for the file that has the size, the time, and the number
+    /// the worker saw. With no such hash (a large file, a file written after the
     /// worker read it) the file counts as diverged.
     fn needs_no_copy(&self, file: &SetAside) -> Option<Displaced> {
         let (size_bytes, modified_at) = file.seen.as_ref()?.size_and_time();
+        let version = fs::symlink_metadata(file.seen.as_ref()?.aside())
+            .ok()
+            .and_then(|metadata| LocalVersion::of(&metadata))
+            .filter(|version| Some(version.modified_at) == modified_at);
         let hash = self
             .displaced_hash
-            .and_then(|hash| hash.of_file_with(size_bytes, modified_at));
+            .and_then(|hash| hash.of_file_with(size_bytes, version));
         if hash == Some(self.incoming_hash) {
             return Some(Displaced::SameBytes);
         }
         let index = self.index?;
-        (index.matches_local(size_bytes, modified_at) || hash == Some(index.content_hash.as_str()))
+        (index.is_the_version(size_bytes, version) || hash == Some(index.content_hash.as_str()))
             .then_some(Displaced::OtherBytes)
     }
 }
@@ -22194,6 +22307,7 @@ mod tests {
             content_hash: String::new(),
             size_bytes: 7,
             local_modified_at: None,
+            local_number: None,
             remote_modified_at: Some(at),
             last_op_id: String::new(),
             updated_at: at,
@@ -26043,6 +26157,7 @@ mod tests {
             delete_only: None,
             probed_at: None,
             is_folder: false,
+            compares_with: None,
             folders_here: Vec::new(),
         };
         let mut env = ExecutionEnv {
@@ -31512,8 +31627,21 @@ mod tests {
     fn two_new_files_with_the_content_of_one_that_left_do_not_move_one_object_twice() {
         let mut fixture = Fixture::new();
         let left = fixture.local_root.join("left.txt");
-        seed_synced_index(&mut fixture, &left, b"synced");
-        std::fs::write(fixture.cloud_root.join("left.txt"), b"synced").expect("object");
+        let object = fixture.cloud_root.join("left.txt");
+        std::fs::write(&object, b"synced").expect("object");
+        let cloud_time = std::fs::metadata(&object).and_then(|object| object.modified());
+        fixture
+            .state_db
+            .set_sync_index(
+                &left,
+                &hash_hex_of_bytes(b"synced"),
+                6,
+                None,
+                cloud_time.ok(),
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("the row of a synced file");
         let mut slots = Vec::new();
         for class in [WorkClass::SmallUpload, WorkClass::Upload] {
             while let Ok(permit) = fixture.app.try_acquire_work(class) {
@@ -31743,6 +31871,7 @@ mod tests {
             local_modified_at: std::fs::metadata(&path)
                 .and_then(|metadata| metadata.modified())
                 .ok(),
+            local_number: None,
             remote_modified_at: None,
             last_op_id: "op-past".to_string(),
             updated_at: timestamp_ms(0),
@@ -31847,6 +31976,7 @@ mod tests {
                     delete_only: None,
                     probed_at: None,
                     is_folder: false,
+                    compares_with: None,
                     folders_here: Vec::new(),
                 };
                 let outcome = apply_local_move(

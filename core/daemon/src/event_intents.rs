@@ -79,6 +79,10 @@ pub enum PendingIntentKind {
     /// Remote delete → remove the local replica.
     ApplyRemoteDelete,
     ReconcileSubtree,
+    /// Another file with the size and the time of the synced one is at the
+    /// path, and the cloud did not change: read it, and send it only when its
+    /// content differs. A scan finds it.
+    CompareContent,
 }
 
 impl PendingIntentKind {
@@ -92,6 +96,7 @@ impl PendingIntentKind {
             Self::Download => intent::ACTION_DOWNLOAD,
             Self::ApplyRemoteDelete => intent::ACTION_CLOUD_DELETE,
             Self::ReconcileSubtree => intent::ACTION_RECONCILE,
+            Self::CompareContent => intent::ACTION_COMPARE,
         }
     }
 
@@ -108,7 +113,11 @@ impl PendingIntentKind {
     pub fn ends_at_a_hidden_path(self) -> bool {
         matches!(
             self,
-            Self::Upload | Self::Rename | Self::Download | Self::ApplyRemoteDelete
+            Self::Upload
+                | Self::Rename
+                | Self::Download
+                | Self::ApplyRemoteDelete
+                | Self::CompareContent
         )
     }
 }

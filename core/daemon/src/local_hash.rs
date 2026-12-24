@@ -4,9 +4,9 @@
 //! bytes the sync index recorded: before a cloud deletion removes the
 //! file, when a download displaces it, and when a walk finds a file a
 //! crash left set aside. Only a worker reads the file. The tick thread
-//! uses the answer while the file still has the size and the
-//! modification time the worker saw, which is the trust the quick check
-//! gives everywhere else. With no such answer the file counts as
+//! uses the answer while the file still has the size, the modification
+//! time, and the number the worker saw, which is the trust the quick
+//! check gives everywhere else. With no such answer the file counts as
 //! changed, the side that keeps data.
 
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use std::time::SystemTime;
 use vapor_providers::HashAlgorithm;
 use vapor_shared::constants;
 
+use crate::local_version::LocalVersion;
 use crate::state_db::SyncIndexEntry;
 
 /// The size and the modification time of a regular file.
@@ -30,11 +31,14 @@ fn file_state(path: &Path) -> Option<FileState> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
-/// [`file_state`] of a file that is in `local_root` with no link on the
-/// way to it.
-fn file_state_in(local_root: Option<&Path>, path: &Path) -> Option<FileState> {
-    crate::executor::entry_here(local_root, path).ok()?;
-    file_state(path)
+/// The size and the version of a regular file that is in `local_root` with no
+/// link on the way to it, to compare with a row.
+fn version_in(local_root: Option<&Path>, path: &Path) -> Option<(u64, LocalVersion)> {
+    let metadata = crate::executor::entry_here(local_root, path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some((metadata.len(), LocalVersion::of(&metadata)?))
 }
 
 #[cfg(test)]
@@ -57,20 +61,20 @@ pub(crate) fn content_reads_on_this_thread() -> usize {
     CONTENT_READS.with(std::cell::Cell::get)
 }
 
-/// The hash of a local file, with the size and the modification time
-/// the file had when it was read.
+/// The hash of a local file, with the size and the version that the file
+/// had when it was read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LocalFileHash {
     size_bytes: u64,
-    modified_at: SystemTime,
+    version: LocalVersion,
     content_hash: String,
 }
 
 impl LocalFileHash {
-    /// The hash, when the file still has the size and the modification
-    /// time it was read with.
-    pub fn of_file_with(&self, size_bytes: u64, modified_at: Option<SystemTime>) -> Option<&str> {
-        (self.size_bytes == size_bytes && Some(self.modified_at) == modified_at)
+    /// The hash, when the file still has the size and the version it was
+    /// read with. Another file with its size and its time is not that file.
+    pub fn of_file_with(&self, size_bytes: u64, version: Option<LocalVersion>) -> Option<&str> {
+        (self.size_bytes == size_bytes && Some(self.version) == version)
             .then_some(self.content_hash.as_str())
     }
 }
@@ -78,15 +82,15 @@ impl LocalFileHash {
 /// Reads one regular file of at most one hash step. `None` when the
 /// file is larger, cannot be read, or changed while it was read.
 fn hash_small_file(path: &Path, algorithm: HashAlgorithm) -> Option<LocalFileHash> {
-    let (size_bytes, modified_at) = file_state(path)?;
+    let (size_bytes, version) = version_in(None, path)?;
     if size_bytes > constants::engine::HASH_STAGE_STEP_BYTES {
         return None;
     }
     note_content_read();
     let content_hash = vapor_providers::filesystem::hash_hex_of_file_with(path, algorithm).ok()?;
-    (file_state(path)? == (size_bytes, modified_at)).then_some(LocalFileHash {
+    (file_state(path)? == (size_bytes, version.modified_at)).then_some(LocalFileHash {
         size_bytes,
-        modified_at,
+        version,
         content_hash,
     })
 }
@@ -143,14 +147,14 @@ impl LocalHashes {
     }
 
     /// The hash of the file at `path`, when a worker read the file that
-    /// has this size and modification time.
+    /// has this size and version.
     pub fn hash_of(
         &self,
         path: &Path,
         size_bytes: u64,
-        modified_at: Option<SystemTime>,
+        version: Option<LocalVersion>,
     ) -> Option<&str> {
-        self.hashes.get(path)?.of_file_with(size_bytes, modified_at)
+        self.hashes.get(path)?.of_file_with(size_bytes, version)
     }
 }
 
@@ -174,12 +178,11 @@ impl TouchedFileCheck {
         let mut hashes = HashMap::new();
         let mut cut_short = false;
         for row in &self.rows {
-            let Some((size_bytes, modified_at)) =
-                file_state_in(self.local_root.as_deref(), &row.path)
+            let Some((size_bytes, version)) = version_in(self.local_root.as_deref(), &row.path)
             else {
                 continue;
             };
-            if size_bytes != row.size_bytes || row.matches_local(size_bytes, Some(modified_at)) {
+            if size_bytes != row.size_bytes || row.is_the_version(size_bytes, Some(version)) {
                 continue;
             }
             if !may_read() {
@@ -219,13 +222,12 @@ impl DisplacedFileCheck {
         incoming_size_bytes: u64,
         may_read: &dyn Fn() -> bool,
     ) -> Result<Option<LocalFileHash>, HashingOnHold> {
-        let Some((size_bytes, modified_at)) =
-            file_state_in(self.local_root.as_deref(), &self.local_path)
+        let Some((size_bytes, version)) = version_in(self.local_root.as_deref(), &self.local_path)
         else {
             return Ok(None);
         };
         let index = self.index.as_ref();
-        if index.is_some_and(|index| index.matches_local(size_bytes, Some(modified_at))) {
+        if index.is_some_and(|index| index.is_the_version(size_bytes, Some(version))) {
             return Ok(None);
         }
         let size_could_match = size_bytes == incoming_size_bytes
@@ -301,8 +303,8 @@ fn same_bytes(left: &Path, right: &Path) -> Option<(FileState, FileState)> {
     let left = hash_small_file(left, HashAlgorithm::Sha256)?;
     let right = hash_small_file(right, HashAlgorithm::Sha256)?;
     (left.content_hash == right.content_hash).then_some((
-        (left.size_bytes, left.modified_at),
-        (right.size_bytes, right.modified_at),
+        (left.size_bytes, left.version.modified_at),
+        (right.size_bytes, right.version.modified_at),
     ))
 }
 
@@ -322,6 +324,7 @@ mod tests {
             content_hash: hash_hex_of_bytes(body),
             size_bytes: body.len() as u64,
             local_modified_at,
+            local_number: None,
             remote_modified_at: None,
             last_op_id: String::new(),
             updated_at: SystemTime::UNIX_EPOCH,
@@ -329,9 +332,9 @@ mod tests {
         }
     }
 
-    fn state_of(path: &Path) -> (u64, Option<SystemTime>) {
+    fn state_of(path: &Path) -> (u64, Option<LocalVersion>) {
         let metadata = fs::symlink_metadata(path).expect("metadata");
-        (metadata.len(), metadata.modified().ok())
+        (metadata.len(), LocalVersion::of(&metadata))
     }
 
     fn set_modified(path: &Path, modified_at: SystemTime) {
@@ -384,15 +387,15 @@ mod tests {
         assert_eq!(content_reads_on_this_thread() - reads_before, 0);
         assert!(held.cut_short());
 
-        let (size, modified_at) = state_of(&touched);
+        let (size, version) = state_of(&touched);
         assert_eq!(
-            hashes.hash_of(&touched, size, modified_at),
+            hashes.hash_of(&touched, size, version),
             Some(hash_hex_of_bytes(b"same bytes").as_str())
         );
-        let (size, modified_at) = state_of(&untouched);
-        assert_eq!(hashes.hash_of(&untouched, size, modified_at), None);
-        let (size, modified_at) = state_of(&resized);
-        assert_eq!(hashes.hash_of(&resized, size, modified_at), None);
+        let (size, version) = state_of(&untouched);
+        assert_eq!(hashes.hash_of(&untouched, size, version), None);
+        let (size, version) = state_of(&resized);
+        assert_eq!(hashes.hash_of(&resized, size, version), None);
     }
 
     /// A file behind a link is a file of another folder, so its content
@@ -417,8 +420,8 @@ mod tests {
             algorithm: HashAlgorithm::Sha256,
         }
         .run(&|| true);
-        let (size, modified_at) = state_of(&outside.join("a.txt"));
-        assert_eq!(hashes.hash_of(&behind, size, modified_at), None);
+        let (size, version) = state_of(&outside.join("a.txt"));
+        assert_eq!(hashes.hash_of(&behind, size, version), None);
         let displaced = DisplacedFileCheck {
             local_root: Some(root),
             local_path: behind,
@@ -445,13 +448,29 @@ mod tests {
             algorithm: HashAlgorithm::Sha256,
         }
         .run(&|| true);
-        let (size, modified_at) = state_of(&file);
-        assert!(hashes.hash_of(&file, size, modified_at).is_some());
+        let (size, version) = state_of(&file);
+        assert!(hashes.hash_of(&file, size, version).is_some());
 
         // Same size, later time: the bytes may be other bytes now.
-        let later = modified_at.expect("mtime") + Duration::from_secs(5);
+        let version = version.expect("mtime");
+        let later = LocalVersion {
+            modified_at: version.modified_at + Duration::from_secs(5),
+            ..version
+        };
         assert_eq!(hashes.hash_of(&file, size, Some(later)), None);
         assert_eq!(hashes.hash_of(&file, size, None), None);
+
+        // Another file with its size and its time took the path since.
+        let other = temp.path().join("other");
+        fs::write(&other, b"other").expect("another file");
+        set_modified(&other, version.modified_at);
+        fs::rename(&other, &file).expect("it takes the path");
+        let (size, version) = state_of(&file);
+        let is_told_apart = version.expect("mtime").number.is_some();
+        assert_eq!(
+            hashes.hash_of(&file, size, version).is_none(),
+            is_told_apart
+        );
     }
 
     #[test]
@@ -478,8 +497,8 @@ mod tests {
         let row = index_row(&file, b"last sync!", None);
         assert!(read(check(Some(row)), 4).is_some());
         // Untouched since the last sync: the quick check clears it.
-        let (_, modified_at) = state_of(&file);
-        let row = index_row(&file, b"last sync!", modified_at);
+        let version = state_of(&file).1.expect("a time");
+        let row = index_row(&file, b"last sync!", Some(version.modified_at));
         assert!(read(check(Some(row)), 10).is_none());
     }
 
@@ -501,8 +520,8 @@ mod tests {
         assert_eq!(content_reads_on_this_thread() - reads_before, 0);
         // A file that needs no read is no reason to wait.
         assert_eq!(check(None).run(4, &|| false), Ok(None));
-        let (_, modified_at) = state_of(&file);
-        let row = index_row(&file, b"last sync!", modified_at);
+        let version = state_of(&file).1.expect("a time");
+        let row = index_row(&file, b"last sync!", Some(version.modified_at));
         assert_eq!(check(Some(row)).run(10, &|| false), Ok(None));
     }
 

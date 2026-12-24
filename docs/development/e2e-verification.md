@@ -681,6 +681,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S37 | push-only overwrites a same-size cloud edit with no index row for the pair |
 | S38 | a cloud name that would alias a differently-cased local file never rewrites either cloud object, materializes once as a conflict copy, and a second reconcile adds nothing |
 | S39 | a write reported moments before SIGTERM becomes a durable intent at shutdown and uploads right after the restart |
+| S297 | a package folder that a tool replaced while the daemon was down, and a file that `tar` put over the old one, sync although each file has the size and the time of the one before; a new copy with the same content is not sent again |
 | S41 | a cloud edit made while the daemon was down that keeps the byte count is found by the startup reconcile and downloaded, with no conflict copy |
 | S42 | a file removed on this device because the cloud deleted it lands in the trash; `vapor trash list` shows it and `vapor trash restore` brings it back and re-uploads it |
 | S280 | a program that has a file open while a new version comes from the cloud, and writes into it after that, loses nothing: the old version with that write is in the trash with the reason `replaced`, or a conflict copy on both sides when the trash is off; the old version of a file that nobody has open goes to neither, and no temporary name stays in the folder |

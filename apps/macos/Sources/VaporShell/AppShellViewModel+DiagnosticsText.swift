@@ -74,6 +74,7 @@ extension AppShellViewModel {
     case .localDelete: localized("diagnostics_action_local_delete")
     case .cloudDelete: localized("diagnostics_action_cloud_delete")
     case .reconcile: localized("diagnostics_action_reconcile")
+    case .compare: localized("diagnostics_action_compare")
     case nil: action
     }
   }

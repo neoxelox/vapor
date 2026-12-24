@@ -155,6 +155,12 @@ pub mod state {
     pub const NAMES_JOINED: &str = "joined";
     pub const NAMES_APART: &str = "apart";
     pub const NAMES_NOT_SAID: &str = "-";
+    /// What gave the numbers of the files that the sync index holds: the
+    /// number of the adopted local root (on Linux with the time when it
+    /// was made), and a digest of the mark of its volume. A restore or
+    /// another disk gives each file another number, and it has another
+    /// value here.
+    pub const LOCAL_ROOT_NUMBERS_KEY: &str = "root_identity.local_numbers";
     pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
     /// The cloud place where the profile found no folder and makes
     /// one, and the identity of that folder once a try learned it.
@@ -949,6 +955,7 @@ pub mod intent {
     pub const ACTION_LOCAL_DELETE: &str = "local-delete";
     pub const ACTION_CLOUD_DELETE: &str = "cloud-delete";
     pub const ACTION_RECONCILE: &str = "reconcile";
+    pub const ACTION_COMPARE: &str = "compare";
 
     pub const STAGE_QUEUED: &str = "queued";
     pub const STAGE_RETRYING: &str = "retrying";

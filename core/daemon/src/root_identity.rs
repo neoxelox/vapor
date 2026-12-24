@@ -408,6 +408,75 @@ fn settle_names(
     })
 }
 
+/// Says whether the rows hold the number of each file, and takes the numbers
+/// off all of them when something else gave them than the folder and the
+/// volume that are here now. After the restore of a disk each file has another
+/// number, and none was replaced. Returns whether the numbers of a folder
+/// before went. A look that fails changes nothing, and neither does a folder
+/// with no marker: the disk of the root can have left.
+pub fn settle_file_numbers(
+    state_db: &mut DurableStateDb,
+    root: &Path,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let Ok(found) = what_gives_the_numbers(root) else {
+        return Ok(false);
+    };
+    if std::fs::symlink_metadata(root_marker::marker_path(root)).is_err() {
+        return Ok(false);
+    }
+    let key = constants::state::LOCAL_ROOT_NUMBERS_KEY;
+    let noted = state_db.state(key)?.map(|entry| entry.value);
+    if noted != found {
+        state_db.in_one_write(|state_db| {
+            let rows = state_db.forget_the_numbers_of_files()?;
+            if noted.is_some() {
+                crate::logging::info(
+                    "Another volume or folder gives the files their numbers; dropped the ones of the sync index",
+                    &[
+                        ("path", root.display().to_string()),
+                        ("index_rows", rows.to_string()),
+                    ],
+                );
+            }
+            match &found {
+                Some(found) => state_db.set_state(key, found, now).map(|_| ()),
+                None => state_db.delete_state(key).map(|_| ()),
+            }
+        })?;
+    }
+    state_db.keep_the_numbers_of_files(found.is_some());
+    Ok(noted.is_some() && noted != found)
+}
+
+/// The value of [`constants::state::LOCAL_ROOT_NUMBERS_KEY`] for `root`.
+/// `None` on a volume that keeps no numbers. No time of the folder counts on a
+/// Mac: `tar` and `rsync` give the folder that they fill an older date.
+fn what_gives_the_numbers(root: &Path) -> std::io::Result<Option<String>> {
+    #[cfg(test)]
+    if NOTHING_TELLS_FOLDERS_APART.get() {
+        return Ok(None);
+    }
+    if !vapor_platform::fs_ops::volume_keeps_numbers(root)? {
+        return Ok(None);
+    }
+    let folder = what_tells_a_folder_inside(root)
+        .ok_or_else(|| std::io::Error::other("nothing tells the folder"))?;
+    #[cfg(test)]
+    let pinned = VOLUME_MARK.with(|mark| mark.borrow().clone());
+    #[cfg(not(test))]
+    let pinned = None;
+    let mark = match pinned {
+        Some(mark) => Some(mark),
+        None => vapor_platform::fs_ops::mark_of_the_volume_of(root)?,
+    };
+    let volume = mark.map_or_else(
+        || constants::state::NAMES_NOT_SAID.to_string(),
+        |mark| digest_of_a_volume(&mark),
+    );
+    Ok(Some(format!("{folder} {volume}")))
+}
+
 /// The place of a cloud root as one state value: the provider on the
 /// first line, then the folder path. A path alone does not say where a
 /// folder is: `/Vapor` of one provider is no folder of another.
@@ -783,14 +852,18 @@ pub(crate) fn what_tells_the_folder(root: &Path) -> std::io::Result<Option<Strin
             "another folder took the path while Vapor read it",
         ));
     }
-    // A digest: the record shows in the evidence of a question, and a
-    // mark can name a card of the user.
+    Ok(Some(digest_of_a_volume(&mark)))
+}
+
+/// A digest of the mark of a volume: the record shows in the evidence of a
+/// question, and a mark can name a card of the user.
+fn digest_of_a_volume(mark: &str) -> String {
     let digest = Sha256::digest(mark.as_bytes());
     let digest: String = digest[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Ok(Some(format!("{VOLUME_MARK_PREFIX}{digest}")))
+    format!("{VOLUME_MARK_PREFIX}{digest}")
 }
 
 /// Makes a folder at `root` that is another one than the last folder
@@ -4564,6 +4637,66 @@ mod tests {
             let kept = state_db.sync_index(&file).expect("read").is_some();
             assert_eq!(kept, root != "/one", "{root}");
         }
+    }
+
+    /// The numbers go when another disk or another folder gives them. An older
+    /// date on the folder, which `tar` and `rsync` leave, is no other folder. A
+    /// disk that left says nothing, also with an empty folder in its place.
+    #[test]
+    fn only_another_disk_or_folder_takes_the_numbers_off() {
+        let _hooks = DiskHooks;
+        let temp = TempDir::new().expect("temp");
+        let [root, away] = ["root", "away"].map(|name| temp.path().join(name));
+        std::fs::create_dir(&root).expect("root");
+        root_marker::adopt(&root, "dev", at(0)).expect("marker");
+        if what_tells_a_folder_inside(&root).is_none() {
+            return;
+        }
+        let file = root.join("a.txt");
+        let mut state_db = db(&temp);
+        let row = |state_db: &mut DurableStateDb| {
+            let version = crate::local_version::LocalVersion {
+                modified_at: at(1),
+                number: Some(u64::MAX - 1),
+            };
+            state_db
+                .record_synced_version(&file, "hash", 1, Some(version), None, "op", at(1))
+                .expect("row");
+        };
+        let number = |state_db: &DurableStateDb| {
+            let row = state_db.sync_index(&file).expect("read").expect("a row");
+            row.local_number
+        };
+        let settle = |state_db: &mut DurableStateDb| {
+            settle_file_numbers(state_db, &root, at(2)).expect("settle")
+        };
+        VOLUME_MARK.set(Some("one".to_string()));
+        assert!(!settle(&mut state_db), "the first note");
+        row(&mut state_db);
+        assert_eq!(number(&state_db), Some(u64::MAX - 1));
+
+        let folder = std::fs::File::open(&root).expect("the folder");
+        let older = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(499_162_500);
+        folder.set_modified(older).expect("an older date");
+        assert!(!settle(&mut state_db), "an older date");
+        std::fs::rename(&root, &away).expect("the disk leaves");
+        assert!(!settle(&mut state_db), "no folder");
+        std::fs::create_dir(&root).expect("an empty folder");
+        assert!(!settle(&mut state_db), "an empty folder");
+        assert_eq!(number(&state_db), Some(u64::MAX - 1));
+        vapor_platform::fs_ops::remove_empty_folder(&root).expect("it goes");
+        std::fs::rename(&away, &root).expect("the disk is back");
+
+        VOLUME_MARK.set(Some("two".to_string()));
+        assert!(settle(&mut state_db), "another disk");
+        assert_eq!(number(&state_db), None);
+        row(&mut state_db);
+        std::fs::rename(&root, &away).expect("the folder leaves");
+        std::fs::create_dir(&root).expect("a copy of the folder");
+        let marker = root_marker::marker_path(&away);
+        std::fs::copy(marker, root_marker::marker_path(&root)).expect("marker");
+        assert!(settle(&mut state_db), "another folder");
+        assert_eq!(number(&state_db), None);
     }
 
     /// The index goes when the disk takes names in another way than before: by

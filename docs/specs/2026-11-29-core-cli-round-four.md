@@ -571,6 +571,7 @@ the other side loses a file.
 |---|---|
 | D80 | A sync folder or a cloud folder on a disk that takes names in another way starts from an empty index, with no question to the user (coordinator, 2026-12-24). The profile notes whether the disk joins capitals, and the type of its file system. A disk that does not answer changes nothing. |
 | D83 | Two network shares of one type can differ in rarer names: the server of one keeps `Straße.txt` and `Strasse.txt` apart, and the server of the other joins them. The note does not see that. When the user copies the sync folder from the first to the second, at the same path, Vapor can send the content of one file over the other one in the cloud, and the other name goes to the trash of the cloud. The owner accepts this limit (owner, 2026-12-24). |
+| D85 | The sync index keeps the number of each local file next to its size and time (coordinator, 2026-12-24). npm, `tar`, and other tools give each file one fixed time, so a new version can have the size and the time of the old one. Another number makes Vapor read the file on this device. It asks the cloud only when the content differs. |
 
 The address of the share could be a part of the note. It was looked at and
 not taken: a server can change its disk under the same address, so the gap
@@ -1225,6 +1226,20 @@ another one changes there, are built the same day: one pace of 35 seconds
 for SMB and NFS (coordinator, 2026-12-24).
 
 D80 is built 2026-12-24, with a change for each of the two folders.
+
+D85 is built 2026-12-24.
+
+- A volume that keeps no such number (FAT32, exFAT, a network share,
+  Windows) gives the index none, and the check there is the one of size
+  and time as before.
+- The first number of a row compares nothing. A restore of a disk gives
+  each file another number, so another mark of the sync folder takes all
+  numbers off the index before the scan.
+- The limit: a program that writes into the same file and then sets the
+  old time back changes neither the time nor the number. Vapor does not
+  see that edit until the next change of the file. The change time of the
+  file would show it, but a backup, a Finder tag, and a change of the
+  mode set it too, and each of them would cost a read of every file.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.

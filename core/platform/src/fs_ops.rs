@@ -2914,11 +2914,37 @@ fn volume_keeps_change_times_impl(_path: &Path) -> bool {
 /// it. FAT32 and exFAT have no such number and make one up at each mount, and
 /// on a share it belongs to the server. `false` when nobody can say.
 pub fn volume_tells_folders_apart(path: &Path) -> bool {
+    volume_keeps_numbers(path).unwrap_or(false)
+}
+
+/// The question of [`volume_tells_folders_apart`]. An error is no answer: the
+/// disk of `path` can have left.
+pub fn volume_keeps_numbers(path: &Path) -> io::Result<bool> {
     #[cfg(any(test, feature = "copy-hook"))]
     if a_share::is_pretended(path) {
-        return false;
+        return Ok(false);
     }
-    volume_tells_folders_apart_impl(path)
+    volume_keeps_numbers_impl(path)
+}
+
+/// The mark of the volume that holds `path` ([`volume_mark`]).
+pub fn mark_of_the_volume_of(path: &Path) -> io::Result<Option<String>> {
+    volume_mark(&top_of_the_volume(path)?)
+}
+
+/// macOS shows folders of its data volume at `/Users`, so the way up from
+/// `path` does not lead to the top of the volume. The system names it.
+#[cfg(target_os = "macos")]
+fn top_of_the_volume(path: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = file_system_of(path)?.f_mntonname.map(|byte| byte as u8);
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).map_err(io::Error::other)?;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn top_of_the_volume(path: &Path) -> io::Result<PathBuf> {
+    volume_root_of(path)
 }
 
 /// What tells the folder at `path` from another one that takes its path. It
@@ -3001,17 +3027,47 @@ fn what_tells_a_folder_impl(number: u64, metadata: &std::fs::Metadata) -> Option
     (!made.is_zero()).then(|| format!("{number}-{}", made.as_nanos()))
 }
 
+/// The number of a file, which tells it from another one that takes its path
+/// with the same size and time. It stays when the file gets another name on
+/// the volume, and each new file has another one. It counts only on a volume
+/// that keeps the numbers ([`volume_tells_folders_apart`]). `None` where the
+/// system gives none (Windows).
+pub fn number_of_a_file(metadata: &std::fs::Metadata) -> Option<u64> {
+    number_of_a_file_impl(node_of_metadata(metadata)?.number_on_the_volume(), metadata)
+}
+
+/// See [`what_tells_a_folder_impl`]: APFS and HFS+ give no number a second
+/// time.
 #[cfg(target_os = "macos")]
-fn volume_tells_folders_apart_impl(path: &Path) -> bool {
-    file_system_of(path).is_ok_and(|stats| {
-        let kind = stats.f_fstypename.map(|byte| byte as u8);
-        stats.f_flags & libc::MNT_LOCAL as u32 != 0
-            && (kind.starts_with(b"apfs\0") || kind.starts_with(b"hfs\0"))
-    })
+fn number_of_a_file_impl(number: u64, _metadata: &std::fs::Metadata) -> Option<u64> {
+    Some(number)
+}
+
+/// A file system can give the number of a removed file to the next one, so the
+/// time when the file was made is a part of it.
+#[cfg(not(target_os = "macos"))]
+fn number_of_a_file_impl(number: u64, metadata: &std::fs::Metadata) -> Option<u64> {
+    let made = metadata.created().ok()?;
+    let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let made = u64::try_from(made.as_nanos())
+        .ok()
+        .filter(|made| *made != 0)?;
+    // Each bit of the two counts in the product (the constant of FxHash).
+    let mixed =
+        |sum: u64, word: u64| (sum.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    Some(mixed(mixed(0, number), made))
+}
+
+#[cfg(target_os = "macos")]
+fn volume_keeps_numbers_impl(path: &Path) -> io::Result<bool> {
+    let stats = file_system_of(path)?;
+    let kind = stats.f_fstypename.map(|byte| byte as u8);
+    Ok(stats.f_flags & libc::MNT_LOCAL as u32 != 0
+        && (kind.starts_with(b"apfs\0") || kind.starts_with(b"hfs\0")))
 }
 
 #[cfg(target_os = "linux")]
-fn volume_tells_folders_apart_impl(path: &Path) -> bool {
+fn volume_keeps_numbers_impl(path: &Path) -> io::Result<bool> {
     const KEEP_BOTH: [u32; 7] = [
         0x0000_EF53, // ext2, ext3, ext4
         0x5846_5342, // XFS
@@ -3021,12 +3077,12 @@ fn volume_tells_folders_apart_impl(path: &Path) -> bool {
         0xF2F5_2010, // F2FS
         0x0102_1994, // tmpfs
     ];
-    file_system_of(path).is_ok_and(|stats| KEEP_BOTH.contains(&(stats.f_type as u32)))
+    Ok(KEEP_BOTH.contains(&(file_system_of(path)?.f_type as u32)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn volume_tells_folders_apart_impl(_path: &Path) -> bool {
-    false
+fn volume_keeps_numbers_impl(_path: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// The type of the file system that holds `path`, as the host names it:
@@ -3570,11 +3626,10 @@ fn uuid_of_the_volume(path: &std::ffi::CStr) -> io::Result<Option<String>> {
 /// volume, and the links that udev keeps in `/dev/disk/by-uuid` name each
 /// volume by its mark.
 ///
-/// The tick thread can come here through the guard of a removal. That
-/// is within `AGENTS.md` §3: the reads are metadata, the mount table that
-/// the kernel makes in memory, and the links of `/dev`, never a file of
-/// the user, and only for a folder that is the top of a mount and has no
-/// creation time.
+/// The tick thread can come here through the guard of a removal and each
+/// check of the local root. That is within `AGENTS.md` §3: the reads are
+/// metadata, the mount table that the kernel makes in memory, and the
+/// links of `/dev`, never a file of the user.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
@@ -4806,6 +4861,50 @@ mod volume_tests {
             remove_empty_folder(&folder).expect("removal");
             std::fs::create_dir(&folder).expect("another folder in the same moment");
         }
+    }
+
+    /// Two files of one size and one time, as a package tool writes them.
+    #[test]
+    fn a_new_file_with_the_size_and_the_time_of_the_old_one_has_another_number() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [file, moved] = ["file", "moved"].map(|name| temp.path().join(name));
+        let one_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(499_162_500);
+        let write = |content: &[u8]| {
+            std::fs::write(&file, content).expect("file");
+            std::fs::File::options()
+                .append(true)
+                .open(&file)
+                .and_then(|open| open.set_modified(one_time))
+                .expect("the time");
+        };
+        let number =
+            |path: &Path| number_of_a_file(&std::fs::symlink_metadata(path).expect("a file"));
+        write(b"version 1");
+        let before = number(&file);
+        assert_eq!(before.is_some(), cfg!(unix));
+        std::fs::rename(&file, &moved).expect("rename");
+        write(b"version 2");
+        assert_eq!(number(&moved), before);
+        std::fs::remove_file(&moved).expect("the old one goes");
+        std::fs::remove_file(&file).expect("the new one goes");
+        write(b"version 3");
+        if cfg!(unix) {
+            assert_ne!(number(&file), before);
+        }
+    }
+
+    /// A folder deep in a volume knows the mark of it, also behind the folders
+    /// of the data volume that macOS shows at `/`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_knows_the_mark_of_its_volume() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let mark = mark_of_the_volume_of(temp.path()).expect("the mark");
+        assert_eq!(mark.expect("APFS has one").len(), 32);
+        let gone = temp.path().join("gone");
+        assert!(mark_of_the_volume_of(&gone).is_err());
+        assert!(volume_keeps_numbers(&gone).is_err(), "no answer");
+        assert!(!volume_tells_folders_apart(&gone));
     }
 
     #[test]

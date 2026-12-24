@@ -969,9 +969,8 @@ pub(crate) fn file_is_what_its_row_holds(
     path: &Path,
     row: &crate::state_db::SyncIndexEntry,
 ) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| {
-        metadata.is_file() && row.matches_local(metadata.len(), metadata.modified().ok())
-    })
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && row.is_the_file(&metadata))
 }
 
 /// How many of `rows` index rows must be unchanged in a folder that is

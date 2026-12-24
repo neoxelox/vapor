@@ -456,6 +456,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   - `local-delete`: a delete made on this device, carried to the cloud.
   - `cloud-delete`: a delete made in the cloud, applied on this device.
   - `reconcile`: a subtree the reconcile walk still has to compare.
+  - `compare`: another file with the size and the time of the synced
+    one, which is read on this device and sent only when its content
+    differs.
 - `stage` says where it is (`constants::intent::STAGE_*`). Two values
   describe the durable queue, the rest mirror the staged executor:
   - `queued`, in the durable queue, waiting to be leased.

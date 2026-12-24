@@ -7547,7 +7547,8 @@ impl DaemonRuntime {
     /// still name the path before, and they go before anything reads
     /// them: the scan of the start with them. Each look asks how the disk
     /// takes names, because a disk can change while the daemon runs, and
-    /// the index goes when that changed. Returns whether anything went.
+    /// the index goes when that changed. The numbers of the files go when
+    /// another disk gave them. Returns whether a scan is owed.
     fn settle_the_local_place(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
         let Some(local_root) = self.sync_scope.local_root.clone() else {
             return Ok(false);
@@ -7557,7 +7558,9 @@ impl DaemonRuntime {
         self.local_place_settled = true;
         let is_on_another_disk =
             crate::root_identity::settle_local_names(&mut self.state_db, &local_root, now)?;
-        Ok(moved || is_on_another_disk)
+        let has_other_numbers =
+            crate::root_identity::settle_file_numbers(&mut self.state_db, &local_root, now)?;
+        Ok(moved || is_on_another_disk || has_other_numbers)
     }
 
     /// Acts on what a look at the local root found: the hold it starts
@@ -13247,9 +13250,11 @@ fn own_rename_echo(
             }
             Ok(metadata) => {
                 metadata.is_file()
-                    && state_db.sync_index(path).ok().flatten().is_some_and(|row| {
-                        row.matches_local(metadata.len(), metadata.modified().ok())
-                    })
+                    && state_db
+                        .sync_index(path)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|row| row.is_the_file(&metadata))
             }
             Err(_) => false,
         };

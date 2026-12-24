@@ -509,7 +509,9 @@ impl SharedEventPathFilter {
     ) -> Option<UnknownRules> {
         match kind {
             PendingIntentKind::ReconcileSubtree => self.unknown_rules_at_or_above(path),
-            PendingIntentKind::Upload | PendingIntentKind::Rename => self.unknown_rules_above(path),
+            PendingIntentKind::Upload
+            | PendingIntentKind::Rename
+            | PendingIntentKind::CompareContent => self.unknown_rules_above(path),
             PendingIntentKind::Delete
             | PendingIntentKind::Download
             | PendingIntentKind::ApplyRemoteDelete => self
