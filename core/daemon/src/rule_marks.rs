@@ -105,8 +105,7 @@ pub(crate) fn mark_a_part(
 }
 
 /// [`mark_a_part`] for every row and the rules in force, as a runtime does it.
-/// The tests that need it run on Unix.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn mark_all(
     state_db: &mut DurableStateDb,
     filter: &crate::fs_events::SharedEventPathFilter,

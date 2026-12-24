@@ -358,11 +358,10 @@ pub(crate) struct ProbeRequest {
     /// has one. Such a caller must not take a hidden object for gone.
     pub hidden: HiddenObject,
     pub hash: ProbeHash,
-    /// When the stat reports a directory, enumerate its whole subtree
-    /// (files and directories, depth first) so a directory delete can be
-    /// expanded into per-entry intents without provider I/O on the tick
-    /// thread.
-    pub want_subtree_listing: bool,
+    /// When the stat reports a directory, list what is under it, so a
+    /// directory delete can be expanded into per-entry intents without
+    /// provider I/O on the tick thread.
+    pub subtree: Option<SubtreeLook>,
     /// Local files to read when the stat finds no object: a cloud
     /// deletion applies to a local file only while the file holds the
     /// bytes last synced, and the tick thread reads no file.
@@ -385,6 +384,30 @@ pub(crate) struct ProbeRequest {
     /// the object can be under another name of the folder, and "no
     /// object" is no removal of it.
     pub folder_if_absent: Option<RemotePath>,
+}
+
+/// Which entries under a cloud folder a list names.
+pub(crate) enum SubtreeLook {
+    /// Each one.
+    All,
+    /// Each one that is not hidden, and the hidden folders with no file in
+    /// them.
+    NotHidden(HiddenFrom),
+}
+
+/// The ignore rules that a look at a cloud folder goes by.
+pub(crate) struct HiddenFrom {
+    pub filter: Arc<crate::fs_events::SharedEventPathFilter>,
+    /// The path on this device of the folder that is looked at.
+    pub folder: PathBuf,
+}
+
+impl HiddenFrom {
+    fn hides(&self, root: &RemotePath, path: &RemotePath, is_folder: bool) -> bool {
+        let here = crate::executor::path_here_under(&self.folder, root, path);
+        self.filter
+            .should_ignore_kind(here.as_deref().unwrap_or(&self.folder), is_folder)
+    }
 }
 
 /// What a provider answered for the identity of the cloud root.
@@ -415,21 +438,29 @@ pub(crate) struct ProbeResult {
 /// What the walk over a cloud folder found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SubtreeListing {
-    /// Every entry under the folder, parents before children, capped
-    /// at [`SUBTREE_LISTING_CAP`]. A folder that cannot leave the
-    /// cloud is not in the list: the provider leaves something at or
-    /// under it out of sync (a disk is mounted there), so no removal
-    /// empties it. Its files are in the list. Empty only when the
-    /// cloud listed nothing else under the folder.
     Settled {
+        /// The entries under the folder, capped at [`SUBTREE_LISTING_CAP`].
+        /// A folder comes after all that is in it, and only when all of
+        /// that is named too: a folder that the walk did not see whole is
+        /// not in the list, and neither is one that cannot leave the
+        /// cloud. The provider leaves something at or under it out of sync
+        /// (a disk is mounted there), or a hidden file is in it. No removal
+        /// empties such a folder.
         entries: Vec<RemoteEntry>,
-        /// The list names all that the folder holds: it was not capped,
-        /// and nothing in the folder is out of sync. Only then a name
-        /// that is not in it is not in the cloud.
+        /// The list names all that the folder holds and that no rule hides:
+        /// it was not capped, and nothing in the folder is out of sync.
+        /// Only then a name that is not in it, and that no rule hides, is
+        /// not in the cloud.
         whole: bool,
+        /// The folder holds a file that a rule hides, and that the list
+        /// leaves out.
+        holds_hidden: bool,
+        /// The number of the rules that the walk went by, when it left out
+        /// what they hide.
+        rules: Option<u64>,
     },
-    /// The folder changed under every pass of the walk, so what the
-    /// walk saw says nothing sure about what the folder holds.
+    /// The folder changed under every pass of the walk, or the rules did, so
+    /// what the walk saw says nothing sure about what the folder holds.
     Unsettled,
 }
 
@@ -439,7 +470,8 @@ const SUBTREE_LISTING_PASSES: usize = 3;
 
 /// Upper bound on entries one subtree probe collects. A directory
 /// delete larger than this is expanded in slices: each expansion
-/// re-plans once the first slice has drained.
+/// re-plans once the first slice has drained. Each slice names an entry
+/// that can leave, so the slices come to an end.
 pub(crate) const SUBTREE_LISTING_CAP: usize = 10_000;
 
 #[cfg(test)]
@@ -1187,15 +1219,13 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
     }
     // A job of an older generation is dropped at the harvest, so it
     // reads nothing either.
-    let may_hash = || {
-        gates.generation.load(Ordering::SeqCst) == generation
-            && gates.allow_hashing.load(Ordering::Relaxed)
-    };
+    let is_wanted = || gates.generation.load(Ordering::SeqCst) == generation;
+    let may_hash = || is_wanted() && gates.allow_hashing.load(Ordering::Relaxed);
     let mut folders_made_for_nothing = Vec::new();
     let outcome = match kind {
-        ProviderJobKind::Probe(request) => {
-            ProviderJobOutcome::Probe(Box::new(run_probe(&context, request, &may_hash)))
-        }
+        ProviderJobKind::Probe(request) => ProviderJobOutcome::Probe(Box::new(run_probe(
+            &context, request, &may_hash, &is_wanted,
+        ))),
         ProviderJobKind::RemoteDelete {
             remote_path,
             op_id,
@@ -1527,6 +1557,7 @@ fn run_probe(
     context: &JobContext,
     request: ProbeRequest,
     may_hash: &dyn Fn() -> bool,
+    is_wanted: &dyn Fn() -> bool,
 ) -> ProbeResult {
     let mut found_hidden = false;
     let mut stat = request.want_stat.then(|| {
@@ -1597,13 +1628,15 @@ fn run_probe(
         .stat_also
         .as_ref()
         .map(|path| context.provider.stat(path));
-    let subtree = match (&stat, request.want_subtree_listing) {
-        (Some(Ok(Some(entry))), true)
+    let subtree = match (&stat, &request.subtree) {
+        (Some(Ok(Some(entry))), Some(look))
             if entry.kind == vapor_providers::RemoteEntryKind::Directory =>
         {
             Some(list_subtree(
                 context.provider.as_ref(),
                 &request.remote_path,
+                look,
+                is_wanted,
             ))
         }
         _ => None,
@@ -1649,19 +1682,91 @@ fn run_probe(
     }
 }
 
-/// Lists every entry under `root`, parents before children, stopping
-/// at [`SUBTREE_LISTING_CAP`] entries.
+/// Lists what is under `root` ([`SubtreeListing`]), stopping at
+/// [`SUBTREE_LISTING_CAP`] entries. A walk that is not wanted any more
+/// ends before the next folder with an error, which nobody reads.
 pub(crate) fn list_subtree(
     provider: &dyn vapor_providers::Provider,
     root: &RemotePath,
+    look: &SubtreeLook,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<SubtreeListing, ProviderError> {
-    list_subtree_with(root, |directory| {
-        let (listing, left_out) = provider.enumerate_with_left_out(directory)?;
-        Ok(FolderListed {
-            entries: listing.entries,
-            holds_what_is_left_out: left_out.directory || !left_out.names.is_empty(),
+    let waits_left = std::cell::Cell::new(LONGEST_WAITS_OF_A_LOOK);
+    let wait = |delay| wait_in_a_look(delay, is_wanted);
+    list_subtree_with(root, look, |directory| {
+        list_one_folder(is_wanted, &wait, &waits_left, || {
+            let (listing, left_out) = provider.enumerate_with_left_out(directory)?;
+            Ok(FolderListed {
+                entries: listing.entries,
+                holds_what_is_left_out: left_out.directory || !left_out.names.is_empty(),
+            })
         })
     })
+}
+
+/// How many times a look asks for one folder, while the cloud answers with
+/// an error that goes away by itself. A look can be thousands of requests,
+/// and one failed request would throw all of them away.
+const TRIES_FOR_A_FOLDER: u32 = 4;
+/// The wait before the second of these tries. Each further one is two times
+/// as long, and as long as the cloud asks for at least.
+const FIRST_WAIT_FOR_A_FOLDER: Duration = Duration::from_secs(1);
+/// The longest wait inside a look, which keeps a worker. When the cloud asks
+/// for more, the look fails, and the queue waits.
+const LONGEST_WAIT_FOR_A_FOLDER: Duration = Duration::from_secs(30);
+/// The longest time that one look waits in all, without the time of its
+/// requests. The look keeps a place of the planner, which other work waits
+/// for.
+const LONGEST_WAITS_OF_A_LOOK: Duration = Duration::from_secs(120);
+
+fn list_one_folder(
+    is_wanted: &dyn Fn() -> bool,
+    wait: &dyn Fn(Duration),
+    waits_left: &std::cell::Cell<Duration>,
+    mut enumerate: impl FnMut() -> Result<FolderListed, ProviderError>,
+) -> Result<FolderListed, ProviderError> {
+    let mut tries = 0;
+    let mut delay = FIRST_WAIT_FOR_A_FOLDER;
+    loop {
+        if !is_wanted() {
+            return Err(ProviderError::transient(
+                "the look at the folder was stopped",
+            ));
+        }
+        let error = match enumerate() {
+            Ok(listed) => return Ok(listed),
+            Err(error) => error,
+        };
+        tries += 1;
+        let asked_for = match error.kind {
+            vapor_shared::ProviderErrorKind::RateLimited { retry_after } => retry_after,
+            _ => None,
+        };
+        let next = delay.max(asked_for.unwrap_or_default());
+        let longest = LONGEST_WAIT_FOR_A_FOLDER.min(waits_left.get());
+        if tries == TRIES_FOR_A_FOLDER || !error.passes() || next > longest {
+            return Err(error);
+        }
+        wait(next);
+        waits_left.set(waits_left.get() - next);
+        delay *= 2;
+    }
+}
+
+/// Waits for `delay` on a worker, and no longer than the look is wanted. A
+/// test does not wait.
+fn wait_in_a_look(delay: Duration, is_wanted: &dyn Fn() -> bool) {
+    if cfg!(test) {
+        return;
+    }
+    let end = std::time::Instant::now() + delay;
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || !is_wanted() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
 }
 
 /// What the cloud answered for one folder of the walk.
@@ -1683,74 +1788,147 @@ struct FolderListed {
 /// is absent".
 fn list_subtree_with(
     root: &RemotePath,
+    look: &SubtreeLook,
     mut enumerate: impl FnMut(&RemotePath) -> Result<FolderListed, ProviderError>,
 ) -> Result<SubtreeListing, ProviderError> {
+    let rules = match look {
+        SubtreeLook::All => None,
+        SubtreeLook::NotHidden(rules) => Some(rules),
+    };
+    // Read before the first question to the rules: new ones are in force
+    // before their number is, so a walk that met them has an old number.
+    let number = rules.map(|rules| rules.filter.rules_generation());
     for _ in 0..SUBTREE_LISTING_PASSES {
-        if let Some(listing) = list_subtree_pass(root, &mut enumerate)? {
-            return Ok(listing);
+        if rules.map(|rules| rules.filter.rules_generation()) != number {
+            break;
+        }
+        if let Some((entries, whole, holds_hidden)) =
+            list_subtree_pass(root, rules, number, &mut enumerate)?
+        {
+            return Ok(SubtreeListing::Settled {
+                entries,
+                whole,
+                holds_hidden,
+                rules: number,
+            });
         }
     }
     Ok(SubtreeListing::Unsettled)
 }
 
-/// One pass of the walk. `None` when a folder below `root` was gone at
-/// its turn.
+/// A folder on the way from the top of a walk to the folder that is read.
+struct OpenFolder {
+    /// `None` for the folder at the top.
+    entry: Option<RemoteEntry>,
+    /// The folders in it that the walk did not open yet, the next one last.
+    unopened: Vec<RemoteEntry>,
+    /// Something in it stays in the cloud.
+    stays: bool,
+    /// For a folder that a rule hides, and each folder in it: how many
+    /// entries the list had before the walk opened the highest one.
+    hidden_since: Option<usize>,
+}
+
+/// One pass of the walk: the entries, whether they are all, and whether a
+/// hidden file is in the folder. `None` when a folder below `root` was gone
+/// at its turn, or when other rules than the ones with `number` came.
+///
+/// The walk goes into the depth and names a folder when it saw all that is
+/// in it. A folder that a cap cut off is not named: nobody knows what is in
+/// it, and a removal that finds only what stays would come back without
+/// end. What a rule hides takes no place in the list. The first file in a
+/// hidden folder ends the look at that folder: the file stays, so the folder
+/// does, and nothing else in it counts. Only when more empty folders than
+/// the cap come before that file are these named: they go, and the next
+/// round goes on behind them.
+///
+/// It holds the list, the answer for one folder, and the names of the
+/// folders beside the way that it did not open yet.
 fn list_subtree_pass(
     root: &RemotePath,
+    rules: Option<&HiddenFrom>,
+    number: Option<u64>,
     enumerate: &mut impl FnMut(&RemotePath) -> Result<FolderListed, ProviderError>,
-) -> Result<Option<SubtreeListing>, ProviderError> {
-    let mut collected = Vec::new();
-    let mut capped = false;
-    // The folders that hold what the provider leaves out of sync.
-    let mut cannot_leave: Vec<RemotePath> = Vec::new();
-    let mut pending = std::collections::VecDeque::from([root.clone()]);
-    'walk: while let Some(directory) = pending.pop_front() {
-        let listed = match enumerate(&directory) {
-            Ok(listed) => listed,
+) -> Result<Option<(Vec<RemoteEntry>, bool, bool)>, ProviderError> {
+    let hides = |path: &RemotePath, is_folder: bool| {
+        rules.is_some_and(|rules| rules.hides(root, path, is_folder))
+    };
+    let mut listed = Vec::new();
+    let (mut whole, mut holds_hidden) = (true, false);
+    let mut way: Vec<OpenFolder> = Vec::new();
+    let mut next = Some(None);
+    while let Some(entry) = next.take() {
+        let entry: Option<RemoteEntry> = entry;
+        if rules.map(|rules| rules.filter.rules_generation()) != number {
+            // Nobody uses a list by these rules.
+            return Ok(None);
+        }
+        let path = entry.as_ref().map_or(root, |entry| &entry.path);
+        let answer = match enumerate(path) {
+            Ok(answer) => answer,
             Err(error)
-                if error.kind == vapor_shared::ProviderErrorKind::NotFound
-                    && directory != *root =>
+                if error.kind == vapor_shared::ProviderErrorKind::NotFound && entry.is_some() =>
             {
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        if listed.holds_what_is_left_out {
-            cannot_leave.push(directory);
-        }
-        for entry in listed.entries {
+        let hidden_since = match way.last() {
+            Some(above) if above.hidden_since.is_some() => above.hidden_since,
+            _ => hides(path, true).then_some(listed.len()),
+        };
+        whole &= !answer.holds_what_is_left_out;
+        let mut folder = OpenFolder {
+            entry,
+            unopened: Vec::new(),
+            stays: answer.holds_what_is_left_out,
+            hidden_since,
+        };
+        let mut holds_a_hidden_file = false;
+        for entry in answer.entries {
             if entry.kind == vapor_providers::RemoteEntryKind::Directory {
-                pending.push_back(entry.path.clone());
+                folder.unopened.push(entry);
+            } else if hidden_since.is_some() || hides(&entry.path, false) {
+                holds_a_hidden_file = true;
+            } else {
+                listed.push(entry);
+                if listed.len() >= listing_cap() {
+                    return Ok(Some((listed, false, holds_hidden || holds_a_hidden_file)));
+                }
             }
-            collected.push(entry);
-            if collected.len() >= listing_cap() {
-                capped = true;
-                break 'walk;
+        }
+        folder.unopened.reverse();
+        folder.stays |= holds_a_hidden_file;
+        holds_hidden |= holds_a_hidden_file;
+        way.push(folder);
+        if let (Some(since), true) = (hidden_since, holds_a_hidden_file) {
+            listed.truncate(since);
+            let highest = way.iter().position(|folder| folder.hidden_since.is_some());
+            way.truncate(highest.unwrap_or_default());
+            if let Some(above) = way.last_mut() {
+                above.stays = true;
+            }
+        }
+        // Each folder with nothing left to open is over.
+        while let Some(mut folder) = way.pop() {
+            if let Some(entry) = folder.unopened.pop() {
+                way.push(folder);
+                next = Some(Some(entry));
+                break;
+            }
+            if folder.stays {
+                if let Some(above) = way.last_mut() {
+                    above.stays = true;
+                }
+            } else if let Some(entry) = folder.entry {
+                listed.push(entry);
+                if listed.len() >= listing_cap() {
+                    return Ok(Some((listed, false, holds_hidden)));
+                }
             }
         }
     }
-    // A folder on the way to something that is left out stays in the
-    // cloud whatever is removed from it. Named here, it would be
-    // removed again at each look, without end.
-    if !cannot_leave.is_empty() {
-        collected.retain(|entry| {
-            entry.kind != vapor_providers::RemoteEntryKind::Directory
-                || !cannot_leave
-                    .iter()
-                    .any(|folder| is_at_or_under(folder, &entry.path))
-        });
-    }
-    Ok(Some(SubtreeListing::Settled {
-        entries: collected,
-        whole: !capped && cannot_leave.is_empty(),
-    }))
-}
-
-/// Whether `path` is `folder` or a path inside it.
-fn is_at_or_under(path: &RemotePath, folder: &RemotePath) -> bool {
-    path.as_str()
-        .strip_prefix(folder.as_str())
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    Ok(Some((listed, whole, holds_hidden)))
 }
 
 /// A transfer that waits for bandwidth resumes when the bucket holds
@@ -3045,7 +3223,7 @@ mod tests {
                 want_stat: true,
                 hidden: HiddenObject::Unasked,
                 hash: ProbeHash::Never,
-                want_subtree_listing: false,
+                subtree: None,
                 stat_also: None,
                 local_hashes_if_absent: None,
                 local_hashes_if_a_file: None,
@@ -3089,7 +3267,7 @@ mod tests {
         let root = RemotePath::new("tree").expect("root");
         let mut pass = 0usize;
         let mut started = false;
-        let result = list_subtree_with(&root, |directory| {
+        let result = list_subtree_with(&root, &SubtreeLook::All, |directory| {
             if directory.as_str() == "tree" {
                 if started {
                     pass += 1;
@@ -3137,7 +3315,7 @@ mod tests {
         let listing = listing.expect("the folder is there");
         assert_eq!(
             paths(&listing),
-            vec!["tree/renamed", "tree/renamed/doc.txt"]
+            vec!["tree/renamed/doc.txt", "tree/renamed"]
         );
         assert_eq!(walks, 2);
     }
@@ -3167,7 +3345,7 @@ mod tests {
         // removal empties `deep` or `sub`, so neither is named: named,
         // each look would remove them again. Their files are named.
         let root = RemotePath::new("tree").expect("root");
-        let listing = list_subtree_with(&root, |directory| {
+        let listing = list_subtree_with(&root, &SubtreeLook::All, |directory| {
             let (entries, holds_what_is_left_out): (&[(&str, _)], bool) = match directory.as_str() {
                 "tree" => (
                     &[
@@ -3198,9 +3376,9 @@ mod tests {
             paths(&listing),
             vec![
                 "tree/one.txt",
-                "tree/other",
                 "tree/sub/two.txt",
-                "tree/sub/deep/three.txt"
+                "tree/sub/deep/three.txt",
+                "tree/other"
             ]
         );
         assert!(matches!(
@@ -3226,6 +3404,301 @@ mod tests {
         }
     }
 
+    /// A look at `tree` that leaves out what `rules` hide.
+    fn look_under(folder: &tempfile::TempDir, rules: &[&str]) -> SubtreeLook {
+        let filter = crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+            folder.path(),
+            crate::path_filter::EventPathFilterOptions {
+                post_user_rules: rules.iter().map(|rule| rule.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        SubtreeLook::NotHidden(HiddenFrom {
+            filter: Arc::new(filter),
+            folder: folder.path().join("tree"),
+        })
+    }
+
+    /// Walks `tree` once. With the listing: the folders that were opened. A
+    /// folder with no answer cannot be read.
+    fn walk_tree(
+        look: &SubtreeLook,
+        tree: &[FolderAnswer<'_>],
+    ) -> (Result<SubtreeListing, ProviderError>, Vec<String>) {
+        let mut opened = Vec::new();
+        let root = RemotePath::new("tree").expect("root");
+        let listing = list_subtree_with(&root, look, |directory| {
+            opened.push(directory.to_string());
+            let answer = tree
+                .iter()
+                .find(|(folder, _)| *folder == directory.as_str());
+            let Some((_, entries)) = answer else {
+                return Err(ProviderError::transient("the folder cannot be read"));
+            };
+            Ok(FolderListed {
+                entries: entries
+                    .iter()
+                    .map(|(path, kind)| listed(path, *kind))
+                    .collect(),
+                holds_what_is_left_out: false,
+            })
+        });
+        (listing, opened)
+    }
+
+    /// The list leaves out each hidden file, and names no folder on the way to
+    /// one. A hidden folder is opened up to its first file: the rest of it
+    /// stays with it. One with no file at all is named, as any empty folder.
+    #[test]
+    fn a_hidden_folder_is_opened_up_to_its_first_file() {
+        use vapor_providers::RemoteEntryKind::{Directory, File};
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let look = look_under(&home, &["build/", "*.log"]);
+        let (listing, opened) = walk_tree(
+            &look,
+            &[
+                (
+                    "tree",
+                    &[
+                        ("tree/a.txt", File),
+                        ("tree/build", Directory),
+                        ("tree/logs", Directory),
+                        ("tree/src", Directory),
+                    ],
+                ),
+                (
+                    "tree/build",
+                    &[
+                        ("tree/build/cache", Directory),
+                        ("tree/build/out", Directory),
+                        ("tree/build/tmp", Directory),
+                    ],
+                ),
+                ("tree/build/cache", &[]),
+                (
+                    "tree/build/out",
+                    &[
+                        ("tree/build/out/deep", Directory),
+                        ("tree/build/out/x.o", File),
+                    ],
+                ),
+                (
+                    "tree/logs",
+                    &[("tree/logs/b.txt", File), ("tree/logs/today.log", File)],
+                ),
+                ("tree/src", &[("tree/src/build", Directory)]),
+                ("tree/src/build", &[("tree/src/build/none", Directory)]),
+                ("tree/src/build/none", &[]),
+            ],
+        );
+        assert_eq!(
+            opened,
+            [
+                "tree",
+                "tree/build",
+                "tree/build/cache",
+                "tree/build/out",
+                "tree/logs",
+                "tree/src",
+                "tree/src/build",
+                "tree/src/build/none",
+            ]
+        );
+        let listing = listing.expect("the folder is there");
+        assert_eq!(
+            paths(&listing),
+            [
+                "tree/a.txt",
+                "tree/logs/b.txt",
+                "tree/src/build/none",
+                "tree/src/build",
+                "tree/src",
+            ]
+        );
+        assert!(matches!(
+            listing,
+            SubtreeListing::Settled {
+                whole: true,
+                holds_hidden: true,
+                rules: Some(0),
+                ..
+            }
+        ));
+    }
+
+    /// The folder that the user removed is hidden itself.
+    #[test]
+    fn a_hidden_folder_at_the_top_of_the_walk_names_nothing_once_it_has_a_file() {
+        use vapor_providers::RemoteEntryKind::{Directory, File};
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let look = look_under(&home, &["tree/"]);
+        for (file, names) in [(None, vec!["tree/a"]), (Some(("tree/x", File)), vec![])] {
+            let top: Vec<_> = [("tree/a", Directory)].into_iter().chain(file).collect();
+            let (listing, _) = walk_tree(&look, &[("tree", &top[..]), ("tree/a", &[])]);
+            let listing = listing.expect("the folder is there");
+            assert_eq!(paths(&listing), names, "{file:?}");
+            let SubtreeListing::Settled { holds_hidden, .. } = listing else {
+                panic!("the walk did not settle");
+            };
+            assert_eq!(holds_hidden, file.is_some());
+        }
+    }
+
+    /// Whatever the cap, a folder is in the list only with all that it holds,
+    /// and the list is empty only when nothing can leave. So each round of a
+    /// removal takes something, and a folder that it did not see whole gets no
+    /// deletion.
+    #[test]
+    fn a_capped_list_names_no_folder_that_the_walk_did_not_see_whole() {
+        use vapor_providers::RemoteEntryKind::{Directory, File};
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let tree: &[FolderAnswer<'_>] = &[
+            (
+                "tree",
+                &[
+                    ("tree/a", Directory),
+                    ("tree/b", Directory),
+                    ("tree/c.log", File),
+                    ("tree/d.txt", File),
+                ],
+            ),
+            ("tree/a", &[("tree/a/deep", Directory), ("tree/a/1", File)]),
+            (
+                "tree/a/deep",
+                &[("tree/a/deep/2", File), ("tree/a/deep/3", File)],
+            ),
+            ("tree/b", &[("tree/b/4", File), ("tree/b/5.log", File)]),
+        ];
+        let children = |folder: &str| {
+            tree.iter()
+                .find(|(name, _)| *name == folder)
+                .map_or(&[][..], |(_, entries)| *entries)
+        };
+        for look in [SubtreeLook::All, look_under(&home, &["*.log"])] {
+            let hides = matches!(look, SubtreeLook::NotHidden(_));
+            let all = if hides { 7 } else { 10 };
+            for cap in 1..=all + 1 {
+                LISTING_CAP.set(cap);
+                let (listing, _) = walk_tree(&look, tree);
+                LISTING_CAP.set(SUBTREE_LISTING_CAP);
+                let listing = listing.expect("the folder is there");
+                let names = paths(&listing);
+                assert_eq!(names.len(), cap.min(all), "cap {cap}: {names:?}");
+                for (at, name) in names.iter().enumerate() {
+                    for (child, _) in children(name) {
+                        assert!(
+                            names[..at].contains(child),
+                            "cap {cap}: {name} is named, and {child} is not: {names:?}"
+                        );
+                    }
+                }
+                assert!(
+                    matches!(listing, SubtreeListing::Settled { whole, .. } if whole == (cap > all)),
+                    "cap {cap}"
+                );
+            }
+        }
+    }
+
+    /// One failed request does not throw a look away. The folder is asked for
+    /// again after a wait, the one that the cloud asks for when that is longer.
+    /// An error that stays, a wait that is too long, the fourth failure, and
+    /// waits that are too long in all end the look, and so does a daemon that
+    /// stops.
+    #[test]
+    fn a_folder_whose_listing_fails_for_a_moment_is_asked_for_again() {
+        let slow_down = |seconds: u64| {
+            Some(ProviderError::rate_limited(
+                Some(Duration::from_secs(seconds)),
+                "slow down",
+            ))
+        };
+        let away = || Some(ProviderError::transient("a server error"));
+        let gone = || Some(ProviderError::not_found("the folder is gone"));
+        for (what, answers, wanted, waits, ends_well) in [
+            (
+                "waits that are too long in all",
+                vec![slow_down(20), slow_down(20), None],
+                9,
+                vec![20],
+                false,
+            ),
+            (
+                "two failures",
+                vec![slow_down(7), away(), None],
+                9,
+                vec![7, 2],
+                true,
+            ),
+            (
+                "four failures",
+                vec![away(), away(), away(), away(), None],
+                9,
+                vec![1, 2, 4],
+                false,
+            ),
+            ("a long wait", vec![slow_down(31), None], 9, vec![], false),
+            ("an error that stays", vec![gone(), None], 9, vec![], false),
+            ("a stop", vec![away(), None], 1, vec![1], false),
+        ] {
+            let mut answers = answers.into_iter();
+            let asked = std::cell::Cell::new(0);
+            let waited = std::cell::RefCell::new(Vec::new());
+            let waits_left = std::cell::Cell::new(Duration::from_secs(30));
+            let listed = list_one_folder(
+                &|| {
+                    asked.set(asked.get() + 1);
+                    asked.get() <= wanted
+                },
+                &|delay| waited.borrow_mut().push(delay.as_secs()),
+                &waits_left,
+                || match answers.next().expect("no more tries than answers") {
+                    Some(error) => Err(error),
+                    None => Ok(FolderListed {
+                        entries: Vec::new(),
+                        holds_what_is_left_out: false,
+                    }),
+                },
+            );
+            assert_eq!(listed.is_ok(), ends_well, "{what}");
+            assert_eq!(waited.into_inner(), waits, "{what}");
+        }
+    }
+
+    /// The daemon stops, and nobody reads the list any more: the walk opens no
+    /// further folder.
+    #[test]
+    fn a_walk_that_is_not_wanted_any_more_opens_no_folder() {
+        let cloud = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(cloud.path().join("tree/a/b")).expect("cloud folders");
+        let provider = vapor_providers::filesystem::FilesystemProvider::with_root(cloud.path())
+            .expect("provider");
+        let asked = std::cell::Cell::new(0);
+        let is_wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        let root = RemotePath::new("tree").expect("root");
+        list_subtree(&provider, &root, &SubtreeLook::All, &is_wanted)
+            .expect_err("a part of a folder is no list of it");
+        assert_eq!(asked.get(), 2);
+    }
+
+    /// A folder that cannot be read says nothing about what is in it, also in
+    /// a folder that a rule hides.
+    #[test]
+    fn a_hidden_folder_that_cannot_be_read_stops_the_listing() {
+        use vapor_providers::RemoteEntryKind::{Directory, File};
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let look = look_under(&home, &["build/"]);
+        let (listing, opened) = walk_tree(
+            &look,
+            &[("tree", &[("tree/a.txt", File), ("tree/build", Directory)])],
+        );
+        assert_eq!(opened, ["tree", "tree/build"]);
+        listing.expect_err("nobody knows what the folder holds");
+    }
+
     #[test]
     fn a_folder_is_empty_only_when_the_cloud_lists_it_as_empty() {
         use vapor_providers::RemoteEntryKind::Directory;
@@ -3235,7 +3708,9 @@ mod tests {
             listing.expect("the folder is there"),
             SubtreeListing::Settled {
                 entries: Vec::new(),
-                whole: true
+                whole: true,
+                holds_hidden: false,
+                rules: None,
             }
         );
         assert_eq!(walks, 2);
@@ -3270,12 +3745,14 @@ mod tests {
     fn a_failure_below_the_folder_that_is_not_an_absence_stops_the_listing() {
         use vapor_providers::RemoteEntryKind::Directory;
         let root = RemotePath::new("tree").expect("root");
-        let error = list_subtree_with(&root, |directory| match directory.as_str() {
-            "tree" => Ok(FolderListed {
-                entries: vec![listed("tree/deeper", Directory)],
-                holds_what_is_left_out: false,
-            }),
-            _ => Err(ProviderError::transient("the listing timed out")),
+        let error = list_subtree_with(&root, &SubtreeLook::All, |directory| {
+            match directory.as_str() {
+                "tree" => Ok(FolderListed {
+                    entries: vec![listed("tree/deeper", Directory)],
+                    holds_what_is_left_out: false,
+                }),
+                _ => Err(ProviderError::transient("the listing timed out")),
+            }
         })
         .expect_err("a listing that failed says nothing about the entries");
         assert_ne!(error.kind, vapor_shared::ProviderErrorKind::NotFound);

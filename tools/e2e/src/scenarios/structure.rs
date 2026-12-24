@@ -378,6 +378,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: both_sides_rename_to_a_hidden_name,
         },
+        Scenario {
+            id: "S277",
+            name: "folder-removal-with-many-hidden-cloud-files",
+            proves: "a folder that is removed on this device, and that holds more than 10,000 entries in the cloud that a rule hides here, loses its synced file in the cloud and keeps what is hidden, and the daemon comes to rest: with the hidden entries in the folders of a node_modules, and with hidden files in front of the synced one",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: folder_removal_with_many_hidden_cloud_files,
+        },
     ]
 }
 
@@ -3214,5 +3222,107 @@ fn cloud_trash_of_a_disabled_profile_ages_out(ctx: &mut Ctx) -> Result<(), Failu
     ctx.set_oracle(OracleMode::Skip(
         "profiles use their own roots; compared explicitly above".to_string(),
     ));
+    Ok(())
+}
+
+/// More entries than one look of a folder removal lists in the cloud.
+const MORE_THAN_ONE_LOOK: usize = 10_200;
+
+fn folder_removal_with_many_hidden_cloud_files(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    write_file(&home.local.join(".vaporignore"), "*.log\n")?;
+    let synced = ["project/main.txt", "reports/z.txt"];
+    for name in synced {
+        write_file(&home.local.join(name), format!("{name}, synced\n"))?;
+    }
+    for name in [".vaporignore", synced[0], synced[1]] {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+
+    // Another device has no such rules. Each package is two folders and two
+    // files, and each report is one file.
+    let packages = home.cloud.join("project/node_modules");
+    for package in 0..MORE_THAN_ONE_LOOK / 4 {
+        let package = packages.join(format!("p{package:04}"));
+        fs::create_dir_all(package.join("lib"))?;
+        fs::write(package.join("index.js"), "a dependency\n")?;
+        fs::write(package.join("lib/part.js"), "a part of it\n")?;
+    }
+    for report in 0..MORE_THAN_ONE_LOOK {
+        fs::write(
+            home.cloud.join(format!("reports/{report:05}.log")),
+            "a line\n",
+        )?;
+    }
+    let hidden_in_the_cloud = || -> Result<(usize, usize), Failure> {
+        let logs = fs::read_dir(home.cloud.join("reports"))?
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "log"))
+            .count();
+        let whole = fs::read_dir(&packages)?
+            .flatten()
+            .filter(|package| {
+                package.path().join("index.js").is_file()
+                    && package.path().join("lib/part.js").is_file()
+            })
+            .count();
+        Ok((whole, logs))
+    };
+    let all = hidden_in_the_cloud()?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    let log = home.daemon_log();
+    let db = ctx.db_for(&home);
+    // The daemon writes one line for each look at the folder that found
+    // something to remove.
+    let looks_at = |folder: &str| {
+        let path = format!("path={} ", home.local.join(folder).display());
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("Expanded a directory delete") && line.contains(&path))
+            .count()
+    };
+    let mut faults = Vec::new();
+    for (folder, file) in [
+        ("reports", "reports/z.txt"),
+        ("project", "project/main.txt"),
+    ] {
+        // The folder leaves in one step, as with the trash of the user. So the
+        // daemon hears of the folder, and not of the file in it.
+        fs::rename(home.local.join(folder), ctx.sandbox.root.join(folder))?;
+        if ctx
+            .wait_absent(&home.cloud.join(file), CONVERGE_TIMEOUT)
+            .is_err()
+        {
+            faults.push(format!("{file} is still in the cloud"));
+        }
+        // A removal that goes round never leaves the queue empty.
+        let goes_round = || looks_at(folder) > 3;
+        let ended = ctx.wait_until(
+            Duration::from_secs(120),
+            "the removal of a folder to end",
+            || db.queue_drained() || goes_round(),
+        );
+        if ended.is_err() || goes_round() {
+            faults.push(format!(
+                "the removal of {folder} did not end, after {} looks at the folder",
+                looks_at(folder)
+            ));
+        }
+    }
+    ensure!(faults.is_empty(), "{}", faults.join("; "));
+    ctx.settle(Duration::from_secs(60))?;
+    ensure!(
+        hidden_in_the_cloud()? == all,
+        "a file that a rule hides here left the cloud: {:?} of {all:?}",
+        hidden_in_the_cloud()?
+    );
+    ctx.oracle_ignore("*.log");
     Ok(())
 }

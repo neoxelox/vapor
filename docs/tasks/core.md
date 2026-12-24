@@ -939,3 +939,8 @@ is not counted as open work (`README.md`).
       when a test in which the disk leaves between the two keeps the
       note. Found by the review of the pull request that makes the look
       come again. From reading the code, 2026-12-24.
+- [ ] P-110 Remember between two looks at a removed cloud folder which of
+      its folders hold only hidden files. Each round of a removal opens
+      them all again today, so 10 000 of them are 10 000 requests in each
+      round (`docs/architecture/data-flow.md`, "The list of a removed
+      folder"). Nothing is lost and the removal ends. 2026-12-24.
