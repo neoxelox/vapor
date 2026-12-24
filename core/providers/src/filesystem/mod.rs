@@ -2603,19 +2603,31 @@ impl Provider for FilesystemProvider {
                         (true, None, UploadPhase::Streaming)
                     }
                     RemotePrecondition::HashEquals(expected) => {
-                        let target_file = fs::File::open(&target).map_err(|error| {
-                    if error.kind() == io::ErrorKind::NotFound {
-                        ProviderError::precondition_failed(format!(
-                            "upload target {} vanished while guarded by a hash precondition",
-                            request.remote_path
-                        ))
-                    } else {
-                        ProviderError::transient(format!(
-                            "cannot open upload target {} to verify precondition: {error}",
-                            request.remote_path
-                        ))
-                    }
-                })?;
+                        // Through the open root, so a pipe that took the name
+                        // does not hold the call.
+                        let opened = taken
+                            .at(&root)
+                            .open()
+                            .and_then(|open| open.open_file(&target));
+                        let target_file = opened.map_err(|error| {
+                            if error.kind() == io::ErrorKind::NotFound {
+                                ProviderError::precondition_failed(format!(
+                                    "upload target {} vanished while guarded by a hash precondition",
+                                    request.remote_path
+                                ))
+                            } else {
+                                ProviderError::transient(format!(
+                                    "cannot open upload target {} to verify precondition: {error}",
+                                    request.remote_path
+                                ))
+                            }
+                        })?;
+                        if target_file.metadata().is_ok_and(|is| !is.is_file()) {
+                            return Err(ProviderError::precondition_failed(format!(
+                                "upload target {} is no file any more",
+                                request.remote_path
+                            )));
+                        }
                         let target_began_with = FileVersion::of(&target_file).map_err(|error| {
                             ProviderError::transient(format!(
                                 "cannot read the size of upload target {}: {error}",
@@ -7104,6 +7116,24 @@ mod tests {
         for path in ["pipe", "pipe/in.txt"] {
             assert_no_object_at(&provider, path, &dir.path().join("staging"));
         }
+        // It took the name of a file since the engine looked at it.
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"new").expect("source");
+        let error = provider
+            .begin_upload(UploadRequest {
+                folder_known: None,
+                planned_hash: crate::PlannedHash::new(hash_hex_of_bytes(b"new")).expect("hash"),
+                local_source: source,
+                remote_path: RemotePath::new("pipe").expect("path"),
+                op_id: "op-pipe".to_string(),
+                precondition: RemotePrecondition::HashEquals(hash_hex_of_bytes(b"old")),
+            })
+            .map(drop)
+            .expect_err("no file is there");
+        assert_eq!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::PreconditionFailed
+        );
     }
 
     // Symlink scope tests are Unix-only: creating symlinks on Windows
