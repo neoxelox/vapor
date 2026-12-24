@@ -19,14 +19,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use vapor_shared::constants;
+use vapor_shared::{ProviderErrorKind, constants};
 
 use crate::cloud::CloudSide;
 use crate::daemon::Signal;
 use crate::drive::SignIn;
 use crate::host::Need;
 use crate::sandbox::Home;
-use crate::scenario::{Ctx, Expect, Scenario, conflict_copies, conflict_copy_exists, write_file};
+use crate::scenario::{
+    Ctx, Expect, Scenario, conflict_copies, conflict_copy_exists, tree_contains_content, write_file,
+};
 use crate::scenarios::modes::{RULES_NOT_KNOWN, make_unreadable, wait_for_the_held_folder};
 use crate::scenarios::resilience::wait_open_decision;
 use crate::scenarios::sync::timeline_of;
@@ -406,6 +408,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(two_folders_that_are_one_name_here(ctx)),
+        },
+        Scenario {
+            id: "S293",
+            name: "drive-a-folder-that-would-move-into-itself",
+            proves: "with Google Drive, another device takes a folder out of the folder that it is in, while the user gives that one the name of the first folder: Vapor comes to rest, both sides hold the same files with the two folders at the places of this device, and no content is lost; and the cloud refuses a move of a folder into itself for good",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_that_would_move_into_itself(ctx)),
         },
     ]
 }
@@ -2075,6 +2085,88 @@ fn packages_of_one_shape_keep_their_content(ctx: &mut Ctx) -> Result<(), Failure
         there.files.len() == wanted.len(),
         "the cloud holds more: {:?}",
         there.files.keys().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+fn folder_that_would_move_into_itself(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    // Both folders hold a file of one name, so a mix of the two shows.
+    let files = ["in/a.txt", "in/deep/b.txt", "pics/a.txt", "pics/c.txt"];
+    for file in files {
+        write_file(&home.local.join(file), document(file))?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "every file of the two folders in the cloud",
+        || {
+            let there = cloud.listing()?;
+            Ok(there.files.keys().map(String::as_str).eq(files))
+        },
+    )?;
+    // Another device moves `in` into `pics`, and this device follows.
+    cloud.rename("in", "pics/in")?;
+    let local = home.local.clone();
+    wait::wait_until(
+        FROM_THE_CLOUD,
+        "the folder at its new place on this device",
+        || local.join("pics/in/deep/b.txt").exists() && !local.join("in").exists(),
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // The folder itself, and a folder in it, as the new parent.
+    for to in ["pics/pics", "pics/in/pics"] {
+        let Some((kind, message)) = cloud.refusal_of_a_move("pics", to)? else {
+            return Err(Failure::new(format!("the cloud moved pics to {to}")));
+        };
+        ctx.note(format!(
+            "the cloud refuses a move of pics to {to} as {kind:?}: {message}"
+        ));
+        ensure!(
+            matches!(
+                kind,
+                ProviderErrorKind::Permanent | ProviderErrorKind::PreconditionFailed
+            ),
+            "a move of pics to {to} is no refusal for good, but {kind:?}: {message}"
+        );
+    }
+
+    // Vapor is paused, so it knows neither change when the other one is made:
+    // the cloud has `in` at its old place again, and `pics` takes that name.
+    // Google reports the first one some seconds later. Until then `in/a.txt` is
+    // another file on each side, and both versions stay.
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    ctx.cli().pause()?;
+    cloud.rename("pics/in", "in")?;
+    fs::rename(home.local.join("pics"), home.local.join("in"))?;
+    let started = Instant::now();
+    ctx.cli().resume()?;
+
+    let here = ["in/in/a.txt", "in/in/deep/b.txt", "in/c.txt"];
+    wait_for_the_cloud(
+        FROM_THE_CLOUD * 2,
+        "the files at the places of this device, and nothing under the old name",
+        || {
+            let there = cloud.listing()?;
+            Ok(here.iter().all(|file| there.files.contains_key(*file))
+                && !there.folders.contains_key("pics"))
+        },
+    )?;
+    measured(ctx, "a folder that would move into itself", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+    for (now_at, written_as) in here
+        .into_iter()
+        .zip(["in/a.txt", "in/deep/b.txt", "pics/c.txt"])
+    {
+        ensure!(
+            file_holds(&home.local.join(now_at), &document(written_as)),
+            "{now_at} on this device does not hold what {written_as} held"
+        );
+    }
+    ensure!(
+        tree_contains_content(&home.local.join("in"), &document("pics/a.txt")),
+        "what pics/a.txt held is lost"
     );
     Ok(())
 }

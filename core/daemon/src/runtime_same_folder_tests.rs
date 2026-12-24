@@ -546,14 +546,18 @@ fn a_push_only_mirror_ends_as_this_device_whatever_is_at_the_folder() {
 }
 
 /// What a cloud gives an id.
-#[derive(Clone, Copy, PartialEq)]
-enum Ids {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Ids {
     /// As Google Drive.
     ForEachObject,
     /// As a cloud folder on a disk that tells its folders apart.
     ForFolders,
     /// As one on exFAT, FAT32, or a network share.
     None,
+}
+
+impl Ids {
+    pub(super) const ALL: [Self; 3] = [Self::ForEachObject, Self::ForFolders, Self::None];
 }
 
 thread_local! {

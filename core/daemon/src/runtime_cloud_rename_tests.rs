@@ -35,6 +35,9 @@ mod waits;
 #[path = "runtime_synced_files_tests.rs"]
 mod synced_files;
 
+#[path = "runtime_folder_into_itself_tests.rs"]
+mod folder_into_itself;
+
 #[path = "runtime_rule_order_tests.rs"]
 mod rule_orders;
 
@@ -58,6 +61,9 @@ struct CloudBook {
     ids: BTreeMap<String, String>,
     next_id: u64,
     feed: Vec<RemoteChange>,
+    /// Each download of a file with this name fails, in a way that a later
+    /// try can end.
+    download_fails: Option<String>,
     /// Goes up when the feed loses its history: a cursor of an earlier
     /// time is expired then.
     feed_epoch: u64,
@@ -95,6 +101,8 @@ struct CloudBook {
     stats: BTreeMap<String, usize>,
     /// A stat of this path fails, in a way that a later try can end.
     stat_fails_at: Option<String>,
+    /// A stat passes this gate after the cloud looked, before it answers.
+    answering: Arc<CallGate>,
     /// Another device changes the cloud just before the cloud answers
     /// the stat of the path with this count.
     on_stat: Option<OnStat>,
@@ -657,6 +665,8 @@ impl Provider for IdProvider {
             change(&self.cloud.root);
         }
         let found = self.inner.stat(path)?;
+        let answering = self.cloud.book().answering.clone();
+        answering.pass();
         if found.is_none() && self.cloud.book().folder_seen_before.as_deref() == Some(path.as_str())
         {
             return Ok(Some(RemoteEntry {
@@ -728,8 +738,15 @@ impl Provider for IdProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         self.answers()?;
         let path = request.remote_path.as_str().to_string();
-        let begins = self.cloud.book().download_begins.clone();
+        let (begins, fails) = {
+            let book = self.cloud.book();
+            let fails = (book.download_fails.as_ref()).is_some_and(|name| path.ends_with(name));
+            (book.download_begins.clone(), fails)
+        };
         begins.pass();
+        if fails {
+            return Err(ProviderError::transient("the download broke off"));
+        }
         let inner = self.inner.begin_download(request)?;
         let landed = {
             let mut book = self.cloud.book();

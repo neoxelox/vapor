@@ -180,7 +180,9 @@ impl DeviceRenames<'_> {
         let carry = self.state_db.name_carries()?.into_iter().find(|carry| {
             (carry.cloud_at == from || (carry.rows_at == from && the_index_names_it))
                 && carry.new != from
-                && is_at(&carry.new, is_folder)
+                // An object that goes back to the place of its rows is not at
+                // that place on this device ([`place_in_the_cloud`]).
+                && (is_at(&carry.new, is_folder) || carry.new == carry.rows_at)
         });
         let rows_at = carry.as_ref().map_or(from, |carry| carry.rows_at.as_path());
         if let Some(reason) = self.id_forbids_the_pair(rows_at, is_folder, id)? {
@@ -196,9 +198,11 @@ impl DeviceRenames<'_> {
                 return self.take_the_common_name(&carry.rows_at, to, is_folder);
             }
             let moved = NameCarry {
+                new: place_in_the_cloud(&carry.new, &carry.rows_at, to),
                 cloud_at: to.to_path_buf(),
                 ..carry.clone()
             };
+            let goes_elsewhere = moved.new != carry.new;
             if !owe_cloud_move(
                 self.state_db,
                 self.local_root,
@@ -208,7 +212,13 @@ impl DeviceRenames<'_> {
             )? {
                 return Ok(CloudMove::FileByFile(OWED_MOVE_IN_THE_WAY.to_string()));
             }
+            if goes_elsewhere {
+                self.state_db.remove_name_carry(&carry.new)?;
+            }
             return Ok(CloudMove::OwedToCloud(carry.new));
+        }
+        if id.is_none() && self.the_index_followed_it(from, to, is_folder)? {
+            return Ok(CloudMove::AlreadyThere);
         }
         let here = if is_at(from, is_folder)
             && match is_folder {
@@ -303,12 +313,29 @@ impl DeviceRenames<'_> {
                 return self.take_the_common_name(from, to, is_folder);
             }
             let owed = NameCarry {
-                new: here.clone(),
+                new: place_in_the_cloud(&here, from, to),
                 rows_at: from.to_path_buf(),
                 cloud_at: to.to_path_buf(),
             };
-            if !owe_cloud_move(self.state_db, self.local_root, owed, None, self.now)? {
+            // The folder above can be owed its own move already, to the name
+            // that this object has in the cloud. That one waits for the name.
+            // The work under it finds it again when the name is free.
+            let above = match owed.new == from && here != from {
+                true => (self.state_db.name_carries()?.into_iter())
+                    .find(|above| above.new == to && from.starts_with(&above.rows_at)),
+                false => None,
+            };
+            if !owe_cloud_move(
+                self.state_db,
+                self.local_root,
+                owed,
+                above.as_ref(),
+                self.now,
+            )? {
                 return Ok(CloudMove::FileByFile(OWED_MOVE_IN_THE_WAY.to_string()));
+            }
+            if let Some(above) = above {
+                self.state_db.remove_name_carry(&above.new)?;
             }
             return Ok(CloudMove::OwedToCloud(here));
         }
@@ -477,6 +504,28 @@ impl DeviceRenames<'_> {
         } else {
             self.state_db.sync_index(to)?.is_some() && self.state_db.sync_index(from)?.is_none()
         })
+    }
+
+    /// Whether the index holds the entry at `to` and nothing at `from`, while
+    /// this device has nothing at `to` and an entry that never synced at `from`.
+    /// The report is an old one then: this device had the entry go back to that
+    /// place in the cloud ([`place_in_the_cloud`]), and has it somewhere else.
+    /// What is at `from` here is another entry, and no rename follows. An id
+    /// tells the two apart by itself.
+    fn the_index_followed_it(
+        &self,
+        from: &Path,
+        to: &Path,
+        is_folder: bool,
+    ) -> Result<bool, StateDbError> {
+        if fs::symlink_metadata(to).is_ok() || !is_at(from, is_folder) {
+            return Ok(false);
+        }
+        let known_at = |place: &Path| match is_folder {
+            true => self.state_db.sync_index_has_rows_under(place),
+            false => Ok(self.state_db.sync_index(place)?.is_some()),
+        };
+        Ok(known_at(to)? && !known_at(from)?)
     }
 
     /// Renames the file or the folder at `here` to `to`, and moves the
@@ -1008,6 +1057,22 @@ fn places_in_the_queue(
         }
     }
     Ok(candidates)
+}
+
+/// Where the cloud object at the mirror of `cloud_at` goes, for an entry
+/// that this device has at `here` and the index at `rows_at`. That is the
+/// mirror of `here`, with one exception: the cloud gave the entry a name
+/// that another folder has on this device, and the entry is inside that
+/// folder. In the cloud that would put it into itself, and the other folder
+/// cannot get the name before it is free: each move would wait for the other
+/// one. The object goes back to the place of its rows then. The name is free
+/// after that, and the move of the folder above takes the entry along.
+fn place_in_the_cloud(here: &Path, rows_at: &Path, cloud_at: &Path) -> PathBuf {
+    let into_itself = here != cloud_at && here.starts_with(cloud_at);
+    if into_itself && !rows_at.starts_with(cloud_at) {
+        return rows_at.to_path_buf();
+    }
+    here.to_path_buf()
 }
 
 /// Why a move is not owed to the cloud: another one has a name in its
@@ -2543,6 +2608,33 @@ mod tests {
         // volume folds case.
         fs::rename(outside.join("b.txt"), outside.join("A.txt")).expect("other capitals");
         assert_eq!(found(&fixture), None);
+    }
+
+    /// The index has rows at the new place and none at the old one, and this
+    /// device has nothing at the new one. With another folder at the old place
+    /// here, that is an old report of a move of this device. With none, it can be
+    /// a new folder of the cloud, whose files are still to come down.
+    #[test]
+    fn a_report_is_old_only_when_another_entry_has_the_old_name_here() {
+        for is_here in [true, false] {
+            let mut fixture = Fixture::new();
+            let root = fixture.root.clone();
+            fixture.synced("pics/in/a.txt", b"synced");
+            fs::rename(root.join("pics"), root.join("other")).expect("renamed here");
+            if is_here {
+                fs::create_dir(root.join("in")).expect("another folder");
+                fs::write(root.join("in/new.txt"), b"new").expect("file");
+            }
+
+            let outcome = fixture
+                .renames(SyncMode::TwoWay)
+                .settle(&root.join("in"), &root.join("pics/in"), true, None)
+                .expect("settle");
+
+            let is_old = outcome == CloudMove::AlreadyThere;
+            assert_eq!(is_old, is_here, "{outcome:?}");
+            assert_eq!(root.join("in/new.txt").is_file(), is_here);
+        }
     }
 
     #[test]

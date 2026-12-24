@@ -12,7 +12,7 @@ use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copy_exists, read_string,
-    write_file,
+    tree_contains_content, write_file,
 };
 use crate::scenarios::disks::staged_file_in;
 use crate::scenarios::sync::start_primary;
@@ -213,6 +213,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: cloud_rename_meets_a_folder_moved_here,
+        },
+        Scenario {
+            id: "S296",
+            name: "two-folders-that-each-need-the-other-one-first",
+            proves: "while sync is paused, another device takes a synced folder out of the folder that it is in, and the user gives that one the name of the first folder: Vapor comes to rest, both sides hold the same files with the two folders at the places of this device, and no content is lost",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: two_folders_that_each_need_the_other_one_first,
         },
         Scenario {
             id: "S48",
@@ -2831,6 +2839,72 @@ fn cloud_rename_meets_a_folder_moved_here(ctx: &mut Ctx) -> Result<(), Failure> 
         "the files must be in the folder at the place of this device"
     );
     ensure_nothing_but_a_rename(ctx)
+}
+
+fn two_folders_that_each_need_the_other_one_first(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    // Both folders hold a file of one name, so a mix of the two shows.
+    for file in ["in/a.txt", "in/deep/b.txt", "pics/a.txt", "pics/c.txt"] {
+        write_file(&home.local.join(file), format!("the first {file}\n"))?;
+    }
+    ctx.converge_from(&mark, 4, CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+    // Another device moves `in` into `pics`, and this device follows.
+    fs::rename(home.cloud.join("in"), home.cloud.join("pics/in"))?;
+    ctx.wait_exists(&home.local.join("pics/in/deep/b.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.local.join("in"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+
+    // Vapor is paused, so it knows neither change when the other one is
+    // made: the cloud has `in` at its old place again, and `pics` takes
+    // that name here. The work of this device can begin before the feed of the
+    // cloud folder says so. Then `in/a.txt` is another file on each side, and
+    // both versions stay.
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    ctx.cli().pause()?;
+    ctx.cli().wait_run_state("paused", CONVERGE_TIMEOUT)?;
+    fs::rename(home.cloud.join("pics/in"), home.cloud.join("in"))?;
+    fs::rename(home.local.join("pics"), home.local.join("in"))?;
+    let local = home.local.clone();
+    wait::hold_for(
+        Duration::from_secs(10),
+        "a paused Vapor leaves the two folders of this device where they are",
+        || stored_names(&local) == ["in"],
+    )?;
+    ctx.cli().resume()?;
+
+    let cloud = home.cloud.clone();
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "the cloud has the files at the places of this device, and nothing under the old name",
+        || {
+            stored_names(&cloud) == ["in"]
+                && ["in/in/a.txt", "in/in/deep/b.txt", "in/c.txt"]
+                    .iter()
+                    .all(|file| cloud.join(file).is_file())
+        },
+    )?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    for root in [&home.cloud, &home.local] {
+        for (now_at, written_as) in [
+            ("in/in/a.txt", "in/a.txt"),
+            ("in/in/deep/b.txt", "in/deep/b.txt"),
+            ("in/c.txt", "pics/c.txt"),
+        ] {
+            ensure!(
+                read_string(&root.join(now_at))? == format!("the first {written_as}\n"),
+                "{now_at} does not hold what {written_as} held"
+            );
+        }
+        ensure!(
+            tree_contains_content(root, b"the first pics/a.txt\n"),
+            "what pics/a.txt held is lost"
+        );
+    }
+    Ok(())
 }
 
 fn cloud_rename_is_a_move(ctx: &mut Ctx) -> Result<(), Failure> {

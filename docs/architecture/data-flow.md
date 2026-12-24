@@ -2306,6 +2306,33 @@ rows when it comes with the id that the index holds there (a scan
 that finds the object by its id, or a feed that a start gave the ids
 of the index).
 
+Two moves can need each other. The cloud has a folder at a name that
+another folder has on this device by now, and the first one is inside that
+one: `in` in the cloud is `in/in` here. A move of `in` to its place here
+would put it into itself, and the folder above cannot get the name before it
+is free. So the object goes back to the place of its index rows first. The
+name is free after that, and the move of the folder above takes the object
+along. All work under `in` on this device waits for the first move, with no
+limit on the tries: a file sent before it would leave with the wrong folder.
+A comparison, a download, or a deletion that ran when the feed reported the
+folder is about the wrong files, and it is planned again. What was over by then stays as it is:
+a file that both folders have under one name is kept in both versions, and a
+file that had gone up into the folder comes back with it as one more copy. When
+the folder above already waits for the name, its move makes place and is found
+again after this one.
+
+A cloud folder on a disk can report the first move late, after a sleep. The
+index has the object at the place of its rows by then and nothing at `in`, so the
+report is no news, and the folder that is `in` here keeps its name.
+
+When the place of the rows is taken, or its folder left the cloud, the move ends
+as one that the provider refuses. The rows go then: this device has the entry at
+another place, and with the rows it would read what the cloud has there as its
+own removal. A move is also refused when each side put one folder into the
+other one: no order of moves gives both sides the places of this device. A
+provider refuses a move of a folder into itself for good, never as an error that
+can pass, and the two folders are compared file by file then.
+
 While the row is there, the walk leaves the three paths out of its
 comparison, so the two names do not read as two entries. A walk keeps
 the index rows of a name that left both sides while a row holds them,
