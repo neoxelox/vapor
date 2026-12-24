@@ -20,6 +20,7 @@ use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::volumes::VolumeBoundary;
 use vapor_ipc::StatusResponse;
 use vapor_shared::config::VaporConfig;
+use vapor_shared::constants::conflict::UNKNOWN_ORIGINAL_RULE;
 
 /// The most entries one answer lists.
 pub const LIST_LIMIT: usize = 5_000;
@@ -330,6 +331,15 @@ pub fn render(report: &IgnoredReport) -> String {
             "Change the rules in a .vaporignore file or with preIgnoreRules and postIgnoreRules."
                 .to_string(),
         );
+    }
+    if report
+        .entries
+        .iter()
+        .any(|entry| entry.rule.as_deref() == Some(UNKNOWN_ORIGINAL_RULE))
+    {
+        lines.push(format!(
+            "No rule brings back a file with the rule {UNKNOWN_ORIGINAL_RULE}. Give it another name, and it syncs."
+        ));
     }
     if report
         .entries

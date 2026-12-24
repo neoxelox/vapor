@@ -1097,9 +1097,15 @@ fn with_the_names_of_originals(path: &str) -> Vec<String> {
     let mut originals = Vec::new();
     for name in path.split('/') {
         let mut forms = vec![name.to_string()];
-        // A copy of a copy has two originals.
-        while let Some(copy) = crate::conflict::parse_conflict_copy_name(&forms[forms.len() - 1]) {
-            forms.push(copy.canonical_file_name);
+        // A copy of a copy has two originals, and one name can be read as
+        // the copy of two files.
+        let mut asked = 0;
+        while let Some(form) = forms.get(asked) {
+            let more: Vec<String> = crate::conflict::readings_of_a_copy_name(form)
+                .map(|copy| copy.canonical_file_name)
+                .collect();
+            forms.extend(more);
+            asked += 1;
         }
         originals.extend(forms.last().cloned());
         found = (found.iter())
@@ -3229,6 +3235,18 @@ mod tests {
             (
                 ".env",
                 ".env~conflict-studio.local-1766000000000".into(),
+                true,
+            ),
+            // The id of the device holds what looks like a time.
+            (
+                ".env",
+                ".env~conflict-nas-202412241200.local-1766000000000".into(),
+                true,
+            ),
+            // An extension that looks like a time.
+            (
+                "dump.sql-202412241200",
+                "dump~conflict-mac-1766000000000.sql-202412241200".into(),
                 true,
             ),
             // The user gave these names.
