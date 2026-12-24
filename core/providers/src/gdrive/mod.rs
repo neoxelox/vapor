@@ -5136,7 +5136,7 @@ impl Provider for GoogleDriveProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
-        source_id: Option<&str>,
+        seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
         self.no_merge_is_under_way_at(from.as_str())?;
         self.no_merge_is_under_way_at(to.as_str())?;
@@ -5147,7 +5147,7 @@ impl Provider for GoogleDriveProvider {
             })?;
         // The request names the object by its id, so none that takes the name
         // from here on moves.
-        if source_id.is_some_and(|id| id != file.id) {
+        if seen.is_some_and(|seen| seen.id.as_ref() != Some(&file.id)) {
             return Err(ProviderError::move_source_is_another(from));
         }
         if self

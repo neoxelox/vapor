@@ -261,6 +261,10 @@ thread_local! {
     /// rename.
     static BEFORE_THE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once in a move that took another object than the one it was asked
+    /// for, before that object goes back.
+    static BEFORE_THE_WAY_BACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Runs once in an upload over a file on a volume with no exchange of
     /// two files, right before the last look at the file.
     static BEFORE_THE_LAST_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -1859,7 +1863,7 @@ impl FilesystemProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
-        source_id: Option<&str>,
+        seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
         // An object that is out of sync is not moved, and no retry
         // changes that for this move: the caller uploads the new path.
@@ -1971,13 +1975,12 @@ impl FilesystemProvider {
             // A folder can have come since the look.
             no_name_is_taken()?;
         }
-        let is_another = |path: &Path| match source_id {
-            Some(asked) => fs::symlink_metadata(path).map(|metadata| {
-                FolderIds::on_the_volume_of(path).of(&metadata).as_deref() != Some(asked)
-            }),
-            None => Ok(false),
-        };
-        if is_another(&resolved_from).map_err(|error| cannot_move(&error))? {
+        // The number is read first: another file that takes the name after this
+        // shows by its number, also with the same size and time.
+        let number = seen.and_then(|_| number_of_the_file_at(&resolved_from));
+        if let Some(seen) = seen
+            && is_another_than(seen, &resolved_from).map_err(|error| cannot_move(&error))?
+        {
             return Err(ProviderError::move_source_is_another(from));
         }
         #[cfg(test)]
@@ -1996,11 +1999,18 @@ impl FilesystemProvider {
             }
             _ => cannot_move(&error),
         })?;
-        // A rename goes by the name, so it can take a folder that came to the
+        // A rename goes by the name, so it can take an object that came to the
         // name in that moment. That one goes back. A look that fails says
-        // nothing against the folder.
-        if is_another(&resolved_to).unwrap_or(false) {
-            open.rename_to_a_free_name(&resolved_to, &resolved_from)
+        // nothing against the object.
+        if let Some(seen) = seen
+            && (is_another_than(seen, &resolved_to).unwrap_or(false)
+                || number_of_the_file_at(&resolved_to)
+                    .is_some_and(|now| number.is_some_and(|before| before != now)))
+        {
+            #[cfg(test)]
+            BEFORE_THE_WAY_BACK.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+            let day = cloud_trash_day(SystemTime::now());
+            comparing::put_one_back(&taken, &resolved_to, &resolved_from, &day)
                 .map_err(|error| cannot_move(&error))?;
             return Err(ProviderError::move_source_is_another(from));
         }
@@ -2406,10 +2416,10 @@ impl Provider for FilesystemProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
-        source_id: Option<&str>,
+        seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
         self.of_the_taken_root(
-            |taken| self.move_in(taken, from, to, op_id, folder_known, source_id),
+            |taken| self.move_in(taken, from, to, op_id, folder_known, seen),
             |()| true,
         )
     }
@@ -3141,6 +3151,29 @@ fn remove_empty_trash_folders(root: &Path, taken: &Path) {
         }
         folder = current.parent();
     }
+}
+
+/// Whether the object that has the name `path` now is another one than `seen`,
+/// the one that the caller read before. A folder is told by its id, and a volume
+/// that gives none says nothing. A file has no id: its size and its modification
+/// time tell it, as everywhere else.
+fn is_another_than(seen: &RemoteEntry, path: &Path) -> io::Result<bool> {
+    let metadata = claim::metadata_at(path)?;
+    if seen.kind == RemoteEntryKind::Directory {
+        let id = || FolderIds::on_the_volume_of(path).of(&metadata);
+        return Ok(!metadata.is_dir() || (seen.id.is_some() && id() != seen.id));
+    }
+    Ok(!metadata.is_file()
+        || metadata.len() != seen.size_bytes
+        || metadata.modified().ok() != Some(seen.modified_at))
+}
+
+/// The number of the file at `path`, on a volume that keeps it under another
+/// name. `None` for a folder too: its id tells it.
+fn number_of_the_file_at(path: &Path) -> Option<u64> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    (metadata.is_file() && fs_ops::volume_tells_folders_apart(path))
+        .then(|| fs_ops::number_of_a_file(&metadata))?
 }
 
 /// Whether the file at `taken` in the trash of `cloud` is the file that
@@ -7639,53 +7672,106 @@ mod tests {
         }
     }
 
-    /// Another device moves the folder away and makes a new one of its name,
+    /// Another device moves the object away and makes a new one of its name,
     /// before the last look of the move or after it. The new one stays at its
-    /// name with what it holds.
+    /// name. When the name is taken once more by then, it lands next to it.
     #[test]
-    fn a_move_takes_no_folder_that_came_to_the_name() {
-        type Hook = &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
-        let moments: [(&str, Hook); 2] = [
-            ("before the look", &BEFORE_THE_FOLDERS_ARE_MADE),
-            ("after the look", &BEFORE_THE_RENAME),
-        ];
-        for (when, moment) in moments {
-            let dir = tempfile::TempDir::new().expect("dir");
-            let provider = provider_at(dir.path());
-            let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
-            fs::create_dir(root.join("in")).expect("folder");
-            let entry = provider.stat(&remote("in")).expect("stat").expect("there");
-            let Some(id) = entry.id else {
-                // This volume does not tell its folders apart.
-                return;
-            };
-            let cloud = root.clone();
-            moment.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
+    fn a_move_takes_no_object_that_came_to_the_name() {
+        fn make(path: &Path, is_folder: bool, body: &[u8]) {
+            if is_folder {
+                fs::create_dir(path).expect("a folder");
+                fs::write(path.join("a.txt"), body).expect("a file in it");
+            } else {
+                fs::write(path, body).expect("a file");
+            }
+        }
+        let body_of = |path: &Path| match path.is_dir() {
+            true => fs::read(path.join("a.txt")).expect("the file in it"),
+            false => fs::read(path).expect("the file"),
+        };
+        for (what, is_folder, looks_the_same) in [
+            ("a folder", true, false),
+            ("a file", false, false),
+            ("a file of the same size and time", false, true),
+        ] {
+            for (after_the_look, taken_again) in [(false, false), (true, false), (true, true)] {
+                let case = format!("{what}, after: {after_the_look}, again: {taken_again}");
+                let dir = tempfile::TempDir::new().expect("dir");
+                let provider = provider_at(dir.path());
+                let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+                make(&root.join("in"), is_folder, b"the old one");
+                let seen = provider.stat(&remote("in")).expect("stat").expect("there");
+                let the_volume_tells = match is_folder {
+                    true => seen.id.is_some(),
+                    false => number_of_the_file_at(&root.join("in")).is_some(),
+                };
+                // Only its number tells such a file, and only from the last look on.
+                if (is_folder || looks_the_same) && !the_volume_tells
+                    || looks_the_same && !after_the_look
+                {
+                    continue;
+                }
+                let new_one: &[u8] = match looks_the_same {
+                    true => b"the new one",
+                    false => b"the new one, longer",
+                };
+                let (cloud, time) = (root.clone(), seen.modified_at);
+                let comes = move || {
                     fs::rename(cloud.join("in"), cloud.join("before")).expect("it leaves");
-                    fs::create_dir(cloud.join("in")).expect("a new folder");
-                    fs::write(cloud.join("in/new.txt"), b"another device").expect("file");
-                }));
-            });
+                    make(&cloud.join("in"), is_folder, new_one);
+                    if looks_the_same {
+                        let file = fs::File::options().write(true).open(cloud.join("in"));
+                        file.and_then(|file| file.set_modified(time))
+                            .expect("its time");
+                    }
+                };
+                let moment = match after_the_look {
+                    true => &BEFORE_THE_RENAME,
+                    false => &BEFORE_THE_FOLDERS_ARE_MADE,
+                };
+                BEFORE_THE_RENAME.with(|hook| *hook.borrow_mut() = Some(Box::new(|| ())));
+                moment.with(|hook| *hook.borrow_mut() = Some(Box::new(comes)));
+                if taken_again {
+                    let name = root.join("in");
+                    BEFORE_THE_WAY_BACK.with(|hook| {
+                        *hook.borrow_mut() =
+                            Some(Box::new(move || make(&name, is_folder, b"yet another")));
+                    });
+                }
 
-            let error = provider
-                .move_object(&remote("in"), &remote("out"), "op-1", None, Some(&id))
-                .expect_err("another folder is there");
+                let error = provider
+                    .move_object(&remote("in"), &remote("out"), "op-1", None, Some(&seen))
+                    .expect_err("another object is there");
 
-            assert_eq!(
-                error.kind,
-                vapor_shared::ProviderErrorKind::NotFound,
-                "{when}"
-            );
-            assert_eq!(
-                fs::read(root.join("in/new.txt")).expect("it stays"),
-                b"another device",
-                "{when}"
-            );
-            assert!(!root.join("out").exists(), "{when}");
-            provider
-                .move_object(&remote("before"), &remote("out"), "op-2", None, Some(&id))
-                .expect("the folder of the id moves");
+                assert_eq!(
+                    error.kind,
+                    vapor_shared::ProviderErrorKind::NotFound,
+                    "{case}: {}",
+                    error.message
+                );
+                let renamed = BEFORE_THE_RENAME.with(|hook| hook.borrow_mut().take().is_none());
+                assert_eq!(renamed, after_the_look, "{case}: whether it was renamed");
+                assert!(!root.join("out").exists(), "{case}");
+                assert_eq!(body_of(&root.join("before")), b"the old one", "{case}");
+                let mut there: Vec<Vec<u8>> = fs::read_dir(&root)
+                    .expect("list")
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("in"))
+                    .map(|entry| body_of(&entry.path()))
+                    .collect();
+                there.sort();
+                let at_the_name = body_of(&root.join("in"));
+                if taken_again {
+                    assert_eq!(at_the_name, b"yet another", "{case}");
+                    assert_eq!(there, [new_one, b"yet another"], "{case}: next to it");
+                } else {
+                    assert_eq!(at_the_name, new_one, "{case}");
+                    assert_eq!(there, [new_one], "{case}");
+                }
+                provider
+                    .move_object(&remote("before"), &remote("out"), "op-2", None, Some(&seen))
+                    .expect("the object that was seen moves");
+            }
         }
     }
 

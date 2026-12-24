@@ -1246,20 +1246,21 @@ pub trait Provider: Send + Sync {
     /// the folder itself gives it another one.
     /// `folder_known` is the deepest folder above `to` that the engine
     /// knows, with the rule of [`UploadRequest::folder_known`].
-    /// `source_id` is the id of the object that the engine asks to move.
-    /// The backend moves that object and no other. Another one can take
-    /// the name `from` at any moment, also after the engine looked: with
-    /// another object there, or one that has no id, nothing moves, and the
-    /// answer is `NotFound`, as for a missing source.
+    /// `seen` is the object at `from` as the engine last read it, as for
+    /// [`Self::delete`]. The backend moves that object and no other.
+    /// Another one can take the name at any moment, also after the engine
+    /// looked: then nothing moves, and the answer is `NotFound`, as for a
+    /// missing source. Where the backend has an id for the object, the id
+    /// tells the two apart.
     fn move_object(
         &self,
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
-        source_id: Option<&str>,
+        seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
-        let _ = (from, to, op_id, folder_known, source_id);
+        let _ = (from, to, op_id, folder_known, seen);
         Err(ProviderError::permanent(
             "this provider cannot move objects server-side",
         ))

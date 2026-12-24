@@ -11336,8 +11336,8 @@ fn a_move_sends_no_request_for_an_object_that_came_to_the_name() {
         let provider = ensured_provider(transport.clone());
         transport.push_response(200, listed("old-id"));
         let found = provider.stat(&path("draft.txt")).expect("stat");
-        let id = found.expect("the file").id.expect("an id");
-        assert_eq!(id, "old-id");
+        let seen = found.expect("the file");
+        assert_eq!(seen.id.as_deref(), Some("old-id"));
 
         transport.push_response(old_one.0, old_one.1);
         transport.push_response(200, listed("new-id"));
@@ -11348,7 +11348,7 @@ fn a_move_sends_no_request_for_an_object_that_came_to_the_name() {
                 &path("doc.txt"),
                 "dev-op-move",
                 None,
-                Some(&id),
+                Some(&seen),
             )
             .expect_err("another object is there");
 

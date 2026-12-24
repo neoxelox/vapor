@@ -1467,15 +1467,30 @@ fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_objec
         let moved = provider.capabilities().supports_server_side_move;
         // A move that names an object takes that one and no other: the
         // engine looked before, and another object can have the name now.
-        let no_other_moves = |from: &str, of_another: Option<&str>| {
+        let look = |text: &str| {
+            let entry = provider.stat(&path(text));
+            entry
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| panic!("{name}: no {text}"))
+        };
+        let no_other_moves = |from: &str| {
             let before = stat_id(from);
+            // The object that the engine saw had another id, or for a file on
+            // a backend with no id another size.
+            let there = look(from);
+            let seen = RemoteEntry {
+                id: there.id.as_ref().map(|_| "an-id-of-no-object".to_string()),
+                size_bytes: there.size_bytes + 1,
+                ..there
+            };
             let error = provider
                 .move_object(
                     &path(from),
                     &path("ids-elsewhere"),
                     "op-other",
                     None,
-                    of_another.or(Some("an-id-of-no-object")),
+                    Some(&seen),
                 )
                 .expect_err("another object is there");
             assert_eq!(
@@ -1492,14 +1507,14 @@ fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_objec
             );
         };
         if moved {
-            no_other_moves("ids/first.txt", second.remote_id.as_deref());
+            no_other_moves("ids/first.txt");
             provider
                 .move_object(
                     &path("ids/first.txt"),
                     &path("ids/moved.txt"),
                     "op-move",
                     None,
-                    written.remote_id.as_deref(),
+                    Some(&look("ids/first.txt")),
                 )
                 .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
             assert_eq!(stat_id("ids/moved.txt"), written.remote_id, "{name}");
@@ -1514,14 +1529,14 @@ fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_objec
         // another folder. The mock with ids moves files only.
         if moved && under_test.ids == Ids::Folders {
             let before = stat_id("ids");
-            no_other_moves("ids", None);
+            no_other_moves("ids");
             provider
                 .move_object(
                     &path("ids"),
                     &path("named"),
                     "op-folder",
                     None,
-                    before.as_deref(),
+                    Some(&look("ids")),
                 )
                 .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
             assert_eq!(stat_id("named"), before, "{name}");
@@ -2279,11 +2294,11 @@ impl Provider for MockIdStoreProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
-        source_id: Option<&str>,
+        seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
         let mut store = self.lock();
         let (id, _) = store.file(from)?;
-        if source_id.is_some_and(|asked| asked != id) {
+        if seen.is_some_and(|seen| seen.id.as_deref() != Some(id)) {
             return Err(ProviderError::move_source_is_another(from));
         }
         store.holds_the_known_folder(folder_known, to)?;

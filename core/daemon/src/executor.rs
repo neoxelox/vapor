@@ -23973,14 +23973,13 @@ mod tests {
             to: &RemotePath,
             op_id: &str,
             folder_known: Option<&RemotePath>,
-            source_id: Option<&str>,
+            seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<(), ProviderError> {
             if from.as_str() == self.stored {
                 self.taken.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             self.takes(to)?;
-            self.inner
-                .move_object(from, to, op_id, folder_known, source_id)
+            self.inner.move_object(from, to, op_id, folder_known, seen)
         }
         fn begin_download(
             &self,
@@ -30573,7 +30572,7 @@ mod tests {
             to: &RemotePath,
             op_id: &str,
             folder_known: Option<&RemotePath>,
-            source_id: Option<&str>,
+            seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<(), ProviderError> {
             self.held.wait_while(|state| state.hold_moves);
             let is_taken = {
@@ -30590,6 +30589,8 @@ mod tests {
                 return Err(ProviderError::precondition_failed("the name is there"));
             }
             // The ids are of this fake, and the volume below knows none of them.
+            // An object with none is compared there.
+            let below = seen.filter(|seen| seen.id.is_none());
             let id = self
                 .held
                 .state
@@ -30598,11 +30599,11 @@ mod tests {
                 .ids
                 .get(from.as_str())
                 .cloned();
-            if source_id.is_some() && id.as_deref() != source_id {
+            if seen.is_some_and(|seen| seen.id != id) {
                 return Err(ProviderError::move_source_is_another(from));
             }
             self.inner
-                .move_object(from, to, op_id, folder_known, None)?;
+                .move_object(from, to, op_id, folder_known, below)?;
             self.held
                 .state
                 .lock()

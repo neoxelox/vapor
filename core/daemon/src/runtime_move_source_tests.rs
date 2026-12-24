@@ -30,7 +30,10 @@ fn leaves(cloud: &IdCloud, gone: &[&str]) -> Vec<(String, Option<String>)> {
         let is_folder = path.is_dir();
         match is_folder {
             true => vapor_platform::fs_ops::remove_empty_folder(&path).expect("the folder leaves"),
-            false => std::fs::remove_file(&path).expect("the file leaves"),
+            false => {
+                std::fs::remove_file(&path).expect("the file leaves");
+                carry_the_tag(&path, None);
+            }
         }
         let mut book = cloud.book();
         let id = book.id_for(name, is_folder);
@@ -127,10 +130,10 @@ fn a_move_takes_no_entry_that_came_to_the_old_name() {
             Ids::None,
         ] {
             for when in [Leaves::BeforeTheLook, Leaves::AfterTheLook] {
-                // With no id, the look and the move are two answers that
-                // nothing ties together.
-                let no_id = ids == Ids::None || (ids == Ids::Folders && gone == FILE);
-                if when == Leaves::AfterTheLook && no_id {
+                // Nothing tells two folders apart there. A file shows by its size
+                // and its time.
+                let nothing_tells = ids == Ids::None && gone == FOLDER;
+                if when == Leaves::AfterTheLook && nothing_tells {
                     continue;
                 }
                 // The looks are the same ones with each kind of ids.
@@ -164,4 +167,47 @@ fn a_move_takes_no_entry_that_came_to_the_old_name() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A cloud folder on a disk moved the new folder, and the disk refused to put it
+/// back. So the folder of another device stands at the name of the user. The two
+/// become one folder there, and each content stays.
+#[test]
+fn a_new_folder_that_cannot_go_back_takes_no_content_away() {
+    let files: &[(&str, &[u8])] = &[("in/a.txt", b"the synced one"), ("in/b.txt", b"next to it")];
+    let mut device = Device::synced_on(SyncMode::TwoWay, files, true);
+    device.cloud.book().folders_have_ids = true;
+    device.start();
+    device.converge();
+    std::fs::rename(device.local("in"), device.local("kept")).expect("the user moves it");
+    let looks = device.cloud.book().stats.get("in").copied().unwrap_or(0);
+    let comes = |cloud: &IdCloud| {
+        for (name, id) in leaves(cloud, &["in/a.txt", "in/b.txt", "in"]) {
+            cloud.announce_removal(&name, id, cloud.now());
+        }
+        std::fs::create_dir(cloud.root.join("kept")).expect("the new folder");
+        cloud.announce_folder("kept");
+        cloud.create("kept/a.txt", b"the new one");
+        cloud.create("kept/n.txt", b"next to the new one");
+        cloud.book().next_move = Some(MoveFault::NotMade);
+    };
+    device.cloud.book().after_stat = Some(("in".to_string(), looks + 1, Box::new(comes)));
+    device.converge_in_steps_of(1_000);
+    assert!(device.cloud.book().after_stat.is_none(), "no look at it");
+    assert!(device.cloud.book().next_move.is_none(), "no move of it");
+    device.converge();
+    device.scan();
+
+    let here = names_and_bodies(&device.watch_root);
+    assert_eq!(here, names_and_bodies(&device.cloud.root));
+    let mut bodies: Vec<&[u8]> = here.iter().map(|(_, body)| body.as_slice()).collect();
+    bodies.sort();
+    let wanted: [&[u8]; 4] = [
+        b"next to it",
+        b"next to the new one",
+        b"the new one",
+        b"the synced one",
+    ];
+    assert_eq!(bodies, wanted, "{here:?}");
+    assert!(device.trash_is_empty(), "{here:?}");
 }

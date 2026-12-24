@@ -342,6 +342,33 @@ pub(super) fn put_back_into(
     Ok(())
 }
 
+/// Gives the object at `source` its name `target` back, as [`put_back_into`]
+/// does for one object. With the name taken again, the object lands next to it.
+pub(super) fn put_one_back(
+    cloud: &TakenRoot,
+    source: &Path,
+    target: &Path,
+    day: &str,
+) -> io::Result<()> {
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    // The folder can be gone by now: it held this one object.
+    cloud.open()?.make_folders(folder)?;
+    match rename_to_a_free_name(cloud, source, target) {
+        // Taken, or claimed by another device at this moment.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy
+            ) =>
+        {
+            place_beside(cloud, source, folder, name, day).map(|_| ())
+        }
+        answer => answer,
+    }
+}
+
 fn rename_to_a_free_name(cloud: &TakenRoot, from: &Path, to: &Path) -> io::Result<()> {
     cloud.open()?.rename_to_a_free_name(from, to)
 }

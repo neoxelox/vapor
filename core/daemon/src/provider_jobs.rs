@@ -1636,8 +1636,8 @@ fn the_files_of_the_pair_are_the_synced_ones(
 /// folder with no id can be another folder.
 ///
 /// The look and the move are two requests, and another device can put a new
-/// object at `from` between them. So the request names the id of the object that
-/// the look found. A look that found nothing ends the move: nobody compared what
+/// object at `from` between them. So the request names the object that the look
+/// found. A look that found nothing ends the move: nobody compared what
 /// is at `from` after it.
 fn move_unless_made(
     provider: &dyn Provider,
@@ -1659,7 +1659,7 @@ fn move_unless_made(
             "move source {from} does not exist"
         )));
     };
-    match provider.move_object(from, to, op_id, folder_known, found.id.as_deref()) {
+    match provider.move_object(from, to, op_id, folder_known, Some(&found)) {
         Ok(()) => Ok(MoveDone::Now),
         Err(error) if error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed => {
             Ok(MoveDone::NameIsThere(error))

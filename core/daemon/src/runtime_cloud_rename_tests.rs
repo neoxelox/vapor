@@ -962,7 +962,7 @@ impl Provider for IdProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
-        source_id: Option<&str>,
+        seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
         self.answers()?;
         let fault = self.cloud.book().next_move.take();
@@ -981,7 +981,8 @@ impl Provider for IdProvider {
             ids.and_then(|ids| ids.get(from.as_str()).cloned())
         };
         let id_there = self.cloud.book().ids.get(from.as_str()).cloned();
-        if source_id.is_some() && id_there.as_deref() != source_id {
+        let asked = seen.and_then(|seen| seen.id.as_ref());
+        if asked.is_some() && id_there.as_ref() != asked {
             return Err(ProviderError::move_source_is_another(from));
         }
         let writes = self.cloud.book().writes.clone();
@@ -992,14 +993,16 @@ impl Provider for IdProvider {
         let from = &match is_at {
             Some(Some(path)) => RemotePath::new(path).expect("path"),
             // The object left while the request was on its way.
-            Some(None) if source_id.is_some() => {
+            Some(None) if asked.is_some() => {
                 return Err(ProviderError::move_source_is_another(from));
             }
             _ => from.clone(),
         };
-        // The volume below does not know the ids of this cloud.
+        // The volume below does not know the ids of this cloud. An object with
+        // none is compared there.
+        let below = seen.filter(|seen| seen.id.is_none());
         self.inner
-            .move_object(from, to, op_id, folder_known, None)?;
+            .move_object(from, to, op_id, folder_known, below)?;
         drop(turn);
         let landed = self.cloud.book().landed.clone();
         landed.pass();
