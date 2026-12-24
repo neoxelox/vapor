@@ -23,6 +23,18 @@ impl LogReport {
     }
 }
 
+/// The line of a daemon that lost its cloud folder. It has a routine
+/// level, because the look that follows writes a warning with the cause.
+const LOST_CLOUD_ROOT: &str = "Cloud root became unavailable";
+
+/// The warnings with such a cause. With none of them the daemon lost a
+/// folder that was in place, and the line counts as a warning.
+const CAUSES_OF_A_LOST_ROOT: &[&str] = &[
+    "Sync root is missing",
+    "Sync root replaced",
+    "The cloud folder cannot be checked",
+];
+
 /// Scans one daemon log. `allowed` are substrings of warning lines the
 /// caller expects on top of [`ROUTINE_WARNINGS`]; `allowed_errors` the
 /// same for errors (only a scenario that provokes an error uses it).
@@ -31,6 +43,12 @@ pub fn scan(path: &Path, allowed: &[String], allowed_errors: &[String]) -> LogRe
     let Ok(contents) = fs::read_to_string(path) else {
         return report;
     };
+    let has_a_cause = contents.lines().any(|line| {
+        line.contains("[WARNING]")
+            && CAUSES_OF_A_LOST_ROOT
+                .iter()
+                .any(|cause| line.contains(cause))
+    });
     for line in contents.lines() {
         report.line_count += 1;
         if line.contains("[ERROR]") {
@@ -40,7 +58,7 @@ pub fn scan(path: &Path, allowed: &[String], allowed_errors: &[String]) -> LogRe
             {
                 report.errors.push(line.to_string());
             }
-        } else if line.contains("[WARNING]") {
+        } else if line.contains("[WARNING]") || (!has_a_cause && line.contains(LOST_CLOUD_ROOT)) {
             report.warning_count += 1;
             let routine = ROUTINE_WARNINGS
                 .iter()
@@ -101,4 +119,24 @@ pub fn last_line_containing(path: &Path, needle: &str) -> Option<String> {
         .lines()
         .rfind(|line| line.contains(needle))
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that loses a cloud folder that is in place gives no cause
+    /// for it, and finds the folder again at the next look.
+    #[test]
+    fn a_lost_cloud_root_needs_a_cause() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let log = dir.path().join("daemon.log");
+        let lost = format!("1 [INFO] (vapord): {LOST_CLOUD_ROOT}; blocking sync work\n");
+        let cause = "2 [WARNING] (vapord): Sync root replaced; holding the profile\n";
+        let allowed = ["Sync root replaced".to_string()];
+        for (lines, clean) in [(lost.clone(), false), (lost + cause, true)] {
+            fs::write(&log, &lines).expect("log");
+            assert_eq!(scan(&log, &allowed, &[]).is_clean(), clean, "{lines}");
+        }
+    }
 }

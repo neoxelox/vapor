@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     FilesystemProvider, cloud_trash_day, hex_of, holds_what_was_seen, marker_identity,
-    unlisted_object,
+    taken_root::TakenRoot, unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath};
@@ -293,15 +293,17 @@ impl FilesystemProvider {
     /// unseen does.
     pub(super) fn put_back(
         &self,
+        cloud: &TakenRoot,
         taken: &Path,
         resolved: &Path,
         when: When,
     ) -> io::Result<DeleteOutcome> {
+        let open = cloud.open()?;
         if let Some(folder) = resolved.parent() {
             // The folder can be gone by now: it held this one file.
-            fs::create_dir_all(folder)?;
+            open.make_folders(folder)?;
         }
-        match vapor_platform::fs_ops::atomic_noclobber_rename(taken, resolved) {
+        match open.rename_to_a_free_name(taken, resolved) {
             Ok(()) => crate::logging::info(
                 match when {
                     When::InTheDeletion => {
@@ -329,11 +331,11 @@ impl FilesystemProvider {
     }
 
     /// Ends the comparison of each deletion whose end was lost, up to
-    /// the budget of one poll, in the cloud root `root` that the poll
+    /// the budget of one poll, in the cloud root `cloud` that the poll
     /// read. A changes poll calls it, on a worker.
-    pub(super) fn settle_deletion_checks(&self, root: &Path) {
+    pub(super) fn settle_deletion_checks(&self, cloud: &TakenRoot) {
         deletion_checks::settle(&self.deletions, |record| {
-            self.end_a_lost_comparison(record, root)
+            self.end_a_lost_comparison(record, cloud)
         });
     }
 
@@ -463,12 +465,13 @@ impl FilesystemProvider {
     fn end_a_lost_comparison(
         &self,
         record: &DiskDeletion,
-        root: &Path,
+        cloud: &TakenRoot,
     ) -> Result<(), ProviderError> {
+        let root = cloud.path();
         let taken_out = match record {
             DiskDeletion::DeletionCheck(taken_out) => taken_out,
             DiskDeletion::UnlistedCheck(taken) => {
-                return self.end_a_lost_removal(record, taken, root);
+                return self.end_a_lost_removal(record, taken, cloud);
             }
         };
         if !self.is_of_the_root(record, root) {
@@ -508,11 +511,11 @@ impl FilesystemProvider {
         })?;
         if holds_what_was_seen(&taken, &taken_out.seen(&path)) {
             return self
-                .end_as_seen(root, &taken, &relative, taken_out.keep)
+                .end_as_seen(cloud, &taken, &relative, taken_out.keep)
                 .map_err(failed);
         }
         let resolved = self.resolve_under(&path, root)?;
-        self.put_back(&taken, &resolved, When::AfterALostEnd)
+        self.put_back(cloud, &taken, &resolved, When::AfterALostEnd)
             .map_err(failed)?;
         self.comparing.remove_empty_folders(root, &taken);
         Ok(())
@@ -525,8 +528,9 @@ impl FilesystemProvider {
         &self,
         record: &DiskDeletion,
         taken: &TakenUnlisted,
-        root: &Path,
+        cloud: &TakenRoot,
     ) -> Result<(), ProviderError> {
+        let root = cloud.path();
         if !self.is_of_the_root(record, root) {
             deletion_checks::log_left_in_the_trash(record.path(), IN_ANOTHER_FOLDER);
             return Ok(());
@@ -570,14 +574,14 @@ impl FilesystemProvider {
                 return Ok(());
             };
             return self
-                .end_as_seen(root, &in_the_trash, &relative, taken.keep)
+                .end_as_seen(cloud, &in_the_trash, &relative, taken.keep)
                 .map_err(failed);
         }
         let folder = RemotePath::new(&taken.folder).map_err(|error| {
             ProviderError::permanent(format!("{} is no sync path: {error}", taken.folder))
         })?;
         let resolved = self.resolve_under(&folder, root)?.join(name);
-        self.put_back(&in_the_trash, &resolved, When::AfterALostEnd)
+        self.put_back(cloud, &in_the_trash, &resolved, When::AfterALostEnd)
             .map_err(failed)?;
         self.comparing.remove_empty_folders(root, &in_the_trash);
         Ok(())
@@ -788,6 +792,14 @@ mod tests {
         keep: bool,
     }
 
+    /// The cloud folder, open for one step of `provider`.
+    fn open(
+        provider: &FilesystemProvider,
+        cloud: &Cloud,
+    ) -> crate::filesystem::taken_root::OpenRoot {
+        provider.taken_root(&cloud.root).open().expect("open")
+    }
+
     /// A provider of the cloud folder `folder` whose feed the test
     /// drives, so that a poll needs no watcher of the host.
     fn provider_on(folder: &Path) -> FilesystemProvider {
@@ -897,7 +909,11 @@ mod tests {
             .expect("open");
         let taken = provider
             .comparing
-            .take_in(&cloud.root, &cloud.root.join(path), Path::new(path))
+            .take_in(
+                &open(provider, cloud),
+                &cloud.root.join(path),
+                Path::new(path),
+            )
             .expect("taken out");
         if noted {
             FilesystemProvider::note_the_place(&mut check, &cloud.root, &taken);
@@ -1058,7 +1074,7 @@ mod tests {
             .provider
             .comparing
             .take_in(
-                &cloud.root,
+                &open(&cloud.provider, cloud),
                 &cloud.root.join(folder).join(name),
                 &Path::new(folder).join(name),
             )
@@ -1081,7 +1097,11 @@ mod tests {
         cloud
             .provider
             .comparing
-            .take_in(&cloud.root, &cloud.root.join("a.txt"), &too_long)
+            .take_in(
+                &open(&cloud.provider, &cloud),
+                &cloud.root.join("a.txt"),
+                &too_long,
+            )
             .expect_err("no folder has a name of 300 bytes");
 
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("stays"), b"one");

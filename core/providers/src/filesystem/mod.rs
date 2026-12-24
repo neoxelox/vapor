@@ -24,6 +24,14 @@
 //!   root is not part of the cloud folder. The folder is left out of
 //!   listings and of the feed, named as left out, and never reported
 //!   as gone; a call for a path on it fails as transient.
+//! - **One root**: what the folder at the path of the root says counts
+//!   only while it is the folder that the engine took. A read is
+//!   followed by a look at the root marker, or goes through the open
+//!   root. A step that takes an object of the user away from its name, or
+//!   makes a folder for it, works through the open root, and the removal
+//!   of what is in Vapor's own trash follows a look. A restore from that
+//!   trash goes by the path. In another folder a call fails with
+//!   `CloudRootUnavailable`.
 //! - **Op-id tagging**: xattr-primary with side-file fallback via
 //!   [`OpIdTagStore`]; side-files and temp files are hidden from
 //!   enumeration and the changes feed.
@@ -32,6 +40,7 @@ mod cloud_trash;
 mod comparing;
 mod deletions;
 mod feed;
+mod taken_root;
 mod trash_room;
 
 #[cfg(test)]
@@ -57,6 +66,8 @@ use vapor_platform::{NativeVolumeSpace, VolumeSpace};
 use vapor_shared::constants;
 
 use crate::tags::OpIdTagStore;
+use taken_root::{OpenRoot, TakenRoot};
+
 use crate::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, LeftOut,
     LeftOutUnder, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
@@ -103,7 +114,10 @@ pub fn hash_hex_of_file(path: &Path) -> io::Result<String> {
 /// record) must go through here so SHA-256 and MD5 providers compare
 /// like against like.
 pub fn hash_hex_of_file_with(path: &Path, algorithm: HashAlgorithm) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    hash_hex_of_open_file(fs::File::open(path)?, algorithm)
+}
+
+fn hash_hex_of_open_file(mut file: fs::File, algorithm: HashAlgorithm) -> io::Result<String> {
     let mut buffer = vec![0_u8; 64 * 1024];
     match algorithm {
         HashAlgorithm::Sha256 => {
@@ -170,20 +184,19 @@ pub fn has_internal_segment(remote: &RemotePath) -> bool {
 /// [`remove_stale_temp_folder`].
 #[must_use]
 pub fn reap_if_stale_temp_file(path: &Path, name: &str, now: SystemTime) -> bool {
-    if !name.starts_with(constants::provider::TEMP_FILE_PREFIX) {
+    if !is_stale_temp_entry(path, name, now) {
         return false;
     }
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !is_stale_temp(&metadata, now) {
-        return false;
-    }
-    if metadata.is_dir() {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return true;
     }
     let _ = fs::remove_file(path);
     false
+}
+
+fn is_stale_temp_entry(path: &Path, name: &str, now: SystemTime) -> bool {
+    name.starts_with(constants::provider::TEMP_FILE_PREFIX)
+        && fs::symlink_metadata(path).is_ok_and(|metadata| is_stale_temp(&metadata, now))
 }
 
 /// Removes a staging folder that [`reap_if_stale_temp_file`] found
@@ -254,6 +267,8 @@ struct HeldIdentity {
     /// taken with no identity, holds whatever marker the folder at its
     /// path has, which can be the marker of another profile or device.
     given: bool,
+    /// What a look at the marker file found when it was read last.
+    marker: taken_root::MarkerState,
 }
 
 pub struct FilesystemProvider {
@@ -603,12 +618,13 @@ impl FilesystemProvider {
     /// now. The error is `NotFound` only when the object is gone.
     fn move_to_trash(
         &self,
-        root: &Path,
+        cloud: &TakenRoot,
         source: &Path,
         relative: &Path,
         now: SystemTime,
     ) -> io::Result<PathBuf> {
-        let day = cloud_trash_root(root).join(cloud_trash_day(now));
+        let open = cloud.open()?;
+        let day = cloud_trash_root(cloud.path()).join(cloud_trash_day(now));
         // A path whose first name has the form of a folder of its own
         // always gets one, so the trash never reads that name as one.
         let looks_own = relative
@@ -618,7 +634,7 @@ impl FilesystemProvider {
             .is_some_and(cloud_trash::is_own_folder);
         if !looks_own {
             let place = day.join(relative);
-            match place_in_trash(source, &place) {
+            match place_in_trash(&open, source, &place) {
                 // Something has the place. Every other error (no
                 // permission, a full volume) would fail in a folder of
                 // its own too, and is the answer.
@@ -633,17 +649,18 @@ impl FilesystemProvider {
                 placed => return placed.map(|()| place),
             }
         }
-        fs::create_dir_all(&day).map_err(|error| no_place_in_trash(&error))?;
+        open.make_folders(&day)
+            .map_err(|error| no_place_in_trash(&error))?;
         let millis = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|since| since.as_millis())
             .unwrap_or(0);
         for attempt in 0..constants::provider::CLOUD_TRASH_PLACE_ATTEMPTS {
             let own = day.join(format!("~{millis}-{attempt}"));
-            match fs::create_dir(&own) {
+            match open.make_folder(&own) {
                 Ok(()) => {
                     let place = own.join(relative);
-                    return place_in_trash(source, &place).map(|()| place);
+                    return place_in_trash(&open, source, &place).map(|()| place);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(no_place_in_trash(&error)),
@@ -658,16 +675,17 @@ impl FilesystemProvider {
     /// which was what the deletion saw: it goes into a day of the trash
     /// under `relative`, the path it had, or with `keep` unset (the
     /// trash is off) it is removed. Then the folders of its entry that
-    /// hold nothing go.
+    /// hold nothing go. An object that is gone from the area ended before,
+    /// when the folder that says so is the cloud root.
     fn end_as_seen(
         &self,
-        root: &Path,
+        cloud: &TakenRoot,
         taken: &Path,
         relative: &Path,
         keep: bool,
     ) -> io::Result<()> {
         let ended = if keep {
-            self.move_to_trash(root, taken, relative, SystemTime::now())
+            self.move_to_trash(cloud, taken, relative, SystemTime::now())
                 .map(|_| ())
         } else {
             // A disk mounted in the object since the look stays, with
@@ -675,12 +693,14 @@ impl FilesystemProvider {
             fs_ops::remove_on_one_volume(taken)
         };
         match ended {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => {
-                self.comparing.remove_empty_folders(root, taken);
-                Ok(())
-            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(_) => cloud
+                .look()
+                .map_err(|error| io::Error::other(error.message))?,
+            Ok(()) => {}
         }
+        self.comparing.remove_empty_folders(cloud.path(), taken);
+        Ok(())
     }
 
     /// Removes the file at `resolved`, and only the file that the
@@ -696,25 +716,24 @@ impl FilesystemProvider {
     /// the file goes into a day of the trash at once.
     fn take_out_file(
         &self,
-        root: &Path,
+        cloud: &TakenRoot,
         resolved: &Path,
         path: &RemotePath,
         seen: Option<&RemoteEntry>,
         keep: bool,
     ) -> io::Result<DeleteOutcome> {
+        let root = cloud.path();
         let relative = resolved.strip_prefix(root).map_err(io::Error::other)?;
         let Some(seen) = seen else {
-            let taken = self.move_to_trash(root, resolved, relative, SystemTime::now())?;
-            if !keep {
-                match fs::remove_file(&taken) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                    _ => remove_empty_trash_folders(root, &taken),
-                }
-            }
-            return Ok(DeleteOutcome::Removed);
+            return self
+                .move_to_trash(cloud, resolved, relative, SystemTime::now())
+                .map(|_| DeleteOutcome::Removed);
         };
         let mut check = self.open_deletion_check(root, path, seen, keep)?;
-        let taken = match self.comparing.take_in(root, resolved, relative) {
+        let taken = match cloud
+            .open()
+            .and_then(|open| self.comparing.take_in(&open, resolved, relative))
+        {
             Ok(taken) => taken,
             Err(error) => {
                 // The rename did not happen: nothing left its name.
@@ -724,10 +743,10 @@ impl FilesystemProvider {
         };
         Self::note_the_place(&mut check, root, &taken);
         let outcome = if holds_what_was_seen(&taken, seen) {
-            self.end_as_seen(root, &taken, relative, keep)?;
+            self.end_as_seen(cloud, &taken, relative, keep)?;
             DeleteOutcome::Removed
         } else {
-            let outcome = self.put_back(&taken, resolved, deletions::When::InTheDeletion)?;
+            let outcome = self.put_back(cloud, &taken, resolved, deletions::When::InTheDeletion)?;
             self.comparing.remove_empty_folders(root, &taken);
             outcome
         };
@@ -1081,18 +1100,48 @@ impl FilesystemProvider {
     /// purge, a take, and the sweep of the comparing area act in no
     /// other folder.
     pub(super) fn holds_the_root_it_took(&self, root: &Path) -> bool {
+        let taken = self.taken_root(root);
+        taken.has_an_identity() && taken.look().is_ok()
+    }
+
+    /// The root at `root` with the identity that the engine took it with.
+    /// A call asks for it before its first look at the folder: a take
+    /// that comes in the middle does not vouch for what the call read.
+    fn taken_root(&self, root: &Path) -> TakenRoot {
         let held = self
             .held_identity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        held.given
-            && held
-                .found
-                .filter(|found| !found.is_empty())
-                .is_some_and(|found| {
-                    marker_identity(root).ok().flatten().as_deref() == Some(found.as_str())
-                })
+        TakenRoot::new(
+            root.to_path_buf(),
+            held.found.filter(|_| held.given),
+            held.marker,
+        )
+    }
+
+    /// The answer of `call`, when the folder that gave it is the root that
+    /// the engine took. The look comes after the read: a folder that takes
+    /// the path before it gave the answer, or a part of it. `stands` names
+    /// an answer that needs no look, because the call got it through the
+    /// open root. `call` gets the root with the identity of its start: a
+    /// take that comes in the middle does not vouch for it.
+    fn of_the_taken_root<T>(
+        &self,
+        call: impl FnOnce(&TakenRoot) -> Result<T, ProviderError>,
+        stands: impl FnOnce(&T) -> bool,
+    ) -> Result<T, ProviderError> {
+        let taken = self.taken_root(&self.canonical_root()?);
+        let answer = call(&taken);
+        let needs_a_look = match &answer {
+            Ok(answer) => !stands(answer),
+            // The call looked, and this answer stands.
+            Err(error) => error.kind != vapor_shared::ProviderErrorKind::CloudRootUnavailable,
+        };
+        if needs_a_look {
+            taken.look()?;
+        }
+        answer
     }
 
     /// Where `path` is, also when it is missing: the deepest folder on
@@ -1164,9 +1213,16 @@ impl FilesystemProvider {
             {
                 continue;
             }
-            let Ok(metadata) = fs::symlink_metadata(&place) else {
+            let metadata = match fs::symlink_metadata(&place) {
+                Ok(metadata) => metadata,
                 // Gone since the folder was read.
-                continue;
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                // Left out, it would read as an object that is gone.
+                Err(error) => {
+                    return Err(ProviderError::transient(format!(
+                        "cannot look at an entry under {directory}: {error}"
+                    )));
+                }
             };
             if let Some(Ok(child)) = name.to_str().map(|name| directory.join(name))
                 && (edge.entry_is_beyond(&place, &metadata)
@@ -1196,12 +1252,13 @@ impl FilesystemProvider {
     /// the trash.
     fn mirror_takes_unlisted(
         &self,
-        root: &Path,
+        cloud: &TakenRoot,
         path: &RemotePath,
         resolved: &Path,
         unlisted: &[FoundUnlisted],
         keep: bool,
     ) -> Result<DeleteOutcome, ProviderError> {
+        let root = cloud.path();
         // The folder waits, whole, for a disk mounted in it to leave:
         // the disk keeps its files out of sync, and no mirror removes
         // them.
@@ -1219,16 +1276,20 @@ impl FilesystemProvider {
                     object.name
                 )));
             }
-            self.take_out_unlisted(root, place, keep).map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot take {} out of the cloud folder: {error}",
-                    place.to_string_lossy()
-                ))
-            })?;
+            self.take_out_unlisted(cloud, place, keep)
+                .map_err(|error| {
+                    ProviderError::transient(format!(
+                        "cannot take {} out of the cloud folder: {error}",
+                        place.to_string_lossy()
+                    ))
+                })?;
         }
-        fs::remove_dir(resolved).map_err(|error| {
-            ProviderError::transient(format!("cannot delete remote directory {path}: {error}"))
-        })?;
+        cloud
+            .open()
+            .and_then(|open| open.remove_folder(resolved))
+            .map_err(|error| {
+                ProviderError::transient(format!("cannot delete remote directory {path}: {error}"))
+            })?;
         crate::logging::info(
             "A mirror removed a cloud folder with objects that no listing shows",
             &[
@@ -1250,12 +1311,13 @@ impl FilesystemProvider {
     /// that fails after the rename is made by a later poll.
     fn take_named_out(
         &self,
-        root: &Path,
+        cloud: &TakenRoot,
         folder: &RemotePath,
         place: &Path,
         named: &crate::UnlistedObject,
         keep: bool,
     ) -> io::Result<Taken> {
+        let root = cloud.path();
         // A disk can come between the look and this move: it stays,
         // and the folder with it.
         if named.folder && self.holds_a_disk_now(root, place) {
@@ -1265,7 +1327,10 @@ impl FilesystemProvider {
         }
         let relative = place.strip_prefix(root).map_err(io::Error::other)?;
         let mut check = self.open_unlisted_check(root, folder, named, keep)?;
-        let taken = match self.comparing.take_in(root, place, relative) {
+        let taken = match cloud
+            .open()
+            .and_then(|open| self.comparing.take_in(&open, place, relative))
+        {
             Ok(taken) => taken,
             Err(error) => {
                 // The rename did not happen: nothing left its name.
@@ -1283,7 +1348,8 @@ impl FilesystemProvider {
         let left = fs::symlink_metadata(&taken)?;
         let now = unlisted_object(taken.file_name().unwrap_or_default(), &left);
         if now != *named {
-            if let Err(error) = self.put_back(&taken, place, deletions::When::InTheDeletion) {
+            if let Err(error) = self.put_back(cloud, &taken, place, deletions::When::InTheDeletion)
+            {
                 // The record stays, and a later poll puts it back.
                 crate::logging::info(
                     "Could not put back at once an object that changed after the question that named it; a later poll puts it back",
@@ -1298,7 +1364,7 @@ impl FilesystemProvider {
             check.done();
             return Ok(Taken::Changed(now));
         }
-        if let Err(error) = self.end_as_seen(root, &taken, relative, keep) {
+        if let Err(error) = self.end_as_seen(cloud, &taken, relative, keep) {
             // The object left its name, as the answer named it. The
             // record stays, and a later poll ends the rest.
             crate::logging::info(
@@ -1319,17 +1385,21 @@ impl FilesystemProvider {
     /// is in the trash, or `None` when it was removed.
     fn take_out_unlisted(
         &self,
-        root: &Path,
+        cloud: &TakenRoot,
         place: &Path,
         keep: bool,
     ) -> io::Result<Option<PathBuf>> {
+        let root = cloud.path();
         let relative = place.strip_prefix(root).map_err(io::Error::other)?;
-        let taken = self.move_to_trash(root, place, relative, SystemTime::now())?;
+        let taken = self.move_to_trash(cloud, place, relative, SystemTime::now())?;
         if keep {
             return Ok(Some(taken));
         }
-        // A disk mounted in the object since the look stays, with the
-        // folders on the way to it.
+        // The removal goes by the path. A disk mounted in the object since
+        // the look stays, with the folders on the way to it.
+        cloud
+            .look()
+            .map_err(|error| io::Error::other(error.message))?;
         match fs_ops::remove_on_one_volume(&taken) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -1351,10 +1421,11 @@ impl FilesystemProvider {
     /// sync path, and the names that a disk is mounted at.
     fn list_children(
         &self,
-        root: &Path,
+        taken: &TakenRoot,
         directory: &RemotePath,
         resolved: &Path,
     ) -> Result<(crate::RemoteListing, LeftOut), ProviderError> {
+        let root = taken.path();
         let mut unsyncable = Vec::new();
         let edge = self.volume_edge(root);
         let mut left_out = Vec::new();
@@ -1404,9 +1475,15 @@ impl FilesystemProvider {
                 // by an unclean crash so they cannot accumulate hidden in
                 // the cloud folder; in-flight (young) temps are untouched.
                 // A listing runs on a worker, so a stale folder goes here.
+                // The look comes first: in another folder at the path they
+                // are the ones of another cloud folder.
                 let now = SystemTime::now();
-                if reap_if_stale_temp_file(&dir_entry.path(), name, now) {
-                    remove_stale_temp_folder(&dir_entry.path(), now);
+                let path = dir_entry.path();
+                if is_stale_temp_entry(&path, name, now)
+                    && taken.look().is_ok()
+                    && reap_if_stale_temp_file(&path, name, now)
+                {
+                    remove_stale_temp_folder(&path, now);
                 }
                 continue;
             }
@@ -1594,131 +1671,12 @@ impl Default for FilesystemProvider {
     }
 }
 
-impl Provider for FilesystemProvider {
-    fn name(&self) -> &'static str {
-        constants::provider::FILESYSTEM
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        let mut capabilities = ProviderCapabilities::FILESYSTEM;
-        // Capability honesty: the native changes feed rides the
-        // platform fs-watcher; on hosts where that is still a stub the
-        // feed is unadvertised and the engine falls back to reconcile
-        // enumeration. Manual feeds (tests) are host-independent.
-        if matches!(self.feed_mode, FeedMode::Native)
-            && !vapor_platform::fs_watch::native_watcher_available()
-        {
-            capabilities.supports_remote_changes_feed = false;
-            capabilities.changes_feed_is_watched = false;
-        }
-        capabilities
-    }
-
-    fn content_hash_algorithm(&self) -> HashAlgorithm {
-        HashAlgorithm::Sha256
-    }
-
-    fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
-        let expanded = expand_cloud_directory(cloud_root)?;
-        if let Err(error) = fs::create_dir_all(&expanded) {
-            return Err(ProviderError::permanent(format!(
-                "cannot create filesystem cloud root {}: {error}. \
-                 Set `cloudRoot` to a writable absolute path when \
-                 `provider` is \"filesystem\"",
-                expanded.display()
-            )));
-        }
-        let canonical = vapor_shared::paths::canonicalize(&expanded).map_err(|error| {
-            ProviderError::permanent(format!(
-                "cannot canonicalize filesystem cloud root {}: {error}",
-                expanded.display()
-            ))
-        })?;
-        let found = marker_identity(&canonical).ok().flatten();
-        self.hold_root(
-            canonical,
-            HeldIdentity {
-                found,
-                given: false,
-            },
-            None,
-        );
-        Ok(())
-    }
-
-    fn take_cloud_root(
+impl FilesystemProvider {
+    /// The move of [`Provider::move_object`]. The folders on the way and the
+    /// rename are made below the open root.
+    fn move_in(
         &self,
-        cloud_root: &str,
-        identity: Option<&str>,
-    ) -> Result<Option<String>, ProviderError> {
-        let expanded = expand_cloud_directory(cloud_root)?;
-        let canonical = match vapor_shared::paths::canonicalize(&expanded) {
-            Ok(canonical) if canonical.is_dir() => canonical,
-            Ok(_) => {
-                return Err(ProviderError::permanent(format!(
-                    "filesystem cloud root {} is not a folder",
-                    expanded.display()
-                )));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(ProviderError::not_found(format!(
-                    "filesystem cloud root {} does not exist",
-                    expanded.display()
-                )));
-            }
-            Err(error) => {
-                return Err(root_failure(
-                    &error,
-                    format!(
-                        "cannot read filesystem cloud root {}: {error}",
-                        expanded.display()
-                    ),
-                ));
-            }
-        };
-        // The identity of the folder that is held, read in that folder:
-        // the path could lead to another one by now.
-        let found = marker_identity(&canonical)?;
-        if identity.is_none_or(|identity| found.as_deref() == Some(identity)) {
-            self.hold_root(
-                canonical,
-                HeldIdentity {
-                    found: found.clone(),
-                    given: identity.is_some(),
-                },
-                None,
-            );
-        }
-        Ok(found)
-    }
-
-    fn same_cloud_place(&self, left: &str, right: &str) -> Result<bool, ProviderError> {
-        let left = expand_cloud_directory(left)?;
-        let right = expand_cloud_directory(right)?;
-        if left == right {
-            return Ok(true);
-        }
-        let (left_anchor, left_rest) = Self::place_of(&left)?;
-        let (right_anchor, right_rest) = Self::place_of(&right)?;
-        if left_anchor != right_anchor || left_rest.len() != right_rest.len() {
-            return Ok(false);
-        }
-        // The folders below the deepest one that exists would be made
-        // on its volume, and take the case rule of that volume.
-        let folds = !left_rest.is_empty()
-            && self.caps.case_sensitivity_at(&left_anchor) == CaseSensitivity::Insensitive;
-        Ok(left_rest.iter().zip(&right_rest).all(|(left, right)| {
-            match (left.to_str(), right.to_str()) {
-                (Some(left), Some(right)) if folds => {
-                    vapor_shared::paths::fold_name(left) == vapor_shared::paths::fold_name(right)
-                }
-                _ => left == right,
-            }
-        }))
-    }
-
-    fn move_object(
-        &self,
+        taken: &TakenRoot,
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
@@ -1767,11 +1725,18 @@ impl Provider for FilesystemProvider {
         // that is the rename asked for, not an occupied name.
         let respelling_the_source = stored_under_another_spelling(&resolved_to)
             .is_some_and(|stored| stored == resolved_from);
-        if fs::symlink_metadata(&resolved_to).is_ok() && !respelling_the_source {
+        let cannot_move = |error: &io::Error| {
+            ProviderError::transient(format!("cannot move {from} to {to}: {error}"))
+        };
+        if !respelling_the_source
+            && !name_is_free(&resolved_to).map_err(|error| cannot_move(&error))?
+        {
             return Err(ProviderError::precondition_failed(format!(
                 "move destination {to} already exists"
             )));
         }
+        let taken = taken.at(&root);
+        let open = taken.open().map_err(|error| cannot_move(&error))?;
         if let Some(parent) = resolved_to.parent() {
             let known = folder_known.map(|known| (known, known.resolve_under(&root)));
             if let Some((_, path)) = &known
@@ -1798,42 +1763,50 @@ impl Provider for FilesystemProvider {
             no_name_is_taken()?;
             #[cfg(test)]
             BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-            make_folders_below(known.as_ref().map(|(_, path)| path.as_path()), parent).map_err(
-                |error| {
-                    if let Some((known, path)) = &known
-                        && nothing_is_at(path)
-                    {
-                        // A disk that covers the folder hides it.
-                        return self
-                            .still_in_scope(to, &root)
-                            .err()
-                            .unwrap_or_else(|| ProviderError::folder_gone(known, to));
-                    }
-                    ProviderError::transient(format!(
-                        "cannot create the destination directory for {to}: {error}"
-                    ))
-                },
-            )?;
+            make_folders_below(
+                &open,
+                known.as_ref().map(|(_, path)| path.as_path()),
+                parent,
+            )
+            .map_err(|error| {
+                if let Some((known, path)) = &known
+                    && nothing_is_at(path)
+                {
+                    // A disk that covers the folder hides it.
+                    return self
+                        .still_in_scope(to, &root)
+                        .err()
+                        .unwrap_or_else(|| ProviderError::folder_gone(known, to));
+                }
+                ProviderError::transient(format!(
+                    "cannot create the destination directory for {to}: {error}"
+                ))
+            })?;
             // A folder can have come since the look.
             no_name_is_taken()?;
         }
         // An object can have come to the new name since the look. The new
         // name of a respelled source is the source itself.
+        let plain = || open.rename(&resolved_from, &resolved_to);
         let moved = if respelling_the_source {
-            fs::rename(&resolved_from, &resolved_to)
+            plain()
         } else {
             move_to_a_free_name(
-                &resolved_from,
-                &resolved_to,
-                vapor_platform::fs_ops::atomic_noclobber_rename,
+                || open.rename_to_a_free_name(&resolved_from, &resolved_to),
+                plain,
             )
         };
         moved.map_err(|error| match error.kind() {
             io::ErrorKind::AlreadyExists => {
                 ProviderError::precondition_failed(format!("move destination {to} already exists"))
             }
-            _ => ProviderError::transient(format!("cannot move {from} to {to}: {error}")),
+            _ => cannot_move(&error),
         })?;
+        // A tag goes by the path. In another folder it would be on a file
+        // that nobody moved.
+        if taken.look().is_err() {
+            return Ok(());
+        }
         self.tags
             .relocate_side_file(&resolved_from, &resolved_to)
             .map_err(|error| {
@@ -1843,6 +1816,375 @@ impl Provider for FilesystemProvider {
             })?;
         let _ = self.tags.write_op_id(&resolved_to, op_id);
         Ok(())
+    }
+
+    /// The start of [`Provider::begin_download`]. The file is opened through
+    /// the open root, so its bytes are of the root that was taken, also when
+    /// another folder takes the path while they are read.
+    fn download_from(
+        &self,
+        taken: &TakenRoot,
+        request: DownloadRequest,
+    ) -> Result<Box<dyn TransferSession>, ProviderError> {
+        let (resolved, root) = self.resolve_with_root(&request.remote_path)?;
+        let taken = taken.at(&root);
+        let opened = if holds_no_object(&resolved) {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        } else {
+            taken.open().and_then(|open| open.open_file(&resolved))
+        };
+        let source = match opened {
+            Ok(source) => source,
+            Err(error) if nothing_is_there(&error) => {
+                self.still_in_scope(&request.remote_path, &root)?;
+                return Err(ProviderError::not_found(format!(
+                    "remote file {} does not exist",
+                    request.remote_path
+                )));
+            }
+            Err(error) => {
+                return Err(ProviderError::transient(format!(
+                    "cannot open remote file {}: {error}",
+                    request.remote_path
+                )));
+            }
+        };
+        let began_with = FileVersion::of(&source).map_err(|error| {
+            ProviderError::transient(format!(
+                "cannot read the size of remote file {}: {error}",
+                request.remote_path
+            ))
+        })?;
+        // A program still writes the file. A copy now would be of a
+        // file that is not complete, and a copy at each try would read
+        // the file again and again. The feed reports the file when it
+        // stays the same, and that report starts the download.
+        if self
+            .feed
+            .refuses_while_written(&request.remote_path, began_with)
+        {
+            crate::logging::info(
+                "A download waits: the file is still being written in the cloud folder",
+                &[("path", request.remote_path.to_string())],
+            );
+            return Err(ProviderError::new(
+                vapor_shared::ProviderErrorKind::SourceChanged,
+                format!(
+                    "{} is still being written in the cloud folder; it comes down when it stays the same",
+                    request.remote_path
+                ),
+            ));
+        }
+        let destination = fs::File::create(&request.destination).map_err(|error| {
+            ProviderError::download_write("create", &request.destination, &error)
+        })?;
+
+        Ok(Box::new(FilesystemDownloadSession {
+            source,
+            destination: Some(destination),
+            destination_path: request.destination,
+            remote_path: request.remote_path,
+            hasher: Sha256::new(),
+            bytes_total: 0,
+            began_with,
+            feed: self.feed.clone(),
+            root: taken,
+            finished: false,
+        }))
+    }
+
+    /// The deletion of [`Provider::delete`].
+    fn delete_in(
+        &self,
+        taken: &TakenRoot,
+        path: &RemotePath,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        let (resolved, root) = self.resolve_with_root(path)?;
+        #[cfg(test)]
+        AFTER_THE_ROOT_IS_READ.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        if stored_under_another_spelling(&resolved).is_some() {
+            // Another spelling of the name is another object; removing
+            // through this one would delete it. A disk that was just
+            // mounted over the folder can hold that other spelling.
+            self.still_in_scope(path, &root)?;
+            return Err(ProviderError::not_found(format!(
+                "remote file {path} was already gone"
+            )));
+        }
+        let retention = *self
+            .deleted_retention
+            .lock()
+            .expect("filesystem provider retention mutex poisoned");
+        let was_gone = || match self.still_in_scope(path, &root) {
+            Ok(_) => ProviderError::not_found(format!("remote file {path} was already gone")),
+            Err(error) => error,
+        };
+        // What the name has now decides what is removed. With no answer
+        // nothing is: a file that comes to the name later is one that
+        // nobody looked at.
+        let metadata = match fs::symlink_metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(error) if nothing_is_there(&error) => return Err(was_gone()),
+            Err(error) => {
+                return Err(ProviderError::transient(format!(
+                    "cannot look at remote file {path}: {error}"
+                )));
+            }
+        };
+        if let Some(seen) = seen
+            && (metadata.is_dir() != (seen.kind == RemoteEntryKind::Directory)
+                || !(metadata.is_dir() || metadata.is_file()))
+        {
+            // A folder has the name of the file that the caller saw,
+            // or a file the name of the folder. Or the name is a link
+            // or a special file now: no listing shows one, so it is
+            // nothing that the caller saw.
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
+        let taken = &taken.at(&root);
+        if metadata.is_dir() {
+            return self.delete_folder_in(taken, path, &resolved, seen, retention.is_some());
+        }
+        let removed = if metadata.is_file() && (retention.is_some() || seen.is_some()) {
+            self.take_out_file(taken, &resolved, path, seen, retention.is_some())
+        } else {
+            taken
+                .open()
+                .and_then(|open| open.remove_file(&resolved))
+                .map(|()| DeleteOutcome::Removed)
+        };
+        match removed {
+            Ok(DeleteOutcome::Removed) => {
+                // The tag goes by the path: in another folder it is the one
+                // of another file.
+                if taken.look().is_ok() {
+                    let _ = self.tags.remove(&resolved);
+                }
+                Ok(DeleteOutcome::Removed)
+            }
+            Ok(outcome) => Ok(outcome),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(was_gone()),
+            Err(error) => Err(ProviderError::transient(format!(
+                "cannot delete remote file {path}: {error}"
+            ))),
+        }
+    }
+
+    /// The deletion of the folder at `resolved`, which never takes what a
+    /// listing shows.
+    fn delete_folder_in(
+        &self,
+        taken: &TakenRoot,
+        path: &RemotePath,
+        resolved: &Path,
+        seen: Option<&RemoteEntry>,
+        keep: bool,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        let root = taken.path();
+        // Non-recursive on purpose: `remove_dir` fails on a
+        // non-empty directory. A recursive `remove_dir_all` here
+        // would destroy children the engine never observed,
+        // violating the never-silent-overwrite guarantee. The one
+        // exception is Vapor's own bookkeeping: a staging temp an
+        // aborted transfer left behind, or the op-id side-file of
+        // a file that is already gone. Those are invisible to
+        // listings, so the engine can never delete them itself,
+        // and a directory holding nothing else is empty as far as
+        // the user is concerned.
+        // With the folder locked: a move into it can rely on one
+        // of these files. And through the open root, so none of
+        // another folder at its path goes.
+        let removed = taken.open().and_then(|open| {
+            fs_ops::while_no_move_goes_into(resolved, || {
+                reap_internal_files(&open, resolved);
+                open.remove_folder(resolved)
+            })
+        });
+        match removed {
+            Ok(()) => Ok(DeleteOutcome::Removed),
+            // All that is left in the folder is a disk that is
+            // mounted in it. No listing shows the disk, so the
+            // engine cannot empty the folder any further: it is
+            // as removed as it can be, and it stays for as long
+            // as the mount point is in it.
+            Err(_) if self.holds_only_mount_points(root, resolved) && taken.look().is_ok() => {
+                crate::logging::info(
+                    "Kept a cloud folder that holds nothing but a mounted disk",
+                    &[("path", path.as_str().to_string())],
+                );
+                Ok(DeleteOutcome::Removed)
+            }
+            // The folder holds an entry that a listing shows.
+            // The engine removes a folder that it saw empty, so
+            // the entry came in after its look.
+            Err(_)
+                if !self
+                    .list_children(taken, path, resolved)?
+                    .0
+                    .entries
+                    .is_empty() =>
+            {
+                Ok(DeleteOutcome::NotAsSeen)
+            }
+            Err(dir_error) => match self.unlisted_in(root, path, resolved) {
+                // No listing showed these to the engine, so no
+                // deletion compared them: only the user can say
+                // that they go.
+                Ok(unlisted) if !unlisted.is_empty() && seen.is_some() => {
+                    Ok(DeleteOutcome::KeptFor(
+                        unlisted.into_iter().map(|found| found.object).collect(),
+                    ))
+                }
+                // A mirror removes the folder with what it
+                // holds, as it removes a file that its source
+                // does not hold.
+                Ok(unlisted) if !unlisted.is_empty() => {
+                    self.mirror_takes_unlisted(taken, path, resolved, &unlisted, keep)
+                }
+                _ => Err(ProviderError::transient(format!(
+                    "cannot delete remote directory {path}: {dir_error}"
+                ))),
+            },
+        }
+    }
+}
+
+impl Provider for FilesystemProvider {
+    fn name(&self) -> &'static str {
+        constants::provider::FILESYSTEM
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        let mut capabilities = ProviderCapabilities::FILESYSTEM;
+        // Capability honesty: the native changes feed rides the
+        // platform fs-watcher; on hosts where that is still a stub the
+        // feed is unadvertised and the engine falls back to reconcile
+        // enumeration. Manual feeds (tests) are host-independent.
+        if matches!(self.feed_mode, FeedMode::Native)
+            && !vapor_platform::fs_watch::native_watcher_available()
+        {
+            capabilities.supports_remote_changes_feed = false;
+            capabilities.changes_feed_is_watched = false;
+        }
+        capabilities
+    }
+
+    fn content_hash_algorithm(&self) -> HashAlgorithm {
+        HashAlgorithm::Sha256
+    }
+
+    fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
+        let expanded = expand_cloud_directory(cloud_root)?;
+        if let Err(error) = fs::create_dir_all(&expanded) {
+            return Err(ProviderError::permanent(format!(
+                "cannot create filesystem cloud root {}: {error}. \
+                 Set `cloudRoot` to a writable absolute path when \
+                 `provider` is \"filesystem\"",
+                expanded.display()
+            )));
+        }
+        let canonical = vapor_shared::paths::canonicalize(&expanded).map_err(|error| {
+            ProviderError::permanent(format!(
+                "cannot canonicalize filesystem cloud root {}: {error}",
+                expanded.display()
+            ))
+        })?;
+        let found = marker_identity(&canonical).ok().flatten();
+        self.hold_root(
+            canonical,
+            HeldIdentity {
+                found,
+                ..HeldIdentity::default()
+            },
+            None,
+        );
+        Ok(())
+    }
+
+    fn take_cloud_root(
+        &self,
+        cloud_root: &str,
+        identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
+        let expanded = expand_cloud_directory(cloud_root)?;
+        let canonical = match vapor_shared::paths::canonicalize(&expanded) {
+            Ok(canonical) if canonical.is_dir() => canonical,
+            Ok(_) => {
+                return Err(ProviderError::permanent(format!(
+                    "filesystem cloud root {} is not a folder",
+                    expanded.display()
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(ProviderError::not_found(format!(
+                    "filesystem cloud root {} does not exist",
+                    expanded.display()
+                )));
+            }
+            Err(error) => {
+                return Err(root_failure(
+                    &error,
+                    format!(
+                        "cannot read filesystem cloud root {}: {error}",
+                        expanded.display()
+                    ),
+                ));
+            }
+        };
+        // The identity of the folder that is held, read in that folder:
+        // the path could lead to another one by now.
+        let found = marker_identity(&canonical)?;
+        if identity.is_none_or(|identity| found.as_deref() == Some(identity)) {
+            self.hold_root(
+                canonical,
+                HeldIdentity {
+                    found: found.clone(),
+                    given: identity.is_some(),
+                    ..HeldIdentity::default()
+                },
+                None,
+            );
+        }
+        Ok(found)
+    }
+
+    fn same_cloud_place(&self, left: &str, right: &str) -> Result<bool, ProviderError> {
+        let left = expand_cloud_directory(left)?;
+        let right = expand_cloud_directory(right)?;
+        if left == right {
+            return Ok(true);
+        }
+        let (left_anchor, left_rest) = Self::place_of(&left)?;
+        let (right_anchor, right_rest) = Self::place_of(&right)?;
+        if left_anchor != right_anchor || left_rest.len() != right_rest.len() {
+            return Ok(false);
+        }
+        // The folders below the deepest one that exists would be made
+        // on its volume, and take the case rule of that volume.
+        let folds = !left_rest.is_empty()
+            && self.caps.case_sensitivity_at(&left_anchor) == CaseSensitivity::Insensitive;
+        Ok(left_rest.iter().zip(&right_rest).all(|(left, right)| {
+            match (left.to_str(), right.to_str()) {
+                (Some(left), Some(right)) if folds => {
+                    vapor_shared::paths::fold_name(left) == vapor_shared::paths::fold_name(right)
+                }
+                _ => left == right,
+            }
+        }))
+    }
+
+    fn move_object(
+        &self,
+        from: &RemotePath,
+        to: &RemotePath,
+        op_id: &str,
+        folder_known: Option<&RemotePath>,
+    ) -> Result<(), ProviderError> {
+        self.of_the_taken_root(
+            |taken| self.move_in(taken, from, to, op_id, folder_known),
+            |()| true,
+        )
     }
 
     fn root_on_this_device(&self, cloud_root: &str) -> Result<Option<PathBuf>, ProviderError> {
@@ -1914,34 +2256,39 @@ impl Provider for FilesystemProvider {
         &self,
         directory: &RemotePath,
     ) -> Result<(crate::RemoteListing, LeftOut), ProviderError> {
-        // The folder is on another volume than the cloud root. That is
-        // an answer, not a failure and not an empty folder: what a
-        // disk hides is still there.
-        let left_out_itself = || {
-            (
-                crate::RemoteListing::default(),
-                LeftOut {
-                    names: Vec::new(),
-                    directory: true,
-                    folds_names: false,
-                },
-            )
-        };
-        let Scope::Inside {
-            path: resolved,
-            root,
-        } = self.scope_of(directory)?
-        else {
-            return Ok(left_out_itself());
-        };
-        let listed = self.list_children(&root, directory, &resolved);
-        // A disk that was mounted at the folder, or above it, while it
-        // was listed: the listing found no folder, or a part of each
-        // of two folders. Whatever it found says nothing.
-        if let Scope::LeftOut(_) = self.scope_in(directory, root, false)? {
-            return Ok(left_out_itself());
-        }
-        listed
+        self.of_the_taken_root(
+            |taken| -> Result<(crate::RemoteListing, LeftOut), ProviderError> {
+                // The folder is on another volume than the cloud root. That is
+                // an answer, not a failure and not an empty folder: what a
+                // disk hides is still there.
+                let left_out_itself = || {
+                    (
+                        crate::RemoteListing::default(),
+                        LeftOut {
+                            names: Vec::new(),
+                            directory: true,
+                            folds_names: false,
+                        },
+                    )
+                };
+                let Scope::Inside {
+                    path: resolved,
+                    root,
+                } = self.scope_of(directory)?
+                else {
+                    return Ok(left_out_itself());
+                };
+                let listed = self.list_children(&taken.at(&root), directory, &resolved);
+                // A disk that was mounted at the folder, or above it, while it
+                // was listed: the listing found no folder, or a part of each
+                // of two folders. Whatever it found says nothing.
+                if let Scope::LeftOut(_) = self.scope_in(directory, root, false)? {
+                    return Ok(left_out_itself());
+                }
+                listed
+            },
+            |_| false,
+        )
     }
 
     fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
@@ -1974,107 +2321,123 @@ impl Provider for FilesystemProvider {
     }
 
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
-        let (resolved, root) = self.resolve_with_root(path)?;
-        let entry = self.remote_entry_for(path, &resolved)?;
-        if entry.is_none() {
-            self.still_in_scope(path, &root)?;
-        }
-        Ok(entry)
+        self.of_the_taken_root(
+            |_| -> Result<Option<RemoteEntry>, ProviderError> {
+                let (resolved, root) = self.resolve_with_root(path)?;
+                let entry = self.remote_entry_for(path, &resolved)?;
+                if entry.is_none() {
+                    self.still_in_scope(path, &root)?;
+                }
+                Ok(entry)
+            },
+            |_| false,
+        )
     }
 
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
-        let (resolved, root) = self.resolve_with_root(path)?;
-        let hashed = if holds_no_object(&resolved) {
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        } else {
-            hash_hex_of_file(&resolved)
-        };
-        match hashed {
-            Ok(hash) => Ok(hash),
-            Err(error) if nothing_is_there(&error) => {
-                self.still_in_scope(path, &root)?;
-                Err(ProviderError::not_found(format!(
-                    "remote file {path} does not exist"
-                )))
-            }
-            Err(error) => Err(ProviderError::transient(format!(
-                "cannot hash remote file {path}: {error}"
-            ))),
-        }
+        self.of_the_taken_root(
+            |taken| -> Result<String, ProviderError> {
+                let (resolved, root) = self.resolve_with_root(path)?;
+                let hashed = if holds_no_object(&resolved) {
+                    Err(io::Error::from(io::ErrorKind::NotFound))
+                } else {
+                    taken
+                        .at(&root)
+                        .open()
+                        .and_then(|open| open.open_file(&resolved))
+                        .and_then(|file| hash_hex_of_open_file(file, HashAlgorithm::Sha256))
+                };
+                match hashed {
+                    Ok(hash) => Ok(hash),
+                    Err(error) if nothing_is_there(&error) => {
+                        self.still_in_scope(path, &root)?;
+                        Err(ProviderError::not_found(format!(
+                            "remote file {path} does not exist"
+                        )))
+                    }
+                    Err(error) => Err(ProviderError::transient(format!(
+                        "cannot hash remote file {path}: {error}"
+                    ))),
+                }
+            },
+            |_| true,
+        )
     }
 
     fn begin_upload(
         &self,
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
-        let (target, root) = self.resolve_with_root(&request.remote_path)?;
-        #[cfg(test)]
-        AFTER_THE_ROOT_IS_READ.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-        if let Some(taken) = Self::taken_name(&root, &target, &request.remote_path) {
-            // The folder holds this name, or one of the folders on the
-            // way to it, under another spelling. Writing here would
-            // replace that object, or land inside a folder that then
-            // does not answer for this path.
-            return Err(ProviderError::name_taken(taken, &request.remote_path));
-        }
-        // Before the look at the target: without its folder the target
-        // looks gone, and that is no change of the target.
-        let known_folder = request.folder_known.as_ref().map(|known| KnownFolder {
-            path: known.resolve_under(&root),
-            remote: known.clone(),
-        });
-        if let Some(refusal) = known_folder
-            .as_ref()
-            .and_then(|known| known.refusal(&request.remote_path))
-        {
-            // A disk that covers the folder hides it.
-            self.still_in_scope(&request.remote_path, &root)?;
-            return Err(refusal);
-        }
-        let source = fs::File::open(&request.local_source).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                ProviderError::not_found(format!(
-                    "upload source {} disappeared",
-                    request.local_source.display()
-                ))
-            } else {
-                ProviderError::transient(format!(
-                    "cannot open upload source {}: {error}",
-                    request.local_source.display()
-                ))
-            }
-        })?;
-
-        // The folder of the target, and the same folder under the root.
-        let (folder, parent) = target
-            .parent()
-            .and_then(|folder| Some((folder, folder.strip_prefix(&root).ok()?)))
-            .map(|(folder, parent)| (folder.to_path_buf(), parent.to_path_buf()))
-            .ok_or_else(|| {
-                ProviderError::permanent(format!(
-                    "upload target {} has no parent directory",
-                    request.remote_path
-                ))
-            })?;
-        let edge = self.volume_edge(&root);
-
-        // Resolve the precondition into a phase. `HashEquals` opens the
-        // target now (cheap) and defers the actual read to budgeted
-        // `step()` slices; `Absent`/`None` stream immediately (the real
-        // Absent guard is the no-clobber create at finalize).
-        let (require_absent, hash_guard, phase) = match request.precondition {
-            RemotePrecondition::None => (false, None, UploadPhase::Streaming),
-            RemotePrecondition::Absent => {
-                if target.exists() {
-                    return Err(ProviderError::precondition_failed(format!(
-                        "upload target {} already exists",
-                        request.remote_path
-                    )));
+        self.of_the_taken_root(
+            |taken| -> Result<Box<dyn TransferSession>, ProviderError> {
+                let (target, root) = self.resolve_with_root(&request.remote_path)?;
+                #[cfg(test)]
+                AFTER_THE_ROOT_IS_READ.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+                if let Some(taken) = Self::taken_name(&root, &target, &request.remote_path) {
+                    // The folder holds this name, or one of the folders on the
+                    // way to it, under another spelling. Writing here would
+                    // replace that object, or land inside a folder that then
+                    // does not answer for this path.
+                    return Err(ProviderError::name_taken(taken, &request.remote_path));
                 }
-                (true, None, UploadPhase::Streaming)
-            }
-            RemotePrecondition::HashEquals(expected) => {
-                let target_file = fs::File::open(&target).map_err(|error| {
+                // Before the look at the target: without its folder the target
+                // looks gone, and that is no change of the target.
+                let known_folder = request.folder_known.as_ref().map(|known| KnownFolder {
+                    path: known.resolve_under(&root),
+                    remote: known.clone(),
+                });
+                if let Some(refusal) = known_folder
+                    .as_ref()
+                    .and_then(|known| known.refusal(&request.remote_path))
+                {
+                    // A disk that covers the folder hides it.
+                    self.still_in_scope(&request.remote_path, &root)?;
+                    return Err(refusal);
+                }
+                let source = fs::File::open(&request.local_source).map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        ProviderError::not_found(format!(
+                            "upload source {} disappeared",
+                            request.local_source.display()
+                        ))
+                    } else {
+                        ProviderError::transient(format!(
+                            "cannot open upload source {}: {error}",
+                            request.local_source.display()
+                        ))
+                    }
+                })?;
+
+                // The folder of the target, and the same folder under the root.
+                let (folder, parent) = target
+                    .parent()
+                    .and_then(|folder| Some((folder, folder.strip_prefix(&root).ok()?)))
+                    .map(|(folder, parent)| (folder.to_path_buf(), parent.to_path_buf()))
+                    .ok_or_else(|| {
+                        ProviderError::permanent(format!(
+                            "upload target {} has no parent directory",
+                            request.remote_path
+                        ))
+                    })?;
+                let edge = self.volume_edge(&root);
+
+                // Resolve the precondition into a phase. `HashEquals` opens the
+                // target now (cheap) and defers the actual read to budgeted
+                // `step()` slices; `Absent`/`None` stream immediately (the real
+                // Absent guard is the no-clobber create at finalize).
+                let (require_absent, hash_guard, phase) = match request.precondition {
+                    RemotePrecondition::None => (false, None, UploadPhase::Streaming),
+                    RemotePrecondition::Absent => {
+                        if target.exists() {
+                            return Err(ProviderError::precondition_failed(format!(
+                                "upload target {} already exists",
+                                request.remote_path
+                            )));
+                        }
+                        (true, None, UploadPhase::Streaming)
+                    }
+                    RemotePrecondition::HashEquals(expected) => {
+                        let target_file = fs::File::open(&target).map_err(|error| {
                     if error.kind() == io::ErrorKind::NotFound {
                         ProviderError::precondition_failed(format!(
                             "upload target {} vanished while guarded by a hash precondition",
@@ -2087,77 +2450,80 @@ impl Provider for FilesystemProvider {
                         ))
                     }
                 })?;
-                let target_began_with = FileVersion::of(&target_file).map_err(|error| {
+                        let target_began_with = FileVersion::of(&target_file).map_err(|error| {
+                            ProviderError::transient(format!(
+                                "cannot read the size of upload target {}: {error}",
+                                request.remote_path
+                            ))
+                        })?;
+                        (
+                            false,
+                            Some(HashGuard {
+                                expected,
+                                verified_size_mtime: None,
+                                verified_node: target_file
+                                    .metadata()
+                                    .ok()
+                                    .and_then(|metadata| file_node(&metadata)),
+                            }),
+                            UploadPhase::VerifyingHash {
+                                began_with: target_began_with,
+                                target: target_file,
+                                hasher: Sha256::new(),
+                                verified: 0,
+                            },
+                        )
+                    }
+                };
+
+                let began_with = FileVersion::of(&source).map_err(|error| {
                     ProviderError::transient(format!(
-                        "cannot read the size of upload target {}: {error}",
-                        request.remote_path
+                        "cannot read the size of upload source {}: {error}",
+                        request.local_source.display()
                     ))
                 })?;
-                (
-                    false,
-                    Some(HashGuard {
-                        expected,
-                        verified_size_mtime: None,
-                        verified_node: target_file
-                            .metadata()
-                            .ok()
-                            .and_then(|metadata| file_node(&metadata)),
-                    }),
-                    UploadPhase::VerifyingHash {
-                        began_with: target_began_with,
-                        target: target_file,
-                        hasher: Sha256::new(),
-                        verified: 0,
-                    },
+                // After the checks that read no content: an upload whose source
+                // is gone, or whose path must be free and is not, takes no room
+                // from the trash. The hash of a target that must hold a version
+                // is compared in the steps, after the take. When it differs,
+                // the engine still sends this version, as a conflict copy of the
+                // same size; the take is lost only when another device sent the
+                // same bytes.
+                let room = self.make_room_for(&root, began_with.len, &request.remote_path)?;
+
+                // The folders and the temp file come last: a call that fails
+                // before them leaves nothing. They are made through the open
+                // folders, each on the volume of the root, so a disk that is
+                // mounted on the way never gets them. A full volume can refuse
+                // them before the first byte is written: that is the cloud
+                // being full too.
+                #[cfg(test)]
+                BEFORE_THE_FOLDERS_ARE_MADE
+                    .with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+                let (known, below) = known_folder
+                    .as_ref()
+                    .and_then(|known| {
+                        let at = known.path.strip_prefix(&root).ok()?;
+                        Some((at, parent.strip_prefix(at).ok()?))
+                    })
+                    .unwrap_or((Path::new(""), &parent));
+                let mut staging = fs_ops::FolderOnOneVolume::open_or_make_below(
+                    &root, known, below,
                 )
-            }
-        };
-
-        let began_with = FileVersion::of(&source).map_err(|error| {
-            ProviderError::transient(format!(
-                "cannot read the size of upload source {}: {error}",
-                request.local_source.display()
-            ))
-        })?;
-        // After the checks that read no content: an upload whose source
-        // is gone, or whose path must be free and is not, takes no room
-        // from the trash. The hash of a target that must hold a version
-        // is compared in the steps, after the take. When it differs,
-        // the engine still sends this version, as a conflict copy of the
-        // same size; the take is lost only when another device sent the
-        // same bytes.
-        let room = self.make_room_for(&root, began_with.len, &request.remote_path)?;
-
-        // The folders and the temp file come last: a call that fails
-        // before them leaves nothing. They are made through the open
-        // folders, each on the volume of the root, so a disk that is
-        // mounted on the way never gets them. A full volume can refuse
-        // them before the first byte is written: that is the cloud
-        // being full too.
-        #[cfg(test)]
-        BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-        let (known, below) = known_folder
-            .as_ref()
-            .and_then(|known| {
-                let at = known.path.strip_prefix(&root).ok()?;
-                Some((at, parent.strip_prefix(at).ok()?))
-            })
-            .unwrap_or((Path::new(""), &parent));
-        let mut staging = fs_ops::FolderOnOneVolume::open_or_make_below(&root, known, below)
-            .map_err(|error| {
-                // The known folder went after the look above.
-                if error.kind() == io::ErrorKind::NotFound
-                    && let Some(refusal) = known_folder
-                        .as_ref()
-                        .and_then(|known| known.refusal(&request.remote_path))
-                {
-                    return self
-                        .still_in_scope(&request.remote_path, &root)
-                        .err()
-                        .unwrap_or(refusal);
-                }
-                if fs_ops::is_on_another_volume(&error) {
-                    return self
+                .map_err(|error| {
+                    // The known folder went after the look above.
+                    if error.kind() == io::ErrorKind::NotFound
+                        && let Some(refusal) = known_folder
+                            .as_ref()
+                            .and_then(|known| known.refusal(&request.remote_path))
+                    {
+                        return self
+                            .still_in_scope(&request.remote_path, &root)
+                            .err()
+                            .unwrap_or(refusal);
+                    }
+                    if fs_ops::is_on_another_volume(&error) {
+                        return self
                         .still_in_scope(&request.remote_path, &root)
                         .err()
                         .unwrap_or_else(|| {
@@ -2166,124 +2532,66 @@ impl Provider for FilesystemProvider {
                                 request.remote_path
                             ))
                         });
+                    }
+                    if error.kind() == io::ErrorKind::StorageFull {
+                        return upload_write_error(&request.remote_path, "create", &error);
+                    }
+                    ProviderError::transient(format!(
+                        "cannot create remote parent directory for {}: {error}",
+                        request.remote_path
+                    ))
+                })?;
+                let temp_name = temp_file_name(&request.op_id);
+                let temp = match staging.create_file(temp_name.as_ref()) {
+                    Ok(temp) => temp,
+                    Err(error) => {
+                        let _ = staging.remove_made_folders();
+                        return Err(upload_write_error(&request.remote_path, "create", &error));
+                    }
+                };
+                // A disk that was mounted over the folder since the look above
+                // would get the upload at the commit. The temp file and the
+                // folders made for it go, under the disk, and the upload waits
+                // for the disk to leave.
+                if let Err(refusal) = self.still_in_scope(&request.remote_path, &root) {
+                    drop(temp);
+                    let _ = staging.remove_file(temp_name.as_ref());
+                    let _ = staging.remove_made_folders();
+                    return Err(refusal);
                 }
-                if error.kind() == io::ErrorKind::StorageFull {
-                    return upload_write_error(&request.remote_path, "create", &error);
-                }
-                ProviderError::transient(format!(
-                    "cannot create remote parent directory for {}: {error}",
-                    request.remote_path
-                ))
-            })?;
-        let temp_name = temp_file_name(&request.op_id);
-        let temp = match staging.create_file(temp_name.as_ref()) {
-            Ok(temp) => temp,
-            Err(error) => {
-                let _ = staging.remove_made_folders();
-                return Err(upload_write_error(&request.remote_path, "create", &error));
-            }
-        };
-        // A disk that was mounted over the folder since the look above
-        // would get the upload at the commit. The temp file and the
-        // folders made for it go, under the disk, and the upload waits
-        // for the disk to leave.
-        if let Err(refusal) = self.still_in_scope(&request.remote_path, &root) {
-            drop(temp);
-            let _ = staging.remove_file(temp_name.as_ref());
-            let _ = staging.remove_made_folders();
-            return Err(refusal);
-        }
-        Ok(Box::new(FilesystemUploadSession {
-            source,
-            temp: Some(temp),
-            temp_path: folder.join(&temp_name),
-            staging,
-            known_folder,
-            target,
-            remote_path: request.remote_path,
-            op_id: request.op_id,
-            require_absent,
-            hash_guard,
-            phase,
-            edge,
-            caps: self.caps.clone(),
-            tags: self.tags.clone(),
-            hasher: Sha256::new(),
-            bytes_total: 0,
-            began_with,
-            planned_hash: request.planned_hash,
-            room,
-            finished: false,
-        }))
+                Ok(Box::new(FilesystemUploadSession {
+                    source,
+                    temp: Some(temp),
+                    temp_path: folder.join(&temp_name),
+                    staging,
+                    known_folder,
+                    target,
+                    remote_path: request.remote_path,
+                    op_id: request.op_id,
+                    require_absent,
+                    hash_guard,
+                    phase,
+                    edge,
+                    caps: self.caps.clone(),
+                    tags: self.tags.clone(),
+                    hasher: Sha256::new(),
+                    bytes_total: 0,
+                    began_with,
+                    planned_hash: request.planned_hash,
+                    room,
+                    root: taken.at(&root),
+                    finished: false,
+                }))
+            },
+            |_| false,
+        )
     }
 
     fn begin_download(
         &self,
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
-        let (resolved, root) = self.resolve_with_root(&request.remote_path)?;
-        let opened = if holds_no_object(&resolved) {
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        } else {
-            fs::File::open(&resolved)
-        };
-        let source = match opened {
-            Ok(source) => source,
-            Err(error) if nothing_is_there(&error) => {
-                self.still_in_scope(&request.remote_path, &root)?;
-                return Err(ProviderError::not_found(format!(
-                    "remote file {} does not exist",
-                    request.remote_path
-                )));
-            }
-            Err(error) => {
-                return Err(ProviderError::transient(format!(
-                    "cannot open remote file {}: {error}",
-                    request.remote_path
-                )));
-            }
-        };
-        let began_with = FileVersion::of(&source).map_err(|error| {
-            ProviderError::transient(format!(
-                "cannot read the size of remote file {}: {error}",
-                request.remote_path
-            ))
-        })?;
-        // A program still writes the file. A copy now would be of a
-        // file that is not complete, and a copy at each try would read
-        // the file again and again. The feed reports the file when it
-        // stays the same, and that report starts the download.
-        if self
-            .feed
-            .refuses_while_written(&request.remote_path, began_with)
-        {
-            crate::logging::info(
-                "A download waits: the file is still being written in the cloud folder",
-                &[("path", request.remote_path.to_string())],
-            );
-            return Err(ProviderError::new(
-                vapor_shared::ProviderErrorKind::SourceChanged,
-                format!(
-                    "{} is still being written in the cloud folder; it comes down when it stays the same",
-                    request.remote_path
-                ),
-            ));
-        }
-        let destination = fs::File::create(&request.destination).map_err(|error| {
-            ProviderError::download_write("create", &request.destination, &error)
-        })?;
-
-        Ok(Box::new(FilesystemDownloadSession {
-            source,
-            destination: Some(destination),
-            destination_path: request.destination,
-            remote_path: request.remote_path,
-            hasher: Sha256::new(),
-            bytes_total: 0,
-            began_with,
-            feed: self.feed.clone(),
-            finished: false,
-        }))
+        self.of_the_taken_root(|taken| self.download_from(taken, request), |_| true)
     }
 
     fn delete(
@@ -2292,121 +2600,10 @@ impl Provider for FilesystemProvider {
         _op_id: &str,
         seen: Option<&RemoteEntry>,
     ) -> Result<DeleteOutcome, ProviderError> {
-        let (resolved, root) = self.resolve_with_root(path)?;
-        #[cfg(test)]
-        AFTER_THE_ROOT_IS_READ.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-        if stored_under_another_spelling(&resolved).is_some() {
-            // Another spelling of the name is another object; removing
-            // through this one would delete it. A disk that was just
-            // mounted over the folder can hold that other spelling.
-            self.still_in_scope(path, &root)?;
-            return Err(ProviderError::not_found(format!(
-                "remote file {path} was already gone"
-            )));
-        }
-        let retention = *self
-            .deleted_retention
-            .lock()
-            .expect("filesystem provider retention mutex poisoned");
-        let metadata = fs::symlink_metadata(&resolved);
-        if let (Some(seen), Ok(metadata)) = (seen, &metadata)
-            && (metadata.is_dir() != (seen.kind == RemoteEntryKind::Directory)
-                || !(metadata.is_dir() || metadata.is_file()))
-        {
-            // A folder has the name of the file that the caller saw,
-            // or a file the name of the folder. Or the name is a link
-            // or a special file now: no listing shows one, so it is
-            // nothing that the caller saw.
-            return Ok(DeleteOutcome::NotAsSeen);
-        }
-        let is_file = metadata.is_ok_and(|metadata| metadata.is_file());
-        let removed = if is_file && (retention.is_some() || seen.is_some()) {
-            self.take_out_file(&root, &resolved, path, seen, retention.is_some())
-        } else {
-            fs::remove_file(&resolved).map(|()| DeleteOutcome::Removed)
-        };
-        match removed {
-            Ok(DeleteOutcome::Removed) => {
-                let _ = self.tags.remove(&resolved);
-                Ok(DeleteOutcome::Removed)
-            }
-            Ok(outcome) => Ok(outcome),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.still_in_scope(path, &root)?;
-                Err(ProviderError::not_found(format!(
-                    "remote file {path} was already gone"
-                )))
-            }
-            Err(error) if resolved.is_dir() => {
-                // Non-recursive on purpose: `remove_dir` fails on a
-                // non-empty directory. A recursive `remove_dir_all` here
-                // would destroy children the engine never observed,
-                // violating the never-silent-overwrite guarantee. The one
-                // exception is Vapor's own bookkeeping: a staging temp an
-                // aborted transfer left behind, or the op-id side-file of
-                // a file that is already gone. Those are invisible to
-                // listings, so the engine can never delete them itself,
-                // and a directory holding nothing else is empty as far as
-                // the user is concerned.
-                // With the folder locked: a move into it can rely on one
-                // of these files.
-                let removed = fs_ops::while_no_move_goes_into(&resolved, || {
-                    reap_internal_files(&resolved);
-                    fs::remove_dir(&resolved)
-                });
-                match removed {
-                    Ok(()) => Ok(DeleteOutcome::Removed),
-                    // All that is left in the folder is a disk that is
-                    // mounted in it. No listing shows the disk, so the
-                    // engine cannot empty the folder any further: it is
-                    // as removed as it can be, and it stays for as long
-                    // as the mount point is in it.
-                    Err(_) if self.holds_only_mount_points(&root, &resolved) => {
-                        crate::logging::info(
-                            "Kept a cloud folder that holds nothing but a mounted disk",
-                            &[("path", path.as_str().to_string())],
-                        );
-                        Ok(DeleteOutcome::Removed)
-                    }
-                    // The folder holds an entry that a listing shows.
-                    // The engine removes a folder that it saw empty, so
-                    // the entry came in after its look.
-                    Err(_)
-                        if self
-                            .list_children(&root, path, &resolved)
-                            .is_ok_and(|(listing, _)| !listing.entries.is_empty()) =>
-                    {
-                        Ok(DeleteOutcome::NotAsSeen)
-                    }
-                    Err(dir_error) => match self.unlisted_in(&root, path, &resolved) {
-                        // No listing showed these to the engine, so no
-                        // deletion compared them: only the user can say
-                        // that they go.
-                        Ok(unlisted) if !unlisted.is_empty() && seen.is_some() => {
-                            Ok(DeleteOutcome::KeptFor(
-                                unlisted.into_iter().map(|found| found.object).collect(),
-                            ))
-                        }
-                        // A mirror removes the folder with what it
-                        // holds, as it removes a file that its source
-                        // does not hold.
-                        Ok(unlisted) if !unlisted.is_empty() => self.mirror_takes_unlisted(
-                            &root,
-                            path,
-                            &resolved,
-                            &unlisted,
-                            retention.is_some(),
-                        ),
-                        _ => Err(ProviderError::transient(format!(
-                            "cannot delete remote directory {path}: {dir_error} (file path error: {error})"
-                        ))),
-                    },
-                }
-            }
-            Err(error) => Err(ProviderError::transient(format!(
-                "cannot delete remote file {path}: {error}"
-            ))),
-        }
+        self.of_the_taken_root(
+            |taken| self.delete_in(taken, path, seen),
+            |outcome| *outcome == DeleteOutcome::Removed,
+        )
     }
 
     fn remove_unlisted(
@@ -2415,53 +2612,59 @@ impl Provider for FilesystemProvider {
         objects: &[crate::UnlistedObject],
         go_on: &dyn Fn() -> bool,
     ) -> Result<crate::UnlistedRemoval, ProviderError> {
-        let (resolved, root) = self.resolve_with_root(folder)?;
-        let mut removal = crate::UnlistedRemoval::default();
-        let present = match self.unlisted_in(&root, folder, &resolved) {
-            Ok(present) => present,
-            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                // With the folder gone, each object is gone from it too.
-                removal.gone = objects.to_vec();
-                return Ok(removal);
-            }
-            Err(error) => return Err(error),
-        };
-        let keep = self
-            .deleted_retention
-            .lock()
-            .expect("filesystem provider retention mutex poisoned")
-            .is_some();
-        for (at, named) in objects.iter().enumerate() {
-            if !go_on() {
-                removal.not_reached = objects[at..].to_vec();
-                break;
-            }
-            // The key is the bytes of the name, so an object under
-            // another name is not found here, and neither is one that
-            // a listing shows now: it syncs, or it is gone, and nothing
-            // here removes it.
-            let Some(found) = present.iter().find(|found| found.object.id == named.id) else {
-                removal.gone.push(named.clone());
-                continue;
-            };
-            if found.object != *named {
-                removal.changed.push(found.object.clone());
-                continue;
-            }
-            match self.take_named_out(&root, folder, &found.place, named, keep) {
-                Ok(Taken::Removed) => removal.removed.push(named.clone()),
-                Ok(Taken::Changed(now)) => removal.changed.push(now),
-                Ok(Taken::Gone) => removal.gone.push(named.clone()),
-                Ok(Taken::Refused(why)) => removal.refused.push((named.clone(), why)),
-                Err(error) => {
-                    return Err(ProviderError::transient(format!(
-                        "cannot take {} out of the cloud folder: {error}",
-                        found.place.to_string_lossy()
-                    )));
+        self.of_the_taken_root(
+            |taken| -> Result<crate::UnlistedRemoval, ProviderError> {
+                let (resolved, root) = self.resolve_with_root(folder)?;
+                let mut removal = crate::UnlistedRemoval::default();
+                let present = match self.unlisted_in(&root, folder, &resolved) {
+                    Ok(present) => present,
+                    Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                        // With the folder gone, each object is gone from it too.
+                        removal.gone = objects.to_vec();
+                        return Ok(removal);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let keep = self
+                    .deleted_retention
+                    .lock()
+                    .expect("filesystem provider retention mutex poisoned")
+                    .is_some();
+                for (at, named) in objects.iter().enumerate() {
+                    if !go_on() {
+                        removal.not_reached = objects[at..].to_vec();
+                        break;
+                    }
+                    // The key is the bytes of the name, so an object under
+                    // another name is not found here, and neither is one that
+                    // a listing shows now: it syncs, or it is gone, and nothing
+                    // here removes it.
+                    let Some(found) = present.iter().find(|found| found.object.id == named.id)
+                    else {
+                        removal.gone.push(named.clone());
+                        continue;
+                    };
+                    if found.object != *named {
+                        removal.changed.push(found.object.clone());
+                        continue;
+                    }
+                    match self.take_named_out(&taken.at(&root), folder, &found.place, named, keep) {
+                        Ok(Taken::Removed) => removal.removed.push(named.clone()),
+                        Ok(Taken::Changed(now)) => removal.changed.push(now),
+                        Ok(Taken::Gone) => removal.gone.push(named.clone()),
+                        Ok(Taken::Refused(why)) => removal.refused.push((named.clone(), why)),
+                        Err(error) => {
+                            return Err(ProviderError::transient(format!(
+                                "cannot take {} out of the cloud folder: {error}",
+                                found.place.to_string_lossy()
+                            )));
+                        }
+                    }
                 }
-            }
-        }
-        Ok(removal)
+                Ok(removal)
+            },
+            |_| false,
+        )
     }
 
     fn poll_changes(
@@ -2469,16 +2672,25 @@ impl Provider for FilesystemProvider {
         cursor: Option<&str>,
         max_changes: usize,
     ) -> Result<ChangesPoll, ProviderError> {
-        let root = self.canonical_root()?;
-        self.feed
-            .watch_root(&root, self.feed_mode == FeedMode::Native)?;
-        self.settle_deletion_checks(&root);
-        // It logs what stays there until the next start, and the poll goes
-        // on. For a root that is away it is still due at the next poll.
-        let _ = self.sweep_comparing(&root, |_| false);
-        let edge = self.volume_edge(&root);
-        self.feed
-            .poll_within(&root, &self.tags, &edge, cursor, max_changes)
+        self.of_the_taken_root(
+            |taken| -> Result<ChangesPoll, ProviderError> {
+                let root = self.canonical_root()?;
+                // The poll also ends the deletions that a stop left open, which
+                // moves objects of the root.
+                let taken = taken.at(&root);
+                taken.look()?;
+                self.feed
+                    .watch_root(&root, self.feed_mode == FeedMode::Native)?;
+                self.settle_deletion_checks(&taken);
+                // It logs what stays there until the next start, and the poll goes
+                // on. For a root that is away it is still due at the next poll.
+                let _ = self.sweep_comparing(&root, |_| false);
+                let edge = self.volume_edge(&root);
+                self.feed
+                    .poll_within(&root, &self.tags, &edge, cursor, max_changes)
+            },
+            |_| false,
+        )
     }
 
     fn set_deleted_retention(&self, retention: Option<std::time::Duration>) {
@@ -2576,20 +2788,21 @@ fn look_at_trash_folder(root: &Path) -> io::Result<Option<PathBuf>> {
 /// Puts `source` at `destination` in the trash and replaces nothing.
 /// The error is `NotFound` only when `source` is gone: the caller
 /// reads that as a file that was already deleted.
-fn place_in_trash(source: &Path, destination: &Path) -> io::Result<()> {
+fn place_in_trash(root: &OpenRoot, source: &Path, destination: &Path) -> io::Result<()> {
     let placed = destination
         .parent()
-        .map_or(Ok(()), fs::create_dir_all)
+        .map_or(Ok(()), |folder| root.make_folders(folder))
         // A rename, and never a copy: the trash is on the volume of
         // the cloud root. A file on another volume is on a disk that
         // was mounted inside the cloud folder after the scope check,
         // and such a file is not removed.
-        .and_then(|()| {
-            vapor_platform::fs_ops::atomic_noclobber_rename_on_a_worker(source, destination)
-        });
+        .and_then(|()| root.rename_to_a_free_name(source, destination));
     match placed {
+        // Only an answer says that the object is gone, never a look that
+        // fails.
         Err(error)
-            if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(source).is_ok() =>
+            if error.kind() == io::ErrorKind::NotFound
+                && !root.holds(source).is_ok_and(|holds| !holds) =>
         {
             Err(no_place_in_trash(&error))
         }
@@ -2799,7 +3012,7 @@ fn holds_only_what_is_beyond(edge: &VolumeEdge, directory: &Path) -> bool {
     on_the_way > 0
 }
 
-fn reap_internal_files(directory: &Path) {
+fn reap_internal_files(root: &OpenRoot, directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
@@ -2809,7 +3022,7 @@ fn reap_internal_files(directory: &Path) {
             continue;
         };
         if is_internal_file_name(name) && entry.path().is_file() {
-            let _ = fs::remove_file(entry.path());
+            let _ = root.remove_file(&entry.path());
         }
     }
 }
@@ -3201,6 +3414,7 @@ struct FilesystemUploadSession {
     /// The room on the volume that the upload holds until it ends: the
     /// bytes that it still has to write.
     room: trash_room::RoomClaim,
+    root: TakenRoot,
     finished: bool,
 }
 
@@ -3218,19 +3432,26 @@ impl KnownFolder {
     }
 }
 
-/// Moves `from` to `to` with `rename`, which replaces nothing. A volume
-/// that has no such rename says so only when the name is free, so the
-/// plain rename follows it at once there.
+/// Makes a move with `exclusive`, the rename that replaces nothing. A
+/// volume that has no such rename says so only when the name is free, so
+/// the `plain` one follows it at once there.
 fn move_to_a_free_name(
-    from: &Path,
-    to: &Path,
-    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    exclusive: impl FnOnce() -> io::Result<()>,
+    plain: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    match rename(from, to) {
-        Err(error) if vapor_platform::fs_ops::volume_has_no_noclobber_rename(&error) => {
-            fs::rename(from, to)
-        }
+    match exclusive() {
+        Err(error) if vapor_platform::fs_ops::volume_has_no_noclobber_rename(&error) => plain(),
         moved => moved,
+    }
+}
+
+/// Whether nothing has the name `path`. A look that fails is an error, and
+/// never a free name.
+fn name_is_free(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if nothing_is_there(&error) => Ok(true),
+        Err(error) => Err(error),
     }
 }
 
@@ -3242,20 +3463,20 @@ fn nothing_is_at(path: &Path) -> bool {
 
 /// Makes the folders that are missing on the way to `directory`, and
 /// with `known`, a folder above it, only the ones below that folder.
-fn make_folders_below(known: Option<&Path>, directory: &Path) -> io::Result<()> {
+fn make_folders_below(open: &OpenRoot, known: Option<&Path>, directory: &Path) -> io::Result<()> {
     let Some((known, below)) =
         known.and_then(|known| Some((known, directory.strip_prefix(known).ok()?)))
     else {
-        return fs::create_dir_all(directory);
+        return open.make_folders(directory);
     };
     let mut folder = known.to_path_buf();
-    if !fs::metadata(&folder)?.is_dir() {
+    if !open.is_folder(&folder) {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
     for name in below.components() {
         folder.push(name);
-        match fs::create_dir(&folder) {
-            Err(error) if !folder.is_dir() => return Err(error),
+        match open.make_folder(&folder) {
+            Err(error) if !open.is_folder(&folder) => return Err(error),
             _ => {}
         }
     }
@@ -3425,11 +3646,28 @@ impl FilesystemUploadSession {
         // already there, so the untagged object comes back through the
         // changes feed as another writer's edit.
         let replaced_tag = if needs_side_file {
+            // Unlike the commit, this write needs nothing of the root that
+            // was taken: it would go over a tag file of another folder.
+            if let Err(another_root) = self.root.look() {
+                self.remove_staged_file();
+                return Err(another_root);
+            }
             // A file that landed at the new name during the transfer has
             // its own tag file, which the write below would go over.
-            if self.require_absent && fs::symlink_metadata(&self.target).is_ok() {
+            let taken = self
+                .require_absent
+                .then(|| name_is_free(&self.target))
+                .and_then(|free| match free {
+                    Ok(true) => None,
+                    Ok(false) => Some(self.name_is_taken()),
+                    Err(error) => Some(ProviderError::transient(format!(
+                        "cannot look at upload target {}: {error}",
+                        self.remote_path
+                    ))),
+                });
+            if let Some(refusal) = taken {
                 self.remove_staged_file();
-                return Err(self.name_is_taken());
+                return Err(refusal);
             }
             match self.tags.write_side_file(&self.target, &self.op_id) {
                 Ok(replaced) => Some(replaced),
@@ -3444,6 +3682,9 @@ impl FilesystemUploadSession {
         } else {
             None
         };
+        // The rename keeps the time, and the name can lead to another folder
+        // after it.
+        let modified_at = current_size_mtime(&self.temp_path).map(|(_, mtime)| mtime);
         if let Err(error) = self.commit() {
             if let Some(replaced) = replaced_tag {
                 let _ = self
@@ -3457,7 +3698,7 @@ impl FilesystemUploadSession {
         Ok(TransferOutcome {
             bytes_total: self.bytes_total,
             content_hash: sent,
-            remote_modified_at: current_size_mtime(&self.target).map(|(_, mtime)| mtime),
+            remote_modified_at: modified_at,
             remote_id: None,
             folder_ids: Vec::new(),
         })
@@ -3848,6 +4089,11 @@ impl TransferSession for FilesystemUploadSession {
                 .send(max_bytes)
                 .map_err(|error| self.refusal_without_its_folder().unwrap_or(error)),
         };
+        // The staged file is in the root that was taken, so a commit in
+        // another folder finds no source and lands nothing. What the
+        // failure says is about that folder then: a target that is gone
+        // or changed there is no conflict.
+        let outcome = outcome.map_err(|error| self.root.look().err().unwrap_or(error));
         if outcome
             .as_ref()
             .is_err_and(|error| error.kind == vapor_shared::ProviderErrorKind::FolderGone)
@@ -3964,6 +4210,7 @@ struct FilesystemDownloadSession {
     /// Told when the file changed while it was read, so its report
     /// comes when the engine tries the download again.
     feed: Arc<feed::ChangesFeed>,
+    root: TakenRoot,
     finished: bool,
 }
 
@@ -4016,10 +4263,13 @@ impl TransferSession for FilesystemDownloadSession {
         while remaining > 0 {
             let chunk = buffer.len().min(remaining as usize);
             let read = self.source.read(&mut buffer[..chunk]).map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot read remote file {}: {error}",
-                    self.remote_path
-                ))
+                // A disk that left takes the open file with it.
+                self.root.look().err().unwrap_or_else(|| {
+                    ProviderError::transient(format!(
+                        "cannot read remote file {}: {error}",
+                        self.remote_path
+                    ))
+                })
             })?;
             if read == 0 {
                 // Shorter than when the download began.
@@ -4088,6 +4338,57 @@ mod tests {
 
     fn provider_at(dir: &Path) -> FilesystemProvider {
         FilesystemProvider::with_root(dir).expect("provider root")
+    }
+
+    /// macOS removes a folder with a `._` file in it as an empty one. The
+    /// user can have a file with such a name.
+    #[test]
+    fn the_deletion_of_a_folder_leaves_a_file_that_macos_would_take_along() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let file = cloud.join("docs/._notes.txt");
+        fs::create_dir(cloud.join("docs")).expect("folder");
+        fs::write(&file, b"of the user").expect("file");
+        let path = RemotePath::new("docs").expect("path");
+
+        let answer = provider.delete(&path, "op", None).expect("an answer");
+
+        assert_eq!(answer, DeleteOutcome::NotAsSeen);
+        assert_eq!(fs::read(&file).expect("file"), b"of the user");
+    }
+
+    /// A folder that shows its names, and not what has them. An object that
+    /// a question named is not gone from it.
+    #[cfg(unix)]
+    #[test]
+    fn an_object_that_nobody_can_look_at_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let provider = provider_at(&dir.path().join("cloud"));
+        let root = provider.canonical_root().expect("root");
+        let (folder, path) = (root.join("docs"), RemotePath::new("docs").expect("path"));
+        fs::create_dir(&folder).expect("folder");
+        std::os::unix::fs::symlink("a.txt", folder.join("link")).expect("link");
+        let found = provider
+            .unlisted_in(&root, &path, &folder)
+            .expect("a link that no listing shows");
+        let named: Vec<_> = found.into_iter().map(|found| found.object).collect();
+        assert_eq!(named.len(), 1);
+        let mode = |mode| {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        mode(0o400);
+        // No permission stops an administrator.
+        let hidden = fs::symlink_metadata(folder.join("link")).is_err();
+
+        let answer = provider.remove_unlisted(&path, &named, &|| true);
+
+        mode(0o755);
+        if hidden {
+            let error = answer.map(drop).expect_err("nobody looked at it");
+            assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        }
     }
 
     #[cfg(unix)]
@@ -5773,13 +6074,22 @@ mod tests {
         fs::write(&file, b"taken out").expect("seed");
         let taken = provider
             .comparing
-            .take_in(&root, &file, Path::new("a.txt"))
+            .take_in(
+                &provider.taken_root(&root).open().expect("open"),
+                &file,
+                Path::new("a.txt"),
+            )
             .expect("taken out");
         fs::write(&file, b"newer").expect("a write got the name first");
 
         assert_eq!(
             provider
-                .put_back(&taken, &file, deletions::When::InTheDeletion)
+                .put_back(
+                    &provider.taken_root(&provider.canonical_root().expect("root")),
+                    &taken,
+                    &file,
+                    deletions::When::InTheDeletion,
+                )
                 .expect("way back"),
             DeleteOutcome::NotAsSeen
         );
@@ -6805,8 +7115,10 @@ mod tests {
             let dir = tempfile::TempDir::new().expect("dir");
             let (from, to) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
             fs::write(&from, b"payload").expect("seed");
-            let moved =
-                move_to_a_free_name(&from, &to, |_, _| Err(io::Error::from_raw_os_error(answer)));
+            let moved = move_to_a_free_name(
+                || Err(io::Error::from_raw_os_error(answer)),
+                || fs::rename(&from, &to),
+            );
             assert_eq!(moved.is_ok(), moves, "{answer}");
             assert_eq!((from.exists(), to.exists()), (!moves, moves), "{answer}");
         }

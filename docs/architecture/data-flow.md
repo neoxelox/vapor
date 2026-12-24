@@ -3347,14 +3347,13 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   only wrote again, the slice counts and the walk goes on from its place.
   When the root is back, one look at the conflicts and the scan of the
   return bring the questions into line with the disk.
-  One gap is left. A cloud listing does not say which folder it is of, so
-  a walk that runs while the cloud folder is swapped, before a check sees
-  that, can close a question about a file against a folder or about a
+  An answer of the cloud is of the adopted cloud folder, or it is no
+  answer: see "The cloud folder on a disk" below. One gap is left here. A
+  local folder that leaves and is back within one slice of a walk, half a
+  second, can close a question about a file against a folder or about a
   name. No file moves. When a check saw the swap, the scan of the return
-  asks again, under a new number. When the folder is back before a check,
-  the next scan of everything does, at the latest a day later. A local
-  folder that leaves and is back within one slice of a walk, half a
-  second, has the same gap.
+  asks again, under a new number, and else the next scan of everything
+  does, at the latest a day later.
 - **A local root that nothing tells from another folder.** Some folders
   take no marker, and have no creation time and no volume mark: the top
   folder of a read-only or full FAT disk with no serial number, and
@@ -3734,6 +3733,51 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   root in doubt starts the check of the cloud root at once. A root
   that is another folder, is missing, or cannot be asked defers the
   removal and marks the root suspect in the same way.
+- **The cloud folder on a disk.** Another folder can take its path at
+  any moment: a disk leaves and another one mounts there. So the disk
+  provider looks at the root marker in each request
+  (`core/providers/src/filesystem/taken_root.rs`), and in a folder that
+  is not the one it took the request fails with `CloudRootUnavailable`:
+  - An answer (a listing, a `stat`, a page of the changes, "not found")
+    gets its look after the read. A download and a hash open their file
+    through the open root, so each byte is of the root that was taken,
+    also when another folder takes the path while they are read.
+  - An upload gets it once its staged file is made. The commit renames
+    that file, which is in the root that was taken, so in another folder
+    it finds no source. Only a commit that fails looks again, because
+    "the target is gone" is no conflict there, and a commit whose tag goes
+    into a file next to the target, before it writes that file.
+  - A step that takes an object away from its name (the last rename of a
+    move, a deletion) opens the root folder, looks at the marker through
+    that open folder, and acts through it. A folder that takes the path
+    in between is not touched. The folders that the step needs on its way
+    are made below the open root too, so a root that left is never made
+    again. A tag that goes by the path gets a look of its own first. The
+    folder is open for that step only, because a disk with an open folder
+    cannot be ejected. Windows has no such call here yet, and works by the
+    path after the look.
+
+  On a disk of this device a look is one `stat` of the marker file. The
+  volume, the number, the size, and the times of the file say that it is
+  the one that was read before; when one of them changed, the content is
+  read again. On a network share a `stat` can be seconds old and still
+  tell of the folder that went, so each look there opens the marker, which
+  asks the server, and reads it. A listing
+  of a folder costs one look whatever the number of files in it, a small
+  upload costs two, and a move or a deletion two to four. A marker that
+  cannot be read is no word about another folder: the work waits, the
+  status is an error, and nobody is asked. A share that does not answer
+  for a moment fails the one request and holds nothing. A root that was taken with no
+  identity has nothing to compare, and every look passes.
+
+  The engine puts the intent back with no attempt spent, after many waits
+  for longer, and checks the root at once. The answer to a question, a
+  walk, and the changes feed wait for that check too. Only an answer that
+  leaves things as they are (`skip`, `keep`) does not wait for a cloud that
+  is offline. One gap is left: a folder that takes the path, is listed, and
+  leaves before the look that follows. Google Drive needs none
+  of this: the provider holds the id of the root folder and starts every
+  path from it, so a folder that takes the name is never asked.
 - **Return.** The original root coming back (the marker matches again)
   lifts the hold on its own, withdraws the decision, and runs a
   whole-scope reconcile. That holds for a root that was missing and

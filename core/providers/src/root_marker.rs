@@ -33,12 +33,18 @@ pub fn marker_path(root: &Path) -> PathBuf {
 /// no marker would pass for its root.
 pub fn read_marker(root: &Path) -> io::Result<Option<RootMarker>> {
     match std::fs::read(marker_path(root)) {
-        Ok(bytes) => Ok(serde_json::from_slice::<RootMarker>(&bytes)
-            .ok()
-            .filter(|marker| !marker.root_id.is_empty())),
+        Ok(bytes) => Ok(marker_in(&bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The marker that the content of a marker file holds, as [`read_marker`]
+/// takes it.
+pub(crate) fn marker_in(bytes: &[u8]) -> Option<RootMarker> {
+    serde_json::from_slice::<RootMarker>(bytes)
+        .ok()
+        .filter(|marker| !marker.root_id.is_empty())
 }
 
 fn marker_with_id(root_id: String, created_by: &str, now: SystemTime) -> RootMarker {

@@ -174,17 +174,26 @@ impl FilesystemProvider {
         let Some(count) = fewest_oldest_that_give(&days, need) else {
             return Err(cloud_full(remote_path));
         };
-        let (gone, bytes) = days[..count]
-            .iter()
-            .filter(|day| edge.remove_counted_day(&day.folder))
-            .fold((0usize, 0u64), |(gone, bytes), day| {
-                (gone + 1, bytes.saturating_add(day.bytes))
-            });
+        let taken = self.taken_root(root);
+        let (mut gone, mut bytes, mut lost) = (0usize, 0u64, None);
+        for day in &days[..count] {
+            // The count walked the whole trash, and each removal takes its
+            // time: another folder can be at the path by now.
+            if let Err(error) = taken.look() {
+                lost = Some(error);
+                break;
+            }
+            if edge.remove_counted_day(&day.folder) {
+                gone += 1;
+                bytes = bytes.saturating_add(day.bytes);
+            }
+        }
         let claimed = self.trash_room.claim(read_free(), size);
         // A take whose room came back starts no pause, also when another
         // writer used that room first. A volume that did not get at least
         // half of it back (a snapshot keeps the blocks) does, and so does
-        // a take whose every removal failed. The room is compared, not
+        // a take whose every removal failed. One that stopped at a look
+        // says nothing about the volume. The room is compared, not
         // the free bytes: what the other uploads write meanwhile lowers
         // both the free bytes and their claims.
         let room_came = match &claimed {
@@ -193,17 +202,19 @@ impl FilesystemProvider {
                 bytes > 0 && after.room.saturating_sub(short.room) >= (bytes.min(need) / 2).max(1)
             }
         };
-        if !room_came {
+        if !room_came && lost.is_none() {
             *lock(&self.trash_room.no_room_since) = Some(now);
         }
         // Each take is told, also one whose every removal failed: the
         // pause that it starts is news.
-        lock(&self.trash_room.gifts).push(TrashGift {
-            days: gone,
-            bytes,
-            room_came,
-        });
-        claimed.map_err(|_| cloud_full(remote_path))
+        if gone > 0 || lost.is_none() {
+            lock(&self.trash_room.gifts).push(TrashGift {
+                days: gone,
+                bytes,
+                room_came,
+            });
+        }
+        claimed.map_err(|_| lost.unwrap_or_else(|| cloud_full(remote_path)))
     }
 }
 
@@ -521,6 +532,29 @@ mod tests {
             .make_room_for(&root, 20_000, &new_file())
             .expect_err("the room still does not come");
         assert_eq!(days_left(&root), vec!["2026-01-03"]);
+    }
+
+    /// A share does not answer the look before the first day goes. That says
+    /// nothing about the room of the volume, so the next upload takes the
+    /// day.
+    #[test]
+    fn a_take_that_stops_at_a_look_starts_no_pause() {
+        use super::super::taken_root::{ON_A_SHARE, READ_FAILS};
+        let (_dir, provider, root) = cloud_with_trash(&["2026-01-01", "2026-01-02"], 70_000);
+        ON_A_SHARE.set(true);
+        READ_FAILS.set(Some((1, std::io::ErrorKind::TimedOut)));
+        let error = provider
+            .make_room_for(&root, 20_000, &new_file())
+            .expect_err("no answer");
+        assert_eq!(error.kind, ProviderErrorKind::Transient);
+        assert_eq!(days_left(&root).len(), 2);
+        assert!(provider.take_trash_gifts().is_empty());
+
+        provider
+            .make_room_for(&root, 20_000, &new_file())
+            .expect("the share answers");
+        ON_A_SHARE.set(false);
+        assert_eq!(days_left(&root), vec!["2026-01-02"]);
     }
 
     /// A volume whose readings give `free` bytes, one after the other;

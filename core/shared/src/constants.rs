@@ -1983,6 +1983,11 @@ pub mod engine {
     /// How often such an upload looks before it asks for a walk, when no
     /// deletion of the other name is in the queue.
     pub const NAME_TAKEN_WAITS_BEFORE_A_WALK: u32 = 3;
+    /// The stored reason of work that waits for the look at the cloud root:
+    /// an answer said that the folder there may be another one. The wait
+    /// ends with that look, and counts no try.
+    pub const CLOUD_ROOT_WAIT_REASON: &str =
+        "the cloud root is not confirmed as the folder this profile adopted";
     /// The stored reason of work under a folder that the cloud no
     /// longer has at its path, while the changes feed has not said what
     /// became of the folder. A write there would make a second folder

@@ -59,9 +59,12 @@ Error taxonomy: every failure maps into `vapor_shared::ProviderErrorKind`
 Classification drives retry/backoff, so err on `Transient` only for
 genuinely retryable failures and use `Authentication` for anything a
 user must fix (include the fixing command in the message).
-`CloudRootUnavailable` means the cloud root itself is gone: the engine
-holds the profile and checks the root again, and no intent fails for
-it. `StorageFull` means the cloud has no room for an upload: the upload
+`CloudRootUnavailable` means the cloud root itself is gone, or another
+folder is at its place: the engine holds the profile and checks the root
+again, and no intent fails for it. A provider that knows its root by a
+place, and not by an id, must say so for each request. The disk provider
+looks at the identity after each read, and before each step that takes
+something away or makes a folder (`filesystem/taken_root.rs`). `StorageFull` means the cloud has no room for an upload: the upload
 waits and is tried again each 15 minutes without spending an attempt
 (at once when the user asks for a sync), and downloads and deletions
 continue. `DeviceFull` means this device has no room for a download: a

@@ -2487,11 +2487,13 @@ impl StagedExecutor {
                         app, state_db, &intent, outcome, "probing", now, report,
                     );
                 };
-                // Probe results carry raw provider errors whose kind the
-                // continuations collapse into a retry classification:
-                // surface root-unavailability before it is lost.
+                // Nothing is planned on the word of a cloud folder that is
+                // not the adopted one, or that is away.
                 if probe_saw_cloud_root_unavailable(&probe) {
+                    app.release_work(permit);
                     report.cloud_root_unavailable += 1;
+                    self.hold_for_cloud_root(state_db, &intent, now, report)?;
+                    return Ok(None);
                 }
                 // The plan goes on with what is at the names on this
                 // device, and writes by it: it queues work, and forgets
@@ -3002,7 +3004,7 @@ impl StagedExecutor {
                             state_db.defer_leased(
                                 intent.id,
                                 now + wait_for_a_root(&intent),
-                                "the cloud root is not confirmed as the folder this profile adopted",
+                                constants::engine::CLOUD_ROOT_WAIT_REASON,
                             )?;
                             report.retried += 1;
                             report.cloud_root_suspect = true;
@@ -4122,10 +4124,12 @@ impl StagedExecutor {
         Ok(None)
     }
 
-    /// Puts back the removal of a local file that a cloud state asked
-    /// for, while the cloud root is not known to be the folder the
-    /// profile adopted. The runtime checks the root at once, and holds
-    /// the profile if the root is missing or was replaced.
+    /// Puts back an intent whose answer from the cloud does not count,
+    /// because the cloud root is not known to be the folder the profile
+    /// adopted. No attempt is spent, and after many waits each is longer. The
+    /// runtime checks the root at once, and holds the profile if the root
+    /// is missing or was replaced: that hold has the log line that a user
+    /// reads, so each intent says it at debug level only.
     fn hold_for_cloud_root(
         &mut self,
         state_db: &mut DurableStateDb,
@@ -4133,12 +4137,15 @@ impl StagedExecutor {
         now: SystemTime,
         report: &mut StagedExecutorReport,
     ) -> Result<(), StateDbError> {
-        let reason = "the cloud root is not confirmed as the folder this profile adopted";
-        crate::logging::info(
-            "Held a local removal: the cloud root is not confirmed as the folder this profile adopted",
+        crate::logging::debug(
+            "Held an intent: the cloud root is not confirmed as the folder this profile adopted",
             &[("path", intent.path.display().to_string())],
         );
-        state_db.defer_leased(intent.id, now + wait_for_a_root(intent), reason)?;
+        state_db.defer_leased(
+            intent.id,
+            now + wait_for_a_root(intent),
+            constants::engine::CLOUD_ROOT_WAIT_REASON,
+        )?;
         report.retried += 1;
         report.cloud_root_suspect = true;
         Ok(())
@@ -5651,7 +5658,10 @@ impl StagedExecutor {
         report: &mut StagedExecutorReport,
     ) -> Result<(), StateDbError> {
         if error.kind == vapor_shared::ProviderErrorKind::CloudRootUnavailable {
+            // The cloud folder is away, or another one has its path.
+            // Neither is a fault of this intent.
             report.cloud_root_unavailable += 1;
+            return self.hold_for_cloud_root(state_db, intent, now, report);
         }
         if error.kind == vapor_shared::ProviderErrorKind::StorageFull {
             if gives_way_to_a_queued_twin(state_db, intent, report)? {
@@ -13476,6 +13486,11 @@ fn probe_saw_cloud_root_unavailable(probe: &ProbeResult) -> bool {
             error.kind == vapor_shared::ProviderErrorKind::CloudRootUnavailable
         })
     }) || probe.content_hash.as_ref().is_some_and(unavailable)
+        || probe.subtree.as_ref().is_some_and(|subtree| {
+            subtree.as_ref().err().is_some_and(|error| {
+                error.kind == vapor_shared::ProviderErrorKind::CloudRootUnavailable
+            })
+        })
 }
 
 /// One intent of a path waits for room, in the cloud or on this device,
@@ -20274,17 +20289,15 @@ mod tests {
             local_file.exists(),
             "a missing root is never mirrored as deletions"
         );
-        let last_error = fixture
-            .state_db
-            .list_queue_intents(8)
-            .expect("queue")
-            .into_iter()
-            .find(|record| record.path == local_file)
-            .and_then(|record| record.last_error)
-            .unwrap_or_default();
-        assert!(
-            last_error.contains("cannot confirm the cloud deletion"),
-            "{last_error}"
+        assert!(report.cloud_root_suspect, "the runtime is told");
+        let queued = fixture.state_db.list_queue_intents(8).expect("queue");
+        let [waiting] = queued.as_slice() else {
+            panic!("the deletion waits in the queue: {queued:?}");
+        };
+        assert_eq!(waiting.attempt_count, 0, "no attempt is spent");
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some(constants::engine::CLOUD_ROOT_WAIT_REASON)
         );
     }
 
@@ -22621,6 +22634,117 @@ mod tests {
         fixture.adopt_cloud_root();
         *local_root.lock().expect("root") = Some(fixture.local_root.clone());
         fixture
+    }
+
+    /// Another folder takes the path of the cloud folder before the plan
+    /// asks the cloud, or once the plan has its answer. The work goes back
+    /// with no try spent, the runtime is told, and neither folder nor this
+    /// device changes. Only a download whose file is open goes on: its bytes
+    /// are of the folder that the profile adopted.
+    #[test]
+    fn work_that_meets_another_cloud_folder_goes_back_with_no_try_spent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for after_the_plan in [false, true] {
+            for (kind, name) in [
+                (PendingIntentKind::Upload, "a.txt"),
+                (PendingIntentKind::Download, "a.txt"),
+                (PendingIntentKind::Delete, "a.txt"),
+                (PendingIntentKind::Delete, "docs"),
+            ] {
+                let case = format!("{kind:?} of {name}, after the plan: {after_the_plan}");
+                let at = match kind {
+                    // The bytes of the file are on their way.
+                    PendingIntentKind::Download => MeddleAt::DownloadBegun,
+                    _ => MeddleAt::CloudAsked,
+                };
+                if cfg!(windows) && after_the_plan && at == MeddleAt::DownloadBegun {
+                    // Windows renames no folder that holds an open file.
+                    continue;
+                }
+                let armed = Arc::new(AtomicBool::new(false));
+                let swaps = armed.clone();
+                let mut fixture = Fixture::with_provider(move |cloud_root| {
+                    let root = cloud_root.to_path_buf();
+                    Box::new(MeddlingProvider {
+                        inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                        at,
+                        meddle: Arc::new(move || {
+                            if swaps.swap(false, Ordering::SeqCst) {
+                                another_cloud_folder_takes_the_path_of(&root);
+                            }
+                        }),
+                        identity_refusal: Arc::default(),
+                    })
+                });
+                fixture.adopt_cloud_root();
+                let marker = vapor_providers::root_marker::read_marker(&fixture.cloud_root)
+                    .expect("read")
+                    .expect("a marker");
+                let root = fixture.cloud_root.to_string_lossy().into_owned();
+                fixture
+                    .app
+                    .provider()
+                    .take_cloud_root(&root, Some(&marker.root_id))
+                    .expect("the provider works in the adopted root");
+                let synced = if name == "docs" { "docs/b.txt" } else { name };
+                let file = fixture.local_root.join(synced);
+                let there = fixture.cloud_root.join(synced);
+                std::fs::create_dir_all(there.parent().expect("folder")).expect("folder");
+                match kind {
+                    PendingIntentKind::Upload => std::fs::write(&file, b"new here"),
+                    _ => std::fs::write(&there, b"adopted"),
+                }
+                .expect("file");
+                if kind == PendingIntentKind::Delete {
+                    seed_synced_index(&mut fixture, &file, b"adopted");
+                }
+                let path = fixture.local_root.join(name);
+                let intent = fixture.enqueue_and_lease(&path, kind);
+                if after_the_plan {
+                    armed.store(true, Ordering::SeqCst);
+                } else {
+                    another_cloud_folder_takes_the_path_of(&fixture.cloud_root);
+                }
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, timestamp_ms(0));
+
+                let report = fixture.run_to_quiescence(16);
+
+                assert!(!armed.load(Ordering::SeqCst), "{case}: no swap");
+                assert_eq!(
+                    std::fs::read(fixture.cloud_root.join("a.txt"))
+                        .expect("the file of the other folder"),
+                    b"another",
+                    "{case}"
+                );
+                if kind == PendingIntentKind::Download && after_the_plan {
+                    assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+                    assert_eq!(std::fs::read(&file).expect("file"), b"adopted", "{case}");
+                    continue;
+                }
+                assert_eq!((report.completed, report.failed), (0, 0), "{case}");
+                assert!(report.cloud_root_suspect, "{case}: the runtime is told");
+                let queued = fixture.state_db.list_queue_intents(4).expect("queue");
+                let [waiting] = queued.as_slice() else {
+                    panic!("{case}: one intent waits: {queued:?}");
+                };
+                assert_eq!(waiting.attempt_count, 0, "{case}: no try is spent");
+                let here = stored_names_in(&fixture.local_root);
+                match kind {
+                    PendingIntentKind::Upload => assert_eq!(here, ["a.txt"], "{case}"),
+                    _ => assert!(here.is_empty(), "{case}: {here:?}"),
+                }
+            }
+        }
+    }
+
+    /// Parks the cloud folder at `root`, and puts another one with a file
+    /// `a.txt` of its own at the path.
+    fn another_cloud_folder_takes_the_path_of(root: &Path) {
+        std::fs::rename(root, root.with_file_name("parked-cloud")).expect("park");
+        std::fs::create_dir(root).expect("another folder");
+        std::fs::write(root.join("a.txt"), b"another").expect("its file");
     }
 
     /// The intent waits for the local root: it did not fail, it spent
