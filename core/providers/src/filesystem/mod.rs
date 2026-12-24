@@ -2562,7 +2562,7 @@ impl Provider for FilesystemProvider {
                             ))
                         });
                     }
-                    if error.kind() == io::ErrorKind::StorageFull {
+                    if crate::has_no_room(&error) {
                         return upload_write_error(&request.remote_path, "create", &error);
                     }
                     ProviderError::transient(format!(
@@ -3568,11 +3568,11 @@ fn not_the_planned_bytes(path: &str) -> ProviderError {
     )
 }
 
-/// A failed write of an upload's temp file. A volume with no room left
-/// is the cloud being full: the upload waits for space, it does not
-/// burn its retries.
+/// A failed write of an upload's temp file. A volume with no room left,
+/// or a quota of the user that is used up, is the cloud being full: the
+/// upload waits for space, it does not burn its retries.
 fn upload_write_error(remote_path: &RemotePath, action: &str, error: &io::Error) -> ProviderError {
-    if error.kind() == io::ErrorKind::StorageFull {
+    if crate::has_no_room(error) {
         return cloud_full(remote_path);
     }
     ProviderError::transient(format!(
@@ -3580,11 +3580,10 @@ fn upload_write_error(remote_path: &RemotePath, action: &str, error: &io::Error)
     ))
 }
 
-/// The volume of the cloud folder has no room for an upload to
-/// `remote_path`.
+/// The cloud folder has no room for an upload to `remote_path`.
 fn cloud_full(remote_path: &RemotePath) -> ProviderError {
     ProviderError::storage_full(format!(
-        "the cloud folder's volume is full ({remote_path}); free space, then uploads resume"
+        "the cloud folder has no room for {remote_path}: its volume is full, or your quota there is used up; free space, then uploads resume"
     ))
 }
 
@@ -4473,6 +4472,28 @@ mod tests {
         if hidden {
             let error = answer.map(drop).expect_err("nobody looked at it");
             assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        }
+    }
+
+    #[test]
+    fn an_upload_waits_for_space_on_a_full_volume_and_with_a_used_up_quota() {
+        let path = RemotePath::new("a.txt").expect("remote path");
+        for (kind, expected) in [
+            (
+                io::ErrorKind::StorageFull,
+                vapor_shared::ProviderErrorKind::StorageFull,
+            ),
+            (
+                io::ErrorKind::QuotaExceeded,
+                vapor_shared::ProviderErrorKind::StorageFull,
+            ),
+            (
+                io::ErrorKind::PermissionDenied,
+                vapor_shared::ProviderErrorKind::Transient,
+            ),
+        ] {
+            let error = upload_write_error(&path, "write", &io::Error::from(kind));
+            assert_eq!(error.kind, expected, "{kind:?}");
         }
     }
 

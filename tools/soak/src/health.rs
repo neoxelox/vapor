@@ -44,6 +44,55 @@ pub struct HealthSummary {
     pub open_files_max: Option<u64>,
 }
 
+/// The highest memory of the daemon in two quarters of a run. The first
+/// quarter is left out: a daemon fills its caches there. What it keeps for
+/// each operation shows as more memory in the last quarter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryTrend {
+    pub second_quarter_max_bytes: u64,
+    pub last_quarter_max_bytes: u64,
+    /// The most that the last quarter may hold.
+    pub limit_bytes: u64,
+}
+
+impl MemoryTrend {
+    pub fn is_settled(&self) -> bool {
+        self.last_quarter_max_bytes <= self.limit_bytes
+    }
+
+    /// The trend over `run`, from readings of the time and the memory.
+    /// `None` for a run that is too short to tell the fill of the caches
+    /// from a growth, or with no reading in one of the quarters.
+    fn over(run: Duration, readings: impl Iterator<Item = (f64, u64)> + Clone) -> Option<Self> {
+        if run < MEMORY_TREND_MIN_RUN {
+            return None;
+        }
+        let quarter = run.as_secs_f64() / 4.0;
+        let highest = |from: f64, to: f64| {
+            readings
+                .clone()
+                .filter(|(at, _)| (from..to).contains(at))
+                .map(|(_, bytes)| bytes)
+                .max()
+        };
+        let second_quarter_max_bytes = highest(quarter, 2.0 * quarter)?;
+        Some(Self {
+            second_quarter_max_bytes,
+            last_quarter_max_bytes: highest(3.0 * quarter, f64::INFINITY)?,
+            limit_bytes: second_quarter_max_bytes
+                + second_quarter_max_bytes / 100 * MEMORY_GROWTH_PERCENT
+                + MEMORY_GROWTH_FLOOR_BYTES,
+        })
+    }
+}
+
+/// The shortest run whose memory is judged.
+const MEMORY_TREND_MIN_RUN: Duration = Duration::from_secs(40 * 60);
+/// How much more than in the second quarter the daemon may hold in the
+/// last one: a larger burst, and a step that a small daemon takes.
+const MEMORY_GROWTH_PERCENT: u64 = 10;
+const MEMORY_GROWTH_FLOOR_BYTES: u64 = 4 * 1024 * 1024;
+
 /// What a process has used since it started.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ProcessUsage {
@@ -144,6 +193,16 @@ impl HealthMonitor {
         };
         self.samples.push(sample.clone());
         Some(sample)
+    }
+
+    /// How the memory went over a run of length `run`.
+    pub fn memory_trend(&self, run: Duration) -> Option<MemoryTrend> {
+        MemoryTrend::over(
+            run,
+            self.samples
+                .iter()
+                .map(|sample| (sample.at_seconds, sample.rss_bytes)),
+        )
     }
 
     pub fn summary(&self) -> HealthSummary {
@@ -326,6 +385,38 @@ fn thread_count(pid: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_of_a_run_is_settled_unless_the_last_quarter_holds_more() {
+        const MIB: u64 = 1024 * 1024;
+        let hour = Duration::from_secs(3_600);
+        // One reading a minute.
+        let trend = |run: Duration, mib_at: fn(u64) -> u64| {
+            let minutes = run.as_secs() / 60;
+            MemoryTrend::over(
+                run,
+                (0..minutes).map(move |at| (at as f64 * 60.0, mib_at(at) * MIB)),
+            )
+        };
+        let settled = |mib_at| trend(hour, mib_at).expect("a verdict").is_settled();
+        // The caches fill in the first quarter.
+        assert!(settled(|at| 20 + at.min(14)));
+        // A burst in the second half that is over, and a small one at the end.
+        assert!(settled(|at| if at == 40 { 90 } else { 34 }));
+        assert!(settled(|at| if at == 50 { 40 } else { 34 }));
+        assert!(!settled(|at| 34 + at));
+        assert!(!settled(|at| if at < 55 { 34 } else { 60 }));
+        assert_eq!(
+            trend(hour, |at| at),
+            Some(MemoryTrend {
+                second_quarter_max_bytes: 29 * MIB,
+                last_quarter_max_bytes: 59 * MIB,
+                limit_bytes: 29 * MIB + 29 * MIB / 100 * 10 + 4 * MIB,
+            })
+        );
+        // A short run is all fill.
+        assert_eq!(trend(Duration::from_secs(1_800), |at| at), None);
+    }
 
     #[test]
     fn cputime_formats_parse() {

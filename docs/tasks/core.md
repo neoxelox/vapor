@@ -334,16 +334,38 @@ Tasks that will be done, and that do not hold the first release
       folder"). Nothing is lost and the removal ends. Done when a
       removal with 10 000 such folders opens each one time, also when a
       request fails between two rounds. 2026-12-24.
-- [ ] P-114 Ask for the state of a path less often. In a `pull-only`
-      mirror of many small files on Linux, the daemon asks 178 times for
-      each operation. The daemon of 2026-11-22 asked 35 times. These looks
-      are a part of the CPU that each operation costs more since then.
-      Many of them protect files: they ask whether a path is still the
-      one that the plan saw. A look right before an act stays where it
-      is. A look that asks about one path two times within one step can
-      be answered one time, when no more time passes between the look and
-      the act than today. Done when a table names each check with how
-      often it asks for each operation, the checks that ask twice ask
+- [ ] P-114 Ask for the state of a path less often. Many of these
+      questions protect files: they ask whether a path is still the one
+      that the plan saw. A look right before an act stays where it is. A
+      question that one step asks twice can be answered one time, when no
+      more time passes between the look and the act than today.
+      What was measured, for each operation of a `pull-only` mirror of
+      many small files:
+      - Linux, over five minutes with changes on both sides: 178 `statx`
+        calls, and 35 with the daemon of 2026-11-22.
+      - macOS, while files change in the cloud: 353 questions of all
+        kinds, and 343 with that daemon. So the step up is a matter of
+        Linux only.
+      - Of the 353 on macOS, 300 are about a path that the same step had
+        asked about before. That is the most that the task can win.
+
+      | Check, on macOS | Each operation | Of these, above the sync folders |
+      |---|---|---|
+      | `stored_spelling`, how the disk spells each name on the way | 186 | 126 |
+      | `canonicalize` | 32 | 27 |
+      | `first_that_is_no_folder`, a link or a file on the way | 20 | 7 |
+      | `path_is_beyond`, another volume | 18 | 0 |
+      | The op-id of a file | 14 | 0 |
+      | `metadata_at` in the feed and in a listing | 13 | 0 |
+      | The list of the mounts | 11 | 0 |
+      | `scope_in`, without the checks above | 8 | 3 |
+
+      By step: the feed reads its events (95), a job ends (58), a listing
+      (50), a stat (37), a download starts (31), the tick thread (26), a
+      poll is applied (20). The first idea: `stored_spelling` starts at
+      `/` each time, and the folders above the sync folder are the same
+      in every question. The figures are from one run on a runner of
+      GitHub. Done when the questions that one step asks twice are asked
       once, and the CPU for 1 000 operations is measured before and after
       on macOS and on Linux. 2026-12-24.
 - [ ] P-115 Say in the status that a cloud folder stays in the cloud
@@ -366,6 +388,28 @@ Tasks that will be done, and that do not hold the first release
       budget for the CPU of 1 000 operations and for the highest memory,
       taken from three runs or more, and a run over one of them fails.
       2026-12-24.
+- [ ] P-126 Linux: ask for one mount and not for the whole list, end
+      idle worker threads after a minute, and limit the allocator to two
+      arenas at the start of the daemon. What was measured in a
+      `pull-only` mirror of many small files on Linux:
+      - Each call to a cloud folder on a disk reads the list of all
+        mounts, about 13 times for each operation. That is 28% of the
+        CPU of the daemon. The question is about one path, and `openat2`
+        with `RESOLVE_NO_XDEV` answers it in 1.6 µs. A kept list is no
+        way out: the kernel tells a reader that a mount came or left, and
+        not that a folder above a mount point got another name.
+      - The pool of the transfers ends no worker. After the first burst
+        the daemon keeps 58 threads, also with nothing to do.
+      - Those threads get 32 arenas of the allocator, and each one keeps
+        what was freed in it. After 41 minutes the process held 62 MB, of
+        which about 11 MB were in use. With `MALLOC_ARENA_MAX=2` it held 34 MB,
+        with as many operations in the same time.
+
+      The code for the first two exists on a branch with its tests. The
+      limit of the arenas is a call with `unsafe`, so it goes into
+      `core/platform`. The idle workers count on macOS too: 52 threads
+      there. Done when the CPU for 1 000 operations and the highest
+      memory of the same load are measured before and after. 2026-12-24.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the

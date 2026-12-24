@@ -60,6 +60,15 @@ pub struct TakenName {
     pub stored: String,
 }
 
+/// Whether `error` says that a volume has no room left, or that the quota
+/// of the user there is used up.
+pub(crate) fn has_no_room(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
 impl ProviderError {
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
         Self {
@@ -123,10 +132,7 @@ impl ProviderError {
     /// up, is this device being full: the download waits for room and
     /// spends no try. Any other failure is transient.
     pub fn download_write(action: &str, destination: &Path, error: &std::io::Error) -> Self {
-        if matches!(
-            error.kind(),
-            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
-        ) {
+        if has_no_room(error) {
             return Self::device_full(format!(
                 "this device has no room to {action} the download payload {}: {error}",
                 destination.display()

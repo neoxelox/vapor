@@ -233,6 +233,7 @@ in its pull request and in the documents under `docs/`.
 - A file that a stopped deletion took out in a cloud folder on a disk goes back also when the profile left that folder and the disk was away for a moment, where it stayed in the hidden folder of Vapor there. A download that waits for free space is no error in the status either when the name of its file ends in "bearer".
 - A folder that you delete leaves the cloud also when its cloud folder holds more than 10,000 files that an ignore rule hides, such as a `node_modules` from another device. Vapor listed that folder without end before, with thousands of requests each time.
 - When you put a file in the place of a synced folder, and the cloud folder holds a Google Docs file further down, your answer about that file now takes effect at once. When you remove that file in Google Drive instead, the next scan finds it and your file goes up. The daemon listed the folder without end before, and your file did not reach the cloud after either answer.
+- An upload to a cloud folder on a disk waits for space also when your quota there is used up, where it failed after some tries. After a daemon was killed right after a deletion in such a folder, the log no longer says that a version may be lost when the file is in the trash.
 
 ### Docs
 

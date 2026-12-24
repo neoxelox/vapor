@@ -81,7 +81,7 @@ output). Nothing to report on a tick means nothing to say.
 The run stops generating, the daemon stays up, the volume stays
 mounted, and `soak-report.json` names every violation: kind (`loss`,
 `wrong-content`, `divergence`, `invention`, `not-reverted`,
-`came-back`, `no-convergence`, `daemon-error`; on Google Drive also
+`came-back`, `no-convergence`, `daemon-error`, `memory-growth`; on Google Drive also
 `unsyncable-name`, `gone-for-good`, `left-the-folder`,
 `listing-missed`, `secret-leak`, `request-budget`), path, and detail. Triage in this
 order and quote what you find:

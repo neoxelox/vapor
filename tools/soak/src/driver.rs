@@ -65,6 +65,11 @@ const EXPECTED_WARNINGS: &[&str] = &[
 const RSS_BUDGET_BYTES: u64 = 350 * 1024 * 1024;
 /// CPU average budget under active load (SLO-2).
 const CPU_BUDGET_PERCENT: f64 = 5.0;
+/// How long the daemon gets to apply a change of `vapor.json`. It looks
+/// at the file each second.
+const CONFIG_APPLIES_WITHIN: Duration = Duration::from_secs(30);
+/// The line of the daemon for a change that it applied.
+const CONFIG_APPLIED_LINE: &str = "Applied a live configuration change";
 /// How long the driver waits after an operation that Google Drive
 /// refused as busy at every try, and how many such waits a run takes.
 /// One more stops the run: the account is too busy for a verdict.
@@ -229,6 +234,8 @@ pub struct Driver {
     /// Where the throttle walk holds the inputs now.
     throttle_station: Option<Station>,
     crashes: u32,
+    /// The `config-reload` faults whose two changes the daemon applied.
+    config_reloads_applied: u64,
     phase_index: usize,
     phase_name: String,
     last_verdict: Option<String>,
@@ -464,6 +471,7 @@ impl Driver {
             cycles_done: 0,
             throttle_station: None,
             crashes: 0,
+            config_reloads_applied: 0,
             phase_index: 0,
             phase_name: "provision".to_string(),
             last_verdict: None,
@@ -824,6 +832,7 @@ impl Driver {
             .as_ref()
             .map(|_| crate::drive::daemon_requests(&self.home.daemon_log()))
             .transpose()?;
+        let memory_trend = self.health.memory_trend(self.started.elapsed());
         let crash_phases_clean = self
             .phases
             .iter()
@@ -833,6 +842,7 @@ impl Driver {
             status: self.status(),
             phases: self.phases.clone(),
             faults: self.faults.clone(),
+            config_reloads_applied: self.config_reloads_applied,
             violations: self.violations.clone(),
             quiet_health: self.quiet_health.summary(),
             slo: SloChecks {
@@ -840,6 +850,8 @@ impl Driver {
                 rss_budget_bytes: RSS_BUDGET_BYTES,
                 cpu_avg_within_budget: health.cpu_avg_percent <= CPU_BUDGET_PERCENT,
                 cpu_budget_percent: CPU_BUDGET_PERCENT,
+                memory_settled: memory_trend.map(|trend| trend.is_settled()),
+                memory_trend,
                 crashes_recovered_without_loss: crash_phases_clean,
                 every_phase_converged: !self
                     .violations
@@ -1015,6 +1027,20 @@ impl Driver {
         {
             self.violations.push(violation);
         }
+        let trend = self.health.memory_trend(self.started.elapsed());
+        if let Some(trend) = trend.filter(|trend| !trend.is_settled()) {
+            self.violations.push(Violation {
+                kind: "memory-growth".to_string(),
+                path: String::new(),
+                detail: format!(
+                    "the daemon held {} MiB at most in the last quarter of the run and {} MiB in the \
+                     second one; the limit is {} MiB",
+                    trend.last_quarter_max_bytes >> 20,
+                    trend.second_quarter_max_bytes >> 20,
+                    trend.limit_bytes >> 20
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1108,6 +1134,7 @@ impl Driver {
 
         let ops = self.ops_for(kind);
         let ops_done_before = self.ops_done;
+        let readings_before = self.health.samples.len();
         let requests_before = self.requests_so_far()?;
         if let Some(read) = self.request_read()? {
             self.request_minutes.begin_phase(read);
@@ -1289,9 +1316,13 @@ impl Driver {
             }
             _ => None,
         };
+        let readings = &self.health.samples[readings_before..];
         let record = PhaseRecord {
             index,
             name: kind.name().to_string(),
+            rss_max_bytes: readings.iter().map(|reading| reading.rss_bytes).max(),
+            rss_end_bytes: readings.last().map(|reading| reading.rss_bytes),
+            threads_end: readings.last().map(|reading| reading.threads),
             ops: (self.ops_done - ops_done_before) as usize,
             seconds,
             converge_seconds,
@@ -2280,21 +2311,45 @@ impl Driver {
                 faults.push("pause-resume".to_string());
             }
             FaultKind::ConfigReload => {
-                self.cli
-                    .config_set("resourceLimits", r#"{"bandwidthPercent": 5}"#)?;
+                let lowered = self.set_bandwidth_percent(5)?;
                 self.note("config-reload: bandwidth ceiling lowered to 5%");
                 let saved = std::mem::take(&mut self.cfg.faults.kinds);
                 let result = self.one_op(side, scope, faults);
                 self.cfg.faults.kinds = saved;
                 result?;
-                self.cli
-                    .config_set("resourceLimits", r#"{"bandwidthPercent": 25}"#)?;
-                self.record_fault_event("config-reload", "bandwidthPercent 5 then 25".to_string());
+                let restored = self.set_bandwidth_percent(25)?;
+                self.config_reloads_applied += 1;
+                self.record_fault_event(
+                    "config-reload",
+                    format!(
+                        "bandwidthPercent 5 applied after {:.1}s, then 25 after {:.1}s",
+                        lowered.as_secs_f64(),
+                        restored.as_secs_f64()
+                    ),
+                );
                 faults.push("config-reload".to_string());
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Sets the bandwidth ceiling and waits until the daemon applied it.
+    /// A value that is set back before the daemon looks at the file is no
+    /// change for it, and the fault would test nothing.
+    fn set_bandwidth_percent(&mut self, percent: u8) -> Result<Duration, Failure> {
+        let (since_ms, started) = (unix_ms(), Instant::now());
+        self.cli.config_set(
+            "resourceLimits",
+            &format!(r#"{{"bandwidthPercent": {percent}}}"#),
+        )?;
+        let log = self.home.daemon_log();
+        wait::wait_until(
+            CONFIG_APPLIES_WITHIN,
+            &format!("the daemon to apply a bandwidth ceiling of {percent}%"),
+            || applied_a_change_since(&log, since_ms),
+        )?;
+        Ok(started.elapsed())
     }
 
     fn begin_phase_fault(
@@ -2786,9 +2841,67 @@ fn cut_unseen(seconds: f64, during: Attempts) -> Option<Violation> {
     })
 }
 
+/// Whether the daemon log says that a live change of the configuration
+/// was applied at `since_ms` (Unix milliseconds) or later. Rotation can
+/// set the line aside in the moment after it was written, so the newest
+/// file set aside is read too. Only the end of each file is read.
+fn applied_a_change_since(log: &Path, since_ms: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const END: u64 = 256 * 1024;
+    let mut set_aside = log.as_os_str().to_owned();
+    set_aside.push(".1");
+    [log.to_path_buf(), PathBuf::from(set_aside)]
+        .iter()
+        .any(|path| {
+            let mut end = Vec::new();
+            let read = fs::File::open(path).and_then(|mut file| {
+                let length = file.metadata()?.len();
+                file.seek(SeekFrom::Start(length.saturating_sub(END)))?;
+                file.read_to_end(&mut end)
+            });
+            read.is_ok()
+                && String::from_utf8_lossy(&end).lines().any(|line| {
+                    line.contains(CONFIG_APPLIED_LINE)
+                        && line
+                            .split_whitespace()
+                            .next()
+                            .and_then(|stamp| stamp.parse::<u64>().ok())
+                            .is_some_and(|at| at >= since_ms)
+                })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_counts_as_applied_only_with_a_line_from_after_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let log = dir.path().join("vapord.log");
+        assert!(!applied_a_change_since(&log, 0), "no log yet");
+        let line =
+            |at: u64, text: &str| format!("{at} [INFO] (vapord): {text} keys=resourceLimits\n");
+        let filler = line(1_500, "Something else.").repeat(8_000);
+        let applied = line(1_000, CONFIG_APPLIED_LINE);
+        fs::write(&log, format!("{applied}{}", line(1_200, "Something else."))).expect("log");
+        assert!(applied_a_change_since(&log, 1_000));
+        assert!(!applied_a_change_since(&log, 1_001), "an older change");
+        // The line went aside with its file, and the end of the old log
+        // still holds it.
+        fs::rename(&log, dir.path().join("vapord.log.1")).expect("rotated");
+        fs::write(&log, &filler).expect("log");
+        assert!(applied_a_change_since(&log, 1_000));
+        fs::write(
+            &log,
+            format!("{filler}{}", line(2_000, CONFIG_APPLIED_LINE)),
+        )
+        .expect("log");
+        assert!(
+            applied_a_change_since(&log, 1_900),
+            "at the end of a long log"
+        );
+    }
 
     #[test]
     fn a_full_cloud_explains_its_warning_only_while_the_driver_held_it_full() {

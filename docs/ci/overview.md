@@ -68,8 +68,8 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   matrix of soak cells (mode, load, faults, throttle) over
   `macos-latest` and `ubuntu-latest`, each uploading its report,
   status, op log, model, and daemon log as the `soak-<os>-<cell>`
-  artifact. The disk-full cell is macOS-only (its image comes from
-  `hdiutil`). Each cell runs with `--no-skip`. The cells that a runner
+  artifact. The disk-full fault is macOS-only (its image comes from
+  `hdiutil`), so Linux runs that cell without it. Each cell runs with `--no-skip`. The cells that a runner
   cannot run are excluded from the matrix, so a skip means that a runner
   changed, for example that the driver no longer knows it as a virtual
   Mac, and the gate must not pass with a cell that did not run.
@@ -389,7 +389,7 @@ Pull requests from forks do not start these workflows until a maintainer approve
 
 The files and the tag of a published release are locked (repository setting *Immutable releases*, on since 2026-12-11). Inspect it with `gh api repos/neoxelox/vapor/immutable-releases`, as an admin of the repository. `./scripts/release.sh` reads it at its start, because the token of a workflow cannot. What it means for a release: `docs/operations/release-process.md`, "Immutable releases".
 
-`perf.yml` and `soak.yml` have no schedule and no PR trigger: `release.yml` calls both through `workflow_call` for versioned release runs, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`).
+`perf.yml` and `soak.yml` have no schedule and no PR trigger: `release.yml` calls both through `workflow_call` for versioned release runs, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`, `soak.yml` with the `systems` to run on, `all`, `macos`, or `linux`, and with one `cell`).
 
 `release.yml` runs on pushed tags matching `v*`. Preflight validates that the tag exactly matches `VERSION`, that the tagged commit is on `main` and is the release commit that the release pull request merged (`./scripts/version.sh check-release`), that `CHANGELOG.md` has the tag's section, and that every published release still holds its installers (`./scripts/rollback.sh`, read only, with the workflow token); then `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` run in parallel. The soak matrix is the long leg: nine cells of 45 minutes each, side by side. After all four gates pass, `package (<platform>)` runs once per shipping platform, on that platform's runner and under its protected environment (`release-macos` in the matrix today; `release-windows` and `release-linux` exist with the same protection and join the matrix when those surfaces ship), and uploads its assets as the `release-<platform>` artifact (`Vapor-macos-arm64.pkg` on macOS, after the same install check as the `build` job); `./scripts/build.sh package` stays the source of truth. The `publish` job then downloads every platform's assets, writes one `Checksums.txt` over all of them, creates or updates the draft GitHub Release, and compares the files of the draft with `Checksums.txt` (`./scripts/rollback.sh --draft <tag>`, read only). A person publishes the draft. Preflight and `publish` run on `ubuntu-latest`: nothing in them is platform work.
 
