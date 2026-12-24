@@ -399,7 +399,9 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     open pull request does not grow (owner, 2026-12-05). A finding
     that the change cannot hold goes under `docs/tasks/` in that
     change set and into the report: a TODO task when it must be done,
-    a BACKLOG entry when it is an idea (owner, 2026-12-05).
+    a BACKLOG entry when it is an idea (owner, 2026-12-05). Until the
+    first release, `docs/tasks/README.md` says which fault is a TODO and
+    which one waits for the time after that release (owner, 2026-12-24).
   - A rare gap that a change leaves on purpose is a stated limit, not a
     task: the owning document and the PR text say what a user can see
     of it, and when. A gap that can lose a file, or send a hidden one to

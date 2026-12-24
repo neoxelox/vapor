@@ -32,10 +32,17 @@ Status legend (used in every task file):
 - `[~]` in progress
 - `[x]` complete
 
-A task list has two states:
+A task list has three states:
 
 - **TODO**: a task that must be done. It sits in the sections of its
   file, and it counts as open work.
+- **AFTER THE FIRST RELEASE**: a task that will be done, and that does
+  not hold the first release. It sits under `## After the first release`,
+  before the backlog, and says what it is, why, and when it is done.
+  Until that release, a new fault is a TODO only when it loses or mixes
+  files, sends a hidden file to the cloud, or makes Vapor work without
+  end. Any other fault, and each improvement of the performance that
+  somebody finds, is saved here (owner, 2026-12-24).
 - **BACKLOG**: an idea that may be done. It sits under `## Backlog` at
   the end of its file, in the same form as a task (a checkbox and an
   id). It never holds a release, a stage, or another task back, and
@@ -43,7 +50,7 @@ A task list has two states:
 
 A bug or an improvement that a change finds, and that is related to
 that change, is fixed in that change and gets no task (`AGENTS.md`
-§8).
+§8). That holds before the first release too.
 
 ## Scope and prioritization
 
@@ -80,7 +87,8 @@ list of choices that wait for the owner.
 
 - Providers: `core.md` P-5. The owner decided P-5 for now
   (2026-11-29): the Google client stays in Testing. The verification
-  path is decided again before other people use Vapor.
+  path is decided again after the first release, before other people use
+  Vapor.
 - The open points of the spec: each one is a question with the choice
   the build made in the meantime.
 
@@ -105,8 +113,10 @@ holds the app, the daemon, and the CLI, and links `vapor` onto the
 entitlement, and every release checks that the published releases
 still hold their installers.
 
-- `macos.md` M5-1: signed + notarized end-to-end verification of the
-  app and the installer on a clean macOS host every release cycle.
+- `macos.md` M5-1, M5-7: signed + notarized end-to-end verification of
+  the app and the installer on a clean macOS host every release cycle,
+  and what a signed build shows for the background items. Both wait for
+  the Apple certificates and come after the first release.
   Tier VM `V143` checks the jobs and the login item across an update
   and a rollback (N-1 → N → N-1).
 - `macos.md` MT-13: the owner's test by hand of what no guest can show.

@@ -20,18 +20,7 @@ No open task.
 
 ## Providers
 
-- [ ] P-5 Decide the Google verification path again before other
-      people use Vapor. The owner decided on 2026-11-29 (D16 of
-      `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
-      full `drive` scope, the Google client stays in Testing with the
-      owner as a tester, and no verification is asked from Google for
-      now. A sign-in then ends after 7 days
-      (`docs/operations/provider-auth-operations.md`). The scope is
-      restricted: Google requires app verification and a yearly
-      security assessment before more than 100 users can sign in. The
-      choice then is verification, or a narrower scope with what it
-      costs. The task stays open: it gates general availability of the
-      Drive provider.
+No open task.
 
 ## Platform layer
 
@@ -52,16 +41,6 @@ No open task.
         on the Linux CI job, as the macOS test does, and
         `docs/architecture/platform-abstractions.md` no longer says
         "with no interface speed".
-- [ ] P-73 `AppInstall` on Linux and on Windows
-      (`core/platform/src/app_install`), so `vapor uninstall` removes a
-      whole install there. Both answer `unsupported` today, because
-      Vapor has no package on either, and the command removes one
-      runtime directory that is not the default one. It is work of the
-      packages (C7-10, C6-11), and it opens with a question: those
-      systems remove a package with a tool of their own (`apt`, `dnf`,
-      Installed apps), which leaves the jobs, the sign-ins, and
-      `~/.vapor` of each account. Done when the native one keeps the
-      contract of the trait on each system that ships a package.
 
 ### Windows (deferred, optional)
 
@@ -342,6 +321,75 @@ runners. What remains before Linux ships a surface:
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
+
+## After the first release
+
+Tasks that will be done, and that do not hold the first release
+(`README.md`).
+
+- [ ] P-110 Remember between two looks at a removed cloud folder which of
+      its folders hold only hidden files. Each round of a removal opens
+      them all again today, so 10 000 of them are 10 000 requests in each
+      round (`docs/architecture/data-flow.md`, "The list of a removed
+      folder"). Nothing is lost and the removal ends. Done when a
+      removal with 10 000 such folders opens each one time, also when a
+      request fails between two rounds. 2026-12-24.
+- [ ] P-114 Ask for the state of a path less often. In a `pull-only`
+      mirror of many small files on Linux, the daemon asks 178 times for
+      each operation. The daemon of 2026-11-22 asked 35 times. These looks
+      are a part of the CPU that each operation costs more since then.
+      Many of them protect files: they ask whether a path is still the
+      one that the plan saw. A look right before an act stays where it
+      is. A look that asks about one path two times within one step can
+      be answered one time, when no more time passes between the look and
+      the act than today. Done when a table names each check with how
+      often it asks for each operation, the checks that ask twice ask
+      once, and the CPU for 1 000 operations is measured before and after
+      on macOS and on Linux. 2026-12-24.
+- [ ] P-115 Say in the status that a cloud folder stays in the cloud
+      because of its name. Two cloud folders can have names that are one
+      name on this device, such as `Photos` and `photos` on a Mac. The
+      files of one come down, and the other one stays in the cloud
+      (`docs/architecture/data-flow.md`). Only `vapor timeline` names it,
+      and a restart empties the timeline. Done when `vapor status`, its
+      `--json`, and the Diagnostics pane of the Mac app name each such
+      folder and the one that has its name, also after a restart, until
+      one of them gets another name. 2026-12-24.
+- [ ] P-116 A budget of CPU and memory for each load of the soak. The
+      one CPU budget, 5% of a core on average, was made for the `steady`
+      load with about one operation each second. The `bulk` load makes
+      about 20 each second, so its report says "over", and nobody can
+      tell whether the daemon got slower. CPU seconds for 1 000
+      operations compare such runs. The runners of GitHub have different
+      processors, and one daemon differed by 28% between two of them, so
+      a budget needs that room. Done when each cell of `soak.yml` has a
+      budget for the CPU of 1 000 operations and for the highest memory,
+      taken from three runs or more, and a run over one of them fails.
+      2026-12-24.
+- [ ] P-5 Decide the Google verification path again before other
+      people use Vapor. The owner decided on 2026-11-29 (D16 of
+      `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
+      full `drive` scope, the Google client stays in Testing with the
+      owner as a tester, and no verification is asked from Google for
+      now. A sign-in then ends after 7 days
+      (`docs/operations/provider-auth-operations.md`). The scope is
+      restricted: Google requires app verification and a yearly
+      security assessment before more than 100 users can sign in. The
+      choice then is verification, or a narrower scope with what it
+      costs. It gates general availability of the Drive provider. Done
+      when the owner chose one of the two, and people other than the
+      owner can sign in for longer than 7 days, or the scope is the
+      narrower one.
+- [ ] P-73 `AppInstall` on Linux and on Windows
+      (`core/platform/src/app_install`), so `vapor uninstall` removes a
+      whole install there. Both answer `unsupported` today, because
+      Vapor has no package on either, and the command removes one
+      runtime directory that is not the default one. It is work of the
+      packages (C7-10, C6-11), and it opens with a question: those
+      systems remove a package with a tool of their own (`apt`, `dnf`,
+      Installed apps), which leaves the jobs, the sign-ins, and
+      `~/.vapor` of each account. Done when the native one keeps the
+      contract of the trait on each system that ships a package.
 
 ## Backlog
 
@@ -939,8 +987,3 @@ is not counted as open work (`README.md`).
       when a test in which the disk leaves between the two keeps the
       note. Found by the review of the pull request that makes the look
       come again. From reading the code, 2026-12-24.
-- [ ] P-110 Remember between two looks at a removed cloud folder which of
-      its folders hold only hidden files. Each round of a removal opens
-      them all again today, so 10 000 of them are 10 000 requests in each
-      round (`docs/architecture/data-flow.md`, "The list of a removed
-      folder"). Nothing is lost and the removal ends. 2026-12-24.
