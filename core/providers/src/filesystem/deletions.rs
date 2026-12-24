@@ -350,8 +350,13 @@ impl FilesystemProvider {
     /// other installs and other profiles are never read. The error is of
     /// the last entry that could not go back, which waits there, or it
     /// says that the root is away: then nothing ran, and the sweep is
-    /// still due.
-    pub(super) fn sweep_comparing(&self, root: &Path) -> io::Result<()> {
+    /// still due. `comes_again` says of an error that this run sweeps the
+    /// folder again for it: then no line is written for each try.
+    pub(super) fn sweep_comparing(
+        &self,
+        root: &Path,
+        comes_again: impl Fn(&io::Error) -> bool,
+    ) -> io::Result<()> {
         if !self.holds_the_root_it_took(root) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -364,13 +369,15 @@ impl FilesystemProvider {
         let entries = match self.comparing.entries_of_earlier_runs(root) {
             Ok(entries) => entries,
             Err(error) => {
-                crate::logging::warning(
-                    "Could not read the comparing area of the cloud trash; what a stop left there waits for the next start of the profile",
-                    &[
-                        ("folder", self.comparing.folder(root).display().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
+                if !comes_again(&error) {
+                    crate::logging::warning(
+                        "Could not read the comparing area of the cloud trash; what a stop left there waits for the next start of the profile",
+                        &[
+                            ("folder", self.comparing.folder(root).display().to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                }
                 return Err(error);
             }
         };
@@ -392,13 +399,15 @@ impl FilesystemProvider {
                 );
             }
             if let Err(error) = result {
-                crate::logging::warning(
-                    "Could not put back a cloud object that a stopped deletion left in the comparing area of the cloud trash; the next start of the profile tries again",
-                    &[
-                        ("entry", entry.display().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
+                if !comes_again(&error) {
+                    crate::logging::warning(
+                        "Could not put back a cloud object that a stopped deletion left in the comparing area of the cloud trash; the next start of the profile tries again",
+                        &[
+                            ("entry", entry.display().to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                }
                 swept = Err(error);
             }
         }
@@ -628,20 +637,35 @@ impl LeftFolder {
     /// entry of a provider that still lives in this process stays. A
     /// disk that leaves meanwhile reads as an empty area, so the answer
     /// counts only when the folder was there for the sweep and is there
-    /// after the listing.
+    /// after the listing. An error that is not permanent asks for one
+    /// more look in this run.
     pub fn put_back(&self) -> Result<bool, ProviderError> {
         let Self { provider, root } = self;
         let is_empty = provider
-            .sweep_comparing(root)
+            .sweep_comparing(root, |error| {
+                look_error(root, error).kind != vapor_shared::ProviderErrorKind::Permanent
+            })
             .and_then(|()| provider.comparing.holds_no_entry(root));
-        let went_away = matches!(&is_empty, Err(error) if error.kind() == io::ErrorKind::NotFound);
-        if went_away || !provider.holds_the_root_it_took(root) {
-            return Err(ProviderError::cloud_root_unavailable(format!(
-                "the cloud folder at {} went away",
-                root.display()
-            )));
+        if !provider.holds_the_root_it_took(root) {
+            return Err(went_away(root));
         }
-        is_empty.map_err(|error| step_error(root, error.to_string(), &error))
+        is_empty.map_err(|error| look_error(root, &error))
+    }
+}
+
+fn went_away(root: &Path) -> ProviderError {
+    ProviderError::cloud_root_unavailable(format!(
+        "the cloud folder at {} went away",
+        root.display()
+    ))
+}
+
+/// What a failed step of a look into the left folder at `root` means.
+/// "Not found" is a folder that was away for a moment, and can be back.
+fn look_error(root: &Path, error: &io::Error) -> ProviderError {
+    match error.kind() {
+        io::ErrorKind::NotFound => went_away(root),
+        _ => step_error(root, error.to_string(), error),
     }
 }
 
@@ -715,9 +739,7 @@ fn step_error(root: &Path, message: String, error: &io::Error) -> ProviderError 
     }
     match error.kind() {
         io::ErrorKind::StorageFull => ProviderError::storage_full(message),
-        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-            ProviderError::transient(message)
-        }
+        _ if super::ends_by_itself(error) => ProviderError::transient(message),
         _ => ProviderError::permanent(message),
     }
 }
@@ -1344,6 +1366,8 @@ mod tests {
             io::ErrorKind::Interrupted,
             io::ErrorKind::TimedOut,
             io::ErrorKind::WouldBlock,
+            io::ErrorKind::ResourceBusy,
+            io::ErrorKind::StaleNetworkFileHandle,
         ] {
             assert_eq!(
                 kind_of(root, kind),
@@ -1754,7 +1778,8 @@ mod tests {
         let aside = cloud.root.join(".vapor").join("aside");
         fs::rename(&folder, &aside).expect("aside");
         fs::write(&folder, b"no folder").expect("a file in its place");
-        look(&cloud.identity).expect_err("the entry stays there");
+        let error = look(&cloud.identity).expect_err("the entry stays there");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Permanent);
         fs::remove_file(&folder).expect("the file");
         fs::rename(&aside, &folder).expect("back");
 
@@ -1787,11 +1812,16 @@ mod tests {
         // disk can be back before the answer is checked.
         let error = took_it
             .provider
-            .sweep_comparing(&took_it.root)
+            .sweep_comparing(&took_it.root, |_| false)
             .expect_err("nothing was swept");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         fs::remove_dir(&cloud.root).expect("the other disk leaves");
         fs::rename(&away, &cloud.root).expect("back");
+        assert_eq!(
+            look_error(&cloud.root, &error).kind,
+            vapor_shared::ProviderErrorKind::CloudRootUnavailable,
+            "the disk is back, and the look has to come again"
+        );
 
         assert!(took_it.put_back().expect("a look"));
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");

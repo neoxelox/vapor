@@ -3924,7 +3924,7 @@ impl StagedExecutor {
                         "{} ",
                         shown_in_root(env, &plan.local_path)
                     ));
-                    let message = no_room.describe(shown.trim_end());
+                    let message = no_room.describe(shown.strip_suffix(' ').unwrap_or(&shown));
                     wait_for_device_room(
                         state_db,
                         &intent,

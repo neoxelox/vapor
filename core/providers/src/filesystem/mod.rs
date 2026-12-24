@@ -2468,8 +2468,9 @@ impl Provider for FilesystemProvider {
         self.feed
             .watch_root(&root, self.feed_mode == FeedMode::Native)?;
         self.settle_deletion_checks(&root);
-        // It logs what stays there, and the poll goes on.
-        let _ = self.sweep_comparing(&root);
+        // It logs what stays there until the next start, and the poll goes
+        // on. For a root that is away it is still due at the next poll.
+        let _ = self.sweep_comparing(&root, |_| false);
         let edge = self.volume_edge(&root);
         self.feed
             .poll_within(&root, &self.tags, &edge, cursor, max_changes)
@@ -2970,20 +2971,30 @@ fn marker_identity(folder: &Path) -> Result<Option<String>, ProviderError> {
 /// someone acts on it.
 pub(crate) fn root_failure(error: &io::Error, message: String) -> ProviderError {
     let failure = ProviderError::transient(message);
-    match error.kind() {
-        io::ErrorKind::TimedOut
-        | io::ErrorKind::Interrupted
-        | io::ErrorKind::WouldBlock
-        | io::ErrorKind::ResourceBusy
-        | io::ErrorKind::StaleNetworkFileHandle
-        | io::ErrorKind::NetworkDown
-        | io::ErrorKind::NetworkUnreachable
-        | io::ErrorKind::HostUnreachable
-        | io::ErrorKind::ConnectionReset
-        | io::ErrorKind::ConnectionAborted
-        | io::ErrorKind::NotConnected => failure,
-        _ => failure.lasting(),
+    if ends_by_itself(error) {
+        failure
+    } else {
+        failure.lasting()
     }
+}
+
+/// Whether `error` is one of a disk or a share that is busy or does not
+/// answer for now.
+fn ends_by_itself(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ResourceBusy
+            | io::ErrorKind::StaleNetworkFileHandle
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
 }
 
 /// `path` with each link on the way replaced by what it leads to, also

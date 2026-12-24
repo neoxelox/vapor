@@ -915,3 +915,14 @@ is not counted as open work (`README.md`).
       group of its own, and a terminal stops a program in the background
       that reads from it. Its 30 seconds are also longer than the shorter
       look. This is from reading the code, not from a test, 2026-12-24.
+- [ ] P-108 Prove that a cloud folder on a disk was there during a whole
+      look for what a stopped deletion took out. The look checks the
+      marker of the folder before it sweeps and after it lists what is
+      left. A disk that leaves and is back between the two, within a few
+      system calls, reads as a folder with nothing in it: the note of
+      the folder ends, and nobody looks there again. The file stays in
+      `.vapor/cloud-trash/comparing` of that folder. The idea: an open
+      handle of the folder from the first check to the last one. Done
+      when a test in which the disk leaves between the two keeps the
+      note. Found by the review of the pull request that makes the look
+      come again. From reading the code, 2026-12-24.
