@@ -4707,9 +4707,393 @@ fn tick_until_only_these_have_work(device: &mut Device, waker: &TickWaker, names
     });
 }
 
+/// This device has `Maße`, and the cloud has `Masse`, a folder that it can
+/// hold in no other place. Neither ever synced. No file goes from one to the
+/// other, and the timeline names the clash one time, however often a scan
+/// meets it. When the folder here gets another name, the other one comes
+/// down, also when the folder here is empty and nothing of it syncs.
+#[test]
+fn a_cloud_folder_that_this_device_cannot_hold_is_named_one_time() {
+    for here in [&["here.txt"][..], &[]] {
+        let mut device = Device::new(SyncMode::TwoWay);
+        let (sizes, crowd) = (device.local("Maße"), device.cloud.root.join("Masse"));
+        for (folder, files) in [(&sizes, here), (&crowd, &["there.txt"][..])] {
+            std::fs::create_dir(folder).expect("folder");
+            for file in files {
+                std::fs::write(folder.join(file), file).expect("file");
+            }
+        }
+        let is_one_name = device.local("Masse").exists();
+        device.start();
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        device.running().runtime.attach_timeline(timeline.clone());
+        device.converge();
+        device.scan();
+        device.scan();
+
+        let clashes = timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|event| event.kind == constants::timeline::KIND_COLLISION)
+            .count();
+        let under = |folder: &str| -> Vec<String> {
+            here.iter().map(|file| format!("{folder}/{file}")).collect()
+        };
+        let there = || vec!["Masse/there.txt".to_string()];
+        if is_one_name {
+            assert_eq!(files_under(&device.watch_root), under("Maße"), "{here:?}");
+            assert_eq!(files_under(&device.cloud.root), there(), "{here:?}");
+            assert_eq!(clashes, 1, "{here:?}");
+        } else {
+            let both = [there(), under("Maße")].concat();
+            assert_eq!(files_under(&device.watch_root), both, "{here:?}");
+            assert_eq!(files_under(&device.cloud.root), both, "{here:?}");
+            assert_eq!(clashes, 0, "{here:?}");
+        }
+
+        std::fs::rename(&sizes, device.local("sizes")).expect("another name");
+        device.converge();
+
+        let both = [there(), under("sizes")].concat();
+        assert_eq!(files_under(&device.watch_root), both, "{here:?}");
+        assert_eq!(files_under(&device.cloud.root), both, "{here:?}");
+        assert!(device.trash_is_empty(), "{here:?}");
+    }
+}
+
+/// The cloud holds `Strasse`, which is here, and the folder `Straße`, which
+/// this device has no place for. When the user renames or removes the one
+/// here, a file or a folder, the other one is walked after the cloud has that
+/// change. A walk before it would find both names in the cloud again, and
+/// nothing would ask a second time.
+#[test]
+fn a_clash_of_two_folders_ends_when_the_cloud_has_the_change_of_one() {
+    // The change of the user can come right after the walk that found the
+    // clash, before the daemon looks at the disk again.
+    for (synced, renamed, at_once) in [
+        ("Strasse/one.txt", Some("Weg/one.txt"), false),
+        ("Strasse/one.txt", Some("Weg/one.txt"), true),
+        ("Strasse/one.txt", None, false),
+        ("Strasse/one.txt", None, true),
+        ("Strasse", Some("Weg"), false),
+        ("Strasse", None, false),
+    ] {
+        let case = format!("{synced} to {renamed:?}, at once: {at_once}");
+        let mut device = Device::synced(SyncMode::TwoWay, &[(synced, b"of the one")]);
+        let (wanted, existing) = (device.local("Straße"), device.local("Strasse"));
+        if !wanted.exists() {
+            // Two spellings are two names on this volume.
+            return;
+        }
+        device.start();
+        device.converge();
+        // The cloud folder of this test cannot hold both names at one time.
+        // So the clash is told here as a walk finds it, and the second folder
+        // comes into the cloud, with no word of the feed, when the first name
+        // left it.
+        let runtime = &mut device.running().runtime;
+        runtime
+            .note_folder_clash((wanted.clone(), existing.clone()))
+            .expect("the clash");
+        if !at_once {
+            device.tick(100);
+        }
+        match (renamed, existing.is_dir()) {
+            (Some(_), _) => std::fs::rename(&existing, device.local("Weg")).expect("rename"),
+            (None, true) => std::fs::remove_dir_all(&existing).expect("removal"),
+            (None, false) => std::fs::remove_file(&existing).expect("removal"),
+        }
+        // A download of the other folder, due long after this test. While the
+        // clash lasts, no file of that folder can land.
+        device
+            .running()
+            .runtime
+            .state_db_mut()
+            .enqueue_intent(
+                &wanted.join("two.txt"),
+                PendingIntentKind::Download,
+                timestamp_ms(u64::from(u32::MAX) * 1_000),
+            )
+            .expect("a download of the feed");
+        device.tick(100);
+        let downloads = device
+            .runtime()
+            .state_db()
+            .queued_paths_of_kind(PendingIntentKind::Download)
+            .expect("queue");
+        assert_eq!(downloads, Vec::<PathBuf>::new(), "{case}");
+        let left = (0..600).any(|_| {
+            device.tick(100);
+            let left = !device.cloud.root.join("Strasse").exists();
+            assert!(
+                left || !device.runtime().folder_clashes.is_empty(),
+                "{case}: the clash ends before the cloud has the change"
+            );
+            left
+        });
+        assert!(left, "{case}: the cloud gets the change");
+        std::fs::create_dir(device.cloud.root.join("Straße")).expect("folder");
+        std::fs::write(device.cloud.root.join("Straße/two.txt"), b"of the other").expect("file");
+        device.converge();
+
+        let both: Vec<_> = ["Straße/two.txt"].into_iter().chain(renamed).collect();
+        assert_eq!(files_under(&device.watch_root), both, "{case}");
+        assert_eq!(files_under(&device.cloud.root), both, "{case}");
+        assert!(device.runtime().folder_clashes.is_empty(), "{case}");
+    }
+}
+
+/// The user removes the folder that is here, and the cloud keeps it for good:
+/// it holds a file that a rule hides, one that synced before the rule or one
+/// that never did. The clash ends all the same, when the removal is over.
+#[test]
+fn a_clash_ends_when_the_cloud_keeps_the_removed_folder_for_a_hidden_file() {
+    for synced_before in [false, true] {
+        let mut files: Vec<(&str, &[u8])> = vec![("Strasse/one.txt", b"of the one")];
+        if synced_before {
+            files.push(("Strasse/id.key", b"hidden later"));
+        }
+        let mut device = Device::synced(SyncMode::TwoWay, &files);
+        let (wanted, existing) = (device.local("Straße"), device.local("Strasse"));
+        if !wanted.exists() {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        device.start();
+        device.converge();
+        device
+            .runtime()
+            .path_filter
+            .as_ref()
+            .expect("filter")
+            .replace_options(EventPathFilterOptions {
+                post_user_rules: vec!["*.key".to_string()],
+                ..EventPathFilterOptions::default()
+            });
+        if !synced_before {
+            device.cloud.create("Strasse/id.key", b"hidden here");
+        }
+        device.converge();
+        device.scan();
+        device
+            .running()
+            .runtime
+            .note_folder_clash((wanted, existing.clone()))
+            .expect("the clash");
+
+        std::fs::remove_dir_all(&existing).expect("removal");
+        device.converge();
+
+        let case = format!("synced before: {synced_before}");
+        assert_eq!(
+            files_under(&device.cloud.root),
+            ["Strasse/id.key"],
+            "{case}"
+        );
+        assert!(!existing.exists(), "{case}: the folder does not come back");
+        assert!(device.runtime().folder_clashes.is_empty(), "{case}");
+    }
+}
+
+/// `Photos` is here, and the cloud also holds `photos`. The user gives the
+/// folder here a third spelling. The clash of the old name ends with one walk,
+/// the timeline names the new one, and then nothing is asked again.
+#[test]
+fn a_clash_goes_on_under_a_third_spelling_with_no_walk_after_walk() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("Photos/one.txt", b"of the one")]);
+    if !crate::name_collision::folds_case_at(&device.watch_root) {
+        // Three spellings are three folders on this volume.
+        return;
+    }
+    device.start();
+    device.converge();
+    let timeline = crate::timeline::TimelineBuffer::new(64);
+    device.running().runtime.attach_timeline(timeline.clone());
+    // The cloud folder of this test cannot hold both names. So each clash is
+    // told here as the walk finds it.
+    let (other, old, new) = (
+        device.local("photos"),
+        device.local("Photos"),
+        device.local("PHOTOS"),
+    );
+    device
+        .running()
+        .runtime
+        .note_folder_clash((other.clone(), old.clone()))
+        .expect("the clash");
+    device.tick(1_000);
+    let before = device.cloud.traffic();
+    device.cloud.take_listings();
+
+    std::fs::rename(&old, &new).expect("a third spelling");
+    for _ in 0..12 {
+        device.tick(10_000);
+    }
+    assert!(device.runtime().folder_clashes.is_empty());
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "PHOTOS"))
+    );
+    let listed = device.cloud.take_listings();
+    assert_eq!(listed.get(""), Some(&1), "one walk above: {listed:?}");
+
+    device
+        .running()
+        .runtime
+        .note_folder_clash((other, new))
+        .expect("the clash with the new name");
+    for _ in 0..60 {
+        device.tick(10_000);
+    }
+    assert_eq!(device.cloud.take_listings(), BTreeMap::new());
+    assert_eq!(files_under(&device.watch_root), ["PHOTOS/one.txt"]);
+    assert_eq!(files_under(&device.cloud.root), ["PHOTOS/one.txt"]);
+    let told: Vec<_> = timeline
+        .snapshot(None)
+        .into_iter()
+        .filter(|event| event.kind == constants::timeline::KIND_COLLISION)
+        .map(|event| event.message)
+        .collect();
+    assert_eq!(told.len(), 2, "one line for each name: {told:?}");
+    assert!(told[0].contains("Photos"), "{told:?}");
+    assert!(told[1].contains("PHOTOS"), "{told:?}");
+}
+
+/// The index has a row of a folder that is gone here, and nothing is on its
+/// way to remove it: the cloud refused to remove the file, or it never said
+/// what became of an object that the row knows by its id. Another cloud folder
+/// of the same name waits for the removal, and the timeline says so. The wait
+/// has an end.
+#[test]
+fn a_cloud_folder_waits_no_longer_than_the_longest_wait_for_a_row_that_stays() {
+    for refused in [true, false] {
+        let mut device = Device::synced(SyncMode::TwoWay, &[("notes.txt", b"the notes")]);
+        let (wanted, existing) = (device.local("Straße"), device.local("Strasse"));
+        device.start();
+        device.converge();
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        let (file, now) = (existing.join("old.txt"), timestamp_ms(device.now_ms));
+        let runtime = &mut device.running().runtime;
+        runtime.attach_timeline(timeline.clone());
+        let state_db = runtime.state_db_mut();
+        state_db
+            .set_sync_index(&file, "hash", 4, None, None, "op", timestamp_ms(0))
+            .expect("a row that nothing removes");
+        if refused {
+            state_db
+                .enqueue_intent(&file, PendingIntentKind::Delete, now)
+                .expect("the removal");
+            let removal = state_db
+                .lease_next_ready(now)
+                .expect("lease")
+                .expect("the removal");
+            state_db
+                .finalize_leased_failure(
+                    removal.id,
+                    crate::retry::RetryFailureKind::Permanent,
+                    "the cloud refused the deletion",
+                    now,
+                )
+                .expect("the refusal");
+        } else {
+            state_db
+                .set_sync_index_remote_id(&file, "id-of-old")
+                .expect("the id");
+        }
+        std::fs::create_dir(device.cloud.root.join("Straße")).expect("folder");
+        std::fs::write(device.cloud.root.join("Straße/two.txt"), b"of the other").expect("file");
+        device
+            .running()
+            .runtime
+            .note_folder_clash((wanted, existing))
+            .expect("the clash");
+
+        let case = format!("refused: {refused}");
+        for _ in 0..29 {
+            device.tick(10_000);
+        }
+        assert_eq!(files_under(&device.watch_root), ["notes.txt"], "{case}");
+        let told: Vec<_> = timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|event| event.kind == constants::timeline::KIND_COLLISION)
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(told.len(), 1, "{case}: {told:?}");
+        assert!(told[0].contains("Straße"), "{case}: {told:?}");
+        assert!(
+            told[0].contains("comes down when the removal of"),
+            "{case}: {told:?}"
+        );
+
+        device.tick(10_000);
+        device.tick(10_000);
+        device.converge();
+        assert_eq!(
+            files_under(&device.watch_root),
+            ["Straße/two.txt", "notes.txt"],
+            "{case}"
+        );
+    }
+}
+
+/// The cloud gave a folder another spelling, and a walk is queued for the new
+/// name, or for a folder in it, with nothing in memory that says so, as after
+/// a restart. The disk finds the folder of the old name at that path. The
+/// walk starts above it: the folder gets its name, and the change in it comes
+/// down.
+#[test]
+fn a_walk_in_a_folder_of_another_spelling_starts_above_it() {
+    for (old, new) in RESPELLED {
+        for below in ["", "sub"] {
+            let case = format!("{old} to {new}, {below:?}");
+            let names = ["a.txt", "sub/b.txt"];
+            let synced = names.map(|name| format!("{old}/{name}"));
+            let mut device = Device::synced(
+                SyncMode::TwoWay,
+                &[(&synced[0], b"first"), (&synced[1], b"second")],
+            );
+            if !device.local(new).exists() {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            device.start();
+            device.converge();
+            device.cloud.rename_with_no_feed_entry(old, new);
+            std::fs::write(device.cloud.root.join(new).join("a.txt"), b"a later text")
+                .expect("cloud edit");
+            let (walk, now) = (device.local(new).join(below), timestamp_ms(device.now_ms));
+            device
+                .running()
+                .runtime
+                .state_db_mut()
+                .enqueue_intent(&walk, PendingIntentKind::ReconcileSubtree, now)
+                .expect("the walk");
+            device.converge();
+
+            let files = names.map(|name| format!("{new}/{name}"));
+            assert_eq!(files_under(&device.watch_root), files, "{case}");
+            assert_eq!(files_under(&device.cloud.root), files, "{case}");
+            assert_eq!(
+                std::fs::read(device.local(new).join("a.txt")).expect("the file"),
+                b"a later text",
+                "{case}"
+            );
+            assert!(device.trash_is_empty(), "{case}");
+        }
+    }
+}
+
+/// The old and the new name of a folder that got another spelling in the
+/// cloud. A step to lower case joins the first two, and only the volume the
+/// second two.
+const RESPELLED: [(&str, &str); 2] = [("docs", "Docs"), ("Strasse", "Straße")];
+
 #[test]
 fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename() {
-    work_under_a_folder_whose_capitals_wait(false);
+    for names in RESPELLED {
+        work_under_a_folder_whose_capitals_wait(names, false);
+    }
 }
 
 /// A state that a device can pass through: the looks at the files next
@@ -4717,21 +5101,23 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
 /// wait with the work of the user, and send nothing after the rename.
 #[test]
 fn looks_that_are_queued_when_the_capitals_wait_wait_with_the_work_of_the_user() {
-    work_under_a_folder_whose_capitals_wait(true);
+    for names in RESPELLED {
+        work_under_a_folder_whose_capitals_wait(names, true);
+    }
 }
 
 /// Work under a folder whose capitals wait goes to the folder after its
 /// rename. With `looks_queued`, a look at `a.txt` and at `c.txt` is
 /// queued when the wait starts, as on a slow device.
-fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
+fn work_under_a_folder_whose_capitals_wait((old, new): (&str, &str), looks_queued: bool) {
     let mut device = Device::synced(
         SyncMode::TwoWay,
         &[
-            ("docs/a.txt", b"the notes"),
-            ("docs/c.txt", b"a page to remove"),
+            (&format!("{old}/a.txt"), b"the notes"),
+            (&format!("{old}/c.txt"), b"a page to remove"),
         ],
     );
-    if !crate::name_collision::folds_case_at(&device.watch_root) {
+    if !device.local(new).exists() {
         // Two spellings are two folders on this volume.
         return;
     }
@@ -4750,13 +5136,13 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
     // answer. The looks at the files next to it end first: one that is
     // still queued when the rename comes waits for it too, and would be
     // held next to the work of the user below.
-    std::fs::write(device.local("docs/big.bin"), b"a large file").expect("new file");
+    std::fs::write(device.local(&format!("{old}/big.bin")), b"a large file").expect("new file");
     tick_until_it_holds_what_is_left(&mut device, &waker, &landed, passes);
     let before = device.cloud.traffic();
 
     // Another device gives the folder other capitals, and a scan finds
     // them. The rename here waits for the upload.
-    device.cloud.rename_with_no_feed_entry("docs", "Docs");
+    device.cloud.rename_with_no_feed_entry(old, new);
     let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
     device
         .running()
@@ -4767,12 +5153,12 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
             crate::safeguards::IntentSource::Fresh,
         )
         .expect("queue a scan");
-    let docs = device.local("docs");
+    let docs = device.local(old);
     let waits = |device: &Device| {
-        device
-            .runtime()
-            .spelling_waits
-            .hold(&device.local("docs/a.txt"), timestamp_ms(device.now_ms))
+        device.runtime().spelling_waits.hold(
+            &device.local(&format!("{old}/a.txt")),
+            timestamp_ms(device.now_ms),
+        )
     };
     tick_with_workers_until(&mut device, &waker, |device| waits(device).is_some());
     let held = |device: &Device| -> Vec<(PathBuf, PendingIntentKind)> {
@@ -4795,8 +5181,8 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
         held
     };
     let looks = vec![
-        (Path::new("docs").join("a.txt"), PendingIntentKind::Upload),
-        (Path::new("docs").join("c.txt"), PendingIntentKind::Upload),
+        (Path::new(old).join("a.txt"), PendingIntentKind::Upload),
+        (Path::new(old).join("c.txt"), PendingIntentKind::Upload),
     ];
     if looks_queued {
         let now = timestamp_ms(device.now_ms);
@@ -4820,9 +5206,9 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
     std::fs::write(docs.join("b.txt"), b"a new page").expect("new page");
     std::fs::remove_file(docs.join("c.txt")).expect("remove");
     let mut expected = vec![
-        (Path::new("docs").join("a.txt"), PendingIntentKind::Rename),
-        (Path::new("docs").join("b.txt"), PendingIntentKind::Rename),
-        (Path::new("docs").join("c.txt"), PendingIntentKind::Delete),
+        (Path::new(old).join("a.txt"), PendingIntentKind::Rename),
+        (Path::new(old).join("b.txt"), PendingIntentKind::Rename),
+        (Path::new(old).join("c.txt"), PendingIntentKind::Delete),
     ];
     if looks_queued {
         expected.extend(looks);
@@ -4845,15 +5231,17 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
         (0, 0, 0, Vec::new()),
         "the held work asks the cloud nothing"
     );
-    assert_eq!(names_in(&device.watch_root), vec!["docs"]);
+    assert_eq!(names_in(&device.watch_root), vec![old]);
 
     // The upload gets its answer. The walk that waited renames the
     // folder at its time: the held work does not make it wait again.
     landed.release();
-    tick_with_workers_until(&mut device, &waker, |device| device.has_row("docs/big.bin"));
+    tick_with_workers_until(&mut device, &waker, |device| {
+        device.has_row(&format!("{old}/big.bin"))
+    });
     // The feed reports the same capitals on a page that is newer than
     // the listing of that walk.
-    let (renamed, now) = (device.local("Docs"), timestamp_ms(device.now_ms));
+    let (renamed, now) = (device.local(new), timestamp_ms(device.now_ms));
     device
         .running()
         .runtime
@@ -4871,7 +5259,7 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
             now_due.is_none() || now_due == Some(due),
             "the walk waited again"
         );
-        names_in(&device.watch_root) == vec!["Docs"]
+        names_in(&device.watch_root) == vec![new]
     });
     assert_eq!(waits(&device), None, "the rename ends the wait");
 
@@ -4885,11 +5273,15 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
         quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
         quiet_ticks >= 3
     });
-    let files = vec!["Docs/a.txt", "Docs/b.txt", "Docs/big.bin"];
+    let files = vec![
+        format!("{new}/a.txt"),
+        format!("{new}/b.txt"),
+        format!("{new}/big.bin"),
+    ];
     assert_eq!(files_under(&device.cloud.root), files);
     assert_eq!(files_under(&device.watch_root), files);
     assert_eq!(
-        std::fs::read(device.cloud.root.join("Docs/b.txt")).expect("the new page"),
+        std::fs::read(device.cloud.root.join(format!("{new}/b.txt"))).expect("the new page"),
         b"a new page"
     );
     assert_eq!(traffic_since(&device, &before), (1, 0, 1, Vec::new()));
@@ -4897,13 +5289,19 @@ fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
     for file in &files {
         assert!(device.has_row(file), "{file}");
     }
-    assert!(!device.has_row("Docs/c.txt"));
+    assert!(!device.has_row(&format!("{new}/c.txt")));
 }
 
 #[test]
 fn work_under_a_folder_whose_capitals_the_feed_leaves_to_a_walk_waits_from_the_report() {
-    let mut device = Device::synced(SyncMode::TwoWay, &[("docs/a.txt", b"the notes")]);
-    if !crate::name_collision::folds_case_at(&device.watch_root) {
+    for names in RESPELLED {
+        work_under_a_folder_that_the_feed_leaves_to_a_walk(names);
+    }
+}
+
+fn work_under_a_folder_that_the_feed_leaves_to_a_walk((old, new): (&str, &str)) {
+    let mut device = Device::synced(SyncMode::TwoWay, &[(&format!("{old}/a.txt"), b"the notes")]);
+    if !device.local(new).exists() {
         // Two spellings are two folders on this volume.
         return;
     }
@@ -4920,7 +5318,7 @@ fn work_under_a_folder_whose_capitals_the_feed_leaves_to_a_walk_waits_from_the_r
 
     // A new file under the folder lands in the cloud and waits for its
     // answer. The looks at the files next to it end first.
-    std::fs::write(device.local("docs/big.bin"), b"a large file").expect("new file");
+    std::fs::write(device.local(&format!("{old}/big.bin")), b"a large file").expect("new file");
     tick_until_it_holds_what_is_left(&mut device, &waker, &landed, passes);
     let before = device.cloud.traffic();
 
@@ -4928,12 +5326,12 @@ fn work_under_a_folder_whose_capitals_the_feed_leaves_to_a_walk_waits_from_the_r
     // so. Work runs under the folder, so the feed leaves the rename to
     // the walk of the root.
     device.cloud.take_listings();
-    device.cloud.rename("docs", "Docs");
+    device.cloud.rename(old, new);
     let waits = |device: &Device| {
-        device
-            .runtime()
-            .spelling_waits
-            .hold(&device.local("docs/a.txt"), timestamp_ms(device.now_ms))
+        device.runtime().spelling_waits.hold(
+            &device.local(&format!("{old}/a.txt")),
+            timestamp_ms(device.now_ms),
+        )
     };
     tick_with_workers_until(&mut device, &waker, |device| waits(device).is_some());
     // The work waits from the report of the feed: the walk has not read
@@ -4942,7 +5340,7 @@ fn work_under_a_folder_whose_capitals_the_feed_leaves_to_a_walk_waits_from_the_r
 
     // A save under the spelling of this device goes to the folder under
     // its new name, after the upload got its answer.
-    std::fs::write(device.local("docs/a.txt"), b"new notes").expect("save");
+    std::fs::write(device.local(&format!("{old}/a.txt")), b"new notes").expect("save");
     landed.release();
     let mut quiet_ticks = 0;
     tick_with_workers_until(&mut device, &waker, |device| {
@@ -4951,12 +5349,12 @@ fn work_under_a_folder_whose_capitals_the_feed_leaves_to_a_walk_waits_from_the_r
         quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
         quiet_ticks >= 3
     });
-    let files = vec!["Docs/a.txt", "Docs/big.bin"];
+    let files = vec![format!("{new}/a.txt"), format!("{new}/big.bin")];
     assert_eq!(files_under(&device.cloud.root), files);
     assert_eq!(files_under(&device.watch_root), files);
-    assert_eq!(names_in(&device.watch_root), vec!["Docs"]);
+    assert_eq!(names_in(&device.watch_root), vec![new]);
     assert_eq!(
-        std::fs::read(device.cloud.root.join("Docs/a.txt")).expect("the save"),
+        std::fs::read(device.cloud.root.join(format!("{new}/a.txt"))).expect("the save"),
         b"new notes"
     );
     assert_eq!(traffic_since(&device, &before), (1, 0, 0, Vec::new()));

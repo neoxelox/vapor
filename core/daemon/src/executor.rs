@@ -3797,7 +3797,11 @@ impl StagedExecutor {
                         put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
                         return Ok(None);
                     }
-                    if is_hidden_here(env, &plan.local_path) {
+                    let spelling = crate::name_collision::local_spelling(&plan.local_path);
+                    let stored = env.local_root.and_then(|root| {
+                        spelled_as_on_the_disk(root, &plan.local_path, || &spelling)
+                    });
+                    if is_hidden_here(env, &plan.local_path, stored.as_deref()) {
                         discard_staged_payload(env.local_root, &plan);
                         crate::logging::info(
                             "An ignore rule hides a file since its download began; nothing changed here",
@@ -3809,11 +3813,21 @@ impl StagedExecutor {
                     // Last line of defence for name collisions: between
                     // planning and apply another download may have
                     // landed a differently-cased sibling this filesystem
-                    // cannot hold next to the target. Applying would
+                    // cannot hold next to the target, or a folder of
+                    // another spelling on the way to it. Applying would
                     // rewrite that sibling's file and, through its next
                     // upload, the cloud object it came from.
+                    if let Some(folder) = stored.as_deref().and_then(|stored| {
+                        first_folder_of_another_spelling(&plan.local_path, stored)
+                    }) {
+                        discard_staged_payload(env.local_root, &plan);
+                        let settled = compare_the_folder_with_two_spellings(state_db, folder, now);
+                        return self.apply_plan_outcome(
+                            app, state_db, env, intent, settled, now, now_inst, report,
+                        );
+                    }
                     if let Some(existing) =
-                        crate::name_collision::colliding_local_path(&plan.local_path)
+                        stored.filter(|stored| stored.file_name() != plan.local_path.file_name())
                     {
                         discard_staged_payload(env.local_root, &plan);
                         // The walk over the folder has both listings and
@@ -5244,7 +5258,8 @@ impl StagedExecutor {
         // The plan can be old: a download waits here while other work
         // holds each slot. The staging file goes next to the file, so a
         // link on the way since then would take it out of the root.
-        if let Some(settled) = a_link_in_the_way_of_a_download(state_db, env, &plan.local_path, now)
+        if let Some(settled) =
+            what_is_in_the_way_of_a_download(state_db, env, &plan.local_path, now)
         {
             app.release_work(permit);
             return self
@@ -5599,6 +5614,19 @@ impl StagedExecutor {
             return Ok(());
         };
         let gone = intent.path.as_path();
+        // A volume can find the folder under its old name still. A step to
+        // lower case that joins the two names makes a respelling, which is
+        // carried further below. `Strasse` and `Straße` are paired here.
+        let is_here = || match crate::name_collision::colliding_local_path(gone) {
+            Some(new) => {
+                let folded = |path: &Path| {
+                    let name = path.file_name().unwrap_or_default();
+                    crate::name_collision::fold(&name.to_string_lossy())
+                };
+                folded(&new) == folded(gone)
+            }
+            None => fs::symlink_metadata(gone).is_ok(),
+        };
         // A deletion that the user answered a decision with is a
         // deletion, whatever is next to the path.
         if intent.kind != PendingIntentKind::Delete
@@ -5609,7 +5637,7 @@ impl StagedExecutor {
             || gone == local_root
             || !gone.starts_with(local_root)
             || self.folder_pairs.found_no_new_name_next_to(gone)
-            || fs::symlink_metadata(gone).is_ok()
+            || is_here()
             || state_db.sync_index(gone)?.is_some()
             || !state_db.sync_index_has_unhidden_rows_under(gone)?
         {
@@ -6244,7 +6272,7 @@ fn respelling_of(state_db: &DurableStateDb, path: &Path) -> Option<Respelling> {
 /// not make. On a volume that keeps the spellings apart they are two
 /// files, which go one after the other.
 fn path_in_work_key(path: &Path) -> String {
-    crate::name_collision::fold(&path.to_string_lossy())
+    crate::name_collision::widest_fold(&path.to_string_lossy())
 }
 
 /// Whether `path` is `name`, lies under it, or is a folder above it.
@@ -6438,14 +6466,19 @@ fn what_the_index_holds_for(
 
 /// Whether the folder of a move that only this device made is still
 /// what the pairing saw: nothing is on this device under the old name,
-/// and the folder under the new name is new to the index and holds
-/// what the index rows of the old name describe. Asked one time, when
-/// the move is about to be sent.
+/// or the volume finds the folder itself under it (`Strasse` and
+/// `Straße`), and the folder under the new name is new to the index and
+/// holds what the index rows of the old name describe. Asked one time,
+/// when the move is about to be sent.
 fn folder_is_still_the_renamed_one(
     state_db: &DurableStateDb,
     respelling: &Respelling,
 ) -> Result<bool, StateDbError> {
-    Ok(fs::symlink_metadata(&respelling.old).is_err()
+    let left_the_old_name = match crate::name_collision::colliding_local_path(&respelling.old) {
+        Some(stored) => stored == respelling.new,
+        None => fs::symlink_metadata(&respelling.old).is_err(),
+    };
+    Ok(left_the_old_name
         && crate::remote_move::holds_what_the_index_describes(
             state_db,
             &respelling.new,
@@ -6499,11 +6532,21 @@ fn respelling_to_carry(
     if state_db.sync_index(&stored).ok()?.is_some() {
         return None;
     }
-    if let Some(folder) = respelled_folder_above(env, state_db, local_root, &stored) {
-        return Some(folder);
-    }
-    let respelling = respelling_of(state_db, &stored)?;
-    respelling_to_make(env, state_db, local_root, respelling)
+    // The cloud can hold two folders whose names are one name here. What it
+    // says of a file in the one that is not here is no rename on this device,
+    // also when the other one was here and is gone.
+    let is_a_change_of_the_cloud = matches!(
+        intent.kind,
+        PendingIntentKind::Download | PendingIntentKind::ApplyRemoteDelete
+    );
+    respelled_folder_above(env, state_db, local_root, &stored)
+        .or_else(|| {
+            let respelling = respelling_of(state_db, &stored)?;
+            respelling_to_make(env, state_db, local_root, respelling)
+        })
+        .filter(|(respelling, ..)| {
+            !is_a_change_of_the_cloud || crate::name_collision::exactly_present(&respelling.new)
+        })
 }
 
 /// The change of capitals of a folder above `path` that the cloud does not
@@ -7078,13 +7121,7 @@ fn is_a_hidden_entry_that_stays(
     if let Some(is_here) = folders_here.get(folder) {
         return Ok(*is_here);
     }
-    // Each folder on the way is asked for itself: the answer for one tells
-    // two spellings of a folder above it by a key that can fold less than
-    // the volume does (`ΟΔΟΣ` and `οδος`).
-    let is_here = folder
-        .ancestors()
-        .take_while(|folder| *folder != root && folder.starts_with(root))
-        .all(|folder| is_a_folder_here(env.local_root, folder));
+    let is_here = folder == root || is_a_folder_here(env.local_root, folder);
     folders_here.insert(folder.to_path_buf(), is_here);
     Ok(is_here)
 }
@@ -7128,11 +7165,14 @@ fn stored_under_a_hidden_spelling<'s>(
 }
 
 /// Whether an ignore rule hides the file at `path` now, as the path is
-/// written or as this device spells it.
-fn is_hidden_here(env: &ExecutionEnv<'_>, path: &Path) -> bool {
-    env.path_filter
-        .is_some_and(|filter| filter.should_ignore_kind(path, false))
-        || is_spelled_hidden_here(env, path, &[false])
+/// written or as this device spells it (`stored`, from
+/// [`spelled_as_on_the_disk`]).
+fn is_hidden_here(env: &ExecutionEnv<'_>, path: &Path, stored: Option<&Path>) -> bool {
+    let (Some(filter), Some(root)) = (env.path_filter, env.local_root) else {
+        return false;
+    };
+    filter.should_ignore_kind(path, false)
+        || stored.is_some_and(|stored| hides_a_name_on_the_way(filter, root, stored, &[false]))
 }
 
 /// [`stored_under_a_hidden_spelling`] for a caller that did not read how
@@ -7171,9 +7211,18 @@ fn hidden_under_the_spelling_of_the_disk<'s>(
     if !filter.may_hide_another_spelling_of(path) || !crate::name_collision::folds_names_at(root) {
         return false;
     }
-    let Some(stored) = spelled_as_on_the_disk(root, path, spelling_of_path) else {
-        return false;
-    };
+    spelled_as_on_the_disk(root, path, spelling_of_path)
+        .is_some_and(|stored| hides_a_name_on_the_way(filter, root, &stored, kinds))
+}
+
+/// Whether the rules hide `stored`, a path in the spellings of the disk, or
+/// a folder on the way to it. See [`hidden_under_the_spelling_of_the_disk`].
+fn hides_a_name_on_the_way(
+    filter: &crate::fs_events::SharedEventPathFilter,
+    root: &Path,
+    stored: &Path,
+    kinds: &[bool],
+) -> bool {
     let Ok(names) = stored.strip_prefix(root) else {
         return false;
     };
@@ -7233,10 +7282,8 @@ pub(crate) fn spelled_as_on_the_disk<'s>(
                 false => stored.join(below),
             });
         }
-        // Any other answer is about the last name only: the entry is not
-        // here, it is behind a link, or a folder above it has a spelling that
-        // the key of the names does not join (`Strasse` and `Straße`). So
-        // each folder is asked for itself.
+        // An entry that is not here, or is behind a link, says nothing of
+        // the folders above it. So the next one is asked for itself.
         entry = entry.parent()?;
         if entry == root {
             return None;
@@ -9319,8 +9366,26 @@ fn a_link_took_the_name(
 }
 
 /// What becomes of a download to `path` when a link or a special file
-/// here has its name, or the name of a folder above it. `None` when
+/// here has its name, or the name of a folder above it, or when this
+/// device stores a folder above it under another spelling. `None` when
 /// nothing is in the way.
+fn what_is_in_the_way_of_a_download(
+    state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    path: &Path,
+    now: SystemTime,
+) -> Option<PlanOutcome> {
+    if let Some(settled) = a_link_in_the_way_of_a_download(state_db, env, path, now) {
+        return Some(settled);
+    }
+    let spelling = crate::name_collision::local_spelling(path);
+    let stored = spelled_as_on_the_disk(env.local_root?, path, || &spelling)?;
+    let folder = first_folder_of_another_spelling(path, &stored)?;
+    Some(compare_the_folder_with_two_spellings(state_db, folder, now))
+}
+
+/// The part of [`what_is_in_the_way_of_a_download`] about links and special
+/// files.
 fn a_link_in_the_way_of_a_download(
     state_db: &mut DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -9343,6 +9408,47 @@ fn a_link_in_the_way_of_a_download(
                 path.display()
             ),
         }),
+    }
+}
+
+/// The first folder on the way to `path` whose name differs in `stored`, the
+/// same path in the spellings of the disk. `None` when only the last name
+/// does.
+fn first_folder_of_another_spelling(path: &Path, stored: &Path) -> Option<PathBuf> {
+    let mut folder = PathBuf::new();
+    let mut names = path.components().zip(stored.components()).peekable();
+    while let Some((wanted, found)) = names.next() {
+        folder.push(wanted);
+        if wanted != found {
+            return names.peek().is_some().then_some(folder);
+        }
+    }
+    None
+}
+
+/// Ends a download into a folder that this device stores under another
+/// spelling. The volume takes the two names for one folder, and the cloud
+/// can hold two (`Photos` and `photos`, `Strasse` and `Straße`). The file
+/// would land among the files of the other folder, and go up from there. The
+/// walk of `folder`, the cloud's name for it, starts in the folder above and
+/// has both listings there: it finds a rename, or two folders that this
+/// volume cannot hold side by side.
+fn compare_the_folder_with_two_spellings(
+    state_db: &mut DurableStateDb,
+    folder: PathBuf,
+    now: SystemTime,
+) -> PlanOutcome {
+    match state_db.enqueue_intents_coalesced(
+        &[(folder, PendingIntentKind::ReconcileSubtree, now)],
+        crate::safeguards::IntentSource::Fresh,
+    ) {
+        Ok(_) => PlanOutcome::Noop(
+            "this device stores a folder above the file under another spelling; a comparison settles the two",
+        ),
+        Err(error) => PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot queue the comparison of a folder with two spellings: {error}"),
+        },
     }
 }
 
@@ -9590,7 +9696,8 @@ fn continue_plan_download(
         );
     }
     if remote_entry.is_some()
-        && let Some(settled) = a_link_in_the_way_of_a_download(state_db, env, &plan.local_path, now)
+        && let Some(settled) =
+            what_is_in_the_way_of_a_download(state_db, env, &plan.local_path, now)
     {
         return settled;
     }
@@ -10264,7 +10371,7 @@ fn apply_local_move(
     // would put the file into another folder. With a link above the old
     // path the file is one of another folder: it stays, and the
     // download brings the object.
-    if let Some(settled) = a_link_in_the_way_of_a_download(state_db, env, &plan.local_path, now) {
+    if let Some(settled) = what_is_in_the_way_of_a_download(state_db, env, &plan.local_path, now) {
         return settled;
     }
     if env
@@ -22845,31 +22952,34 @@ mod tests {
     /// the two would wait for each other.
     #[test]
     fn a_deletion_waits_for_no_upload_that_waits_for_it() {
-        let mut fixture = Fixture::new();
-        let file = fixture.local_root.join("docs/a.txt");
-        std::fs::create_dir(fixture.local_root.join("docs")).expect("folder");
-        std::fs::write(&file, b"payload").expect("file");
-        let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
-        let could_be = |fixture: &Fixture, deleted: &str| {
-            MoveHints::default().an_upload_could_be_a_move(
-                &fixture.state_db,
-                &fixture.local_root.join(deleted),
-                7,
-            )
-        };
-        assert!(could_be(&fixture, "Docs/a.txt"), "the upload had no try");
-        fixture
-            .state_db
-            .defer_leased(
-                upload.id,
-                timestamp_ms(0),
-                constants::engine::NAME_TAKEN_WAIT_REASON,
-            )
-            .expect("the name is taken");
-        assert!(!could_be(&fixture, "Docs/a.txt"));
-        assert!(!could_be(&fixture, "Docs/Sub/a.txt"));
-        assert!(could_be(&fixture, "other/a.txt"), "it can be a move still");
-        assert!(could_be(&fixture, "a.txt"));
+        for (new, old) in [("docs", "Docs"), ("Straße", "Strasse")] {
+            let mut fixture = Fixture::new();
+            let file = fixture.local_root.join(new).join("a.txt");
+            std::fs::create_dir(fixture.local_root.join(new)).expect("folder");
+            std::fs::write(&file, b"payload").expect("file");
+            let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            let could_be = |fixture: &Fixture, deleted: &str| {
+                MoveHints::default().an_upload_could_be_a_move(
+                    &fixture.state_db,
+                    &fixture.local_root.join(deleted),
+                    7,
+                )
+            };
+            let deleted = format!("{old}/a.txt");
+            assert!(could_be(&fixture, &deleted), "{old}: the upload had no try");
+            fixture
+                .state_db
+                .defer_leased(
+                    upload.id,
+                    timestamp_ms(0),
+                    constants::engine::NAME_TAKEN_WAIT_REASON,
+                )
+                .expect("the name is taken");
+            assert!(!could_be(&fixture, &deleted), "{old}");
+            assert!(!could_be(&fixture, &format!("{old}/Sub/a.txt")), "{old}");
+            assert!(could_be(&fixture, "other/a.txt"), "it can be a move still");
+            assert!(could_be(&fixture, "a.txt"), "{old}");
+        }
     }
 
     /// An upload waits for another spelling of its folder to leave the
@@ -32475,6 +32585,233 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// The cloud holds two folders whose names are one name on this volume.
+    /// The files of the one that is here come down, or of the first one when
+    /// neither is. A file of the other one does not land among them. The
+    /// comparison of the other folder is queued in its place. Where the volume
+    /// keeps the names apart, both come down.
+    #[test]
+    fn a_download_does_not_land_in_a_folder_of_another_spelling() {
+        use vapor_shared::SyncMode::{PullOnly, TwoWay};
+        for (one, other) in [("Photos", "photos"), ("Strasse", "Straße")] {
+            for (sync_mode, is_here) in [
+                (TwoWay, true),
+                (TwoWay, false),
+                (PullOnly, true),
+                (PullOnly, false),
+            ] {
+                let case = format!("{one} and {other}, {sync_mode:?}, here: {is_here}");
+                let mut fixture = Fixture::new();
+                fixture.sync_mode = sync_mode;
+                let probe = tempfile::TempDir::new().expect("temp dir");
+                std::fs::create_dir(probe.path().join(one)).expect("folder");
+                let is_one_name = probe.path().join(other).exists();
+                if is_here {
+                    std::fs::create_dir(fixture.local_root.join(one)).expect("folder");
+                }
+                // A cloud folder on this disk cannot hold both names, so each
+                // download says where its object is.
+                let mut downloads = Vec::new();
+                for (folder, file, object) in [(one, "a.txt", "first"), (other, "b.txt", "second")]
+                {
+                    std::fs::create_dir(fixture.cloud_root.join(object)).expect("folder");
+                    std::fs::write(fixture.cloud_root.join(object).join(file), object)
+                        .expect("cloud file");
+                    let path = fixture.local_root.join(folder).join(file);
+                    fixture
+                        .state_db
+                        .enqueue_download_from(&path, &format!("{object}/{file}"), timestamp_ms(0))
+                        .expect("queue");
+                    downloads.push(
+                        fixture
+                            .state_db
+                            .lease_next_ready(fixture_now())
+                            .expect("lease")
+                            .expect("the download"),
+                    );
+                }
+                // Both are planned before one of them lands.
+                for download in downloads {
+                    assert_eq!(
+                        fixture
+                            .executor
+                            .try_start(&mut fixture.app, download, timestamp_ms(0)),
+                        StartDecision::Started,
+                        "{case}"
+                    );
+                }
+                fixture.run_to_quiescence(64);
+
+                // A volume with no extended attributes (Windows) keeps the
+                // tag of a file next to it. A staged file that a download
+                // left behind would show.
+                let names_in = |folder: &Path| {
+                    let mut names = names_in(folder);
+                    names.retain(|name| {
+                        !name.ends_with(constants::provider::OP_ID_SIDE_FILE_SUFFIX)
+                    });
+                    names
+                };
+                assert_eq!(names_in(&fixture.local_root.join(one)), ["a.txt"], "{case}");
+                assert!(has_row(&fixture, &format!("{one}/a.txt")), "{case}");
+                let queued: Vec<_> = fixture
+                    .state_db
+                    .list_queue_intents(8)
+                    .expect("queue")
+                    .into_iter()
+                    .map(|intent| (intent.path, intent.kind))
+                    .collect();
+                if is_one_name {
+                    assert_eq!(names_in(&fixture.local_root), [one], "{case}");
+                    assert!(!has_row(&fixture, &format!("{other}/b.txt")), "{case}");
+                    let walk = (
+                        fixture.local_root.join(other),
+                        PendingIntentKind::ReconcileSubtree,
+                    );
+                    assert_eq!(queued, [walk], "{case}");
+                } else {
+                    let there = names_in(&fixture.local_root.join(other));
+                    assert_eq!(there, ["b.txt"], "{case}");
+                    assert_eq!(queued, [], "{case}");
+                }
+            }
+        }
+    }
+
+    /// The user removed `Photos`, and its removal is not in the cloud yet. A
+    /// file of another cloud folder, `photos`, comes down. That is no rename of
+    /// `Photos` on this device: no move is asked for, and the rows that the
+    /// removal needs stay.
+    #[test]
+    fn a_file_from_the_cloud_is_no_rename_of_a_folder_that_was_removed_here() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.release();
+        std::fs::remove_dir_all(fixture.local_root.join("Photos")).expect("removal");
+        // The cloud folder of this test cannot hold both names.
+        std::fs::remove_dir_all(fixture.cloud_root.join("Photos")).expect("folder");
+        std::fs::create_dir(fixture.cloud_root.join("photos")).expect("folder");
+        std::fs::write(fixture.cloud_root.join("photos/b.txt"), b"of the other").expect("file");
+        fixture
+            .state_db
+            .enqueue_intent(
+                &fixture.local_root.join("photos/b.txt"),
+                PendingIntentKind::Download,
+                timestamp_ms(0),
+            )
+            .expect("queue");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert_eq!(held.state.lock().expect("held").move_tries, 0);
+        assert!(has_row(&fixture, "Photos/f00.txt"));
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("photos/b.txt")).expect("the file"),
+            b"of the other"
+        );
+    }
+
+    /// The cloud is owed the move of `Photos` to `Pics`, and the user makes a
+    /// new folder `photos` before it goes. A volume that takes that name for
+    /// the old one finds the new folder there: the move is given up, as for
+    /// any folder that came back under the old name.
+    #[test]
+    fn a_new_folder_in_another_spelling_of_the_old_name_ends_an_owed_move() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        std::fs::rename(
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        )
+        .expect("local rename");
+        std::fs::create_dir(fixture.local_root.join("photos")).expect("a new folder");
+        let is_the_old_name = fixture.local_root.join("Photos").exists();
+
+        start_the_move_of_the_renamed_folder(&mut fixture);
+        fixture.run_on_worker_threads();
+
+        let moves = match is_the_old_name {
+            true => Vec::new(),
+            false => vec![("Photos".to_string(), "Pics".to_string())],
+        };
+        assert_eq!(held.moves(), moves);
+    }
+
+    /// A scan that finds a folder with other capitals queues the removal of
+    /// the old name and an upload of each file under the new one. The class of
+    /// a file decides which goes first. Either one makes the one move of the
+    /// folder, no file is sent, and a twin that the volume keeps apart
+    /// (`Maße` next to `Masse`) stays as it is.
+    #[test]
+    fn the_first_intent_of_a_folder_with_other_capitals_makes_its_one_move() {
+        use PendingIntentKind::{Delete, Upload};
+        for (twin, order) in [
+            (false, [Delete, Upload]),
+            (false, [Upload, Delete]),
+            (true, [Delete, Upload]),
+            (true, [Upload, Delete]),
+        ] {
+            let case = format!("twin: {twin}, order: {order:?}");
+            let mut fixture = Fixture::new();
+            if !crate::name_collision::folds_case_at(&fixture.local_root) {
+                // Other capitals are another folder on this volume.
+                return;
+            }
+            let mut files = vec!["Masse/one.txt"];
+            if twin {
+                std::fs::create_dir(fixture.local_root.join("Masse")).expect("folder");
+                if fixture.local_root.join("Maße").exists() {
+                    // This volume takes the two names for one.
+                    return;
+                }
+                files.push("Maße/two.txt");
+            }
+            for file in &files {
+                for root in [&fixture.local_root, &fixture.cloud_root] {
+                    let path = root.join(file);
+                    std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+                    std::fs::write(path, file).expect("file");
+                }
+                let row = fixture.local_root.join(file);
+                seed_synced_index(&mut fixture, &row, file.as_bytes());
+            }
+            let (old, new) = (
+                fixture.local_root.join("Masse"),
+                fixture.local_root.join("masse"),
+            );
+            std::fs::rename(&old, &new).expect("other capitals");
+
+            for (step, kind) in order.into_iter().enumerate() {
+                let path = match kind {
+                    Delete => old.clone(),
+                    _ => new.join("one.txt"),
+                };
+                fixture
+                    .state_db
+                    .enqueue_intent(&path, kind, timestamp_ms(0))
+                    .expect("what the scan queues");
+                run_the_queue_to_its_end(&mut fixture);
+
+                let expected: &[&str] = match step {
+                    0 => &["up moved masse as a folder"],
+                    _ => &[],
+                };
+                assert_eq!(fixture.take_rows(), expected, "{case}, step {step}");
+                let mut folders = vec!["masse"];
+                if twin {
+                    folders.insert(0, "Maße");
+                }
+                assert_eq!(stored_names_in(&fixture.cloud_root), folders, "{case}");
+                for (folder, file) in [("masse", "one.txt"), ("Maße", "two.txt")] {
+                    if folders.contains(&folder) {
+                        let there = stored_names_in(&fixture.cloud_root.join(folder));
+                        assert_eq!(there, [file], "{case}, step {step}");
+                        assert!(has_row(&fixture, &format!("{folder}/{file}")), "{case}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -214,6 +214,12 @@ pub struct ReconcileWalker {
     /// local file (`(wanted local path, existing local path)`); left
     /// untouched on both sides and surfaced on the timeline.
     name_collisions: Vec<(PathBuf, PathBuf)>,
+    /// The same for a cloud folder: the path that it has no place at, and
+    /// the folder that has the name, here or in the cloud.
+    folder_clashes: Vec<(PathBuf, PathBuf)>,
+    /// The cloud folders that wait no more for the removal of another folder
+    /// of their name, although the index still has rows of that one.
+    waited_long_enough: BTreeSet<PathBuf>,
     /// Local entries this walk renamed, as (old path, new path, whether
     /// it is a folder): the cloud gave the entry another name or place,
     /// or another spelling of its name.
@@ -368,6 +374,8 @@ impl ReconcileWalker {
             name_verdicts: Vec::new(),
             stale_temp_folders: Vec::new(),
             name_collisions: Vec::new(),
+            folder_clashes: Vec::new(),
+            waited_long_enough: BTreeSet::new(),
             renamed: Vec::new(),
             tags: None,
             unreadable_dirs: Vec::new(),
@@ -404,19 +412,26 @@ impl ReconcileWalker {
     /// holder pass: the subtree is a folder that moved in the cloud,
     /// and its name there can pair with an entry by its id or by
     /// another spelling.
-    pub fn with_holder_pass(mut self) -> Self {
-        let Some(holder) = self.subtree_root.parent() else {
+    pub fn with_holder_pass(self) -> Self {
+        let folder = self.subtree_root.clone();
+        self.with_holder_pass_for(&folder)
+    }
+
+    /// [`Self::with_holder_pass`] for `folder`, the root of the subtree or a
+    /// folder above it. The walk then covers all of `folder`.
+    pub fn with_holder_pass_for(mut self, folder: &Path) -> Self {
+        let Some(holder) = folder.parent() else {
             return self;
         };
-        let Some(name) = self.subtree_root.file_name().and_then(|name| name.to_str()) else {
+        let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
             return self;
         };
-        if self.subtree_root == self.scope_root || !holder.starts_with(&self.scope_root) {
+        if folder == self.scope_root || !holder.starts_with(&self.scope_root) {
             return self;
         }
         self.holder_pass = Some(HolderPass {
             holder: holder.to_path_buf(),
-            folded: crate::name_collision::fold(name),
+            folded: crate::name_collision::widest_fold(name),
         });
         self.pending_dirs = VecDeque::from([holder.to_path_buf()]);
         self
@@ -446,7 +461,7 @@ impl ReconcileWalker {
             match self.pass_in(directory) {
                 None => true,
                 Some(folded) => {
-                    name.is_some_and(|name| crate::name_collision::fold(name) == folded)
+                    name.is_some_and(|name| crate::name_collision::widest_fold(name) == folded)
                 }
             }
         };
@@ -469,13 +484,18 @@ impl ReconcileWalker {
     /// Whether the holder pass leaves `name` in `directory` out.
     fn outside_the_pass(&self, directory: &Path, name: &str) -> bool {
         self.pass_in(directory)
-            .is_some_and(|folded| crate::name_collision::fold(name) != folded)
+            .is_some_and(|folded| crate::name_collision::widest_fold(name) != folded)
     }
 
     /// The cloud size of each file that this walk queued a download
     /// for since the last call, where this device had no file.
     pub(crate) fn take_download_sizes(&mut self) -> Vec<(PathBuf, u64)> {
         std::mem::take(&mut self.download_sizes)
+    }
+
+    pub fn with_folders_that_waited(mut self, folders: BTreeSet<PathBuf>) -> Self {
+        self.waited_long_enough = folders;
+        self
     }
 
     pub fn with_merge_without_deletions(mut self, merge: bool) -> Self {
@@ -532,9 +552,8 @@ impl ReconcileWalker {
         now: SystemTime,
     ) -> Result<(), WalkError> {
         if remote.kind != RemoteEntryKind::File {
-            // A colliding directory has no copy to make; reported as
-            // before.
-            self.name_collisions
+            // A colliding directory has no copy to make.
+            self.folder_clashes
                 .push((wanted.to_path_buf(), existing.to_path_buf()));
             return Ok(());
         }
@@ -661,6 +680,10 @@ impl ReconcileWalker {
 
     pub fn take_name_collisions(&mut self) -> Vec<(PathBuf, PathBuf)> {
         std::mem::take(&mut self.name_collisions)
+    }
+
+    pub fn take_folder_clashes(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(&mut self.folder_clashes)
     }
 
     /// The renames this walk made on this device since the last call,
@@ -862,7 +885,10 @@ impl ReconcileWalker {
     ///   first one.
     /// - No row at all: the pair never synced, so no side changed the
     ///   name. The cloud's spelling stays. The same holds for the
-    ///   merge after an answer about a root.
+    ///   merge after an answer about a root. Two names that differ in
+    ///   more than capitals (`Masse` and `Maße`) can be two words, and
+    ///   with no row nothing says that one was renamed: they are left to
+    ///   the collision path.
     ///
     /// A one-way mode has one side that decides: `push-only` keeps the
     /// spelling of this device, `pull-only` the cloud's.
@@ -897,7 +923,27 @@ impl ReconcileWalker {
                 _ => group.1.push(String::new()),
             }
         }
-        for (local_names, remote_names) in by_fold.into_values() {
+        // A step to lower case does not join `Strasse` and `Straße`. A name
+        // that found no other one so is looked at by the widest key. That
+        // key can join two names of two entries: the disk decides below.
+        let mut by_the_widest_key: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        for (local_names, remote_names) in by_fold.values() {
+            let (name, is_here) = match (local_names.as_slice(), remote_names.as_slice()) {
+                ([name], []) => (name, true),
+                ([], [name]) if !name.is_empty() => (name, false),
+                _ => continue,
+            };
+            let group = by_the_widest_key
+                .entry(crate::name_collision::widest_fold(name))
+                .or_default();
+            match is_here {
+                true => group.0.push(name.clone()),
+                false => group.1.push(name.clone()),
+            }
+        }
+        let groups = (by_fold.into_values().map(|names| (names, true)))
+            .chain(by_the_widest_key.into_values().map(|names| (names, false)));
+        for ((local_names, remote_names), only_capitals_differ) in groups {
             let ([local_name], [remote_name]) = (local_names.as_slice(), remote_names.as_slice())
             else {
                 continue;
@@ -938,11 +984,26 @@ impl ReconcileWalker {
             let this_device_renamed = match sync_mode {
                 SyncMode::PushOnly => true,
                 SyncMode::PullOnly => false,
-                SyncMode::TwoWay if self.merge_without_deletions => false,
                 SyncMode::TwoWay if synced_as_local_spells => false,
+                // A merge queues no deletion, so it carries no rename.
+                SyncMode::TwoWay if self.merge_without_deletions => {
+                    if !only_capitals_differ && !synced_as_cloud_spells {
+                        continue;
+                    }
+                    false
+                }
                 SyncMode::TwoWay if synced_as_cloud_spells => true,
                 SyncMode::TwoWay => {
-                    match synced_under_a_third_spelling(state_db, directory, &local_path)? {
+                    // The index finds a row by a step to lower case: the
+                    // third spelling can be next to either of the two.
+                    let third =
+                        match synced_under_a_third_spelling(state_db, directory, &local_path)? {
+                            None => {
+                                synced_under_a_third_spelling(state_db, directory, &cloud_spelled)?
+                            }
+                            found => found,
+                        };
+                    match third {
                         Some(third) => {
                             // Work that runs under the spelling of the
                             // rows writes its row there when it ends:
@@ -984,7 +1045,8 @@ impl ReconcileWalker {
                             )?;
                             true
                         }
-                        None => false,
+                        None if only_capitals_differ => false,
+                        None => continue,
                     }
                 }
             };
@@ -2125,6 +2187,17 @@ impl ReconcileWalker {
             self.entries_left_out.push(directory.to_path_buf());
             return Ok(());
         }
+        if let Some(folder) = crate::remote_sync::first_respelled_folder(directory) {
+            // The folder of another cloud folder can land under this name
+            // while the walk is on its way here. The listing below would
+            // take its files for the ones of this folder.
+            self.entries_left_out.push(directory.to_path_buf());
+            state_db.enqueue_intents_coalesced(
+                &[(folder, PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )?;
+            return Ok(());
+        }
         let volumes = self.volumes.look();
         if let Some(side) = volumes.side_of_the_disk(directory) {
             // The folder itself is on a disk mounted inside the root (a
@@ -2558,7 +2631,7 @@ impl ReconcileWalker {
         let compared = match (&held_here, self.pass_in(directory)) {
             (Some(held), _) => crate::spelling_waits::Compared::Names(
                 held.iter()
-                    .map(|name| crate::name_collision::fold(name))
+                    .map(|name| crate::name_collision::widest_fold(name))
                     .collect(),
             ),
             (None, Some(folded)) => {
@@ -2592,8 +2665,54 @@ impl ReconcileWalker {
         // materialize on a case-insensitive local filesystem. The
         // lexically first one proceeds; the rest are collisions, the
         // same verdict a later walk would reach once the first exists.
+        // Folders are all entered: one that is empty, or that holds only
+        // files that a rule hides, never comes down, and would keep the
+        // name for good. The first file that lands takes it, and no file
+        // lands in a folder of another spelling.
         let mut skipped_aliases: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
+        if sync_mode != SyncMode::PushOnly && crate::name_collision::folds_case_at(directory) {
+            // The index has rows under one of the folders: this device had
+            // it. The others wait until the cloud has the removal, or until
+            // a mirror brought it back. A file that takes the name before
+            // would read as a rename of that folder.
+            let mut folders: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+            for (name, pair) in &pairs {
+                if pair.local.is_none()
+                    && (pair.remote.as_ref())
+                        .is_some_and(|remote| remote.kind == RemoteEntryKind::Directory)
+                {
+                    folders
+                        .entry(crate::name_collision::widest_fold(name))
+                        .or_default()
+                        .push(name);
+                }
+            }
+            for names in folders.into_values().filter(|names| names.len() > 1) {
+                let mut was_here = None;
+                for name in &names {
+                    if state_db.sync_index_has_unhidden_rows_under(&directory.join(name))? {
+                        was_here = Some(*name);
+                    }
+                }
+                let Some(was_here) = was_here else {
+                    continue;
+                };
+                // Nothing removes the rows that are left, so nothing of the
+                // folder is judged by them here.
+                if (names.iter())
+                    .any(|name| self.waited_long_enough.contains(&directory.join(name)))
+                {
+                    skipped_aliases.insert(was_here.clone());
+                    continue;
+                }
+                for name in names.into_iter().filter(|name| *name != was_here) {
+                    self.folder_clashes
+                        .push((directory.join(name), directory.join(was_here)));
+                    skipped_aliases.insert(name.clone());
+                }
+            }
+        }
         if crate::name_collision::folds_case_at(directory) {
             let mut by_fold: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (name, pair) in &pairs {
@@ -2605,7 +2724,11 @@ impl ReconcileWalker {
                 }
             }
             for names in by_fold.into_values() {
-                if names.len() < 2 {
+                let holds_a_file = names.iter().any(|name| {
+                    (pairs.get(name).and_then(|pair| pair.remote.as_ref()))
+                        .is_some_and(|remote| remote.kind == RemoteEntryKind::File)
+                });
+                if names.len() < 2 || !holds_a_file {
                     continue;
                 }
                 let winner = directory.join(&names[0]);
@@ -5722,11 +5845,12 @@ mod tests {
             Ok(None)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
-            Ok(if directory.is_root() {
-                self.entries.clone()
-            } else {
-                Vec::new()
-            })
+            Ok(self
+                .entries
+                .iter()
+                .filter(|entry| entry.path.parent().as_ref() == Some(directory))
+                .cloned()
+                .collect())
         }
         /// Of two entries of one name the listing gives the first, and
         /// names the other one, as Google Drive does.
@@ -6894,8 +7018,9 @@ mod tests {
             .collect();
         let mut collisions: Vec<_> = walker
             .take_name_collisions()
-            .iter()
-            .map(|(cloud, here)| format!("{} {}", below(cloud), below(here)))
+            .into_iter()
+            .chain(walker.take_folder_clashes())
+            .map(|(cloud, here)| format!("{} {}", below(&cloud), below(&here)))
             .collect();
         collisions.sort();
         Some((queued, collisions))
@@ -6939,51 +7064,55 @@ mod tests {
     /// no mark is evidence for a removal in the cloud.
     #[test]
     fn a_walk_under_other_capitals_of_a_hidden_folder_keeps_the_marks_of_its_rows() {
-        let mut fixture = Fixture::new();
-        if !crate::name_collision::folds_case_at(&fixture.local_root) {
-            // Two spellings are two folders on this volume.
-            return;
-        }
-        let file = seed_synced_on_both_sides(&mut fixture, "Photos/sub/f00.txt", b"photo");
-        std::fs::rename(
-            fixture.local_root.join("Photos"),
-            fixture.local_root.join("photos"),
-        )
-        .expect("local rename");
-        fixture
-            .state_db
-            .mark_sync_index_hidden(&file, ts(0))
-            .expect("the mark of a cloud removal under hidden capitals");
-        let filter = Arc::new(
-            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
-                &fixture.local_root,
-                crate::path_filter::EventPathFilterOptions {
-                    post_user_rules: vec!["photos/".to_string()],
-                    ..Default::default()
-                },
-            ),
-        );
-        let start = fixture.local_root.join("Photos/sub");
-        let mut walker = ReconcileWalker::new(&fixture.local_root, &start, Some(filter));
-        let done = (0..64).any(|_| {
-            walker
-                .process(
-                    fixture.provider.clone(),
-                    &ProviderCallMode::Inline,
-                    SyncMode::TwoWay,
-                    &mut fixture.state_db,
-                    8,
-                    ts(0),
-                    &|| true,
-                )
-                .expect("walk step")
-        });
+        let cases: [(&str, &str, &[&str]); 2] = [
+            ("Photos", "photos", &["photos/"]),
+            ("Strasse", "Straße", &["/*", "!/Strasse/"]),
+        ];
+        for (synced, here, rules) in cases {
+            let mut fixture = Fixture::new();
+            let file =
+                seed_synced_on_both_sides(&mut fixture, &format!("{synced}/sub/f00.txt"), b"photo");
+            let synced = fixture.local_root.join(synced);
+            std::fs::rename(&synced, fixture.local_root.join(here)).expect("local rename");
+            if !synced.exists() {
+                // Two spellings are two folders on this volume.
+                continue;
+            }
+            fixture
+                .state_db
+                .mark_sync_index_hidden(&file, ts(0))
+                .expect("the mark of a cloud removal under hidden capitals");
+            let filter = Arc::new(
+                crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                    &fixture.local_root,
+                    crate::path_filter::EventPathFilterOptions {
+                        post_user_rules: rules.iter().map(|rule| rule.to_string()).collect(),
+                        ..Default::default()
+                    },
+                ),
+            );
+            let start = synced.join("sub");
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &start, Some(filter));
+            let done = (0..64).any(|_| {
+                walker
+                    .process(
+                        fixture.provider.clone(),
+                        &ProviderCallMode::Inline,
+                        SyncMode::TwoWay,
+                        &mut fixture.state_db,
+                        8,
+                        ts(0),
+                        &|| true,
+                    )
+                    .expect("walk step")
+            });
 
-        assert!(done, "the walk ends");
-        assert!(
-            fixture.state_db.sync_index_was_hidden(&file).expect("mark"),
-            "the row keeps its mark"
-        );
+            assert!(done, "the walk ends");
+            assert!(
+                fixture.state_db.sync_index_was_hidden(&file).expect("mark"),
+                "{here}: the row keeps its mark"
+            );
+        }
     }
 
     #[test]
@@ -7043,6 +7172,440 @@ mod tests {
             .and_then(|file| file.set_modified(ts(0)))
             .expect("the time the row holds");
         path
+    }
+
+    /// `Masse` and `Maße` are two folders on a disk that keeps the names
+    /// apart, each with a file of its own. A scan takes neither for the
+    /// other: with both on both sides, with one of them gone here, and with
+    /// both on one side only.
+    #[test]
+    fn two_folders_that_only_some_volumes_join_stay_two() {
+        use PendingIntentKind::{ApplyRemoteDelete, Delete, Download, Upload};
+        let (one, two) = ("Masse/one.txt", "Maße/two.txt");
+        // The file that goes on this side and on the other one before the
+        // scan, whether it has a row, and what the scan queues.
+        let cases = [
+            (None, None, true, None),
+            (Some(one), None, true, Some((one, Delete))),
+            (Some(two), None, true, Some((two, Delete))),
+            (None, Some(one), true, Some((one, ApplyRemoteDelete))),
+            (Some(one), None, false, Some((one, Download))),
+            (None, Some(two), false, Some((two, Upload))),
+        ];
+        for (gone_here, gone_there, has_rows, expected) in cases {
+            let case = format!("gone here {gone_here:?}, there {gone_there:?}, rows: {has_rows}");
+            let mut fixture = Fixture::new();
+            seed_synced_on_both_sides(&mut fixture, one, b"of the one");
+            if fixture.local_root.join("Maße").exists() {
+                // This volume takes the two names for one.
+                return;
+            }
+            seed_synced_on_both_sides(&mut fixture, two, b"of the other");
+            for (root, gone) in [
+                (fixture.local_root.clone(), gone_here),
+                (fixture.cloud_root.clone(), gone_there),
+            ] {
+                if let Some(name) = gone {
+                    let file = root.join(name);
+                    std::fs::remove_dir_all(file.parent().expect("folder")).expect("removal");
+                    if !has_rows {
+                        let path = fixture.local_root.join(name);
+                        fixture.state_db.remove_sync_index(&path).expect("no row");
+                    }
+                }
+            }
+
+            fixture.run_walk(SyncMode::TwoWay);
+
+            // A removal is queued for the folder or for its file.
+            let mut queued: Vec<_> = fixture
+                .queued_kinds()
+                .into_iter()
+                .map(|(path, kind)| {
+                    let below = path.strip_prefix(&fixture.local_root).expect("below");
+                    let folder = below.components().next().expect("a folder");
+                    (folder.as_os_str().to_string_lossy().into_owned(), kind)
+                })
+                .collect();
+            queued.dedup();
+            let folder_of = |name: &str| name.split('/').next().expect("folder").to_string();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(name, kind)| (folder_of(name), kind))
+                .collect();
+            assert_eq!(queued, expected, "{case}");
+        }
+    }
+
+    /// `Maße` is here and `Masse` is in the cloud, and neither ever synced.
+    /// They are two words, and nothing says that one of them was renamed. No
+    /// scan gives one the name of the other, also where this volume cannot
+    /// hold both.
+    #[test]
+    fn two_names_that_only_some_volumes_join_and_that_never_synced_stay_two() {
+        for (here, there) in [("Maße/a.txt", "Masse/b.txt"), ("Maße.txt", "Masse.txt")] {
+            let mut fixture = Fixture::new();
+            for (root, name) in [(&fixture.local_root, here), (&fixture.cloud_root, there)] {
+                let path = root.join(name);
+                std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+                std::fs::write(path, name).expect("file");
+            }
+            let names = |fixture: &Fixture| -> Vec<_> {
+                std::fs::read_dir(&fixture.local_root)
+                    .expect("read the folder")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect()
+            };
+            let before = names(&fixture);
+
+            fixture.run_walk(SyncMode::TwoWay);
+
+            assert_eq!(names(&fixture), before, "{here}");
+            let queued = fixture.queued_kinds();
+            let here = fixture.local_root.join(here);
+            assert!(
+                queued.contains(&(here.clone(), PendingIntentKind::Upload)),
+                "{queued:?}"
+            );
+            assert!(
+                queued
+                    .iter()
+                    .all(|(path, kind)| *path == here || *kind == PendingIntentKind::Download),
+                "{queued:?}"
+            );
+        }
+    }
+
+    /// A file and a folder that one side gave a name that only the disk takes
+    /// for the same one. The rows say which side it was. When both sides did,
+    /// the name of this device stays.
+    #[test]
+    fn a_name_that_only_the_volume_joins_follows_the_side_that_changed_it() {
+        use PendingIntentKind::{Delete, Rename, Upload};
+        let file = |name: &str| format!("{name}.txt");
+        let folder = |name: &str| format!("{name}/a.txt");
+        // The name here and in the cloud, the name that stays here, and what
+        // the scan queues, for a file and for a folder.
+        type Queued<'a> = Vec<(String, PendingIntentKind)>;
+        let cases: [(&str, &str, &str, Queued, Queued); 4] = [
+            (
+                "Straße",
+                "Strasse",
+                "Straße",
+                vec![(file("Strasse"), Delete), (file("Straße"), Rename)],
+                vec![("Strasse".into(), Delete), (folder("Straße"), Upload)],
+            ),
+            ("Strasse", "Straße", "Straße", vec![], vec![]),
+            (
+                "Straße",
+                "STRASSE",
+                "Straße",
+                vec![(file("STRASSE"), Delete), (file("Straße"), Rename)],
+                vec![("STRASSE".into(), Delete), (folder("Straße"), Upload)],
+            ),
+            (
+                "STRASSE",
+                "Straße",
+                "STRASSE",
+                vec![(file("STRASSE"), Rename), (file("Straße"), Delete)],
+                vec![(folder("STRASSE"), Upload), ("Straße".into(), Delete)],
+            ),
+        ];
+        for (here, there, stays, of_a_file, of_a_folder) in cases {
+            for (is_folder, expected) in [(false, of_a_file), (true, of_a_folder)] {
+                let case = format!("here {here}, there {there}, a folder: {is_folder}");
+                let entry = |name: &str| match is_folder {
+                    true => name.to_string(),
+                    false => file(name),
+                };
+                let mut fixture = Fixture::new();
+                let synced = match is_folder {
+                    true => folder("Strasse"),
+                    false => file("Strasse"),
+                };
+                seed_synced_on_both_sides(&mut fixture, &synced, b"the body");
+                if !fixture.local_root.join(entry("Straße")).exists() {
+                    // This volume keeps the two names apart.
+                    return;
+                }
+                for (root, name) in [(&fixture.local_root, here), (&fixture.cloud_root, there)] {
+                    std::fs::rename(root.join(entry("Strasse")), root.join(entry(name)))
+                        .expect("rename");
+                }
+
+                fixture.run_walk(SyncMode::TwoWay);
+
+                let names: Vec<_> = std::fs::read_dir(&fixture.local_root)
+                    .expect("read the folder")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect();
+                assert_eq!(names, [entry(stays).as_str()], "{case}");
+                let expected: Vec<_> = expected
+                    .into_iter()
+                    .map(|(name, kind)| (fixture.local_root.join(name), kind))
+                    .collect();
+                assert_eq!(fixture.queued_kinds(), expected, "{case}");
+            }
+        }
+    }
+
+    /// A merge after an answer about a root stopped, and the user renamed a
+    /// folder that it had merged. The merge that goes on queues no deletion:
+    /// the name of the cloud stays, as for other capitals.
+    #[test]
+    fn a_merge_carries_no_rename_to_a_name_that_only_the_volume_joins() {
+        for (synced, here) in [("Photos", "photos"), ("Strasse", "Straße")] {
+            let mut fixture = Fixture::new();
+            seed_synced_on_both_sides(&mut fixture, &format!("{synced}/a.txt"), b"the body");
+            if !fixture.local_root.join(here).exists() {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            std::fs::rename(
+                fixture.local_root.join(synced),
+                fixture.local_root.join(here),
+            )
+            .expect("local rename");
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None)
+                .with_merge_without_deletions(true);
+            let done = (0..64).any(|_| {
+                walker
+                    .process(
+                        fixture.provider.clone(),
+                        &ProviderCallMode::Inline,
+                        SyncMode::TwoWay,
+                        &mut fixture.state_db,
+                        8,
+                        ts(0),
+                        &|| true,
+                    )
+                    .expect("walk step")
+            });
+            assert!(done, "the walk ends");
+
+            let queued = fixture.queued_kinds();
+            assert!(
+                queued
+                    .iter()
+                    .all(|(_, kind)| *kind != PendingIntentKind::Delete),
+                "{queued:?}"
+            );
+            let names: Vec<_> = std::fs::read_dir(&fixture.local_root)
+                .expect("read the folder")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            assert_eq!(names, [synced]);
+        }
+    }
+
+    /// A cloud with the two folders `one` and `other`, each with the file of
+    /// its name.
+    fn cloud_with_two_folders(one: (&str, &str), other: (&str, &str)) -> Arc<dyn Provider> {
+        let entries = [one, other]
+            .into_iter()
+            .flat_map(|(folder, file)| {
+                [
+                    RemoteEntry {
+                        kind: RemoteEntryKind::Directory,
+                        ..remote_file(folder, 0)
+                    },
+                    RemoteEntry {
+                        path: RemotePath::new(format!("{folder}/{file}")).expect("path"),
+                        ..remote_file(file, 5)
+                    },
+                ]
+            })
+            .collect();
+        Arc::new(ListingProvider { entries })
+    }
+
+    fn walk_to_its_end(fixture: &mut Fixture, walker: &mut ReconcileWalker) {
+        let done = (0..64).any(|_| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    1,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        });
+        assert!(done, "the walk ends");
+    }
+
+    /// The walk found two cloud folders that are one name here, and neither
+    /// was here. The first one lands while the walk is on its way to the
+    /// second. The walk does not compare the files of the first with the
+    /// second: a file keeps its name, and the second folder gets a walk of its
+    /// own.
+    #[test]
+    fn a_walk_does_not_enter_a_folder_that_landed_under_another_spelling() {
+        for (one, other) in [("Photos", "photos"), ("Strasse", "Straße")] {
+            let mut fixture = Fixture::new();
+            std::fs::create_dir(fixture.local_root.join(one)).expect("folder");
+            let is_one_name = fixture.local_root.join(other).exists();
+            std::fs::remove_dir(fixture.local_root.join(one)).expect("folder");
+            if !is_one_name {
+                // Two spellings are two folders on this volume.
+                continue;
+            }
+            fixture.provider = cloud_with_two_folders((one, "Report.txt"), (other, "report.txt"));
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+            let first_step = walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    1,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("the folder that holds both");
+            assert!(!first_step, "both folders are still to come");
+            seed_synced(&mut fixture, &format!("{one}/Report.txt"), b"12345", None);
+
+            walk_to_its_end(&mut fixture, &mut walker);
+
+            let names: Vec<_> = std::fs::read_dir(fixture.local_root.join(one))
+                .expect("read the folder")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            assert_eq!(names, ["Report.txt"], "{other}");
+            assert_eq!(
+                fixture.queued_kinds(),
+                [(
+                    fixture.local_root.join(other),
+                    PendingIntentKind::ReconcileSubtree
+                )],
+                "{other}"
+            );
+        }
+    }
+
+    /// The user removed the folder that was here while Vapor was off, and the
+    /// cloud holds another folder of the same name for this device. The scan
+    /// carries the removal, and brings nothing of the other folder until that
+    /// is over.
+    #[test]
+    fn another_cloud_folder_waits_for_the_removal_of_the_one_that_was_here() {
+        for (removed, other) in [
+            ("Photos", "photos"),
+            ("photos", "Photos"),
+            ("Strasse", "Straße"),
+            ("Straße", "Strasse"),
+        ] {
+            let mut fixture = Fixture::new();
+            if !crate::name_collision::folds_case_at(&fixture.local_root) {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            seed_synced(&mut fixture, &format!("{removed}/a.txt"), b"12345", None);
+            std::fs::remove_dir_all(fixture.local_root.join(removed)).expect("removal");
+            fixture.provider = cloud_with_two_folders((removed, "a.txt"), (other, "b.txt"));
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+
+            walk_to_its_end(&mut fixture, &mut walker);
+
+            let (removed, other) = (
+                fixture.local_root.join(removed),
+                fixture.local_root.join(other),
+            );
+            assert_eq!(
+                walker.take_folder_clashes(),
+                [(other.clone(), removed.clone())]
+            );
+            assert_eq!(
+                fixture.queued_kinds(),
+                [(removed, PendingIntentKind::Delete)]
+            );
+
+            // A row that nothing removes does not keep the folder away for
+            // good.
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None)
+                .with_folders_that_waited(BTreeSet::from([other.clone()]));
+            walk_to_its_end(&mut fixture, &mut walker);
+            assert_eq!(walker.take_folder_clashes(), []);
+            assert_eq!(
+                fixture.queued_kinds(),
+                [(other.join("b.txt"), PendingIntentKind::Download)]
+            );
+        }
+    }
+
+    /// The cloud holds two folders of one name for this device, and neither
+    /// is here. The first one holds nothing that comes down. The walk enters
+    /// the other one all the same.
+    #[test]
+    fn an_empty_cloud_folder_does_not_keep_the_name_from_another_one() {
+        for (empty, other) in [("Photos", "photos"), ("Strasse", "Straße")] {
+            let mut fixture = Fixture::new();
+            let folder = |name: &str| RemoteEntry {
+                kind: RemoteEntryKind::Directory,
+                ..remote_file(name, 0)
+            };
+            fixture.provider = Arc::new(ListingProvider {
+                entries: vec![
+                    folder(empty),
+                    folder(other),
+                    RemoteEntry {
+                        path: RemotePath::new(format!("{other}/a.txt")).expect("path"),
+                        ..remote_file("a.txt", 5)
+                    },
+                ],
+            });
+
+            fixture.run_walk(SyncMode::TwoWay);
+
+            let file = fixture.local_root.join(other).join("a.txt");
+            assert_eq!(
+                fixture.queued_kinds(),
+                [(file, PendingIntentKind::Download)],
+                "{other}"
+            );
+        }
+    }
+
+    /// This device gave a folder other capitals. The scan queues the removal
+    /// of the old name and the files under the new one, and whichever goes
+    /// first makes the move of the folder. A twin next to it that the volume
+    /// keeps apart changes nothing of that.
+    #[test]
+    fn other_capitals_are_found_next_to_a_twin_that_the_volume_keeps_apart() {
+        for twin in [false, true] {
+            let mut fixture = Fixture::new();
+            seed_synced_on_both_sides(&mut fixture, "Masse/one.txt", b"of the one");
+            if !fixture.local_root.join("masse").exists() {
+                // Other capitals are another folder on this volume.
+                return;
+            }
+            if twin {
+                if fixture.local_root.join("Maße").exists() {
+                    // This volume takes the two names for one.
+                    return;
+                }
+                seed_synced_on_both_sides(&mut fixture, "Maße/two.txt", b"of the other");
+            }
+            let (synced, here) = (
+                fixture.local_root.join("Masse"),
+                fixture.local_root.join("masse"),
+            );
+            std::fs::rename(&synced, &here).expect("other capitals");
+
+            fixture.run_walk(SyncMode::TwoWay);
+
+            assert_eq!(
+                fixture.queued_kinds(),
+                vec![
+                    (synced, PendingIntentKind::Delete),
+                    (here.join("one.txt"), PendingIntentKind::Upload),
+                ],
+                "twin: {twin}"
+            );
+        }
     }
 
     /// The first scan after a start, with a disk mounted over a cloud

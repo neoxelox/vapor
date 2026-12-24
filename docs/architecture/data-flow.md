@@ -1133,7 +1133,23 @@ the cloud, in `pull-only` the cloud's stays, and in `push-only` this
 device's stays. The index says that both sides changed: it holds the
 entry under a third spelling. A pair that never synced has no last
 spelling, so no side changed it, and the cloud's spelling stays; the
-same holds for the merge after an answer about a root. Every comparison uses the
+same holds for the merge after an answer about a root.
+
+Some volumes join more than capitals: APFS takes `Strasse` and `Straße`
+for one name, and exFAT, NTFS, and the volumes of Linux hold both. So
+Vapor has two keys for a name. The narrow one (`fold_name`, a step to
+lower case) joins what each volume that folds case joins. The widest one
+(`fold_name_fully`, the full case folding) joins what some volume does,
+and an equal widest key is a doubt and no proof. It is enough to wait for
+work under the other name, or to look at one more name. Before two names
+are taken for one, the disk is asked: they are one only when it finds the
+same entry under both. A walk groups the names of the two sides by the
+narrow key first, and the names that are left alone by the widest key. A
+pair of the second kind is a rename only when the index has rows for it.
+`Maße` and `Masse` are two words, so with no row they are two entries, and
+where the volume cannot hold both, the cloud's is a name that collides.
+
+Every comparison uses the
 spelling the volume stores (`vapor_shared::paths::stored_spelling`), not
 the spelling of the request. Only the names below the sync root are
 compared: a folder above the root that changed its spelling (the root
@@ -1144,15 +1160,23 @@ its root out of the comparison, so a folder that was a root before and
 is now under the root of a profile has its name compared like any
 other. The name of the entry itself counts as another spelling
 whenever it differs from the stored one, so no table of what a volume
-folds has to agree with the volume. The filesystem provider refuses an
+folds has to agree with the volume. A folder above it is compared by the
+full case folding (`fold_name_fully`), which joins `Strasse` and `Straße`
+as APFS does. The filesystem provider refuses an
 upload while its name, or a folder on the way to it, is stored under
 another spelling: written through, the file would replace another one,
 or land in a folder that then does not answer for that path. What
 follows is below, under a name that the cloud folder holds under
 another spelling. A folder that the cloud renamed by
 spelling only is followed too: a change that names a folder by another
-spelling than this device stores asks for the walk of the folder above
-it, which renames the local folder to the cloud's spelling.
+spelling than this device stores asks for the walk of that folder, which
+first compares its one name in the folder above and gives the local
+folder the cloud's spelling. The file of
+the change can be new here: the first folder above it that is on this
+device says how the way to it is spelled. Each walk asks the same when it
+starts. The disk finds a folder at a path that has another spelling here,
+and it can be the folder of another cloud folder. So the walk starts in
+the folder above the first such name, also after a restart.
 
 A rename that changes only the spelling goes to the cloud as one move
 of the file or of the folder, before anything else under that name is
@@ -1167,7 +1191,11 @@ is not on this device) sends `Provider::move_object` for the renamed
 entry, and the index rows follow it to the new spelling. The index
 keeps the folders that its rows are in, with their names folded, so
 the look for another spelling of a folder costs two seeks however many
-rows the folder holds. Other intents
+rows the folder holds. That look folds a name by one step to lower case.
+A folder with two names that only the volume joins (`Strasse` and
+`Straße`) is paired as a folder that this device gave another name (§A
+name or a place that this device changed), and is one move too. Other
+intents
 under the same entry wait for that move. A deletion under the old
 spelling is one of them when the user removes `Docs` and makes `docs` a
 moment later. After the move it finds no row. So each such move of a
@@ -1198,7 +1226,7 @@ copy of a file that nobody else touched. Four rules keep the order:
 
 - The executor has one intent in work for a path at a time, and every
   spelling of a path is the same path there (the key of a path in work
-  is its name folded as the engine folds names). An upload of
+  is the widest key of its names). An upload of
   `docs/big.bin` and an upload of `Docs/big.bin` go one after the
   other; the second one plans against what the first one recorded. The
   key folds on every volume: where the volume keeps the spellings
@@ -1289,9 +1317,38 @@ the copy, and the alias is released when either side deletes. The cloud
 keeps its two objects; the device holds the kept name and the copy, and
 a `collision` timeline event names both. Among remote-only names that
 fold to one key the lexically first one takes the name and the rest are
-materialized the same way. A colliding *directory* has no copy to make
-and is reported and left untouched. Such a copy's `conflict` decision
-offers only the local file that holds the folded name, and answering it
+materialized the same way. Two *directories* are both entered, because one
+with nothing to bring down would keep the name for good: the first file
+that lands takes it. When the index has rows under one of them, this
+device had that one and removed it, and the other one waits until the
+cloud has the removal. A walk asks the disk for the spelling of each
+folder right before it reads it, because the other folder can land while
+the walk is on its way. A colliding *directory* has no copy to make
+and is reported and left untouched: one event for the folder in each run
+of the daemon, however often a walk meets it. When the entry that has the
+name here gets another one, or leaves, the daemon walks the cloud folder,
+and it comes down. It waits until the index and the queue have nothing
+for the old name, because the cloud has the change then. Until then no
+download of the cloud folder stays in the queue. When the folder waits for
+a removal from the start, the `collision` event says so. A row can stay
+with nothing on its way to remove it, because the cloud refused the
+removal, or never said what became of the file. So the wait also ends when
+the queue had nothing for the old name for 5 minutes. A clash in a
+folder that gets another name itself is found again by the next scan.
+
+No file of such a cloud folder comes down into the folder that has the
+name here. A download asks the disk for the spelling of the folders above
+its file when its plan is made, when it gets its slot, and right before it
+lands, because the other folder can arrive between two of them. When this
+device stores one of them under another spelling, the download ends with
+nothing changed, and the cloud's folder is walked. The file would land
+among the files of the other folder and go up from there. A later change
+in the folder that is not here costs the listing of the folder above and a
+walk of the folder that has the name here, one time for a page of the
+feed.
+
+The `conflict` decision of a conflict copy offers only the local file
+that holds the folded name, and answering it
 removes the cloud's other object; moving the copy onto the kept name
 would only swap which cloud object is stranded.
 
@@ -1869,9 +1926,8 @@ built-in rules alone never pass it. A path of ASCII letters passes it for
 fewer wildcards: `?`, a class with a member that is not ASCII, and a
 negated class. The look is a question to the volume, then a read of how
 the disk spells each entry on the way up, to the first one with another
-spelling, and one `lstat` for each name down to it. Each entry is asked
-for its own name, because the answer for one tells two spellings of a
-folder above it by a key that can fold less than the volume does. The
+spelling, and one `lstat` for each name down to it. An entry that is not
+here yet, or is behind a link, says nothing of the folders above it. The
 rename that follows a move in the cloud asks the same for the folders of
 the new path, and is not made when one has another spelling here. The last
 step before a download judges a path as it is written. So a download that

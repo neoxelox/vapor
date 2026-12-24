@@ -44,8 +44,9 @@ pub fn exactly_present(path: &Path) -> bool {
     local_spelling(path) == LocalSpelling::Exact
 }
 
-/// Whether the first name in which `one` and `other` differ is the same
-/// name in two spellings, and the name of a folder of both.
+/// Whether the first name in which `one` and `other` differ can be the same
+/// name in two spellings ([`widest_fold`]), and is the name of a folder of
+/// both.
 pub fn are_in_two_spellings_of_a_folder(one: &Path, other: &Path) -> bool {
     let (Some(one), Some(other)) = (one.parent(), other.parent()) else {
         return false;
@@ -54,7 +55,8 @@ pub fn are_in_two_spellings_of_a_folder(one: &Path, other: &Path) -> bool {
         .zip(other.components())
         .find(|(one, other)| one != other)
         .is_some_and(|(one, other)| {
-            let folded = |name: std::path::Component<'_>| fold(&name.as_os_str().to_string_lossy());
+            let folded =
+                |name: std::path::Component<'_>| widest_fold(&name.as_os_str().to_string_lossy());
             folded(one) == folded(other)
         })
 }
@@ -71,18 +73,26 @@ pub fn colliding_local_path(target: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The key two colliding names share.
+/// The key of two names that each volume that folds case takes for one.
 pub fn fold(name: &str) -> String {
     vapor_shared::paths::fold_name(name)
 }
 
-/// `path` with each of its names folded, so that two spellings of one
-/// name compare equal.
+/// The key of two names that some volume takes for one: `Strasse` and
+/// `Straße` too, which exFAT holds side by side. An equal key is a doubt. It
+/// is enough to wait, or to look at one more name. Before two names are
+/// taken for one, the disk is asked.
+pub fn widest_fold(name: &str) -> String {
+    vapor_shared::paths::fold_name_fully(name)
+}
+
+/// `path` with [`widest_fold`] on each of its names: the key of a path for
+/// work that waits for other work.
 pub fn folded_path(path: &Path) -> PathBuf {
     path.components()
         .map(|component| match component {
             std::path::Component::Normal(name) => {
-                std::ffi::OsString::from(fold(&name.to_string_lossy()))
+                std::ffi::OsString::from(widest_fold(&name.to_string_lossy()))
             }
             other => other.as_os_str().to_os_string(),
         })

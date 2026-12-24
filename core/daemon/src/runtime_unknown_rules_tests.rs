@@ -1850,3 +1850,153 @@ fn a_cloud_move_into_a_folder_hidden_under_another_spelling_lands_nowhere() {
         }
     }
 }
+
+/// The user gives a synced folder a name that only the volume takes for the
+/// same one, and the rules hide the new name. At that time another device
+/// moves a file out of the folder. The file here is out of sync: it stays,
+/// and an edit of it goes nowhere.
+#[test]
+fn a_cloud_move_leaves_a_file_in_a_folder_that_got_a_hidden_spelling() {
+    for sync_mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+        for (without_ids, edited) in [(false, true), (false, false), (true, true), (true, false)] {
+            let case = format!("{sync_mode:?}, no ids: {without_ids}, edited: {edited}");
+            let synced: [(&str, &[u8]); 2] =
+                [("Strasse/a.txt", b"the first"), ("work/plan.txt", b"plan")];
+            let mut device = Device::synced_on(sync_mode, &synced, without_ids);
+            device.start();
+            device
+                .runtime()
+                .path_filter
+                .as_ref()
+                .expect("filter")
+                .replace_options(EventPathFilterOptions {
+                    post_user_rules: ["/*", "!/work/", "!/Strasse/"].map(str::to_string).to_vec(),
+                    ..EventPathFilterOptions::default()
+                });
+            device.converge();
+            std::fs::rename(device.local("Strasse"), device.local("Straße")).expect("rename");
+            if !device.local("Strasse").exists() {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            let body: &[u8] = if edited { SECRET } else { b"the first" };
+            if edited {
+                device.write("Straße/a.txt", body);
+            }
+            // Both changes come before either syncs.
+            device.cloud.rename("Strasse/a.txt", "work/a.txt");
+            device.converge();
+            device.scan();
+            device.converge();
+
+            let here = std::fs::read(device.local("Straße/a.txt")).ok();
+            assert_eq!(here.as_deref(), Some(body), "{case}: the hidden file stays");
+            for name in files_under(&device.cloud.root) {
+                assert_ne!(
+                    device.cloud_file(&name).as_deref(),
+                    Some(SECRET),
+                    "{case}: {name}"
+                );
+            }
+        }
+    }
+}
+
+/// One side gives a synced folder a name that only the volume takes for the
+/// same one, and no rule hides it. That is a change of the spelling: the
+/// other side gets it as one rename of the folder, live and after a stop,
+/// and no file is sent, fetched, or removed.
+#[test]
+fn a_folder_with_a_spelling_that_only_the_volume_joins_is_one_rename() {
+    let synced: [(&str, &[u8]); 2] = [
+        ("Strasse/a.txt", b"the first"),
+        ("Strasse/sub/b.txt", b"the second"),
+    ];
+    let renamed = vec!["Straße/a.txt".to_string(), "Straße/sub/b.txt".to_string()];
+    for (sync_mode, by_the_user_here) in [
+        (SyncMode::TwoWay, true),
+        (SyncMode::PushOnly, true),
+        (SyncMode::TwoWay, false),
+        (SyncMode::PullOnly, false),
+    ] {
+        for (without_ids, stopped) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!(
+                "{sync_mode:?}, here: {by_the_user_here}, no ids: {without_ids}, stopped: {stopped}"
+            );
+            let mut device = Device::synced_on(sync_mode, &synced, without_ids);
+            if !stopped {
+                device.start();
+                device.converge();
+            }
+            let before = device.cloud.traffic();
+            if by_the_user_here {
+                std::fs::rename(device.local("Strasse"), device.local("Straße")).expect("rename");
+                if !device.local("Strasse").exists() {
+                    // Two spellings are two folders on this volume.
+                    return;
+                }
+            } else {
+                device.cloud.rename("Strasse", "Straße");
+            }
+            if stopped {
+                device.start();
+            }
+            device.converge();
+            device.scan();
+            device.converge();
+
+            assert_eq!(files_under(&device.watch_root), renamed, "{case}: here");
+            assert_eq!(
+                files_under(&device.cloud.root),
+                renamed,
+                "{case}: the cloud"
+            );
+            let moves = match by_the_user_here {
+                true => one_move("Strasse", "Straße"),
+                false => Vec::new(),
+            };
+            assert_eq!(traffic_since(&device, &before), (0, 0, 0, moves), "{case}");
+            assert!(device.trash_is_empty(), "{case}");
+            assert_eq!(device.runtime().conflict_count(), 0, "{case}");
+        }
+    }
+}
+
+/// `Masse` and `Maße` are two folders on a disk that keeps the names apart.
+/// The user removes one of them: only that one leaves the cloud, and no
+/// folder is moved.
+#[test]
+fn a_removal_of_a_folder_leaves_its_twin_that_only_some_volumes_join() {
+    let synced: [(&str, &[u8]); 2] = [
+        ("Masse/one.txt", b"of the one"),
+        ("Maße/two.txt", b"of the other"),
+    ];
+    let probe = TempDir::new().expect("temp dir");
+    std::fs::create_dir(probe.path().join("Masse")).expect("folder");
+    if probe.path().join("Maße").exists() {
+        // This volume takes the two names for one.
+        return;
+    }
+    for sync_mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+        for (without_ids, stopped) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{sync_mode:?}, no ids: {without_ids}, stopped: {stopped}");
+            let mut device = Device::synced_on(sync_mode, &synced, without_ids);
+            if !stopped {
+                device.start();
+                device.converge();
+            }
+            std::fs::remove_dir_all(device.local("Masse")).expect("removal");
+            if stopped {
+                device.start();
+            }
+            device.converge();
+            device.scan();
+            device.converge();
+
+            let left = vec!["Maße/two.txt".to_string()];
+            assert_eq!(files_under(&device.watch_root), left, "{case}: here");
+            assert_eq!(files_under(&device.cloud.root), left, "{case}: the cloud");
+            assert!(device.cloud.traffic().3.is_empty(), "{case}: no move");
+        }
+    }
+}
