@@ -2216,6 +2216,7 @@ mod tests {
             pre_user_rules: vec![
                 "!.vapor-tmp-*".to_string(),
                 "!*.vapor-meta.json".to_string(),
+                "!._*".to_string(),
             ],
             ..EventPathFilterOptions::default()
         };
@@ -2223,6 +2224,8 @@ mod tests {
 
         assert!(filter.should_ignore(&watch_root.join(".vapor-tmp-dl-op42")));
         assert!(filter.should_ignore(&watch_root.join("docs/.vapor-tmp-upload")));
+        assert!(filter.should_ignore(&watch_root.join("docs/._.vapor-tmp-upload")));
+        assert!(!filter.should_ignore(&watch_root.join("docs/._report.md")));
         assert!(filter.should_ignore(&watch_root.join("docs/report.md.vapor-meta.json")));
         assert!(!filter.should_ignore(&watch_root.join("docs/report.md")));
     }

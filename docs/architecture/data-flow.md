@@ -2973,6 +2973,7 @@ The second column counts folders with no files. Each 600 files are one more roun
 
 - A name that a listing shows is there. When a look at it finds nothing, the name stays as it is. A server can list a removed file for as long as a program has it open. The rest of the folder is told, and the folder is listed again in each round for up to ten minutes.
 - A name that a listing lacks is asked of the server.
+- A stale handle (NFS) is no "not there". The server lost the file that macOS remembers, and the name can have another file by then. After a restart of the server each handle can be stale with every file in its place. So the server is asked for the name one more time, and only that answer counts. When it is a stale handle again, or a folder on the way has one, there is no answer: the change is told with a warning, and the engine asks before it acts.
 - A name that the folder has in other capitals or in another Unicode form is gone only when a listing says the same.
 - The feed asks the server once more after its quiet window.
 - The engine asks the provider before it removes the file here, for a scan as for the feed, and the provider asks the server.

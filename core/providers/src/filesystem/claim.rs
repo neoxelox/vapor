@@ -141,25 +141,41 @@ pub(super) fn is_at(path: &Path) -> bool {
 /// not there only when the server says so, because a removal of the file on
 /// this device can follow from it.
 pub(super) fn metadata_at(path: &Path) -> io::Result<fs::Metadata> {
-    let remembered = fs::symlink_metadata(path);
-    #[cfg(test)]
-    let remembered = match NOT_THERE_BEFORE.with_borrow(|paths| paths.get(path).copied()) {
-        Some(kind) => Err(kind.into()),
-        None => remembered,
-    };
-    match remembered {
+    match from_memory(path) {
         Err(error) if nothing_is_there(&error) => match top_of_the_share(path)? {
             Some(_) => metadata_now(path, &mut Asked::default()),
             None => Err(error),
         },
-        metadata => no_claim_at(path, metadata?),
+        metadata => no_claim_at(path, unless_stale(path, metadata)?),
+    }
+}
+
+fn from_memory(path: &Path) -> io::Result<fs::Metadata> {
+    #[cfg(test)]
+    if let Some(kind) = NOT_THERE_BEFORE.with_borrow(|paths| paths.get(path).copied()) {
+        return Err(kind.into());
+    }
+    fs::symlink_metadata(path)
+}
+
+/// `found`, or what the server says of `path` when its handle is stale. The
+/// server lost the file that the system remembers, and the name can have
+/// another file by now, or none. After a restart of the server each handle can
+/// be stale with every file still there, so the error alone is no removal: the
+/// server is asked one more time, and only its answer counts.
+fn unless_stale(path: &Path, found: io::Result<fs::Metadata>) -> io::Result<fs::Metadata> {
+    match found {
+        Err(error) if error.kind() == io::ErrorKind::StaleNetworkFileHandle => {
+            look_now(path, &mut Asked::default())
+        }
+        found => found,
     }
 }
 
 /// [`metadata_at`] as the system remembers it, on a share too. A caller asks
 /// again before it says that something went.
 pub(super) fn remembered_at(path: &Path) -> io::Result<fs::Metadata> {
-    no_claim_at(path, fs::symlink_metadata(path)?)
+    no_claim_at(path, unless_stale(path, from_memory(path))?)
 }
 
 fn no_claim_at(path: &Path, metadata: fs::Metadata) -> io::Result<fs::Metadata> {
@@ -172,6 +188,15 @@ fn no_claim_at(path: &Path, metadata: fs::Metadata) -> io::Result<fs::Metadata> 
 /// [`metadata_at`] for a path on a share, with what is there at this moment.
 /// On SMB it can still show a file that another one replaced.
 pub(super) fn metadata_now(path: &Path, asked: &mut Asked) -> io::Result<fs::Metadata> {
+    unless_stale(path, look_now(path, asked))
+}
+
+fn look_now(path: &Path, asked: &mut Asked) -> io::Result<fs::Metadata> {
+    #[cfg(test)]
+    if let Some(looks) = STALE_LOOKS.get().checked_sub(1) {
+        STALE_LOOKS.set(looks);
+        return Err(io::ErrorKind::StaleNetworkFileHandle.into());
+    }
     if let Ok(metadata) = fs::symlink_metadata(path)
         && !metadata.is_file()
         && !metadata.is_dir()
@@ -447,10 +472,13 @@ pub(super) fn of_another_device() -> String {
 
 #[cfg(test)]
 thread_local! {
-    /// The system remembers that nothing is at these paths, with this error.
+    /// What the system answers from its memory for these paths: that nothing
+    /// is there, or that the server lost the file.
     pub(super) static NOT_THERE_BEFORE: std::cell::RefCell<
         std::collections::BTreeMap<std::path::PathBuf, io::ErrorKind>,
     > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// How many of the next questions to the server get a stale handle.
+    pub(super) static STALE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs one time between the claim and the look at it.
     pub(super) static BEFORE_THE_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };

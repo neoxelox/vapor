@@ -164,7 +164,9 @@ fn hex_encode(digest: &[u8]) -> String {
 /// side-files, in-flight temp files, the root marker, and the `.vapor`
 /// runtime directory.
 pub fn is_internal_file_name(name: &str) -> bool {
-    name.starts_with(constants::provider::TEMP_FILE_PREFIX)
+    constants::filtering::INTERNAL_IGNORE_FILE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         || name.ends_with(constants::provider::OP_ID_SIDE_FILE_SUFFIX)
         || name == constants::provider::ROOT_MARKER_FILE_NAME
         || constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES.contains(&name)
@@ -202,6 +204,9 @@ pub fn reap_if_stale_temp_file(path: &Path, name: &str, now: SystemTime) -> bool
 }
 
 fn is_stale_temp_entry(path: &Path, name: &str, now: SystemTime) -> bool {
+    // Not what macOS wrote next to such a file. A file of the user has a name of
+    // this kind while another version takes its place, and its Finder tags are
+    // in the file next to it, which can be old.
     name.starts_with(constants::provider::TEMP_FILE_PREFIX)
         && fs::symlink_metadata(path).is_ok_and(|metadata| is_stale_temp(&metadata, now))
 }
@@ -5777,6 +5782,14 @@ mod tests {
             now,
         ));
         assert!(fresh.exists(), "a young in-flight temp must survive");
+
+        // What macOS wrote next to such a file stays, however old it is.
+        for name in ["._.vapor-tmp-dl-old", "._.vapor-tmp-aside-op.photo.jpg"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"attributes").expect("seed file");
+            assert!(!reap_if_stale_temp_file(&path, name, stale_age), "{name}");
+            assert!(path.exists(), "{name}");
+        }
 
         // A real user file is never a candidate (no reserved prefix).
         assert!(!reap_if_stale_temp_file(&user_file, "keep.txt", stale_age));

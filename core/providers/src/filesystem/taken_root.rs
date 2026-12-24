@@ -1452,13 +1452,39 @@ mod tests {
     /// Another device saves with a backup, and this one asked for the name in
     /// the moment in which it was empty. The system remembers that nothing is
     /// there. No scan, no poll, and no look takes the file for removed. The
-    /// same when it remembers a file at the name of a folder on the way.
+    /// same when it remembers a file at the name of a folder on the way, or a
+    /// file that the server lost since.
     #[cfg(unix)]
     #[test]
     fn an_old_answer_that_a_name_is_free_removes_nothing() {
-        for remembered in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
+        for remembered in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::NotADirectory,
+            io::ErrorKind::StaleNetworkFileHandle,
+        ] {
             an_old_answer_removes_nothing(remembered);
         }
+    }
+
+    /// The engine asks for a stat before it removes a file here. A server that
+    /// answers each question with a stale handle did not say that it is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_stat_fails_while_the_server_answers_with_stale_handles_only() {
+        let cloud = cloud_with(native(), true);
+        ON_A_SHARE.set(Some(true));
+        claim::NOT_THERE_BEFORE.with_borrow_mut(|paths| {
+            let stale = io::ErrorKind::StaleNetworkFileHandle;
+            paths.insert(cloud.root.join("a.txt"), stale)
+        });
+        claim::STALE_LOOKS.set(usize::MAX);
+        let no_answer = cloud.provider.stat(&remote("a.txt"));
+        claim::STALE_LOOKS.set(0);
+        let answer = cloud.provider.stat(&remote("a.txt"));
+        claim::NOT_THERE_BEFORE.with_borrow_mut(|paths| paths.clear());
+        ON_A_SHARE.set(None);
+        no_answer.expect_err("no word about the file");
+        assert!(answer.expect("an answer").is_some());
     }
 
     #[cfg(unix)]

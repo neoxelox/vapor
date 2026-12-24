@@ -2562,6 +2562,34 @@ mod tests {
         assert!(page.changes.is_empty(), "only real payload files surface");
     }
 
+    /// On NFS macOS keeps the tag of a file in a file next to it. The one of a
+    /// staging file goes with it a moment later, and is no file of the user. A
+    /// file of the user with such a name is one, unless a rule hides it.
+    #[test]
+    fn what_macos_writes_next_to_a_staging_file_is_invisible() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let baseline = expect_page(feed.poll(root, &tags, None, 100).expect("baseline"));
+        std::fs::create_dir(root.join("sub")).expect("folder");
+        for (name, at) in [("sub/._.vapor-tmp-x", 0), ("sub/._plan.txt", 1)] {
+            std::fs::write(root.join(name), b"attributes").expect("file");
+            handle.emit_created(root.join(name), ts(at));
+        }
+        // It went before the feed read the event.
+        handle.emit_created(root.join("sub/._.vapor-tmp-gone"), ts(2));
+
+        let page = expect_page(
+            feed.poll(root, &tags, Some(&baseline.next_cursor), 100)
+                .expect("poll"),
+        );
+        let names: Vec<_> = page
+            .changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        assert_eq!(names, ["sub/._plan.txt"]);
+    }
+
     #[test]
     fn op_id_tags_ride_along_with_changes() {
         let (dir, feed, handle, tags) = feed_fixture();
@@ -3216,6 +3244,70 @@ mod tests {
             assert_eq!(changes[0].2, None, "a file that cannot be read has no size");
         }
         assert!(later.is_empty(), "the file waits no more: {later:?}");
+    }
+
+    /// A stale handle says that the server lost the file which the system
+    /// remembers under a name. It does not say what has the name now. After a
+    /// restart of the server each handle can be stale with every file there, so
+    /// a server that gives no other answer never reads as a removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_handle_is_no_answer_about_a_name() {
+        const WRITTEN: RemoteChangeKind = RemoteChangeKind::CreatedOrModified;
+        let cases: [(&str, Option<&[u8]>, usize, _); 4] = [
+            ("the file went", None, 1, (RemoteChangeKind::Removed, None)),
+            ("another file", Some(b"a new one"), 1, (WRITTEN, Some(9))),
+            ("the same file", Some(b"draft"), 1, (WRITTEN, Some(5))),
+            (
+                "a server with no answer",
+                Some(b"draft"),
+                usize::MAX,
+                (WRITTEN, None),
+            ),
+        ];
+        for (case, there, stale_looks, (kind, size)) in cases {
+            for from_memory in [false, true] {
+                let (dir, feed, handle, tags) = feed_fixture();
+                let root = dir.path();
+                let file = root.join("draft.txt");
+                handle.set_poll_time(ts(0));
+                let baseline = expect_page(feed.poll(root, &tags, None, 100).expect("baseline"));
+                std::fs::write(&file, b"draft").expect("file");
+                handle.emit_created(&file, ts(0));
+                let (changes, mut cursor) =
+                    poll_at(&feed, &handle, root, &tags, &baseline.next_cursor, ts(0));
+                assert!(changes.is_empty(), "{case}: {changes:?}");
+                match there {
+                    Some(body) if body != b"draft" => std::fs::write(&file, body).expect("a save"),
+                    Some(_) => {}
+                    None => std::fs::remove_file(&file).expect("remove"),
+                }
+
+                // The look before the end of the quiet window reads the memory
+                // of the system, and the one after it asks the server.
+                taken_root::ON_A_SHARE.set(Some(true));
+                let mut found = Vec::new();
+                for (at, is_first) in [(500, true), (1_600, false), (3_200, false), (5_000, false)]
+                {
+                    if is_first == from_memory && found.is_empty() {
+                        claim::STALE_LOOKS.set(stale_looks - usize::from(from_memory));
+                    }
+                    if is_first && from_memory {
+                        claim::NOT_THERE_BEFORE.with_borrow_mut(|paths| {
+                            paths.insert(file.clone(), std::io::ErrorKind::StaleNetworkFileHandle)
+                        });
+                    }
+                    let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(at));
+                    claim::NOT_THERE_BEFORE.with_borrow_mut(|paths| paths.clear());
+                    claim::STALE_LOOKS.set(0);
+                    cursor = next;
+                    found.extend(changes);
+                }
+                taken_root::ON_A_SHARE.set(None);
+                let expected = vec![("draft.txt".to_string(), kind.clone(), size)];
+                assert_eq!(found, expected, "{case}, from memory: {from_memory}");
+            }
+        }
     }
 
     #[test]
