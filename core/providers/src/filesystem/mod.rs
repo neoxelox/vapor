@@ -204,13 +204,11 @@ pub fn reap_if_stale_temp_file(path: &Path, name: &str, now: SystemTime) -> bool
 }
 
 fn is_stale_temp_entry(path: &Path, name: &str, now: SystemTime) -> bool {
-    // It stays alone when a device that is no Mac removes the staging file.
-    // macOS writes no folder with such a name.
-    let is_next_to_one = name.starts_with(constants::provider::TEMP_FILE_APPLE_DOUBLE_PREFIX);
-    (is_next_to_one || name.starts_with(constants::provider::TEMP_FILE_PREFIX))
-        && fs::symlink_metadata(path).is_ok_and(|metadata| {
-            (metadata.is_file() || !is_next_to_one) && is_stale_temp(&metadata, now)
-        })
+    // Not what macOS wrote next to such a file. A file of the user has a name of
+    // this kind while another version takes its place, and its Finder tags are
+    // in the file next to it, which can be old.
+    name.starts_with(constants::provider::TEMP_FILE_PREFIX)
+        && fs::symlink_metadata(path).is_ok_and(|metadata| is_stale_temp(&metadata, now))
 }
 
 /// Removes a staging folder that [`reap_if_stale_temp_file`] found
@@ -5694,23 +5692,12 @@ mod tests {
         ));
         assert!(fresh.exists(), "a young in-flight temp must survive");
 
-        // What macOS wrote next to a staging file goes by its age too. A
-        // folder of that name, and a file next to one of the user, stay.
-        let next_to = [
-            ("._.vapor-tmp-dl-old", false, false),
-            ("._.vapor-tmp-folder", true, true),
-            ("._keep.txt", false, true),
-        ];
-        for (name, is_folder, stays) in next_to {
+        // What macOS wrote next to such a file stays, however old it is.
+        for name in ["._.vapor-tmp-dl-old", "._.vapor-tmp-aside-op.photo.jpg"] {
             let path = dir.path().join(name);
-            match is_folder {
-                true => std::fs::create_dir(&path).expect("seed folder"),
-                false => std::fs::write(&path, b"attributes").expect("seed file"),
-            }
-            assert!(!reap_if_stale_temp_file(&path, name, now), "{name}");
-            assert!(path.exists(), "a young {name} stays");
+            std::fs::write(&path, b"attributes").expect("seed file");
             assert!(!reap_if_stale_temp_file(&path, name, stale_age), "{name}");
-            assert_eq!(path.exists(), stays, "an aged {name}");
+            assert!(path.exists(), "{name}");
         }
 
         // A real user file is never a candidate (no reserved prefix).
