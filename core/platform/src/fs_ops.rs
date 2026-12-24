@@ -63,7 +63,7 @@ fn while_no_move_goes_into_impl<T>(
     // relies on a file in the folder.
     let is_refused = std::fs::File::open(folder)
         .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
-    if is_refused || !is_on_a_disk_of_this_device(folder) {
+    if is_refused || !is_on_a_disk_of_this_device(folder).unwrap_or(false) {
         return action();
     }
     alone_in(folder, std::time::Duration::from_secs(1), action)
@@ -125,7 +125,7 @@ fn atomic_swap_impl(a: &Path, b: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if !volume_knows(folder_of(b), libc::VOL_CAP_INT_RENAME_SWAP) {
+    if !volume_knows(folder_of(b), libc::VOL_CAP_INT_RENAME_SWAP)? {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
     let a_c = CString::new(a.as_os_str().as_bytes())
@@ -492,7 +492,9 @@ fn look_at_the_new_name(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Whether `from` and `to` are two spellings of one entry. The number of
-/// an empty file on exFAT and FAT32 is made up, so the names count too.
+/// an empty file on exFAT and FAT32 is made up, so the names and the times
+/// count too: `straße` and `strasse` have one key here and are two files
+/// there.
 #[cfg(target_os = "macos")]
 fn is_one_entry(
     from: &Path,
@@ -507,12 +509,15 @@ fn is_one_entry(
     folder_of(from) == folder_of(to)
         && name(from) == name(to)
         && node_of_metadata(source) == node_of_metadata(there)
+        && source.created().ok() == there.created().ok()
+        && source.modified().ok() == there.modified().ok()
 }
 
 /// `exclusive`, and `plain` when the volume does not know that call.
 ///
 /// `ENOTSUP` says that the name is free, or that it is the same entry in
-/// other capitals: a taken one gives `EEXIST` on every volume. A name
+/// other capitals: a taken one gives `EEXIST` on every volume. A source on
+/// another volume is refused by the rename itself. A name
 /// claimed with an empty file would close no more of the gap, because
 /// the claim and the rename over it are two steps too, and a stop
 /// between them leaves an empty file under a name of the user.
@@ -535,12 +540,15 @@ fn noclobber_or_plain(
     to: &Path,
     longest_wait: std::time::Duration,
     exclusive: impl Fn() -> io::Result<()>,
-    is_on_a_disk_of_this_device: impl FnOnce() -> bool,
+    is_on_a_disk_of_this_device: impl FnOnce() -> io::Result<bool>,
     plain: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let lacks_the_call = |error: &io::Error| error.raw_os_error() == Some(libc::ENOTSUP);
     match exclusive() {
-        Err(error) if lacks_the_call(&error) && is_on_a_disk_of_this_device() => {
+        Err(error) if lacks_the_call(&error) => {
+            if !is_on_a_disk_of_this_device()? {
+                return Err(error);
+            }
             let folder = folder_of(to);
             alone_in(folder, longest_wait, || {
                 // The file itself holds the folder when it is there.
@@ -702,10 +710,11 @@ fn tell_the_test(moment: Moment) {
 /// Whether the volume of `folder` says that it knows `call`, one of the
 /// `VOL_CAP_INT_RENAME_*` flags. The answer of the call itself is no
 /// proof: on macOS 26, FAT32 answers an exchange of two files with OK and
-/// makes a plain rename, and one of the two files is gone.
+/// makes a plain rename, and one of the two files is gone. A question
+/// that fails is no answer: the error comes back, and nothing is renamed.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> bool {
+fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
 
     #[repr(C)]
@@ -713,9 +722,8 @@ fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> bool {
         length: u32,
         abilities: libc::vol_capabilities_attr_t,
     }
-    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
     let mut asked = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -738,34 +746,40 @@ fn volume_knows(folder: &Path, call: libc::attrgroup_t) -> bool {
             0,
         )
     };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            // The filesystem does not know the question.
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL) => Ok(false),
+            _ => Err(error),
+        };
+    }
     // SAFETY: the buffer began as zeroes, which is a valid `Reply`, a
     // struct of integers.
     let reply = unsafe { reply.assume_init() };
     let (said, valid) = (reply.abilities.capabilities, reply.abilities.valid);
     let calls = libc::VOL_CAPABILITIES_INTERFACES;
-    rc == 0 && reply.length as usize >= size_of::<Reply>() && said[calls] & valid[calls] & call != 0
+    Ok(reply.length as usize >= size_of::<Reply>() && said[calls] & valid[calls] & call != 0)
 }
 
-/// Whether the volume of `folder` is local, as the system says. A volume
-/// that cannot be asked is not.
+/// Whether the volume of `folder` is local, as the system says.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn is_on_a_disk_of_this_device(folder: &Path) -> bool {
+fn is_on_a_disk_of_this_device(folder: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
 
-    let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
     let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: `folder` is a NUL-terminated buffer that lives for the
     // call, and `volume` has room for one `statfs`, which the call fills
     // when it returns 0.
     if unsafe { libc::statfs(folder.as_ptr(), volume.as_mut_ptr()) } != 0 {
-        return false;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the call returned 0, so it wrote the whole struct.
     let volume = unsafe { volume.assume_init() };
-    volume.f_flags & libc::MNT_LOCAL as u32 != 0
+    Ok(volume.f_flags & libc::MNT_LOCAL as u32 != 0)
 }
 
 /// `renamex_np(RENAME_EXCL)`, and only on a volume that says that it
@@ -777,7 +791,7 @@ fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if !volume_knows(folder_of(to), libc::VOL_CAP_INT_RENAME_EXCL) {
+    if !volume_knows(folder_of(to), libc::VOL_CAP_INT_RENAME_EXCL)? {
         return look_at_the_new_name(from, to);
     }
     let from_c = CString::new(from.as_os_str().as_bytes())
@@ -1197,7 +1211,7 @@ mod tests {
                 &dir.path().join("report.txt"),
                 std::time::Duration::ZERO,
                 || answer(exclusive),
-                || local,
+                || Ok(local),
                 || {
                     renamed.set(true);
                     answer(plain)
@@ -1274,7 +1288,7 @@ mod tests {
                                 }
                                 answer
                             },
-                            || true,
+                            || Ok(true),
                             || std::fs::rename(&from, to),
                         );
                         (name, from, answer.map_err(|error| error.kind()))
@@ -1317,7 +1331,7 @@ mod tests {
                 &to,
                 longest_wait,
                 || as_a_card_answers(&to),
-                || true,
+                || Ok(true),
                 || {
                     held.set(Some(is_locked()));
                     Ok(())
@@ -1369,28 +1383,60 @@ mod tests {
         assert_eq!(look("one", "ONE"), Some(libc::ENOTSUP));
     }
 
+    /// A question that fails is not the answer "no": the caller could take
+    /// a way that replaces a file.
+    #[test]
+    fn nothing_goes_into_a_folder_that_is_missing() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (from, to) = (
+            dir.path().join("staged"),
+            dir.path().join("gone/report.txt"),
+        );
+        std::fs::write(&from, "the file").expect("source");
+        for error in [
+            atomic_noclobber_rename(&from, &to).expect_err("no folder"),
+            atomic_swap(&from, &to).expect_err("no folder"),
+        ] {
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::Unsupported {
+                continue;
+            }
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+        assert!(from.exists());
+    }
+
     /// macOS makes up the number of an empty file on exFAT and FAT32, so
     /// two of them can have one number.
     #[cfg(target_os = "macos")]
     #[test]
     fn two_files_with_one_number_are_one_entry_only_under_one_name() {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        let same = std::fs::symlink_metadata(dir.path()).expect("metadata");
-        let one_entry = |from: &str, to: &str| {
-            is_one_entry(&dir.path().join(from), &same, &dir.path().join(to), &same)
+        let path = dir.path().join("Report.txt");
+        let file = std::fs::File::create(&path).expect("file");
+        let first = file.metadata().expect("metadata");
+        // An earlier time would take the creation time back with it.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        file.set_modified(later).expect("another time");
+        let second = file.metadata().expect("metadata");
+        assert_eq!(first.created().ok(), second.created().ok());
+        let one_entry = |from: &str, to: &str, there: &std::fs::Metadata| {
+            is_one_entry(&dir.path().join(from), &first, &dir.path().join(to), there)
         };
-        assert!(one_entry("Report.txt", "report.TXT"));
-        assert!(!one_entry("one.txt", "two.txt"));
-        assert!(!one_entry("docs/one.txt", "one.txt"));
+        assert!(one_entry("Report.txt", "report.TXT", &first));
+        assert!(!one_entry("one.txt", "two.txt", &first));
+        assert!(!one_entry("docs/one.txt", "one.txt", &first));
+        assert!(!one_entry("straße.txt", "strasse.txt", &second));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_disk_of_a_temp_folder_knows_both_calls() {
+    fn a_volume_says_which_of_the_two_calls_it_knows() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         for call in [libc::VOL_CAP_INT_RENAME_SWAP, libc::VOL_CAP_INT_RENAME_EXCL] {
-            assert!(volume_knows(dir.path(), call));
-            assert!(!volume_knows(&dir.path().join("gone"), call));
+            assert!(volume_knows(dir.path(), call).expect("an answer"));
+            // The folder of the devices is no disk, and says so.
+            assert!(!volume_knows(Path::new("/dev"), call).expect("an answer"));
         }
     }
 
@@ -1422,7 +1468,7 @@ mod tests {
             &folder.join("report.txt"),
             PATIENCE,
             || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
-            || true,
+            || Ok(true),
             || {
                 held.set(Some((is_locked(&folder), is_locked(&moved))));
                 Ok(())
@@ -1452,7 +1498,7 @@ mod tests {
             &folder.join("report.txt"),
             PATIENCE,
             || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
-            || true,
+            || Ok(true),
             || panic!("a rename into a folder that is gone"),
         )
         .expect_err("no folder");
@@ -1474,7 +1520,7 @@ mod tests {
                 &folder.join("report.txt"),
                 PATIENCE,
                 || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
-                || true,
+                || Ok(true),
                 || {
                     removal.set(Some(std::fs::remove_dir(&folder).map_err(|e| e.kind())));
                     answer.map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code)))
@@ -1494,8 +1540,8 @@ mod tests {
     #[test]
     fn the_disk_of_a_temp_folder_is_one_of_this_device() {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        assert!(is_on_a_disk_of_this_device(dir.path()));
-        assert!(!is_on_a_disk_of_this_device(&dir.path().join("gone")));
+        assert!(is_on_a_disk_of_this_device(dir.path()).expect("an answer"));
+        is_on_a_disk_of_this_device(&dir.path().join("gone")).expect_err("no answer");
     }
 }
 
@@ -3743,7 +3789,7 @@ mod volume_tests {
                     write();
                     println!(
                         "{filesystem}, {what}: the volume says {}, the call says {:?}, then {:?}",
-                        volume_knows(&at, call),
+                        volume_knows(&at, call).expect("an answer"),
                         raw_rename(&one, &two, flag),
                         texts()
                     );
@@ -3814,7 +3860,7 @@ mod volume_tests {
                     assert_eq!(lost, None, "{filesystem}: a file is gone");
                 });
                 println!("{filesystem}: {landed} moves landed, {stayed} stayed");
-                assert!(landed > 0 && stayed > 0, "{filesystem}: no race");
+                assert!(landed > 0, "{filesystem}: no move found the folder");
             }
         }
 

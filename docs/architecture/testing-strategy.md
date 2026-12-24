@@ -537,6 +537,11 @@ that is not a virtual machine. `tools/vm/workloads/disks.sh` builds them
 and runs them in a manual guest. The same cases run in Tier 1 against
 the fake list of mounts.
 
+The ones whose name ends in `on_a_card` attach an exFAT and a FAT32
+image, and what a card does there differs between versions of macOS. So
+`./scripts/e2e.sh --full` runs them too, before the scenarios, in the
+macOS job of CI.
+
 ### Soak tests (Tier S; release gate and on demand)
 
 `./scripts/soak.sh` runs the real binaries under hours of seeded file

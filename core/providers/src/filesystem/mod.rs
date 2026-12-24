@@ -3679,9 +3679,13 @@ fn exchange_into_place(
         Err(error) => return Err(ExchangeError::Commit(error)),
     }
     if nothing_is_at(temp_path) {
-        // The system said OK to a call that the volume does not know, and
-        // made a plain rename. The upload is in place, and no other
-        // writer is seen, as on each volume with no exchange.
+        // The upload is in place. Something removed the replaced file, or
+        // the volume said that it knows the call and made a plain rename.
+        // Nobody can compare that file any more.
+        crate::logging::warning(
+            "The version that an upload replaced was gone before Vapor could compare it; when another writer had just put it there, it is lost",
+            &[("path", target.display().to_string())],
+        );
         return Ok(None);
     }
     let replaced = temp_path;
