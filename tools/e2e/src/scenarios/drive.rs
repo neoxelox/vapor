@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use vapor_shared::constants;
 
@@ -258,6 +258,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: NEEDS_UNIX,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(another_folder_where_the_cloud_moved_one_away(ctx)),
+        },
+        Scenario {
+            id: "S294",
+            name: "drive-packages-of-one-shape",
+            proves: "with Google Drive, packages whose files all have the date that npm gives them, and the same names and sizes: two get another name while a new one takes the place of the first, and a new version comes next to an old one that goes. Each file in the cloud holds its own content, and none that of another package",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(packages_of_one_shape_keep_their_content(ctx)),
         },
         Scenario {
             id: "S282",
@@ -1897,6 +1905,99 @@ fn another_folder_where_the_cloud_moved_one_away(ctx: &mut Ctx) -> Result<(), Fa
         trash_entries(ctx, &home)? == 0,
         "a file went to the trash of this device"
     );
+    Ok(())
+}
+
+fn packages_of_one_shape_keep_their_content(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let here = |path: &str| home.local.join(path);
+    // The date that npm gives each file. The files of all packages have the
+    // same names and sizes.
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(499_162_500);
+    // A tool writes a package next to the root and renames it into place, so
+    // the watcher reports the folder and none of its files.
+    let staged = home.local.with_file_name("staged packages");
+    let write = |folder: &str, label: &str| -> Result<(), Failure> {
+        for (name, body) in [
+            ("LICENSE", "the same for all".to_string()),
+            ("index.js", format!("module.exports = '{label}';")),
+            ("package.json", format!("{{\"name\": \"{label}\"}}")),
+        ] {
+            let file = staged.join(folder).join(name);
+            write_file(&file, &body)?;
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(time)?;
+        }
+        Ok(())
+    };
+    let put = |folder: &str| fs::rename(staged.join(folder), here(folder));
+    for (folder, label) in [
+        ("left", "left-1"),
+        ("right", "right1"),
+        ("lib-1.0", "lib1.0"),
+    ] {
+        write(folder, label)?;
+        put(folder)?;
+    }
+    write_file(&here("stays.txt"), document("stays"))?;
+    ctx.settle(TO_THE_CLOUD)?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the first files in the cloud", || {
+        Ok(cloud.listing()?.files.len() == 10)
+    })?;
+    ctx.cli().reconcile()?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // A tool keeps the old packages under another name and puts a new one at
+    // the place of the first.
+    write("left", "left-2")?;
+    write("lib-1.1", "lib1.1")?;
+    let started = Instant::now();
+    fs::rename(here("left"), here("left.old"))?;
+    fs::rename(here("right"), here("right.old"))?;
+    put("left")?;
+    // And a new version next to the old one, which goes.
+    put("lib-1.1")?;
+    fs::remove_dir_all(here("lib-1.0"))?;
+
+    let mut wanted = vec![("stays.txt".to_string(), document("stays"))];
+    for (folder, label) in [
+        ("left", "left-2"),
+        ("left.old", "left-1"),
+        ("lib-1.1", "lib1.1"),
+        ("right.old", "right1"),
+    ] {
+        wanted.push((format!("{folder}/LICENSE"), b"the same for all".to_vec()));
+        let index = format!("module.exports = '{label}';");
+        wanted.push((format!("{folder}/index.js"), index.into_bytes()));
+        let json = format!("{{\"name\": \"{label}\"}}");
+        wanted.push((format!("{folder}/package.json"), json.into_bytes()));
+    }
+    wait_for_the_cloud(TO_THE_CLOUD, "each package in the cloud", || {
+        Ok(cloud.listing()?.files.len() == wanted.len())
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.cli().reconcile()?;
+    ctx.settle(TO_THE_CLOUD)?;
+    measured(ctx, "packages of one shape", started);
+
+    let there = cloud.listing()?;
+    ensure!(
+        there.files.len() == wanted.len(),
+        "the cloud holds {:?}",
+        there.files.keys().collect::<Vec<_>>()
+    );
+    for (path, body) in &wanted {
+        ensure!(
+            file_holds(&here(path), body),
+            "{path} changed on this device"
+        );
+        ensure!(
+            cloud.read(path)?.as_ref() == Some(body),
+            "the cloud holds the content of another file at {path}"
+        );
+    }
     Ok(())
 }
 

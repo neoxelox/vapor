@@ -425,7 +425,7 @@ pub(crate) fn other_folders_are_there_now(
     for folder in made_again {
         match named.iter().find(|(path, ..)| path == folder) {
             Some((_, id, folder_here)) => {
-                state_db.record_synced_folder_as(folder, id, folder_here.clone(), now)?
+                state_db.record_synced_folder_as(folder, id, folder_here.clone(), now)?;
             }
             None => state_db.forget_synced_folder_id(folder, now)?,
         }

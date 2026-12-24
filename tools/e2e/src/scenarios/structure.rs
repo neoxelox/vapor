@@ -95,11 +95,11 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "S169",
-            name: "edited-copy-of-a-removed-folder-moves-it",
-            proves: "a copy of a synced folder that keeps the times of its files, with an edit in two of them, made while Vapor does not run and with the folder itself removed, is one move of the cloud folder to the name of the copy at the next start (same inode); the two edits are sent after it, and nothing goes to a trash",
+            name: "edited-copy-of-a-removed-folder-is-a-new-folder",
+            proves: "a copy of a synced folder that keeps the times of its files, with an edit in two of them, made while Vapor does not run and with the folder itself removed, is a new folder in the cloud at the next start and not the old one under another name: it holds each file one time and the two edits, on both sides, the old cloud folder goes, and there is no conflict copy and no question",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
-            run: edited_copy_of_a_removed_folder_moves_it,
+            run: edited_copy_of_a_removed_folder_is_a_new_folder,
         },
         Scenario {
             id: "S170",
@@ -2066,12 +2066,14 @@ fn local_folder_rename_after_edits_is_one_move(ctx: &mut Ctx) -> Result<(), Fail
     )
 }
 
-fn edited_copy_of_a_removed_folder_moves_it(ctx: &mut Ctx) -> Result<(), Failure> {
+fn edited_copy_of_a_removed_folder_is_a_new_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     let first = start_primary(ctx)?;
     let names = synced_reports(ctx)?;
+    // After a scan the index knows which folder of this device it is.
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
     let folder = inode_of(&home.cloud.join("reports"))?;
-    let objects = inodes_of(&home.cloud.join("reports"), &names)?;
 
     // While Vapor does not run, the folder is copied with the times of
     // its files, two files of the copy change, and the folder goes.
@@ -2091,15 +2093,46 @@ fn edited_copy_of_a_removed_folder_moves_it(ctx: &mut Ctx) -> Result<(), Failure
     }
     fs::remove_dir_all(&original)?;
     ctx.start_daemon()?;
+    let there = home.cloud.join("reports-copy");
+    for name in EDITED_REPORTS {
+        ctx.wait_until(
+            Duration::from_secs(90),
+            &format!("the edit of {name} in the cloud"),
+            || read_string(&there.join(name)).is_ok_and(|text| text == edited_report(name)),
+        )?;
+    }
     ctx.wait_absent(&home.cloud.join("reports"), Duration::from_secs(90))?;
+    ctx.settle(Duration::from_secs(90))?;
 
-    ensure_edited_folder_is_one_move(
-        ctx,
-        &home.cloud.join("reports-copy"),
-        &names,
-        folder,
-        &objects,
-    )
+    ensure!(
+        inode_of(&there)? != folder,
+        "a copy is another folder than the one that it was made from"
+    );
+    for root in [&home.local, &home.cloud] {
+        let copy = root.join("reports-copy");
+        ensure!(
+            stored_names(root) == ["reports-copy"] && stored_names(&copy) == names,
+            "the copy with each file one time, and nothing else: {:?}, {:?}",
+            stored_names(root),
+            stored_names(&copy)
+        );
+        for (number, name) in names.iter().enumerate() {
+            let wanted = match EDITED_REPORTS.contains(&name.as_str()) {
+                true => edited_report(name),
+                false => format!("report {number}\n"),
+            };
+            ensure!(
+                read_string(&copy.join(name))? == wanted,
+                "{name} must hold what this device wrote"
+            );
+        }
+    }
+    let decisions = ctx.cli().json(&["decisions", "list", "--json"])?;
+    ensure!(
+        decisions["decisions"].as_array().is_some_and(Vec::is_empty),
+        "a copy must not ask a question: {decisions}"
+    );
+    Ok(())
 }
 
 fn files_moved_behind_a_slow_upload_are_moves(ctx: &mut Ctx) -> Result<(), Failure> {

@@ -46,7 +46,8 @@ pub(crate) enum CloudMove {
     RenamedOnDevice,
     /// This device had the entry under the cloud's path already, with
     /// its index rows: the feed said what the device knows (a move
-    /// that it made itself, most of the time).
+    /// that it made itself, most of the time). Or both sides gave one entry
+    /// the same name, and a comparison of the two waits in the queue.
     AlreadyThere,
     /// The entry keeps the path it has on this device, and the cloud
     /// object is owed one move to that path.
@@ -172,8 +173,7 @@ impl DeviceRenames<'_> {
                 }
                 // The cloud gave the entry the name of this device.
                 self.state_db.remove_name_carry(&carry.new)?;
-                self.move_rows(&carry.rows_at, to, is_folder)?;
-                return Ok(CloudMove::RenamedOnDevice);
+                return self.take_the_common_name(&carry.rows_at, to, is_folder);
             }
             let moved = NameCarry {
                 cloud_at: to.to_path_buf(),
@@ -280,8 +280,7 @@ impl DeviceRenames<'_> {
                 if owed_moves_clash(self.state_db, &[from, to], None)? {
                     return Ok(CloudMove::FileByFile(OWED_MOVE_IN_THE_WAY.to_string()));
                 }
-                self.move_rows(from, to, is_folder)?;
-                return Ok(CloudMove::RenamedOnDevice);
+                return self.take_the_common_name(from, to, is_folder);
             }
             let owed = NameCarry {
                 new: here.clone(),
@@ -386,8 +385,10 @@ impl DeviceRenames<'_> {
         is_folder: bool,
     ) -> Result<Result<(), NotRenamed>, StateDbError> {
         let refused = |reason: &str| Ok(Err(NotRenamed::Refused(reason.to_string())));
+        let was_at_its_place =
+            here == rows_at || is_surely_the_entry(self.state_db, rows_at, here)?;
         if here == to {
-            self.move_rows(rows_at, to, is_folder)?;
+            self.move_rows(rows_at, to, is_folder, was_at_its_place)?;
             return Ok(Ok(()));
         }
         let inside = |path: &Path| path != self.local_root && path.starts_with(self.local_root);
@@ -517,7 +518,7 @@ impl DeviceRenames<'_> {
                 self.state_db.rekey_name_carries_under(path, to)?;
             }
         }
-        self.move_rows(rows_at, to, is_folder)?;
+        self.move_rows(rows_at, to, is_folder, was_at_its_place)?;
         self.renamed.push((here.to_path_buf(), to.to_path_buf()));
         // The entry left its folder. A folder that holds nothing of
         // the user now may be gone from the cloud: it is asked about,
@@ -544,16 +545,30 @@ impl DeviceRenames<'_> {
     }
 
     /// Moves the index rows, the folder rows, and the name aliases of
-    /// the entry at `from` to `to`.
-    fn move_rows(&mut self, from: &Path, to: &Path, is_folder: bool) -> Result<(), StateDbError> {
+    /// the entry at `from` to `to`, where the entry is on this device now.
+    ///
+    /// An entry that was at `from` until now (`was_at_its_place`) is the one
+    /// of the rows, and so is a folder that the index knows. Any other one was
+    /// found by names, sizes, and times: its content is compared one time.
+    fn move_rows(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        is_folder: bool,
+        was_at_its_place: bool,
+    ) -> Result<(), StateDbError> {
         if from == to {
             return Ok(());
         }
+        let is_surely_the_entry = was_at_its_place
+            || (is_folder && self.state_db.is_the_folder_of_the_rows_at(from, to)? == Some(true));
         if !is_folder {
             self.state_db.rekey_sync_index(from, to)?;
             crate::type_mismatch::after_rows_moved(self.state_db, from, to)?;
-            return self.state_db.touch_sync_index_tree(to, self.now);
+            self.state_db.touch_sync_index_tree(to, self.now)?;
+            return self.compare_what_was_found(to, is_folder, is_surely_the_entry);
         }
+        let some_went = self.state_db.forget_rows_older_than_their_folder(from)?;
         self.state_db.rekey_sync_index_under(from, to)?;
         crate::type_mismatch::after_rows_moved(self.state_db, from, to)?;
         // The rows are new at their path: a removal of a folder above
@@ -570,8 +585,78 @@ impl DeviceRenames<'_> {
                 remote_to.as_str(),
             )?;
         }
+        self.compare_what_was_found(to, is_folder, is_surely_the_entry && !some_went)
+    }
+
+    /// The entry of the rows at `from` is at `to` in the cloud, and the one that
+    /// a look found on this device is there too. A folder that the index knows
+    /// takes the rows along, and so does an entry that only got other capitals.
+    /// Any other entry can be another one with the same
+    /// names, sizes, and times: the two sides are compared by content as a pair
+    /// that never synced, which keeps both versions where they differ.
+    fn take_the_common_name(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        is_folder: bool,
+    ) -> Result<CloudMove, StateDbError> {
+        if is_surely_the_entry(self.state_db, from, to)? {
+            self.move_rows(from, to, is_folder, true)?;
+            return Ok(CloudMove::RenamedOnDevice);
+        }
+        self.state_db.remove_sync_index_tree(from)?;
+        self.queue_a_comparison(to, is_folder)?;
+        Ok(CloudMove::AlreadyThere)
+    }
+
+    /// The end of [`Self::move_rows`]: an entry that was found by a look is
+    /// compared by its content, on a worker, before a time vouches for it.
+    fn compare_what_was_found(
+        &mut self,
+        at: &Path,
+        is_folder: bool,
+        is_surely_the_entry: bool,
+    ) -> Result<(), StateDbError> {
+        if is_surely_the_entry {
+            return Ok(());
+        }
+        self.state_db.compare_the_content_at_and_under(at)?;
+        self.queue_a_comparison(at, is_folder)
+    }
+
+    /// Asks for the comparison of the entry at `at` with the cloud. The planner
+    /// of an upload reads the file here, and sends nothing when the cloud holds
+    /// the same content.
+    fn queue_a_comparison(&mut self, at: &Path, is_folder: bool) -> Result<(), StateDbError> {
+        let kind = if is_folder {
+            PendingIntentKind::ReconcileSubtree
+        } else if self.sync_mode.allows_local_to_remote() {
+            PendingIntentKind::Upload
+        } else {
+            PendingIntentKind::Download
+        };
+        self.state_db.enqueue_intents_coalesced(
+            &[(at.to_path_buf(), kind, self.now)],
+            crate::safeguards::IntentSource::Fresh,
+        )?;
         Ok(())
     }
+}
+
+/// Whether the entry at `at` is surely the one of the index rows at `rows_at`.
+/// The number of a folder decides. Where none says it, the path can: it is the
+/// same one, or the volume folds names and the entry only got other capitals.
+pub(crate) fn is_surely_the_entry(
+    state_db: &DurableStateDb,
+    rows_at: &Path,
+    at: &Path,
+) -> Result<bool, StateDbError> {
+    Ok(state_db
+        .is_the_folder_of_the_rows_at(rows_at, at)?
+        .unwrap_or_else(|| {
+            rows_at == at
+                || crate::name_collision::colliding_local_path(rows_at).as_deref() == Some(at)
+        }))
 }
 
 /// The entry in the folder of `gone` that is the one the index holds
@@ -870,9 +955,20 @@ pub(crate) fn holds_what_the_index_describes(
         .is_some_and(|row| file_is_what_its_row_holds(candidate, &row)))
 }
 
+/// The first index rows under `folder`: the files that tell it from another.
+pub(crate) fn rows_that_tell_a_folder(
+    state_db: &DurableStateDb,
+    folder: &Path,
+) -> Result<Vec<crate::state_db::SyncIndexEntry>, StateDbError> {
+    state_db.sync_index_first_rows_under(folder, TWIN_EVIDENCE_ROWS)
+}
+
 /// Whether the file at `path` has the size and the modification time
 /// of `row`. A link is no file.
-fn file_is_what_its_row_holds(path: &Path, row: &crate::state_db::SyncIndexEntry) -> bool {
+pub(crate) fn file_is_what_its_row_holds(
+    path: &Path,
+    row: &crate::state_db::SyncIndexEntry,
+) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| {
         metadata.is_file() && row.matches_local(metadata.len(), metadata.modified().ok())
     })
@@ -893,6 +989,11 @@ fn is_a_file(path: &Path) -> bool {
 
 /// The folder half of [`holds_what_the_index_describes`], for a caller
 /// that has read `rows`, the first index rows under `rows_at`.
+///
+/// Names, sizes, and times can be the same in two folders with other
+/// content: an archive and a package tool give each file one fixed time. So
+/// where the volume tells folders apart, the folder of the rows is only the
+/// one that the index knows ([`DurableStateDb::is_the_folder_of_the_rows_at`]).
 ///
 /// The first row is looked at before anything else: a folder that does
 /// not hold its file fails there, with one `stat`.
@@ -916,9 +1017,16 @@ fn folder_holds_the_rows(
     {
         return Ok(false);
     }
+    let is_the_folder = state_db.is_the_folder_of_the_rows_at(rows_at, candidate)?;
+    if is_the_folder == Some(false) {
+        return Ok(false);
+    }
     let mut unchanged = 0;
     let each_is_a_file = holds_the_files_of_the_rows(candidate, rows_at, rows, |file, row| {
-        if file_is_what_its_row_holds(file, row) {
+        // A row that waits for its comparison says nothing against the folder
+        // that the index knows.
+        let waits = is_the_folder == Some(true) && row.local_modified_at.is_none();
+        if waits || file_is_what_its_row_holds(file, row) {
             unchanged += 1;
             true
         } else {
@@ -1534,11 +1642,13 @@ pub(crate) fn folder_renamed_on_this_device(
 /// With no folder deletion in the queue, nothing more is read. The
 /// queue is read one time in a tick, and the files of a pair one time
 /// while the answer stands (`pairs`). Two folders that could each be
-/// the old place mean no pairing.
+/// the old place mean no pairing. So does a row of the old folder that has
+/// the size and the time of `file` and another hash than `content_hash`.
 pub(crate) fn folder_moved_to_a_place_of_new_files(
     state_db: &DurableStateDb,
     local_root: &Path,
     file: &Path,
+    content_hash: &str,
     left_out: &dyn Fn(&Path) -> bool,
     pairs: &mut FolderPairs,
 ) -> Result<Option<(PathBuf, PathBuf)>, StateDbError> {
@@ -1575,7 +1685,13 @@ pub(crate) fn folder_moved_to_a_place_of_new_files(
             {
                 continue;
             }
-            if !holds_what_the_index_describes(state_db, &new, old, true)? {
+            let has_another_content = match file.strip_prefix(&new) {
+                Ok(below) => state_db.sync_index(&old.join(below))?.is_some_and(|row| {
+                    row.content_hash != content_hash && file_is_what_its_row_holds(file, &row)
+                }),
+                Err(_) => false,
+            };
+            if has_another_content || !holds_what_the_index_describes(state_db, &new, old, true)? {
                 pairs.remember_not_paired(pair);
             } else if moved.is_some() {
                 return Ok(None);
@@ -2499,8 +2615,12 @@ mod tests {
 
                 let case = format!("{looks:?}, link: {link}: {settled:?}");
                 assert_eq!(matches!(settled, CloudMove::FileByFile(_)), link, "{case}");
-                let follows = !link || matches!(looks, Looks::SyncedAtTheNewPlace);
-                assert_eq!(fixture.has_row("Docs/a.jpg"), follows, "{case}");
+                // Nothing but the size and the time says that it is the entry,
+                // so the two sides are compared as a pair with no row.
+                let is_synced = matches!(looks, Looks::SyncedAtTheNewPlace);
+                assert_eq!(fixture.has_row("Docs/a.jpg"), is_synced, "{case}");
+                let queued = fixture.state_db.queued_kinds_at(&to).expect("queue");
+                assert!(link || is_synced || !queued.is_empty(), "{case}");
             }
         }
     }
@@ -2562,20 +2682,41 @@ mod tests {
         }
 
         // The cloud moved the entry to the name that this device gave it.
+        for is_known in [true, false] {
+            the_cloud_gave_the_name_of_this_device(is_known);
+        }
+    }
+
+    /// `is_known`: the index has the number of the folder.
+    fn the_cloud_gave_the_name_of_this_device(is_known: bool) {
         let mut fixture = Fixture::new();
         let root = fixture.root.clone();
         fixture.synced("Photos/a.jpg", b"aaa");
-        fs::rename(root.join("Photos"), root.join("Pictures")).expect("renamed here");
         let (old, new) = (root.join("Photos"), root.join("Pictures"));
+        if is_known {
+            fixture
+                .state_db
+                .record_synced_folder(&old, "id-photos", now())
+                .expect("the folder");
+        }
+        fs::rename(&old, &new).expect("renamed here");
         fixture.owe(&new, &old, &old);
+        let is_known = is_known && crate::root_identity::what_tells_a_folder_inside(&new).is_some();
 
         let outcome = fixture
             .renames(SyncMode::TwoWay)
             .settle(&old, &new, true, None)
             .expect("settle");
 
-        assert_eq!(outcome, CloudMove::RenamedOnDevice);
-        assert!(fixture.has_row("Pictures/a.jpg"));
+        let queued = fixture.state_db.queued_kinds_at(&new).expect("queue");
+        if is_known {
+            assert_eq!(outcome, CloudMove::RenamedOnDevice);
+            assert!(fixture.has_row("Pictures/a.jpg"));
+        } else {
+            assert_eq!(outcome, CloudMove::AlreadyThere);
+            assert!(!fixture.has_row("Pictures/a.jpg"));
+            assert!(queued.contains(&PendingIntentKind::ReconcileSubtree));
+        }
         assert!(
             fixture.state_db.name_carries().expect("read").is_empty(),
             "no move is owed: the cloud has the name"
@@ -3164,6 +3305,7 @@ mod tests {
             &fixture.state_db,
             &fixture.root,
             &fixture.root.join(name),
+            "the hash of a new file",
             left_out,
             pairs,
         )
@@ -3209,6 +3351,15 @@ mod tests {
         assert_eq!(
             gate(&fixture, &mut pairs, new_file, &nothing_left_out),
             moved
+        );
+
+        // A file with the size and the time of its row and another content
+        // is in another folder.
+        let mut other_pairs = FolderPairs::default();
+        let same_shape = "Archive/Photos/a.jpg";
+        assert_eq!(
+            gate(&fixture, &mut other_pairs, same_shape, &nothing_left_out),
+            None
         );
 
         // A folder that is out of sync, at the old place or at the new
@@ -3450,6 +3601,32 @@ mod tests {
         }
     }
 
+    /// On a volume that folds names, a folder with other capitals is the one of
+    /// the rows. Another folder with that name is not, where the volume tells
+    /// the two apart.
+    #[test]
+    fn another_folder_with_other_capitals_is_not_the_one_of_the_rows() {
+        let mut fixture = Fixture::new();
+        let root = fixture.root.clone();
+        if !crate::name_collision::folds_case_at(&root) {
+            return;
+        }
+        fixture.synced("Photos/a.jpg", b"aaa");
+        let (rows_at, here) = (root.join("Photos"), root.join("photos"));
+        fixture
+            .state_db
+            .record_synced_folder(&rows_at, "id-photos", now())
+            .expect("folder id");
+        let is_known = crate::root_identity::what_tells_a_folder_inside(&rows_at).is_some();
+        fs::rename(&rows_at, &here).expect("other capitals");
+        assert!(is_surely_the_entry(&fixture.state_db, &rows_at, &here).expect("look"));
+
+        fs::rename(&here, root.join("old")).expect("away");
+        fs::create_dir(&here).expect("another folder");
+        let is_the_entry = is_surely_the_entry(&fixture.state_db, &rows_at, &here);
+        assert_eq!(is_the_entry.expect("look"), !is_known);
+    }
+
     #[test]
     fn a_move_from_the_path_of_the_rows_of_an_owed_move_takes_that_move_along() {
         // This device renamed `Photos` to `Pics`, and the cloud renamed
@@ -3483,9 +3660,18 @@ mod tests {
                 .expect("settle");
 
             if second == "Pics" {
-                assert_eq!(moved, CloudMove::RenamedOnDevice);
+                // With no number of the folder, the two sides are compared as
+                // a pair with no row.
+                let is_known =
+                    crate::root_identity::what_tells_a_folder_inside(&root.join("Pics")).is_some();
+                let expected = match is_known {
+                    true => CloudMove::RenamedOnDevice,
+                    false => CloudMove::AlreadyThere,
+                };
+                assert_eq!(moved, expected);
                 assert!(fixture.state_db.name_carries().expect("read").is_empty());
-                assert!(fixture.has_row("Pics/a.jpg") && !fixture.has_row("Photos/a.jpg"));
+                assert_eq!(fixture.has_row("Pics/a.jpg"), is_known);
+                assert!(!fixture.has_row("Photos/a.jpg"));
             } else {
                 assert_eq!(moved, CloudMove::OwedToCloud(root.join("Pics")));
                 assert_eq!(

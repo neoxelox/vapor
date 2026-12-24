@@ -1914,11 +1914,11 @@ old path.
 
 The row of a folder also holds what tells the folder of this device from
 another one at the same path: its number on the volume
-(`sync_folders.folder_here`). It is written with the id. An upload into the
-cloud folder of that id writes it again, for the folder that this device had
-before the file was read: some programs save a folder as a whole, as a new
-one that takes the name, and the user can also put another folder there
-while the upload runs. It counts on a file system of this device: APFS and
+(`sync_folders.folder_here`). It is written with the id, and alone where the
+cloud gives no ids. An upload into the cloud folder writes it again, for the
+folder that this device had before the file was read: some programs save a
+folder as a whole, as a new one that takes the name, and the user can also put
+another folder there while the upload runs. It counts on a file system of this device: APFS and
 HFS+ on a Mac, and the native ones on Linux. A Mac gives no number a second
 time (HFS+ can, after four billion), so the number alone counts there: a tool
 that gives a folder an older time (`touch -t`, `rsync -a`) also changes the
@@ -2358,10 +2358,59 @@ share, rounded up, so one to three rows need all of them. Each of
 those files is reached through folders of the new folder itself: a
 file behind a link is none of its files. A file among those 16 that
 left, or more than a quarter of them that changed, means no pairing.
-A file that changed goes up after the move, as an upload into the
-moved folder. So a copy that kept the times of its files, with a few
-edits, whose original is gone, moves as the original. So does a second folder that could
-be the old name, or the new one. A folder that an ignore rule hides, a
+A second folder that could be the old name, or the new one, means none
+either. A file that changed goes up after the move, as an upload into the
+moved folder.
+
+Names, sizes, and times do not prove a folder. A package tool and an archive
+give each file one fixed time, and a new version of a package can have files of
+the same sizes next to the old one. So two more things count:
+
+- **The number of the folder on its volume** (`sync_folders.folder_here`).
+  Where the index has it and the volume tells folders apart, a folder with
+  another number is another folder, also one with the same files. A copy whose
+  original is gone goes up file by file then.
+- **The content, one time.** Where no number says that it is the folder
+  (exFAT, FAT32, a share, Windows today, or a folder that no scan and no
+  transfer saw before), the worker that sends the move first reads the files
+  that the pair rests on: the first 16, or each file when the cloud moved the
+  folder too. With another content in one of them it sends no move, and the
+  two names are worked file by file: the object at the old name can be one
+  that another device kept, and an upload to the new name would replace it.
+  When the cloud moved the folder too, a file that changed or left here ends
+  the pair as well. So on such a volume a folder that both sides renamed, with
+  an edit in it, becomes two folders. After the move the rows are at the new
+  name without the time of the file here. The comparison that follows reads
+  each file one time, on a worker and at the pace of the throttle. The same
+  content gets its time back, and other content is an edit and goes up. A file
+  that was found by its size and its time is compared in the same way.
+
+When another folder took a path, the older rows under it describe the files of the
+folder before (`sync_folders.another_since_ms`). They are no evidence for a removal
+in the cloud: a copy from a backup can have the same files, and the user put them
+there. The first upload from the new folder asks for a scan of it. The scan renews
+the row of each file that both sides have, and a file that only this device has goes
+up. When the folder gets another path first, its older rows go, and the files are
+compared as ones that never synced.
+
+When both sides gave an entry the same new name and no number proves it, the two
+are compared as a pair that never synced, which keeps both versions where they
+differ. While the cloud is owed the move of a folder, the number at its old path
+stays the one of that folder, also when another folder there goes up. A file that
+the user changed just before its folder got another name loses its time too: the
+event of the change says so, and the size and the time can be the same.
+
+A file at the gate that has the size and the time of its row in the old folder
+and another content ends the pair at once. A cloud object is told in the same way:
+a scan that finds another id at the path of a synced file compares the content,
+also when the size and the time are the same. One case is left: when only a scan
+sees that a folder was replaced by one with files of the same names, sizes, and
+times at the same path, the size and the time count, as in each scan. After a whole disk came back from a
+backup, each folder has another number. The files of a folder that gets another
+name before the first scan of that device are read one time and move one by one,
+and nothing is lost.
+
+A folder that an ignore rule hides, a
 folder on another volume, and index rows that were out of sight take
 part in none. Neither does a name that the cloud cannot hold, or a
 folder with a name at, under, or above a name of another move that the

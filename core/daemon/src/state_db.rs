@@ -12,7 +12,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 14;
+const CURRENT_SCHEMA_VERSION: i64 = 15;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -3293,20 +3293,115 @@ impl DurableStateDb {
     /// [`Self::synced_row`] for a removal in the cloud that would remove
     /// the file here. The row of a file that an ignore rule hid is no
     /// evidence for it, and neither is one of an entry that is elsewhere
-    /// ([`Self::row_is_of_an_entry_elsewhere`]).
+    /// ([`Self::row_is_of_an_entry_elsewhere`]), nor one that is older than
+    /// the folder that is there now ([`Self::is_older_than_its_folder`]).
     pub fn row_behind_a_cloud_removal(
         &self,
         path: &Path,
     ) -> Result<Option<SyncIndexEntry>, StateDbError> {
         Ok(match self.synced_row(path)? {
-            Some(_)
+            Some(row)
                 if self.sync_index_was_hidden_by_a_rule(path)?
-                    || self.row_is_of_an_entry_elsewhere(path)? =>
+                    || self.row_is_of_an_entry_elsewhere(path)?
+                    || self.is_older_than_its_folder(&row)? =>
             {
                 None
             }
             row => row,
         })
+    }
+
+    /// Whether another folder took a place above the file of `row` after the
+    /// row was written, and no look found the file on both sides since. The
+    /// file that is there can be a new one with the content of the old one.
+    fn is_older_than_its_folder(&self, row: &SyncIndexEntry) -> Result<bool, StateDbError> {
+        let written_at = system_time_to_millis(row.updated_at)?;
+        for folder in row.path.ancestors().skip(1) {
+            if self
+                .another_folder_since(folder)?
+                .is_some_and(|since| written_at <= since)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn another_folder_since(&self, folder: &Path) -> Result<Option<i64>, StateDbError> {
+        let since: Option<Option<i64>> = self
+            .connection
+            .prepare_cached("SELECT another_since_ms FROM sync_folders WHERE path_text = ?")?
+            .query_row(params![path_to_text(folder)?], |row| row.get(0))
+            .optional()?;
+        Ok(since.flatten())
+    }
+
+    /// Since when, in milliseconds, another folder is at `folder` or above it:
+    /// the last one that has older rows under it.
+    pub(crate) fn another_folder_at_or_above_since(
+        &self,
+        folder: &Path,
+    ) -> Result<Option<i64>, StateDbError> {
+        let mut last = None;
+        for folder in folder.ancestors() {
+            last = last.max(self.another_folder_since(folder)?);
+        }
+        Ok(last)
+    }
+
+    /// [`Self::another_folder_at_or_above_since`], when the folder took the path
+    /// before `listed_at`: an older list says nothing about its files.
+    pub(crate) fn another_folder_in_a_list_since(
+        &self,
+        folder: &Path,
+        listed_at: SystemTime,
+    ) -> Result<Option<i64>, StateDbError> {
+        let listed_at = system_time_to_millis(listed_at)?;
+        let since = self.another_folder_at_or_above_since(folder)?;
+        Ok(since.filter(|since| *since <= listed_at))
+    }
+
+    /// Both sides have the file `path` now. A row that is not newer than `since`
+    /// is one of the file that is there from now on. One with no local time was
+    /// not compared with a file here, and the row of a look is known by its time
+    /// ([`Self::is_row_of_a_look`]): it stays as it is.
+    pub(crate) fn renew_a_row_from_before(
+        &mut self,
+        path: &Path,
+        since: i64,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET updated_at_ms = max(?2, ?3 + 1)
+                 WHERE path_text = ?1 AND updated_at_ms <= ?3
+                   AND local_modified_at_ms IS NOT NULL",
+            )?
+            .execute(params![
+                path_to_text(path)?,
+                system_time_to_millis(now)?,
+                since
+            ])?;
+        Ok(())
+    }
+
+    /// Forgets when another folder took the place `folder`, once no row under
+    /// it is older.
+    fn end_another_folder(&mut self, folder: &Path) -> Result<(), StateDbError> {
+        if self.another_folder_since(folder)?.is_none() {
+            return Ok(());
+        }
+        let (lower, upper) = rows_under_bounds(folder)?;
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_folders SET another_since_ms = NULL
+                 WHERE path_text = ?1 AND NOT EXISTS (
+                     SELECT 1 FROM sync_index
+                     WHERE sync_index.path_text >= ?2 AND sync_index.path_text < ?3
+                       AND sync_index.updated_at_ms <= another_since_ms)",
+            )?
+            .execute(params![path_to_text(folder)?, lower, upper])?;
+        Ok(())
     }
 
     /// Whether the row of `path` describes an entry that left the path, for a
@@ -3372,7 +3467,8 @@ impl DurableStateDb {
     /// the path on this device and in the cloud: each side has another one
     /// there now. Left in place, they would say about the files of the new
     /// folders that one side removed them. Rows that an owed move waits for
-    /// stay, and so does a row that was written now.
+    /// stay, and so does a row that was written now, or since the folder of this
+    /// device was recorded as another one.
     fn forget_the_rows_of_a_folder_that_left(
         &mut self,
         folder: &Path,
@@ -3383,28 +3479,72 @@ impl DurableStateDb {
         let another_one = known
             .zip(folder_here)
             .is_some_and(|(known, here)| known != here);
-        if !another_one {
-            return Ok(());
+        let written_before = match self.another_folder_since(folder)? {
+            _ if another_one => now,
+            Some(since) => millis_to_system_time(since)?,
+            None => return Ok(()),
+        };
+        self.forget_rows_written_before(folder, written_before)?;
+        Ok(())
+    }
+
+    /// The folder `folder` gets another path, with its rows. Those that are
+    /// older than the folder that this device has at the path, above it, or
+    /// below it go first: at the new path nothing says any more that they
+    /// describe other files. Returns whether any row went.
+    pub(crate) fn forget_rows_older_than_their_folder(
+        &mut self,
+        folder: &Path,
+    ) -> Result<bool, StateDbError> {
+        let mut gone = 0;
+        if let Some(since) = self.another_folder_at_or_above_since(folder)? {
+            gone += self.forget_rows_written_before(folder, millis_to_system_time(since)?)?;
         }
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let below = self
+            .connection
+            .prepare_cached(
+                "SELECT path_text, another_since_ms FROM sync_folders
+                 WHERE path_text >= ?1 AND path_text < ?2 AND another_since_ms IS NOT NULL",
+            )?
+            .query_map(params![lower, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (below, since) in below {
+            let since = millis_to_system_time(since)?;
+            gone += self.forget_rows_written_before(&path_from_text(below), since)?;
+        }
+        Ok(gone > 0)
+    }
+
+    /// Removes the rows under `folder` from before `written_before`. Those that
+    /// an owed move waits for stay.
+    fn forget_rows_written_before(
+        &mut self,
+        folder: &Path,
+        written_before: SystemTime,
+    ) -> Result<usize, StateDbError> {
         let mut owed: Vec<PathBuf> = self
             .name_carries()?
             .into_iter()
             .map(|carry| carry.rows_at)
             .collect();
         if owed.iter().any(|rows_at| folder.starts_with(rows_at)) {
-            return Ok(());
+            return Ok(0);
         }
         owed.retain(|rows_at| rows_at.starts_with(folder));
         if owed.is_empty() {
-            self.remove_sync_index_tree_written_before(folder, now, false)?;
-            return Ok(());
+            return self.remove_sync_index_tree_written_before(folder, written_before, false);
         }
+        let mut gone = 0;
         for row in self.sync_index_rows_under(folder)? {
             if !owed.iter().any(|rows_at| row.path.starts_with(rows_at)) {
-                self.remove_sync_index_tree_written_before(&row.path, now, false)?;
+                gone +=
+                    self.remove_sync_index_tree_written_before(&row.path, written_before, false)?;
             }
         }
-        Ok(())
+        Ok(gone)
     }
 
     /// What the index holds to tell the folder at `path` from another one.
@@ -3778,6 +3918,34 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// [`Self::compare_the_content_at_and_under`] for the row of one file.
+    pub(crate) fn compare_the_content_of(&mut self, file: &Path) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET local_modified_at_ms = NULL WHERE path_text = ?",
+            )?
+            .execute(params![path_to_text(file)?])?;
+        Ok(())
+    }
+
+    /// Takes the time of the file here off the row of `path` and of each file
+    /// under it. The rows came to the path on names, sizes, and times, which
+    /// another file can have too. The next look reads each file one time: the
+    /// same content gets its time back, and other content is an edit.
+    pub(crate) fn compare_the_content_at_and_under(
+        &mut self,
+        path: &Path,
+    ) -> Result<(), StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET local_modified_at_ms = NULL
+                 WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)",
+            )?
+            .execute(params![path_to_text(path)?, lower, upper])?;
+        Ok(())
+    }
+
     /// The files under the folder `directory`, at any depth, whose rows
     /// carry the mark of an ignored name.
     pub fn sync_index_hidden_paths_under(
@@ -4047,6 +4215,23 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// Takes the time of the cloud object off the row of the synced file
+    /// `path` when the row holds another id than `remote_id`: the size and the
+    /// time of another object do not say that it holds the same content.
+    pub(crate) fn compare_another_cloud_object(
+        &mut self,
+        path: &Path,
+        remote_id: &str,
+    ) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET remote_modified_at_ms = NULL
+                 WHERE path_text = ?1 AND remote_id <> ?2",
+            )?
+            .execute(params![path_to_text(path)?, remote_id])?;
+        Ok(())
+    }
+
     /// Records the id that the provider has for the cloud object of
     /// the synced file `path`. An id names one object, so a row that
     /// held it for another path gives it up: the object is here now.
@@ -4086,40 +4271,70 @@ impl DurableStateDb {
         now: SystemTime,
     ) -> Result<(), StateDbError> {
         let folder_here = crate::root_identity::what_tells_a_folder_inside(path);
-        self.record_synced_folder_as(path, remote_id, folder_here, now)
+        self.record_synced_folder_as(path, remote_id, folder_here, now)?;
+        Ok(())
     }
 
     /// [`Self::record_synced_folder`] for a caller that knows what told the
-    /// folder of this device at the time that counts.
+    /// folder of this device at the time that counts. Returns whether another
+    /// folder took the path since the last record.
     pub(crate) fn record_synced_folder_as(
         &mut self,
         path: &Path,
         remote_id: &str,
         folder_here: Option<String>,
         now: SystemTime,
-    ) -> Result<(), StateDbError> {
+    ) -> Result<bool, StateDbError> {
         let path_text = path_to_text(path)?;
-        let known: Option<(String, Option<String>)> = self
+        let known: Option<(Option<String>, Option<String>)> = self
             .connection
             .prepare_cached("SELECT remote_id, folder_here FROM sync_folders WHERE path_text = ?")?
             .query_row(params![path_text], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
+        // While the cloud is owed the move of a folder, what is at its old path
+        // tells that folder. Another one that is there now has its own row
+        // after the move.
+        let folder_here = match self.row_waits_for_an_owed_move(path)? {
+            true => known.as_ref().and_then(|(_, here)| here.clone()),
+            false => folder_here,
+        };
+        let is_another = known
+            .as_ref()
+            .and_then(|(_, here)| here.as_ref())
+            .zip(folder_here.as_ref())
+            .is_some_and(|(known, here)| known != here);
         match known {
-            Some((id, here)) if id == remote_id && here == folder_here => return Ok(()),
-            Some((id, _)) if id != remote_id => {
+            Some((id, here)) if id.as_deref() == Some(remote_id) && here == folder_here => {
+                self.end_another_folder(path)?;
+                return Ok(false);
+            }
+            Some((Some(id), _)) if id != remote_id => {
                 self.forget_the_rows_of_a_folder_that_left(path, folder_here.as_deref(), now)?;
             }
             _ => {}
         }
-        self.connection.execute(
-            "DELETE FROM sync_folders WHERE remote_id = ?1 AND path_text <> ?2",
-            params![remote_id, path_text],
-        )?;
+        // The record of the other path goes, and with it what says that this
+        // device has another folder there. The old rows go first.
+        let other: Option<String> = self
+            .connection
+            .prepare_cached(
+                "SELECT path_text FROM sync_folders WHERE remote_id = ?1 AND path_text <> ?2",
+            )?
+            .query_row(params![remote_id, path_text], |row| row.get(0))
+            .optional()?;
+        if let Some(other) = other.map(path_from_text) {
+            let here = crate::root_identity::what_tells_a_folder_inside(&other);
+            self.forget_the_rows_of_a_folder_that_left(&other, here.as_deref(), now)?;
+            self.end_the_record_of_a_folder(&other)?;
+        }
         self.connection.execute(
             "INSERT INTO sync_folders (path_text, remote_id, folder_here, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(path_text) DO UPDATE SET
                  remote_id = excluded.remote_id,
+                 another_since_ms = CASE
+                     WHEN folder_here <> excluded.folder_here THEN excluded.updated_at_ms
+                     ELSE another_since_ms END,
                  folder_here = excluded.folder_here,
                  updated_at_ms = excluded.updated_at_ms",
             params![
@@ -4129,7 +4344,45 @@ impl DurableStateDb {
                 system_time_to_millis(now)?
             ],
         )?;
-        Ok(())
+        Ok(is_another)
+    }
+
+    /// Records what tells the synced folder `path` of this device from another
+    /// one, where the cloud gives its folders no id. A row with an id stays.
+    /// Returns whether another folder took the path since the last record.
+    pub(crate) fn record_synced_folder_with_no_id(
+        &mut self,
+        path: &Path,
+        folder_here: &str,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        if self.row_waits_for_an_owed_move(path)? {
+            return Ok(false);
+        }
+        let known = self.folder_mark(path)?;
+        if known.as_deref() == Some(folder_here) {
+            self.end_another_folder(path)?;
+            return Ok(false);
+        }
+        let changed = self
+            .connection
+            .prepare_cached(
+                "INSERT INTO sync_folders (path_text, remote_id, folder_here, updated_at_ms)
+                 VALUES (?1, NULL, ?2, ?3)
+                 ON CONFLICT(path_text) DO UPDATE SET
+                     another_since_ms = CASE
+                         WHEN folder_here <> excluded.folder_here THEN excluded.updated_at_ms
+                         ELSE another_since_ms END,
+                     folder_here = excluded.folder_here,
+                     updated_at_ms = excluded.updated_at_ms
+                 WHERE remote_id IS NULL AND folder_here IS NOT excluded.folder_here",
+            )?
+            .execute(params![
+                path_to_text(path)?,
+                folder_here,
+                system_time_to_millis(now)?
+            ])?;
+        Ok(known.is_some() && changed > 0)
     }
 
     /// Forgets the id of the cloud folder at `path`: another folder is there
@@ -4142,8 +4395,20 @@ impl DurableStateDb {
     ) -> Result<(), StateDbError> {
         let folder_here = crate::root_identity::what_tells_a_folder_inside(path);
         self.forget_the_rows_of_a_folder_that_left(path, folder_here.as_deref(), now)?;
+        self.end_the_record_of_a_folder(path)
+    }
+
+    /// The cloud folder of `path` is another one now, or at another path. While
+    /// an owed move holds the rows there, the record stays with no id: it says
+    /// which folder of this device they describe, and it goes with them.
+    fn end_the_record_of_a_folder(&mut self, path: &Path) -> Result<(), StateDbError> {
+        let mut owed = self.name_carries()?.into_iter();
+        let statement = match owed.any(|carry| path.starts_with(carry.rows_at)) {
+            true => "UPDATE sync_folders SET remote_id = NULL WHERE path_text = ?",
+            false => "DELETE FROM sync_folders WHERE path_text = ?",
+        };
         self.connection
-            .prepare_cached("DELETE FROM sync_folders WHERE path_text = ?")?
+            .prepare_cached(statement)?
             .execute(params![path_to_text(path)?])?;
         Ok(())
     }
@@ -4155,10 +4420,20 @@ impl DurableStateDb {
         &self,
         path: &Path,
     ) -> Result<Option<bool>, StateDbError> {
-        let Some(known) = self.folder_mark(path)? else {
+        self.is_the_folder_of_the_rows_at(path, path)
+    }
+
+    /// Whether the folder at `candidate` is the one that the index knows at
+    /// `rows_at`. `None` as for [`Self::is_the_folder_of_the_index`].
+    pub(crate) fn is_the_folder_of_the_rows_at(
+        &self,
+        rows_at: &Path,
+        candidate: &Path,
+    ) -> Result<Option<bool>, StateDbError> {
+        let Some(known) = self.folder_mark(rows_at)? else {
             return Ok(None);
         };
-        let here = crate::root_identity::what_tells_a_folder_inside(path);
+        let here = crate::root_identity::what_tells_a_folder_inside(candidate);
         Ok(here.map(|here| here == known))
     }
 
@@ -4168,7 +4443,8 @@ impl DurableStateDb {
             .connection
             .prepare_cached("SELECT remote_id FROM sync_folders WHERE path_text = ?")?
             .query_row(params![path_to_text(path)?], |row| row.get(0))
-            .optional()?)
+            .optional()?
+            .flatten())
     }
 
     /// The names directly inside `directory` that hold the record of
@@ -4191,12 +4467,12 @@ impl DurableStateDb {
     }
 
     /// The names directly inside `directory` that the index holds as a
-    /// synced folder.
+    /// synced folder, by the id of its cloud folder.
     pub fn synced_folder_names_in(&self, directory: &Path) -> Result<Vec<String>, StateDbError> {
         let (lower, upper) = rows_under_bounds(directory)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT substr(path_text, ?3) FROM sync_folders
-             WHERE path_text >= ?1 AND path_text < ?2
+             WHERE path_text >= ?1 AND path_text < ?2 AND remote_id IS NOT NULL
                AND instr(substr(path_text, ?3), ?4) = 0",
         )?;
         let names = statement
@@ -4379,7 +4655,7 @@ impl DurableStateDb {
         let mut identities = Vec::new();
         let mut folders = self
             .connection
-            .prepare("SELECT path_text, remote_id FROM sync_folders")?;
+            .prepare("SELECT path_text, remote_id FROM sync_folders WHERE remote_id IS NOT NULL")?;
         for row in folders.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })? {
@@ -6580,10 +6856,14 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          -- has its row in sync_index; a folder has only this one.
          CREATE TABLE IF NOT EXISTS sync_folders (
              path_text TEXT PRIMARY KEY,
-             remote_id TEXT NOT NULL,
+             -- NULL where the cloud gives its folders no id.
+             remote_id TEXT,
              -- What tells the folder of this device from another one that
              -- takes its path. NULL where the volume does not say it.
              folder_here TEXT,
+             -- When another folder took the path. An older row under it
+             -- describes a file of the folder before.
+             another_since_ms INTEGER,
              updated_at_ms INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_sync_folders_remote_id
@@ -10229,6 +10509,159 @@ mod tests {
             .rekey_sync_index_under(&root.join("Lone"), &root.join("Other"))
             .expect("rekey");
         assert_eq!(recorded(&database, &target), None);
+    }
+
+    /// The cloud gives the place of a folder whose move it is owed to another
+    /// one. What tells the folder of this device goes with its rows.
+    #[test]
+    fn the_record_of_a_folder_stays_with_the_rows_that_an_owed_move_holds() {
+        let root = Path::new("/tmp/vapor-root");
+        let (old, taken) = (root.join("Photos"), root.join("Taken"));
+        for (new, the_id_goes_to_another_path) in [
+            ("Pics", true),
+            ("Pics", false),
+            ("photos", true),
+            ("photos", false),
+        ] {
+            let new = root.join(new);
+            let mut database = DurableStateDb::open_in_memory().expect("open");
+            seed_row(&mut database, &old.join("a.jpg"), 1);
+            for (number, at) in [("1:10", 2), ("1:20", 5)] {
+                database
+                    .record_synced_folder_as(&old, "id-1", Some(number.into()), timestamp_ms(at))
+                    .expect("record");
+            }
+            let carry = NameCarry {
+                new: new.clone(),
+                rows_at: old.clone(),
+                cloud_at: root.join("Pictures"),
+            };
+            database
+                .record_name_carry(&carry, timestamp_ms(6))
+                .expect("owed");
+            match the_id_goes_to_another_path {
+                true => database
+                    .record_synced_folder_as(&taken, "id-1", None, timestamp_ms(7))
+                    .map(|_| ()),
+                false => database.forget_synced_folder_id(&old, timestamp_ms(7)),
+            }
+            .expect("another one is there");
+            assert_eq!(database.synced_folder_id(&old).expect("read"), None);
+
+            database.rekey_sync_index_under(&old, &new).expect("made");
+            assert_eq!(
+                database.folder_mark(&new).expect("read").as_deref(),
+                Some("1:20")
+            );
+            let row = database.row_behind_a_cloud_removal(&new.join("a.jpg"));
+            assert_eq!(row.expect("read"), None, "a row from before the folder");
+        }
+    }
+
+    /// While the cloud is owed the move of a folder, another folder at the old
+    /// path goes up too. It does not become the folder of the rows there.
+    #[test]
+    fn a_folder_at_the_old_path_of_an_owed_move_does_not_take_its_number() {
+        let old = Path::new("/tmp/vapor-root/Photos");
+        let carry = NameCarry {
+            new: PathBuf::from("/tmp/vapor-root/Pics"),
+            rows_at: old.to_path_buf(),
+            cloud_at: old.to_path_buf(),
+        };
+        for cloud_gives_ids in [true, false] {
+            let mut database = DurableStateDb::open_in_memory().expect("open");
+            let record = |database: &mut DurableStateDb, number: &str| {
+                match cloud_gives_ids {
+                    true => database.record_synced_folder_as(
+                        old,
+                        "id-1",
+                        Some(number.to_string()),
+                        timestamp_ms(1),
+                    ),
+                    false => database.record_synced_folder_with_no_id(old, number, timestamp_ms(1)),
+                }
+                .expect("record");
+                database.folder_mark(old).expect("read")
+            };
+            assert_eq!(record(&mut database, "1:10").as_deref(), Some("1:10"));
+            database
+                .record_name_carry(&carry, timestamp_ms(1))
+                .expect("owed");
+            assert_eq!(record(&mut database, "1:20").as_deref(), Some("1:10"));
+            database.remove_name_carry(&carry.new).expect("made");
+            assert_eq!(record(&mut database, "1:20").as_deref(), Some("1:20"));
+        }
+    }
+
+    /// Another folder took the path of a synced one. The rows of the files that
+    /// were there say nothing about a removal of the new files, until a look
+    /// finds each file on both sides.
+    #[test]
+    fn a_row_from_before_another_folder_is_no_evidence_for_a_removal() {
+        let folder = Path::new("/tmp/vapor-root/Photos");
+        let files = ["a.jpg", "2026/b.jpg"].map(|name| folder.join(name));
+        for cloud_gives_ids in [true, false] {
+            let mut database = DurableStateDb::open_in_memory().expect("open");
+            let record = |database: &mut DurableStateDb, number: &str, at: u64| {
+                match cloud_gives_ids {
+                    true => database.record_synced_folder_as(
+                        folder,
+                        "id-1",
+                        Some(number.to_string()),
+                        timestamp_ms(at),
+                    ),
+                    false => {
+                        database.record_synced_folder_with_no_id(folder, number, timestamp_ms(at))
+                    }
+                }
+                .expect("record")
+            };
+            let write = |database: &mut DurableStateDb, file: &Path, at: u64| {
+                let at = timestamp_ms(at);
+                database
+                    .set_sync_index(file, "hash", 4, Some(at), None, "op-row", at)
+                    .expect("row");
+            };
+            for file in &files {
+                write(&mut database, file, 1);
+            }
+            let evidence = |database: &DurableStateDb| {
+                files.clone().map(|file| {
+                    let row = database.row_behind_a_cloud_removal(&file);
+                    row.expect("row").is_some()
+                })
+            };
+            assert!(!record(&mut database, "1:10", 2), "the first record");
+            assert_eq!(evidence(&database), [true, true]);
+
+            assert!(record(&mut database, "1:20", 5), "another folder");
+            assert_eq!(evidence(&database), [false, false]);
+            let since = database.another_folder_at_or_above_since(&folder.join("2026"));
+            let since = since.expect("read").expect("another folder");
+            for (listed_at, counts) in [(4, None), (5, Some(since))] {
+                let list = database.another_folder_in_a_list_since(folder, timestamp_ms(listed_at));
+                assert_eq!(list.expect("read"), counts, "a list of {listed_at}");
+            }
+            for (file, seen) in files.iter().zip([[true, false], [true, true]]) {
+                database
+                    .renew_a_row_from_before(file, since, timestamp_ms(6))
+                    .expect("both sides have it");
+                assert_eq!(evidence(&database), seen);
+                assert!(!record(&mut database, "1:20", 7), "the same folder");
+            }
+            assert_eq!(database.another_folder_since(folder).expect("read"), None);
+
+            // The cloud folder leaves too, and the index forgets it. The row
+            // of the first file is one of the new folder.
+            assert!(record(&mut database, "1:30", 8), "another folder");
+            write(&mut database, &files[0], 9);
+            database
+                .forget_synced_folder_id(folder, timestamp_ms(10))
+                .expect("forget");
+            assert_eq!(evidence(&database), [true, false]);
+            let left = database.sync_index_rows_under(folder).expect("rows");
+            assert_eq!(left.len(), 1, "{left:?}");
+        }
     }
 
     #[test]

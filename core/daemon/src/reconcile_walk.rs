@@ -1291,18 +1291,31 @@ impl ReconcileWalker {
         directory: &Path,
         pairs: &mut BTreeMap<String, EntryPair>,
         listed: &mut std::collections::BTreeSet<String>,
-        now: SystemTime,
+        (listed_at, now): (SystemTime, SystemTime),
     ) -> Result<(), WalkError> {
         let mut moved = Vec::new();
+        let another_folder_since = state_db.another_folder_in_a_list_since(directory, listed_at)?;
         for (name, pair) in pairs.iter() {
             let Some(remote) = pair.remote.as_ref() else {
                 continue;
             };
-            let Some(id) = remote.id.as_deref() else {
-                continue;
-            };
             let here = directory.join(name);
             let is_folder = remote.kind == RemoteEntryKind::Directory;
+            if let Some(since) = another_folder_since
+                && !is_folder
+                && pair.local.as_ref().is_some_and(|local| !local.is_dir)
+            {
+                state_db.renew_a_row_from_before(&here, since, now)?;
+            }
+            let Some(id) = remote.id.as_deref() else {
+                if is_folder
+                    && pair.local.as_ref().is_some_and(|local| local.is_dir)
+                    && let Some(told) = crate::root_identity::what_tells_a_folder_inside(&here)
+                {
+                    state_db.record_synced_folder_with_no_id(&here, &told, now)?;
+                }
+                continue;
+            };
             match &pair.local {
                 // On both sides under one name: the id is the id of
                 // this synced entry from now on.
@@ -1310,6 +1323,7 @@ impl ReconcileWalker {
                     if is_folder {
                         state_db.record_synced_folder(&here, id, now)?;
                     } else {
+                        state_db.compare_another_cloud_object(&here, id)?;
                         state_db.set_sync_index_remote_id(&here, id)?;
                     }
                 }
@@ -2665,7 +2679,14 @@ impl ReconcileWalker {
         }
         self.leave_out_what_is_owed_a_move(state_db, directory, &mut pairs, &mut listed, now)?;
         self.leave_out_what_waits_for_its_rename(directory, &mut pairs, &mut listed);
-        self.settle_moves(sync_mode, state_db, directory, &mut pairs, &mut listed, now)?;
+        self.settle_moves(
+            sync_mode,
+            state_db,
+            directory,
+            &mut pairs,
+            &mut listed,
+            (listed_at, now),
+        )?;
         listed.extend(
             self.settle_spellings(sync_mode, state_db, directory, &mut pairs, &mut batch, now)?,
         );

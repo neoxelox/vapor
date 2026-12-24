@@ -91,6 +91,42 @@ fn hash_small_file(path: &Path, algorithm: HashAlgorithm) -> Option<LocalFileHas
     })
 }
 
+/// A file here that a pair of two names rests on: it has the size and the time
+/// of an index row, which another file can have too.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FileOfAPair {
+    pub path: PathBuf,
+    /// The hash of the row.
+    pub content_hash: String,
+}
+
+impl FileOfAPair {
+    /// Whether the file has the content of its row. A file that cannot be read
+    /// is not known to have it. `may_read` is asked before each step of a large
+    /// file, and `None` says that it ended the read.
+    pub fn is_the_synced_one(
+        &self,
+        algorithm: HashAlgorithm,
+        may_read: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        let Ok(mut hash) = crate::executor::StreamingFileHash::open(&self.path, algorithm) else {
+            return Some(false);
+        };
+        loop {
+            if !may_read() {
+                return None;
+            }
+            match hash.step(constants::engine::HASH_STAGE_STEP_BYTES) {
+                Ok(None) => {}
+                Ok(Some(found)) => {
+                    return Some(found.eq_ignore_ascii_case(&self.content_hash));
+                }
+                Err(_) => return Some(false),
+            }
+        }
+    }
+}
+
 /// What a worker read for one probe, by path.
 #[derive(Debug, Default)]
 pub(crate) struct LocalHashes {

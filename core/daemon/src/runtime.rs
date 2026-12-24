@@ -8694,6 +8694,20 @@ impl DaemonRuntime {
                 accepted += 1;
                 continue;
             }
+            // The user changed the file, and it is gone from its path: its
+            // folder can have another name now. The row goes along then, and a
+            // change can keep the size and the time. The event says nothing of
+            // the folder, so it can ask for an upload as well as for a removal.
+            if (event.flags.modified || event.flags.created)
+                && std::fs::symlink_metadata(&event.path)
+                    .is_err_and(|error| crate::path_filter::nothing_is_there(&error))
+                && let Err(error) = self.state_db.compare_the_content_of(&event.path)
+            {
+                logging::warning(
+                    "Could not note that a changed file has to be compared",
+                    &[("error", error.to_string())],
+                );
+            }
             let names_taken = names_taken.get_or_insert_with(|| {
                 crate::unsyncable::taken_names(&self.state_db).unwrap_or_else(|error| {
                     logging::warning(
