@@ -386,7 +386,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S281",
             name: "drive-two-folders-that-are-one-name-here",
-            proves: "with Google Drive, two cloud folders that this device can hold only as one (Strasse and Straße, Photos and photos) are not mixed: the files of one of the two come down, the other one stays in the cloud with its files, also a file with the same name and other content, and a file that another device adds to it moves nowhere; the timeline says so one time for the folder, and the folder comes down when it or the one here gets another name",
+            proves: "with Google Drive, two cloud folders that this device can hold only as one (Strasse and Straße, Photos and photos, Music and music) are not mixed: the files of one of the two come down, the other one stays in the cloud with its files, also a file with the same name and other content, and a file that another device adds to it moves nowhere; the timeline says so one time for the folder, and the folder comes down when it or the one here gets another name, or when the one here is removed, which takes only its own files out of the cloud; and a folder that gets other capitals while Vapor is off, when another device made a folder of that name, ends as one folder with the files of both",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(two_folders_that_are_one_name_here(ctx)),
@@ -918,7 +918,11 @@ fn ensure_one_rename_on_this_device(home: &Home) -> Result<(), Failure> {
 /// Google Drive tells the two names of each pair apart, and the disk of
 /// this device can take them for one. Where it does not, both come down.
 fn two_folders_that_are_one_name_here(ctx: &mut Ctx) -> Result<(), Failure> {
-    const PAIRS: [[&str; 2]; 2] = [["Strasse", "Straße"], ["Photos", "photos"]];
+    const PAIRS: [[&str; 2]; 3] = [
+        ["Strasse", "Straße"],
+        ["Photos", "photos"],
+        ["Music", "music"],
+    ];
     let body = |folder: &str, file: &str| document(&format!("{file} of {folder}"));
     let (home, cloud, daemon) = signed_in_device(ctx)?;
     ctx.settle(FROM_THE_CLOUD)?;
@@ -932,7 +936,7 @@ fn two_folders_that_are_one_name_here(ctx: &mut Ctx) -> Result<(), Failure> {
             }
         }
     }
-    start(ctx, &home)?;
+    let daemon = start(ctx, &home)?;
     ctx.wait_until(
         FROM_THE_CLOUD,
         "a folder of each pair on this device",
@@ -1001,9 +1005,11 @@ fn two_folders_that_are_one_name_here(ctx: &mut Ctx) -> Result<(), Failure> {
         "the timeline does not name each folder one time: {told:?}"
     );
 
-    // One folder that is not here gets another name, and so does the one
-    // here that has the name of the other. This device can hold both then.
+    // One folder that is not here gets another name. The ones here that have
+    // the names of the other two get another name, and are removed. This
+    // device can hold each of the three then.
     let mut comes_down = Vec::new();
+    let mut removed = None;
     for (index, folder) in missing.iter().enumerate() {
         let name = format!("other-{index}");
         if index == 0 {
@@ -1012,7 +1018,12 @@ fn two_folders_that_are_one_name_here(ctx: &mut Ctx) -> Result<(), Failure> {
         } else {
             let twin = names.iter().find(|name| name.eq_ignore_ascii_case(folder));
             let twin = twin.ok_or_else(|| Failure::new("no folder here has the name"))?;
-            fs::rename(home.local.join(twin), home.local.join(&name))?;
+            if index == 1 {
+                fs::rename(home.local.join(twin), home.local.join(&name))?;
+            } else {
+                fs::remove_dir_all(home.local.join(twin))?;
+                removed = Some(twin.clone());
+            }
             comes_down.push((*folder, folder.to_string()));
         }
     }
@@ -1025,6 +1036,52 @@ fn two_folders_that_are_one_name_here(ctx: &mut Ctx) -> Result<(), Failure> {
         })
     })?;
     ctx.settle(FROM_THE_CLOUD)?;
+    if let Some(removed) = removed {
+        let left = cloud.listing()?.files;
+        ensure!(
+            !left
+                .keys()
+                .any(|path| path.starts_with(&format!("{removed}/"))),
+            "the cloud still holds files of the folder that was removed here: {:?}",
+            left.keys()
+        );
+    }
+
+    // While Vapor is off, the user gives a folder other capitals and edits a
+    // file of it, and another device makes a folder of that name.
+    let (plan, notes, theirs) = (document("plan"), document("notes"), document("theirs"));
+    for (file, content) in [("plan.txt", &plan), ("notes.txt", &notes)] {
+        write_file(&home.local.join("Trip").join(file), content)?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.stop_daemon(daemon)?;
+    cloud.write("trip/theirs.txt", &theirs)?;
+    fs::rename(home.local.join("Trip"), home.local.join("trip"))?;
+    let edited = document("notes with one more line");
+    write_file(&home.local.join("trip/notes.txt"), &edited)?;
+    start(ctx, &home)?;
+    let trip = [
+        ("trip/notes.txt", &edited),
+        ("trip/plan.txt", &plan),
+        ("trip/theirs.txt", &theirs),
+    ];
+    wait_for_the_cloud(TO_THE_CLOUD, "the renamed folder in the cloud", || {
+        let listing = cloud.listing()?;
+        let of_a_trip = |path: &&String| path.to_lowercase().starts_with("trip/");
+        Ok(listing
+            .files
+            .keys()
+            .filter(of_a_trip)
+            .eq(trip.map(|(path, _)| path)))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    for (path, expected) in trip {
+        ensure!(
+            cloud.read(path)?.as_ref() == Some(expected)
+                && file_holds(&home.local.join(path), expected),
+            "{path} is not the same on both sides"
+        );
+    }
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "a clash of two folders left something in the trash of this device"

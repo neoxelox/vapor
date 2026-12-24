@@ -142,6 +142,16 @@ pub mod state {
     /// and the key goes when it lands. With no such record for a root
     /// with an empty identity, the profile holds.
     pub const LOCAL_ROOT_FOLDER_KEY: &str = "root_identity.local_folder";
+    /// How the disk of the adopted local root takes names: whether it
+    /// takes two that differ in capitals for one ([`NAMES_JOINED`] or
+    /// [`NAMES_APART`]), then the type of its file system. A word that
+    /// the disk never said is [`NAMES_NOT_SAID`]. The same folder can
+    /// come to the same path on another disk, as a copy, and the sync
+    /// index describes the files of the disk before.
+    pub const LOCAL_ROOT_NAMES_KEY: &str = "root_identity.local_names";
+    pub const NAMES_JOINED: &str = "joined";
+    pub const NAMES_APART: &str = "apart";
+    pub const NAMES_NOT_SAID: &str = "-";
     pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
     /// The cloud place where the profile found no folder and makes
     /// one, and the identity of that folder once a try learned it.

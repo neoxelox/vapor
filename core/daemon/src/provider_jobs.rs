@@ -679,6 +679,11 @@ pub(crate) enum ProviderJobOutcome {
     MoveMadeEarlier {
         op_id: Option<String>,
     },
+    /// The cloud holds the object of the index under the old name, and
+    /// something under the new one too.
+    MoveNameIsThere {
+        error: ProviderError,
+    },
     /// A move found no object under its old name, and its job asked
     /// for the identity of the cloud root in that case.
     MoveSourceMissing {
@@ -1254,6 +1259,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             cloud_root_if_missing,
         ) {
             (Ok(MoveDone::Earlier { op_id }), _) => ProviderJobOutcome::MoveMadeEarlier { op_id },
+            (Ok(MoveDone::NameIsThere(error)), _) => ProviderJobOutcome::MoveNameIsThere { error },
             (Err(error), Some(cloud_root))
                 if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
             {
@@ -1484,12 +1490,25 @@ fn with_displaced_hash(
     }
 }
 
+impl ProviderJobOutcome {
+    /// The outcome for a caller that does the same after each refusal of a
+    /// move.
+    pub(crate) fn with_each_refusal_of_a_move_alike(self) -> Self {
+        match self {
+            Self::MoveNameIsThere { error } => Self::Move(Err(error)),
+            other => other,
+        }
+    }
+}
+
 /// What a move job did.
 enum MoveDone {
     /// The cloud made the move now.
     Now,
     /// The cloud had made it before.
     Earlier { op_id: Option<String> },
+    /// The object is at the old name, and the new name is taken.
+    NameIsThere(ProviderError),
 }
 
 /// Moves the object at `from` to `to`. A folder that is not at `from`
@@ -1514,9 +1533,13 @@ fn move_unless_made(
     {
         return Ok(MoveDone::Earlier { op_id: found.op_id });
     }
-    provider
-        .move_object(from, to, op_id, folder_known)
-        .map(|()| MoveDone::Now)
+    match provider.move_object(from, to, op_id, folder_known) {
+        Ok(()) => Ok(MoveDone::Now),
+        Err(error) if error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed => {
+            Ok(MoveDone::NameIsThere(error))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether an object is at `from`, with a refusal for a move when it

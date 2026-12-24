@@ -1207,7 +1207,8 @@ same entry under both. A walk groups the names of the two sides by the
 narrow key first, and the names that are left alone by the widest key. A
 pair of the second kind is a rename only when the index has rows for it.
 `Maße` and `Masse` are two words, so with no row they are two entries, and
-where the volume cannot hold both, the cloud's is a name that collides.
+where the volume cannot hold both, the cloud's is a name that collides. A
+file here and a cloud folder with two such names open no question.
 
 Every comparison uses the
 spelling the volume stores (`vapor_shared::paths::stored_spelling`), not
@@ -1236,7 +1237,9 @@ the change can be new here: the first folder above it that is on this
 device says how the way to it is spelled. Each walk asks the same when it
 starts. The disk finds a folder at a path that has another spelling here,
 and it can be the folder of another cloud folder. So the walk starts in
-the folder above the first such name, also after a restart.
+the folder above the first such name, also after a restart. It starts
+there too when the index has the rows of the folder under other capitals:
+this device removed that one, and the removal can still be on its way.
 
 A rename that changes only the spelling goes to the cloud as one move
 of the file or of the folder, before anything else under that name is
@@ -1246,8 +1249,9 @@ the new spelling would find no row: an edit would upload as a new file,
 a deletion would find nothing to delete, and a change from the cloud
 would download over the local file. So the first intent that meets such
 a path (the index has a row for another spelling of it, or rows under
-another spelling of a folder on the way to it, and that other spelling
-is not on this device) sends `Provider::move_object` for the renamed
+another spelling of a folder on the way to it, that other spelling is not
+on this device, and the new one has no rows of its own) sends
+`Provider::move_object` for the renamed
 entry, and the index rows follow it to the new spelling. The index
 keeps the folders that its rows are in, with their names folded, so
 the look for another spelling of a folder costs two seeks however many
@@ -1260,11 +1264,25 @@ under the same entry wait for that move. A deletion under the old
 spelling is one of them when the user removes `Docs` and makes `docs` a
 moment later. After the move it finds no row. So each such move of a
 folder asks for the walk of the folder, and the walk removes from the
-cloud what the user removed. When the cloud has nothing
-under the old name, or already has the new one, the rows of the old
-spelling are dropped and the walk of the folder settles the names; with
-no row, every file of the folder is compared as a file that never
-synced, which keeps the data of both sides. Only the rows of a move that
+cloud what the user removed. When the cloud holds the entry of the index
+and the new name too, it is no rename: the user removed `Photos`, and
+`photos` is another folder. The move is asked for one time in each run,
+the rows stay for the removal, and the walk of the folder compares the
+two. When `photos` is on both sides and the index has rows under
+`Photos` and none under `photos`, the walk queues the removal of `Photos`.
+With rows under both and no removal in the queue, a disk held the two side
+by side, and the sync folder was copied to one that takes them for one:
+that is a clash, and no removal. When the user renamed the folder to `photos` while Vapor was off,
+the walk queues its files too, and the two go as in each such rename: an
+unchanged file is a move of its cloud object, and the old version of an
+edited one goes to the trash of the cloud. A folder that has no id in the
+index asks for its move two times, and after a refusal a rename with the
+same two names goes file by file for as long as the index has a row under
+the old one. When the cloud has nothing under the old name, or another
+entry than the index knows, the rows of the old spelling are dropped and
+the walk of the folder settles the names; with no row, every file of the
+folder is compared as a file that never synced, which keeps the data of
+both sides. Only the rows of a move that
 the cloud is owed from another folder stay: they go to the new spelling,
 and that move is next. "Nothing under the old
 name" counts only as the word of the adopted cloud root: the worker
@@ -1393,7 +1411,10 @@ download of the cloud folder stays in the queue. When the folder waits for
 a removal from the start, the `collision` event says so. A row can stay
 with nothing on its way to remove it, because the cloud refused the
 removal, or never said what became of the file. So the wait also ends when
-the queue had nothing for the old name for 5 minutes. A clash in a
+the queue had nothing for the old name for 5 minutes. A clash can stay for
+years, so it costs an idle device little: the daemon looks at it when a
+row of the queue or of the index changed, and else at the pace of an idle
+poll of the cloud. A clash in a
 folder that gets another name itself is found again by the next scan.
 
 No file of such a cloud folder comes down into the folder that has the
@@ -4496,6 +4517,27 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the root. Everything
   that an answer writes to the state database is one write, so no
   start finds a new identity next to the index of the folder before.
+- **A disk that takes names in another way starts from an empty sync
+  index too.** The user can copy the sync folder, marker and all, to
+  another disk at the same path. Where the new disk joins `A.txt` and
+  `a.txt`, the copy holds one of the two, and the row of the other one
+  would read as a removal. So the profile notes whether the disk joins
+  capitals, and the type of its file system
+  (`root_identity.local_names`). Two disks that both join capitals can
+  differ in rarer names: `Straße.txt` and `Strasse.txt` are two files
+  on exFAT and one on APFS. The profile compares the note at the
+  start, at each check of the root, and in the guard that a scan and a
+  deletion ask before they act: a copy can keep the time of the
+  marker. The disk answers for the root marker: it finds `.vapor-root`
+  under other capitals, or it finds nothing. When one of the two
+  answers changed, the index goes in the write that records the new
+  one, the queue stays, and a scan compares each file. The first note
+  drops nothing. An answer that the disk does not give changes
+  nothing, and a root that holds no marker gets no note. The type of a
+  network share or of a FUSE disk says nothing about the disk behind
+  it. A mirror does not ask the index before it removes a file, so a
+  `push-only` profile takes what the copy does not hold out of the
+  cloud, as its mode says.
 - **An answer acts only while the profile holds for its question.**
   An answer can wait for its turn: `recreate` for the cloud root needs
   the cloud, and the device may have no network. The root can settle
