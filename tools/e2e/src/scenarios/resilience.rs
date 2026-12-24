@@ -1158,7 +1158,7 @@ fn mount_point_before_the_disk(ctx: &mut Ctx) -> Result<(), Failure> {
                     .is_some_and(|status| status.run.reason.contains("Vapor looks at it again"))
             },
         )?;
-        fs::remove_dir(root)?;
+        vapor_platform::fs_ops::remove_empty_folder(root)?;
         fs::rename(&away, root)?;
         cli.wait_run_state("running", Duration::from_secs(60))?;
         for side in [&home.local, &home.cloud] {
@@ -2617,7 +2617,7 @@ fn replaced_cloud_root_set_back(ctx: &mut Ctx) -> Result<(), Failure> {
     }
 
     // The adopted folder is put back. No answer is needed.
-    fs::remove_dir(&home.cloud)?;
+    vapor_platform::fs_ops::remove_empty_folder(&home.cloud)?;
     fs::rename(&parked, &home.cloud)?;
     cli.wait_run_state("running", Duration::from_secs(60))?;
     let open = crate::scenarios::modes::open_decisions(&cli)?;
@@ -2713,7 +2713,7 @@ fn a_mirror_waits_for_its_source(
     }
     ctx.configure_scope(&home)?;
     if source.exists() {
-        fs::remove_dir(source)?;
+        vapor_platform::fs_ops::remove_empty_folder(source)?;
     }
     ctx.cli().config_set("syncMode", mode)?;
     let kind = ctx.paths.daemon_kind;

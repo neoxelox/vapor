@@ -172,7 +172,7 @@ fn remove_entry(
             result => result?,
         }
     }
-    unlink_at(folder, name, libc::AT_REMOVEDIR)
+    remove_empty_at(folder, name, &inner)
 }
 
 /// A copy of a tree on one device, and the record of what it read.
@@ -343,13 +343,7 @@ impl TreeRemoval<'_> {
                 result => result?,
             }
         }
-        // macOS removes a folder that holds only files whose names start
-        // with `._`, and those files with it, also ones of the user.
-        if !names_in(&inner)?.is_empty() {
-            self.tally.left = true;
-            return Ok(());
-        }
-        match unlink_at(folder, name, libc::AT_REMOVEDIR) {
+        match remove_empty_at(folder, name, &inner) {
             Ok(()) => self.tally.took = true,
             // An entry stays in it, or another item took its name.
             Err(error)
@@ -628,7 +622,7 @@ impl Folder {
             if made {
                 // A disk mounted at the folder just made: it cannot
                 // go while the disk is there.
-                let _ = unlink_at(parent, &name, libc::AT_REMOVEDIR);
+                let _ = remove_empty_at(parent, &name, &fd);
             }
             return Err(on_another_volume(shown));
         }
@@ -676,24 +670,11 @@ impl Folder {
             }
             let (above, level) = self.levels.split_at(index);
             let parent = &above[index - 1].fd;
-            let at_the_name = match stat_at(parent, &level[0].name) {
-                Ok(found) => found,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    self.levels[index].state = LevelState::Gone;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let made = stat_of(&level[0].fd)?;
-            if (at_the_name.st_dev, at_the_name.st_ino) != (made.st_dev, made.st_ino) {
-                // Another folder has the name now, or a disk is
-                // mounted at it.
-                return Err(io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    "the folder that was made is not at its name any more",
-                ));
+            match remove_empty_at(parent, &level[0].name, &level[0].fd) {
+                // Removed by another writer.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
             }
-            unlink_at(parent, &level[0].name, libc::AT_REMOVEDIR)?;
             self.levels[index].state = LevelState::Gone;
         }
         Ok(())
@@ -840,6 +821,33 @@ pub(super) fn unlink_at(folder: &impl AsRawFd, name: &CStr, flags: libc::c_int) 
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// [`super::remove_empty_folder`] for the folder `name` in `parent`, which
+/// is open as `folder`. When another item has the name by now, that one
+/// stays, as a folder that holds something does. Only a folder that this
+/// process made right before and cannot open goes with [`unlink_at`] alone.
+pub(super) fn remove_empty_at(
+    parent: &impl AsRawFd,
+    name: &CStr,
+    folder: &OwnedFd,
+) -> io::Result<()> {
+    if cfg!(target_os = "macos") {
+        super::before_the_list_of(&folder.try_clone()?.into())?;
+        if !names_in(folder)?.is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+        }
+    }
+    // Last, because a share can take long to answer.
+    let (there, opened) = (stat_at(parent, name)?, stat_of(folder)?);
+    if there.st_dev != opened.st_dev {
+        // A disk is mounted at the name.
+        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+    }
+    if there.st_ino != opened.st_ino {
+        return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+    }
+    unlink_at(parent, name, libc::AT_REMOVEDIR)
 }
 
 /// The names in `folder`, without `.` and `..`.

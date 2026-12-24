@@ -876,7 +876,7 @@ impl TrashEdge {
             index += 1;
         }
         for folder in folders.iter().rev() {
-            let _ = fs::remove_dir(folder);
+            let _ = fs_ops::remove_empty_folder(folder);
         }
     }
 }
@@ -967,6 +967,26 @@ mod tests {
                 vapor_platform::CaseSensitivity::Sensitive,
             ),
         ))
+    }
+
+    /// macOS takes a file named `._*` for one of its own, and removes a
+    /// folder that holds nothing else with that file in it.
+    #[test]
+    fn a_file_with_a_name_of_macos_stays_when_the_one_next_to_it_leaves_the_trash() {
+        for emptied in [false, true] {
+            let cloud = Cloud::new();
+            cloud.discarded("2026-12-06/docs/a.txt", b"first");
+            let trash = cloud.listed();
+            // Deleted after the list was read.
+            let notes = cloud.discarded("2026-12-06/docs/._notes.txt", b"of the user");
+            if emptied {
+                assert_eq!(trash.empty(), 1);
+            } else {
+                trash.restore("2026-12-06/docs/a.txt").expect("restore");
+            }
+            let kept = fs::read(&notes).expect("it stays in the trash");
+            assert_eq!(kept, b"of the user", "emptied: {emptied}");
+        }
     }
 
     #[test]

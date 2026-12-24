@@ -3680,7 +3680,7 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // Removed again while the question is open: the folder comes back,
     // and no second question opens.
-    fs::remove_dir(&plans)?;
+    vapor_platform::fs_ops::remove_empty_folder(&plans)?;
     ctx.wait_exists(&plans, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     let open = open_questions().unwrap_or_default();
@@ -3694,7 +3694,7 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
     // an answer to the old one fails and moves nothing.
     let late = cloud_plans.join("late\\file.txt");
     fs::write(&late, b"came later")?;
-    fs::remove_dir(&plans)?;
+    vapor_platform::fs_ops::remove_empty_folder(&plans)?;
     ctx.wait_exists(&plans, CONVERGE_TIMEOUT)?;
     wait::wait_until(
         Duration::from_secs(60),

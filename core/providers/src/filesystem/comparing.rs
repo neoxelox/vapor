@@ -334,7 +334,7 @@ pub(super) fn put_back_into(
             && fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir());
         if both_folders {
             put_back_into(cloud, &source, &target, day, moved)?;
-            fs::remove_dir(&source)?;
+            vapor_platform::fs_ops::remove_empty_folder(&source)?;
         } else {
             moved.push(place_beside(cloud, &source, to, &name, day)?);
         }

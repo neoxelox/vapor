@@ -2038,7 +2038,7 @@ mod tests {
             let gone = disks.restore("nope", Some("near")).expect_err("no item");
             assert_eq!(gone.code, codes::REFUSED_GONE);
 
-            std::fs::remove_dir(&folder).expect("the empty folder");
+            vapor_platform::fs_ops::remove_empty_folder(&folder).expect("the empty folder");
             std::fs::rename(&aside, &folder).expect("the disk is back");
             assert_eq!(disks.unread(None), vec![]);
             assert_eq!(disks.list(None), items);
@@ -2147,7 +2147,7 @@ mod tests {
             assert_eq!(disks.unread(None), rows);
             let refused = disks.restore("nope", Some("one")).expect_err("no item");
             assert_eq!(refused.code, codes::REFUSED_RESTORE);
-            std::fs::remove_dir(&aside).expect("the disk");
+            vapor_platform::fs_ops::remove_empty_folder(&aside).expect("the disk");
         }
     }
 
@@ -2217,7 +2217,7 @@ mod tests {
                 &|| true,
             )
             .expect("discard");
-        std::fs::remove_dir(&folder).expect("the folder goes");
+        vapor_platform::fs_ops::remove_empty_folder(&folder).expect("the folder goes");
         std::fs::write(&folder, b"a file").expect("a file at its path");
         disks.discarded("disk", "2026-12-06/docs/b.txt", b"b");
         std::fs::write(disks.cloud("disk").join("docs"), b"a file").expect("a file");

@@ -327,12 +327,13 @@ mod listing {
 
 #[cfg(unix)]
 mod imp {
-    use std::hash::{BuildHasher, Hasher, RandomState};
     use std::io;
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::Path;
     use std::time::SystemTime;
 
+    #[cfg(target_os = "macos")]
+    use super::super::one_volume::remove_empty_at;
     use super::super::one_volume::{c_name, mkdir_at, open_dir, stat_at, unlink_at};
     use super::super::{at, rename_to_a_free_name_at};
 
@@ -360,25 +361,9 @@ mod imp {
             )
         }
 
-        /// The question for a name that nothing has makes the client ask for
-        /// the folder again, and with it for each name in it. The flush asks
-        /// for the time of the folder.
         pub(super) fn forget_what_is_in(&self, name: &Path) -> io::Result<bool> {
             let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-            let folder = at::open(self.base(), name, flags)?;
-            if !super::super::is_on_a_shared_volume(&folder) {
-                return Ok(false);
-            }
-            let nothing = format!(
-                "{}none-{:016x}",
-                vapor_shared::constants::provider::TEMP_FILE_PREFIX,
-                RandomState::new().build_hasher().finish()
-            );
-            match stat_at(&folder, &c_name(nothing.as_ref())?) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => at::flush(&folder)?,
-            }
-            Ok(true)
+            super::super::forget_the_names_in(&at::open(self.base(), name, flags)?)
         }
 
         pub(super) fn look_at(
@@ -488,18 +473,15 @@ mod imp {
             unlink_at(&self.0, &c_name(name.as_os_str())?, 0)
         }
 
-        /// macOS takes a folder that holds nothing but `._` files for an
-        /// empty one, and removes it with these files, whatever is in them.
-        /// So the folder is listed right before.
+        #[cfg(target_os = "macos")]
         pub(super) fn remove_folder(&self, name: &Path) -> io::Result<()> {
-            #[cfg(target_os = "macos")]
-            {
-                let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-                let folder = OwnedFd::from(at::open(self.base(), name, flags)?);
-                if !super::super::one_volume::names_in(&folder)?.is_empty() {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
-                }
-            }
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            let folder = OwnedFd::from(at::open(self.base(), name, flags)?);
+            remove_empty_at(&self.0, &c_name(name.as_os_str())?, &folder)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub(super) fn remove_folder(&self, name: &Path) -> io::Result<()> {
             unlink_at(&self.0, &c_name(name.as_os_str())?, libc::AT_REMOVEDIR)
         }
     }
@@ -608,7 +590,7 @@ mod imp {
         }
 
         pub(super) fn remove_folder(&self, name: &Path) -> io::Result<()> {
-            std::fs::remove_dir(self.0.join(name))
+            crate::fs_ops::remove_empty_folder(&self.0.join(name))
         }
     }
 }

@@ -4,6 +4,9 @@
 disallowed-methods = [
   { path = "std::fs::canonicalize", reason = "use vapor_shared::paths::canonicalize" },
   { path = "std::path::Path::canonicalize", reason = "use vapor_shared::paths::canonicalize" },
+  # On macOS it also removes a folder that holds only files named `._*`,
+  # and a file of the user can have such a name.
+  { path = "std::fs::remove_dir", reason = "use vapor_platform::fs_ops::remove_empty_folder" },
   # The service manager is reached from one place in the CLI, which
   # checks which install a job serves (see `native_service` in
   # `core/cli/src/commands/service.rs`). Each path exists on its own OS

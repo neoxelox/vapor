@@ -1130,7 +1130,7 @@ impl Found {
                 // The folders of Vapor on that volume, when no other
                 // install has something in them.
                 for above in place.ancestors().skip(1).take(2) {
-                    let _ = std::fs::remove_dir(above);
+                    let _ = fs_ops::remove_empty_folder(above);
                 }
             }
         }
@@ -1165,7 +1165,7 @@ impl Found {
         if socket.relocated_from.is_some() {
             let _ = std::fs::remove_file(&socket.path);
             if let Some(folder) = socket.path.parent() {
-                let _ = std::fs::remove_dir(folder);
+                let _ = fs_ops::remove_empty_folder(folder);
             }
         }
         if !is_there(directory) {
@@ -1195,7 +1195,7 @@ impl Found {
             return Ok(left.others);
         }
         let folder = behind_links(directory);
-        std::fs::remove_dir(&folder).map_err(|error| cannot_remove(&folder, &error))?;
+        fs_ops::remove_empty_folder(&folder).map_err(|error| cannot_remove(&folder, &error))?;
         if is_there(directory) {
             // The directory was a link to the folder that is gone.
             std::fs::remove_file(directory).map_err(|error| cannot_remove(directory, &error))?;

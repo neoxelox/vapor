@@ -3230,7 +3230,7 @@ mod tests {
             gate(&fixture, &mut pairs, new_file, &nothing_left_out),
             None
         );
-        fs::remove_dir(root.join("Photos")).expect("gone again");
+        vapor_platform::fs_ops::remove_empty_folder(&root.join("Photos")).expect("gone again");
         assert_eq!(
             gate(&fixture, &mut pairs, new_file, &nothing_left_out),
             moved
@@ -3633,7 +3633,8 @@ mod tests {
         // folder one level up, with its time.
         fs::rename(root.join("Albums"), root.join("albums")).expect("other capitals");
         fs::rename(root.join("albums/Photos/a.jpg"), root.join("albums/a.jpg")).expect("moved");
-        fs::remove_dir(root.join("albums/Photos")).expect("removed here");
+        vapor_platform::fs_ops::remove_empty_folder(&root.join("albums/Photos"))
+            .expect("removed here");
         fixture
             .state_db
             .enqueue_intents_coalesced(

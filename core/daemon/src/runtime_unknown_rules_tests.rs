@@ -806,7 +806,7 @@ fn a_removal_right_after_a_rename_in_the_cloud_waits() {
         device.cloud.book().forget("office");
         device
             .cloud
-            .announce_removal("office", Some(id), SystemTime::UNIX_EPOCH);
+            .announce_removal("office", Some(id), device.cloud.now());
         device.some_minutes_pass();
         for (name, body) in [
             ("config.env", SECRET),
@@ -1333,6 +1333,7 @@ fn a_failed_write_at_the_start_of_the_wait_loses_no_change() {
         state_db.fail_writes(event, "queue_intents", "NEW.kind = 'reconcile_subtree'");
     }
     device.now_ms += 6_000;
+    device.cloud.book().now_ms = device.now_ms;
     let now = timestamp_ms(device.now_ms);
     let running = device.running();
     running.clock.advance(Duration::from_millis(6_000));
@@ -1364,6 +1365,7 @@ impl Device {
         let state_db = self.running().runtime.state_db_mut();
         state_db.fail_writes("INSERT", "queue_intents", "NEW.kind = 'reconcile_subtree'");
         self.now_ms += advance_ms;
+        self.cloud.book().now_ms = self.now_ms;
         let now = timestamp_ms(self.now_ms);
         let running = self.running();
         running.clock.advance(Duration::from_millis(advance_ms));
@@ -1656,12 +1658,13 @@ fn a_synced_file_that_a_rule_hides_now_stays_when_the_cloud_removes_its_folder()
     std::fs::remove_dir_all(device.cloud.root.join("Photos")).expect("cloud removal");
     {
         let mut book = device.cloud.book();
+        let now = timestamp_ms(book.now_ms);
         let id = book.id_of("Photos");
         book.forget("Photos");
         book.feed.push(RemoteChange {
             path: RemotePath::new("Photos").expect("path"),
             kind: RemoteChangeKind::Removed,
-            observed_at: SystemTime::UNIX_EPOCH,
+            observed_at: now,
             op_id: None,
             content_hash: None,
             size_bytes: None,

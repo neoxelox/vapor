@@ -3976,7 +3976,7 @@ mod tests {
         let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
         // Another folder goes in the same moment, so the removal of the
         // folder that comes back is not the only one that waits.
-        std::fs::remove_dir(root.join("Other")).expect("remove");
+        vapor_platform::fs_ops::remove_empty_folder(&root.join("Other")).expect("remove");
         handle.emit_removed(root.join("Other"), ts(200));
         std::fs::rename(away.path().join("Docs"), root.join("Docs")).expect("back");
         handle.emit(root.join("Docs"), WatchEventKind::Renamed, ts(200));
@@ -3997,7 +3997,7 @@ mod tests {
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
         listed(&feed, root, "Docs");
-        std::fs::remove_dir(root.join("Docs")).expect("remove");
+        vapor_platform::fs_ops::remove_empty_folder(&root.join("Docs")).expect("remove");
         std::fs::write(root.join("Docs"), b"a file now").expect("file");
         handle.emit_created(root.join("Docs"), ts(100));
 
@@ -4876,7 +4876,7 @@ mod tests {
             let cursor =
                 expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
             listed(&feed, root, "Docs");
-            std::fs::remove_dir(root.join("Docs")).expect("remove");
+            vapor_platform::fs_ops::remove_empty_folder(&root.join("Docs")).expect("remove");
             let cursor = if waits_first {
                 handle.emit_removed(root.join("Docs"), ts(0));
                 poll_at(&feed, &handle, root, &tags, &cursor, ts(0)).1

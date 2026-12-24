@@ -205,10 +205,10 @@ impl Drop for Share {
     fn drop(&mut self) {
         if let Some(second) = &self.second {
             let _ = sudo(&["umount", "-f", &second.display().to_string()]);
-            let _ = std::fs::remove_dir(second);
+            let _ = vapor_platform::fs_ops::remove_empty_folder(second);
         }
         let _ = self.leave();
-        let _ = std::fs::remove_dir(&self.mounted);
+        let _ = vapor_platform::fs_ops::remove_empty_folder(&self.mounted);
         match self.protocol {
             Protocol::Smb => {
                 let _ = sudo(&["sharing", "-r", &self.name]);

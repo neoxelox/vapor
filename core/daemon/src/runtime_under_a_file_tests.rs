@@ -106,7 +106,7 @@ fn tick_with_no_retry(device: &mut Device, case: &str) {
 fn a_cloud_removal_under_a_file_here_removes_nothing_and_holds_nothing() {
     for removed in ["Top/c.txt", "Top/f0/a.txt"] {
         let mut device = device_with_a_file_at_top();
-        device.cloud.remove_seen_at(removed, SystemTime::UNIX_EPOCH);
+        device.cloud.remove(removed);
 
         tick_with_no_retry(&mut device, removed);
         device.converge();

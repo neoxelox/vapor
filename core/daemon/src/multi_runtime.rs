@@ -4686,7 +4686,7 @@ mod tests {
         if std::fs::create_dir(&probe).is_err() {
             return true;
         }
-        std::fs::remove_dir(&probe).expect("probe");
+        vapor_platform::fs_ops::remove_empty_folder(&probe).expect("probe");
         permit_new_folders_in(folder);
         false
     }
@@ -10279,7 +10279,7 @@ mod tests {
                 }
                 Step::Fill(holds) => {
                     open_the_folder_in(&source);
-                    let _ = std::fs::remove_dir(source.join("closed"));
+                    let _ = vapor_platform::fs_ops::remove_empty_folder(&source.join("closed"));
                     for name in ["mine.txt", "run.log"] {
                         let _ = std::fs::remove_file(source.join(name));
                     }
@@ -11139,7 +11139,8 @@ mod tests {
         let config_path = temp.path().join("vapor.json");
         std::fs::write(&config_path, config_of(temp.path(), "link")).expect("config");
         confirm_the_mirror(&temp, &config_path, &ManualClock::at_now());
-        std::fs::remove_dir(temp.path().join("real")).expect("the folder leaves");
+        vapor_platform::fs_ops::remove_empty_folder(&temp.path().join("real"))
+            .expect("the folder leaves");
         block_the_state_database(temp.path());
         let start = config_of(temp.path(), "link");
         let mut profile = ChangingProfile::composed(temp, &start, false);
@@ -11269,7 +11270,7 @@ mod tests {
     fn a_yes_to_a_question_about_a_missing_source_is_ignored() {
         use crate::clock::Clock as _;
         let temp = folders_with_an_empty_source("pull-only");
-        std::fs::remove_dir(temp.path().join("cloud")).expect("no folder");
+        vapor_platform::fs_ops::remove_empty_folder(&temp.path().join("cloud")).expect("no folder");
         let config = ChangingProfile::config(temp.path(), "home", "cloud", "pull-only");
         let mut profile = ChangingProfile::composed(temp, &config, false);
         waits_for_the_source(&mut profile, "cloud", "cloud", "home/home.txt");
@@ -11438,7 +11439,8 @@ mod tests {
         let confirm = |temp: &TempDir| {
             std::fs::create_dir_all(temp.path().join("real")).expect("the folder of the look");
             confirm_the_mirror(temp, &config_path, &ManualClock::at_now());
-            std::fs::remove_dir(temp.path().join("real")).expect("it goes");
+            vapor_platform::fs_ops::remove_empty_folder(&temp.path().join("real"))
+                .expect("it goes");
         };
         confirm(&temp);
         let mut profile = ChangingProfile::composed(temp, &config, false);
@@ -11577,7 +11579,8 @@ mod tests {
         let temp = two_cloud_folders(&["home"]);
         let start = on_one_folder(temp.path(), &[]);
         let mut profile = ChangingProfile::composed(temp, &start, false);
-        std::fs::remove_dir(profile.path("home")).expect("the folder leaves");
+        vapor_platform::fs_ops::remove_empty_folder(&profile.path("home"))
+            .expect("the folder leaves");
         waits_for_the_source(&mut profile, "local", "home", "backup/kept.txt");
         let alone = serde_json::json!({ "profiles": [
             serde_json::from_str::<serde_json::Value>(&start).expect("json")["profiles"][0],

@@ -41,7 +41,7 @@ fn a_cloud_rename_pairs_with_the_file_whose_old_name_left_the_cloud() {
         .rename_with_no_feed_entry("notes/a.txt", "notes/c.txt");
     device
         .cloud
-        .announce_removal("notes/a.txt", None, SystemTime::UNIX_EPOCH);
+        .announce_removal("notes/a.txt", None, device.cloud.now());
     device.cloud.announce_file("notes/c.txt");
     device.converge();
 
@@ -70,6 +70,7 @@ impl Device {
     /// local tree until then is not reported later either.
     fn tick_unwatched(&mut self, advance_ms: u64) -> RuntimeTickReport {
         self.now_ms += advance_ms;
+        self.cloud.book().now_ms = self.now_ms;
         let (now, watch_root) = (timestamp_ms(self.now_ms), self.watch_root.clone());
         let running = self.running();
         running.clock.advance(Duration::from_millis(advance_ms));

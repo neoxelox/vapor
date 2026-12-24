@@ -982,21 +982,27 @@ impl DurableStateDb {
     }
 
     /// Whether the deletion of `path`, or of something under it, failed for
-    /// good.
-    pub fn a_deletion_failed_at_or_under(&self, path: &Path) -> Result<bool, StateDbError> {
+    /// good since `since`.
+    pub fn a_deletion_failed_at_or_under(
+        &self,
+        path: &Path,
+        since: SystemTime,
+    ) -> Result<bool, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
         Ok(self
             .connection
             .prepare_cached(
                 "SELECT 1 FROM failed_intents
-                 WHERE kind = ?1 AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))
+                 WHERE kind = ?1 AND failed_at_ms >= ?5
+                   AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))
                  LIMIT 1",
             )?
             .exists(params![
                 intent_kind_label(PendingIntentKind::Delete),
                 path_to_text(path)?,
                 lower,
-                upper
+                upper,
+                system_time_to_millis(since)?
             ])?)
     }
 
