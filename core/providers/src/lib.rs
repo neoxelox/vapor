@@ -796,6 +796,25 @@ pub trait Provider: Send + Sync {
         identity: Option<&str>,
     ) -> Result<Option<String>, ProviderError>;
 
+    /// [`take_cloud_root`](Self::take_cloud_root) for a root on a disk that
+    /// takes names as `names` says. A backend whose cloud is a folder on a
+    /// disk compares its disk with `names` in the take, and from then on
+    /// wherever it looks whether the folder at the path is still the root:
+    /// the copy of a root carries its identity to another disk. A folder on
+    /// a disk that takes names in another way is not the root that was taken
+    /// ([`CloudRootUnavailable`](vapor_shared::ProviderErrorKind)), and a
+    /// disk that does not answer fails the call for now. The default is for
+    /// a backend with no such disk.
+    fn take_cloud_root_on(
+        &self,
+        cloud_root: &str,
+        identity: Option<&str>,
+        names: &root_marker::DiskNames,
+    ) -> Result<Option<String>, ProviderError> {
+        let _ = names;
+        self.take_cloud_root(cloud_root, identity)
+    }
+
     /// Whether the cloud root paths `left` and `right` name one
     /// folder, also when no folder is there. A path that the user
     /// writes another way (through a link, with other capitals on a

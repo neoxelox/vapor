@@ -149,6 +149,9 @@ pub mod state {
     /// come to the same path on another disk, as a copy, and the sync
     /// index describes the files of the disk before.
     pub const LOCAL_ROOT_NAMES_KEY: &str = "root_identity.local_names";
+    /// The same of the disk of the adopted cloud root, for a cloud folder
+    /// on a disk.
+    pub const CLOUD_ROOT_NAMES_KEY: &str = "root_identity.cloud_names";
     pub const NAMES_JOINED: &str = "joined";
     pub const NAMES_APART: &str = "apart";
     pub const NAMES_NOT_SAID: &str = "-";
@@ -508,6 +511,9 @@ pub mod provider {
     /// identity). Hidden from enumeration, feeds, and local ingest
     /// like the other internal names; never synced.
     pub const ROOT_MARKER_FILE_NAME: &str = ".vapor-root";
+    /// The name of the marker in other capitals. A disk that takes the two
+    /// for one name finds the marker by it.
+    pub const ROOT_MARKER_IN_CAPITALS: &str = ".VAPOR-ROOT";
     /// Where a backend that is a folder on a disk keeps what a deletion
     /// removes from it: under the hidden `.vapor` directory of the
     /// cloud root, one folder for each day (`2026-11-29`), with the

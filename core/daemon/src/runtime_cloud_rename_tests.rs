@@ -4952,8 +4952,8 @@ fn a_clash_of_two_folders_ends_when_the_cloud_has_the_change_of_one() {
 }
 
 /// What a disk with the file system `file_system` says of its names.
-fn disk_names(joins_capitals: bool, file_system: &str) -> crate::root_identity::DiskNames {
-    crate::root_identity::DiskNames {
+fn disk_names(joins_capitals: bool, file_system: &str) -> vapor_providers::root_marker::DiskNames {
+    vapor_providers::root_marker::DiskNames {
         joins_capitals: Some(joins_capitals),
         file_system: Some(file_system.to_string()),
     }
@@ -5037,6 +5037,167 @@ fn a_scan_waits_for_a_look_at_a_disk_that_takes_names_in_another_way() {
 
     for root in [&device.watch_root, &device.cloud.root] {
         assert_eq!(files_under(root), ["Photos/a.txt", "Photos/b.txt"]);
+    }
+}
+
+/// The contents of the files under `root`.
+fn contents_under(root: &Path) -> std::collections::BTreeSet<Vec<u8>> {
+    files_under(root)
+        .into_iter()
+        .map(|file| std::fs::read(root.join(file)).expect("a file"))
+        .collect()
+}
+
+/// The copy of a cloud folder holds one file of two that are one name on its
+/// disk: `a.txt` is not there, and `b.txt` has the content of the other one.
+fn copy_the_cloud_folder(device: &Device) {
+    device.cloud.remove_with_no_feed_entry("Photos/a.txt");
+    std::fs::write(device.cloud.root.join("Photos/b.txt"), b"of the other name")
+        .expect("the content of the other file");
+}
+
+/// The user copies the cloud folder to another disk, at the same path. Where
+/// that disk takes names in another way than the one before, the copy says
+/// nothing of a removal or an edit: each content that this device has stays,
+/// and goes up. On a disk of the same kind, both count as made in the cloud.
+#[test]
+fn a_cloud_folder_on_a_disk_that_takes_names_in_another_way_costs_no_file() {
+    use crate::root_identity::{CLOUD_DISK_NAMES, DiskHooks};
+    let _hooks = DiskHooks;
+    let (apart, joined) = (disk_names(false, "apfs"), disk_names(true, "apfs"));
+    let card = disk_names(true, "exfat");
+    for (before, now) in [
+        (&apart, &joined),
+        (&joined, &apart),
+        (&card, &joined),
+        (&joined, &joined),
+        (&apart, &apart),
+    ] {
+        let case = format!("{before:?}, then {now:?}");
+        CLOUD_DISK_NAMES.set(Some(before.clone()));
+        let mut device = Device::synced_on(
+            SyncMode::TwoWay,
+            &[("Photos/a.txt", b"the one"), ("Photos/b.txt", b"another")],
+            true,
+        );
+        copy_the_cloud_folder(&device);
+        CLOUD_DISK_NAMES.set(Some(now.clone()));
+
+        device.start();
+        device.converge();
+
+        let mut expected = vec![b"of the other name".to_vec()];
+        if before != now {
+            expected.extend([b"the one".to_vec(), b"another".to_vec()]);
+        }
+        let expected: std::collections::BTreeSet<_> = expected.into_iter().collect();
+        for root in [&device.watch_root, &device.cloud.root] {
+            assert_eq!(contents_under(root), expected, "{case}");
+        }
+        assert_eq!(
+            files_under(&device.watch_root),
+            files_under(&device.cloud.root),
+            "{case}"
+        );
+    }
+}
+
+/// The first files sync seconds after the profile adopted the cloud folder, at
+/// the start or when the cloud answers later. The profile knows how the disk
+/// takes names from the first row on, so a copy on another kind of disk costs no
+/// file, however soon it comes.
+#[test]
+fn a_cloud_folder_is_noted_with_its_adoption() {
+    use crate::root_identity::{CLOUD_DISK_NAMES, DiskHooks};
+    let _hooks = DiskHooks;
+    for away_at_the_start in [false, true] {
+        CLOUD_DISK_NAMES.set(Some(disk_names(false, "apfs")));
+        let mut device = Device::new(SyncMode::TwoWay);
+        device.cloud.book().without_ids = true;
+        device.cloud.book().away = away_at_the_start;
+        std::fs::create_dir(device.local("Photos")).expect("folder");
+        std::fs::write(device.local("Photos/a.txt"), b"the one").expect("file");
+        std::fs::write(device.local("Photos/b.txt"), b"another").expect("file");
+        device.start();
+        device.tick(100);
+        device.cloud.book().away = false;
+        let case = format!("away at the start: {away_at_the_start}");
+        // A cloud that was away is asked again after a minute.
+        let synced = (0..600).any(|_| {
+            device.tick(200);
+            let rows = ["Photos/a.txt", "Photos/b.txt"].map(|file| device.has_row(file));
+            let key = vapor_shared::constants::state::CLOUD_ROOT_NAMES_KEY;
+            let noted = device.runtime().state_db().state(key).expect("read");
+            assert!(
+                noted.is_some() || rows == [false; 2],
+                "{case}: a row, no note"
+            );
+            rows == [true; 2]
+        });
+        assert!(synced, "{case}");
+        device.stop();
+        copy_the_cloud_folder(&device);
+        CLOUD_DISK_NAMES.set(Some(disk_names(true, "apfs")));
+
+        device.start();
+        device.converge();
+
+        let here = contents_under(&device.watch_root);
+        for content in [b"the one".as_slice(), b"another"] {
+            assert!(here.contains(content), "{case}: {here:?}");
+        }
+        assert_eq!(here, contents_under(&device.cloud.root), "{case}");
+    }
+}
+
+/// The disk of the cloud folder leaves while the daemon runs. The same disk
+/// comes back, and the index stays as it was. Or a disk of another kind comes
+/// with a copy of the folder, and no content of this device is lost, also when
+/// no check of the root saw that the first disk was gone.
+#[test]
+fn a_cloud_folder_that_comes_back_keeps_the_index_on_the_same_kind_of_disk_only() {
+    use crate::root_identity::{CLOUD_DISK_NAMES, DiskHooks};
+    let _hooks = DiskHooks;
+    let (apart, joined) = (disk_names(false, "apfs"), disk_names(true, "apfs"));
+    for (now, a_check_finds_it_gone) in [(&apart, true), (&joined, true), (&joined, false)] {
+        CLOUD_DISK_NAMES.set(Some(apart.clone()));
+        let mut device = Device::synced_on(
+            SyncMode::TwoWay,
+            &[("Photos/a.txt", b"the one"), ("Photos/b.txt", b"another")],
+            true,
+        );
+        device.start();
+        device.converge();
+        let row = |device: &Device| {
+            let file = device.local("Photos/b.txt");
+            let row = device.runtime().state_db().sync_index(&file);
+            row.expect("read").map(|row| row.updated_at)
+        };
+        let row_before = row(&device);
+        assert!(row_before.is_some());
+
+        let away = device.cloud.root.with_file_name("away");
+        std::fs::rename(&device.cloud.root, &away).expect("the disk leaves");
+        for _ in 0..if a_check_finds_it_gone { 5 } else { 0 } {
+            device.tick(6_000);
+        }
+        std::fs::rename(&away, &device.cloud.root).expect("a disk is there");
+        if now != &apart {
+            copy_the_cloud_folder(&device);
+        }
+        CLOUD_DISK_NAMES.set(Some(now.clone()));
+        for _ in 0..5 {
+            device.tick(6_000);
+        }
+        device.scan();
+
+        let case = format!("{now:?}, a check finds it gone: {a_check_finds_it_gone}");
+        let here = contents_under(&device.watch_root);
+        for content in [b"the one".as_slice(), b"another"] {
+            assert!(here.contains(content), "{case}: {here:?}");
+        }
+        assert_eq!(here, contents_under(&device.cloud.root), "{case}");
+        assert_eq!(row(&device) == row_before, now == &apart, "{case}");
     }
 }
 

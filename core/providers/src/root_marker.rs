@@ -50,6 +50,103 @@ pub(crate) fn marker_in(bytes: &[u8]) -> Option<RootMarker> {
         .filter(|marker| !marker.root_id.is_empty())
 }
 
+/// How the disk of a sync root takes names. `None` for what the disk did
+/// not say, which says nothing about the disk. A copy of the root on a disk
+/// that takes names in another way can hold one file of two, and what the
+/// engine knows of the root is not true for it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DiskNames {
+    /// Whether it takes two names that differ in capitals for one.
+    pub joins_capitals: Option<bool>,
+    /// The type of its file system. Two disks that both join capitals can
+    /// differ in rarer names: `Maße` and `Masse` are two on exFAT and one
+    /// on APFS.
+    pub file_system: Option<String>,
+}
+
+impl DiskNames {
+    /// Asks the disk of `root`, about the root marker: a disk that left
+    /// has none. Reads no content. It finds that file under other capitals,
+    /// or it finds nothing there.
+    pub fn of(root: &Path) -> Self {
+        let marker = marker_path(root);
+        Self {
+            joins_capitals: joins_capitals(
+                &marker,
+                &root.join(constants::provider::ROOT_MARKER_IN_CAPITALS),
+            ),
+            file_system: fs_ops::file_system_kind(&marker),
+        }
+    }
+
+    /// The names in the state value `text`: the word about capitals, a space,
+    /// and the type of the file system as the host spells it.
+    pub fn read(text: &str) -> Self {
+        let (capitals, file_system) = text.split_once(' ').unwrap_or((text, ""));
+        let is_said = !["", constants::state::NAMES_NOT_SAID].contains(&file_system);
+        Self {
+            joins_capitals: match capitals {
+                constants::state::NAMES_JOINED => Some(true),
+                constants::state::NAMES_APART => Some(false),
+                _ => None,
+            },
+            file_system: is_said.then(|| file_system.to_string()),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let not_said = constants::state::NAMES_NOT_SAID;
+        let capitals = match self.joins_capitals {
+            Some(true) => constants::state::NAMES_JOINED,
+            Some(false) => constants::state::NAMES_APART,
+            None => not_said,
+        };
+        let file_system = self.file_system.as_deref().unwrap_or(not_said);
+        format!("{capitals} {file_system}")
+    }
+
+    /// Whether `now` is another answer than this one. What one of the two
+    /// did not say is no difference.
+    pub fn differs_from(&self, now: &Self) -> bool {
+        let capitals = self.joins_capitals.zip(now.joins_capitals);
+        let file_systems = self.file_system.as_ref().zip(now.file_system.as_ref());
+        capitals.is_some_and(|(before, now)| before != now)
+            || file_systems.is_some_and(|(before, now)| before != now)
+    }
+
+    /// These names, with what they do not say from `before`.
+    pub fn or(self, before: Self) -> Self {
+        Self {
+            joins_capitals: self.joins_capitals.or(before.joins_capitals),
+            file_system: self.file_system.or(before.file_system),
+        }
+    }
+}
+
+/// Whether the names `marker` and `in_capitals` lead to one file. Another file
+/// under the second name says that the disk keeps the two apart.
+fn joins_capitals(marker: &Path, in_capitals: &Path) -> Option<bool> {
+    let there = std::fs::symlink_metadata(marker).ok()?;
+    let joins = match std::fs::symlink_metadata(in_capitals) {
+        Ok(found) => is_one_file(&found, &there),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return None,
+    };
+    // The disk can leave between two looks.
+    let still_there = || std::fs::symlink_metadata(marker).ok();
+    (joins || is_one_file(&still_there()?, &there)).then_some(joins)
+}
+
+/// Whether two looks at a marker found one file. A mount can give one file
+/// another number under each spelling of its name (`sshfs`, a share that hides
+/// the numbers of its server), so the size and the time say it too. They are
+/// all there is where the system gives no number (Windows).
+pub(crate) fn is_one_file(one: &std::fs::Metadata, other: &std::fs::Metadata) -> bool {
+    let number = fs_ops::node_of_metadata(one);
+    (number.is_some() && number == fs_ops::node_of_metadata(other))
+        || (one.len() == other.len() && one.modified().ok() == other.modified().ok())
+}
+
 fn marker_with_id(root_id: String, created_by: &str, now: SystemTime) -> RootMarker {
     RootMarker {
         root_id,
@@ -256,6 +353,33 @@ pub fn new_root_id(now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_joins_capitals_when_both_names_lead_to_one_file() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        adopt(temp.path(), "dev-a", SystemTime::UNIX_EPOCH).expect("adopt");
+        let marker = marker_path(temp.path());
+        let other = temp.path().join("the other name");
+        assert_eq!(joins_capitals(&marker, &marker), Some(true));
+        assert_eq!(joins_capitals(&marker, &other), Some(false), "no such name");
+        std::fs::write(&other, b"{}").expect("write");
+        assert_eq!(joins_capitals(&marker, &other), Some(false), "another file");
+        // The marker of another root has the same size.
+        std::fs::copy(&marker, &other).expect("copy");
+        let time = std::fs::metadata(&marker).and_then(|marker| marker.modified());
+        let time = time.expect("time");
+        let made_at = |at: SystemTime| {
+            let file = std::fs::File::options().write(true).open(&other);
+            file.and_then(|file| file.set_modified(at)).expect("time");
+        };
+        made_at(time - Duration::from_secs(60));
+        assert_eq!(joins_capitals(&marker, &other), Some(false), "another time");
+        // One file with another number under each name.
+        made_at(time);
+        assert_eq!(joins_capitals(&marker, &other), Some(true));
+        std::fs::remove_file(&marker).expect("remove");
+        assert_eq!(joins_capitals(&marker, &other), None, "no marker");
+    }
 
     #[test]
     fn adopt_writes_once_and_reads_the_same_id_afterwards() {

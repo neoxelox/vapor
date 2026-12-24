@@ -2989,19 +2989,22 @@ pub fn file_system_kind(path: &Path) -> Option<String> {
     file_system_kind_impl(path)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn file_system_kind_impl(path: &Path) -> Option<String> {
-    let stats = file_system_of(path).ok()?;
-    let name = stats.f_fstypename.map(|byte| byte as u8);
+    kind_in(&file_system_of(path).ok()?)
+}
+
+#[cfg(target_os = "macos")]
+fn kind_in(volume: &libc::statfs) -> Option<String> {
+    let name = volume.f_fstypename.map(|byte| byte as u8);
     let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
     Some(name.to_str().ok()?.to_string()).filter(|name| !name.is_empty())
 }
 
 #[cfg(target_os = "linux")]
-fn file_system_kind_impl(path: &Path) -> Option<String> {
-    let stats = file_system_of(path).ok()?;
+fn kind_in(volume: &libc::statfs) -> Option<String> {
     // No file system has the number 0.
-    Some(stats.f_type as u32)
+    Some(volume.f_type as u32)
         .filter(|kind| *kind != 0)
         .map(|kind| format!("{kind:x}"))
 }
@@ -3117,12 +3120,41 @@ impl FileStamp {
 /// seconds old, so a `stat` does not say how the file is now. An open asks
 /// the server. A volume that does not say what it is counts as shared.
 pub fn is_on_a_shared_volume(open: &std::fs::File) -> bool {
-    is_on_a_shared_volume_impl(open)
+    open_volume(open).is_shared
+}
+
+/// The volume of an open file, from one question to the system.
+pub struct OpenVolume {
+    /// See [`is_on_a_shared_volume`].
+    pub is_shared: bool,
+    /// The type of its file system, as [`file_system_kind`] names it. `None`
+    /// when the host does not say it, an error when it did not answer.
+    pub kind: io::Result<Option<String>>,
+}
+
+pub fn open_volume(open: &std::fs::File) -> OpenVolume {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(volume) = volume_of_open(open) {
+        return OpenVolume {
+            is_shared: is_shared(&volume),
+            kind: Ok(kind_in(&volume)),
+        };
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let kind = Err(io::Error::other(
+        "the volume of an open file does not answer",
+    ));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let (_, kind) = (open, Ok(None));
+    OpenVolume {
+        is_shared: true,
+        kind,
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn is_on_a_shared_volume_impl(open: &std::fs::File) -> bool {
-    volume_of_open(open).is_none_or(|volume| volume.f_flags & libc::MNT_LOCAL as u32 == 0)
+fn is_shared(volume: &libc::statfs) -> bool {
+    volume.f_flags & libc::MNT_LOCAL as u32 == 0
 }
 
 /// Whether the open file or folder is on a share that macOS mounted over
@@ -3140,7 +3172,7 @@ fn is_on_smb(open: &std::fs::File) -> bool {
 /// on a disk or in the memory of this device are named, by the number that
 /// `statfs(2)` gives. FUSE is not one of them: `sshfs` is FUSE too.
 #[cfg(target_os = "linux")]
-fn is_on_a_shared_volume_impl(open: &std::fs::File) -> bool {
+fn is_shared(volume: &libc::statfs) -> bool {
     const ON_THIS_DEVICE: [u32; 16] = [
         0x0000_EF53, // ext2, ext3, ext4
         0x5846_5342, // XFS
@@ -3159,15 +3191,10 @@ fn is_on_a_shared_volume_impl(open: &std::fs::File) -> bool {
         0x1501_3346, // UDF
         0x7371_7368, // SquashFS
     ];
-    volume_of_open(open).is_none_or(|volume| !ON_THIS_DEVICE.contains(&(volume.f_type as u32)))
+    !ON_THIS_DEVICE.contains(&(volume.f_type as u32))
 }
 
-#[cfg(windows)]
-fn is_on_a_shared_volume_impl(_open: &std::fs::File) -> bool {
-    true
-}
-
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn volume_of_open(open: &std::fs::File) -> Option<libc::statfs> {
     use std::os::fd::AsRawFd;

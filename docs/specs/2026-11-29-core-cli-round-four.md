@@ -1223,8 +1223,7 @@ D74 is built 2026-12-24. The looks at a share, which tell this device what
 another one changes there, are built the same day: one pace of 35 seconds
 for SMB and NFS (coordinator, 2026-12-24).
 
-D80 is built for the local folder 2026-12-24. The cloud folder on a disk
-follows in a change of its own.
+D80 is built 2026-12-24, with a change for each of the two folders.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
-use vapor_providers::root_marker;
+use vapor_providers::root_marker::{self, DiskNames};
 use vapor_shared::constants;
 
 use crate::left_cloud_folders::DiskFolder;
@@ -131,6 +131,13 @@ impl RootSide {
         match self {
             RootSide::Local => constants::state::LOCAL_ROOT_PATH_KEY,
             RootSide::Cloud => constants::state::CLOUD_ROOT_PATH_KEY,
+        }
+    }
+
+    fn names_key(self) -> &'static str {
+        match self {
+            RootSide::Local => constants::state::LOCAL_ROOT_NAMES_KEY,
+            RootSide::Cloud => constants::state::CLOUD_ROOT_NAMES_KEY,
         }
     }
 }
@@ -293,84 +300,28 @@ pub fn settle_local_path(
     })
 }
 
-/// How the disk of a local root takes names. `None` for what the disk did
-/// not say, which says nothing about the disk.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DiskNames {
-    /// Whether it takes two names that differ in capitals for one.
-    pub(crate) joins_capitals: Option<bool>,
-    /// The type of its file system. Two disks that both join capitals can
-    /// differ in rarer names: `Maße` and `Masse` are two on exFAT and one
-    /// on APFS.
-    pub(crate) file_system: Option<String>,
+/// How the disk of the local root at `root` takes names.
+fn names_of_the_local_disk(root: &Path) -> DiskNames {
+    #[cfg(test)]
+    if let Some(names) = DISK_NAMES.with(|names| names.borrow().clone()) {
+        return names;
+    }
+    DiskNames::of(root)
 }
 
-impl DiskNames {
-    /// Asks the disk of `root`, about the root marker: a disk that left
-    /// has none. Reads no content. It finds that file under other capitals,
-    /// or it finds nothing there.
-    fn of(root: &Path) -> Self {
-        #[cfg(test)]
-        if let Some(names) = DISK_NAMES.with(|names| names.borrow().clone()) {
-            return names;
-        }
-        let marker = root_marker::marker_path(root);
-        Self {
-            joins_capitals: joins_capitals(root, &marker),
-            file_system: vapor_platform::fs_ops::file_system_kind(&marker),
-        }
+/// How the disk of the cloud root takes names, for a cloud folder on a disk.
+/// It asks that disk, so a worker calls it.
+pub(crate) fn names_of_the_cloud_disk(
+    provider: &dyn vapor_providers::Provider,
+    cloud_root: &str,
+) -> DiskNames {
+    #[cfg(test)]
+    if let Some(names) = CLOUD_DISK_NAMES.with(|names| names.borrow().clone()) {
+        return names;
     }
-
-    /// The state value `text`: the word about capitals, a space, and the
-    /// type of the file system as the host spells it.
-    fn read(text: &str) -> Self {
-        let (capitals, file_system) = text.split_once(' ').unwrap_or((text, ""));
-        let is_said = !["", constants::state::NAMES_NOT_SAID].contains(&file_system);
-        Self {
-            joins_capitals: match capitals {
-                constants::state::NAMES_JOINED => Some(true),
-                constants::state::NAMES_APART => Some(false),
-                _ => None,
-            },
-            file_system: is_said.then(|| file_system.to_string()),
-        }
-    }
-
-    fn text(&self) -> String {
-        let not_said = constants::state::NAMES_NOT_SAID;
-        let capitals = match self.joins_capitals {
-            Some(true) => constants::state::NAMES_JOINED,
-            Some(false) => constants::state::NAMES_APART,
-            None => not_said,
-        };
-        let file_system = self.file_system.as_deref().unwrap_or(not_said);
-        format!("{capitals} {file_system}")
-    }
-
-    /// Whether `now` is another answer than this one. What one of the two
-    /// did not say is no difference.
-    fn differs_from(&self, now: &Self) -> bool {
-        let capitals = self.joins_capitals.zip(now.joins_capitals);
-        let file_systems = self.file_system.as_ref().zip(now.file_system.as_ref());
-        capitals.is_some_and(|(before, now)| before != now)
-            || file_systems.is_some_and(|(before, now)| before != now)
-    }
-}
-
-fn joins_capitals(root: &Path, marker: &Path) -> Option<bool> {
-    let node = |path: &Path| -> std::io::Result<_> {
-        let metadata = std::fs::symlink_metadata(path)?;
-        Ok(vapor_platform::fs_ops::node_of_metadata(&metadata))
-    };
-    let there = node(marker).ok()?;
-    let in_capitals = constants::provider::ROOT_MARKER_FILE_NAME.to_uppercase();
-    match node(&root.join(in_capitals)) {
-        Ok(found) => (found == there).then_some(true),
-        // The disk can leave between the two looks.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            (node(marker).ok()? == there).then_some(false)
-        }
-        Err(_) => None,
+    match provider.root_on_this_device(cloud_root) {
+        Ok(Some(root)) => DiskNames::of(&root),
+        _ => DiskNames::default(),
     }
 }
 
@@ -378,7 +329,9 @@ fn joins_capitals(root: &Path, marker: &Path) -> Option<bool> {
 /// than the one that the profile noted.
 fn takes_names_as_noted(state_db: &DurableStateDb, root: &Path) -> bool {
     match state_db.state(constants::state::LOCAL_ROOT_NAMES_KEY) {
-        Ok(Some(noted)) => !DiskNames::read(&noted.value).differs_from(&DiskNames::of(root)),
+        Ok(Some(noted)) => {
+            !DiskNames::read(&noted.value).differs_from(&names_of_the_local_disk(root))
+        }
         Ok(None) => true,
         Err(_) => false,
     }
@@ -396,19 +349,42 @@ pub fn settle_local_names(
     root: &Path,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
-    let key = constants::state::LOCAL_ROOT_NAMES_KEY;
+    let found = names_of_the_local_disk(root);
+    settle_names(
+        state_db,
+        RootSide::Local,
+        &root.display().to_string(),
+        found,
+        now,
+    )
+}
+
+/// [`settle_local_names`] for the cloud root at `cloud_root`, with the names
+/// that a worker `found`. The file that the copy of a cloud folder does not
+/// hold would read as removed in the cloud, and the file of another name as
+/// an edit there.
+pub fn settle_cloud_names(
+    state_db: &mut DurableStateDb,
+    cloud_root: &str,
+    found: DiskNames,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    settle_names(state_db, RootSide::Cloud, cloud_root, found, now)
+}
+
+fn settle_names(
+    state_db: &mut DurableStateDb,
+    side: RootSide,
+    root: &str,
+    found: DiskNames,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let key = side.names_key();
     let noted = state_db.state(key)?.map(|entry| entry.value);
     let before = noted.as_deref().map(DiskNames::read).unwrap_or_default();
-    let found = DiskNames::of(root);
     let differs = before.differs_from(&found);
     // What the disk before said is no answer of another disk.
-    let names = match differs {
-        true => found,
-        false => DiskNames {
-            joins_capitals: found.joins_capitals.or(before.joins_capitals),
-            file_system: found.file_system.or(before.file_system),
-        },
-    };
+    let names = if differs { found } else { found.or(before) };
     let text = names.text();
     if noted.as_ref() == Some(&text) || names == DiskNames::default() {
         return Ok(false);
@@ -417,9 +393,10 @@ pub fn settle_local_names(
         if differs {
             let rows = state_db.forget_the_sync_index()?;
             crate::logging::info(
-                "The local root is on a disk that takes names in another way; dropped the sync index of the disk before",
+                "A sync root is on a disk that takes names in another way; dropped the sync index of the disk before",
                 &[
-                    ("path", root.display().to_string()),
+                    ("side", side.label().to_string()),
+                    ("root", root.to_string()),
                     ("names_before", noted.clone().unwrap_or_default()),
                     ("names_now", text.clone()),
                     ("index_rows", rows.to_string()),
@@ -516,6 +493,8 @@ pub struct AdoptedCloudRoot {
     /// place: a place that the user set and that held none, or the
     /// answer `recreate`.
     pub creation: CloudCreation,
+    /// How its disk took names, for a cloud folder on a disk.
+    pub names: DiskNames,
 }
 
 /// The record that the profile makes the cloud folder at the place that
@@ -598,11 +577,15 @@ pub fn adopted_cloud_root(
         },
         None => CloudCreation::None,
     };
+    let names = state_db.state(constants::state::CLOUD_ROOT_NAMES_KEY)?;
     Ok(Some(AdoptedCloudRoot {
         identity,
         elsewhere,
         adopted_at,
         creation,
+        names: names
+            .map(|entry| DiskNames::read(&entry.value))
+            .unwrap_or_default(),
     }))
 }
 
@@ -1124,24 +1107,17 @@ pub fn forget_local_creation_of(
 /// deletion took out there still goes back
 /// ([`crate::left_cloud_folders`]). Returns whether the profile had
 /// another folder before.
-pub fn adopt_cloud(
+///
+/// `names` is how the disk of the folder takes names. For the first contact of
+/// a mirror with the folder that it copies from, `source` is its fingerprint
+/// and what a look found: the same write compares the folder with the one that
+/// the user confirmed.
+pub fn adopt_cloud_on(
     state_db: &mut DurableStateDb,
     provider: &str,
     cloud_root: &str,
     identity: &str,
-    now: SystemTime,
-) -> Result<bool, StateDbError> {
-    adopt_cloud_of_a_mirror(state_db, provider, cloud_root, identity, None, now)
-}
-
-/// [`adopt_cloud`] for the first contact of a mirror with the folder that
-/// it copies from: `source` is its fingerprint and what a look found. The
-/// same write compares the folder with the one that the user confirmed.
-pub fn adopt_cloud_of_a_mirror(
-    state_db: &mut DurableStateDb,
-    provider: &str,
-    cloud_root: &str,
-    identity: &str,
+    names: &DiskNames,
     source: Option<(&str, &SourceLook)>,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
@@ -1169,6 +1145,11 @@ pub fn adopt_cloud_of_a_mirror(
             state_db, provider, cloud_root, identity, now,
         )?;
         record_identity(state_db, RootSide::Cloud, identity, now)?;
+        // The folder can be on another disk than the one before. The note of
+        // this one is in the write that adopts the folder: files sync at once,
+        // and the disk can change before the next check of the root.
+        state_db.delete_state(RootSide::Cloud.names_key())?;
+        settle_cloud_names(state_db, cloud_root, names.clone(), now)?;
         state_db.set_state(
             RootSide::Cloud.place_key(),
             &cloud_place(provider, cloud_root),
@@ -1196,14 +1177,29 @@ pub fn adopt_cloud_of_a_mirror(
     Ok(dropped.is_some())
 }
 
+/// [`adopt_cloud_on`] for a test that has no disk and no mirror at hand.
+#[cfg(test)]
+pub fn adopt_cloud(
+    state_db: &mut DurableStateDb,
+    provider: &str,
+    cloud_root: &str,
+    identity: &str,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let names = DiskNames::default();
+    adopt_cloud_on(state_db, provider, cloud_root, identity, &names, None, now)
+}
+
 /// Records where the adopted cloud root is, when the record is missing
 /// or names another place: a root that an older build adopted, and the
 /// adopted folder under a path that the user gave it. The folder at
-/// `cloud_root` carries the recorded identity when this is called.
+/// `cloud_root` carries the recorded identity when this is called, on a disk
+/// that takes names as `names` says.
 pub fn note_cloud_place(
     state_db: &mut DurableStateDb,
     provider: &str,
     cloud_root: &str,
+    names: DiskNames,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
     let place = cloud_place(provider, cloud_root);
@@ -1216,6 +1212,7 @@ pub fn note_cloud_place(
     {
         forget_cloud_creation(state_db)?;
     }
+    settle_cloud_names(state_db, cloud_root, names, now)?;
     Ok(())
 }
 
@@ -1287,13 +1284,16 @@ thread_local! {
     pub(crate) static VOLUME_MARK: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
     /// What the disk of each local root says on this thread while it is
-    /// set ([`DiskNames::of`]).
+    /// set.
     pub(crate) static DISK_NAMES: std::cell::RefCell<Option<DiskNames>> =
+        const { std::cell::RefCell::new(None) };
+    /// The same for the disk of each cloud root.
+    pub(crate) static CLOUD_DISK_NAMES: std::cell::RefCell<Option<DiskNames>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Clears [`ADOPT_FAILS`], [`NO_FOLDER_TIME`], [`VOLUME_MARK`],
-/// [`DISK_NAMES`], and [`AFTER_MARKER_READ`] on this thread when it is
+/// [`DISK_NAMES`], [`CLOUD_DISK_NAMES`], and [`AFTER_MARKER_READ`] on this thread when it is
 /// dropped, also when a test fails before they run out.
 #[cfg(test)]
 pub(crate) struct DiskHooks;
@@ -1305,6 +1305,7 @@ impl Drop for DiskHooks {
         NO_FOLDER_TIME.set(false);
         VOLUME_MARK.with(|mark| mark.borrow_mut().take());
         DISK_NAMES.take();
+        CLOUD_DISK_NAMES.take();
         AFTER_MARKER_READ.with(|hook| hook.borrow_mut().take());
     }
 }
@@ -4506,18 +4507,63 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("Vapor");
         std::fs::create_dir_all(&root).expect("root");
-        assert_eq!(DiskNames::of(&root), DiskNames::default());
+        assert_eq!(names_of_the_local_disk(&root), DiskNames::default());
 
         let mut state_db = db(&temp);
         check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt");
         std::fs::write(root.join("Notes.txt"), b"notes").expect("file");
-        let names = DiskNames::of(&root);
+        let names = names_of_the_local_disk(&root);
         assert_eq!(names.joins_capitals, Some(root.join("NOTES.TXT").exists()));
         assert_eq!(
             names.file_system.is_some(),
             cfg!(any(target_os = "macos", target_os = "linux"))
         );
         assert_eq!(DiskNames::read(&names.text()), names);
+    }
+
+    /// Another cloud folder has a disk of its own: its note is in the write
+    /// that adopts it, and drops no row that the new folder has by then.
+    #[test]
+    fn another_cloud_folder_gets_a_note_of_its_own() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let names = |joins_capitals| DiskNames {
+            joins_capitals: Some(joins_capitals),
+            file_system: None,
+        };
+        let file = temp.path().join("a.txt");
+        for (root, identity, found, noted) in [
+            ("/one", "first", names(false), names(false)),
+            ("/two", "second", names(true), names(true)),
+            // A disk that says nothing leaves no note of the one before.
+            (
+                "/three",
+                "third",
+                DiskNames::default(),
+                DiskNames::default(),
+            ),
+        ] {
+            adopt_cloud_on(
+                &mut state_db,
+                "filesystem",
+                root,
+                identity,
+                &found,
+                None,
+                at(1),
+            )
+            .expect("adopt");
+            let adopted = adopted_cloud_root(&state_db, "filesystem", root, at(2));
+            let adopted = adopted.expect("read").expect("adopted");
+            assert_eq!(adopted.names, noted, "{root}");
+            state_db
+                .set_sync_index(&file, "hash", 3, None, None, "op", at(3))
+                .expect("a file of the new folder");
+            let dropped = settle_cloud_names(&mut state_db, root, names(true), at(4));
+            assert_eq!(dropped.expect("note"), root == "/one", "{root}");
+            let kept = state_db.sync_index(&file).expect("read").is_some();
+            assert_eq!(kept, root != "/one", "{root}");
+        }
     }
 
     /// The index goes when the disk takes names in another way than before: by
@@ -4646,13 +4692,21 @@ mod tests {
                     elsewhere: false,
                     adopted_at: None,
                     creation: CloudCreation::None,
+                    names: Default::default(),
                 })
             );
         }
 
         // The first check that finds the adopted identity records the
         // place.
-        note_cloud_place(&mut state_db, "filesystem", "/cloud/Vapor", at(2)).expect("note");
+        note_cloud_place(
+            &mut state_db,
+            "filesystem",
+            "/cloud/Vapor",
+            DiskNames::default(),
+            at(2),
+        )
+        .expect("note");
         let here = |root: &str| {
             !adopted(&state_db, "filesystem", root)
                 .expect("adopted")
@@ -4858,6 +4912,7 @@ mod tests {
                 elsewhere: false,
                 adopted_at: Some("/cloud/Other".into()),
                 creation: CloudCreation::None,
+                names: Default::default(),
             })
         );
         assert!(

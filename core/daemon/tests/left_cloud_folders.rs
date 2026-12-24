@@ -17,7 +17,7 @@ use vapor_daemon::multi_runtime::MultiProfileRuntime;
 use vapor_daemon::path_filter::EventPathFilterOptions;
 use vapor_daemon::profile_removal::{RemovalOrder, carry_out};
 use vapor_daemon::resource_budget::EffectiveBudgetConfig;
-use vapor_daemon::root_identity::adopt_cloud;
+use vapor_daemon::root_identity::adopt_cloud_on;
 use vapor_daemon::runtime::DaemonRuntime;
 use vapor_daemon::state_db::DurableStateDb;
 use vapor_daemon::sync_directories::SyncScope;
@@ -86,8 +86,26 @@ impl Fixture {
         let mut database = self.open_database();
         let now = self.clock.now_system();
         let cloud = self.path(cloud).to_string_lossy().into_owned();
-        adopt_cloud(&mut database, "filesystem", &cloud, identity, now).expect("adopt");
-        adopt_cloud(&mut database, "gdrive", "/Vapor", "drive-id", now).expect("adopt");
+        adopt_cloud_on(
+            &mut database,
+            "filesystem",
+            &cloud,
+            identity,
+            &Default::default(),
+            None,
+            now,
+        )
+        .expect("adopt");
+        adopt_cloud_on(
+            &mut database,
+            "gdrive",
+            "/Vapor",
+            "drive-id",
+            &Default::default(),
+            None,
+            now,
+        )
+        .expect("adopt");
         database
     }
 
@@ -308,7 +326,16 @@ fn the_removal_of_a_profile_looks_where_the_user_moved_its_cloud_folder() {
     let mut database = fixture.open_database();
     let path = |name: &str| fixture.path(name).to_string_lossy().into_owned();
     let now = fixture.clock.now_system();
-    adopt_cloud(&mut database, "filesystem", &path("cloud"), &identity, now).expect("adopt");
+    adopt_cloud_on(
+        &mut database,
+        "filesystem",
+        &path("cloud"),
+        &identity,
+        &Default::default(),
+        None,
+        now,
+    )
+    .expect("adopt");
     drop(database);
     // The profile did not run since, so the database names the old path.
     std::fs::rename(fixture.path("cloud"), fixture.path("moved")).expect("moved");

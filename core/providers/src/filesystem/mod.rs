@@ -69,6 +69,7 @@ use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
 use vapor_platform::{NativeVolumeSpace, VolumeSpace};
 use vapor_shared::constants;
 
+use crate::root_marker::DiskNames;
 use crate::tags::OpIdTagStore;
 use taken_root::{OpenRoot, TakenRoot};
 
@@ -281,6 +282,8 @@ struct HeldIdentity {
     given: bool,
     /// What a look at the marker file found when it was read last.
     marker: taken_root::MarkerState,
+    /// How the disk of the root took names when the engine took it.
+    names: DiskNames,
 }
 
 pub struct FilesystemProvider {
@@ -1151,6 +1154,7 @@ impl FilesystemProvider {
             held.found.filter(|_| held.given),
             held.marker,
         )
+        .on_a_disk_with(held.names)
     }
 
     /// The answer of `call`, when the folder that gave it is the root that
@@ -2272,6 +2276,15 @@ impl Provider for FilesystemProvider {
         cloud_root: &str,
         identity: Option<&str>,
     ) -> Result<Option<String>, ProviderError> {
+        self.take_cloud_root_on(cloud_root, identity, &DiskNames::default())
+    }
+
+    fn take_cloud_root_on(
+        &self,
+        cloud_root: &str,
+        identity: Option<&str>,
+        names: &DiskNames,
+    ) -> Result<Option<String>, ProviderError> {
         let expanded = expand_cloud_directory(cloud_root)?;
         let canonical = match vapor_shared::paths::canonicalize(&expanded) {
             Ok(canonical) if canonical.is_dir() => canonical,
@@ -2301,11 +2314,19 @@ impl Provider for FilesystemProvider {
         // the path could lead to another one by now.
         let found = marker_identity(&canonical)?;
         if identity.is_none_or(|identity| found.as_deref() == Some(identity)) {
+            let names_now = taken_root::names_of(&canonical);
+            if names.differs_from(&names_now) {
+                return Err(ProviderError::cloud_root_unavailable(format!(
+                    "the disk of the cloud root {} changed while Vapor took it",
+                    expanded.display()
+                )));
+            }
             self.hold_root(
                 canonical,
                 HeldIdentity {
                     found: found.clone(),
                     given: identity.is_some(),
+                    names: names_now.or(names.clone()),
                     ..HeldIdentity::default()
                 },
                 None,
