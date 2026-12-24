@@ -516,7 +516,6 @@ impl DaemonApp {
         &mut self,
         scheduler: &mut KeyedSupersedingScheduler,
         root: &std::path::Path,
-        now: SystemTime,
     ) -> Result<Option<std::path::PathBuf>, WorkPermitDenied> {
         let workgate = self.workgate.clone();
         let mut workgate = workgate
@@ -527,25 +526,19 @@ impl DaemonApp {
             root,
             &mut workgate,
             self.snapshot.throttle_state,
-            now,
         )
     }
 
     pub fn checkpoint_reconcile(
         &mut self,
         scheduler: &mut KeyedSupersedingScheduler,
-        now: SystemTime,
     ) -> Option<ReconcilePause> {
         let workgate = self.workgate.clone();
         let mut workgate = workgate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.reconcile_controller.checkpoint(
-            scheduler,
-            &mut workgate,
-            self.snapshot.throttle_state,
-            now,
-        )
+        self.reconcile_controller
+            .checkpoint(scheduler, &mut workgate, self.snapshot.throttle_state)
     }
 
     /// Root of the reconcile currently holding the reconcile permit.
@@ -562,14 +555,13 @@ impl DaemonApp {
     pub fn abort_reconcile(
         &mut self,
         scheduler: &mut KeyedSupersedingScheduler,
-        now: SystemTime,
     ) -> Option<std::path::PathBuf> {
         let workgate = self.workgate.clone();
         let mut workgate = workgate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.reconcile_controller
-            .abort_running(scheduler, &mut workgate, now)
+            .abort_running(scheduler, &mut workgate)
     }
 
     pub fn complete_reconcile(
@@ -1265,7 +1257,7 @@ mod tests {
             0
         );
         assert!(
-            app.try_start_reconcile(&mut scheduler, &subtree_root, timestamp(32))
+            app.try_start_reconcile(&mut scheduler, &subtree_root)
                 .expect("reconcile start should not fail")
                 .is_none()
         );
@@ -1276,7 +1268,7 @@ mod tests {
             1
         );
         assert_eq!(
-            app.try_start_reconcile(&mut scheduler, &subtree_root, timestamp(32))
+            app.try_start_reconcile(&mut scheduler, &subtree_root)
                 .expect("reconcile start should succeed"),
             Some(subtree_root.clone())
         );
@@ -1295,24 +1287,23 @@ mod tests {
 
         app.set_throttle_state(ThrottleState::Idle, "idle drain");
         app.release_ready_deferred_reconciles(&mut maps, &mut scheduler, timestamp(32));
-        app.try_start_reconcile(&mut scheduler, &subtree_root, timestamp(32))
+        app.try_start_reconcile(&mut scheduler, &subtree_root)
             .expect("start reconcile");
         app.set_throttle_state(ThrottleState::Light, "load spike");
         assert!(
-            app.checkpoint_reconcile(&mut scheduler, timestamp(33))
-                .is_none(),
+            app.checkpoint_reconcile(&mut scheduler).is_none(),
             "a slower state keeps the scan running"
         );
         app.set_throttle_state(ThrottleState::Suspended, "about to overheat");
 
         let pause = app
-            .checkpoint_reconcile(&mut scheduler, timestamp(33))
+            .checkpoint_reconcile(&mut scheduler)
             .expect("reconcile should pause");
         assert_eq!(
             pause.reason,
             crate::reconcile::ReconcilePauseReason::ThrottleSuspended
         );
-        assert_eq!(scheduler.pending_count(), 1);
+        assert_eq!(scheduler.pending_count(), 0);
     }
 
     fn stormed_maps(subtree_root: &std::path::Path) -> BoundedEventIntentMaps {

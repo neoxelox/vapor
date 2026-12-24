@@ -2172,6 +2172,10 @@ pub mod engine {
     /// coarser than the tick interval so blocked intents do not churn the
     /// durable queue with a lease + requeue write pair on every tick.
     pub const BLOCKED_INTENT_REQUEUE_DELAY_MILLIS: u64 = 1_000;
+    /// The stored reason of the scan of a folder that was scanned a moment
+    /// ago and changed meanwhile, while the scan of another folder is due.
+    /// The wait ends after two of the delays above, and counts no try.
+    pub const SCAN_TURN_WAIT_REASON: &str = "waits for the scans of other folders";
     /// Cadence of the in-run stale-lease recovery sweep. Complements the
     /// startup `recover_leased` pass so a lease orphaned mid-run (a bug or
     /// a lost execution) is replayed without waiting for a restart.

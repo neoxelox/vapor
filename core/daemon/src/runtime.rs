@@ -2283,9 +2283,7 @@ impl DaemonRuntime {
                         }
                     };
                     self.forget_the_walk();
-                    // Only the queue row says when the scan runs again.
-                    if let Some(root) = self.app.abort_reconcile(&mut self.scheduler, now) {
-                        self.scheduler.discard_pending(&root);
+                    if let Some(root) = self.app.abort_reconcile(&mut self.scheduler) {
                         // The cloud can hold a file at the name, which no
                         // walk can list. The folder above it says so: the
                         // next try starts there.
@@ -2495,12 +2493,33 @@ impl DaemonRuntime {
                                 .as_mut()
                                 .map(|walker| walker.take_set_aside_dirs_listed())
                                 .unwrap_or_default();
+                            // A change that came while the last slice ran.
+                            self.keep_the_request_of(&completed_root);
+                            self.note_requests_for_the_walk();
                             let once_more = self
                                 .walk_once_more
                                 .take()
                                 .filter(|(folder, _)| *folder == completed_root);
                             self.forget_the_walk();
-                            self.state_db.complete_leased(reconcile_intent_id)?;
+                            // In one write: with the one half alone, the
+                            // request would be lost with its row.
+                            self.state_db.in_one_write(|state_db| {
+                                state_db.complete_leased(reconcile_intent_id)?;
+                                let scan = PendingIntentKind::ReconcileSubtree;
+                                if let Some((folder, _)) = &once_more {
+                                    state_db.enqueue_intents_coalesced(
+                                        &[(folder.clone(), scan, now)],
+                                        crate::safeguards::IntentSource::Fresh,
+                                    )?;
+                                    // It joins a row that waits longer, for a
+                                    // name that nobody could judge.
+                                    state_db.make_due_now(folder, scan, now)?;
+                                }
+                                state_db.let_other_scans_go_first(
+                                    &completed_root,
+                                    now + 2 * blocked_intent_requeue_delay(),
+                                )
+                            })?;
                             self.running_reconcile_intent_id = None;
                             self.walks_with_holder_pass
                                 .retain(|folder| !folder.starts_with(&completed_root));
@@ -2510,10 +2529,6 @@ impl DaemonRuntime {
                                 {
                                     self.walks_with_holder_pass.insert(folder.clone());
                                 }
-                                self.state_db.enqueue_intents_coalesced(
-                                    &[(folder.clone(), PendingIntentKind::ReconcileSubtree, now)],
-                                    crate::safeguards::IntentSource::Fresh,
-                                )?;
                                 logging::info(
                                     "A folder was named again while its walk was under way; walking it once more",
                                     &[("folder", folder.display().to_string())],
@@ -2582,7 +2597,7 @@ impl DaemonRuntime {
                             // abort defensively so the durable intent can
                             // retry instead of wedging leased.
                             self.forget_the_walk();
-                            self.app.abort_reconcile(&mut self.scheduler, now);
+                            self.app.abort_reconcile(&mut self.scheduler);
                             self.requeue_runtime_intent(
                                 reconcile_intent_id,
                                 now + blocked_intent_requeue_delay(),
@@ -2591,11 +2606,8 @@ impl DaemonRuntime {
                             self.running_reconcile_intent_id = None;
                             report.requeued_intents += 1;
                         }
-                    } else if self
-                        .app
-                        .checkpoint_reconcile(&mut self.scheduler, now)
-                        .is_some()
-                    {
+                    } else if let Some(pause) = self.app.checkpoint_reconcile(&mut self.scheduler) {
+                        self.keep_the_request_of(&pause.root);
                         // A walk that used its slice on the tick thread
                         // gives the next tick to other work. One that
                         // waits for a listing used none of it: it is
@@ -3137,10 +3149,7 @@ impl DaemonRuntime {
         }
         self.forget_the_walk();
         if let Some(intent_id) = self.running_reconcile_intent_id.take() {
-            // Only the queue row says when the scan runs again.
-            if let Some(root) = self.app.abort_reconcile(&mut self.scheduler, now) {
-                self.scheduler.discard_pending(&root);
-            }
+            self.app.abort_reconcile(&mut self.scheduler);
             if !self.state_db.hand_over_leased_to_queued(intent_id)? {
                 self.requeue_runtime_intent(
                     intent_id,
@@ -6674,7 +6683,7 @@ impl DaemonRuntime {
                     ("waited_seconds", waited.as_secs().to_string()),
                 ],
             );
-            self.abort_and_release(now);
+            self.abort_and_release();
             // No work of the profile runs now, so each leased row is one
             // that the stop left: it goes back to the queue at once, as
             // at a start.
@@ -7063,8 +7072,15 @@ impl DaemonRuntime {
                             name_other_volume_folder(&self.sync_scope, &folder, was),
                         )],
                     );
-                    self.scheduler
-                        .upsert_intent(folder, PendingIntentKind::ReconcileSubtree, now);
+                    // A name that is not UTF-8 never syncs, and the queue
+                    // refuses it with all that goes in with it.
+                    if folder.to_str().is_some() {
+                        self.scheduler.upsert_intent(
+                            folder,
+                            PendingIntentKind::ReconcileSubtree,
+                            now,
+                        );
+                    }
                 }
             }
         }
@@ -10958,7 +10974,7 @@ impl DaemonRuntime {
         // scan of the answer starts from nothing. No check of the cloud
         // root is on its way: the answer about it rode on the last one,
         // and none starts while its result waits for this write.
-        self.abort_and_release(now);
+        self.abort_and_release();
         self.forget_the_walk();
         self.whole_scope_rescan_wanted = false;
         let provider_name = self.app.provider().name();
@@ -11165,9 +11181,9 @@ impl DaemonRuntime {
     fn flush_scheduler_to_durable_queue(&mut self) -> Result<usize, DaemonRuntimeError> {
         // Claim everything first, then persist in ONE transaction with
         // per-(path, kind) coalescing against already-pending durable
-        // rows: N pending intents cost one fsync instead of N, and a
-        // checkpoint-paused reconcile (tracked both in the scheduler and
-        // as a requeued durable row) cannot multiply into duplicates.
+        // rows: N pending intents cost one fsync instead of N, and the
+        // requests for a scan that is paused, whose row is in the queue,
+        // cannot multiply into duplicates.
         let mut claimed = Vec::new();
         while let Some(intent) = self.scheduler.claim_next() {
             claimed.push(intent);
@@ -11191,7 +11207,19 @@ impl DaemonRuntime {
             .collect();
         let enqueued = self
             .state_db
-            .enqueue_intents_coalesced(&batch, crate::safeguards::IntentSource::Fresh)?;
+            .enqueue_intents_coalesced(&batch, crate::safeguards::IntentSource::Fresh);
+        if enqueued.is_err() {
+            // Nothing reached the queue. Each record waits for the next tick:
+            // one that stayed in work would refuse each later scan of its
+            // folder.
+            for intent in &claimed {
+                self.scheduler.upsert_intent(
+                    intent.path.clone(),
+                    intent.kind,
+                    intent.last_observed_at,
+                );
+            }
+        }
 
         for intent in &claimed {
             let disposition = self
@@ -11205,7 +11233,38 @@ impl DaemonRuntime {
                 );
             }
         }
-        Ok(enqueued)
+        self.note_requests_for_the_walk();
+        Ok(enqueued?)
+    }
+
+    /// The scan of `root` paused and goes on from its place later. A change
+    /// that asked for the folder while the scan ran can be about what the
+    /// scan passed already, so the folder is scanned once more after its end.
+    fn keep_the_request_of(&mut self, root: &Path) {
+        if self.scheduler.discard_pending(root) {
+            self.walk_the_folder_once_more(root);
+        }
+    }
+
+    /// A request for the folder of the walk in memory that joined the queue
+    /// row of that walk is about a change after the walk began.
+    fn note_requests_for_the_walk(&mut self) {
+        let asked_again = self.state_db.take_scans_asked_again();
+        let folder = self
+            .reconcile_walker
+            .as_ref()
+            .map(|walker| walker.subtree_root().to_path_buf());
+        if let Some(folder) = folder.filter(|folder| asked_again.contains(folder)) {
+            self.walk_the_folder_once_more(&folder);
+        }
+    }
+
+    fn walk_the_folder_once_more(&mut self, folder: &Path) {
+        let holder_pass = self
+            .walk_once_more
+            .take()
+            .is_some_and(|(_, holder_pass)| holder_pass);
+        self.walk_once_more = Some((folder.to_path_buf(), holder_pass));
     }
 
     /// Leases ready intents and starts them on the staged executor.
@@ -11383,7 +11442,7 @@ impl DaemonRuntime {
                     );
                     match self
                         .app
-                        .try_start_reconcile(&mut self.scheduler, &intent.path, now)
+                        .try_start_reconcile(&mut self.scheduler, &intent.path)
                     {
                         Ok(Some(root)) => {
                             self.running_reconcile_intent_id = Some(intent.id);
@@ -11817,6 +11876,8 @@ impl DaemonRuntime {
             }
             self.reconcile_walker = Some(walker);
             self.walk_intent_id = self.running_reconcile_intent_id;
+            // This walk reads the folder after each request until now.
+            self.state_db.take_scans_asked_again();
         }
         // Bound the chunk by a wall-clock slice so a slow provider's
         // enumerate cannot hold the tick thread for the whole directory
@@ -12038,12 +12099,12 @@ impl DaemonRuntime {
     /// executor's in-flight sessions and a running reconcile would
     /// otherwise leak their permits for the process lifetime, starving all
     /// other profiles' uploads/hashing/reconciles on the shared workgate.
-    pub fn abort_and_release(&mut self, now: SystemTime) {
+    pub fn abort_and_release(&mut self) {
         self.staged_executor
             .abort_all(&mut self.app, self.sync_scope.local_root.as_deref());
         self.stop_cloud_only_removals(|_| false);
         if self.running_reconcile_intent_id.take().is_some() {
-            self.app.abort_reconcile(&mut self.scheduler, now);
+            self.app.abort_reconcile(&mut self.scheduler);
         }
     }
 
@@ -12184,9 +12245,8 @@ impl DaemonRuntime {
         stop: crate::reconcile_walk::WalkStop,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        // Only the queue row says when the scan goes on.
-        if let Some(root) = self.app.abort_reconcile(&mut self.scheduler, now) {
-            self.scheduler.discard_pending(&root);
+        if let Some(root) = self.app.abort_reconcile(&mut self.scheduler) {
+            self.keep_the_request_of(&root);
         }
         self.retry_the_scan_later(intent_id, &stop.error, Some(stop.after_progress), now)?;
         self.running_reconcile_intent_id = None;
@@ -27456,10 +27516,10 @@ mod tests {
 
     #[test]
     fn checkpoint_paused_reconcile_does_not_duplicate_durable_rows() {
-        // A checkpoint-paused reconcile is tracked both as a requeued
-        // durable row and as a pending scheduler intent. The flush must
-        // coalesce the two: a fresh durable row for the scheduler copy
-        // on every pause would multiply whole-subtree reconciles.
+        // A reconcile that a checkpoint paused has its row in the queue,
+        // and a change can ask for the folder again in each pause. The
+        // flush must coalesce the two: a fresh durable row for every
+        // request would multiply whole-subtree reconciles.
         let temp_dir = TempDir::new().expect("temp dir");
         let watch_root = temp_dir.path().join("watch");
         std::fs::create_dir_all(&watch_root).expect("create watch root");
@@ -27542,9 +27602,12 @@ mod tests {
         // through every pause cycle.
         for step in 1..=4u64 {
             clock.advance(Duration::from_secs(1));
+            let now = timestamp_ms(2_000 + step * 1_000);
+            let scan = PendingIntentKind::ReconcileSubtree;
+            runtime.scheduler.upsert_intent(&subtree_root, scan, now);
             runtime
                 .tick_with_inputs(
-                    timestamp_ms(2_000 + step * 1_000),
+                    now,
                     ThrottleInputs {
                         thermal_pressure: crate::throttle::ThermalPressure::Critical,
                         ..ThrottleInputs::default()
@@ -32075,6 +32138,397 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What happens to the scan of a folder after a change asked for it again.
+    #[derive(Clone, Copy, Debug)]
+    enum ScanMeets {
+        /// It pauses at the end of each slice.
+        ItsSlices,
+        /// The device is too hot for a while: `Suspended`.
+        Heat,
+        /// The user pauses the sync for a while.
+        APause,
+        /// The cloud cannot be reached for a while.
+        NoCloud,
+        /// The marker file of the local folder is written again.
+        AnotherMarker,
+        /// The daemon stops, and starts again. The scan of everything that a
+        /// start makes finds the files too, so this case holds the end only.
+        AStop,
+    }
+
+    /// The files of a storm in a folder, or one file and a row in the queue,
+    /// come while the scan of that folder has passed it and goes on in the
+    /// folders under it. Whatever stops the scan then, they reach the cloud
+    /// with no other event, and the folder is scanned one more time.
+    #[test]
+    fn a_change_in_a_folder_during_its_long_scan_always_reaches_the_cloud() {
+        use ScanMeets::*;
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut lost = Vec::new();
+        for meets in [ItsSlices, Heat, APause, NoCloud, AnotherMarker, AStop] {
+            for is_a_storm in [true, false] {
+                let switch = offline.clone();
+                let mut fixture = BidirectionalFixture::new_with_provider(
+                    vapor_shared::SyncMode::TwoWay,
+                    move |provider| {
+                        Box::new(SwitchedProvider {
+                            inner: provider,
+                            signed_out: Arc::default(),
+                            downloads_fail: Arc::default(),
+                            device_full: Arc::default(),
+                            cloud_full: Arc::default(),
+                            offline: switch,
+                            listings_held: Arc::default(),
+                            root_calls: Arc::default(),
+                            owed_copies: Arc::default(),
+                            held_upload: Arc::default(),
+                        })
+                    },
+                );
+                let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+                fixture.runtime.attach_control(control.clone());
+                fixture.converge(20);
+                let folder = fixture.watch_root.join("big");
+                for number in 0..6 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+                    for root in [&fixture.watch_root, &fixture.cloud_root] {
+                        std::fs::create_dir_all(root.join(format!("big/{number}")))
+                            .expect("folder");
+                    }
+                }
+                let ask = |fixture: &mut BidirectionalFixture| {
+                    let row = (folder.clone(), scan, timestamp_ms(fixture.now_ms));
+                    let state_db = &mut fixture.runtime.state_db;
+                    state_db
+                        .enqueue_intents_coalesced(&[row], crate::safeguards::IntentSource::Fresh)
+                        .expect("row");
+                };
+                ask(&mut fixture);
+                for _ in 0..2 {
+                    fixture.tick(1_000);
+                }
+
+                // The scan compared the folder itself in its first slice.
+                for number in 0..3 {
+                    let file = folder.join(format!("{number}.txt"));
+                    std::fs::write(&file, b"new").expect("file");
+                    // A program that writes each file very often is a storm.
+                    let events = constants::engine::STORM_DIRECTORY_EVENT_COUNT_THRESHOLD / 2;
+                    for _ in 0..events * usize::from(is_a_storm) {
+                        fixture.record_local_event(&file, FsEventKind::Modified, fixture.now_ms);
+                    }
+                }
+                if is_a_storm {
+                    let released = (0..3)
+                        .map(|_| fixture.tick(1_000).released_deferred_reconciles)
+                        .sum::<usize>();
+                    assert_eq!(released, 1, "{meets:?}: the storm asks for a scan");
+                } else {
+                    ask(&mut fixture);
+                }
+                let walker = fixture.runtime.reconcile_walker.as_ref();
+                assert_eq!(walker.map(|walk| walk.subtree_root()), Some(&*folder));
+
+                let mut scans = 0;
+                let mut tick = |fixture: &mut BidirectionalFixture, inputs: ThrottleInputs| {
+                    fixture.clock.advance(Duration::from_millis(1_000));
+                    fixture.now_ms += 1_000;
+                    let now = timestamp_ms(fixture.now_ms);
+                    let report = fixture.runtime.tick_with_inputs(now, inputs);
+                    let ended = report.expect("tick").completed_reconcile_root;
+                    scans += usize::from(ended.as_ref() == Some(&folder));
+                };
+                let mut inputs = ThrottleInputs::default();
+                match meets {
+                    ItsSlices | AStop => {}
+                    Heat => inputs.thermal_pressure = crate::throttle::ThermalPressure::Critical,
+                    APause => control.request_pause(),
+                    NoCloud => offline.store(true, std::sync::atomic::Ordering::SeqCst),
+                    AnotherMarker => {
+                        let marker = fixture
+                            .watch_root
+                            .join(constants::provider::ROOT_MARKER_FILE_NAME);
+                        let same = std::fs::read(&marker).expect("marker");
+                        std::fs::write(&marker, same).expect("marker");
+                    }
+                }
+                if matches!(meets, AStop) {
+                    // The start takes back the row of the scan at this time.
+                    fixture.clock.set_system(timestamp_ms(fixture.now_ms));
+                    fixture = fixture.restarted(|provider| Box::new(provider));
+                } else {
+                    for _ in 0..4 {
+                        tick(&mut fixture, inputs);
+                    }
+                }
+                control.request_resume();
+                offline.store(false, std::sync::atomic::Ordering::SeqCst);
+                let mut at_rest = 0;
+                for _ in 0..200 {
+                    tick(&mut fixture, ThrottleInputs::default());
+                    at_rest = if scans_are_over(&fixture) {
+                        at_rest + 1
+                    } else {
+                        0
+                    };
+                    if at_rest == 5 {
+                        break;
+                    }
+                }
+
+                let side_file = constants::provider::OP_ID_SIDE_FILE_SUFFIX;
+                let there = local_tree_state(&fixture.cloud_root.join("big"));
+                let there = there
+                    .iter()
+                    .filter(|(path, state)| {
+                        !state.0 && !path.to_string_lossy().ends_with(side_file)
+                    })
+                    .count();
+                if there != 3 || at_rest < 5 || scans > 2 {
+                    let left = fixture.runtime.state_db().list_queue_intents(4);
+                    let left: Vec<_> = left
+                        .expect("queue")
+                        .into_iter()
+                        .map(|intent| (intent.kind, intent.path, intent.last_error))
+                        .collect();
+                    lost.push(format!(
+                        "{meets:?}, a storm: {is_a_storm}: {there} of 3 files, {scans} scans, \
+                         left in the queue: {left:?}"
+                    ));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{}", lost.join("\n"));
+    }
+
+    /// A folder that changes in every tick of its long scan is scanned one more
+    /// time for all of these changes together, and then it is over.
+    #[test]
+    fn many_requests_during_one_scan_give_one_more_scan() {
+        let (mut fixture, [a, _]) = two_folders_at_rest();
+        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+            for root in [&fixture.watch_root, &fixture.cloud_root] {
+                std::fs::create_dir_all(root.join(format!("a/{number}"))).expect("folder");
+            }
+        }
+        fixture.watched_tree = Some(local_tree_state(&fixture.watch_root));
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let mut ended = 0;
+        let mut requests = 0;
+        for tick in 0..60 {
+            let now = timestamp_ms(fixture.now_ms);
+            if tick == 0 || fixture.runtime.reconcile_walker.is_some() && ended == 0 {
+                requests += 1;
+                // By a change that the scheduler holds, and by a row, while
+                // the scan runs and while it is paused.
+                let source = crate::safeguards::IntentSource::Fresh;
+                let state_db = &mut fixture.runtime.state_db;
+                state_db
+                    .enqueue_intents_coalesced(&[(a.clone(), scan, now)], source)
+                    .expect("row");
+                fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+            }
+            let report = fixture.tick(1_000);
+            ended += usize::from(report.completed_reconcile_root.as_ref() == Some(&a));
+        }
+        assert!(requests > 3, "the scan had {requests} requests");
+        assert_eq!(ended, 2, "{requests} requests");
+        assert!(scans_are_over(&fixture));
+    }
+
+    /// What [`scans_next_to_a_folder_that_changes`] saw of the folder `a`.
+    struct NextToTheOther {
+        /// The scans of `a` that ended after `b` asked and before it began.
+        before_the_other: usize,
+        /// The ticks in which a scan of `a` ended.
+        ended_in: Vec<u64>,
+        /// The last tick in which `a` changed.
+        changed_in: u64,
+    }
+
+    /// `a` is scanned, and changes again in the ticks that `changes` names,
+    /// while a scan of it runs. `b` asks for a scan in the tick `other_asks`.
+    fn scans_next_to_a_folder_that_changes(
+        changes: impl Fn(u64) -> bool,
+        other_asks: u64,
+    ) -> NextToTheOther {
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let (mut fixture, [a, b]) = two_folders_at_rest();
+        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+            for root in [&fixture.watch_root, &fixture.cloud_root] {
+                std::fs::create_dir_all(root.join(format!("a/{number}"))).expect("folder");
+            }
+        }
+        fixture.watched_tree = Some(local_tree_state(&fixture.watch_root));
+        let mut seen = NextToTheOther {
+            before_the_other: 0,
+            ended_in: Vec::new(),
+            changed_in: 0,
+        };
+        let mut other_began = false;
+        for tick in 0..200 {
+            let now = timestamp_ms(fixture.now_ms);
+            let runs = fixture.runtime.reconcile_walker.is_some();
+            if tick == 0 || runs && !other_began && changes(tick) {
+                fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+                seen.changed_in = tick;
+            }
+            if tick == other_asks {
+                fixture.runtime.scheduler.upsert_intent(&b, scan, now);
+            }
+            let report = fixture.tick(250);
+            // One scan can end and the next one begin in one tick.
+            if report.completed_reconcile_root.as_ref() == Some(&a) {
+                seen.ended_in.push(tick);
+                seen.before_the_other += usize::from(tick >= other_asks && !other_began);
+            }
+            other_began |= report.started_reconcile_root.as_ref() == Some(&b);
+            if other_began && scans_are_over(&fixture) {
+                return seen;
+            }
+        }
+        panic!("the scans do not end, or the other folder never has its turn");
+    }
+
+    /// A folder that changes all the time asks for one more scan in each of
+    /// its scans. Another folder that asks gets its turn after the scan that
+    /// runs, whenever its next try is due.
+    #[test]
+    fn a_folder_that_changes_all_the_time_lets_another_scan_have_its_turn() {
+        for other_asks in 1..=8 {
+            let seen = scans_next_to_a_folder_that_changes(|_| true, other_asks);
+            assert!(
+                seen.before_the_other <= 1,
+                "{other_asks}: {:?}",
+                seen.ended_in
+            );
+        }
+    }
+
+    /// The same with one change only, in the last part of the scan. The other
+    /// folder goes first, and the change gets its scan.
+    #[test]
+    fn a_change_in_the_last_part_of_a_scan_waits_for_another_folder_and_gets_its_scan() {
+        let last = scans_next_to_a_folder_that_changes(|_| false, 1).ended_in[0];
+        for changes_in in [last - 1, last] {
+            for other_asks in 1..=4 {
+                let seen =
+                    scans_next_to_a_folder_that_changes(|tick| tick == changes_in, other_asks);
+                let case = format!("{changes_in} {other_asks}: {:?}", seen.ended_in);
+                assert_eq!(seen.changed_in, changes_in, "{case}");
+                assert!(seen.before_the_other <= 1, "{case}");
+                assert!(
+                    seen.ended_in.iter().any(|ended| *ended > changes_in),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The queue refuses the row of the extra scan at the end of the scan. The
+    /// row of the scan stays then, and the folder is scanned again.
+    #[test]
+    fn an_extra_scan_whose_row_the_queue_refused_is_not_lost() {
+        let (mut fixture, [a, _]) = two_folders_at_rest();
+        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+            for root in [&fixture.watch_root, &fixture.cloud_root] {
+                std::fs::create_dir_all(root.join(format!("a/{number}"))).expect("folder");
+            }
+        }
+        fixture.watched_tree = Some(local_tree_state(&fixture.watch_root));
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let now = timestamp_ms(fixture.now_ms);
+        fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+        let mut began = Vec::new();
+        began.extend(tick_with_scans(&mut fixture, 1_000));
+        let now = timestamp_ms(fixture.now_ms);
+        fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+        began.extend(tick_with_scans(&mut fixture, 1_000));
+
+        let state_db = &mut fixture.runtime.state_db;
+        state_db.fail_writes("INSERT", "queue_intents", "1");
+        let refused = (0..60).any(|_| {
+            fixture.clock.advance(Duration::from_millis(1_000));
+            fixture.now_ms += 1_000;
+            let now = timestamp_ms(fixture.now_ms);
+            let tick = fixture
+                .runtime
+                .tick_with_inputs(now, ThrottleInputs::default());
+            tick.is_err()
+        });
+        assert!(refused, "the end of the scan asks for no row");
+        fixture.runtime.state_db.clear_write_faults();
+        for _ in 0..60 {
+            began.extend(tick_with_scans(&mut fixture, 1_000));
+        }
+        assert!(began.len() > 1 && began.iter().all(|folder| *folder == a));
+        assert!(scans_are_over(&fixture));
+    }
+
+    /// A scan can leave a row for its folder that is due much later, for a name
+    /// that nobody could judge. The extra scan does not wait for that time.
+    #[test]
+    fn an_extra_scan_does_not_wait_with_a_row_that_is_due_much_later() {
+        let (mut fixture, [a, _]) = two_folders_at_rest();
+        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+            for root in [&fixture.watch_root, &fixture.cloud_root] {
+                std::fs::create_dir_all(root.join(format!("a/{number}"))).expect("folder");
+            }
+        }
+        fixture.watched_tree = Some(local_tree_state(&fixture.watch_root));
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let now = timestamp_ms(fixture.now_ms);
+        fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+        let mut ended = 0;
+        for _ in 0..10 {
+            fixture.tick(1_000);
+            if fixture.runtime.running_reconcile_intent_id.is_some() {
+                break;
+            }
+        }
+        assert!(fixture.runtime.running_reconcile_intent_id.is_some());
+        let now = timestamp_ms(fixture.now_ms);
+        let later = now + Duration::from_secs(900);
+        let state_db = &mut fixture.runtime.state_db;
+        state_db
+            .enqueue_intents_coalesced(
+                &[(a.clone(), scan, later)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("row");
+        fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+        for _ in 0..60 {
+            let report = fixture.tick(1_000);
+            ended += usize::from(report.completed_reconcile_root.as_ref() == Some(&a));
+        }
+        assert_eq!(ended, 2);
+        assert!(scans_are_over(&fixture));
+    }
+
+    /// The queue takes no row in one tick. The scan that waited for its row
+    /// gets it in the next one.
+    #[test]
+    fn a_scan_whose_row_the_queue_refused_gets_it_with_the_next_tick() {
+        let (mut fixture, [a, _]) = two_folders_at_rest();
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let now = timestamp_ms(fixture.now_ms);
+        fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+        let state_db = &mut fixture.runtime.state_db;
+        state_db.fail_writes("INSERT", "queue_intents", "1");
+        fixture
+            .runtime
+            .tick_with_inputs(now, ThrottleInputs::default())
+            .expect_err("the queue refuses the row");
+        fixture.runtime.state_db.clear_write_faults();
+
+        let mut began = Vec::new();
+        for _ in 0..6 {
+            began.extend(tick_with_scans(&mut fixture, 1_000));
+        }
+        assert_eq!(began, [a]);
+        assert!(scans_are_over(&fixture));
     }
 
     #[test]

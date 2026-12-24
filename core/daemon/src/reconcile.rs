@@ -6,7 +6,6 @@ use vapor_shared::{ThrottleState, constants};
 
 use crate::clock::{Clock, SystemClock};
 use crate::event_intents::BoundedEventIntentMaps;
-use crate::event_intents::PendingIntentKind;
 use crate::scheduler::{CompletionDisposition, KeyedSupersedingScheduler};
 use crate::workgate::{ThrottleWorkgate, WorkClass, WorkPermit, WorkPermitDenied};
 
@@ -35,7 +34,6 @@ pub enum ReconcilePauseReason {
 pub struct ReconcilePause {
     pub root: PathBuf,
     pub reason: ReconcilePauseReason,
-    pub disposition: CompletionDisposition,
     pub checkpoint_count: usize,
 }
 
@@ -112,14 +110,14 @@ impl ReconcileController {
     /// Starts the scan of `root`, which waits in `scheduler`. The caller
     /// has the queue row of this folder in its hands, and completes that
     /// row when the scan ends: another scan that waits longer must not
-    /// start in its place. `None` when a scan runs, or none may start.
+    /// start in its place. `None` when a scan runs, when none may start,
+    /// or when no scan of `root` waits.
     pub fn try_start(
         &mut self,
         scheduler: &mut KeyedSupersedingScheduler,
         root: &Path,
         workgate: &mut ThrottleWorkgate,
         throttle_state: ThrottleState,
-        now: SystemTime,
     ) -> Result<Option<PathBuf>, WorkPermitDenied> {
         if self.running.is_some() || !Self::admits(throttle_state) {
             return Ok(None);
@@ -132,7 +130,7 @@ impl ReconcileController {
         let permit = match workgate.try_acquire(WorkClass::Reconcile) {
             Ok(permit) => permit,
             Err(error) => {
-                requeue_claimed_reconcile(scheduler, &claimed.path, now);
+                scheduler.complete_running(&claimed.path);
                 return Err(error);
             }
         };
@@ -152,7 +150,6 @@ impl ReconcileController {
         scheduler: &mut KeyedSupersedingScheduler,
         workgate: &mut ThrottleWorkgate,
         throttle_state: ThrottleState,
-        now: SystemTime,
     ) -> Option<ReconcilePause> {
         let now_inst = self.clock.now();
         let running = self.running.as_mut()?;
@@ -173,28 +170,28 @@ impl ReconcileController {
 
         let running = self.running.take().expect("running reconcile disappeared");
         release_permit_or_log(workgate, running.permit, "reconcile pause");
-        let disposition = requeue_claimed_reconcile(scheduler, &running.root, now);
+        // The queue row of the scan says when it goes on. The scheduler keeps
+        // a record only when a change asked for the folder in the meantime.
+        scheduler.complete_running(&running.root);
         Some(ReconcilePause {
             root: running.root,
             reason,
-            disposition,
             checkpoint_count: running.checkpoint_count,
         })
     }
 
     /// Aborts the running reconcile (comparison-walk failure): the
-    /// permit is released and the intent requeues so a later attempt
-    /// retries from scratch. Distinct from `checkpoint` pauses, which
+    /// permit is released, and the queue row of the scan says when a later
+    /// attempt starts. Distinct from `checkpoint` pauses, which
     /// only fire on slice/throttle conditions.
     pub fn abort_running(
         &mut self,
         scheduler: &mut KeyedSupersedingScheduler,
         workgate: &mut ThrottleWorkgate,
-        now: SystemTime,
     ) -> Option<PathBuf> {
         let running = self.running.take()?;
         release_permit_or_log(workgate, running.permit, "reconcile abort");
-        requeue_claimed_reconcile(scheduler, &running.root, now);
+        scheduler.complete_running(&running.root);
         Some(running.root)
     }
 
@@ -219,17 +216,6 @@ impl ReconcileController {
     }
 }
 
-fn requeue_claimed_reconcile(
-    scheduler: &mut KeyedSupersedingScheduler,
-    root: &Path,
-    now: SystemTime,
-) -> CompletionDisposition {
-    scheduler.upsert_intent(root.to_path_buf(), PendingIntentKind::ReconcileSubtree, now);
-    scheduler
-        .complete_running(root)
-        .expect("running reconcile intent should exist while requeueing")
-}
-
 fn release_permit_or_log(workgate: &mut ThrottleWorkgate, permit: WorkPermit, context: &str) {
     if !workgate.release(permit) {
         crate::logging::warning(
@@ -247,7 +233,7 @@ fn release_permit_or_log(workgate: &mut ThrottleWorkgate, permit: WorkPermit, co
 mod tests {
     use super::*;
     use crate::clock::ManualClock;
-    use crate::event_intents::{BoundedEventIntentMaps, EventIntentLimits};
+    use crate::event_intents::{BoundedEventIntentMaps, EventIntentLimits, PendingIntentKind};
     use crate::fs_events::{FsEventKind, FsEventRecord};
     use crate::scheduler::KeyedSupersedingScheduler;
     use crate::storm::StormThresholds;
@@ -311,8 +297,7 @@ mod tests {
                     &mut scheduler,
                     &root,
                     &mut workgate,
-                    ThrottleState::Suspended,
-                    timestamp(1)
+                    ThrottleState::Suspended
                 )
                 .expect("gate"),
             None,
@@ -324,8 +309,7 @@ mod tests {
                     &mut scheduler,
                     &root,
                     &mut workgate,
-                    ThrottleState::Throttled,
-                    timestamp(1)
+                    ThrottleState::Throttled
                 )
                 .expect("gate"),
             Some(root.clone()),
@@ -339,79 +323,65 @@ mod tests {
         for state in [ThrottleState::Throttled, ThrottleState::Light] {
             assert!(
                 controller
-                    .checkpoint(&mut scheduler, &mut workgate, state, timestamp(2))
+                    .checkpoint(&mut scheduler, &mut workgate, state)
                     .is_none(),
                 "{state:?} keeps the scan running"
             );
         }
         let pause = controller
-            .checkpoint(
-                &mut scheduler,
-                &mut workgate,
-                ThrottleState::Suspended,
-                timestamp(3),
-            )
+            .checkpoint(&mut scheduler, &mut workgate, ThrottleState::Suspended)
             .expect("suspended pauses");
         assert_eq!(pause.reason, ReconcilePauseReason::ThrottleSuspended);
+        // The queue row of the scan is leased again.
+        scheduler.upsert_intent(
+            root.clone(),
+            PendingIntentKind::ReconcileSubtree,
+            timestamp(1),
+        );
         assert_eq!(
             controller
-                .try_start(
-                    &mut scheduler,
-                    &root,
-                    &mut workgate,
-                    ThrottleState::Light,
-                    timestamp(4)
-                )
+                .try_start(&mut scheduler, &root, &mut workgate, ThrottleState::Light)
                 .expect("gate"),
             Some(root.clone())
         );
     }
 
     #[test]
-    fn running_reconcile_yields_after_slice_budget_and_requeues_work() {
+    fn a_scan_that_pauses_leaves_a_record_only_for_a_request_that_came_meanwhile() {
         let root = PathBuf::from("/tmp/vapor-root/project");
-        let mut scheduler = KeyedSupersedingScheduler::default();
-        scheduler.upsert_intent(
-            root.clone(),
-            PendingIntentKind::ReconcileSubtree,
-            timestamp(1),
-        );
-        let mut workgate = idle_reconcile_gate();
-        let clock = Arc::new(ManualClock::at_now());
-        let mut controller =
-            ReconcileController::with_slice_budget_and_clock(Duration::from_secs(1), clock.clone());
+        let scan = PendingIntentKind::ReconcileSubtree;
+        for asked_again in [false, true] {
+            let mut scheduler = KeyedSupersedingScheduler::default();
+            scheduler.upsert_intent(root.clone(), scan, timestamp(1));
+            let mut workgate = idle_reconcile_gate();
+            let clock = Arc::new(ManualClock::at_now());
+            let mut controller = ReconcileController::with_slice_budget_and_clock(
+                Duration::from_secs(1),
+                clock.clone(),
+            );
+            assert_eq!(
+                controller
+                    .try_start(&mut scheduler, &root, &mut workgate, ThrottleState::Idle)
+                    .expect("start reconcile"),
+                Some(root.clone())
+            );
+            if asked_again {
+                scheduler.upsert_intent(root.clone(), scan, timestamp(2));
+            }
 
-        assert_eq!(
-            controller
-                .try_start(
-                    &mut scheduler,
-                    &root,
-                    &mut workgate,
-                    ThrottleState::Idle,
-                    timestamp(1),
-                )
-                .expect("start reconcile"),
-            Some(root.clone())
-        );
+            // Advance the monotonic clock past the slice budget: this is
+            // what should make `checkpoint` decide the slice expired.
+            clock.advance(Duration::from_secs(2));
+            let pause = controller
+                .checkpoint(&mut scheduler, &mut workgate, ThrottleState::Idle)
+                .expect("reconcile should yield");
 
-        // Advance the monotonic clock past the slice budget: this is
-        // what should make `checkpoint` decide the slice expired.
-        clock.advance(Duration::from_secs(2));
-        let pause = controller
-            .checkpoint(
-                &mut scheduler,
-                &mut workgate,
-                ThrottleState::Idle,
-                timestamp(2),
-            )
-            .expect("reconcile should yield");
-
-        assert_eq!(pause.root, root);
-        assert_eq!(pause.reason, ReconcilePauseReason::SliceBudgetExpired);
-        assert_eq!(pause.disposition, CompletionDisposition::RequeuedDirty);
-        assert!(controller.running_root().is_none());
-        assert_eq!(workgate.snapshot().active_reconciles, 0);
-        assert_eq!(scheduler.pending_count(), 1);
+            assert_eq!(pause.root, root);
+            assert_eq!(pause.reason, ReconcilePauseReason::SliceBudgetExpired);
+            assert!(controller.running_root().is_none());
+            assert_eq!(workgate.snapshot().active_reconciles, 0);
+            assert_eq!(scheduler.pending_count(), usize::from(asked_again));
+        }
     }
 
     #[test]
@@ -427,37 +397,21 @@ mod tests {
         let mut controller = ReconcileController::with_slice_budget(Duration::from_secs(10));
 
         controller
-            .try_start(
-                &mut scheduler,
-                &root,
-                &mut workgate,
-                ThrottleState::Idle,
-                timestamp(1),
-            )
+            .try_start(&mut scheduler, &root, &mut workgate, ThrottleState::Idle)
             .expect("start reconcile");
 
         assert!(
             controller
-                .checkpoint(
-                    &mut scheduler,
-                    &mut workgate,
-                    ThrottleState::Light,
-                    timestamp(2),
-                )
+                .checkpoint(&mut scheduler, &mut workgate, ThrottleState::Light,)
                 .is_none(),
             "a state that is only slower keeps the scan running"
         );
         let pause = controller
-            .checkpoint(
-                &mut scheduler,
-                &mut workgate,
-                ThrottleState::Suspended,
-                timestamp(2),
-            )
+            .checkpoint(&mut scheduler, &mut workgate, ThrottleState::Suspended)
             .expect("reconcile should interrupt");
 
         assert_eq!(pause.reason, ReconcilePauseReason::ThrottleSuspended);
-        assert_eq!(scheduler.pending_count(), 1);
+        assert_eq!(scheduler.pending_count(), 0);
     }
 
     #[test]
@@ -480,13 +434,7 @@ mod tests {
             ReconcileController::with_slice_budget_and_clock(Duration::from_secs(1), clock.clone());
 
         controller
-            .try_start(
-                &mut scheduler,
-                &root,
-                &mut workgate,
-                ThrottleState::Idle,
-                timestamp(1_000),
-            )
+            .try_start(&mut scheduler, &root, &mut workgate, ThrottleState::Idle)
             .expect("start reconcile");
 
         // Rewind the wall clock far backwards while the monotonic axis
@@ -494,12 +442,7 @@ mod tests {
         clock.set_system(timestamp(500));
         assert!(
             controller
-                .checkpoint(
-                    &mut scheduler,
-                    &mut workgate,
-                    ThrottleState::Idle,
-                    timestamp(500),
-                )
+                .checkpoint(&mut scheduler, &mut workgate, ThrottleState::Idle,)
                 .is_none(),
             "wall-clock rewind alone must not expire the reconcile slice"
         );
@@ -508,12 +451,7 @@ mod tests {
         // is finally legitimate.
         clock.advance(Duration::from_secs(2));
         let pause = controller
-            .checkpoint(
-                &mut scheduler,
-                &mut workgate,
-                ThrottleState::Idle,
-                timestamp(500),
-            )
+            .checkpoint(&mut scheduler, &mut workgate, ThrottleState::Idle)
             .expect("monotonic-axis slice budget exceeded");
         assert_eq!(pause.reason, ReconcilePauseReason::SliceBudgetExpired);
     }
@@ -553,7 +491,6 @@ mod tests {
                 &subtree_root,
                 &mut workgate,
                 ThrottleState::Idle,
-                timestamp(33),
             )
             .expect("start reconcile");
         let completion = controller
