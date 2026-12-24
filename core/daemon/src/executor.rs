@@ -5767,6 +5767,12 @@ impl StagedExecutor {
         })
     }
 
+    /// Whether a worker has a job in hand, or its answer waits for the next tick.
+    #[cfg(test)]
+    pub(crate) fn waits_for_a_worker(&self) -> bool {
+        self.jobs.in_flight() > 0
+    }
+
     /// The new names of the files whose cloud object a move takes along now.
     #[cfg(test)]
     pub(crate) fn moves_running(&self) -> Vec<String> {

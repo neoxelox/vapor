@@ -159,6 +159,10 @@ struct CloudBook {
     /// An upload or a move that the cloud made passes this gate before
     /// it answers: a test that holds the gate holds the answer.
     landed: Arc<CallGate>,
+    /// Reached when the feed has a move of the daemon, before its answer.
+    in_the_feed: Arc<CallGate>,
+    /// The feed gives a move of the daemon with its op-id, as Google Drive does.
+    names_own_moves: bool,
     /// A download passes this gate before the cloud looks for its
     /// object.
     download_begins: Arc<CallGate>,
@@ -227,6 +231,11 @@ impl CloudBook {
 /// and moves.
 type Traffic = (usize, usize, usize, Vec<(String, String)>);
 
+fn hash_of_a_file(path: &Path) -> String {
+    let held = std::fs::read(path).expect("the object");
+    vapor_providers::filesystem::hash_hex_of_bytes(&held)
+}
+
 /// The cloud of a test: a folder, and the book that goes with it.
 #[derive(Clone)]
 struct IdCloud {
@@ -284,6 +293,12 @@ impl IdCloud {
     /// The feed entry for a rename that was made: the object at `to`
     /// was at `from`.
     fn announce(&self, from: &str, to: &str) {
+        self.announce_with(from, to, None);
+    }
+
+    /// [`Self::announce`] with the op-id of the object, as Google Drive gives it.
+    /// The entry is complete when the feed has it: a poll can run at any moment.
+    fn announce_with(&self, from: &str, to: &str, op_id: Option<&str>) {
         let target = self.root.join(to);
         let metadata = std::fs::metadata(&target).expect("renamed entry");
         let mut book = self.book();
@@ -300,8 +315,8 @@ impl IdCloud {
                 },
             },
             observed_at: now,
-            op_id: None,
-            content_hash: None,
+            op_id: op_id.map(str::to_string),
+            content_hash: op_id.map(|_| hash_of_a_file(&target)),
             size_bytes: metadata.is_file().then_some(metadata.len()),
             modified_at: metadata
                 .is_file()
@@ -392,7 +407,14 @@ impl IdCloud {
     /// one for each file of a folder that got another name, with no
     /// write to the file.
     fn announce_file(&self, path: &str) {
-        let metadata = std::fs::metadata(self.root.join(path)).expect("cloud file");
+        self.announce_file_with(path, None);
+    }
+
+    /// [`Self::announce_file`] with the op-id of the object
+    /// ([`Self::announce_with`]).
+    fn announce_file_with(&self, path: &str, op_id: Option<&str>) {
+        let target = self.root.join(path);
+        let metadata = std::fs::metadata(&target).expect("cloud file");
         let mut book = self.book();
         let now = timestamp_ms(book.now_ms);
         let id = book.id_for(path, false);
@@ -400,8 +422,8 @@ impl IdCloud {
             path: RemotePath::new(path).expect("path"),
             kind: RemoteChangeKind::CreatedOrModified,
             observed_at: now,
-            op_id: None,
-            content_hash: None,
+            op_id: op_id.map(str::to_string),
+            content_hash: op_id.map(|_| hash_of_a_file(&target)),
             size_bytes: Some(metadata.len()),
             modified_at: metadata.modified().ok(),
             id,
@@ -969,8 +991,11 @@ impl Provider for IdProvider {
         // A cloud with ids has the move in its feed, also when this
         // daemon made it.
         if with_ids {
-            self.cloud.announce(from.as_str(), to.as_str());
+            let op_id = self.cloud.book().names_own_moves.then_some(op_id);
+            self.cloud.announce_with(from.as_str(), to.as_str(), op_id);
         }
+        let in_the_feed = self.cloud.book().in_the_feed.clone();
+        in_the_feed.pass();
         if fault.is_some() {
             return Err(ProviderError::transient("the answer of the cloud was lost"));
         }
@@ -4931,6 +4956,28 @@ fn tick_with_workers_until(
         waker.wait_timeout(Duration::from_millis(100));
     }
     panic!("the device did not get there");
+}
+
+/// Ticks until the device is at rest: nothing is queued or in work for ten ticks.
+/// The clock stands still while a worker has a job in hand. On a slow machine, a
+/// wait of some minutes would else end before the answer of the worker comes. Not
+/// for a test that holds a worker at a gate.
+fn rest_with_workers(device: &mut Device, waker: &TickWaker, what: &str) {
+    let mut quiet_ticks = 0;
+    crate::test_wait::until(what, || {
+        let step = match device.runtime().staged_executor.waits_for_a_worker() {
+            true => 0,
+            false => 1_000,
+        };
+        device.tick(step);
+        let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
+            && device.runtime().staged_executor.active_stages().is_empty();
+        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
+        if !quiet {
+            waker.wait_timeout(Duration::from_millis(100));
+        }
+        quiet_ticks >= 10
+    });
 }
 
 /// Ticks until `gate` holds the work of each file that has any left, and
@@ -12203,22 +12250,14 @@ fn assert_these_stay(device: &mut Device, waker: &TickWaker, names: &[&str]) {
 
 /// The queue gets empty, and a scan of the whole root finds what is left.
 fn rest_and_scan(device: &mut Device, waker: &TickWaker) {
-    let comes_to_rest = |device: &mut Device| {
-        let mut quiet = 0;
-        tick_with_workers_until(device, waker, |device| {
-            let queue = device.runtime().state_db().queue_depth().expect("depth");
-            quiet = if queue == 0 { quiet + 1 } else { 0 };
-            quiet >= 10
-        });
-    };
-    comes_to_rest(device);
+    rest_with_workers(device, waker, "the device comes to rest");
     let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
     let scan = [(root, PendingIntentKind::ReconcileSubtree, now)];
     let state_db = device.running().runtime.state_db_mut();
     state_db
         .enqueue_intents_coalesced(&scan, crate::safeguards::IntentSource::Fresh)
         .expect("queue a scan");
-    comes_to_rest(device);
+    rest_with_workers(device, waker, "the scan is over");
 }
 
 /// A tool removes a file, and makes two with its content at the same moment, as

@@ -99,21 +99,14 @@ fn the_object_moves(device: &Device, to: &str, by: MovedBy, heard_by: HeardBy) {
         MovedBy::ThePersonAtTheSite => row.last_op_id.clone(),
     };
     device.cloud.rename_with_no_feed_entry("gone.txt", to);
-    match heard_by {
-        HeardBy::MoveInFeed => device.cloud.announce("gone.txt", to),
-        HeardBy::ChangeInFeed => device.cloud.announce_file(to),
-        HeardBy::Scan => {}
-    }
     let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
     vapor_providers::tags::OpIdTagStore::new(Arc::new(native))
         .write_op_id(&device.cloud.root.join(to), &tag)
         .expect("the tag of the move");
-    let held = std::fs::read(device.cloud.root.join(to)).expect("the object");
-    if heard_by != HeardBy::Scan {
-        let mut book = device.cloud.book();
-        let entry = book.feed.last_mut().expect("the entry");
-        entry.op_id = Some(tag);
-        entry.content_hash = Some(vapor_providers::filesystem::hash_hex_of_bytes(&held));
+    match heard_by {
+        HeardBy::MoveInFeed => device.cloud.announce_with("gone.txt", to, Some(&tag)),
+        HeardBy::ChangeInFeed => device.cloud.announce_file_with(to, Some(&tag)),
+        HeardBy::Scan => {}
     }
 }
 
@@ -336,13 +329,9 @@ fn a_move_that_the_feed_reports_before_its_answer_is_settled_by_the_answer() {
         let mut book = device.cloud.book();
         book.rekey("gone.txt", "copy.txt");
     }
-    device.cloud.announce("gone.txt", "copy.txt");
-    {
-        let mut book = device.cloud.book();
-        let entry = book.feed.last_mut().expect("the entry");
-        entry.op_id = tag;
-        entry.content_hash = Some(vapor_providers::filesystem::hash_hex_of_bytes(OLD_TEXT));
-    }
+    device
+        .cloud
+        .announce_with("gone.txt", "copy.txt", tag.as_deref());
     the_feed_is_read(&mut device, &waker);
     answer.release();
     assert_eq!(
@@ -406,14 +395,7 @@ fn an_upload_whose_answer_comes_after_the_late_move_takes_no_file_away() {
         }
         if comes == AnswerComes::AfterTheFeedNamedTheObjectAgain {
             let tag = device.cloud.book().tag_with_no_answer.clone();
-            device.cloud.announce_file("copy.txt");
-            device
-                .cloud
-                .book()
-                .feed
-                .last_mut()
-                .expect("the entry")
-                .op_id = tag;
+            device.cloud.announce_file_with("copy.txt", tag.as_deref());
             two_polls_end(&mut device, &waker);
         }
         answer.release();
@@ -482,6 +464,42 @@ fn a_stop_with_a_move_on_its_way_takes_no_file_away() {
     }
 }
 
+/// The request of the move hangs. The feed reports the move in that time, and the
+/// answer is lost after that. The feed does not say it again. The op-id at the new
+/// name shows that the move was made, so nothing has to wait for the answer: the
+/// file keeps its name, also when the name of the copy is free here.
+#[test]
+fn a_move_that_the_feed_reports_before_its_answer_is_lost_takes_no_file_away() {
+    for copy_is_removed in [false, true] {
+        let (mut device, waker, _) = device_with_a_licence();
+        let answer = {
+            let mut book = device.cloud.book();
+            book.names_own_moves = true;
+            book.next_move = Some(MoveFault::MadeAndTheAnswerLost);
+            OpenAtTheEnd(book.in_the_feed.clone())
+        };
+        answer.hold();
+        std::fs::rename(device.local("gone.txt"), aside(&device)).expect("it is away");
+        std::fs::write(device.local("copy.txt"), OLD_TEXT).expect("the old text");
+        tick_with_workers_until(&mut device, &waker, |_| answer.passes() > 0);
+        std::fs::rename(aside(&device), device.local("gone.txt")).expect("it is back");
+        if copy_is_removed {
+            std::fs::remove_file(device.local("copy.txt")).expect("the user removes the copy");
+        }
+        two_polls_end(&mut device, &waker);
+        answer.release();
+        assert_eq!(
+            what_both_sides_hold(&mut device, &waker),
+            files(&[
+                ("copy.txt", OLD_TEXT),
+                ("gone.txt", OLD_TEXT),
+                ("stays.txt", b"stays"),
+            ]),
+            "copy removed: {copy_is_removed}"
+        );
+    }
+}
+
 /// The user removes the file under its new name while its move is on its way. The
 /// removal reaches the cloud, and nothing comes back.
 #[test]
@@ -518,14 +536,9 @@ fn a_name_that_the_user_takes_back_before_the_answer_leaves_one_file() {
     let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
     let tag = vapor_providers::tags::OpIdTagStore::new(Arc::new(native)).read_op_id(&made);
     device.cloud.book().rekey("gone.txt", "copy.txt");
-    device.cloud.announce("gone.txt", "copy.txt");
     device
         .cloud
-        .book()
-        .feed
-        .last_mut()
-        .expect("the entry")
-        .op_id = tag;
+        .announce_with("gone.txt", "copy.txt", tag.as_deref());
     the_feed_is_read(&mut device, &waker);
     answer.release();
     assert_eq!(
