@@ -97,6 +97,11 @@ struct CloudBook {
     /// The next deletion of this path fails, and no retry can end
     /// the failure.
     delete_fails_for_good: Option<String>,
+    /// The cloud refuses each deletion of these paths: for good when the
+    /// value is true, or in a way that a later try can end.
+    refused_deletions: BTreeMap<String, bool>,
+    /// How many deletions a daemon asked for, the refused ones too.
+    delete_requests: usize,
     /// The listings that a daemon asked for, by folder.
     listings: BTreeMap<String, usize>,
     /// An upload passes this gate before each piece that it sends.
@@ -723,6 +728,16 @@ impl Provider for IdProvider {
         }
         let deleting = self.cloud.book().deleting.clone();
         deleting.pass();
+        let refused = {
+            let mut book = self.cloud.book();
+            book.delete_requests += 1;
+            book.refused_deletions.get(path.as_str()).copied()
+        };
+        match refused {
+            Some(true) => return Err(ProviderError::permanent("the cloud refused the deletion")),
+            Some(false) => return Err(ProviderError::transient("the cloud refused the deletion")),
+            None => {}
+        }
         if std::mem::take(&mut self.cloud.book().next_delete_fails) {
             return Err(ProviderError::transient("the cloud did not answer"));
         }
@@ -7619,11 +7634,8 @@ fn an_answer_that_keeps_the_file_here_takes_the_whole_folder() {
     device.converge();
     let about_top = assert_asks_what_top_is(&device, "a new folder");
     let top = device.local("Top");
-    let mark = device
-        .runtime()
-        .kept_folders
-        .removed_again(&top, SystemTime::UNIX_EPOCH);
-    assert!(mark.is_none(), "the mark ends with its removal: {mark:?}");
+    let is_over = !device.runtime().kept_folders.has_a_mark(&top);
+    assert!(is_over, "the mark ends with its removal");
 
     device.now_ms -= 60_000;
     answer(
@@ -7670,6 +7682,101 @@ fn an_answer_that_joins_a_removal_that_vapor_queued_again_takes_the_whole_folder
     );
     device.converge();
     assert_the_file_took_the_place_of_top(&device, "the file here stays");
+}
+
+/// The removal of `Top` by the user is in work when the user answers about
+/// `Top/f0`. Vapor queues a second removal of `Top` then, which waits while
+/// Vapor is suspended. A folder that another device makes in that time is
+/// none that the user removed: it stays, and Vapor asks what `Top` is.
+#[cfg(unix)]
+#[test]
+fn a_removal_queued_next_to_one_in_work_leaves_a_new_folder_of_another_device() {
+    let (mut device, _) =
+        a_folder_replaced_by_a_file_while_these_hold_a_file_that_does_not_sync(&["Top/f0"]);
+    let (top, now) = (device.local("Top"), timestamp_ms(device.now_ms));
+    let state_db = device.running().runtime.state_db_mut();
+    state_db
+        .enqueue_intent(&top, PendingIntentKind::Delete, now)
+        .expect("the removal by the user");
+    let in_work = state_db.lease_next_ready(now).expect("lease");
+    let in_work = in_work.expect("the one intent in the queue").id;
+    let question = asked_about(&device, "Top/f0").id;
+    answer(&mut device, question, "remove");
+    for _ in 0..20 {
+        device.tick(100);
+        if open_questions(&device).is_empty() && !odd_in(&device, "Top/f0").exists() {
+            break;
+        }
+    }
+
+    device.host.thermal_pressure = crate::throttle::ThermalPressure::Critical;
+    device.tick(100);
+    let state_db = device.running().runtime.state_db_mut();
+    assert!(
+        state_db
+            .complete_leased(in_work)
+            .expect("the first one ends")
+    );
+    let queued = state_db.queued_kinds_at(&top).expect("queue");
+    assert_eq!(queued, [PendingIntentKind::Delete], "the second one waits");
+    std::fs::create_dir(device.cloud.root.join("Top/New")).expect("cloud folder");
+    for _ in 0..5 {
+        device.tick(6_000);
+    }
+    assert!(device.cloud.root.join("Top/New").is_dir(), "suspended");
+
+    device.host = ThrottleInputs::default();
+    device.converge();
+    assert!(device.cloud.root.join("Top/New").is_dir());
+    assert!(!device.cloud.root.join("Top/f0").exists());
+    assert_asks_what_top_is(&device, "a new folder");
+}
+
+/// The removal of `Top` for a first answer is in work when the second answer
+/// comes. Both are removals that Vapor queued again, also the one in work: a
+/// folder that another device made is of none, and it stays.
+#[cfg(unix)]
+#[test]
+fn a_second_answer_leaves_a_new_folder_while_the_removal_of_the_first_is_in_work() {
+    let two = ["Top/f0", "Top/f1"];
+    let (mut device, _) =
+        a_folder_replaced_by_a_file_while_these_hold_a_file_that_does_not_sync(&two);
+    std::fs::create_dir(device.cloud.root.join("Top/New")).expect("cloud folder");
+    for folder in two {
+        std::fs::remove_file(odd_in(&device, folder)).expect("the answer took it");
+    }
+    let (top, now) = (device.local("Top"), timestamp_ms(device.now_ms));
+    let folders = two.map(|folder| device.local(folder));
+    let runtime = &mut device.running().runtime;
+    let mut in_work = Vec::new();
+    for (folder, seconds) in folders.into_iter().zip([0, 1]) {
+        runtime
+            .remove_from_the_cloud_again(
+                vec![folder, top.clone()],
+                crate::safeguards::IntentSource::Fresh,
+                now + Duration::from_secs(seconds),
+            )
+            .expect("queued again");
+        while seconds == 0
+            && let Some(intent) = runtime.state_db.lease_next_ready(now).expect("lease")
+        {
+            in_work.push(intent.id);
+        }
+    }
+    assert_eq!(
+        in_work.len(),
+        2,
+        "the folder of the first answer, and `Top`"
+    );
+    for id in in_work {
+        let later = now + Duration::from_secs(2);
+        let state_db = &mut runtime.state_db;
+        state_db.defer_leased(id, later, "it waits").expect("wait");
+    }
+    device.converge();
+
+    assert_eq!(folders_under(&device.cloud.root), vec!["Top", "Top/New"]);
+    assert_asks_what_top_is(&device, "a second answer");
 }
 
 /// The index holds the id of a folder that was there before: another device
@@ -10841,4 +10948,99 @@ fn a_folder_that_both_sides_moved_back_leaves_no_scan_without_an_end() {
         "the scan is under way"
     );
     device.converge();
+}
+
+/// What a daemon asked of the cloud so far: lists of a folder, looks at a
+/// path, and deletions.
+fn asked_of_the_cloud(device: &Device) -> usize {
+    let book = device.cloud.book();
+    book.listings.values().sum::<usize>()
+        + book.stats.values().sum::<usize>()
+        + book.delete_requests
+}
+
+/// The user removes a synced folder, and the cloud refuses for good to remove
+/// something in it. The removal comes to its rest: after a few minutes it asks
+/// nothing more, the rest of the folder is gone, and the file is named with the
+/// reason. The same holds with a file here that takes the name of the folder.
+/// When the cloud refuses no more, the next scan takes what was refused.
+#[test]
+fn the_removal_of_a_folder_comes_to_rest_when_the_cloud_refuses_something_in_it() {
+    let many: Vec<String> = (0..30).map(|n| format!("Top/many/{n}.txt")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let cases = [
+        (&["Top/f0/a.txt"][..], false),
+        (&["Top/f0"], false),
+        (&many, false),
+        (&["Top/f0/a.txt"], true),
+        (&["Top"], true),
+    ];
+    for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+        for (refused, a_file_here) in cases {
+            let case = format!("{mode:?}, {}, a file here: {a_file_here}", refused[0]);
+            let mut tree = TOP_TREE.to_vec();
+            tree.extend(many.iter().map(|file| (*file, &b"one of many"[..])));
+            let mut device = Device::synced(mode, &tree);
+            device.start();
+            device.converge();
+            for path in refused {
+                let mut book = device.cloud.book();
+                book.refused_deletions.insert(path.to_string(), true);
+            }
+            std::fs::remove_dir_all(device.local("Top")).expect("removed here");
+            if a_file_here {
+                std::fs::write(device.local("Top"), b"a file now").expect("file");
+            }
+            for _ in 0..150 {
+                device.tick(2_000);
+            }
+            let asked = asked_of_the_cloud(&device);
+            for _ in 0..300 {
+                device.tick(2_000);
+            }
+            assert_eq!(asked_of_the_cloud(&device), asked, "{case}: at rest");
+            let state_db = device.runtime().state_db();
+            assert_eq!(state_db.queue_depth().expect("queue"), 0, "{case}");
+            let failed = state_db.files_that_cannot_sync(64).expect("failures");
+            assert_eq!(failed.failed, refused.len(), "{case}");
+            for file in &failed.files {
+                let named = file.reason.contains("the cloud refused the deletion");
+                assert!(named, "{case}: {}", file.reason);
+            }
+            assert!(!device.cloud.root.join("Top/c.txt").exists(), "{case}");
+            for path in refused {
+                assert!(device.cloud.root.join(path).exists(), "{case}: {path}");
+            }
+
+            device.cloud.book().refused_deletions.clear();
+            device.scan();
+            let top = device.cloud.root.join("Top");
+            if a_file_here && mode == SyncMode::PushOnly {
+                let sent = std::fs::read(&top).expect("the file in the cloud");
+                assert_eq!(sent, b"a file now", "{case}: a scan");
+            } else if !a_file_here && refused != ["Top/f0"] {
+                assert!(!top.exists(), "{case}: a scan");
+            }
+        }
+    }
+}
+
+/// The cloud refuses to remove a file for a while. The folder goes when that
+/// ends, with no scan and no other act.
+#[test]
+fn the_removal_of_a_folder_goes_on_when_a_refusal_of_the_cloud_ends() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    let file = "Top/f0/a.txt".to_string();
+    device.cloud.book().refused_deletions.insert(file, false);
+    std::fs::remove_dir_all(device.local("Top")).expect("removed here");
+    for _ in 0..200 {
+        device.tick(6_000);
+    }
+    assert!(device.cloud.root.join("Top/f0/a.txt").is_file());
+    device.cloud.book().refused_deletions.clear();
+    device.converge();
+    assert_eq!(files_under(&device.cloud.root), vec!["next.txt"]);
+    assert!(folders_under(&device.cloud.root).is_empty());
 }
