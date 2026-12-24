@@ -62,6 +62,12 @@ pub struct DiskNames {
     /// differ in rarer names: `Maße` and `Masse` are two on exFAT and one
     /// on APFS.
     pub file_system: Option<String>,
+    /// Whether "nothing has that name" is no proof there: a network share. A
+    /// Mac can say it from its memory for a minute and more of a file that it
+    /// finds before and after. So a share that joined capitals one time still
+    /// joins them when it seems to keep them apart, until the server says it
+    /// too ([`Self::with_the_word_of_the_server`]). No note holds this.
+    pub can_miss_a_name: bool,
 }
 
 impl DiskNames {
@@ -69,14 +75,60 @@ impl DiskNames {
     /// has none. Reads no content. It finds that file under other capitals,
     /// or it finds nothing there.
     pub fn of(root: &Path) -> Self {
-        let marker = marker_path(root);
-        Self {
-            joins_capitals: joins_capitals(
-                &marker,
-                &root.join(constants::provider::ROOT_MARKER_IN_CAPITALS),
-            ),
-            file_system: fs_ops::file_system_kind(&marker),
+        Self::at_a_look(root).with_an_open(|name| std::fs::File::open(root.join(name)))
+    }
+
+    /// Has the server say that a share keeps capitals apart that joined them
+    /// `before`: a copy of the folder can be on another share of the same type.
+    /// That answer ends the state in which it is asked, because the note says
+    /// the same then. With another answer, or none, the share still joins
+    /// them. `ask` is [`the_server_joins_capitals`].
+    pub fn with_the_word_of_the_server(
+        mut self,
+        before: &Self,
+        ask: impl FnOnce() -> io::Result<bool>,
+    ) -> Self {
+        if self.can_miss_a_name
+            && self.joins_capitals == Some(false)
+            && before.joins_capitals == Some(true)
+        {
+            self.can_miss_a_name = !matches!(ask(), Ok(false));
         }
+        self
+    }
+
+    /// [`Self::of`] with no open of a file. On a share it can say of one that
+    /// joins capitals that it keeps them apart ([`Self::can_miss_a_name`]).
+    pub fn at_a_look(root: &Path) -> Self {
+        let marker = marker_path(root);
+        let in_capitals = root.join(constants::provider::ROOT_MARKER_IN_CAPITALS);
+        let joins_capitals = joins_capitals(&marker, &in_capitals);
+        let volume = fs_ops::volume_at(&marker);
+        Self {
+            joins_capitals,
+            file_system: volume.kind.ok().flatten(),
+            can_miss_a_name: volume.is_shared && joins_capitals == Some(false),
+        }
+    }
+
+    /// Asks a share again that seems to keep capitals apart. An open found
+    /// the file on SMB each time that a look by its name was wrong. The
+    /// provider asks with an open too: two ways to ask that disagree would
+    /// take the root for lost again and again. `open` opens a name in the
+    /// root.
+    fn with_an_open(mut self, open: impl Fn(&str) -> io::Result<std::fs::File>) -> Self {
+        if self.can_miss_a_name && self.joins_capitals == Some(false) {
+            let in_capitals = open(constants::provider::ROOT_MARKER_IN_CAPITALS);
+            // The share can leave between the two. So the marker comes last.
+            self.joins_capitals = open(constants::provider::ROOT_MARKER_FILE_NAME)
+                .and_then(|marker| match in_capitals {
+                    Ok(found) => Ok(is_one_file(&found.metadata()?, &marker.metadata()?)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error),
+                })
+                .ok();
+        }
+        self
     }
 
     /// The names in the state value `text`: the word about capitals, a space,
@@ -91,6 +143,7 @@ impl DiskNames {
                 _ => None,
             },
             file_system: is_said.then(|| file_system.to_string()),
+            can_miss_a_name: false,
         }
     }
 
@@ -108,7 +161,7 @@ impl DiskNames {
     /// Whether `now` is another answer than this one. What one of the two
     /// did not say is no difference.
     pub fn differs_from(&self, now: &Self) -> bool {
-        let capitals = self.joins_capitals.zip(now.joins_capitals);
+        let capitals = self.joins_capitals.zip(now.capitals_after(self));
         let file_systems = self.file_system.as_ref().zip(now.file_system.as_ref());
         capitals.is_some_and(|(before, now)| before != now)
             || file_systems.is_some_and(|(before, now)| before != now)
@@ -117,9 +170,41 @@ impl DiskNames {
     /// These names, with what they do not say from `before`.
     pub fn or(self, before: Self) -> Self {
         Self {
-            joins_capitals: self.joins_capitals.or(before.joins_capitals),
+            joins_capitals: self.capitals_after(&before),
             file_system: self.file_system.or(before.file_system),
+            can_miss_a_name: self.can_miss_a_name,
         }
+    }
+
+    /// What these names say about capitals to one who knows `before`.
+    fn capitals_after(&self, before: &Self) -> Option<bool> {
+        match self.joins_capitals {
+            Some(false) if self.can_miss_a_name => before.joins_capitals.or(Some(false)),
+            None => before.joins_capitals,
+            said => said,
+        }
+    }
+}
+
+/// Asks the server of a share whether the root marker has its name in capitals
+/// too. A root with no marker is an error: the share left, and an empty folder
+/// is in its place. A disk that does not know the question (FUSE) says it with
+/// an open.
+pub fn the_server_joins_capitals(root: &Path) -> io::Result<bool> {
+    let folder = fs_ops::OpenFolder::open(root)?;
+    let mut asked = fs_ops::Asked::default();
+    let mut look = |name: &str| match folder.look_at(Path::new(name), &mut asked) {
+        Err(error) if fs_ops::volume_knows_no_question(&error) => {
+            folder.open_file(Path::new(name))?.metadata()
+        }
+        looked => looked.map(|(_, metadata)| metadata),
+    };
+    let in_capitals = look(constants::provider::ROOT_MARKER_IN_CAPITALS);
+    let marker = look(constants::provider::ROOT_MARKER_FILE_NAME)?;
+    match in_capitals {
+        Ok(found) => Ok(is_one_file(&found, &marker)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -361,6 +446,8 @@ mod tests {
         let marker = marker_path(temp.path());
         let other = temp.path().join("the other name");
         assert_eq!(joins_capitals(&marker, &marker), Some(true));
+        let asked = the_server_joins_capitals(temp.path()).expect("an answer");
+        assert_eq!(Some(asked), DiskNames::of(temp.path()).joins_capitals);
         assert_eq!(joins_capitals(&marker, &other), Some(false), "no such name");
         std::fs::write(&other, b"{}").expect("write");
         assert_eq!(joins_capitals(&marker, &other), Some(false), "another file");
@@ -379,6 +466,81 @@ mod tests {
         assert_eq!(joins_capitals(&marker, &other), Some(true));
         std::fs::remove_file(&marker).expect("remove");
         assert_eq!(joins_capitals(&marker, &other), None, "no marker");
+        the_server_joins_capitals(temp.path()).expect_err("no marker");
+    }
+
+    /// A look by the name that found nothing on a share is no answer yet. An
+    /// open that fails, or a marker that left, is none either.
+    #[test]
+    fn only_an_open_says_that_a_share_keeps_capitals_apart() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [marker, other] = ["marker", "other"].map(|name| {
+            std::fs::write(temp.path().join(name), name).expect("write");
+            temp.path().join(name)
+        });
+        let looked = |joins_capitals, can_miss_a_name| DiskNames {
+            joins_capitals: Some(joins_capitals),
+            file_system: Some("smbfs".to_string()),
+            can_miss_a_name,
+        };
+        let refused = Err(io::ErrorKind::PermissionDenied);
+        let nothing = Err(io::ErrorKind::NotFound);
+        for (in_capitals, by_its_own_name, joins) in [
+            (Ok(&marker), Ok(&marker), Some(true)),
+            (Ok(&other), Ok(&marker), Some(false)),
+            (nothing, Ok(&marker), Some(false)),
+            (refused, Ok(&marker), None),
+            (nothing, nothing, None),
+            (nothing, refused, None),
+        ] {
+            let found = looked(false, true).with_an_open(|name| {
+                let is_the_marker = name == constants::provider::ROOT_MARKER_FILE_NAME;
+                let there = [in_capitals, by_its_own_name][usize::from(is_the_marker)];
+                std::fs::File::open(there.map_err(io::Error::from)?)
+            });
+            let case = format!("{in_capitals:?}, {by_its_own_name:?}");
+            assert_eq!(found.joins_capitals, joins, "{case}");
+            assert_eq!(found.file_system.as_deref(), Some("smbfs"), "{case}");
+        }
+        // A disk of this device, and a share that found the name, are sure.
+        for sure in [looked(false, false), looked(true, false)] {
+            let found = sure.clone().with_an_open(|name| panic!("opens {name}"));
+            assert_eq!(found, sure);
+        }
+    }
+
+    /// Only a share that joined capitals and seems to keep them apart costs a
+    /// question to the server.
+    #[test]
+    fn only_the_server_says_that_a_share_stopped_to_join_capitals() {
+        let names = |joins_capitals, can_miss_a_name| DiskNames {
+            joins_capitals,
+            file_system: Some("smbfs".to_string()),
+            can_miss_a_name,
+        };
+        let joined = names(Some(true), false);
+        let missed = names(Some(false), true);
+        for (answer, differs) in [
+            (Ok(false), true),
+            (Ok(true), false),
+            (Err(io::ErrorKind::NotFound), false),
+            (Err(io::ErrorKind::TimedOut), false),
+        ] {
+            let asked = missed
+                .clone()
+                .with_the_word_of_the_server(&joined, || answer.map_err(io::Error::from));
+            assert_eq!(joined.differs_from(&asked), differs, "{answer:?}");
+        }
+        for (now, before) in [
+            (&missed, &names(Some(false), false)),
+            (&missed, &DiskNames::default()),
+            (&joined, &joined),
+            (&names(Some(false), false), &joined),
+            (&names(None, true), &joined),
+        ] {
+            let ask = || panic!("asks for {now:?} after {before:?}");
+            assert_eq!(&now.clone().with_the_word_of_the_server(before, ask), now);
+        }
     }
 
     #[test]

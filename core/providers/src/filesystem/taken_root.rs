@@ -26,8 +26,10 @@ thread_local! {
     /// Runs one time when a root was opened for a step, before the step.
     pub(super) static AFTER_THE_ROOT_IS_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-    /// Every volume is a network share while this is set.
-    pub(super) static ON_A_SHARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether every volume is a network share, or none is. With nothing set
+    /// the host says it, and Windows says yes for each volume.
+    pub(super) static ON_A_SHARE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     /// Another device has each file open to write while this is set.
     pub(super) static OPEN_ELSEWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A read of a marker fails with this, after as many good ones as the
@@ -55,9 +57,9 @@ pub(super) fn names_of(root: &Path) -> DiskNames {
 fn volume_of(open: &fs::File) -> fs_ops::OpenVolume {
     let volume = fs_ops::open_volume(open);
     #[cfg(test)]
-    if ON_A_SHARE.get() {
+    if let Some(is_shared) = ON_A_SHARE.get() {
         return fs_ops::OpenVolume {
-            is_shared: true,
+            is_shared,
             ..volume
         };
     }
@@ -74,7 +76,7 @@ pub(super) fn is_on_a_share(open: &fs::File) -> bool {
 pub(super) fn is_a_folder_on_a_share(path: &Path) -> io::Result<bool> {
     let folder = OpenFolder::open(path)?;
     #[cfg(test)]
-    if ON_A_SHARE.get() {
+    if ON_A_SHARE.get() == Some(true) {
         return Ok(cfg!(unix));
     }
     Ok(folder.is_on_a_shared_volume())
@@ -164,17 +166,26 @@ impl TakenRoot {
             return Ok(());
         }
         let open = |name: &str| open_the_marker(|| fs::File::open(self.path.join(name)));
-        self.read(identity, open(self.marker_name()), open)
+        self.read(identity, self.find_the_marker(open), open)
     }
 
-    /// The name that a look opens the marker by. A disk that joins capitals
-    /// finds it by other ones too, so one open says whose marker it is, and
-    /// that the disk still joins them.
-    fn marker_name(&self) -> &'static str {
-        match self.names.joins_capitals {
-            Some(true) => ROOT_MARKER_IN_CAPITALS,
-            _ => ROOT_MARKER_FILE_NAME,
+    /// Opens the marker. A disk that joins capitals finds it by its name in
+    /// capitals too, so one open says there whose marker it is, and that the
+    /// disk still joins them. When nothing has that name, the marker is opened
+    /// by its own one, and the disk says what that means.
+    fn find_the_marker(&self, open: impl Fn(&str) -> io::Result<fs::File>) -> FoundMarker {
+        if self.names.joins_capitals == Some(true) {
+            match open(ROOT_MARKER_IN_CAPITALS) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return FoundMarker {
+                        file: open(ROOT_MARKER_FILE_NAME),
+                        only_by_its_own_name: true,
+                    };
+                }
+                file => return file.into(),
+            }
         }
+        open(ROOT_MARKER_FILE_NAME).into()
     }
 
     /// Opens the root for one step. The look goes through the open folder,
@@ -199,8 +210,8 @@ impl TakenRoot {
         })?;
         if let Some(identity) = &self.identity {
             let open = |name: &str| open_the_marker(|| folder.open_file(Path::new(name)));
-            let marker = open(self.marker_name());
-            let state = match &marker {
+            let marker = self.find_the_marker(open);
+            let state = match &marker.file {
                 Ok(marker) => marker.metadata(),
                 Err(error) => Err(error.kind().into()),
             };
@@ -228,11 +239,13 @@ impl TakenRoot {
 
     /// How the disk of the open `marker` takes names, as far as the root has
     /// an answer to compare it with. A disk that does not say it is an error:
-    /// nothing says then that this is the root.
+    /// nothing says then that this is the root. `only_by_its_own_name` is the
+    /// word of [`FoundMarker`].
     fn names_now(
         &self,
         marker: &fs::File,
-        kind: io::Result<Option<String>>,
+        only_by_its_own_name: bool,
+        volume: fs_ops::OpenVolume,
         open: impl FnOnce(&str) -> io::Result<fs::File>,
     ) -> io::Result<DiskNames> {
         #[cfg(test)]
@@ -248,15 +261,16 @@ impl TakenRoot {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
                 Err(error) => return Err(error),
             },
-            // It was opened by the other capitals.
-            joined => joined,
+            Some(true) => Some(!only_by_its_own_name),
+            None => None,
         };
         Ok(DiskNames {
             joins_capitals,
             file_system: match self.names.file_system {
-                Some(_) => kind?,
+                Some(_) => volume.kind?,
                 None => None,
             },
+            can_miss_a_name: volume.is_shared,
         })
     }
 
@@ -267,9 +281,13 @@ impl TakenRoot {
     fn read(
         &self,
         identity: &str,
-        marker: io::Result<fs::File>,
+        marker: FoundMarker,
         open: impl FnOnce(&str) -> io::Result<fs::File>,
     ) -> Result<(), ProviderError> {
+        let FoundMarker {
+            file: marker,
+            only_by_its_own_name,
+        } = marker;
         #[cfg(test)]
         READS.set(READS.get() + 1);
         #[cfg(test)]
@@ -288,7 +306,7 @@ impl TakenRoot {
             let after = FileStamp::of(&marker.metadata()?);
             let volume = volume_of(&marker);
             let counts = before.is_some() && before == after && !volume.is_shared;
-            let names = self.names_now(&marker, volume.kind, open)?;
+            let names = self.names_now(&marker, only_by_its_own_name, volume, open)?;
             Ok((bytes, after.filter(|_| counts), names))
         });
         match content {
@@ -328,6 +346,22 @@ impl TakenRoot {
                 "the folder at {} does not carry the marker of the cloud root that the profile took",
                 self.path.display()
             ))),
+        }
+    }
+}
+
+/// The marker as a look opened it.
+struct FoundMarker {
+    file: io::Result<fs::File>,
+    /// The disk joined capitals, and nothing has the name in capitals now.
+    only_by_its_own_name: bool,
+}
+
+impl From<io::Result<fs::File>> for FoundMarker {
+    fn from(file: io::Result<fs::File>) -> Self {
+        Self {
+            file,
+            only_by_its_own_name: false,
         }
     }
 }
@@ -464,7 +498,7 @@ impl OpenRoot {
     /// [`fs_ops::volume_has_no_noclobber_rename`].
     pub(super) fn rename_exclusively(&self, from: &Path, to: &Path) -> io::Result<()> {
         #[cfg(all(test, target_os = "macos"))]
-        if ON_A_SHARE.get() {
+        if ON_A_SHARE.get() == Some(true) {
             return Err(if self.holds(to)? {
                 io::ErrorKind::AlreadyExists.into()
             } else {
@@ -764,6 +798,7 @@ mod tests {
         DiskNames {
             joins_capitals: Some(joins_capitals),
             file_system: Some(file_system.to_string()),
+            can_miss_a_name: false,
         }
     }
 
@@ -846,6 +881,7 @@ mod tests {
         let in_capitals = cloud.root.with_file_name("in capitals");
         let taken = cloud.provider.taken_root(&cloud.root);
         let identity = taken.identity.clone().expect("an identity");
+        ON_A_SHARE.set(Some(false));
         for (there, joins_now) in [
             (None, false),
             (Some(&b"another file"[..]), false),
@@ -867,9 +903,9 @@ mod tests {
             for joined_before in [false, true] {
                 let taken = taken.clone().on_a_disk_with(DiskNames {
                     joins_capitals: Some(joined_before),
-                    file_system: None,
+                    ..DiskNames::default()
                 });
-                let look = taken.read(&identity, open(taken.marker_name()), open);
+                let look = taken.read(&identity, taken.find_the_marker(open), open);
                 let refused = look.err().map(|error| error.kind);
                 let expected =
                     (joined_before != joins_now).then_some(ProviderErrorKind::CloudRootUnavailable);
@@ -877,6 +913,7 @@ mod tests {
                 assert_eq!(refused, expected, "{case}");
             }
         }
+        ON_A_SHARE.set(None);
     }
 
     /// Each look on a share opens the marker. One open answers for the names
@@ -888,26 +925,67 @@ mod tests {
         let taken = cloud.provider.taken_root(&cloud.root);
         let joins_capitals = cloud.root.join("A.TXT").exists();
         assert_eq!(taken.names.joins_capitals, Some(joins_capitals));
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         for _ in 0..3 {
             let before = OPENS.get();
             taken.look().expect("the root");
             let opens = OPENS.get() - before;
             assert_eq!(opens, if joins_capitals { 1 } else { 2 });
         }
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
 
         let marker = fs::File::open(root_marker::marker_path(&cloud.root)).expect("marker");
         let silent = || io::Error::from(io::ErrorKind::TimedOut);
         let apart = taken.on_a_disk_with(names(false, "smbfs"));
+        let share = |kind| fs_ops::OpenVolume {
+            is_shared: true,
+            kind,
+        };
         apart
-            .names_now(&marker, Ok(None), |_| Err(silent()))
+            .names_now(&marker, false, share(Ok(None)), |_| Err(silent()))
             .expect_err("no word about capitals");
         apart
-            .names_now(&marker, Err(silent()), |_| {
+            .names_now(&marker, false, share(Err(silent())), |_| {
                 Err(io::ErrorKind::NotFound.into())
             })
             .expect_err("no word about the type");
+    }
+
+    /// A Mac says from its memory that nothing has the name in capitals, on a
+    /// share that found the marker by it before. On a disk of this device the
+    /// same word is true.
+    #[test]
+    fn a_share_that_misses_the_name_in_capitals_is_still_the_root() {
+        let cloud = cloud_with(native(), false);
+        let marker = root_marker::marker_path(&cloud.root);
+        let taken = cloud.provider.taken_root(&cloud.root);
+        let identity = taken.identity.clone().expect("an identity");
+        for (is_shared, joined_before, finds_it, is_the_root) in [
+            (true, true, false, true),
+            (true, true, true, true),
+            (true, false, false, true),
+            // The step that can cost a file of two.
+            (true, false, true, false),
+            (false, true, false, false),
+        ] {
+            ON_A_SHARE.set(Some(is_shared));
+            let open = |name: &str| match name {
+                ROOT_MARKER_IN_CAPITALS if !finds_it => Err(io::ErrorKind::NotFound.into()),
+                _ => fs::File::open(&marker),
+            };
+            let taken = taken.clone().on_a_disk_with(DiskNames {
+                joins_capitals: Some(joined_before),
+                ..DiskNames::default()
+            });
+            let look = |identity| taken.read(identity, taken.find_the_marker(open), open);
+            let case = format!(
+                "shared: {is_shared}, joined before: {joined_before}, finds it: {finds_it}"
+            );
+            assert_eq!(look(&identity).is_ok(), is_the_root, "{case}");
+            // The marker of another folder, by whatever name it was opened.
+            assert!(look("another identity").is_err(), "{case}");
+        }
+        ON_A_SHARE.set(None);
     }
 
     /// Another folder takes the path between the look and the step. It has
@@ -1131,10 +1209,10 @@ mod tests {
         }
         // The open root says it in the same way, for a step that is tried
         // again.
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         READ_FAILS.set(Some((0, io::ErrorKind::TimedOut)));
         let open = cloud.provider.taken_root(&cloud.root).open();
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
         let error = open.map(drop).expect_err("a look");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
@@ -1201,7 +1279,7 @@ mod tests {
     fn a_look_trusts_no_stat_on_a_network_share() {
         for (on_a_share, reads) in [(false, 1), (true, 4)] {
             let cloud = cloud_with(native(), true);
-            ON_A_SHARE.set(on_a_share);
+            ON_A_SHARE.set(Some(on_a_share));
             READS.set(0);
             for _ in 0..3 {
                 cloud.provider.stat(&remote("a.txt")).expect("stat");
@@ -1211,7 +1289,7 @@ mod tests {
             assert_eq!(READS.get(), reads, "on a share: {on_a_share}");
             swap(&cloud.root);
             taken.look().expect_err("another folder");
-            ON_A_SHARE.set(false);
+            ON_A_SHARE.set(None);
         }
     }
 
@@ -1229,9 +1307,9 @@ mod tests {
                 requests(&disk).swap_remove(at).1(&disk).expect(what);
                 contents(&disk.root)
             };
-            ON_A_SHARE.set(true);
+            ON_A_SHARE.set(Some(true));
             let answer = request(&cloud);
-            ON_A_SHARE.set(false);
+            ON_A_SHARE.set(None);
             answer.unwrap_or_else(|error| panic!("{what}: {error:?}"));
             assert_eq!(contents(&cloud.root), expected, "{what}");
         }
@@ -1267,13 +1345,13 @@ mod tests {
                 }));
             });
             let (from, to) = (remote("a.txt"), remote("empty/report.txt"));
-            ON_A_SHARE.set(true);
+            ON_A_SHARE.set(Some(true));
             let answer = if act == "a move" {
                 cloud.provider.move_object(&from, &to, "op", None)
             } else {
                 cloud.upload("empty/report.txt", RemotePrecondition::Absent)
             };
-            ON_A_SHARE.set(false);
+            ON_A_SHARE.set(None);
             let error = answer.expect_err(act);
             assert_eq!(error.kind, ProviderErrorKind::PreconditionFailed, "{act}");
             assert_eq!(fs::read_to_string(&taken).expect(act), "theirs");
@@ -1292,9 +1370,9 @@ mod tests {
         let cloud = cloud_with(native(), true);
         let seen = cloud.entry("a.txt");
         fs::write(cloud.root.join("a.txt"), "a newer version").expect("a save");
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         let answer = cloud.provider.delete(&remote("a.txt"), "op", Some(&seen));
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
         assert_eq!(answer.expect("an answer"), DeleteOutcome::NotAsSeen);
         let there = fs::read_to_string(cloud.root.join("a.txt")).expect("file");
         assert_eq!(there, "a newer version");
@@ -1308,7 +1386,7 @@ mod tests {
         use super::super::looks;
         use crate::{ChangesPoll, RemoteChangeKind};
         let cloud = cloud_with(native(), true);
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         let mut cursor = None;
         let mut poll = |seconds: u64| {
             looks::LATER.set(Duration::from_secs(seconds));
@@ -1344,7 +1422,7 @@ mod tests {
         assert_eq!(poll(60), [], "the next round is not due");
         let found = poll(80);
         looks::LATER.set(Duration::ZERO);
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
         // The engine walks the new folder.
         assert_eq!(
             found,
@@ -1380,7 +1458,7 @@ mod tests {
             let names = entries.iter().map(|entry| entry.path.as_str());
             names.map(str::to_string).collect()
         };
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         for folder in [RemotePath::root(), remote("sub")] {
             listed(&folder);
         }
@@ -1405,7 +1483,7 @@ mod tests {
         let stat = cloud.provider.stat(&remote("sub/b.txt"));
         claim::NOT_THERE_BEFORE.with_borrow_mut(|paths| paths.clear());
         looks::LATER.set(Duration::ZERO);
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
 
         let mut changed: Vec<_> = second
             .changes
@@ -1443,9 +1521,9 @@ mod tests {
                 }));
             });
             let of_a = RemotePrecondition::HashEquals(hash_hex_of_bytes(b"adopted a.txt"));
-            ON_A_SHARE.set(true);
+            ON_A_SHARE.set(Some(true));
             let answer = cloud.upload("a.txt", of_a);
-            ON_A_SHARE.set(false);
+            ON_A_SHARE.set(None);
             let there = fs::read_to_string(&file).expect("file");
             if saves {
                 let error = answer.expect_err("the file changed");
@@ -1468,7 +1546,7 @@ mod tests {
         use crate::ChangesPoll;
         let cloud = cloud_with(native(), true);
         let file = cloud.root.join("a.txt");
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         cloud.provider.enumerate(&RemotePath::root()).expect("list");
         let poll = |cursor: Option<&str>, seconds: u64| {
             looks::LATER.set(Duration::from_secs(seconds));
@@ -1488,7 +1566,7 @@ mod tests {
         let download = cloud.download("a.txt");
         let second = poll(Some(&first.next_cursor), 80);
         looks::LATER.set(Duration::ZERO);
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
         download.expect("the version before is whole");
         let changed: Vec<_> = second.changes.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(changed, ["a.txt"]);
@@ -1506,7 +1584,7 @@ mod tests {
             let of_a = RemotePrecondition::HashEquals(hash_hex_of_bytes(b"adopted a.txt"));
             cloud.upload("a.txt", of_a)
         };
-        ON_A_SHARE.set(true);
+        ON_A_SHARE.set(Some(true));
         OPEN_ELSEWHERE.set(true);
         let read = (
             cloud.download("a.txt"),
@@ -1516,7 +1594,7 @@ mod tests {
         OPEN_ELSEWHERE.set(false);
         let while_open = there();
         let ends = upload();
-        ON_A_SHARE.set(false);
+        ON_A_SHARE.set(None);
         read.0.expect("a download");
         assert_eq!(read.1.expect("a hash"), hash_hex_of_bytes(b"adopted a.txt"));
         let error = waits.expect_err("the file is open");
@@ -1548,9 +1626,9 @@ mod tests {
                     fs::write(&file, "a new file").expect("a new file");
                 }));
             });
-            ON_A_SHARE.set(true);
+            ON_A_SHARE.set(Some(true));
             let (first, second) = (step(&cloud), step(&cloud));
-            ON_A_SHARE.set(false);
+            ON_A_SHARE.set(None);
             let error = first.expect_err("it is another file");
             assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{what}");
             second.unwrap_or_else(|error| panic!("{what}: {error:?}"));
@@ -1591,7 +1669,7 @@ mod tests {
                     .content_hash(&remote("empty/x"))
                     .expect_err("a claim has no content");
                 assert_eq!(error.kind, ProviderErrorKind::NotFound, "{what}");
-                ON_A_SHARE.set(on_a_share);
+                ON_A_SHARE.set(Some(on_a_share));
                 let error = step(&cloud).expect_err("the other device is there");
                 assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{what}");
                 let day_old = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
@@ -1609,7 +1687,7 @@ mod tests {
                 }
                 let answer = step(&cloud);
                 claim::BEFORE_THE_LOOK.with(|hook| hook.borrow_mut().take());
-                ON_A_SHARE.set(false);
+                ON_A_SHARE.set(None);
                 answer.unwrap_or_else(|error| panic!("{what}: {error:?}"));
                 let there = fs::read_to_string(cloud.root.join(file)).expect("file");
                 assert_eq!(there, text, "{what}");

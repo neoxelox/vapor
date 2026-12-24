@@ -3,6 +3,7 @@
 //! other device: it works in the served folder, of which the mounted side
 //! gets no word.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,6 +12,7 @@ use vapor_shared::constants;
 
 use crate::db::StateDb;
 use crate::host::Need;
+use crate::sandbox::Home;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copies, read_string, tree_contains_content,
     write_file,
@@ -25,7 +27,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S275",
             name: "share-two-devices",
-            proves: "two devices with a daemon each on one network share, over SMB and over NFS, with no vapor reconcile. Each of the two does all of this, and it reaches the other one within two rounds of looks and a minute: a new file, a save, a save that keeps the old file under another name, a file with another name, a folder with another name in which a file is saved right after, a removed file, and a removed folder. So does a write into a file by a program on the server, in a folder in which nothing else changes. So do two saves of a program on the other device that keeps the file open to write, one of them with the same size. An edit of one file on both devices at once keeps both versions on both, and nothing of it asks a question. Each device has a mount of its own",
+            proves: "two devices with a daemon each on one network share, over SMB and over NFS, with no vapor reconcile. Each of the two does all of this, and it reaches the other one within two rounds of looks and a minute: a new file, a save, a save that keeps the old file under another name, a file with another name, a folder with another name in which a file is saved right after, a removed file, and a removed folder. So does a write into a file by a program on the server, in a folder in which nothing else changes. So do two saves of a program on the other device that keeps the file open to write, one of them with the same size. An edit of one file on both devices, before either hears of the other, keeps both versions on both, and nothing of it asks a question. Each device has a mount of its own",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Share],
             expect: Expect::Pass,
             run: share_two_devices,
@@ -37,6 +39,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Share],
             expect: Expect::Pass,
             run: share_claims,
+        },
+        Scenario {
+            id: "S298",
+            name: "share-with-many-files",
+            proves: "two devices with a daemon each keep their cloud folder on one network share, over SMB and over NFS, with 100 files in it. The folder is listed again and again while the daemons check their roots three times, because a Mac then forgets a name in it on SMB. Then each device edits files. Each edit reaches the other device, no daemon takes the cloud folder for lost, and both keep their sync index",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Share],
+            expect: Expect::Pass,
+            run: share_with_many_files,
         },
     ]
 }
@@ -97,14 +107,13 @@ fn save_in_place(mut file: &fs::File, text: &[u8]) -> Result<(), Failure> {
     Ok(file.sync_all()?)
 }
 
-fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
-    // Dropped after the shares, also when a step fails.
-    let turn = Turn::take();
-    let other = ctx.new_home("second")?;
+/// Two devices with one cloud folder on each share, a mount for each of them,
+/// and a profile for each share. No daemon runs yet.
+fn two_devices(ctx: &Ctx, turn: &Turn, other: &Home) -> Result<Vec<Pair>, Failure> {
     let mut pairs = Vec::new();
     let (mut firsts, mut seconds) = (Vec::new(), Vec::new());
     for (id, protocol) in [("smb", Protocol::Smb), ("nfs", Protocol::Nfs)] {
-        let mut share = Share::create(&turn, &ctx.sandbox.root, protocol)?;
+        let mut share = Share::create(turn, &ctx.sandbox.root, protocol)?;
         let of_the_second = share.for_a_second_device()?;
         let pair = Pair {
             id: id.to_string(),
@@ -126,8 +135,16 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.cli()
         .config_set("profiles", &serde_json::Value::from(firsts).to_string())?;
-    ctx.cli_for(&other)
+    ctx.cli_for(other)
         .config_set("profiles", &serde_json::Value::from(seconds).to_string())?;
+    Ok(pairs)
+}
+
+fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Dropped after the shares, also when a step fails.
+    let turn = Turn::take();
+    let other = ctx.new_home("second")?;
+    let pairs = two_devices(ctx, &turn, &other)?;
     ctx.start_daemon()?;
     const FILES: [&str; 8] = [
         "held.txt",
@@ -264,7 +281,10 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
 
     drop(kept_open);
 
-    // Both devices save one file before either hears of the other.
+    // Both devices save one file before either hears of the other. The second
+    // one saves when the server has the first version. That leaves out two
+    // versions that reach the server within one round trip: the later one
+    // replaces the other there, because a share has no exchange of two files.
     for pair in &pairs {
         for local in [&pair.first, &pair.second] {
             two_versions_meet_at(ctx, &local.join("both.txt"));
@@ -272,6 +292,10 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     for pair in &pairs {
         write_file(&pair.first.join("both.txt"), "the edit of the first\n")?;
+        let there = pair.share.served.join("cloud/both.txt");
+        wait_for("the edit of the first device on the server", || {
+            read_string(&there).is_ok_and(|text| text == "the edit of the first\n")
+        })?;
         write_file(&pair.second.join("both.txt"), "an edit of the second\n")?;
     }
     let until = Instant::now() + HEARD;
@@ -304,6 +328,96 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.set_oracle(crate::scenario::OracleMode::Skip(
         "profiles use their own roots; compared explicitly above".to_string(),
+    ));
+    for pair in pairs {
+        ctx.keep_alive(Box::new(pair.share));
+    }
+    ctx.keep_alive(Box::new(turn));
+    Ok(())
+}
+
+/// On SMB, a `stat` of the root marker in capitals says "nothing there" after
+/// a listing of a folder with 60 files or more, until the folder changes.
+/// With 10 files it does not. So the folder is listed again and again while
+/// the daemons check their roots.
+fn share_with_many_files(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILES: usize = 100;
+    // Dropped after the shares, also when a step fails.
+    let turn = Turn::take();
+    let other = ctx.new_home("second")?;
+    let pairs = two_devices(ctx, &turn, &other)?;
+    let name = |n: usize| format!("file-{n:03}.txt");
+    ctx.start_daemon()?;
+    for pair in &pairs {
+        for n in 0..FILES {
+            write_file(&pair.first.join(name(n)), "of the start\n")?;
+        }
+    }
+    ctx.start_daemon_in(&other, ctx.paths.daemon_kind, true)?;
+    let until = Instant::now() + HEARD;
+    for pair in &pairs {
+        for n in 0..FILES {
+            pair.text_on_both(until, &name(n), "of the start\n")?;
+        }
+    }
+    let mounts = pairs.iter().flat_map(|pair| {
+        [&pair.share.mounted, &pair.of_the_second].map(|mount| (&pair.id, mount.join("cloud")))
+    });
+    let mounts: Vec<_> = mounts.collect();
+    let mut forgot = BTreeSet::new();
+    let check = Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+    let until = Instant::now() + 3 * check;
+    while Instant::now() < until {
+        for (id, cloud) in &mounts {
+            let listed = fs::read_dir(cloud)?.count();
+            ensure!(listed > FILES, "{id}: a listing has {listed} names");
+            let in_capitals = cloud.join(constants::provider::ROOT_MARKER_IN_CAPITALS);
+            if fs::symlink_metadata(in_capitals).is_err() {
+                forgot.insert(*id);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    ctx.note(format!(
+        "a stat missed the marker in capitals on: {forgot:?}"
+    ));
+    // Each device edits files of its own.
+    for pair in &pairs {
+        for (at, (device, local)) in pair.devices().into_iter().enumerate() {
+            for n in (at..FILES).step_by(10) {
+                write_file(&local.join(name(n)), format!("{device}\n"))?;
+            }
+        }
+    }
+    let until = Instant::now() + HEARD;
+    for pair in &pairs {
+        for (at, (device, _)) in pair.devices().into_iter().enumerate() {
+            for n in (at..FILES).step_by(10) {
+                pair.text_on_both(until, &name(n), &format!("{device}\n"))?;
+            }
+        }
+    }
+    for home in [&ctx.primary.clone(), &other] {
+        let log = read_string(&home.daemon_log())?;
+        for line in [
+            "Cloud root became unavailable",
+            "dropped the sync index",
+            "Re-baselining the remote changes feed after the sync root recovery",
+        ] {
+            let count = log.matches(line).count();
+            ensure!(count == 0, "{count} times in the log: {line}");
+        }
+        for pair in &pairs {
+            let rows = StateDb::at(&home.profile_state_db(&pair.id)).sync_index_count();
+            ensure!(
+                rows == Some(FILES as i64),
+                "{}: the index holds {rows:?} of {FILES} files",
+                pair.id
+            );
+        }
+    }
+    ctx.set_oracle(crate::scenario::OracleMode::Skip(
+        "profiles use their own roots; each file is compared above".to_string(),
     ));
     for pair in pairs {
         ctx.keep_alive(Box::new(pair.share));

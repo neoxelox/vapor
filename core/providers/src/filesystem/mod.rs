@@ -4131,7 +4131,7 @@ impl FilesystemUploadSession {
         let swap = vapor_platform::fs_ops::atomic_swap;
         #[cfg(test)]
         let swap = |a: &Path, b: &Path| {
-            if taken_root::ON_A_SHARE.get() {
+            if taken_root::ON_A_SHARE.get() == Some(true) {
                 return Err(io::ErrorKind::Unsupported.into());
             }
             swap(a, b)

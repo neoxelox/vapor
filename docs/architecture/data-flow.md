@@ -4776,10 +4776,29 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   answers changed, the index goes in the write that records the new
   one, the queue stays, and a scan compares each file. The first note
   drops nothing. An answer that the disk does not give changes
-  nothing, and a root that holds no marker gets no note. The type of a
-  network share or of a FUSE disk says nothing about the disk behind
-  it. A mirror does not ask the index before it removes a file, so a
-  `push-only` profile takes what the copy does not hold out of the
+  nothing, and a root that holds no marker gets no note. On a network
+  share, "nothing there" is no answer against a note that says "joins":
+  a Mac says it from its memory for a minute and more, of a name that it
+  finds before and after. The step that can cost a file is the one to
+  "joins", and it has a proof: the share finds the marker under both
+  names. So a share that joined capitals still joins them when the Mac
+  finds nothing, and a wrong first answer costs one index at most.
+  Where a look by the name finds nothing on a share, the check of the
+  root opens the name too, because the open was right when the look
+  was not. An open that fails is no answer. When the open finds
+  nothing either, the worker asks the server. "Nothing has that name"
+  from a server that has the marker is an answer: the folder is on
+  another share now, so the note says "keeps apart" and the index
+  goes. That ends the state in which the worker asks, so the question
+  does not come at each check. A FUSE disk that does not know the
+  question answers with an open. With no answer, the user could make
+  `A.txt` next to `a.txt` on that share and copy the folder back, and
+  the content of one file would go over the other one. The guard
+  before each step asks with a `stat`, and with an open where the note
+  says that a share keeps capitals apart. The type of a network share
+  or of a FUSE disk says nothing about the disk behind it. A mirror
+  does not ask the index before it removes a file, so a `push-only`
+  profile takes what the copy does not hold out of the
   cloud, as its mode says.
 - **A cloud folder on a disk has the same note**
   (`root_identity.cloud_names`). A copy of it on another kind of disk
@@ -4795,7 +4814,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   drops the index first, and the provider takes the folder at the check
   after that, so no work of the profile meets the new disk with the old
   rows. A disk that does not say how it takes names is taken as the
-  noted one, and the provider asks again when it looks at the marker.
+  noted one, and the provider asks again when it looks at the marker. A
+  root that the provider took with no note is asked only by the check of
+  the root, until the provider takes it again.
   `.VAPOR-ROOT` is the marker when it has the number of `.vapor-root`,
   or its size and its time: `sshfs` and some shares give one file a
   number for each spelling. Any other file there says that the disk
@@ -4807,8 +4828,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   On a network share, which opens the marker for each look, one open
   answers for both where the share joins capitals, because the provider
   opens the marker by its name in capitals. Where the share keeps them
-  apart, it is one open more, which finds nothing. A call that was
-  refused waits for the check of the root, with no try spent. A folder
+  apart, it is one open more, which finds nothing. When nothing has the name
+  in capitals on a share that joined them, the marker is opened by its own
+  name, and it is still the root until the check asked the server. A call
+  that was refused waits for the check of the root, with no try spent. A folder
   that a cloud program keeps on this Mac (iCloud Drive, a folder in
   `~/Library/CloudStorage`) is asked in the same way: a `stat` of the
   marker, one of its name in capitals, and `statfs` for the type. On
@@ -4907,7 +4930,7 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
 Bidirectional sync must prevent the daemon from re-uploading changes it just applied from remote (and symmetrically re-downloading changes it just uploaded). The `self_write_cache` is an in-memory ring with durable-operation backing:
 
 - **Record on every provider write.** On completion of any `upload`, `download`, `delete`, or `rename` issued by the daemon, record `(remote_path, op_id, content_hash, expiry_monotonic_ms)` into the cache.
-- **Match on every inbound provider event.** Provider changes-feed events are matched against the cache before becoming intents. Primary correlator is the provider's `op_id` tag (xattr on filesystems that support it; a side-file fallback at `{path}.vapor-meta.json` when xattr is unavailable or write-failed). Content-hash is the fallback correlator when `op_id` is absent (e.g., third-party tool wrote the same bytes). A hit suppresses intent creation and records the suppression in diagnostics. An op-id match alone is not proof: the tag survives an in-place edit (an append, a same-size rewrite), so the change's size and mtime, which every feed reports when the backend has them, must still agree with what the transfer recorded; the durable sync index applies the same rule once the cache record has expired. Content-hash equality is positive proof on its own, and a change that carries another hash than the index is a change whatever else agrees. A change whose size and mtime are the ones the index recorded is no change, with or without an op-id: an object that no Vapor wrote has none, and a `chmod` of it changes no bytes.
+- **Match on every inbound provider event.** Provider changes-feed events are matched against the cache before becoming intents. Primary correlator is the provider's `op_id` tag (xattr on filesystems that support it; a side-file fallback at `{path}.vapor-meta.json` when xattr is unavailable or write-failed). Content-hash is the fallback correlator when `op_id` is absent (e.g., third-party tool wrote the same bytes). A hit suppresses intent creation and records the suppression in diagnostics. An op-id match alone is not proof: the tag survives an in-place edit (an append, a same-size rewrite), so the change's size and mtime, which every feed reports when the backend has them, must still agree with what the transfer recorded; the durable sync index applies the same rule once the cache record has expired. The op-id of another write is no echo for the index, also when the size and the time agree: two devices that save one file at once can give both versions one size and one millisecond. An object whose op-id cannot be read is judged by its size and its time. Content-hash equality is positive proof on its own, and a change that carries another hash than the index is a change whatever else agrees. A change whose size and mtime are the ones the index recorded is no change, with or without an op-id: an object that no Vapor wrote has none, and a `chmod` of it changes no bytes.
 - **A download asks whether there is anything to download.** A change that passes the echo check can still carry the bytes of the last sync (a `touch`, a rewrite with the same content). When the object has the size the index recorded and a local file is at the path, the planner compares the object's hash with the index before it transfers anything. Equal content means nothing is downloaded and the local file is not rewritten; the index takes the object's new time, and a local file that changed since the last sync gets its upload queued, because that edit is the one change there is. The apply step makes the same check on the payload it holds, so an edit that waits for its upload never becomes a conflict copy under the old bytes.
 - **A rename of the daemon is recorded as a pair of paths.** A watcher reports a renamed folder as the folder that left and the folder that came, and some report each file in it. A record ends one debounce window (`MAX_DEBOUNCE_WINDOW_MILLIS`) after the watcher reported both paths, also when a report was the echo of a write at that path, and 5 minutes after the rename at the latest (`OWN_RENAME_MAX_MILLIS`): a watcher that folds a burst into a scan can report a rename minutes late. The daemon keeps the last 256 records, and memory pressure does not shorten them. An event for a path that is gone, at or under the old path, is about an entry that came there after the rename when the index holds that path or work is queued there, since a rename takes the rows along and waits while work is queued under the old path. That covers a new file whose upload or move has not recorded its row yet. Otherwise it is judged at the path that the rename gave it. It is the daemon's own when what is there is what the rename put there, or when nothing that synced was there. Otherwise the event goes on for the new path, which an ignore rule or a file on the way drops as it drops any event: a file that the user removed under the old path at the moment of the rename is a deletion, a folder that the user moved in gets the events of its files, and a file that the user changed syncs, or is restored in `pull-only`. An event at or under the new path is the daemon's own when it names the renamed folder, a synced folder in it, or a file that still has the size and the time of its index row. A file under the new path that differs from its row is a change of the user and syncs. So does a folder that is new to the index. A report that comes after its record ended (a report after the cap, a report of a file after the window, or a report of a rename that 256 later renames pushed out) costs one lookup and one hash for each file under the new name, and no transfer: the upload planner finds the content that the index holds.
 - **A record names its path by one spelling.** A write records its echo, and its index row, under the spelling that it was planned with. The check has no rule that folds names: a record for `docs/a.txt` says nothing about an event for `Docs/a.txt`, so a write of another device under another spelling is never taken for an echo. The order of the work keeps the two in step: a change of spelling waits for the work that runs under the old one (§Directory and symlink semantics), so no write ends under a spelling that the index left while it ran.

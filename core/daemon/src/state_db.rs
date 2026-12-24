@@ -2648,6 +2648,13 @@ impl SyncIndexEntry {
             Some(modified_at),
         )
     }
+
+    /// Whether another Vapor wrote the cloud object with the tag `op_id`: the
+    /// tag is not the one of the object that the row recorded. An object
+    /// with no tag says nothing.
+    pub fn has_the_tag_of_another_write(&self, op_id: Option<&str>) -> bool {
+        op_id.is_some_and(|tag| !tag.is_empty() && tag != self.last_op_id)
+    }
 }
 
 /// Whether a file with this size and this time is the version that the index

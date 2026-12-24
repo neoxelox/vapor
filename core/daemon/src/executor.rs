@@ -11030,7 +11030,8 @@ fn read_for_a_mirror_compare(
 /// cloud object and the file here both hold what the index row last
 /// saw: the mirror has nothing to undo, and nothing comes down. The
 /// cloud object has the size and the hash of the row when its stat has
-/// a hash, and else passes the quick check of the row. The file here
+/// a hash, and else passes the quick check of the row with no tag of
+/// another write. The file here
 /// passes the quick check, or a worker read the
 /// hash of the row in the file that still has the size and the time
 /// the worker saw. The row takes the times that changed, so the next
@@ -11043,7 +11044,8 @@ fn mirror_holds_the_cloud_file(
 ) -> Option<PlanOutcome> {
     let index = state_db.synced_row(local_path).ok().flatten()?;
     let synced_hash = known_hash(&index.content_hash)?;
-    let cloud_untouched = index.matches_remote(remote.size_bytes, remote.modified_at);
+    let cloud_untouched = index.matches_remote(remote.size_bytes, remote.modified_at)
+        && !index.has_the_tag_of_another_write(remote.op_id.as_deref());
     // A hash in the stat decides: a writer that sets the time of the
     // object can give other bytes the size and the time of the row.
     let cloud_holds_it = match remote.content_hash.as_deref() {
@@ -13499,7 +13501,8 @@ impl StagedExecutor {
 /// Whether the tick thread cannot vouch for the local root right
 /// before it moves or removes something there: the marker file is not
 /// the one that a worker read ([`crate::root_identity::local_root_is_adopted`]).
-/// It reads the size and the time of one file, and no content.
+/// It reads the size and the time of one file, and no content. On a share
+/// that keeps capitals apart it opens that file too.
 fn local_root_is_in_doubt(env: &ExecutionEnv<'_>, state_db: &DurableStateDb) -> bool {
     env.local_root
         .is_some_and(|root| !crate::root_identity::local_root_is_adopted(state_db, root))

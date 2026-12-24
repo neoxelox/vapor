@@ -5120,6 +5120,7 @@ fn disk_names(joins_capitals: bool, file_system: &str) -> vapor_providers::root_
     vapor_providers::root_marker::DiskNames {
         joins_capitals: Some(joins_capitals),
         file_system: Some(file_system.to_string()),
+        can_miss_a_name: false,
     }
 }
 
@@ -5263,6 +5264,275 @@ fn a_cloud_folder_on_a_disk_that_takes_names_in_another_way_costs_no_file() {
             files_under(&device.cloud.root),
             "{case}"
         );
+    }
+}
+
+/// The Mac answers a check of a cloud folder on a share from its memory: no
+/// file has the name of the marker in capitals. The profile keeps its cloud
+/// folder and its index, whatever the share says next.
+#[test]
+fn a_share_that_misses_a_name_for_a_while_is_no_other_disk() {
+    use crate::root_identity::{CLOUD_DISK_NAMES, DiskHooks, SERVER_SAYS};
+    let _hooks = DiskHooks;
+    SERVER_SAYS.set(Some(Ok(true)));
+    let joined = disk_names(true, "smbfs");
+    let missed = vapor_providers::root_marker::DiskNames {
+        can_miss_a_name: true,
+        ..disk_names(false, "smbfs")
+    };
+    CLOUD_DISK_NAMES.set(Some(joined.clone()));
+    let mut device = Device::synced_on(SyncMode::TwoWay, &[("a.txt", b"one")], true);
+    device.start();
+    device.converge();
+    let file = device.local("a.txt");
+    let row = |device: &Device| device.runtime().state_db().sync_index(&file).expect("read");
+    let before = row(&device).expect("a row");
+    for (step, says) in [&missed, &joined, &missed, &missed].into_iter().enumerate() {
+        CLOUD_DISK_NAMES.set(Some(says.clone()));
+        // Two checks of the cloud folder on a long timer.
+        for _ in 0..250 {
+            device.tick(5_000);
+            assert!(device.runtime().cloud_root_ready, "step {step}");
+        }
+        assert_eq!(row(&device).as_ref(), Some(&before), "step {step}");
+    }
+}
+
+/// The user copies a folder from a share that joins capitals to one of the same
+/// type that keeps them apart, makes a second file there that is one name with
+/// the first one on the share before, and copies the folder back. The copy
+/// holds one file of the two. `a.txt` and `b.txt` stand for the two names.
+/// Each content stays on both sides, and nothing goes to a trash.
+#[test]
+fn a_folder_that_was_on_a_share_that_keeps_capitals_apart_comes_back_with_no_loss() {
+    use crate::root_identity::{CLOUD_DISK_NAMES, DISK_NAMES, DiskHooks, SERVER_SAYS};
+    let _hooks = DiskHooks;
+    let joined = disk_names(true, "smbfs");
+    let apart = vapor_providers::root_marker::DiskNames {
+        can_miss_a_name: true,
+        ..disk_names(false, "smbfs")
+    };
+    for of_the_cloud in [true, false] {
+        let case = if of_the_cloud {
+            "the cloud folder"
+        } else {
+            "the sync folder"
+        };
+        let on = |names: &vapor_providers::root_marker::DiskNames, server| {
+            let hook = if of_the_cloud {
+                &CLOUD_DISK_NAMES
+            } else {
+                &DISK_NAMES
+            };
+            hook.set(Some(names.clone()));
+            SERVER_SAYS.set(Some(Ok(server)));
+        };
+        // 1. The share that joins capitals.
+        on(&joined, true);
+        let mut device = Device::synced_on(SyncMode::TwoWay, &[("Photos/a.txt", b"the one")], true);
+        // 2. The share that keeps them apart: its server finds nothing.
+        on(&apart, false);
+        device.start();
+        device.converge();
+        // 3. The second file.
+        std::fs::write(device.local("Photos/b.txt"), b"another").expect("the second file");
+        device.converge();
+        device.stop();
+        for root in [&device.watch_root, &device.cloud.root] {
+            assert_eq!(
+                files_under(root),
+                ["Photos/a.txt", "Photos/b.txt"],
+                "{case}"
+            );
+        }
+        // 4. Back on the first share, which keeps one of the two.
+        if of_the_cloud {
+            device.cloud.remove_with_no_feed_entry("Photos/a.txt");
+            std::fs::write(device.cloud.root.join("Photos/b.txt"), b"the one").expect("the copy");
+        } else {
+            std::fs::remove_file(device.local("Photos/a.txt")).expect("not in the copy");
+            std::fs::write(device.local("Photos/b.txt"), b"the one").expect("the copy");
+        }
+        on(&joined, true);
+        device.start();
+        device.converge();
+
+        let both = [b"another".to_vec(), b"the one".to_vec()]
+            .into_iter()
+            .collect();
+        for root in [&device.watch_root, &device.cloud.root] {
+            assert_eq!(contents_under(root), both, "{case}");
+        }
+        assert!(device.trash_is_empty(), "{case}");
+        let (_, _, deletes, _) = device.cloud.traffic();
+        assert_eq!(deletes, 0, "{case}: nothing leaves the cloud");
+    }
+}
+
+/// Another device writes the file at `path` in the cloud, with its own tag.
+fn theirs(device: &Device, path: &str, body: &[u8]) {
+    std::fs::write(device.cloud.root.join(path), body).expect("the file of another device");
+    tag_as_theirs(device, path);
+    device.cloud.announce_file(path);
+}
+
+fn tag_as_theirs(device: &Device, path: &str) {
+    vapor_providers::tags::OpIdTagStore::new(Arc::new(
+        vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host(),
+    ))
+    .write_op_id(&device.cloud.root.join(path), "op-theirs")
+    .expect("the tag of another device");
+}
+
+/// A scan compares a file whose cloud object has another tag than its row. So
+/// a row holds the tag of its object after each way in which a row comes, or
+/// each start would read the file again.
+#[test]
+fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
+    use SyncMode::{PullOnly, PushOnly, TwoWay};
+    type Act = fn(&mut Device);
+    fn save(device: &Device, path: &str, body: &[u8]) {
+        std::fs::write(device.local(path), body).expect("a save on this device");
+    }
+    fn rename(device: &Device, from: &str, to: &str) {
+        std::fs::rename(device.local(from), device.local(to)).expect("a rename on this device");
+    }
+    let ways: [(&str, SyncMode, Act); 24] = [
+        ("an upload", TwoWay, |d| save(d, "docs/new.txt", b"new")),
+        ("an edit that goes up", TwoWay, |d| {
+            save(d, "docs/a.txt", b"an edit")
+        }),
+        ("a download", TwoWay, |d| theirs(d, "docs/new.txt", b"new")),
+        ("an edit that comes down", TwoWay, |d| {
+            theirs(d, "docs/a.txt", b"an edit")
+        }),
+        ("a download with no tag", TwoWay, |d| {
+            d.cloud.create("docs/new.txt", b"new")
+        }),
+        ("the same bytes from another device", TwoWay, |d| {
+            theirs(d, "docs/a.txt", b"one")
+        }),
+        ("equal content on both sides", TwoWay, |d| {
+            d.stop();
+            save(d, "docs/new.txt", b"new");
+            theirs(d, "docs/new.txt", b"new");
+            d.start();
+        }),
+        ("an edit on both sides", TwoWay, |d| {
+            d.stop();
+            save(d, "docs/a.txt", b"an edit here");
+            theirs(d, "docs/a.txt", b"an edit in the cloud");
+            d.start();
+        }),
+        ("a rename here", TwoWay, |d| {
+            rename(d, "docs/a.txt", "docs/c.txt")
+        }),
+        ("a rename of a folder here", TwoWay, |d| {
+            rename(d, "docs", "papers")
+        }),
+        ("other capitals here", TwoWay, |d| {
+            rename(d, "docs/a.txt", "docs/A.txt")
+        }),
+        ("a rename in the cloud", TwoWay, |d| {
+            d.cloud.rename("docs/a.txt", "docs/c.txt")
+        }),
+        ("a rename of a folder in the cloud", TwoWay, |d| {
+            d.cloud.rename("docs", "papers")
+        }),
+        ("other capitals in the cloud", TwoWay, |d| {
+            d.cloud.rename("docs/a.txt", "docs/A.txt")
+        }),
+        ("a rename in the cloud of a file of theirs", TwoWay, |d| {
+            theirs(d, "docs/new.txt", b"new");
+            d.converge();
+            d.cloud.rename("docs/new.txt", "docs/newer.txt");
+        }),
+        ("a mirror to the cloud", PushOnly, |d| {
+            save(d, "docs/a.txt", b"an edit")
+        }),
+        (
+            "a mirror that takes an edit back in the cloud",
+            PushOnly,
+            |d| {
+                theirs(d, "docs/a.txt", b"an edit");
+            },
+        ),
+        ("the same bytes for a mirror to the cloud", PushOnly, |d| {
+            theirs(d, "docs/a.txt", b"one");
+        }),
+        (
+            "the same bytes for a mirror from the cloud",
+            PullOnly,
+            |d| {
+                theirs(d, "docs/a.txt", b"one");
+            },
+        ),
+        // On a network share the tag of one version can stand next to another.
+        ("another tag", TwoWay, |d| tag_as_theirs(d, "docs/a.txt")),
+        ("another tag for a mirror to the cloud", PushOnly, |d| {
+            tag_as_theirs(d, "docs/a.txt");
+        }),
+        ("another tag for a mirror from the cloud", PullOnly, |d| {
+            tag_as_theirs(d, "docs/a.txt");
+        }),
+        ("a mirror from the cloud", PullOnly, |d| {
+            theirs(d, "docs/new.txt", b"new")
+        }),
+        ("a mirror that takes an edit back here", PullOnly, |d| {
+            save(d, "docs/a.txt", b"an edit");
+        }),
+    ];
+    for without_ids in [false, true] {
+        for (way, mode, act) in &ways {
+            let case = format!("{way}, without ids: {without_ids}");
+            let mut device = Device::synced_on(
+                *mode,
+                &[("docs/a.txt", b"one"), ("docs/b.txt", b"two")],
+                without_ids,
+            );
+            device.start();
+            device.converge();
+            act(&mut device);
+            device.converge();
+            // The first scan is the one of a start. A mirror asks at its first
+            // start only, and this device answers at each one.
+            if *mode == TwoWay {
+                device.stop();
+                device.start();
+                device.converge();
+            } else {
+                device.scan();
+            }
+            {
+                let mut book = device.cloud.book();
+                book.stats.clear();
+                book.hash_reads.clear();
+            }
+            let before = device.cloud.traffic();
+
+            let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
+            let state_db = device.running().runtime.state_db_mut();
+            state_db
+                .enqueue_intent(&root, PendingIntentKind::ReconcileSubtree, now)
+                .expect("the second scan");
+            let mut quiet_ticks = 0;
+            while quiet_ticks < 3 {
+                device.tick(6_000);
+                let state_db = device.runtime().state_db();
+                let queue = state_db.list_queue_intents(100).expect("queue");
+                let work: Vec<_> = (queue.iter())
+                    .filter(|intent| intent.kind != PendingIntentKind::ReconcileSubtree)
+                    .map(|intent| (&intent.path, intent.kind))
+                    .collect();
+                assert!(work.is_empty(), "{case}: the scan queued {work:?}");
+                quiet_ticks = if queue.is_empty() { quiet_ticks + 1 } else { 0 };
+            }
+
+            assert_eq!(device.cloud.traffic(), before, "{case}");
+            let book = device.cloud.book();
+            let asked = (book.stats.clone(), book.hash_reads.clone());
+            assert_eq!(asked, Default::default(), "{case}: what the scan asked");
+        }
     }
 }
 

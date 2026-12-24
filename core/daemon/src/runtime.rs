@@ -493,7 +493,12 @@ fn probe_cloud_root(
         _ if error.passes() => CloudRootOutcome::Away(error.message),
         _ => CloudRootOutcome::Unreachable(error.message),
     };
-    let names_now = || crate::root_identity::names_of_the_cloud_disk(provider.as_ref(), cloud_root);
+    let noted = adopted
+        .as_ref()
+        .map(|adopted| adopted.names.clone())
+        .unwrap_or_default();
+    let names_now =
+        || crate::root_identity::names_of_the_cloud_disk(provider.as_ref(), cloud_root, &noted);
     // Adopts the folder at the path and has the provider take it. The
     // identity is read before the folder is taken, and checked after,
     // so the provider never works in a folder other than the one that
@@ -1462,8 +1467,11 @@ pub struct DaemonRuntime {
     /// for. Every read and write of the marker's content runs there.
     local_root_call: Option<(
         LocalRootJob,
-        crate::provider_jobs::ProviderCall<crate::root_identity::LocalRootLook>,
+        crate::provider_jobs::ProviderCall<(crate::root_identity::LocalRootLook, DiskNames)>,
     )>,
+    /// How the disk of the local root takes names, as the last look of that
+    /// worker found it, until the tick settled it.
+    local_names_found: DiskNames,
     /// A worker carried out this answer about the local root, and the
     /// write that records it has not landed yet. No check starts until
     /// it lands: it would read the folder of the answer as one that the
@@ -4349,6 +4357,7 @@ impl DaemonRuntime {
             local_root_elsewhere: None,
             neighbour_mirror,
             local_root_call: None,
+            local_names_found: DiskNames::default(),
             local_answer_taken: None,
             disk_look_call: None,
             local_look_asked_for: None,
@@ -7541,18 +7550,26 @@ impl DaemonRuntime {
         let configured = self.configured_local_root.clone();
         let device_id = self.device_id.clone();
         let now = self.clock.now_system();
+        // With no note to read, the worker asks no server.
+        let noted = crate::root_identity::noted_names(
+            &self.state_db,
+            crate::root_identity::RootSide::Local,
+        )
+        .unwrap_or_default();
         let call = crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "look-at-local-root",
             move || {
-                crate::root_identity::look_at_the_configured_local_root(
+                let look = crate::root_identity::look_at_the_configured_local_root(
                     configured.as_deref(),
                     &root,
                     task,
                     root_id.as_deref(),
                     &device_id,
                     now,
-                )
+                );
+                let names = crate::root_identity::names_of_the_local_root(&root, &noted);
+                (look, names)
             },
         );
         self.local_root_call = Some((job, call));
@@ -7566,19 +7583,21 @@ impl DaemonRuntime {
         let (_, call) = self.local_root_call.as_mut()?;
         let result = call.take()?;
         let (job, _) = self.local_root_call.take()?;
-        Some((
-            job,
-            result.unwrap_or_else(|panic| crate::root_identity::LocalRootLook::Present(Err(panic))),
-        ))
+        let (look, names) = result.unwrap_or_else(|panic| {
+            let look = crate::root_identity::LocalRootLook::Present(Err(panic));
+            (look, DiskNames::default())
+        });
+        self.local_names_found = names;
+        Some((job, look))
     }
 
     /// Records the place of the local root, once for each runtime. When
     /// the user moved the folder there, the sync index and the queue
     /// still name the path before, and they go before anything reads
-    /// them: the scan of the start with them. Each look asks how the disk
-    /// takes names, because a disk can change while the daemon runs, and
-    /// the index goes when that changed. The numbers of the files go when
-    /// another disk gave them. Returns whether a scan is owed.
+    /// them: the scan of the start with them. The worker of each look asks
+    /// how the disk takes names, because a disk can change while the daemon
+    /// runs, and the index goes when that changed. The numbers of the files
+    /// go when another disk gave them. Returns whether a scan is owed.
     fn settle_the_local_place(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
         let Some(local_root) = self.sync_scope.local_root.clone() else {
             return Ok(false);
@@ -7586,8 +7605,12 @@ impl DaemonRuntime {
         let moved = !self.local_place_settled
             && crate::root_identity::settle_local_path(&mut self.state_db, &local_root, now)?;
         self.local_place_settled = true;
-        let is_on_another_disk =
-            crate::root_identity::settle_local_names(&mut self.state_db, &local_root, now)?;
+        let is_on_another_disk = crate::root_identity::settle_local_names(
+            &mut self.state_db,
+            &local_root,
+            std::mem::take(&mut self.local_names_found),
+            now,
+        )?;
         let has_other_numbers =
             crate::root_identity::settle_file_numbers(&mut self.state_db, &local_root, now)?;
         Ok(moved || is_on_another_disk || has_other_numbers)
@@ -18751,6 +18774,7 @@ mod tests {
         let names = |joins_capitals| DiskNames {
             joins_capitals: Some(joins_capitals),
             file_system: Some("apfs".to_string()),
+            can_miss_a_name: false,
         };
         let silent = DiskNames::default();
         let temp = TempDir::new().expect("temp dir");
@@ -28268,6 +28292,43 @@ mod tests {
                 .all(|intent| intent.last_error.is_none()),
             "no work failed on the way"
         );
+    }
+
+    /// Another device replaced the version of this one in the moment of its
+    /// upload. The two have one size, and the server gave them one time.
+    #[test]
+    fn a_scan_finds_the_version_that_another_device_saved_at_the_same_moment() {
+        for mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            let fixture = OfflineFixture::new();
+            let local = fixture.watch_root.join("both.txt");
+            let cloud = fixture.cloud_root.join("both.txt");
+            std::fs::write(&local, b"an edit of this device").expect("a file");
+            drop(fixture.run(&[]));
+            let ours = std::fs::metadata(&cloud).expect("it went up").modified();
+            std::fs::write(&cloud, b"an edit of another one").expect("their version");
+            std::fs::File::options()
+                .write(true)
+                .open(&cloud)
+                .and_then(|file| file.set_modified(ours?))
+                .expect("the same time");
+            OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()))
+                .write_op_id(&cloud, "op-theirs")
+                .expect("their tag");
+
+            let runtime = fixture.run_in_mode(mode);
+
+            assert_eq!(
+                std::fs::read(&local).expect("it came down"),
+                b"an edit of another one",
+                "{mode:?}"
+            );
+            // The next scan has no question about the file.
+            let row = runtime.state_db().sync_index(&local).expect("index");
+            assert_eq!(row.expect("a row").last_op_id, "op-theirs", "{mode:?}");
+        }
     }
 
     #[test]

@@ -300,37 +300,63 @@ pub fn settle_local_path(
     })
 }
 
-/// How the disk of the local root at `root` takes names.
-fn names_of_the_local_disk(root: &Path) -> DiskNames {
+/// How the disk of the local root at `root` takes names, as `ask` says it.
+fn names_of_the_local_disk(root: &Path, ask: fn(&Path) -> DiskNames) -> DiskNames {
     #[cfg(test)]
     if let Some(names) = DISK_NAMES.with(|names| names.borrow().clone()) {
         return names;
     }
-    DiskNames::of(root)
+    ask(root)
 }
 
-/// How the disk of the cloud root takes names, for a cloud folder on a disk.
-/// It asks that disk, so a worker calls it.
+/// How the disk of the local root at `root` takes names, for a profile whose
+/// note says `noted`. It can ask a server, so a worker calls it.
+pub(crate) fn names_of_the_local_root(root: &Path, noted: &DiskNames) -> DiskNames {
+    asked_again(names_of_the_local_disk(root, DiskNames::of), noted, root)
+}
+
+/// `found` for the root at `root`, with the word of the server where a share
+/// joined capitals and seems to keep them apart now.
+fn asked_again(found: DiskNames, noted: &DiskNames, root: &Path) -> DiskNames {
+    found.with_the_word_of_the_server(noted, || {
+        #[cfg(test)]
+        if let Some(answer) = SERVER_SAYS.get() {
+            return answer.map_err(std::io::Error::from);
+        }
+        root_marker::the_server_joins_capitals(root)
+    })
+}
+
+/// How the disk of the cloud root takes names, for a cloud folder on a disk
+/// whose note says `noted`. It asks that disk, so a worker calls it.
 pub(crate) fn names_of_the_cloud_disk(
     provider: &dyn vapor_providers::Provider,
     cloud_root: &str,
+    noted: &DiskNames,
 ) -> DiskNames {
     #[cfg(test)]
     if let Some(names) = CLOUD_DISK_NAMES.with(|names| names.borrow().clone()) {
-        return names;
+        return asked_again(names, noted, Path::new(cloud_root));
     }
     match provider.root_on_this_device(cloud_root) {
-        Ok(Some(root)) => DiskNames::of(&root),
+        Ok(Some(root)) => asked_again(DiskNames::of(&root), noted, &root),
         _ => DiskNames::default(),
     }
 }
 
 /// Whether nothing says that the disk of `root` takes names in another way
-/// than the one that the profile noted.
+/// than the one that the profile noted. The engine asks it before each job.
+/// So it opens a file only where the note says that a share keeps capitals
+/// apart: there a look that misses a name can hide the step that costs a file.
 fn takes_names_as_noted(state_db: &DurableStateDb, root: &Path) -> bool {
     match state_db.state(constants::state::LOCAL_ROOT_NAMES_KEY) {
         Ok(Some(noted)) => {
-            !DiskNames::read(&noted.value).differs_from(&names_of_the_local_disk(root))
+            let noted = DiskNames::read(&noted.value);
+            let ask = match noted.joins_capitals {
+                Some(false) => DiskNames::of,
+                _ => DiskNames::at_a_look,
+            };
+            !noted.differs_from(&names_of_the_local_disk(root, ask))
         }
         Ok(None) => true,
         Err(_) => false,
@@ -343,13 +369,13 @@ fn takes_names_as_noted(state_db: &DurableStateDb, root: &Path) -> bool {
 /// holds one of the two, and the row of the other one would read as a
 /// removal. With no row, nothing is deleted on either side. Returns whether
 /// the index went. The first note drops nothing, and a disk that says nothing
-/// changes nothing.
+/// changes nothing. `found` is what the worker that looked at the root read.
 pub fn settle_local_names(
     state_db: &mut DurableStateDb,
     root: &Path,
+    found: DiskNames,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
-    let found = names_of_the_local_disk(root);
     settle_names(
         state_db,
         RootSide::Local,
@@ -370,6 +396,15 @@ pub fn settle_cloud_names(
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
     settle_names(state_db, RootSide::Cloud, cloud_root, found, now)
+}
+
+/// What the profile noted of the disk of the root on `side`.
+pub(crate) fn noted_names(
+    state_db: &DurableStateDb,
+    side: RootSide,
+) -> Result<DiskNames, StateDbError> {
+    let noted = state_db.state(side.names_key())?;
+    Ok(noted.map_or_else(DiskNames::default, |entry| DiskNames::read(&entry.value)))
 }
 
 fn settle_names(
@@ -646,15 +681,12 @@ pub fn adopted_cloud_root(
         },
         None => CloudCreation::None,
     };
-    let names = state_db.state(constants::state::CLOUD_ROOT_NAMES_KEY)?;
     Ok(Some(AdoptedCloudRoot {
         identity,
         elsewhere,
         adopted_at,
         creation,
-        names: names
-            .map(|entry| DiskNames::read(&entry.value))
-            .unwrap_or_default(),
+        names: noted_names(state_db, RootSide::Cloud)?,
     }))
 }
 
@@ -1363,10 +1395,15 @@ thread_local! {
     /// The same for the disk of each cloud root.
     pub(crate) static CLOUD_DISK_NAMES: std::cell::RefCell<Option<DiskNames>> =
         const { std::cell::RefCell::new(None) };
+    /// What the server of a share answers on this thread: whether it joins
+    /// capitals.
+    pub(crate) static SERVER_SAYS: std::cell::Cell<Option<Result<bool, std::io::ErrorKind>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Clears [`ADOPT_FAILS`], [`NO_FOLDER_TIME`], [`VOLUME_MARK`],
-/// [`DISK_NAMES`], [`CLOUD_DISK_NAMES`], and [`AFTER_MARKER_READ`] on this thread when it is
+/// [`DISK_NAMES`], [`CLOUD_DISK_NAMES`], [`SERVER_SAYS`], and
+/// [`AFTER_MARKER_READ`] on this thread when it is
 /// dropped, also when a test fails before they run out.
 #[cfg(test)]
 pub(crate) struct DiskHooks;
@@ -1379,6 +1416,7 @@ impl Drop for DiskHooks {
         VOLUME_MARK.with(|mark| mark.borrow_mut().take());
         DISK_NAMES.take();
         CLOUD_DISK_NAMES.take();
+        SERVER_SAYS.take();
         AFTER_MARKER_READ.with(|hook| hook.borrow_mut().take());
     }
 }
@@ -2350,7 +2388,8 @@ pub fn reattach_local(
         }
         // The folder of the answer can be on another disk.
         state_db.delete_state(constants::state::LOCAL_ROOT_NAMES_KEY)?;
-        settle_local_names(state_db, root, now)?;
+        let names = names_of_the_local_disk(root, DiskNames::of);
+        settle_local_names(state_db, root, names, now)?;
         Ok(moved)
     })
 }
@@ -4580,12 +4619,12 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("Vapor");
         std::fs::create_dir_all(&root).expect("root");
-        assert_eq!(names_of_the_local_disk(&root), DiskNames::default());
+        assert_eq!(DiskNames::of(&root), DiskNames::default());
 
         let mut state_db = db(&temp);
         check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt");
         std::fs::write(root.join("Notes.txt"), b"notes").expect("file");
-        let names = names_of_the_local_disk(&root);
+        let names = DiskNames::of(&root);
         assert_eq!(names.joins_capitals, Some(root.join("NOTES.TXT").exists()));
         assert_eq!(
             names.file_system.is_some(),
@@ -4602,7 +4641,7 @@ mod tests {
         let mut state_db = db(&temp);
         let names = |joins_capitals| DiskNames {
             joins_capitals: Some(joins_capitals),
-            file_system: None,
+            ..DiskNames::default()
         };
         let file = temp.path().join("a.txt");
         for (root, identity, found, noted) in [
@@ -4637,6 +4676,59 @@ mod tests {
             let kept = state_db.sync_index(&file).expect("read").is_some();
             assert_eq!(kept, root != "/one", "{root}");
         }
+    }
+
+    /// A share says "nothing there" from the memory of the Mac, of a name that
+    /// it finds before and after. One index goes at most: when the first word
+    /// was the wrong one. A share of another type is another disk all the same.
+    #[test]
+    fn a_share_that_joined_capitals_one_time_joins_them() {
+        let share = |joins_capitals, file_system: &str| DiskNames {
+            joins_capitals: Some(joins_capitals),
+            file_system: Some(file_system.to_string()),
+            can_miss_a_name: !joins_capitals,
+        };
+        let (joined, missed) = (share(true, "smbfs"), share(false, "smbfs"));
+        let another = share(false, "nfs");
+        for (first, drops_at_the_step) in [(&joined, None), (&missed, Some(2))] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            let file = temp.path().join("a.txt");
+            let steps = [first, &missed, &joined, &missed, &joined, &another];
+            for (step, found) in steps.into_iter().enumerate() {
+                state_db
+                    .set_sync_index(&file, "hash", 3, None, None, "op", at(1))
+                    .expect("index row");
+                let dropped = settle_cloud_names(&mut state_db, "/one", found.clone(), at(2));
+                let case = format!("first {first:?}, step {step}");
+                let drops = drops_at_the_step == Some(step) || step == 5;
+                assert_eq!(dropped.expect("settle"), drops, "{case}");
+                assert_eq!(
+                    state_db.sync_index(&file).expect("read").is_none(),
+                    drops,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Without an answer, the copy of a folder on a disk that keeps capitals
+    /// apart would count as the disk before for good.
+    #[test]
+    fn a_disk_that_knows_no_question_to_a_server_answers_with_an_open() {
+        let temp = TempDir::new().expect("temp");
+        root_marker::adopt(temp.path(), "dev", at(0)).expect("marker");
+        let asked = || root_marker::the_server_joins_capitals(temp.path());
+        let joins = asked().expect("an answer");
+        assert_eq!(
+            DiskNames::of(temp.path()).joins_capitals,
+            Some(joins),
+            "the disk of the test"
+        );
+        vapor_platform::fs_ops::a_share::knows_no_question();
+        assert_eq!(asked().expect("the answer of an open"), joins);
+        std::fs::remove_file(root_marker::marker_path(temp.path())).expect("remove");
+        asked().expect_err("no marker");
     }
 
     /// The numbers go when another disk or another folder gives them. An older
@@ -4709,6 +4801,7 @@ mod tests {
         let of = |joins_capitals, file_system: &str| DiskNames {
             joins_capitals,
             file_system: Some(file_system.to_string()).filter(|name| !name.is_empty()),
+            can_miss_a_name: false,
         };
         let (apart, joined) = (of(Some(false), "apfs"), of(Some(true), "apfs"));
         let card = of(Some(true), "exfat");
@@ -4756,9 +4849,9 @@ mod tests {
                 state_db
                     .set_sync_index(&file, "hash", 3, None, None, "op", at(1))
                     .expect("index row");
-                DISK_NAMES.set(Some(answer.clone()));
                 assert_eq!(
-                    settle_local_names(&mut state_db, &root, at(2)).expect("settle"),
+                    settle_local_names(&mut state_db, &root, answer.clone(), at(2))
+                        .expect("settle"),
                     drops,
                     "{case}"
                 );
