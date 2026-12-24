@@ -962,14 +962,24 @@ impl DriveRun {
     /// Takes the object `id` out of the trash, as a person does in the
     /// Drive page: the same object, back in its folder.
     pub fn untrash(&self, id: &str) -> Result<(), Failure> {
+        self.set_trashed(id, false)
+    }
+
+    /// Moves the object `id` to the trash, as a person does in the Drive
+    /// page.
+    pub fn trash(&self, id: &str) -> Result<(), Failure> {
+        self.set_trashed(id, true)
+    }
+
+    fn set_trashed(&self, id: &str, trashed: bool) -> Result<(), Failure> {
         let (status, _) = self.send_to_drive_patiently(
             "PATCH",
             &format!("/files/{}?fields=id", oauth::url_encode(id)),
-            Some(serde_json::json!({ "trashed": false })),
+            Some(serde_json::json!({ "trashed": trashed })),
         )?;
         crate::ensure!(
             (200..300).contains(&status),
-            "Google Drive answered {status} to a request to take an object out of the trash"
+            "Google Drive answered {status} to a request that sets trashed to {trashed}"
         );
         Ok(())
     }

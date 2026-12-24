@@ -1562,6 +1562,7 @@ pub struct DaemonRuntime {
     /// this device while the index holds files under it, by the id of
     /// its intent.
     downloads_waiting_for_a_folder: std::collections::HashMap<i64, SystemTime>,
+    kept_folders: crate::cloud_only_files::KeptFolders,
     /// The folders that moved in the cloud whose walk starts with the
     /// holder pass. In memory only: after a restart, the walk of such a
     /// folder goes without it, and the scan at start compares the folder
@@ -2198,6 +2199,7 @@ impl DaemonRuntime {
                 spelling_waits: &self.spelling_waits,
                 folder_waits: &mut self.folder_waits,
                 downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
+                kept_folders: &mut self.kept_folders,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
@@ -2322,7 +2324,7 @@ impl DaemonRuntime {
                         self.mirror_delete_count += mirror_deletes as u64;
                         let mismatches = walker.take_type_mismatches();
                         let links_in_the_way = walker.take_links_in_the_way();
-                        let mismatches_gone = walker.take_type_mismatches_gone();
+                        let questions_gone = walker.take_questions_gone();
                         let unsyncable = walker.take_unsyncable_names();
                         let name_verdicts = walker.take_name_verdicts();
                         self.stale_temp_folders
@@ -2440,10 +2442,10 @@ impl DaemonRuntime {
                         for (path, cloud_is_folder) in links_in_the_way {
                             self.ask_about_a_link(&path, cloud_is_folder, false, now)?;
                         }
-                        for id in mismatches_gone {
+                        for id in questions_gone {
                             self.withdraw_decision(id, now)?;
                             logging::info(
-                                "Closed a type-mismatch question: the name is no longer a file against a folder",
+                                "Closed a question: its name is no longer a file against a folder, or its folder left the cloud",
                                 &[("decision_id", id.to_string())],
                             );
                         }
@@ -2658,6 +2660,7 @@ impl DaemonRuntime {
                 spelling_waits: &self.spelling_waits,
                 folder_waits: &mut self.folder_waits,
                 downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
+                kept_folders: &mut self.kept_folders,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
@@ -2774,6 +2777,7 @@ impl DaemonRuntime {
         self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
         self.walk_names_taken(executor_report.names_taken, now)?;
         self.tell_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now);
+        self.decision_changes += executor_report.questions_withdrawn as u64;
         for met in &executor_report.files_against_folders {
             self.open_type_mismatch_decision(&met.name, &met.shown, met.kept_by_a_deletion, now)?;
         }
@@ -4058,6 +4062,7 @@ impl DaemonRuntime {
             spelling_waits: Default::default(),
             folder_waits: Default::default(),
             downloads_waiting_for_a_folder: Default::default(),
+            kept_folders: Default::default(),
             walks_with_holder_pass: std::collections::BTreeSet::new(),
             walk_once_more: None,
             whole_scope_rescan_wanted: false,
@@ -9050,10 +9055,13 @@ impl DaemonRuntime {
                     );
                     self.announce_decisions(&[asked.decision_id], now);
                 }
-                Asking::Open => logging::info(
-                    "A folder with an open question about files that do not sync was removed again; it is back, and the question stays",
-                    &fields,
-                ),
+                Asking::Open { rewritten } => {
+                    self.decision_changes += u64::from(rewritten);
+                    logging::info(
+                        "The cloud kept a folder again whose question about files that do not sync is open; the question stays",
+                        &fields,
+                    );
+                }
             }
         }
     }
@@ -9070,6 +9078,7 @@ impl DaemonRuntime {
             local_path,
             remote_path,
             objects,
+            crate::cloud_only_files::Here::at(self.sync_scope.local_root.as_deref(), local_path),
             now,
         )?;
         logging::warning(
@@ -9093,7 +9102,9 @@ impl DaemonRuntime {
     /// any deletion does: it goes when it holds nothing, and what came
     /// into it since is kept. A file that took the name of the folder
     /// here stays, and the same deletion frees the name in the cloud
-    /// for it. `Ok(None)` while a worker runs.
+    /// for it. When it took the name of a folder above, the deletion of that
+    /// folder does. Where the cloud folder stays, what has its name here gets
+    /// a walk, which asks about it. `Ok(None)` while a worker runs.
     ///
     /// While a root is held, an answer about a path waits in
     /// [`Self::apply_resolved_decisions`]. This one goes to the cloud,
@@ -9177,36 +9188,44 @@ impl DaemonRuntime {
         };
         let removed = match done {
             None => return Ok(None),
-            Some(MovedOut::FolderStays(summary)) => return Ok(Some(summary)),
+            Some(MovedOut::FolderStays(summary)) => {
+                self.walk_what_has_the_name_of(&path, now)?;
+                return Ok(Some(summary));
+            }
             Some(MovedOut::All(removed)) => removed,
         };
         // The folder goes here at its path: a link on the way would
         // take the removal out of the sync root.
-        if let Some(root) = self.sync_scope.local_root.as_deref() {
-            crate::executor::verify_within_local_root(root, &path)?;
+        let in_the_way = self.what_has_the_name_of(&path)?;
+        if let Some((name, _)) = in_the_way
+            .as_ref()
+            .filter(|(_, metadata)| !metadata.is_file())
+        {
+            let its_name = if *name == path {
+                "its name"
+            } else {
+                "the name of a folder above it"
+            };
+            self.walk_what_has_the_name_of(&path, now)?;
+            return Ok(Some(format!(
+                "{}; the folder stays: a link or a special file has {its_name} on this device",
+                crate::cloud_only_files::removed_from_the_cloud(removed)
+            )));
         }
-        let (present, a_file_here) = match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
-            Ok(metadata) if metadata.is_dir() => {
-                // No worker reads the files here, so a `._` file keeps
-                // the folder.
-                if !crate::executor::holds_nothing_of_the_user(&path, None) {
-                    return Ok(Some(format!(
-                        "{}; the folder stays: it holds something on this device",
-                        crate::cloud_only_files::removed_from_the_cloud(removed)
-                    )));
-                }
-                (true, false)
-            }
-            Ok(metadata) if metadata.is_file() => (false, true),
-            Ok(_) => {
-                return Ok(Some(format!(
-                    "{}; the folder stays: a link or a special file has its name on this device",
-                    crate::cloud_only_files::removed_from_the_cloud(removed)
-                )));
-            }
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-        };
+        let a_file_here = in_the_way.is_some();
+        let present = !a_file_here
+            && match std::fs::symlink_metadata(&path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            };
+        // No worker reads the files here, so a `._` file keeps the folder.
+        if present && !crate::executor::holds_nothing_of_the_user(&path, None) {
+            return Ok(Some(format!(
+                "{}; the folder stays: it holds something on this device",
+                crate::cloud_only_files::removed_from_the_cloud(removed)
+            )));
+        }
         // An empty folder holds nothing to lose. One with files that an OS
         // writes into a folder goes to the trash with them.
         if present && vapor_platform::fs_ops::remove_empty_folder(&path).is_err() {
@@ -9230,12 +9249,20 @@ impl DaemonRuntime {
             self.local_echoes
                 .record_delete(crate::executor::path_key(&path), now);
         }
-        self.state_db
-            .enqueue_intents_coalesced(
-                &[(path.clone(), PendingIntentKind::Delete, now)],
-                crate::safeguards::IntentSource::Fresh,
-            )
-            .map_err(|error| error.to_string())?;
+        // The removal of a folder above ended when the cloud kept this one. It
+        // goes on now, behind the deletion of this one, and it frees the name
+        // in the cloud for a file here.
+        let above = self
+            .sync_scope
+            .local_root
+            .as_deref()
+            .and_then(|root| crate::executor::what_is_no_folder_above(root, &path));
+        self.remove_from_the_cloud_again(
+            std::iter::once(path).chain(above).collect(),
+            crate::safeguards::IntentSource::Fresh,
+            now,
+        )
+        .map_err(|error| error.to_string())?;
         let file_here = if a_file_here {
             ", and the file on this device takes its place"
         } else {
@@ -9247,35 +9274,97 @@ impl DaemonRuntime {
         )))
     }
 
+    /// Queues the removal from the cloud of `folders`, which the user removed
+    /// here before, in this order: the cloud kept one of them, or a folder in
+    /// it, for files that no listing shows. What the user keeps in them with an
+    /// answer stays, and nothing asks about it again. A folder that another
+    /// device made in them since stays too.
+    fn remove_from_the_cloud_again(
+        &mut self,
+        folders: Vec<PathBuf>,
+        source: crate::safeguards::IntentSource,
+        now: SystemTime,
+    ) -> Result<(), crate::state_db::StateDbError> {
+        for folder in &folders {
+            for kept in crate::cloud_only_files::kept_by_an_answer(&self.state_db, folder)? {
+                self.kept_folders.keep(&kept, now);
+            }
+            let in_the_queue = self.state_db.deletions_queued_at(folder)?;
+            self.kept_folders
+                .remove_again(folder, &folders, &in_the_queue, now);
+        }
+        let removals: Vec<_> = folders
+            .into_iter()
+            .map(|folder| (folder, PendingIntentKind::Delete, now))
+            .collect();
+        self.state_db.enqueue_intents_coalesced(&removals, source)?;
+        Ok(())
+    }
+
+    /// The file, the link, or the special file here that has the name of the
+    /// folder `path`, or of a folder above it.
+    fn what_has_the_name_of(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(PathBuf, std::fs::Metadata)>, String> {
+        let Some(root) = self.sync_scope.local_root.as_deref() else {
+            return Ok(None);
+        };
+        vapor_shared::paths::first_that_is_no_folder(root, path).map_err(|error| {
+            format!(
+                "cannot verify that {} stays in the sync root: {error}",
+                path.display()
+            )
+        })
+    }
+
+    /// The cloud folder of `path` stays after an answer. What has its name
+    /// here, or the name of a folder above it, gets a walk of its path at once,
+    /// which asks which side stays. The walk compares the path by its name in
+    /// the folder that holds it: no folder is here to read. Returns what that
+    /// is, if there is something.
+    fn walk_what_has_the_name_of(
+        &mut self,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<Option<std::fs::Metadata>, String> {
+        let Some((name, metadata)) = self.what_has_the_name_of(path)? else {
+            return Ok(None);
+        };
+        if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
+            self.walks_with_holder_pass.insert(name.clone());
+        }
+        self.state_db
+            .enqueue_intents_coalesced(
+                &[(name, PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Some(metadata))
+    }
+
     /// Applies a `keep` answer about files that do not sync. The folder
-    /// and the files stay in the cloud. A file that took the name of
-    /// the folder here gets a walk of its path at once, which asks
-    /// whether the file or the folder stays. The walk compares the path
-    /// by its name in the folder that holds it: no folder is here to
-    /// read.
+    /// and the files stay in the cloud.
     fn keep_cloud_only_files(
         &mut self,
         decision: &crate::state_db::DecisionRecord,
         now: SystemTime,
     ) -> Result<String, String> {
         let kept = "kept: the folder stays in the cloud with all that it holds";
-        let Some(path) = decision.path.as_deref().filter(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        }) else {
+        let Some(path) = decision.path.as_deref() else {
             return Ok(kept.to_string());
         };
-        if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
-            self.walks_with_holder_pass.insert(path.to_path_buf());
-        }
-        self.state_db
-            .enqueue_intents_coalesced(
-                &[(path.to_path_buf(), PendingIntentKind::ReconcileSubtree, now)],
-                crate::safeguards::IntentSource::Fresh,
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(format!(
-            "{kept}; Vapor asks whether the file on this device or the folder stays"
-        ))
+        Ok(match self.walk_what_has_the_name_of(path, now)? {
+            None => kept.to_string(),
+            Some(metadata) => {
+                let here = if metadata.is_file() {
+                    "file"
+                } else {
+                    "link or special file"
+                };
+                format!("{kept}; Vapor asks whether the {here} on this device or the folder stays")
+            }
+        })
     }
 
     /// Takes the answer of the worker that removes the files of a
@@ -9786,7 +9875,7 @@ impl DaemonRuntime {
             }
         }
         let asking = Asking::about_a_clash(path, local_is_dir, shown);
-        self.ask_about_a_type_mismatch(path, open, &asking, at_once, now)
+        self.ask_about_a_type_mismatch(path, open, &asking, !shown.is_empty(), at_once, now)
     }
 
     /// Asks about the link, or the special file, here at `path`, which
@@ -9809,18 +9898,20 @@ impl DaemonRuntime {
         {
             return Ok(());
         }
-        self.ask_about_a_type_mismatch(path, open, &asking, at_once, now)
+        self.ask_about_a_type_mismatch(path, open, &asking, false, at_once, now)
     }
 
     /// Opens a `type-mismatch` question at `path`, in the place of
     /// `open` when there is one. An answer that is still to act
-    /// decides, and nothing replaces it. `at_once`: see
+    /// decides, and nothing replaces it. `shows_a_file`: the question names
+    /// a cloud file that this device did not compare. `at_once`: see
     /// [`Self::open_type_mismatch_decision`].
     fn ask_about_a_type_mismatch(
         &mut self,
         path: &Path,
         open: Option<crate::state_db::QuestionAtPath>,
         asking: &crate::type_mismatch::Asking,
+        shows_a_file: bool,
         at_once: bool,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
@@ -9848,28 +9939,68 @@ impl DaemonRuntime {
             self.announce_decisions(&[id], now);
             return Ok(());
         }
-        // One question at a time: the answer about the files that do
-        // not sync decides whether the cloud folder stays at all.
-        if crate::cloud_only_files::is_in_question(&self.state_db, path)? {
-            return Ok(());
-        }
         let grace = Duration::from_secs(constants::engine::DECISION_APPLY_GRACE_SECONDS);
+        let mut landing_since = now
+            .checked_sub(grace)
+            .filter(|since| *since > SystemTime::UNIX_EPOCH)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        // One question at a time: the answer about the files that do not sync
+        // decides whether the cloud folder stays at all. With a folder here,
+        // what the cloud has at the name is a file, and it decides nothing.
+        let here = std::fs::symlink_metadata(path).ok();
+        let mut goes_first = false;
+        if !here.as_ref().is_some_and(std::fs::Metadata::is_dir) {
+            use crate::cloud_only_files::{Standing, standing};
+            match standing(&self.state_db, path)? {
+                Standing::Answered => return Ok(()),
+                // The cloud folder stays for that file, whatever the user says
+                // about the files that do not sync. So the question about the
+                // file here takes the place of the others. A removal that
+                // comes to those files asks about them again.
+                Standing::Asked(_) if shows_a_file => goes_first = true,
+                Standing::Asked(folders) => {
+                    // Somebody can have removed those files in the cloud, and
+                    // only a removal of their folder finds that out. The
+                    // removals that this queues ask at once when they end,
+                    // so they queue nothing here.
+                    if !at_once && here.is_some_and(|here| here.is_file()) {
+                        self.remove_from_the_cloud_again(
+                            folders
+                                .into_iter()
+                                .filter(|folder| folder != path)
+                                .chain(std::iter::once(path.to_path_buf()))
+                                .collect(),
+                            crate::safeguards::IntentSource::ReconcileBacklog,
+                            now,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                // An answer about the name that came before this one landed.
+                Standing::Over { last_answer } => {
+                    landing_since = last_answer.map_or(landing_since, |at| at.max(landing_since));
+                }
+            }
+        }
         if !at_once
-            && self.state_db.decision_applied_since(
-                DECISION_KIND,
-                path,
-                now.checked_sub(grace)
-                    .filter(|since| *since > SystemTime::UNIX_EPOCH)
-                    .unwrap_or(SystemTime::UNIX_EPOCH),
-            )?
+            && !goes_first
+            && self
+                .state_db
+                .decision_applied_since(DECISION_KIND, path, landing_since)?
         {
             // An answer is still landing (a delete in flight); asking
             // again would be noise.
             return Ok(());
         }
-        let id = self
-            .state_db
-            .in_one_write(|db| asking.open(db, path, now))?;
+        let (id, withdrawn) = self.state_db.in_one_write(|db| {
+            let withdrawn = if goes_first {
+                crate::cloud_only_files::withdraw_questions(db, path, now)?
+            } else {
+                0
+            };
+            Ok((asking.open(db, path, now)?, withdrawn))
+        })?;
+        self.decision_changes += withdrawn as u64;
         logging::warning(
             "Reconcile found a file/directory type mismatch; asking which side wins",
             &[
@@ -26741,6 +26872,7 @@ mod tests {
             plans,
             &vapor_providers::RemotePath::new("plans").expect("path"),
             &[],
+            crate::cloud_only_files::Here::TheFolder,
             now,
         )
         .expect("ask");
@@ -34906,6 +35038,7 @@ mod tests {
                         &fixture.watch_root.join(folder),
                         &vapor_providers::RemotePath::new(folder).expect("path"),
                         std::slice::from_ref(&object),
+                        crate::cloud_only_files::Here::TheFolder,
                         timestamp_ms(0),
                     )
                     .expect("ask")
@@ -35881,6 +36014,7 @@ mod tests {
     #[test]
     fn a_remove_answer_removes_no_folder_that_a_link_takes_out_of_the_local_root() {
         let (mut fixture, outside, path) = a_link_out_of_the_local_root("plans");
+        std::fs::create_dir_all(fixture.cloud_root.join("away/plans")).expect("cloud folder");
         let now = timestamp_ms(fixture.now_ms);
         let state_db = fixture.runtime.state_db_mut();
         let id = crate::cloud_only_files::create(
@@ -35888,6 +36022,7 @@ mod tests {
             &path,
             &vapor_providers::RemotePath::new("away/plans").expect("path"),
             &[],
+            crate::cloud_only_files::Here::UnderSomethingElse,
             now,
         )
         .expect("ask");
@@ -35909,7 +36044,25 @@ mod tests {
             .decision(id)
             .expect("read")
             .expect("the question");
-        assert!(decision.applied_at.is_none(), "the answer waits");
+        assert!(decision.applied_at.is_some(), "the answer is over");
+        let link = path.parent().expect("the link").to_path_buf();
+        let queued = |path: &Path| {
+            let state_db = fixture.runtime.state_db();
+            state_db.queued_kinds_at(path).expect("queue")
+        };
+        assert_eq!(queued(&path), [], "no removal follows a link");
+        assert_eq!(queued(&link), [PendingIntentKind::ReconcileSubtree]);
+
+        // The walk of the link asks what becomes of it.
+        fixture.converge(24);
+        let open = fixture.runtime.state_db().decisions(false).expect("open");
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].path.as_deref(), Some(link.as_path()));
+        assert!(
+            crate::type_mismatch::is_about_a_link(&link, &open[0].question),
+            "{}",
+            open[0].question
+        );
     }
 
     #[test]

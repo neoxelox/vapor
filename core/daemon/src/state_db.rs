@@ -887,6 +887,25 @@ impl DurableStateDb {
             ])?)
     }
 
+    /// When each deletion of `path` that is in the queue, or in work, was
+    /// queued, the oldest first.
+    pub fn deletions_queued_at(&self, path: &Path) -> Result<Vec<SystemTime>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT enqueued_at_ms FROM queue_intents
+             WHERE path_text = ?1 AND kind = ?2 AND state IN (?3, ?4) ORDER BY enqueued_at_ms",
+        )?;
+        let rows = statement.query_map(
+            params![
+                path_to_text(path)?,
+                intent_kind_label(PendingIntentKind::Delete),
+                STATE_PENDING,
+                STATE_LEASED
+            ],
+            |row| row.get::<_, i64>(0),
+        )?;
+        rows.map(|at| millis_to_system_time(at?)).collect()
+    }
+
     /// The paths of the newest queued deletions that have no sync
     /// index row of their own: the deletions of folders, newest first.
     /// At most `QUEUED_DELETIONS_READ` deletions are read, and at most
@@ -5331,6 +5350,20 @@ impl DurableStateDb {
             )
             .optional()?
             .is_some())
+    }
+
+    /// The decisions of `kind` at `path` and at each path under it, the
+    /// closed ones too.
+    pub fn decisions_at_or_under(
+        &self,
+        kind: &str,
+        path: &Path,
+    ) -> Result<Vec<DecisionRecord>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        self.decisions_where(
+            "d.kind = ? AND (d.path_text = ? OR (d.path_text >= ? AND d.path_text < ?))",
+            params![kind, path_to_text(path)?, lower, upper],
+        )
     }
 
     fn decisions_where(

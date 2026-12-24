@@ -145,6 +145,9 @@ pub struct StagedExecutorReport {
     /// they hold files that no listing shows. Each one is on this
     /// device again, empty; the runtime asks what becomes of the files.
     pub kept_cloud_folders: Vec<crate::cloud_only_files::Asked>,
+    /// Questions about such folders that ended with the folder: the cloud
+    /// does not hold it any more.
+    pub questions_withdrawn: usize,
     /// The provider's message when the cloud had no room for an upload
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
@@ -431,6 +434,8 @@ pub struct ExecutionEnv<'a> {
     /// this device while the index holds files under it, by the id of
     /// its intent. The wait counts from here.
     pub downloads_waiting_for_a_folder: &'a mut std::collections::HashMap<i64, SystemTime>,
+    /// The folders that the cloud kept for files that no listing shows.
+    pub kept_folders: &'a mut crate::cloud_only_files::KeptFolders,
     /// How long a deletion that the cloud made waits before it is
     /// looked at again, because the cloud may still be removing (the
     /// changes feed reported a removal a moment ago, or an answer of
@@ -995,6 +1000,9 @@ enum PlanOutcome {
     /// Nothing is removed and nothing comes down: the intent completes,
     /// and the user is asked about the two one time.
     LinkInTheWay(crate::type_mismatch::LinkMet),
+    /// The folder that Vapor would remove from the cloud again is gone, and
+    /// another device made one of its name. That one stays.
+    AnotherFolder(TransferPlan),
     /// The cloud has neither the object nor a folder above it that the
     /// index knows. The object can be under another name of the folder,
     /// so nothing is taken for removed until the feed names the folder.
@@ -2331,6 +2339,7 @@ impl StagedExecutor {
                     &plan.local_path,
                     plan.probed_at,
                 );
+                the_cloud_folder_is_gone(state_db, env, &plan.local_path, now, report)?;
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -2349,6 +2358,7 @@ impl StagedExecutor {
             PlanOutcome::Unsyncable(_)
             | PlanOutcome::FileAgainstFolder(_)
             | PlanOutcome::LinkInTheWay(_)
+            | PlanOutcome::AnotherFolder(_)
                 if local_root_is_in_doubt(env, state_db) =>
             {
                 self.hold_for_local_root(state_db, &intent, now, report)?;
@@ -2356,6 +2366,20 @@ impl StagedExecutor {
             }
             PlanOutcome::Unsyncable(name) => {
                 report.unsyncable_names.push(name);
+                self.complete(state_db, &intent, report)?;
+                Ok(None)
+            }
+            PlanOutcome::AnotherFolder(plan) => {
+                the_cloud_folder_is_gone(state_db, env, &plan.local_path, now, report)?;
+                if let Some(name) = file_with_the_name_of_a_folder(env, &plan.local_path) {
+                    report
+                        .files_against_folders
+                        .push(crate::type_mismatch::Met {
+                            name,
+                            shown: Vec::new(),
+                            kept_by_a_deletion: true,
+                        });
+                }
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -3416,6 +3440,12 @@ impl StagedExecutor {
                                 self.hold_for_local_root(state_db, &intent, now, report)?;
                                 return Ok(None);
                             }
+                            env.kept_folders.keep(&plan.local_path, now);
+                            let id = plan
+                                .delete_only
+                                .as_ref()
+                                .and_then(|seen| seen.id.as_deref());
+                            the_user_removed_the_folder_with(state_db, &plan.local_path, id, now);
                             if let Err(error) =
                                 make_kept_folder_again(env.local_root, &plan.local_path)
                             {
@@ -3443,6 +3473,7 @@ impl StagedExecutor {
                                 &plan.local_path,
                                 &plan.remote_path,
                                 &objects,
+                                crate::cloud_only_files::Here::at(env.local_root, &plan.local_path),
                                 now,
                             )?;
                             report.kept_cloud_folders.push(asked);
@@ -3459,6 +3490,15 @@ impl StagedExecutor {
                                 &plan.local_path,
                                 plan.probed_at,
                             );
+                            if plan.is_folder {
+                                the_cloud_folder_is_gone(
+                                    state_db,
+                                    env,
+                                    &plan.local_path,
+                                    now,
+                                    report,
+                                )?;
+                            }
                             reconcile_local_directory_left_behind(state_db, &plan.local_path, now);
                             let cause = cloud_delete_cause(&intent, env.sync_mode);
                             crate::logging::info(
@@ -3514,6 +3554,7 @@ impl StagedExecutor {
                                 &plan.local_path,
                                 plan.probed_at,
                             );
+                            the_cloud_folder_is_gone(state_db, env, &plan.local_path, now, report)?;
                             reconcile_local_directory_left_behind(state_db, &plan.local_path, now);
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
@@ -8031,7 +8072,7 @@ fn cloud_delete_cause(
 /// whatever the remote holds.
 fn continue_plan_delete(
     state_db: &mut DurableStateDb,
-    env: &ExecutionEnv<'_>,
+    env: &mut ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
     mut plan: TransferPlan,
     index: Option<crate::state_db::SyncIndexEntry>,
@@ -8320,7 +8361,7 @@ fn probe_found_a_folder(probe: &ProbeResult) -> bool {
 /// ones the rules preserved.
 fn continue_plan_directory_delete(
     state_db: &mut DurableStateDb,
-    env: &ExecutionEnv<'_>,
+    env: &mut ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
     plan: TransferPlan,
     probe: &ProbeResult,
@@ -8387,9 +8428,26 @@ fn continue_plan_directory_delete(
             reason: "what is hidden changed while the folder was listed",
         };
     }
+    // What the user answered decides about the whole folder.
+    let again = (!intent.approved)
+        .then(|| {
+            env.kept_folders
+                .removed_again(&plan.local_path, intent.enqueued_at)
+        })
+        .flatten();
     if subtree.is_empty() && !holds_hidden {
         if local_folder_present {
             return PlanOutcome::Noop("the folder is on this device again; nothing to delete");
+        }
+        let id = plan
+            .delete_only
+            .as_ref()
+            .and_then(|seen| seen.id.as_deref());
+        if again
+            .as_ref()
+            .is_some_and(|again| !again.is_of(state_db, &plan.local_path, id))
+        {
+            return PlanOutcome::AnotherFolder(plan);
         }
         // Nothing underneath: the provider removes the empty directory.
         return PlanOutcome::RemoteDelete(plan);
@@ -8420,7 +8478,7 @@ fn continue_plan_directory_delete(
     // by the same rule: a file that it keeps can come down only after
     // the answer, so an expansion would only ask for it again. A
     // mirror asks nothing.
-    if let Some(name) = name {
+    if let Some(name) = &name {
         match files_the_index_cannot_vouch_for(
             state_db,
             &plan.local_path,
@@ -8430,7 +8488,7 @@ fn continue_plan_directory_delete(
             Ok(unvouched) if unvouched.is_empty() => {}
             Ok(shown) => {
                 return PlanOutcome::FileAgainstFolder(crate::type_mismatch::Met {
-                    name,
+                    name: name.clone(),
                     shown,
                     kept_by_a_deletion: true,
                 });
@@ -8467,6 +8525,7 @@ fn continue_plan_directory_delete(
         waiting_downloads.into_iter().collect();
     let mut holds_one_that_stays = std::collections::HashSet::new();
     let mut folders_here = std::collections::HashMap::new();
+    let mut held_a_synced_file = std::collections::HashSet::new();
     for entry in entries {
         let Some(local) = path_here_under(&plan.local_path, &plan.remote_path, &entry.path) else {
             continue;
@@ -8508,6 +8567,19 @@ fn continue_plan_directory_delete(
                     };
                 }
             };
+        // The cloud kept this one for files that no listing shows, or another
+        // device made it since the user removed the folder.
+        let came_later = again.as_ref().is_some_and(|again| {
+            is_folder
+                && !held_a_synced_file.contains(&local)
+                && !again.is_of(state_db, &local, entry.id.as_deref())
+        });
+        let stays = stays
+            || (is_folder
+                && (came_later
+                    || env
+                        .kept_folders
+                        .is_kept_since(&local, intent.enqueued_at, now)));
         if stays {
             holds_one_that_stays.extend(
                 local
@@ -8524,6 +8596,13 @@ fn continue_plan_directory_delete(
         {
             kept += 1;
             continue;
+        }
+        if let Some(again) = &again {
+            if is_folder {
+                env.kept_folders.goes_on(&local, again.clone(), now);
+            } else if matches!(state_db.sync_index(&local), Ok(Some(_))) {
+                held_a_synced_file.extend(local.ancestors().skip(1).map(Path::to_path_buf));
+            }
         }
         batch.push((local, PendingIntentKind::Delete, now));
     }
@@ -8543,6 +8622,29 @@ fn continue_plan_directory_delete(
                 message: format!("cannot clear the index under a kept folder: {error}"),
             };
         }
+        if again.is_none() {
+            let id = plan
+                .delete_only
+                .as_ref()
+                .and_then(|seen| seen.id.as_deref());
+            the_user_removed_the_folder_with(state_db, &plan.local_path, id, now);
+        }
+        if state_db
+            .deletions_queued_at(&plan.local_path)
+            .is_ok_and(|queued| queued.len() <= 1)
+        {
+            env.kept_folders.is_over(&plan.local_path);
+        }
+        // The index vouches for each file, and what is left are folders that
+        // this removal cannot take out of the cloud. The file here cannot
+        // take the name before the user says which side stays.
+        if let Some(name) = name {
+            return PlanOutcome::FileAgainstFolder(crate::type_mismatch::Met {
+                name,
+                shown: Vec::new(),
+                kept_by_a_deletion: true,
+            });
+        }
         crate::logging::info(
             "Keeping a remote directory: what is left in it is hidden, exists locally, or comes down",
             &[
@@ -8555,6 +8657,10 @@ fn continue_plan_directory_delete(
         );
     }
     if !local_folder_present {
+        if let Some(again) = &again {
+            env.kept_folders
+                .goes_on(&plan.local_path, again.clone(), now);
+        }
         batch.push((plan.local_path.clone(), PendingIntentKind::Delete, now));
     }
     // The children of a deletion the user answered a decision with
@@ -9038,7 +9144,8 @@ fn upload_met_a_folder(
 /// both sides made the name. Asking for the walk now, in place of a
 /// retry that fails for good, is what makes the answer come in seconds
 /// and not at the next daily scan. While the user is asked about the
-/// name, the answer decides, and a save on either side walks nothing.
+/// name, or about files that do not sync in the cloud folder of the name of
+/// a file here, the answer decides, and a save on either side walks nothing.
 fn compare_folder_of_a_type_clash(
     state_db: &mut DurableStateDb,
     local_path: &Path,
@@ -9057,6 +9164,23 @@ fn compare_folder_of_a_type_clash(
                 failure: RetryFailureKind::Transient,
                 message: format!("cannot read the open questions: {error}"),
             };
+        }
+    }
+    if fs::symlink_metadata(local_path).is_ok_and(|metadata| metadata.is_file()) {
+        use crate::cloud_only_files::{Standing, standing};
+        match standing(state_db, local_path) {
+            Ok(Standing::Over { .. }) => {}
+            Ok(Standing::Answered | Standing::Asked(_)) => {
+                return PlanOutcome::Noop(
+                    "the user is asked about files that do not sync in the cloud folder of this name; the answer or the next scan decides",
+                );
+            }
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the open questions: {error}"),
+                };
+            }
         }
     }
     let folder = local_path.parent().unwrap_or(local_path).to_path_buf();
@@ -9122,6 +9246,16 @@ fn on_the_way(local_root: &Path, path: &Path) -> OnTheWay {
         .map_or(OnTheWay::TheFolder, |top| OnTheWay::NoFolder {
             top: top.to_path_buf(),
         })
+}
+
+/// The highest name above `path` that is no folder on this device: a file
+/// that took the name, or nothing at all. `None` while the folder that holds
+/// `path` is here.
+pub(crate) fn what_is_no_folder_above(local_root: &Path, path: &Path) -> Option<PathBuf> {
+    match on_the_way(local_root, path) {
+        OnTheWay::AFile(name) | OnTheWay::NoFolder { top: name } => Some(name),
+        OnTheWay::TheFolder => None,
+    }
 }
 
 /// What a download does about the folder of its file.
@@ -12041,6 +12175,57 @@ fn reconcile_local_directory_left_behind(
     }
 }
 
+/// The removal by the user met the cloud folder `local_path` with the id
+/// `id`, and that folder stays. The index can hold the id of one that was
+/// there before, where another device made the folder again. A later removal
+/// compares the two, so the index takes the id that the user removed.
+fn the_user_removed_the_folder_with(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    id: Option<&str>,
+    now: SystemTime,
+) {
+    let noted = state_db
+        .synced_folder_id(local_path)
+        .and_then(|known| match (known, id) {
+            (Some(known), Some(id)) if known != id => {
+                state_db.record_synced_folder(local_path, id, now)
+            }
+            _ => Ok(()),
+        });
+    if let Err(error) = noted {
+        crate::logging::warning(
+            "Could not record the id of a cloud folder that stays",
+            &[("error", error.to_string())],
+        );
+    }
+}
+
+/// A deletion at `local_path` ended, and the cloud holds nothing there: a
+/// question about files that do not sync in a folder there has nothing left
+/// to ask about.
+fn the_cloud_folder_is_gone(
+    state_db: &mut DurableStateDb,
+    env: &mut ExecutionEnv<'_>,
+    local_path: &Path,
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<(), StateDbError> {
+    env.kept_folders.left(local_path);
+    let withdrawn = crate::cloud_only_files::withdraw_questions(state_db, local_path, now)?;
+    if withdrawn > 0 {
+        report.questions_withdrawn += withdrawn;
+        crate::logging::info(
+            "Withdrew a question about files that do not sync: their folder left the cloud",
+            &[
+                ("path", local_path.display().to_string()),
+                ("questions", withdrawn.to_string()),
+            ],
+        );
+    }
+    Ok(())
+}
+
 fn forget_deleted_path(state_db: &mut DurableStateDb, local_path: &Path) {
     forget_deleted_entry(state_db, local_path, true);
 }
@@ -14357,6 +14542,7 @@ mod tests {
         /// The downloads that wait for their folder, as the runtime
         /// holds them.
         downloads_waiting_for_a_folder: std::collections::HashMap<i64, SystemTime>,
+        kept_folders: crate::cloud_only_files::KeptFolders,
         /// What the runtime would say about removals in the cloud.
         cloud_removals_settle_in: Option<Duration>,
         /// What the changes feed and the scans said of the sizes of
@@ -14449,6 +14635,7 @@ mod tests {
                 spelling_waits: Default::default(),
                 folder_waits: Default::default(),
                 downloads_waiting_for_a_folder: Default::default(),
+                kept_folders: Default::default(),
                 cloud_removals_settle_in: None,
                 cloud_sizes: crate::remote_sync::CloudSizes::default(),
                 feed_reads: crate::remote_sync::FeedReads::default(),
@@ -14560,6 +14747,7 @@ mod tests {
                 spelling_waits: &self.spelling_waits,
                 folder_waits: &mut self.folder_waits,
                 downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
+                kept_folders: &mut self.kept_folders,
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
                 cloud_removals_taken: &std::collections::HashMap::new(),
                 cloud_sizes: &self.cloud_sizes,
@@ -14665,6 +14853,7 @@ mod tests {
                     spelling_waits: &self.spelling_waits,
                     folder_waits: &mut self.folder_waits,
                     downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
+                    kept_folders: &mut self.kept_folders,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
                     cloud_removals_taken: &std::collections::HashMap::new(),
                     cloud_sizes: &self.cloud_sizes,
@@ -25202,6 +25391,7 @@ mod tests {
             spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
             folder_waits: &mut crate::folder_waits::FolderWaits::default(),
             downloads_waiting_for_a_folder: &mut std::collections::HashMap::new(),
+            kept_folders: &mut Default::default(),
             cloud_removals_settle_in: None,
             cloud_removals_taken: &std::collections::HashMap::new(),
             cloud_sizes: &crate::remote_sync::CloudSizes::default(),
@@ -30854,6 +31044,7 @@ mod tests {
                 spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
                 folder_waits: &mut crate::folder_waits::FolderWaits::default(),
                 downloads_waiting_for_a_folder: &mut std::collections::HashMap::new(),
+                kept_folders: &mut Default::default(),
                 cloud_removals_settle_in: None,
                 cloud_removals_taken: &std::collections::HashMap::new(),
                 cloud_sizes: &crate::remote_sync::CloudSizes::default(),
@@ -33962,6 +34153,60 @@ mod tests {
         assert_eq!(listed, 5, "two folders in each look, and one of them again");
         assert!(fixture.cloud_root.join("project/build/x.o").is_file());
         assert!(!fixture.cloud_root.join("project/a.txt").exists());
+    }
+
+    /// The user removed the folder. A folder in it holds only a file that no
+    /// listing shows, so the cloud keeps it and the user is asked. It cannot
+    /// come back here: the user made a file with the name of the folder above,
+    /// or the volume refuses to make a folder. The removal comes to its end
+    /// all the same. A restart in the middle costs one more look at each.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_ends_when_a_kept_folder_cannot_come_back() {
+        use std::os::unix::fs::PermissionsExt;
+        for a_file_has_the_name in [true, false] {
+            let (mut fixture, _) =
+                a_removed_project(vapor_shared::SyncMode::TwoWay, &[], &[], None);
+            let inner = fixture.cloud_root.join("project/inner");
+            std::fs::create_dir_all(&inner).expect("cloud folder");
+            std::fs::write(inner.join("odd\\name"), b"cloud only")
+                .expect("a file that does not sync");
+            let project = fixture.local_root.join("project");
+            let root = fixture.local_root.clone();
+            let mode = |mode| {
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))
+                    .expect("mode of the root");
+            };
+            if a_file_has_the_name {
+                std::fs::write(&project, b"a file now").expect("file");
+            } else {
+                mode(0o555);
+            }
+
+            let what = format!("a file has the name: {a_file_has_the_name}");
+            let before = intents_to_the_end_of_the_queue(&mut fixture, 10, 2);
+            assert_eq!(before, None, "{what}: the folder, and the one in it");
+            fixture.kept_folders = Default::default();
+            let after = intents_to_the_end_of_the_queue(&mut fixture, 10, 200);
+            mode(0o755);
+            assert_eq!(
+                after,
+                Some(3),
+                "{what}: the folder, the one in it, the folder"
+            );
+            let asked: Vec<_> = fixture
+                .state_db
+                .decisions(false)
+                .expect("decisions")
+                .into_iter()
+                .filter(|decision| decision.kind == crate::cloud_only_files::DECISION_KIND)
+                .filter_map(|decision| decision.path)
+                .collect();
+            assert_eq!(asked, [project.join("inner")], "{what}");
+            assert!(inner.join("odd\\name").is_file(), "{what}");
+            assert_eq!(project.is_file(), a_file_has_the_name, "{what}");
+            assert!(!project.is_dir(), "{what}: nothing was made here");
+        }
     }
 
     /// The removal of a folder listed its files, and each one has its own

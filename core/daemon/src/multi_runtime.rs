@@ -13904,6 +13904,7 @@ mod tests {
                 &local,
                 &vapor_providers::RemotePath::new("kept").expect("path"),
                 &objects,
+                crate::cloud_only_files::Here::TheFolder,
                 now,
             )
             .expect("ask");
