@@ -1160,6 +1160,12 @@ pub trait Provider: Send + Sync {
         Vec::new()
     }
 
+    /// The device is under load, or it is not any more. A backend that
+    /// looks for changes itself looks less often then. The engine calls it
+    /// before a poll. The default is for a backend that is told of its
+    /// changes.
+    fn set_under_load(&self, _under_load: bool) {}
+
     /// How long the backend keeps a file that [`Self::delete`] removes,
     /// where the backend has no trash of its own and keeps one for
     /// Vapor. `None` turns that trash off: a deletion then removes the

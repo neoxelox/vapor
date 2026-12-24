@@ -1,7 +1,9 @@
 //! Steps in a folder that is held open.
 
+use std::collections::BTreeSet;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 /// A folder that is held open, to act on what is under it. A path that is
 /// looked at and then used can name another folder at the second call: a
@@ -16,6 +18,12 @@ use std::path::{Component, Path};
 /// folder for one step and no longer. On Windows the folder is reached by
 /// its path, and the time between two calls stays open there.
 pub struct OpenFolder(imp::Folder);
+
+/// The folders that a row of looks in one open folder asked the server for.
+/// Each is asked one time, so a row is short: what another device does after
+/// the question may not show.
+#[derive(Debug, Default)]
+pub struct Asked(BTreeSet<PathBuf>);
 
 impl OpenFolder {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -33,22 +41,101 @@ impl OpenFolder {
         self.0.make_file(below(name)?)
     }
 
-    /// Opens the file `name` to read it, with what it is at this moment.
+    /// Opens what has the name `name` to read it, a file or a folder, and
+    /// says what it is, or that nothing is there. A link is not followed: it
+    /// is an error.
     ///
     /// On a network share the system answers a look from its memory for a
-    /// while: on NFS a file that did not change for a year read as
-    /// unchanged for 58.7 seconds after another device had changed it, by
-    /// `stat`, by an open, and by a read. A look that decides what is
-    /// replaced has to ask the server. A flush of an open file or folder
-    /// asks it, also with nothing written, and changes nothing there. The
-    /// folder comes first: another file can have the name by now, and the
-    /// old one can still be there under another name. That was right 24 of
-    /// 24 times on NFS, and 12 of 24 times without the folder. On SMB each
-    /// open asks the server.
+    /// while, also that a name is not there: a `stat` was up to 58.7 seconds
+    /// old on NFS and up to 30 seconds on SMB. This asks the server. When a
+    /// file was there and the system remembered none, it found the file 48 of
+    /// 48 times on each. On SMB it can still show a file that is gone, or
+    /// that another one replaced: 15 of 48 times for a file that is gone. So
+    /// it says for sure that a name is free, and [`Self::look_at_file`] says
+    /// which file has it.
     ///
-    /// A link is not followed: it is an error.
+    /// Each folder on the way is asked for too, unless it is one of `asked`:
+    /// the system can remember a folder that has another name by now.
+    pub fn look_at(
+        &self,
+        name: &Path,
+        asked: &mut Asked,
+    ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+        let is_shared = self.ask_the_way_to(below(name)?, asked)?;
+        self.0.look_at(name, is_shared, false)
+    }
+
+    /// Opens the file that has the name `name` at this moment. A look that
+    /// decides what is replaced needs this one.
+    ///
+    /// macOS keeps the handle of a file on SMB for a while after its close,
+    /// and an open to read gets it back, also when a program on the server
+    /// renamed that file and put another one at the name: it showed the old
+    /// file up to 59 of 60 times. An open with a shared lock cannot use that
+    /// handle. It was right 60 of 60 times in each case, also for a file that
+    /// this account may only read, and it changed nothing on the server. For
+    /// the time that the file is open, other devices cannot write into it, so
+    /// the caller holds it for the look and no longer. The error is
+    /// [`io::ErrorKind::WouldBlock`] when another device has it open to
+    /// write.
+    ///
+    /// NFS needs no lock: the open of [`Self::look_at`] was right 60 of 60
+    /// times in each case.
     pub fn look_at_file(&self, name: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
-        self.0.look_at_file(below(name)?)
+        let is_shared = self.ask_the_way_to(below(name)?, &mut Asked::default())?;
+        self.0.look_at(name, is_shared, true)
+    }
+
+    /// The size and the modification time that the folder of the file `name`
+    /// lists for it. It opens no file, so it says which version the server
+    /// has while another device keeps the file open to write: right 30 of 30
+    /// times on SMB, for an edit and for another file at the name. It reads
+    /// the whole folder. The error is [`io::ErrorKind::NotFound`] when the
+    /// folder lists no file with the name.
+    pub fn listed(&self, name: &Path) -> io::Result<(u64, SystemTime)> {
+        self.0.listed(below(name)?)
+    }
+
+    /// Asks for each folder on the way to `name`, the top one first, and says
+    /// whether they are on a share.
+    fn ask_the_way_to(&self, name: &Path, asked: &mut Asked) -> io::Result<bool> {
+        let mut on_the_way: Vec<&Path> = name.ancestors().skip(1).collect();
+        on_the_way.reverse();
+        for folder in on_the_way {
+            if asked.0.contains(folder) {
+                continue;
+            }
+            match self.forget_what_is_in(folder) {
+                Ok(true) => {
+                    asked.0.insert(folder.to_path_buf());
+                }
+                Ok(false) => return Ok(false),
+                // This user may not list it. The open of the name asks.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether another device can change the folder with no word to this
+    /// one, and then the memory of the system for the names in it is out of
+    /// date from here on. An empty name is the open folder itself.
+    pub fn forget_what_is_in(&self, name: &Path) -> io::Result<bool> {
+        self.0.forget_what_is_in(folder_name(name)?)
+    }
+
+    /// What the folder `name` is at this moment, or the open folder itself
+    /// for an empty name, as the server has it.
+    pub fn look_at_folder(&self, name: &Path) -> io::Result<std::fs::Metadata> {
+        let name = folder_name(name)?;
+        self.0.forget_what_is_in(name)?;
+        self.0.look_at_folder(name)
+    }
+
+    /// [`super::is_on_a_shared_volume`] for the folder.
+    pub fn is_on_a_shared_volume(&self) -> bool {
+        self.0.is_on_a_shared_volume()
     }
 
     /// Whether anything has the name `name`, a link included.
@@ -111,6 +198,14 @@ impl OpenFolder {
 /// The steps in an open folder run on workers.
 const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// `name`, or the open folder itself for an empty one.
+fn folder_name(name: &Path) -> io::Result<&Path> {
+    if name.as_os_str().is_empty() {
+        return Ok(Path::new("."));
+    }
+    below(name)
+}
+
 /// `name`, when it is a path below a folder. An absolute path would leave
 /// the open folder, and so can one with a `..` in it.
 fn below(name: &Path) -> io::Result<&Path> {
@@ -124,11 +219,106 @@ fn below(name: &Path) -> io::Result<&Path> {
     ))
 }
 
+/// A listing that carries the size and the time of each entry.
+#[cfg(target_os = "macos")]
+mod listing {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, SystemTime};
+
+    /// The part of `buffer` that begins at `at`, as an array.
+    fn part<const N: usize>(buffer: &[u8], at: usize) -> io::Result<[u8; N]> {
+        buffer
+            .get(at..)
+            .and_then(|rest| rest.first_chunk::<N>())
+            .copied()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a listing that is cut"))
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn version_in(folder: &File, name: &OsStr) -> io::Result<(u64, SystemTime)> {
+        const COMMON: libc::attrgroup_t =
+            libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME | libc::ATTR_CMN_MODTIME;
+        let mut asked = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: COMMON,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: libc::ATTR_FILE_DATALENGTH,
+            forkattr: 0,
+        };
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            // SAFETY: `folder` is an open folder, `asked` is a whole
+            // attribute list, and the call writes at most `buffer.len()`
+            // bytes into `buffer`. All three live for the duration of the
+            // call.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    folder.as_raw_fd(),
+                    std::ptr::from_mut(&mut asked).cast(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    0,
+                )
+            };
+            if count < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if count == 0 {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            // Each entry is its length, the attributes that it has, and then
+            // these: where the name is, the time, and for a file the size.
+            let mut entry = 0;
+            for _ in 0..count {
+                const RETURNED: usize = 4;
+                const NAME: usize = RETURNED + size_of::<libc::attribute_set_t>();
+                const TIME: usize = NAME + size_of::<libc::attrreference_t>();
+                const SIZE: usize = TIME + size_of::<libc::timespec>();
+                let length = u32::from_ne_bytes(part(&buffer, entry)?) as usize;
+                let has = |group: usize| -> io::Result<u32> {
+                    part(&buffer, entry + RETURNED + 4 * group).map(u32::from_ne_bytes)
+                };
+                let name_at = i32::from_ne_bytes(part(&buffer, entry + NAME)?);
+                // With the NUL byte.
+                let name_length = u32::from_ne_bytes(part(&buffer, entry + NAME + 4)?) as usize;
+                let there = (entry + NAME)
+                    .checked_add_signed(name_at as isize)
+                    .and_then(|from| buffer.get(from..from + name_length.saturating_sub(1)));
+                if there == Some(name.as_bytes())
+                    && has(0)? & COMMON == COMMON
+                    && has(3)? & libc::ATTR_FILE_DATALENGTH != 0
+                {
+                    let seconds = i64::from_ne_bytes(part(&buffer, entry + TIME)?);
+                    let nanos = i64::from_ne_bytes(part(&buffer, entry + TIME + 8)?);
+                    let size = i64::from_ne_bytes(part(&buffer, entry + SIZE)?);
+                    let since = Duration::from_secs(seconds.unsigned_abs());
+                    let at = if seconds < 0 {
+                        SystemTime::UNIX_EPOCH - since
+                    } else {
+                        SystemTime::UNIX_EPOCH + since
+                    };
+                    let nanos = Duration::from_nanos(nanos.unsigned_abs());
+                    return Ok((size.unsigned_abs(), at + nanos));
+                }
+                entry += length.max(1);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 mod imp {
+    use std::hash::{BuildHasher, Hasher, RandomState};
     use std::io;
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::Path;
+    use std::time::SystemTime;
 
     use super::super::one_volume::{c_name, mkdir_at, open_dir, stat_at, unlink_at};
     use super::super::{at, rename_to_a_free_name_at};
@@ -157,28 +347,103 @@ mod imp {
             )
         }
 
-        pub(super) fn look_at_file(
+        /// The question for a name that nothing has makes the client ask for
+        /// the folder again, and with it for each name in it. The flush asks
+        /// for the time of the folder.
+        pub(super) fn forget_what_is_in(&self, name: &Path) -> io::Result<bool> {
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+            let folder = at::open(self.base(), name, flags)?;
+            if !super::super::is_on_a_shared_volume(&folder) {
+                return Ok(false);
+            }
+            let nothing = format!(
+                "{}none-{:016x}",
+                vapor_shared::constants::provider::TEMP_FILE_PREFIX,
+                RandomState::new().build_hasher().finish()
+            );
+            match stat_at(&folder, &c_name(nothing.as_ref())?) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => at::flush(&folder)?,
+            }
+            Ok(true)
+        }
+
+        pub(super) fn look_at(
             &self,
             name: &Path,
+            is_shared: bool,
+            which_file: bool,
         ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
-            let open = || {
-                let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-                at::open(self.base(), name, flags)
+            #[cfg(target_os = "macos")]
+            let lock = if is_shared && which_file && self.is_on_smb(name)? {
+                libc::O_SHLOCK
+            } else {
+                0
             };
-            let mut file = open()?;
-            if super::super::is_on_a_shared_volume(&file) {
-                let folder = match name.parent() {
-                    Some(folder) if !folder.as_os_str().is_empty() => folder,
-                    _ => Path::new("."),
-                };
-                let folder = at::open(self.base(), folder, libc::O_RDONLY | libc::O_DIRECTORY)?;
-                at::flush(&folder)?;
-                folder.metadata()?;
-                file = open()?;
+            #[cfg(not(target_os = "macos"))]
+            let lock = {
+                let _ = which_file;
+                0
+            };
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            let mut has_no_lock = false;
+            let file = match at::open(self.base(), name, flags | lock) {
+                Err(error)
+                    if lock != 0
+                        && [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EISDIR]
+                            .map(Some)
+                            .contains(&error.raw_os_error()) =>
+                {
+                    has_no_lock = true;
+                    at::open(self.base(), name, flags)?
+                }
+                file => file?,
+            };
+            if is_shared {
                 at::flush(&file)?;
             }
             let metadata = file.metadata()?;
+            // A folder takes no lock. A server that knows none gives no
+            // proof, so the listing has to show the same version.
+            if has_no_lock
+                && metadata.is_file()
+                && (metadata.len(), metadata.modified()?) != self.listed(name)?
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             Ok((file, metadata))
+        }
+
+        pub(super) fn is_on_a_shared_volume(&self) -> bool {
+            self.0.try_clone().map_or(true, |folder| {
+                super::super::is_on_a_shared_volume(&folder.into())
+            })
+        }
+
+        /// Whether the folder that holds `name` is on SMB.
+        #[cfg(target_os = "macos")]
+        fn is_on_smb(&self, name: &Path) -> io::Result<bool> {
+            let folder = super::folder_name(name.parent().unwrap_or(Path::new("")))?;
+            at::open(self.base(), folder, libc::O_RDONLY | libc::O_DIRECTORY)
+                .map(|folder| super::super::is_on_smb(&folder))
+        }
+
+        pub(super) fn look_at_folder(&self, name: &Path) -> io::Result<std::fs::Metadata> {
+            at::open(self.base(), name, libc::O_RDONLY | libc::O_DIRECTORY)?.metadata()
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(super) fn listed(&self, name: &Path) -> io::Result<(u64, SystemTime)> {
+            let folder = super::folder_name(name.parent().unwrap_or(Path::new("")))?;
+            let folder = at::open(self.base(), folder, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            super::listing::version_in(&folder, name.file_name().unwrap_or_default())
+        }
+
+        /// Only a look on macOS can be refused, so nothing asks for this.
+        #[cfg(not(target_os = "macos"))]
+        pub(super) fn listed(&self, name: &Path) -> io::Result<(u64, SystemTime)> {
+            let metadata = at::open(self.base(), name, libc::O_RDONLY)?.metadata()?;
+            Ok((metadata.len(), metadata.modified()?))
         }
 
         pub(super) fn holds(&self, name: &Path) -> io::Result<bool> {
@@ -265,9 +530,11 @@ mod imp {
                 })
         }
 
-        pub(super) fn look_at_file(
+        pub(super) fn look_at(
             &self,
             name: &Path,
+            _is_shared: bool,
+            _which_file: bool,
         ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
             let path = self.0.join(name);
             if std::fs::symlink_metadata(&path)?.is_symlink() {
@@ -276,6 +543,27 @@ mod imp {
             let file = std::fs::File::open(path)?;
             let metadata = file.metadata()?;
             Ok((file, metadata))
+        }
+
+        /// No Vapor runs there yet, so no look asks a share on Windows.
+        pub(super) fn is_on_a_shared_volume(&self) -> bool {
+            false
+        }
+
+        /// A share answers a Windows device from its memory too. No Vapor
+        /// runs there yet.
+        pub(super) fn forget_what_is_in(&self, name: &Path) -> io::Result<bool> {
+            std::fs::metadata(self.0.join(name)).map(|_| false)
+        }
+
+        pub(super) fn look_at_folder(&self, name: &Path) -> io::Result<std::fs::Metadata> {
+            std::fs::metadata(self.0.join(name))
+        }
+
+        /// Only a look on macOS can be refused, so nothing asks for this.
+        pub(super) fn listed(&self, name: &Path) -> io::Result<(u64, std::time::SystemTime)> {
+            let metadata = std::fs::metadata(self.0.join(name))?;
+            Ok((metadata.len(), metadata.modified()?))
         }
 
         pub(super) fn holds(&self, name: &Path) -> io::Result<bool> {
@@ -480,7 +768,16 @@ mod tests {
     fn a_look_at_a_file_gives_the_file_itself() {
         use std::os::unix::fs::PermissionsExt;
 
-        let (_temp, root) = folder_with(&[("a.txt", "a text"), ("only-read", "locked")]);
+        let (_temp, root) = folder_with(&[
+            ("a.txt", "a text"),
+            ("only-read", "locked"),
+            ("sub/in.txt", "in a folder"),
+        ]);
+        // More than one reply of the system holds them.
+        for n in 0..1_500 {
+            let name = format!("{n:04}-{}", "x".repeat(100));
+            fs::write(root.join("sub").join(name), "x").expect("file");
+        }
         let locked = fs::Permissions::from_mode(0o444);
         fs::set_permissions(root.join("only-read"), locked).expect("mode");
         std::os::unix::fs::symlink("a.txt", root.join("link")).expect("link");
@@ -489,6 +786,17 @@ mod tests {
             let (file, metadata) = open.look_at_file(Path::new(name)).expect(name);
             assert_eq!(io::read_to_string(file).expect("read"), content);
             assert_eq!(metadata.len(), content.len() as u64);
+        }
+        for name in ["a.txt", "only-read", "sub/in.txt"] {
+            let metadata = fs::metadata(root.join(name)).expect("metadata");
+            let version = (metadata.len(), metadata.modified().expect("time"));
+            assert_eq!(open.listed(Path::new(name)).expect(name), version);
+        }
+        for name in ["gone", "sub"] {
+            let gone = open.listed(Path::new(name)).err().map(|error| error.kind());
+            if cfg!(target_os = "macos") || name == "gone" {
+                assert_eq!(gone, Some(io::ErrorKind::NotFound), "{name}");
+            }
         }
         open.look_at_file(Path::new("link")).expect_err("a link");
         let gone = open.look_at_file(Path::new("gone")).expect_err("no file");

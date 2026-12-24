@@ -1759,7 +1759,7 @@ mod at;
 mod one_volume;
 mod open_folder;
 
-pub use open_folder::OpenFolder;
+pub use open_folder::{Asked, OpenFolder};
 
 /// What an operation answers when it stopped at an entry on another
 /// volume than the one it works on: a disk mounted inside the folder.
@@ -2904,6 +2904,17 @@ pub fn is_on_a_shared_volume(open: &std::fs::File) -> bool {
 #[cfg(target_os = "macos")]
 fn is_on_a_shared_volume_impl(open: &std::fs::File) -> bool {
     volume_of_open(open).is_none_or(|volume| volume.f_flags & libc::MNT_LOCAL as u32 == 0)
+}
+
+/// Whether the open file or folder is on a share that macOS mounted over
+/// SMB.
+#[cfg(target_os = "macos")]
+fn is_on_smb(open: &std::fs::File) -> bool {
+    const SMB: &[u8] = b"smbfs\0";
+    volume_of_open(open).is_some_and(|volume| {
+        let name = volume.f_fstypename.map(|byte| byte as u8);
+        name.starts_with(SMB)
+    })
 }
 
 /// Linux has no mark for a local volume, so the types that keep their data

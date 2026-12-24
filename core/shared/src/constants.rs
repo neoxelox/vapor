@@ -462,6 +462,27 @@ pub mod provider {
     /// enumeration and every changes feed hide these; the local ingest
     /// path filter drops them unconditionally.
     pub const TEMP_FILE_PREFIX: &str = ".vapor-tmp-";
+    /// The time between two rounds of looks at a cloud folder on a network
+    /// share, where no event tells what another device changed. macOS keeps
+    /// an old answer about a folder on SMB for 29.9 seconds (measured), so a
+    /// round that comes later asks the server.
+    pub const SHARE_LOOKS_SECONDS: u64 = 35;
+    /// The same while the device is under load (`Throttled`).
+    pub const SHARE_LOOKS_SLOW_SECONDS: u64 = 120;
+    /// The folders that one round looks at. A larger cloud folder takes
+    /// more rounds.
+    pub const SHARE_LOOKS_PER_ROUND: usize = 500;
+    /// The folders, and the files, that changed a short time ago and that
+    /// each round looks at first.
+    pub const SHARE_BUSY_MAX: usize = 100;
+    pub const SHARE_BUSY_SECONDS: u64 = 10 * 60;
+    /// What one round lists in turn, counted in files: about 100 KB. A
+    /// folder costs as much as [`SHARE_FOLDER_WEIGHT`] files.
+    pub const SHARE_LISTED_PER_ROUND: usize = 600;
+    pub const SHARE_FOLDER_WEIGHT: usize = 7;
+    /// How long one poll looks at a share. The next poll goes on with the
+    /// round, and a change of this device is not held up by it.
+    pub const SHARE_LOOKS_PER_POLL_MILLIS: u64 = 400;
     /// The text of the file that claims a name in a cloud folder on a
     /// network share, up to the id of the claim: 32 hex digits and a line
     /// end follow. Every Vapor knows a claim by these bytes, so a change

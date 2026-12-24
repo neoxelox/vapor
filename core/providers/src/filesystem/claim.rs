@@ -18,6 +18,7 @@
 //! leaves an empty file under the name.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Seek, Write};
@@ -25,11 +26,11 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use vapor_platform::fs_ops;
+use vapor_platform::fs_ops::{self, Asked, OpenFolder};
 use vapor_shared::constants;
 
-use super::copy_name_that_fits;
-use super::taken_root::{OpenRoot, TakenRoot};
+use super::taken_root::{OpenRoot, TakenRoot, is_a_folder_on_a_share};
+use super::{copy_name_that_fits, nothing_is_there};
 
 const BEFORE_THE_ID: &str = constants::provider::NAME_CLAIM_TEXT;
 /// The device and the try, 16 hex digits each.
@@ -136,13 +137,104 @@ pub(super) fn is_at(path: &Path) -> bool {
 }
 
 /// What is at `path`, with no link followed. A claim is nothing: the error
-/// is `NotFound`, as for a name that is free.
+/// is `NotFound`, as for a name that is free. On a network share a name is
+/// not there only when the server says so, because a removal of the file on
+/// this device can follow from it.
 pub(super) fn metadata_at(path: &Path) -> io::Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
+    let remembered = fs::symlink_metadata(path);
+    #[cfg(test)]
+    let remembered = match NOT_THERE_BEFORE.with_borrow(|paths| paths.get(path).copied()) {
+        Some(kind) => Err(kind.into()),
+        None => remembered,
+    };
+    match remembered {
+        Err(error) if nothing_is_there(&error) => match top_of_the_share(path)? {
+            Some(_) => metadata_now(path, &mut Asked::default()),
+            None => Err(error),
+        },
+        metadata => no_claim_at(path, metadata?),
+    }
+}
+
+/// [`metadata_at`] as the system remembers it, on a share too. A caller asks
+/// again before it says that something went.
+pub(super) fn remembered_at(path: &Path) -> io::Result<fs::Metadata> {
+    no_claim_at(path, fs::symlink_metadata(path)?)
+}
+
+fn no_claim_at(path: &Path, metadata: fs::Metadata) -> io::Result<fs::Metadata> {
     if id_at(path, &metadata).is_some() {
         return Err(io::ErrorKind::NotFound.into());
     }
     Ok(metadata)
+}
+
+/// [`metadata_at`] for a path on a share, with what is there at this moment.
+/// On SMB it can still show a file that another one replaced.
+pub(super) fn metadata_now(path: &Path, asked: &mut Asked) -> io::Result<fs::Metadata> {
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && !metadata.is_file()
+        && !metadata.is_dir()
+    {
+        // A link, a pipe, a device: no call opens one.
+        return Ok(metadata);
+    }
+    match below_the_top(path).and_then(|(top, name)| top.look_at(name, asked)) {
+        Ok((file, metadata)) => no_claim_in(file, metadata),
+        // It is there, and this user may not open it. Or its folder says
+        // this, and then the system may know nothing of it.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            fs::symlink_metadata(path).map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn no_claim_in(mut file: fs::File, metadata: fs::Metadata) -> io::Result<fs::Metadata> {
+    if id_of(&mut file).is_some() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(metadata)
+}
+
+/// The top folder of the share that holds `path`, and the way from there.
+fn below_the_top(path: &Path) -> io::Result<(OpenFolder, &Path)> {
+    let away = || io::Error::new(io::ErrorKind::NotConnected, "the network share is away");
+    let top = top_of_the_share(path)?.ok_or_else(away)?;
+    let name = path.strip_prefix(top).map_err(io::Error::other)?;
+    Ok((OpenFolder::open(top)?, name))
+}
+
+/// The top folder on the way to `path` that is on a network share. A folder
+/// that seems to be missing, or that this user may not list, says nothing.
+/// Another error is no answer: with it, the memory of the system would count.
+fn top_of_the_share(path: &Path) -> io::Result<Option<&Path>> {
+    let mut top = None;
+    for folder in path.ancestors().skip(1) {
+        match is_a_folder_on_a_share(folder) {
+            Ok(true) => top = Some(folder),
+            Ok(false) => break,
+            Err(error)
+                if nothing_is_there(&error) || error.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(top)
+}
+
+/// Whether `folder` holds an entry that is spelled as `name` is. `None` when
+/// it is on no share: what the system says of a spelling is right there.
+pub(super) fn lists(folder: &Path, name: &OsStr) -> io::Result<Option<bool>> {
+    if top_of_the_share(&folder.join(name))?.is_none() {
+        return Ok(None);
+    }
+    OpenFolder::open(folder)?.forget_what_is_in(Path::new(""))?;
+    for entry in fs::read_dir(folder)? {
+        if entry?.file_name() == name {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
 }
 
 /// The id of the claim at `path`, which has `metadata`.
@@ -161,7 +253,7 @@ fn is_over(open: &OpenRoot, path: &Path, id: &str) -> bool {
     if id.starts_with(OF_THIS_DEVICE.as_str()) {
         return !lock(&RUNNING).contains(id);
     }
-    let made = || open.look_at_file(path)?.1.modified();
+    let made = || open.look_at(path)?.1.modified();
     made()
         .and_then(|made| Ok(now_on_the_server(open, path)?.duration_since(made)))
         .is_ok_and(|age| age.is_ok_and(|age| age >= LONGEST_TRY))
@@ -179,7 +271,7 @@ fn now_on_the_server(open: &OpenRoot, path: &Path) -> io::Result<SystemTime> {
     let now = file
         .write_all(b"now")
         .and_then(|()| fs_ops::make_durable(&file))
-        .and_then(|()| open.look_at_file(&probe)?.1.modified());
+        .and_then(|()| open.look_at(&probe)?.1.modified());
     drop(file);
     let _ = open.remove_file(&probe);
     now
@@ -195,7 +287,7 @@ pub(super) fn take_out_when_over(root: &TakenRoot, path: &Path) {
         && let Ok(open) = root.open()
         && is_over(&open, path, &id)
     {
-        let _ = withdraw(root, &open, path, &id, Left::Whole);
+        let _ = withdraw(&open, path, &id, Left::Whole);
     }
 }
 
@@ -225,7 +317,7 @@ pub(super) fn is_on_its_way(root: &TakenRoot, path: &Path) -> bool {
 /// it at this moment.
 pub(super) fn rename(root: &TakenRoot, open: &OpenRoot, from: &Path, to: &Path) -> io::Result<()> {
     let claim = Claim::new();
-    put(root, open, to, &claim)?;
+    put(open, to, &claim)?;
     let renamed = root
         .look()
         .map_err(super::taken_root::as_io_error)
@@ -237,12 +329,20 @@ pub(super) fn rename(root: &TakenRoot, open: &OpenRoot, from: &Path, to: &Path) 
                 // Another device wrote into the claim, or put a file in its
                 // place.
                 Ok(false) => Err(io::ErrorKind::AlreadyExists.into()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Err(busy()),
+                // It went, or somebody writes into it.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    Err(busy())
+                }
                 Err(error) => Err(error),
             }
         });
     if renamed.is_err() {
-        let _ = withdraw(root, open, to, &claim.0, Left::Whole);
+        let _ = withdraw(open, to, &claim.0, Left::Whole);
     }
     renamed
 }
@@ -255,7 +355,7 @@ pub(super) fn busy() -> io::Error {
 }
 
 /// Makes the claim at `path`. One whose try is over makes room first.
-fn put(root: &TakenRoot, open: &OpenRoot, path: &Path, claim: &Claim) -> io::Result<()> {
+fn put(open: &OpenRoot, path: &Path, claim: &Claim) -> io::Result<()> {
     for _ in 0..2 {
         match open.make_file(path) {
             Ok(mut file) => {
@@ -264,7 +364,7 @@ fn put(root: &TakenRoot, open: &OpenRoot, path: &Path, claim: &Claim) -> io::Res
                     .and_then(|()| fs_ops::make_durable(&file));
                 drop(file);
                 if written.is_err() {
-                    let _ = withdraw(root, open, path, &claim.0, Left::Start);
+                    let _ = withdraw(open, path, &claim.0, Left::Start);
                 }
                 return written;
             }
@@ -274,11 +374,13 @@ fn put(root: &TakenRoot, open: &OpenRoot, path: &Path, claim: &Claim) -> io::Res
                     .map(|(mut file, _)| id_of(&mut file));
                 match there {
                     Ok(Some(id)) if is_over(open, path, &id) => {
-                        withdraw(root, open, path, &id, Left::Whole)?;
+                        withdraw(open, path, &id, Left::Whole)?;
                     }
                     Ok(Some(_)) => return Err(busy()),
                     // It went since the create.
                     Err(gone) if gone.kind() == io::ErrorKind::NotFound => {}
+                    // Its device writes it at this moment.
+                    Err(open) if open.kind() == io::ErrorKind::WouldBlock => return Err(busy()),
                     _ => return Err(error),
                 }
             }
@@ -315,13 +417,7 @@ fn holds(open: &OpenRoot, path: &Path, id: &str, left: Left) -> io::Result<bool>
 /// put a file there since the first look. The place it goes to is the name
 /// of a copy, which no cleanup takes and which syncs, so nothing is lost
 /// when a file came along and the way back fails.
-fn withdraw(
-    root: &TakenRoot,
-    open: &OpenRoot,
-    path: &Path,
-    id: &str,
-    left: Left,
-) -> io::Result<()> {
+fn withdraw(open: &OpenRoot, path: &Path, id: &str, left: Left) -> io::Result<()> {
     if !holds(open, path, id, left)? {
         return Ok(());
     }
@@ -339,7 +435,8 @@ fn withdraw(
     if holds(open, &aside, id, left)? {
         return open.remove_file(&aside);
     }
-    rename(root, open, &aside, path)
+    // On a disk of this device by the rename that refuses a taken name.
+    open.rename_to_a_free_name(&aside, path)
 }
 
 /// The text of the claim of another device.
@@ -350,6 +447,10 @@ pub(super) fn of_another_device() -> String {
 
 #[cfg(test)]
 thread_local! {
+    /// The system remembers that nothing is at these paths, with this error.
+    pub(super) static NOT_THERE_BEFORE: std::cell::RefCell<
+        std::collections::BTreeMap<std::path::PathBuf, io::ErrorKind>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// Runs one time between the claim and the look at it.
     pub(super) static BEFORE_THE_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -361,7 +462,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::super::taken_root::MarkerState;
+    use super::super::taken_root::{MarkerState, OPEN_ELSEWHERE};
     use super::*;
     use std::path::PathBuf;
 
@@ -435,6 +536,18 @@ mod tests {
         fs::remove_file(share.path("report.txt")).expect("gone");
         fs::create_dir(share.path("report.txt")).expect("a folder");
         assert_eq!(share.rename(), Err(io::ErrorKind::AlreadyExists));
+        assert_eq!(share.text("staged").as_deref(), Some("the file"));
+    }
+
+    /// Its device writes the claim at this moment, so nobody can read it.
+    #[test]
+    fn a_name_that_another_device_writes_into_is_waited_for() {
+        let share = Share::new();
+        share.write("report.txt", &of_another_device());
+        OPEN_ELSEWHERE.set(true);
+        let answer = share.rename();
+        OPEN_ELSEWHERE.set(false);
+        assert_eq!(answer, Err(io::ErrorKind::ResourceBusy));
         assert_eq!(share.text("staged").as_deref(), Some("the file"));
         assert_eq!(share.names(), ["report.txt", "staged"]);
     }
@@ -540,14 +653,11 @@ mod tests {
             }));
         });
         let open = share.root.open().expect("root");
-        withdraw(
-            &share.root,
-            &open,
-            &share.path("report.txt"),
-            &claim.0,
-            Left::Whole,
-        )
-        .expect("the file is back");
+        // This is a disk, which has a rename that refuses a taken name.
+        after_the_claim(|| panic!("a claim on a disk of this device"));
+        withdraw(&open, &share.path("report.txt"), &claim.0, Left::Whole)
+            .expect("the file is back");
+        BEFORE_THE_LOOK.with(|hook| hook.borrow_mut().take());
         assert_eq!(share.names(), ["report.txt", "staged"]);
         assert_eq!(share.text("report.txt").as_deref(), Some("theirs"));
     }

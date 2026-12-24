@@ -149,6 +149,7 @@ in its pull request and in the documents under `docs/`.
 - A disk mounted inside a cloud folder that is a folder on a disk is left out: its files do not come down, and the files that it hides stay on your devices and sync again when it leaves. A file saved again while it uploads no longer stays in the cloud as the older version.
 - A cloud folder or a local folder on an exFAT or FAT32 card or stick syncs on a Mac. Before, a new file never went up to such a cloud folder and a removed file never left it, and Vapor tried both again without end.
 - A cloud folder on a network share (SMB or NFS) takes new files, moved files, and removed files on a Mac. Before, a new file never went up, a removed file never left, and a move could replace a file that another device had just put there. A name that two devices take at the same moment keeps both files.
+- What another device changes in a cloud folder on a network share comes to this device in about 35 seconds. Before, only a restart, a scan by hand, or the daily scan found it.
 - A folder that had a burst of changes keeps syncing on battery and while you type.
 - A save next to a folder where a tool rewrites hundreds of files reaches the cloud in about a second, not up to 30 seconds later.
 - A broken `vapor.json` no longer makes the daemon sync a default folder.
