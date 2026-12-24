@@ -1929,9 +1929,36 @@ takes it.
   holds the number too, so another file that takes the path before the
   answer is used is not taken for the one that was read.
 
-The limit: a program that writes into the same file and then sets the old
-time back changes neither the time nor the number. The edit stays on this
-device until the file changes again.
+**The same file can have other content.** A program can write into a file and
+set the old time back (`rsync --inplace --times`, `touch -r`). The size, the
+time, and the number stay, and only the watcher says that the file changed.
+
+- When a report says that a program wrote into a file, its row loses the time
+  and the number at once, in the database. From then on the content decides:
+  for the upload that follows, for a version or a removal that comes from the
+  cloud meanwhile, and when the row goes along with a folder that moves. That
+  holds hours later on a device with no connection, and after a restart.
+- A report that a file came to a path does the same where the volume gives its
+  files no number. With a number, another file shows by itself.
+- When the folder moved first, the row is still at the old path. The number
+  of the folder says where that is.
+- A report waits for its quiet window before Vapor works it. A download, a
+  removal, and a rename from the cloud ask for such a report at their last
+  step. A look at the file from before the report counts no more, and neither
+  does the end of an upload that read the file before.
+- A report that only a time, the permissions, or a tag changed takes nothing
+  off a row. Neither does one of a write of Vapor: it knows its own file by the
+  time of the last change too, which no program can set back.
+- It reads no file more than before: in `two-way` and `push-only` each such
+  report makes an upload, which reads the file and asks the cloud about it.
+
+The limits: such an edit stays on this device until the file changes again
+when a program makes it while Vapor does not run, or in a storm of changes
+that becomes one scan of the folder. One that the system did not report yet
+can be replaced by a version from the cloud. A `pull-only` mirror does not
+put such a file back. Windows gives no time of the last change that a program
+cannot set, so such a write in the seconds after a file came down counts as
+Vapor's own there.
 
 ## A name or a place that the cloud changed
 
@@ -2635,8 +2662,8 @@ When both sides gave an entry the same new name and no number proves it, the two
 are compared as a pair that never synced, which keeps both versions where they
 differ. While the cloud is owed the move of a folder, the number at its old path
 stays the one of that folder, also when another folder there goes up. A file that
-the user changed just before its folder got another name loses its time too: the
-event of the change says so, and the size and the time can be the same.
+the user changed just before its folder got another name loses its time too
+(§Another file with the same size and time).
 
 A file at the gate that has the size and the time of its row in the old folder
 and another content ends the pair at once. A cloud object is told in the same way:

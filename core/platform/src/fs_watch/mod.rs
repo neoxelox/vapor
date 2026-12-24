@@ -43,9 +43,13 @@ pub use windows::NativeFsWatcher;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatchEventKind {
     Created,
+    /// The content changed, or the system does not say what did.
     Modified,
     Removed,
     Renamed,
+    /// Only a time, the owner, the permissions, or a tag changed, as the system
+    /// says it. A write can report this next to `Modified`.
+    Attributes,
     Other,
 }
 

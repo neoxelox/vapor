@@ -49,7 +49,7 @@ impl PendingEventFlags {
             FsEventKind::Modified => self.modified = true,
             FsEventKind::Removed => self.removed = true,
             FsEventKind::Renamed => self.renamed = true,
-            FsEventKind::Other => self.other = true,
+            FsEventKind::Attributes | FsEventKind::Other => self.other = true,
         }
     }
 }
@@ -62,6 +62,30 @@ pub struct PendingEventRecord {
     pub last_event_kind: FsEventKind,
     pub flags: PendingEventFlags,
     pub burst_count: usize,
+}
+
+/// Why the content of a file can be another one than its index row says, by the
+/// report of the watcher.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NewContent {
+    /// A program wrote into the file. It can have set the old time again, so
+    /// nothing else says it.
+    Written,
+    /// A file came to the path, or a folder above it did. When the volume gives
+    /// its files numbers, the number says whether it is another one.
+    AnotherFile,
+}
+
+impl NewContent {
+    pub(crate) fn said_by(flags: PendingEventFlags) -> Option<Self> {
+        match flags {
+            PendingEventFlags { modified: true, .. } => Some(Self::Written),
+            PendingEventFlags { created: true, .. } | PendingEventFlags { renamed: true, .. } => {
+                Some(Self::AnotherFile)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -300,6 +324,21 @@ impl BoundedEventIntentMaps {
 
     pub fn deferred_reconcile_count(&self) -> usize {
         self.deferred_reconciles.len()
+    }
+
+    /// What a report that no tick worked yet says about the content at `path`.
+    pub(crate) fn new_content_at(&self, path: &Path) -> Option<NewContent> {
+        let flags_at = |at: &Path| self.event_map.get(at).map(|event| event.flags);
+        let of_the_path = flags_at(path).and_then(NewContent::said_by);
+        of_the_path.or_else(|| {
+            let mut above = path
+                .ancestors()
+                .skip(1)
+                .take_while(|above| above.starts_with(&self.watch_root));
+            above
+                .any(|above| flags_at(above).is_some_and(|flags| flags.created || flags.renamed))
+                .then_some(NewContent::AnotherFile)
+        })
     }
 
     pub fn pending_event(&self, path: &Path) -> Option<&PendingEventRecord> {

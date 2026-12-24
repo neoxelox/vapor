@@ -42,7 +42,8 @@ what each native implementation reads.
 ### `FsWatcher`
 
 Recursively watch a canonical root; emit normalized events
-(`Created`/`Modified`/`Removed`/`Renamed`) on a Send channel. Rename
+(`Created`/`Modified`/`Removed`/`Renamed`, and `Attributes` when only
+a time, the permissions, or a tag changed) on a Send channel. Rename
 directionality is resolved in the per-OS mapping: a rename-away maps to
 `Removed` at the old path, a rename-in to `Created` at the new path, and
 paired rename events are split into that pair; `Renamed` survives only

@@ -38,6 +38,9 @@ struct SelfWriteRecord {
     content_hash: Option<String>,
     size_bytes: Option<u64>,
     modified_at: Option<SystemTime>,
+    /// When anything of the file changed last, as the daemon left it
+    /// ([`SelfWriteCache::note_as_left`]).
+    changed_at: Option<SystemTime>,
     expires_at: SystemTime,
 }
 
@@ -126,9 +129,21 @@ impl SelfWriteCache {
                 content_hash,
                 size_bytes,
                 modified_at,
+                changed_at: None,
                 expires_at: now + self.ttl,
             },
         );
+    }
+
+    /// Adds to the record of a write on this device the time of the last change
+    /// of the file, for a write that is over. A program that writes into the
+    /// file right after it can set the old modification time, and not this one.
+    pub fn note_as_left(&mut self, key: &str, file: &Path) {
+        if let Some(record) = self.entries.get_mut(key) {
+            record.changed_at = std::fs::symlink_metadata(file)
+                .ok()
+                .and_then(|metadata| vapor_platform::fs_ops::change_time(&metadata));
+        }
     }
 
     pub fn record_delete(&mut self, key: impl Into<String>, now: SystemTime) {
@@ -140,6 +155,7 @@ impl SelfWriteCache {
                 content_hash: None,
                 size_bytes: None,
                 modified_at: None,
+                changed_at: None,
                 expires_at: now + self.ttl,
             },
         );
@@ -205,26 +221,40 @@ impl SelfWriteCache {
         matched
     }
 
-    /// Whether the file at `key` is still what the daemon wrote there,
-    /// by the size and the modification time the write recorded: the
-    /// same evidence as the sync index's quick check, and no read of
-    /// the file. A record without a modification time never matches.
-    pub fn matches_write_state(
-        &mut self,
+    /// Whether the file at `key`, with `metadata`, is still what the daemon
+    /// wrote there: by the size and the modification time that the write
+    /// recorded, and no read of the file. A record without a modification time
+    /// never matches. `was_written`: a report says that somebody wrote into the
+    /// file, so the time of the last change counts too. A tag changes that time
+    /// and no content.
+    pub fn is_as_written(
+        &self,
         key: &str,
-        observed_size: u64,
-        observed_modified_at: Option<SystemTime>,
+        metadata: &std::fs::Metadata,
+        was_written: bool,
         now: SystemTime,
     ) -> bool {
-        let Some(record) = self.live_record(key, now) else {
-            return false;
-        };
-        let matched = record.kind == SelfWriteKind::Write
-            && record.size_bytes == Some(observed_size)
-            && matches!(
-                (record.modified_at, observed_modified_at),
-                (Some(recorded), Some(observed)) if same_millisecond(recorded, observed)
-            );
+        let changed_at = vapor_platform::fs_ops::change_time(metadata);
+        self.live_record(key, now).is_some_and(|record| {
+            record.kind == SelfWriteKind::Write
+                && record.size_bytes == Some(metadata.len())
+                && matches!(
+                    (record.modified_at, metadata.modified().ok()),
+                    (Some(recorded), Some(observed)) if same_millisecond(recorded, observed)
+                )
+                && (!was_written || record.changed_at.is_none() || record.changed_at == changed_at)
+        })
+    }
+
+    /// [`Self::is_as_written`] for a report of the watcher, which counts.
+    pub fn suppresses_a_report(
+        &mut self,
+        key: &str,
+        metadata: &std::fs::Metadata,
+        was_written: bool,
+        now: SystemTime,
+    ) -> bool {
+        let matched = self.is_as_written(key, metadata, was_written, now);
         if matched {
             self.suppressed_count += 1;
         }

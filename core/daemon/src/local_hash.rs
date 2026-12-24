@@ -77,6 +77,11 @@ impl LocalFileHash {
         (self.size_bytes == size_bytes && Some(self.version) == version)
             .then_some(self.content_hash.as_str())
     }
+
+    /// Whether the file held `content` when it was read.
+    pub fn was(&self, content: &str) -> bool {
+        self.content_hash == content
+    }
 }
 
 /// Reads one regular file of at most one hash step. `None` when the

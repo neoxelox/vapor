@@ -14,7 +14,7 @@ use vapor_shared::{RunState, constants};
 use crate::clock::{SharedClock, system_clock};
 use crate::debounce::{DebounceLoop, DebounceWindows};
 use crate::device_room::Look;
-use crate::event_intents::BoundedFsEventRecorder;
+use crate::event_intents::{BoundedFsEventRecorder, NewContent};
 use crate::executor::{ExecutionEnv, StagedExecutor, StagedExecutorSnapshot};
 use crate::fs_events::{
     FsEventErrorRecord, FsEventKind, FsEventRecord, FsEventRecording, FsEventsWatcher,
@@ -3038,7 +3038,8 @@ impl DaemonRuntime {
         if landed != self.seen_rules_landed {
             self.settle_folders_with_unknown_rules(&path_filter, now)?;
             for (folder, observed_at) in std::mem::take(&mut self.folders_waiting_for_rules) {
-                let reported = self.report_subtree_events(&folder, observed_at);
+                let reported =
+                    self.report_subtree_events(&folder, FsEventKind::Created, observed_at);
                 logging::info(
                     "Reported the children of a directory that appeared with ignore rules of its own",
                     &[
@@ -8718,6 +8719,7 @@ impl DaemonRuntime {
         // The names that the user was asked about because the cloud
         // folder holds another spelling of them, read the same way.
         let mut names_taken = None;
+        let mut places_before = crate::state_db::PlacesBefore::new(watch_root);
         for mut event in stabilized {
             // A folder above the path holds an ignore file that the
             // rules in force were not read from. The check asks for the
@@ -8844,19 +8846,33 @@ impl DaemonRuntime {
                 accepted += 1;
                 continue;
             }
-            // The user changed the file, and it is gone from its path: its
-            // folder can have another name now. The row goes along then, and a
-            // change can keep the size and the time. The event says nothing of
-            // the folder, so it can ask for an upload as well as for a removal.
-            if (event.flags.modified || event.flags.created)
-                && std::fs::symlink_metadata(&event.path)
-                    .is_err_and(|error| crate::path_filter::nothing_is_there(&error))
-                && let Err(error) = self.state_db.compare_the_content_of(&event.path)
-            {
-                logging::warning(
+            // The user changed the file. The row says what the last sync held,
+            // and a change can keep the size, the time, and the number of the
+            // file. So the row loses them until the content was compared: the
+            // cloud can have another version, and the file or its folder can
+            // get another path before the upload of the file runs.
+            let noted = match new_content_by(&event, self.sync_scope.sync_mode) {
+                Some(NewContent::Written) => self
+                    .state_db
+                    .compare_a_changed_file(&event.path, &mut places_before),
+                // With no row yet, the first upload of the file can be under way.
+                Some(NewContent::AnotherFile) => self
+                    .state_db
+                    .compare_a_file_with_no_number(&event.path)
+                    .and_then(|cannot_tell| {
+                        Ok(cannot_tell || self.state_db.sync_index(&event.path)?.is_none())
+                    })
+                    .map(|cannot_tell| Vec::from_iter(cannot_tell.then(|| event.path.clone()))),
+                None => Ok(Vec::new()),
+            };
+            match noted {
+                Ok(paths) => {
+                    (paths.iter()).for_each(|path| self.staged_executor.a_file_changed(path))
+                }
+                Err(error) => logging::warning(
                     "Could not note that a changed file has to be compared",
                     &[("error", error.to_string())],
-                );
+                ),
             }
             let names_taken = names_taken.get_or_insert_with(|| {
                 crate::unsyncable::taken_names(&self.state_db).unwrap_or_else(|error| {
@@ -8933,8 +8949,14 @@ impl DaemonRuntime {
                         event.last_observed_at,
                     );
                 }
+                // A folder that was there keeps its files. One that came can
+                // have brought others.
+                let kind = match event.flags.created || event.flags.renamed {
+                    true => FsEventKind::Created,
+                    false => FsEventKind::Attributes,
+                };
                 let synthesized =
-                    self.synthesize_subtree_events(&event.path, event.last_observed_at);
+                    self.synthesize_subtree_events(&event.path, kind, event.last_observed_at);
                 logging::info(
                     "Directory appeared; reported its children as watcher events",
                     &[
@@ -9010,7 +9032,12 @@ impl DaemonRuntime {
     /// never saw this one. The reload is asked for here, and the files
     /// are reported when it is in. Returns the number of files
     /// reported now.
-    fn synthesize_subtree_events(&mut self, directory: &Path, observed_at: SystemTime) -> usize {
+    fn synthesize_subtree_events(
+        &mut self,
+        directory: &Path,
+        kind: FsEventKind,
+        observed_at: SystemTime,
+    ) -> usize {
         // A disk that was just mounted inside the root arrives as a
         // folder that appeared. Nothing on it syncs, so it is not
         // walked: the walk of a whole disk would run on this thread.
@@ -9038,15 +9065,20 @@ impl DaemonRuntime {
                 .push((directory.to_path_buf(), observed_at));
             return 0;
         }
-        self.report_subtree_events(directory, observed_at)
+        self.report_subtree_events(directory, kind, observed_at)
     }
 
-    /// Walks a directory and records one `Created` event per regular
+    /// Walks a directory and records one event of `kind` per regular
     /// file underneath it, pruning ignored names the way the watcher
     /// bridge would. Stops at `SYNTHESIZED_SUBTREE_EVENT_CAP` files and
     /// leaves a subtree reconcile marker for the rest. Returns the
     /// number of files reported.
-    fn report_subtree_events(&mut self, directory: &Path, observed_at: SystemTime) -> usize {
+    fn report_subtree_events(
+        &mut self,
+        directory: &Path,
+        kind: FsEventKind,
+        observed_at: SystemTime,
+    ) -> usize {
         let Some(recorder) = self.recorder.clone() else {
             return 0;
         };
@@ -9107,7 +9139,7 @@ impl DaemonRuntime {
                         recorder.as_ref(),
                         FsEventRecord {
                             path,
-                            kind: FsEventKind::Created,
+                            kind,
                             observed_at,
                         },
                     );
@@ -13129,6 +13161,24 @@ fn may_hold_an_ignore_file(
     false
 }
 
+/// What `event` says about the content at its path since the last sync. A file
+/// that got another name says it of the name where it is, and nothing of the one
+/// that it left: the row there tells which file it was. A mirror of the cloud
+/// sends no file, so it asks only for one that is gone from its path.
+fn new_content_by(
+    event: &crate::debounce::StabilizedEvent,
+    sync_mode: vapor_shared::SyncMode,
+) -> Option<NewContent> {
+    let said = NewContent::said_by(event.flags)?;
+    match std::fs::symlink_metadata(&event.path) {
+        Ok(metadata) => (metadata.is_file() && sync_mode.allows_local_to_remote()).then_some(said),
+        // The number of a file that is gone says nothing.
+        Err(error) => ((event.flags.modified || event.flags.created)
+            && crate::path_filter::nothing_is_there(&error))
+        .then_some(NewContent::Written),
+    }
+}
+
 /// The first folder on the way from `root` to `path`, `path` included, that
 /// the index knows only under other capitals.
 fn first_folder_indexed_otherwise(
@@ -13281,7 +13331,7 @@ fn is_local_self_write_echo(
     if !metadata.is_file() {
         return false;
     }
-    local_echoes.matches_write_state(&key, metadata.len(), metadata.modified().ok(), now)
+    local_echoes.suppresses_a_report(&key, &metadata, event.flags.modified, now)
 }
 
 /// Whether an event is the watcher's report of a rename that the
@@ -13334,8 +13384,8 @@ fn own_rename_echo(
     };
     // What a rename of the daemon put at `path`: the renamed folder, a
     // synced folder in it, or a file that still has the size and the
-    // time of its index row. A folder that is new to the index came
-    // after the rename.
+    // time of its index row, and that no program wrote into. A folder that is
+    // new to the index came after the rename.
     let as_the_rename_left_it =
         |path: &Path, renamed_to: &Path| match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => {
@@ -13345,6 +13395,7 @@ fn own_rename_echo(
             }
             Ok(metadata) => {
                 metadata.is_file()
+                    && !event.flags.modified
                     && state_db
                         .sync_index(path)
                         .ok()
@@ -14332,6 +14383,18 @@ mod tests {
     pub(super) type LocalTreeState =
         std::collections::BTreeMap<PathBuf, (bool, u64, Option<SystemTime>)>;
 
+    /// The files that left their path, as (size, modification time). One of them
+    /// at a new path only got another name: no watcher reports a write for it.
+    pub(super) fn files_that_left(
+        before: &LocalTreeState,
+        now: &LocalTreeState,
+    ) -> std::collections::BTreeSet<(u64, Option<SystemTime>)> {
+        let left = before.iter().filter(|(path, _)| !now.contains_key(*path));
+        left.filter(|(_, (is_folder, ..))| !is_folder)
+            .map(|(_, (_, size_bytes, modified_at))| (*size_bytes, *modified_at))
+            .collect()
+    }
+
     pub(super) fn local_tree_state(root: &std::path::Path) -> LocalTreeState {
         let mut state = LocalTreeState::new();
         let mut pending = vec![root.to_path_buf()];
@@ -14397,10 +14460,13 @@ mod tests {
             {
                 self.record_local_event(path, FsEventKind::Renamed, self.now_ms);
             }
+            let left = files_that_left(&seen, &current);
             for (path, state) in &current {
                 if seen.get(path) != Some(state) && !state.0 && !hidden(path) {
                     self.record_local_event(path, FsEventKind::Renamed, self.now_ms);
-                    self.record_local_event(path, FsEventKind::Modified, self.now_ms);
+                    if seen.contains_key(path) || !left.contains(&(state.1, state.2)) {
+                        self.record_local_event(path, FsEventKind::Modified, self.now_ms);
+                    }
                 }
             }
             self.watched_tree = Some(current);
@@ -35512,9 +35578,11 @@ mod tests {
             timestamp_ms(fixture.now_ms),
         );
         assert_eq!(
-            fixture
-                .runtime
-                .synthesize_subtree_events(&appeared, timestamp_ms(fixture.now_ms)),
+            fixture.runtime.synthesize_subtree_events(
+                &appeared,
+                FsEventKind::Created,
+                timestamp_ms(fixture.now_ms)
+            ),
             0
         );
         assert_eq!(
@@ -35654,9 +35722,11 @@ mod tests {
         let of_the_disk = folder.join("of-the-disk.txt");
         std::fs::write(&of_the_disk, b"disk").expect("a file of the disk");
         assert_eq!(
-            fixture
-                .runtime
-                .synthesize_subtree_events(&folder, timestamp_ms(fixture.now_ms)),
+            fixture.runtime.synthesize_subtree_events(
+                &folder,
+                FsEventKind::Created,
+                timestamp_ms(fixture.now_ms)
+            ),
             0,
             "a disk that appears as a new folder is not walked"
         );
@@ -37678,7 +37748,10 @@ mod tests {
             }
 
             let now = timestamp_ms(fixture.now_ms);
-            let reported = fixture.runtime.report_subtree_events(&folder, now);
+            let reported =
+                fixture
+                    .runtime
+                    .report_subtree_events(&folder, FsEventKind::Created, now);
             fixture.runtime.stale_temp_folders = vec![folder.join(&staging)];
             fixture.runtime.reap_stale_temp_folders(later);
 

@@ -147,6 +147,25 @@ pub fn run(harness: ContractHarness<'_>) {
         harness.delivery,
     );
 
+    // A tool writes as many bytes and gives the file its old time. Only the
+    // report of the write says that the file changed.
+    let started = SystemTime::now();
+    let time = std::fs::metadata(&file).and_then(|metadata| metadata.modified());
+    std::fs::write(&file, b"third!, longer").expect("modify");
+    let written = std::fs::File::options().write(true).open(&file);
+    written
+        .and_then(|written| written.set_modified(time?))
+        .expect("the old time");
+    (harness.reflect)(&mirror, &file, Action::Modify);
+    wait_for(
+        &receiver,
+        &root,
+        &file,
+        &[WatchEventKind::Modified, WatchEventKind::Created],
+        started,
+        harness.delivery,
+    );
+
     let renamed = root.join("renamed.txt");
     let started = SystemTime::now();
     std::fs::rename(&file, &renamed).expect("rename");
