@@ -4,6 +4,9 @@ use vapor_daemon::{
 };
 
 fn main() {
+    // Before anything here starts a thread.
+    vapor_platform::allocator::share_arenas();
+
     if let Some(flag) = std::env::args().nth(1)
         && (flag == "--version" || flag == "-V")
     {

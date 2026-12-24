@@ -97,6 +97,7 @@ in its pull request and in the documents under `docs/`.
 - A folder renamed after a few edits in it is still one move in the cloud, and the edits go up after it. A file renamed or moved while its transfer waits behind large files keeps its cloud object: Vapor waits up to 5 minutes, not 9 seconds, before it removes the old name.
 - `vapor config set` refuses a limit outside its range, as `vapor profiles set` does. New `userActivity` says who is at a device with no keyboard signal, such as a server. Breaking: a first profile that moves into `profiles` takes the top-level `provider` and `syncMode` with it.
 - `vapor config set autoLaunch false` and `vapor init --auto-launch off` now stop Vapor from starting at login, and `true` starts it, as the switch in the app does. A command run with another `VAPOR_DIR` or `HOME` never changes the service of the real install.
+- On Linux the daemon gives memory back that it does not use: after 40 minutes of work with many small files it holds about half of what it held before.
 
 ### Fixed
 
@@ -233,7 +234,7 @@ in its pull request and in the documents under `docs/`.
 - A file that a stopped deletion took out in a cloud folder on a disk goes back also when the profile left that folder and the disk was away for a moment, where it stayed in the hidden folder of Vapor there. A download that waits for free space is no error in the status either when the name of its file ends in "bearer".
 - A folder that you delete leaves the cloud also when its cloud folder holds more than 10,000 files that an ignore rule hides, such as a `node_modules` from another device. Vapor listed that folder without end before, with thousands of requests each time.
 - When you put a file in the place of a synced folder, and the cloud folder holds a Google Docs file further down, your answer about that file now takes effect at once. When you remove that file in Google Drive instead, the next scan finds it and your file goes up. The daemon listed the folder without end before, and your file did not reach the cloud after either answer.
-- An upload to a cloud folder on a disk waits for space also when your quota there is used up, where it failed after some tries. After a daemon was killed right after a deletion in such a folder, the log no longer says that a version may be lost when the file is in the trash.
+- An upload to a cloud folder on a disk waits for space also when your quota there is used up, where the status showed it as blocked after five tries. After a daemon was killed right after a deletion in such a folder, the log no longer says that a version may be lost when the file is in the trash.
 
 ### Docs
 

@@ -81,7 +81,7 @@ output). Nothing to report on a tick means nothing to say.
 The run stops generating, the daemon stays up, the volume stays
 mounted, and `soak-report.json` names every violation: kind (`loss`,
 `wrong-content`, `divergence`, `invention`, `not-reverted`,
-`came-back`, `no-convergence`, `daemon-error`, `memory-growth`; on Google Drive also
+`came-back`, `no-convergence`, `daemon-error`; on Google Drive also
 `unsyncable-name`, `gone-for-good`, `left-the-folder`,
 `listing-missed`, `secret-leak`, `request-budget`), path, and detail. Triage in this
 order and quote what you find:
@@ -97,6 +97,11 @@ order and quote what you find:
 4. Decide: product bug, or a rule the model does not encode yet (with
    the doc pointer that proves it). Hand off to the `vapor-debug`
    skill for the product side.
+
+A `memory-growth` violation comes at the end of a run and freezes
+nothing: the daemon is stopped. `docs/development/soak-testing.md`
+("Health and SLOs") says how to tell a leak from memory that the
+allocator holds.
 
 States the driver expects and you should not mistake for findings: a
 `root-missing` decision while the driver has the cloud root parked (it

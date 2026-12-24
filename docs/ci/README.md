@@ -53,7 +53,7 @@ Testing runs in five tiers. Authoritative definition:
 - **Tier S**: `soak.yml` (release gate, invoked by `release.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). Five soak cells
   across sync modes, loads, faults, and throttle walks, on macOS and
-  Linux (the disk-full cell on macOS only), each 45 minutes of seeded
+  Linux (the disk-full fault on macOS only), each 45 minutes of seeded
   churn against the real binaries with the no-loss oracle after every
   phase. **Not a PR gate.**
 - **Tier E2E**: `./scripts/e2e.sh` at the end of every `test.yml`

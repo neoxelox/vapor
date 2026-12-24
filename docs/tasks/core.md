@@ -388,9 +388,8 @@ Tasks that will be done, and that do not hold the first release
       budget for the CPU of 1 000 operations and for the highest memory,
       taken from three runs or more, and a run over one of them fails.
       2026-12-24.
-- [ ] P-126 Linux: ask for one mount and not for the whole list, end
-      idle worker threads after a minute, and limit the allocator to two
-      arenas at the start of the daemon. What was measured in a
+- [ ] P-126 Linux: ask for one mount and not for the whole list, and end
+      idle worker threads after a minute. What was measured in a
       `pull-only` mirror of many small files on Linux:
       - Each call to a cloud folder on a disk reads the list of all
         mounts, about 13 times for each operation. That is 28% of the
@@ -399,17 +398,22 @@ Tasks that will be done, and that do not hold the first release
         way out: the kernel tells a reader that a mount came or left, and
         not that a folder above a mount point got another name.
       - The pool of the transfers ends no worker. After the first burst
-        the daemon keeps 58 threads, also with nothing to do.
-      - Those threads get 32 arenas of the allocator, and each one keeps
-        what was freed in it. After 41 minutes the process held 62 MB, of
-        which about 11 MB were in use. With `MALLOC_ARENA_MAX=2` it held 34 MB,
-        with as many operations in the same time.
+        the daemon keeps 58 threads, also with nothing to do. This counts
+        on macOS too: 52 threads there.
 
-      The code for the first two exists on a branch with its tests. The
-      limit of the arenas is a call with `unsafe`, so it goes into
-      `core/platform`. The idle workers count on macOS too: 52 threads
-      there. Done when the CPU for 1 000 operations and the highest
-      memory of the same load are measured before and after. 2026-12-24.
+      The code for both exists on a branch with its tests. Done when the
+      CPU for 1 000 operations, the highest memory, and the threads of a
+      daemon with nothing to do are measured before and after with the
+      same load. 2026-12-24.
+- [ ] P-128 With a used-up quota, take the oldest days of Vapor's trash in
+      the cloud folder and try the upload again, as on a full volume. A
+      quota of the user does not show in the free space of a volume, so
+      the write is the first to find it. The upload waits then, and a
+      file that the user deletes to make room still counts while it is
+      in that trash. The status names the trash, and `vapor trash empty`
+      gives the room (`docs/architecture/data-flow.md`). Done when a test
+      with a quota error on the first write frees the oldest day and the
+      upload ends. 2026-12-24.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the

@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::Failure;
-use crate::health::{HealthSample, HealthSummary, MemoryTrend};
+use crate::health::{HealthSample, HealthSummary, MemoryVerdict};
 use crate::model::{CameBack, Violation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -178,12 +178,9 @@ pub struct SloChecks {
     /// SLO-2: average CPU under load stays under the budget.
     pub cpu_avg_within_budget: bool,
     pub cpu_budget_percent: f64,
-    /// The memory did not grow over the run. `None` when the run was too
-    /// short to say.
+    /// Whether the memory grew over the run, or why the run cannot say it.
     #[serde(default)]
-    pub memory_settled: Option<bool>,
-    #[serde(default)]
-    pub memory_trend: Option<MemoryTrend>,
+    pub memory: MemoryVerdict,
     /// SLO-5: every injected crash was followed by a converged phase
     /// with no loss.
     pub crashes_recovered_without_loss: bool,

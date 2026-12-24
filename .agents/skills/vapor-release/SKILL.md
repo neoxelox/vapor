@@ -132,7 +132,7 @@ platform, each of which pauses for its environment's required reviewer
 before the signing certificate is imported, then `publish`, which
 assembles the draft release from every platform's assets and compares it
 with its `Checksums.txt`. A person publishes the draft. The soak is the
-long leg: nine cells of 45 minutes side by side on macOS and Linux
+long leg: ten cells of 45 minutes side by side on macOS and Linux
 runners, so the gates take about an hour. A paused run is not a broken
 run. Signing follows the tag on every platform: a stable tag refuses to
 package without the platform's signing secrets, a prerelease tag ships

@@ -37,6 +37,9 @@ Tasks: `docs/tasks/core.md`.
   `getfsstat` on macOS, `/proc/self/mountinfo` on Linux, none on
   Windows), which says where a disk is with no folder read.
 - `process`: graceful-shutdown signal handler registration.
+- `allocator`: on Linux with glibc, two arenas for all threads of the
+  daemon. It is a function and no trait: the other hosts have nothing to
+  set.
 
 Each module exports the trait, an `InMemory*` test fake that compiles on
 every OS, and a `Native*` per-OS implementation selected at compile time

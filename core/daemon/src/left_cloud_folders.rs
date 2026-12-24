@@ -257,6 +257,16 @@ pub(crate) fn still_open<'a>(
 
 type Looks = Vec<(StateEntry, DiskFolder, Look)>;
 
+/// The folders of `due` that a look at `now` is the last one for, by their
+/// identities. A file that such a look leaves there is named as one that
+/// nobody comes back for.
+fn last_looks(due: &[(StateEntry, DiskFolder)], now: SystemTime) -> BTreeSet<String> {
+    due.iter()
+        .filter(|(entry, _)| is_old(entry, now))
+        .map(|(_, folder)| folder.identity.clone())
+        .collect()
+}
+
 /// Whether a look at `now` is the last one for the note `entry`.
 fn is_old(entry: &StateEntry, now: SystemTime) -> bool {
     let kept = Duration::from_millis(constants::state::LEFT_CLOUD_FOLDER_RETENTION_MILLIS);
@@ -327,11 +337,7 @@ impl LeftCloudFolders {
         let look = ProviderCall::start(mode, "left-folders", move || {
             let _in_use = provider;
             let folders: Vec<DiskFolder> = due.iter().map(|(_, folder)| folder.clone()).collect();
-            let last_ones: BTreeSet<String> = due
-                .iter()
-                .filter(|(entry, _)| is_old(entry, now))
-                .map(|(_, folder)| folder.identity.clone())
-                .collect();
+            let last_ones = last_looks(&due, now);
             let wait = Duration::from_secs(constants::state::LEFT_CLOUD_FOLDER_WAIT_SECONDS);
             let looks = look_into(&profile_id, &folders, wait, move |folder| {
                 !last_ones.contains(&folder.identity)
@@ -532,6 +538,26 @@ mod tests {
                 (stays, due_in_this_run),
                 "{look:?} after {age} s"
             );
+        }
+    }
+
+    #[test]
+    fn a_look_at_an_old_note_is_the_last_one_and_the_note_ends_after_it() {
+        let kept = constants::state::LEFT_CLOUD_FOLDER_RETENTION_MILLIS / 1_000;
+        for (started, is_the_last) in [(kept - 1, false), (kept, true)] {
+            let (mut state_db, entry, folder) = one_note();
+            let due = vec![(entry.clone(), folder.clone())];
+            assert_eq!(
+                last_looks(&due, at(started)).contains("id-a"),
+                is_the_last,
+                "{started} s"
+            );
+            // The look takes its time. When it started decides.
+            let ended = vec![(entry, folder, Look::NextStart("why".to_string()))];
+            LeftCloudFolders::default()
+                .settle(&mut state_db, "main", ended, at(started))
+                .expect("settle");
+            assert_eq!(notes(&state_db).expect("notes").is_empty(), is_the_last);
         }
     }
 

@@ -55,18 +55,53 @@ pub struct MemoryTrend {
     pub limit_bytes: u64,
 }
 
-impl MemoryTrend {
-    pub fn is_settled(&self) -> bool {
-        self.last_quarter_max_bytes <= self.limit_bytes
-    }
+/// What a run says about the memory of the daemon. The report always holds
+/// one, so that nobody takes a run with no answer for a good one.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "verdict", rename_all = "kebab-case")]
+pub enum MemoryVerdict {
+    Settled(MemoryTrend),
+    Grew(MemoryTrend),
+    NotJudged { reason: String },
+}
 
-    /// The trend over `run`, from readings of the time and the memory.
-    /// `None` for a run that is too short to tell the fill of the caches
-    /// from a growth, or with no reading in one of the quarters.
-    fn over(run: Duration, readings: impl Iterator<Item = (f64, u64)> + Clone) -> Option<Self> {
-        if run < MEMORY_TREND_MIN_RUN {
-            return None;
+impl MemoryVerdict {
+    fn not_judged(reason: impl Into<String>) -> Self {
+        Self::NotJudged {
+            reason: reason.into(),
         }
+    }
+}
+
+/// Before the end of a run, and in a report from before this field.
+impl Default for MemoryVerdict {
+    fn default() -> Self {
+        Self::not_judged("the run did not come to its end")
+    }
+}
+
+impl std::fmt::Display for MemoryVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (word, trend) = match self {
+            Self::NotJudged { reason } => return write!(f, "not judged, {reason}"),
+            Self::Settled(trend) => ("settled", trend),
+            Self::Grew(trend) => ("grew", trend),
+        };
+        write!(
+            f,
+            "{word}: the daemon held {} MiB at most in the last quarter of the run and {} MiB in \
+             the second one; the limit is {} MiB",
+            trend.last_quarter_max_bytes >> 20,
+            trend.second_quarter_max_bytes >> 20,
+            trend.limit_bytes >> 20
+        )
+    }
+}
+
+impl MemoryTrend {
+    /// The trend over `run`, from readings of the time and the memory.
+    /// `None` with no reading in one of the quarters.
+    fn over(run: Duration, readings: impl Iterator<Item = (f64, u64)> + Clone) -> Option<Self> {
         let quarter = run.as_secs_f64() / 4.0;
         let highest = |from: f64, to: f64| {
             readings
@@ -195,14 +230,34 @@ impl HealthMonitor {
         Some(sample)
     }
 
-    /// How the memory went over a run of length `run`.
-    pub fn memory_trend(&self, run: Duration) -> Option<MemoryTrend> {
-        MemoryTrend::over(
-            run,
-            self.samples
-                .iter()
-                .map(|sample| (sample.at_seconds, sample.rss_bytes)),
-        )
+    /// How the memory went over a run of length `run`, in which faults
+    /// killed the daemon `crashes` times.
+    pub fn memory_verdict(&self, run: Duration, crashes: u32) -> MemoryVerdict {
+        // A crash starts a new process with fresh memory, and many short
+        // ones say nothing about a daemon that runs for long.
+        if crashes > 0 {
+            return MemoryVerdict::not_judged(format!(
+                "a fault ended the daemon ({crashes} time(s))"
+            ));
+        }
+        // In a short run the caches fill until the end.
+        if run < MEMORY_TREND_MIN_RUN {
+            return MemoryVerdict::not_judged(format!(
+                "the run was shorter than {} minutes",
+                MEMORY_TREND_MIN_RUN.as_secs() / 60
+            ));
+        }
+        let readings = self
+            .samples
+            .iter()
+            .map(|sample| (sample.at_seconds, sample.rss_bytes));
+        match MemoryTrend::over(run, readings) {
+            None => MemoryVerdict::not_judged("a quarter of the run has no reading"),
+            Some(trend) if trend.last_quarter_max_bytes > trend.limit_bytes => {
+                MemoryVerdict::Grew(trend)
+            }
+            Some(trend) => MemoryVerdict::Settled(trend),
+        }
     }
 
     pub fn summary(&self) -> HealthSummary {
@@ -389,33 +444,61 @@ mod tests {
     #[test]
     fn the_memory_of_a_run_is_settled_unless_the_last_quarter_holds_more() {
         const MIB: u64 = 1024 * 1024;
-        let hour = Duration::from_secs(3_600);
+        const HOUR: u64 = 60;
         // One reading a minute.
-        let trend = |run: Duration, mib_at: fn(u64) -> u64| {
-            let minutes = run.as_secs() / 60;
-            MemoryTrend::over(
-                run,
-                (0..minutes).map(move |at| (at as f64 * 60.0, mib_at(at) * MIB)),
-            )
+        let verdict = |minutes: u64, crashes: u32, mib_at: fn(u64) -> u64| {
+            let mut health = HealthMonitor::new();
+            health.samples = (0..minutes)
+                .map(|at| HealthSample {
+                    at_seconds: at as f64 * 60.0,
+                    rss_bytes: mib_at(at) * MIB,
+                    cpu_percent: 0.0,
+                    disk_bytes_per_second: None,
+                    base: false,
+                    threads: 1,
+                    open_files: None,
+                })
+                .collect();
+            health.memory_verdict(Duration::from_secs(minutes * 60), crashes)
         };
-        let settled = |mib_at| trend(hour, mib_at).expect("a verdict").is_settled();
+        let is_settled =
+            |mib_at| matches!(verdict(HOUR, 0, mib_at), MemoryVerdict::Settled(_));
         // The caches fill in the first quarter.
-        assert!(settled(|at| 20 + at.min(14)));
+        assert!(is_settled(|at| 20 + at.min(14)));
         // A burst in the second half that is over, and a small one at the end.
-        assert!(settled(|at| if at == 40 { 90 } else { 34 }));
-        assert!(settled(|at| if at == 50 { 40 } else { 34 }));
-        assert!(!settled(|at| 34 + at));
-        assert!(!settled(|at| if at < 55 { 34 } else { 60 }));
+        assert!(is_settled(|at| if at == 40 { 90 } else { 34 }));
+        assert!(is_settled(|at| if at == 50 { 40 } else { 34 }));
+        assert!(!is_settled(|at| 34 + at));
+        assert!(!is_settled(|at| if at < 55 { 34 } else { 60 }));
         assert_eq!(
-            trend(hour, |at| at),
-            Some(MemoryTrend {
+            verdict(HOUR, 0, |at| at),
+            MemoryVerdict::Grew(MemoryTrend {
                 second_quarter_max_bytes: 29 * MIB,
                 last_quarter_max_bytes: 59 * MIB,
                 limit_bytes: 29 * MIB + 29 * MIB / 100 * 10 + 4 * MIB,
             })
         );
-        // A short run is all fill.
-        assert_eq!(trend(Duration::from_secs(1_800), |at| at), None);
+
+        // A run that cannot say it says why, in the report too.
+        assert_eq!(
+            verdict(HOUR, 3, |_| 34).to_string(),
+            "not judged, a fault ended the daemon (3 time(s))"
+        );
+        assert_eq!(
+            verdict(30, 0, |_| 34).to_string(),
+            "not judged, the run was shorter than 40 minutes"
+        );
+        assert_eq!(
+            serde_json::to_value(verdict(HOUR, 3, |_| 34)).expect("json"),
+            serde_json::json!({
+                "verdict": "not-judged",
+                "reason": "a fault ended the daemon (3 time(s))",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(verdict(HOUR, 0, |_| 34)).expect("json")["verdict"],
+            "settled"
+        );
     }
 
     #[test]

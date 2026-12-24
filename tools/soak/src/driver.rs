@@ -24,7 +24,7 @@ use vapor_e2e::wait;
 use crate::Failure;
 use crate::drive::{DriveCloud, Outcome};
 use crate::faults::{FaultKind, FaultPlan};
-use crate::health::HealthMonitor;
+use crate::health::{HealthMonitor, MemoryVerdict};
 use crate::model::{Expected, Model, SyncMode, Violation, directories_of};
 use crate::proxy::CutProxy;
 use crate::reaper::Reaped;
@@ -204,6 +204,8 @@ pub struct Driver {
     /// The readings of the `quiet` phases alone, a second apart: what
     /// the daemon costs a device with nothing to sync.
     quiet_health: HealthMonitor,
+    /// How the memory went, once the run is over.
+    memory: MemoryVerdict,
     throttle: Option<ThrottleScript>,
     image: Option<DiskImage>,
     local_image: Option<DiskImage>,
@@ -448,6 +450,7 @@ impl Driver {
             db,
             health: HealthMonitor::new(),
             quiet_health: HealthMonitor::new(),
+            memory: MemoryVerdict::default(),
             throttle,
             image,
             local_image,
@@ -832,7 +835,6 @@ impl Driver {
             .as_ref()
             .map(|_| crate::drive::daemon_requests(&self.home.daemon_log()))
             .transpose()?;
-        let memory_trend = self.health.memory_trend(self.started.elapsed());
         let crash_phases_clean = self
             .phases
             .iter()
@@ -850,8 +852,7 @@ impl Driver {
                 rss_budget_bytes: RSS_BUDGET_BYTES,
                 cpu_avg_within_budget: health.cpu_avg_percent <= CPU_BUDGET_PERCENT,
                 cpu_budget_percent: CPU_BUDGET_PERCENT,
-                memory_settled: memory_trend.map(|trend| trend.is_settled()),
-                memory_trend,
+                memory: self.memory.clone(),
                 crashes_recovered_without_loss: crash_phases_clean,
                 every_phase_converged: !self
                     .violations
@@ -1027,18 +1028,15 @@ impl Driver {
         {
             self.violations.push(violation);
         }
-        let trend = self.health.memory_trend(self.started.elapsed());
-        if let Some(trend) = trend.filter(|trend| !trend.is_settled()) {
+        self.memory = self
+            .health
+            .memory_verdict(self.started.elapsed(), self.crashes);
+        self.note(format!("memory: {}", self.memory));
+        if matches!(self.memory, MemoryVerdict::Grew(_)) {
             self.violations.push(Violation {
                 kind: "memory-growth".to_string(),
                 path: String::new(),
-                detail: format!(
-                    "the daemon held {} MiB at most in the last quarter of the run and {} MiB in the \
-                     second one; the limit is {} MiB",
-                    trend.last_quarter_max_bytes >> 20,
-                    trend.second_quarter_max_bytes >> 20,
-                    trend.limit_bytes >> 20
-                ),
+                detail: self.memory.to_string(),
             });
         }
         Ok(())

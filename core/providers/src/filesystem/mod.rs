@@ -2713,7 +2713,8 @@ impl Provider for FilesystemProvider {
                 self.settle_deletion_checks(&taken);
                 // It logs what stays there until the next start, and the poll goes
                 // on. For a root that is away it is still due at the next poll.
-                let _ = self.sweep_comparing(&root, |_| false);
+                let _ =
+                    self.sweep_comparing(&root, |_| false, deletions::NextSweep::AtTheNextStart);
                 let edge = self.volume_edge(&root);
                 self.feed
                     .poll_within(&root, &self.tags, &edge, cursor, max_changes)
@@ -2923,13 +2924,16 @@ fn remove_empty_trash_folders(root: &Path, taken: &Path) {
 /// `seen` describes: the size and the modification time that the caller
 /// read, which is the comparison the engine makes everywhere else.
 fn holds_what_was_seen(cloud: &TakenRoot, taken: &Path, seen: &RemoteEntry) -> bool {
-    let there = cloud.open().and_then(|open| open.look_at_file(taken));
-    there.is_ok_and(|(_, metadata)| {
-        metadata.is_file()
-            && seen.kind == RemoteEntryKind::File
-            && metadata.len() == seen.size_bytes
-            && metadata.modified().ok() == Some(seen.modified_at)
-    })
+    is_what_was_seen(cloud, taken, seen).unwrap_or(false)
+}
+
+/// [`holds_what_was_seen`], with the error of a look that failed.
+fn is_what_was_seen(cloud: &TakenRoot, taken: &Path, seen: &RemoteEntry) -> io::Result<bool> {
+    let (_, metadata) = cloud.open()?.look_at_file(taken)?;
+    Ok(metadata.is_file()
+        && seen.kind == RemoteEntryKind::File
+        && metadata.len() == seen.size_bytes
+        && metadata.modified().ok() == Some(seen.modified_at))
 }
 
 /// The name of the day folder for `at`, in UTC: `2026-11-29`. The
@@ -3583,7 +3587,7 @@ fn upload_write_error(remote_path: &RemotePath, action: &str, error: &io::Error)
 /// The cloud folder has no room for an upload to `remote_path`.
 fn cloud_full(remote_path: &RemotePath) -> ProviderError {
     ProviderError::storage_full(format!(
-        "the cloud folder has no room for {remote_path}: its volume is full, or your quota there is used up; free space, then uploads resume"
+        "the cloud folder has no room for {remote_path}: its volume is full, or your quota there is used up; free space or empty the trash of the cloud folder, then uploads resume"
     ))
 }
 
