@@ -9401,9 +9401,9 @@ impl DaemonRuntime {
             for kept in crate::cloud_only_files::kept_by_an_answer(&self.state_db, folder)? {
                 self.kept_folders.keep(&kept, now);
             }
-            let waiting = self.state_db.waiting_deletion_queued_at(folder)?;
+            let queued_at = self.state_db.deletion_queued_at(folder)?;
             self.kept_folders
-                .remove_again(folder, &folders, waiting, now);
+                .remove_again(folder, &folders, queued_at, now);
         }
         let removals: Vec<_> = folders
             .into_iter()

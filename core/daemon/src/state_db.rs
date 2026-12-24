@@ -891,28 +891,29 @@ impl DurableStateDb {
             ])?)
     }
 
-    /// When the deletion of `path` that waits in the queue was queued. One in
-    /// work does not wait: the next deletion does not join it.
-    pub fn waiting_deletion_queued_at(
+    /// When the deletion of `path` that waits in the queue was queued, and the
+    /// one that is in work. The next deletion joins the first and not the
+    /// second.
+    pub fn deletion_queued_at(
         &self,
         path: &Path,
-    ) -> Result<Option<SystemTime>, StateDbError> {
-        self.connection
-            .prepare_cached(
-                "SELECT enqueued_at_ms FROM queue_intents
-                 WHERE path_text = ?1 AND kind = ?2 AND state = ?3 LIMIT 1",
-            )?
-            .query_row(
-                params![
-                    path_to_text(path)?,
-                    intent_kind_label(PendingIntentKind::Delete),
-                    STATE_PENDING
-                ],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .map(millis_to_system_time)
-            .transpose()
+    ) -> Result<(Option<SystemTime>, Option<SystemTime>), StateDbError> {
+        let path = path_to_text(path)?;
+        let queued_at = |state: &str| {
+            self.connection
+                .prepare_cached(
+                    "SELECT enqueued_at_ms FROM queue_intents
+                     WHERE path_text = ?1 AND kind = ?2 AND state = ?3 LIMIT 1",
+                )?
+                .query_row(
+                    params![path, intent_kind_label(PendingIntentKind::Delete), state],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(millis_to_system_time)
+                .transpose()
+        };
+        Ok((queued_at(STATE_PENDING)?, queued_at(STATE_LEASED)?))
     }
 
     /// The paths of the newest queued deletions that have no sync
@@ -964,6 +965,25 @@ impl DurableStateDb {
             |row| row.get::<_, i64>(0),
         )?;
         Ok(count as usize)
+    }
+
+    /// Whether the deletion of `path`, or of something under it, failed for
+    /// good.
+    pub fn a_deletion_failed_at_or_under(&self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM failed_intents
+                 WHERE kind = ?1 AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))
+                 LIMIT 1",
+            )?
+            .exists(params![
+                intent_kind_label(PendingIntentKind::Delete),
+                path_to_text(path)?,
+                lower,
+                upper
+            ])?)
     }
 
     /// Whether the deletion of `path` failed for good since `since`: no try of

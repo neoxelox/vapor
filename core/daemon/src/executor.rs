@@ -8928,7 +8928,23 @@ fn continue_plan_mirror_upload(
             // them queued the removal of the folder next to this
             // upload, and the upload waits for it. Asking for the walk
             // again would make it queue both again, a loop with no
-            // pause for as long as the folder stays.
+            // pause for as long as the folder stays. The folder stays when
+            // the cloud refuses for good to remove it, or something in it.
+            // The next scan asks for both again.
+            match state_db.a_deletion_failed_at_or_under(&plan.local_path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return PlanOutcome::Noop(
+                        "the cloud refuses to remove something in the folder of this name; the next scan asks again",
+                    );
+                }
+                Err(error) => {
+                    return PlanOutcome::Fail {
+                        failure: RetryFailureKind::Transient,
+                        message: format!("cannot read the failures under a folder: {error}"),
+                    };
+                }
+            }
             match state_db.queued_kinds_at(&plan.local_path) {
                 Ok(kinds) if kinds.contains(&PendingIntentKind::Delete) => PlanOutcome::Defer {
                     delay: Duration::from_secs(constants::engine::TYPE_CLASH_WAIT_SECONDS),
@@ -12222,8 +12238,8 @@ fn the_user_removed_the_folder_with(
 /// intent completes. The next one that waits already keeps it.
 fn the_removal_is_over(state_db: &DurableStateDb, env: &mut ExecutionEnv<'_>, local_path: &Path) {
     let none_waits = |folder: &Path| {
-        let waiting = state_db.waiting_deletion_queued_at(folder);
-        matches!(waiting, Ok(None))
+        let queued_at = state_db.deletion_queued_at(folder);
+        matches!(queued_at, Ok((None, _)))
     };
     if none_waits(local_path) {
         env.kept_folders.is_over(local_path);

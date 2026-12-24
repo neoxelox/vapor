@@ -526,18 +526,22 @@ impl KeptFolders {
     }
 
     /// Vapor queues the removal of `folder` again now, for `folders`.
-    /// `waiting` is the time of the deletion that waits in the queue already.
-    /// The new one joins it. One of the user stays one of the user and takes
-    /// all that it finds. One that Vapor queued again is for `folders` too.
+    /// `waiting` is the time of the deletion that waits in the queue already,
+    /// and `in_work` the time of the one that runs. The new one joins the one
+    /// that waits. One of the user stays one of the user and takes all that it
+    /// finds. One that Vapor queued again is for `folders` too. The one in
+    /// work keeps what is known of it: it can go back to the queue.
     pub fn remove_again(
         &mut self,
         folder: &Path,
         folders: &[PathBuf],
-        waiting: Option<SystemTime>,
+        (waiting, in_work): (Option<SystemTime>, Option<SystemTime>),
         now: SystemTime,
     ) {
         let joined = match waiting {
-            None => RemovedAgain::default(),
+            None => in_work
+                .and_then(|queued_at| self.removed_again(folder, queued_at))
+                .unwrap_or_default(),
             Some(queued_at) => match self.removed_again(folder, queued_at) {
                 Some(again) => again,
                 None => return,
@@ -706,8 +710,8 @@ mod tests {
         let mut folders = KeptFolders::default();
         folders.keep(folder, at(5_000));
         let of = [folder.join("f0")];
-        folders.remove_again(folder, &of, None, at(5_000));
-        folders.remove_again(folder, &of, Some(at(5_000)), at(100));
+        folders.remove_again(folder, &of, (None, None), at(5_000));
+        folders.remove_again(folder, &of, (Some(at(5_000)), None), at(100));
         assert!(!folders.is_kept_since(folder, at(100), at(101)));
         assert!(folders.removed_again(folder, at(5_000)).is_some());
 
@@ -749,7 +753,7 @@ mod tests {
         let mut folders = KeptFolders::default();
         // The queue keeps whole milliseconds.
         let now = at(10) + Duration::from_micros(700);
-        folders.remove_again(top, &[top.join("a/f0")], None, now);
+        folders.remove_again(top, &[top.join("a/f0")], (None, None), now);
         assert!(
             ["", "a", "a/f0"]
                 .iter()
@@ -758,12 +762,12 @@ mod tests {
         assert!(!takes(&folders, 10, "b") && !takes(&folders, 10, "a/f0/new"));
 
         // A second answer joins the removal that waits.
-        folders.remove_again(top, &[top.join("b/f1")], Some(at(10)), at(11));
+        folders.remove_again(top, &[top.join("b/f1")], (Some(at(10)), None), at(11));
         assert!(takes(&folders, 10, "a") && takes(&folders, 10, "b"));
 
         // That one is over, and the next one is for its own folders. The
         // removal by the user that is in work since 11 is not that one.
-        folders.remove_again(top, &[top.join("c")], None, at(12));
+        folders.remove_again(top, &[top.join("c")], (None, Some(at(9))), at(12));
         assert!(takes(&folders, 12, "c") && !takes(&folders, 12, "b"));
         assert!(folders.removed_again(top, at(11)).is_none());
         folders.is_over(top);
@@ -776,7 +780,7 @@ mod tests {
         assert!(again.is_some_and(|again| again.is_of(&state_db, &file_in_it, None)));
 
         // The removal by the user that waits stays one of the user.
-        folders.remove_again(top, &[top.join("c")], Some(at(13)), at(14));
+        folders.remove_again(top, &[top.join("c")], (Some(at(13)), None), at(14));
         assert!(!folders.has_a_mark(top));
     }
 
