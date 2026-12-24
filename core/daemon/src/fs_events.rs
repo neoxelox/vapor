@@ -26,6 +26,8 @@ pub enum FsEventKind {
     Modified,
     Removed,
     Renamed,
+    /// Not the content ([`WatchEventKind::Attributes`]).
+    Attributes,
     Other,
 }
 
@@ -1211,6 +1213,7 @@ fn fs_event_kind(kind: WatchEventKind) -> FsEventKind {
         WatchEventKind::Modified => FsEventKind::Modified,
         WatchEventKind::Removed => FsEventKind::Removed,
         WatchEventKind::Renamed => FsEventKind::Renamed,
+        WatchEventKind::Attributes => FsEventKind::Attributes,
         WatchEventKind::Other => FsEventKind::Other,
     }
 }

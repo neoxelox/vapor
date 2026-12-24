@@ -71,6 +71,11 @@ Target modules with heavy coverage expected in `core/daemon`:
   next event of its file, is read one time for each step of its
   wait while the file goes on changing, and takes its op-id out of
   the record of the uploads of the path.
+- `runtime_file_moved_over_tests.rs`: another file with the size and the
+  date of a synced one takes its path in eight ways, and the folder above
+  moves in seven ways, at once or some seconds later. The cloud gets what
+  is here then, on a volume with numbers and on one with none. Tier 1 runs
+  a part, and the release gate runs every case (`scripts/perf.sh`).
 - `runtime_file_number_tests.rs`: another file with the size and the
   time of the synced one is an edit in each mode, a thousand equal
   copies ask the cloud nothing, a restore and a first number read no
@@ -281,7 +286,7 @@ Integration tests must stay fast. Each test uses its own `TempDir`,
 cleans up automatically, and avoids real network. Fixtures with
 thousands of files belong to Tier 2 perf runs, not Tier 1.
 
-### Table of both sides at one folder (Tier 1 a third; release gate all)
+### Tables of what happens at one folder (Tier 1 one case of each kind; release gate all)
 
 `core/daemon/src/runtime_same_folder_tests.rs`. Each state of the cloud (the
 folder as before, moved, emptied, or removed, with and without a new entry at
@@ -289,15 +294,23 @@ its place) meets each state of this device (the old folder, a new one, a copy,
 a file, nothing), with and without a move that the cloud is owed, by the feed
 and by a scan, and in both mirrors. One check holds for all 406: no content
 that somebody wrote is lost, the work ends or asks, and both sides are equal.
-Tier 1 runs 143 of them, the same ones each time, with each of the 56 pairs of
-states in `two-way`. `scripts/perf.sh` runs all in four forms: as it is, with a
+Tier 1 runs 90 of them, the same ones each time: in `two-way` each of the 56
+pairs of states one time, with the other choices by turns, a quarter of the
+pairs in each mirror, and each case that found a fault. No pair of two choices
+is left out in `two-way`. `scripts/perf.sh` runs all in four forms: as it is, with a
 cloud that gives ids for its folders only (a folder on a disk), with one that
 gives none (exFAT, a share, and Windows today), and as on a volume that does not
 tell two folders at one path apart. A copy counts as the old folder in the last
 form, so for a copy it asks for less: each content is on a side or in a trash.
-Two forms name their known gaps (`is_a_known_gap`): one of the 406 with ids
-for folders only, which loses no content, and 17 without ids. A named gap that is
-none any more makes the table red.
+One form names its known gaps (`is_a_known_gap`): 16 of the 406 without ids. A
+named gap that is none any more makes the table red.
+
+Two more tables work the same way. `runtime_folder_into_itself_tests.rs` has
+seven small ones of a folder that a move would put into itself, with 142 cases,
+45 of them in Tier 1. The table of another folder at the old place, where only
+the files tell the two apart, has 80 and 20 (`runtime_cloud_rename_tests.rs`).
+In both, Tier 1 runs each kind of each choice at least one time. A test counts
+the cases of each table, and it is red when Tier 1 leaves out a kind.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 

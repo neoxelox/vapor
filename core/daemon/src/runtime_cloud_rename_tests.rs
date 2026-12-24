@@ -8,7 +8,7 @@
 //! the daemon, change the cloud, and start a daemon again.
 
 use super::tests::{
-    CallGate, LocalTreeState, OfflineFixture, local_tree_state, names_in,
+    CallGate, LocalTreeState, OfflineFixture, files_that_left, local_tree_state, names_in,
     offline_fixture_with_synced, timestamp_ms,
 };
 use super::*;
@@ -25,6 +25,8 @@ use vapor_shared::SyncMode;
 
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
+#[path = "runtime_file_moved_over_tests.rs"]
+mod file_moved_over;
 #[path = "runtime_file_number_tests.rs"]
 mod file_numbers;
 #[path = "runtime_late_move_tests.rs"]
@@ -1236,12 +1238,20 @@ impl Device {
         {
             record(path, FsEventKind::Renamed);
         }
+        let left = files_that_left(&running.watched, &current);
         for (path, state) in &current {
             if running.watched.get(path) != Some(state) && !hidden(path) {
                 // A folder that appeared is one event, as a watcher
-                // reports a folder that was renamed into place.
+                // reports a folder that was renamed into place. One that got
+                // another entry has another time.
+                if state.0 && running.watched.contains_key(path) {
+                    record(path, FsEventKind::Attributes);
+                    continue;
+                }
                 record(path, FsEventKind::Renamed);
-                if !state.0 {
+                let only_moved =
+                    !running.watched.contains_key(path) && left.contains(&(state.1, state.2));
+                if !state.0 && !only_moved {
                     record(path, FsEventKind::Modified);
                 }
             }
@@ -12271,6 +12281,36 @@ fn another_folder_at_the_old_place(
 /// device by the time that Vapor reads that.
 /// What is wrong at the end of each case, or nothing.
 fn what_goes_wrong_with_another_folder(acts: Acts, tells: Tells) -> String {
+    ANOTHER_FOLDER
+        .map(|how| what_goes_wrong_with(how, acts, tells))
+        .concat()
+}
+
+const ANOTHER_FOLDER: [AnotherFolder; 11] = [
+    AnotherFolder::Circle,
+    AnotherFolder::Swap,
+    AnotherFolder::MovedThenNew("new.txt"),
+    AnotherFolder::MovedThenNew("a.txt"),
+    AnotherFolder::RemovedThenNew("new.txt"),
+    AnotherFolder::RemovedThenNew("a.txt"),
+    AnotherFolder::RemovedThenAnother,
+    AnotherFolder::Restored,
+    AnotherFolder::RestoredInPart,
+    AnotherFolder::SavedAsAWhole,
+    AnotherFolder::RemovedWithItsOnlyFile,
+];
+
+/// After the move of the cloud the folder is not at `in` any more, so the user
+/// cannot move it.
+fn can_be(how: AnotherFolder, acts: Acts) -> bool {
+    let moves = matches!(
+        how,
+        AnotherFolder::Circle | AnotherFolder::Swap | AnotherFolder::MovedThenNew(_)
+    );
+    acts != Acts::AfterTheMove || !moves
+}
+
+fn what_goes_wrong_with(how: AnotherFolder, acts: Acts, tells: Tells) -> String {
     crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(tells == Tells::TheFilesOnly);
     let probe = TempDir::new().expect("temp dir");
     let told = crate::root_identity::what_tells_a_folder_inside(probe.path()).is_some();
@@ -12281,31 +12321,12 @@ fn what_goes_wrong_with_another_folder(acts: Acts, tells: Tells) -> String {
         Tells::TheVolume => &[250, 1_000, 6_000],
         Tells::TheFilesOnly | Tells::NoIds => &[1_000],
     };
+    if !can_be(how, acts) {
+        return String::new();
+    }
     let mut wrong = String::new();
-    for how in [
-        AnotherFolder::Circle,
-        AnotherFolder::Swap,
-        AnotherFolder::MovedThenNew("new.txt"),
-        AnotherFolder::MovedThenNew("a.txt"),
-        AnotherFolder::RemovedThenNew("new.txt"),
-        AnotherFolder::RemovedThenNew("a.txt"),
-        AnotherFolder::RemovedThenAnother,
-        AnotherFolder::Restored,
-        AnotherFolder::RestoredInPart,
-        AnotherFolder::SavedAsAWhole,
-        AnotherFolder::RemovedWithItsOnlyFile,
-    ] {
-        // The folder is not at `in` any more, so the user cannot move it.
-        let moves = matches!(
-            how,
-            AnotherFolder::Circle | AnotherFolder::Swap | AnotherFolder::MovedThenNew(_)
-        );
-        if acts == Acts::AfterTheMove && moves {
-            continue;
-        }
-        for step_ms in steps {
-            wrong += &another_folder_at_the_old_place(how, acts, *step_ms, tells);
-        }
+    for step_ms in steps {
+        wrong += &another_folder_at_the_old_place(how, acts, *step_ms, tells);
     }
     wrong
 }
@@ -13002,21 +13023,56 @@ fn files_at_the_old_place_of_a_folder_whose_move_is_owed_stay() {
     }
 }
 
-#[test]
-fn another_folder_at_the_old_place_loses_no_file_where_only_the_files_tell_it_apart() {
+/// The kinds of the table: how, when, and what does not tell the folders apart.
+/// Tier 1 runs one case in four, and the release gate all (`scripts/perf.sh`).
+const ONLY_THE_FILES_TELL: ([usize; 3], usize) = ([11, 4, 2], 4);
+
+const WHEN: [Acts; 4] = [
+    Acts::BeforeTheFeed,
+    Acts::AtTheSameTime,
+    Acts::AfterTheMove,
+    Acts::WhileVaporIsStopped,
+];
+
+fn where_only_the_files_tell_it_apart(part: same_folder::Part) {
+    let (kinds, every) = ONLY_THE_FILES_TELL;
     let mut wrong = String::new();
-    for tells in [Tells::TheFilesOnly, Tells::NoIds] {
-        for acts in [
-            Acts::BeforeTheFeed,
-            Acts::AtTheSameTime,
-            Acts::AfterTheMove,
-            Acts::WhileVaporIsStopped,
-        ] {
-            wrong += &what_goes_wrong_with_another_folder(acts, tells);
-        }
+    for [how, acts, tells] in same_folder::cases(part, kinds, every) {
+        let tells = [Tells::TheFilesOnly, Tells::NoIds][tells];
+        wrong += &what_goes_wrong_with(ANOTHER_FOLDER[how], WHEN[acts], tells);
     }
     assert!(wrong.is_empty(), "\n{wrong}");
 }
+
+#[test]
+fn another_folder_at_the_old_place_loses_no_file_where_only_the_files_tell_it_apart() {
+    where_only_the_files_tell_it_apart(same_folder::Part::TierOne);
+}
+
+#[test]
+#[ignore = "80 cases: the release gate runs them (scripts/perf.sh)"]
+fn the_whole_table_of_another_folder_at_the_old_place() {
+    where_only_the_files_tell_it_apart(same_folder::Part::All);
+}
+
+/// Tier 1 leaves out no kind, and the release gate no case.
+#[test]
+fn tier_one_runs_each_kind_of_another_folder_at_the_old_place() {
+    use same_folder::{Part, cases, count_of};
+    let (kinds, every) = ONLY_THE_FILES_TELL;
+    count_of(kinds, every);
+    let that_can_be = |part: Part| {
+        let mut cases = cases(part, kinds, every);
+        cases.retain(|[how, acts, _]| can_be(ANOTHER_FOLDER[*how], WHEN[*acts]));
+        cases
+    };
+    let tier_one = that_can_be(Part::TierOne);
+    assert_eq!((that_can_be(Part::All).len(), tier_one.len()), (80, 20));
+    for how in 0..ANOTHER_FOLDER.len() {
+        assert!(tier_one.iter().any(|case| case[0] == how), "{how}");
+    }
+}
+
 #[test]
 fn what_the_user_does_after_both_sides_moved_an_entry_back_stands() {
     use Then::*;

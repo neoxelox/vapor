@@ -383,6 +383,22 @@ pub(crate) fn discards_of_this_thread() -> usize {
     DISCARDS.with(std::cell::Cell::get)
 }
 
+/// Where the folders of this device were before, as far as the index knows it.
+/// Each folder is asked about one time: for the reports of one tick.
+pub(crate) struct PlacesBefore<'a> {
+    local_root: &'a Path,
+    of_folders: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl<'a> PlacesBefore<'a> {
+    pub(crate) fn new(local_root: &'a Path) -> Self {
+        Self {
+            local_root,
+            of_folders: Default::default(),
+        }
+    }
+}
+
 impl DurableStateDb {
     pub fn open_default() -> Result<Self, StateDbError> {
         Self::open(runtime_paths::sqlite_database_path())
@@ -1337,6 +1353,24 @@ impl DurableStateDb {
             .prepare_cached("DELETE FROM queue_intents WHERE id = ? AND state = ?")?
             .execute(params![id, STATE_LEASED])?;
         Ok(changed > 0)
+    }
+
+    /// Puts the uploads of `path` that wait off until `until`.
+    #[cfg(test)]
+    pub(crate) fn put_off_uploads_of(&mut self, path: &Path, until: SystemTime) {
+        self.connection
+            .execute(
+                "UPDATE queue_intents SET available_at_ms = MAX(available_at_ms, ?1)
+                 WHERE path_text = ?2 AND kind IN (?3, ?4) AND state = ?5",
+                params![
+                    system_time_to_millis(until).expect("a time"),
+                    path_to_text(path).expect("a path"),
+                    intent_kind_label(PendingIntentKind::Upload),
+                    intent_kind_label(PendingIntentKind::Rename),
+                    STATE_PENDING,
+                ],
+            )
+            .expect("put the uploads off");
     }
 
     /// Ends the leased intent `id` when the queue holds another intent
@@ -4350,6 +4384,86 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// [`Self::compare_the_content_of`] for a path that another file can have
+    /// taken. A row with the number of its file needs none: another file has
+    /// another number. Returns whether the row cannot tell the two apart.
+    pub(crate) fn compare_a_file_with_no_number(
+        &mut self,
+        path: &Path,
+    ) -> Result<bool, StateDbError> {
+        let changed = self
+            .connection
+            .prepare_cached(
+                "UPDATE sync_index SET local_modified_at_ms = NULL
+                 WHERE path_text = ? AND local_number IS NULL",
+            )?
+            .execute(params![path_to_text(path)?])?;
+        Ok(changed > 0)
+    }
+
+    /// [`Self::compare_the_content_of`] for a file that a program wrote into at
+    /// `path`. When a folder above it got another name and the cloud did not
+    /// follow yet, its row is still where the folder was. Returns each path at
+    /// which the file can have a row, or work that is under way.
+    pub(crate) fn compare_a_changed_file(
+        &mut self,
+        path: &Path,
+        places: &mut PlacesBefore<'_>,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let mut paths = vec![path.to_path_buf()];
+        if self.sync_index(path)?.is_none()
+            && let (Some(folder), Some(name)) = (path.parent(), path.file_name())
+        {
+            let before = self.places_before(folder, places)?;
+            paths.extend(before.into_iter().map(|place| place.join(name)));
+        }
+        for path in &paths {
+            self.compare_the_content_of(path)?;
+        }
+        Ok(paths)
+    }
+
+    /// The other paths at which the index can have the folder that is at `folder`
+    /// now: it got another name, or one of the folders above it did. The number
+    /// of a folder says where it was.
+    fn places_before(
+        &self,
+        folder: &Path,
+        places: &mut PlacesBefore<'_>,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        if folder == places.local_root || !folder.starts_with(places.local_root) {
+            return Ok(Vec::new());
+        }
+        if let Some(known) = places.of_folders.get(folder) {
+            return Ok(known.clone());
+        }
+        let mut before = match crate::root_identity::what_tells_a_folder_inside(folder) {
+            Some(mark) => self.folders_with_the_mark(&mark)?,
+            None => Vec::new(),
+        };
+        if let (Some(above), Some(name)) = (folder.parent(), folder.file_name()) {
+            let above = self.places_before(above, places)?;
+            before.extend(above.into_iter().map(|above| above.join(name)));
+        }
+        before.retain(|place| place != folder);
+        before.sort();
+        before.dedup();
+        places
+            .of_folders
+            .insert(folder.to_path_buf(), before.clone());
+        Ok(before)
+    }
+
+    /// The paths at which the index knows the folder that `mark` tells.
+    fn folders_with_the_mark(&self, mark: &str) -> Result<Vec<PathBuf>, StateDbError> {
+        let paths = self
+            .connection
+            .prepare_cached("SELECT path_text FROM sync_folders WHERE folder_here = ?")?
+            .query_map(params![mark], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths.into_iter().map(path_from_text).collect())
+    }
+
     /// Takes the time of the file here off the row of `path` and of each file
     /// under it. The rows came to the path on names, sizes, and times, which
     /// another file can have too. The next look reads each file one time: the
@@ -7351,6 +7465,9 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          );
          CREATE INDEX IF NOT EXISTS idx_sync_folders_remote_id
              ON sync_folders(remote_id);
+         -- A file with no row can have one where its folder was.
+         CREATE INDEX IF NOT EXISTS idx_sync_folders_folder_here
+             ON sync_folders(folder_here);
          -- A name of this device that still has to go to the cloud as
          -- one move of the cloud object.
          CREATE TABLE IF NOT EXISTS name_carries (
@@ -11196,6 +11313,59 @@ mod tests {
             database.remove_name_carry(&carry.new).expect("made");
             assert_eq!(record(&mut database, "1:20").as_deref(), Some("1:20"));
         }
+    }
+
+    /// Many new files come into one folder. The index is asked one time for each
+    /// folder, whatever the count of its files. The row of a file is found where
+    /// its folder was, also when the index knows a folder below it at both
+    /// places.
+    #[test]
+    fn a_changed_file_is_found_where_its_folder_was() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let root = temp.path();
+        let mark = |path: &str| crate::root_identity::what_tells_a_folder_inside(&root.join(path));
+        std::fs::create_dir_all(root.join("new/a")).expect("folders");
+        if mark("new").is_none() {
+            return;
+        }
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        for (path, told) in [("old", "new"), ("old/a", "new/a"), ("new/a", "new/a")] {
+            database
+                .record_synced_folder_as(&root.join(path), path, mark(told), timestamp_ms(1))
+                .expect("a folder");
+        }
+        let row = root.join("old/a/index.js");
+        database
+            .set_sync_index(
+                &row,
+                "hash",
+                4,
+                Some(timestamp_ms(1)),
+                Some(timestamp_ms(1)),
+                "op-row",
+                timestamp_ms(1),
+            )
+            .expect("row");
+        let mut places = PlacesBefore::new(root);
+        for file in 0..1_000 {
+            let file = root.join(format!("new/a/{file}.js"));
+            database
+                .compare_a_changed_file(&file, &mut places)
+                .expect("a new file");
+        }
+        assert_eq!(places.of_folders.len(), 2);
+        let time = |database: &DurableStateDb| {
+            let row = database.sync_index(&row).expect("read").expect("the row");
+            row.local_modified_at
+        };
+        assert!(time(&database).is_some(), "no report names this file");
+
+        let changed = root.join("new/a/index.js");
+        let paths = database
+            .compare_a_changed_file(&changed, &mut places)
+            .expect("the changed file");
+        assert_eq!(paths, vec![changed, row.clone()]);
+        assert!(time(&database).is_none());
     }
 
     /// Another folder took the path of a synced one. The rows of the files that

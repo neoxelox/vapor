@@ -39,7 +39,7 @@ use vapor_providers::{
 use vapor_shared::constants;
 
 use crate::clock::{Clock, SystemClock};
-use crate::event_intents::PendingIntentKind;
+use crate::event_intents::{NewContent, PendingIntentKind};
 use crate::files_aside::FileAside;
 use crate::local_hash::{DisplacedFileCheck, LocalFileHash, LocalHashes, TouchedFileCheck};
 use crate::local_version::LocalVersion;
@@ -404,6 +404,13 @@ impl ChangesNotQueued<'_> {
                 .any(|path| scheduler.scheduled_intent(path).is_some())
         })
     }
+
+    /// What one of them in its quiet window says about the content at `path`.
+    /// One that is past it took the time off the row already.
+    fn new_content_at(&self, path: &Path) -> Option<NewContent> {
+        self.recorder?
+            .with_state(|changes| changes.new_content_at(path))
+    }
 }
 
 /// Everything stage work needs beyond the app + durable queue. The
@@ -531,6 +538,9 @@ pub struct StagedExecutor {
     active: BTreeMap<i64, ActiveExecution>,
     /// The paths in work, each by its [`path_in_work_key`].
     active_paths: BTreeSet<String>,
+    /// The intents in work whose file changed here since their work began: what
+    /// a worker read of the file before says nothing any more.
+    changed_in_work: BTreeSet<i64>,
     /// Paths that a test takes for work under way.
     #[cfg(test)]
     held_in_work: BTreeSet<PathBuf>,
@@ -1133,6 +1143,7 @@ impl StagedExecutor {
         Self {
             active: BTreeMap::new(),
             active_paths: BTreeSet::new(),
+            changed_in_work: BTreeSet::new(),
             #[cfg(test)]
             held_in_work: BTreeSet::new(),
             clock,
@@ -2373,6 +2384,7 @@ impl StagedExecutor {
                         stage_started_inst,
                     }));
                 }
+                take_a_report_that_waits(env, state_db, &plan.local_path, now)?;
                 self.jobs.dispatch(
                     intent.id,
                     job_context(app, env, &self.clock, &self.root_identity),
@@ -2944,6 +2956,10 @@ impl StagedExecutor {
                                     ("remote_hash", remote_hash),
                                 ],
                             );
+                            // The file was read: its row can say so again.
+                            if let Some(version) = local_version_of_the_hashed_file(&plan) {
+                                state_db.set_sync_index_local_version(&plan.local_path, version)?;
+                            }
                             state_db.enqueue_intent(
                                 &intent.path,
                                 PendingIntentKind::Download,
@@ -4146,6 +4162,7 @@ impl StagedExecutor {
                     self.an_ignore_file_landed |= env
                         .path_filter
                         .is_some_and(|filter| filter.is_ignore_file(&plan.local_path));
+                    let changed_in_work = self.changed_in_work.remove(&intent.id);
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
                             env,
@@ -4153,7 +4170,7 @@ impl StagedExecutor {
                             &intent,
                             &plan,
                             &outcome.content_hash,
-                            displaced.as_ref(),
+                            (displaced.as_ref(), changed_in_work),
                             now,
                         )
                     } else {
@@ -4271,6 +4288,8 @@ impl StagedExecutor {
                                 landed.version.map(|version| version.modified_at),
                                 now,
                             );
+                            env.local_echoes
+                                .note_as_left(&path_key(&plan.local_path), &plan.local_path);
                             record_download_index(
                                 state_db,
                                 &plan,
@@ -5650,6 +5669,7 @@ impl StagedExecutor {
             .staging_path
             .clone()
             .expect("download plans always carry a staging path");
+        take_a_report_that_waits(env, state_db, &plan.local_path, now)?;
         self.jobs.dispatch(
             intent.id,
             context_of_a_change(
@@ -5710,6 +5730,11 @@ impl StagedExecutor {
         intent: &DurableIntentRecord,
         report: &mut StagedExecutorReport,
     ) -> Result<(), StateDbError> {
+        // The row says what this work read. The file changed since, and it can
+        // look the same.
+        if self.changed_in_work.remove(&intent.id) {
+            state_db.compare_the_content_of(&intent.path)?;
+        }
         if !state_db.complete_leased(intent.id)? {
             // The row is gone or no longer leased: a recovered-elsewhere
             // or externally-mutated intent. Dropping this one execution is
@@ -5739,6 +5764,19 @@ impl StagedExecutor {
         // fails leaves the count and the waits of this intent right.
         self.folder_pairs
             .forget_answers_about(state_db, &intent.path)
+    }
+
+    /// The watcher said that the file at `path` changed. What a worker read of it
+    /// before, for work that is under way, is a hash of the file as it was.
+    pub(crate) fn a_file_changed(&mut self, path: &Path) {
+        if self.active_paths.is_empty() || !self.active_paths.contains(&path_in_work_key(path)) {
+            return;
+        }
+        let active = &self.active;
+        self.changed_in_work.retain(|id| active.contains_key(id));
+        let in_work = active.values().filter(|work| work.intent.path == path);
+        self.changed_in_work
+            .extend(in_work.map(|work| work.intent.id));
     }
 
     /// Whether a deletion of the old place of a move is past its plan:
@@ -8064,6 +8102,17 @@ fn plan_intent(
             now,
             "this device stores the path under a spelling that an ignore rule hides",
         );
+    }
+
+    if matches!(
+        intent.kind,
+        PendingIntentKind::Download | PendingIntentKind::ApplyRemoteDelete
+    ) && let Err(error) = take_a_report_that_waits(env, state_db, &intent.path, now)
+    {
+        return PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot note a changed file: {error}"),
+        };
     }
 
     match intent.kind {
@@ -11425,9 +11474,15 @@ fn apply_local_move(
     // source that changed in that time is not the cloud object any
     // more, and a file that appeared at the target must not be
     // replaced: the download takes over, and it keeps both.
-    let untouched = fs::symlink_metadata(&source.path)
-        .ok()
-        .filter(|metadata| metadata.is_file() && source.is_the_file(metadata));
+    // The watcher can have said since that the source changed, and it looks the
+    // same: its row says it, and a report that waits.
+    let row_now = match take_a_report_that_waits(env, state_db, &source.path, now) {
+        Ok(false) => state_db.sync_index(&source.path).ok().flatten(),
+        Ok(true) | Err(_) => None,
+    };
+    let untouched = fs::symlink_metadata(&source.path).ok().filter(|metadata| {
+        metadata.is_file() && row_now.is_some_and(|row| row.is_the_file(metadata))
+    });
     #[cfg(test)]
     hooks::run(&hooks::BEFORE_A_LOCAL_MOVE);
     // The time of the file that was compared. A program can save the file
@@ -11457,6 +11512,8 @@ fn apply_local_move(
         local.map(|local| local.modified_at),
         now,
     );
+    env.local_echoes
+        .note_as_left(&path_key(&plan.local_path), &plan.local_path);
     write_sync_index_entry(
         state_db,
         &plan,
@@ -12526,6 +12583,41 @@ fn touched_file_check(
         local_root: Some(local_root.to_path_buf()),
         rows,
         algorithm,
+    }
+}
+
+/// The cloud has news for the file at `path`. When a report of the watcher waits
+/// that says the file changed here too, its row loses the time first: the size
+/// and the time can be the same, and the content decides then. A report of a
+/// write of this daemon says nothing new. Returns whether the row can no longer
+/// say what is at the path, and neither can a look from before.
+fn take_a_report_that_waits(
+    env: &ExecutionEnv<'_>,
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    if env.sync_mode != vapor_shared::SyncMode::TwoWay {
+        return Ok(false);
+    }
+    let Some(said) = env.changes_not_queued.new_content_at(path) else {
+        return Ok(false);
+    };
+    let is_a_file_of_the_user = fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_file()
+            && !env.local_echoes.is_as_written(
+                &path_key(path),
+                &metadata,
+                said == NewContent::Written,
+                now,
+            )
+    });
+    if !is_a_file_of_the_user {
+        return Ok(false);
+    }
+    match said {
+        NewContent::Written => state_db.compare_the_content_of(path).map(|()| true),
+        NewContent::AnotherFile => state_db.compare_a_file_with_no_number(path),
     }
 }
 
@@ -14251,6 +14343,15 @@ fn apply_remote_delete_locally(
     }
     #[cfg(test)]
     hooks::run(&hooks::AT_THE_LOOK_OF_A_REMOVAL);
+    let changed_since = match take_a_report_that_waits(env, state_db, path, now) {
+        Ok(changed_since) => changed_since,
+        Err(error) => {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot note a changed file: {error}"),
+            };
+        }
+    };
     // The same for the ignore rules: with rules that nobody knows, the
     // path can hold what the user hid.
     // Its folder can have got a spelling that a rule hides, too. Both go
@@ -14304,8 +14405,10 @@ fn apply_remote_delete_locally(
                 };
             }
             // With no file at the path when the caller compared it, the one
-            // that is there now came after that look.
-            let came_later = judged.is_none() && env.sync_mode == vapor_shared::SyncMode::TwoWay;
+            // that is there now came after that look. A file that changed since
+            // can have the size and the time of that look.
+            let came_later = changed_since
+                || (judged.is_none() && env.sync_mode == vapor_shared::SyncMode::TwoWay);
             let discarded = if came_later {
                 Ok(Discarded::AnotherOneStays(path.to_path_buf()))
             } else {
@@ -14578,7 +14681,10 @@ fn remove_dir_preserving_unsynced(
                 state_db
                     .mark_sync_index_hidden(&child, now)
                     .map_err(|error| format!("cannot mark the row of a hidden file: {error}"))?;
-            } else if child_delete_is_safe(state_db, &child, &metadata, local_hashes)? {
+            } else if !take_a_report_that_waits(env, state_db, &child, now)
+                .map_err(|error| format!("cannot note a changed file: {error}"))?
+                && child_delete_is_safe(state_db, &child, &metadata, local_hashes)?
+            {
                 let judged = (metadata.len(), metadata.modified().ok());
                 match discard_local(env, &child, Some(judged), now) {
                     Ok(Discarded::AnotherOneStays(at)) => {
@@ -14902,9 +15008,24 @@ fn apply_downloaded_payload_keep_both(
     intent: &DurableIntentRecord,
     plan: &TransferPlan,
     incoming_hash: &str,
-    displaced_hash: Option<&LocalFileHash>,
+    (displaced_hash, changed_in_work): (Option<&LocalFileHash>, bool),
     now: SystemTime,
 ) -> Result<DownloadApply, String> {
+    // The file can have changed after the worker read it, and look the same. The
+    // download waits one time for the report of it, when the file can still be the
+    // one that synced last or the one that comes. Then the worker reads the file
+    // again. With another report by then, both versions stay.
+    let changed_since = take_a_report_that_waits(env, state_db, &plan.local_path, now)
+        .map_err(|error| format!("cannot note a changed file: {error}"))?
+        || changed_in_work;
+    let waited_for_it = (intent.last_error.as_deref())
+        .is_some_and(|text| text.starts_with(constants::engine::SOURCE_CHANGED_WAIT_PREFIX));
+    let can_need_no_copy = displaced_hash.is_some_and(|hash| hash.was(incoming_hash))
+        || has_the_size_of_its_row(state_db, &plan.local_path)?;
+    if changed_since && !waited_for_it && can_need_no_copy {
+        return Ok(DownloadApply::NameTaken { kept_both: false });
+    }
+    let displaced_hash = displaced_hash.filter(|_| !changed_since);
     // Read the pre-apply index before renaming; it still keys off the
     // canonical path and describes the bytes we are about to displace.
     let mut index = state_db
@@ -15016,6 +15137,15 @@ fn set_the_local_file_aside(plan: &TransferPlan, tries: usize) -> Result<Option<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot set aside local file before apply: {error}")),
     }
+}
+
+/// Whether the file at `path` can hold the bytes that synced last.
+fn has_the_size_of_its_row(state_db: &DurableStateDb, path: &Path) -> Result<bool, String> {
+    let row = state_db
+        .sync_index(path)
+        .map_err(|error| format!("cannot read sync index: {error}"))?;
+    let size = fs::symlink_metadata(path).map(|metadata| metadata.len());
+    Ok(row.is_some_and(|row| size.is_ok_and(|size| size == row.size_bytes)))
 }
 
 /// What a file that a landing moved aside is compared with.
@@ -26786,7 +26916,7 @@ mod tests {
             &intent,
             &plan,
             &hash_hex_of_bytes(b"same bytes"),
-            Some(&displaced),
+            (Some(&displaced), false),
             fixture_now(),
         )
         .expect("apply");
@@ -38604,12 +38734,11 @@ mod tests {
         assert_eq!((report.completed, report.failed), (1, 0));
         assert_eq!(std::fs::read(&local).expect("saved"), b"from a program");
         assert_the_index_calls_it_an_edit(&fixture, &local);
-        let (size_bytes, modified_at) = size_and_time(&local).expect("a file");
         assert!(
-            !fixture.local_echoes.matches_write_state(
+            !fixture.local_echoes.is_as_written(
                 &path_key(&local),
-                size_bytes,
-                modified_at,
+                &std::fs::metadata(&local).expect("a file"),
+                true,
                 fixture_now()
             ),
             "its event is no echo of the landing"

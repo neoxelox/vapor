@@ -394,10 +394,55 @@ const ALL_THERE: [There; 7] = [
     There::RemovedWithAFile,
 ];
 
-#[derive(Clone, Copy, PartialEq)]
-enum Part {
-    AThird,
+/// Which cases of a table run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Part {
+    /// One case of each kind, and each case that found a fault.
+    TierOne,
+    /// All of them, in the release gate (`scripts/perf.sh`).
     All,
+}
+
+/// The cases of a table with so many kinds in each direction, as numbers. Tier 1
+/// runs one in `every` of them: the first direction goes on by one with each step
+/// of the others, so each kind of each direction has its turn.
+pub(super) fn cases<const N: usize>(
+    part: Part,
+    kinds: [usize; N],
+    every: usize,
+) -> Vec<[usize; N]> {
+    let mut cases = vec![[0; N]];
+    for (direction, count) in kinds.into_iter().enumerate() {
+        cases = (cases.into_iter())
+            .flat_map(|case| {
+                (0..count).map(move |kind| {
+                    let mut case = case;
+                    case[direction] = kind;
+                    case
+                })
+            })
+            .collect();
+    }
+    cases.retain(|case| {
+        let others = (1..N).fold(0, |number, at| number * kinds[at] + case[at]);
+        part == Part::All || (case[0] + others).is_multiple_of(every)
+    });
+    cases
+}
+
+/// How many cases a table has and how many of them Tier 1 runs. Panics when Tier 1
+/// leaves out a kind.
+pub(super) fn count_of<const N: usize>(kinds: [usize; N], every: usize) -> (usize, usize) {
+    let tier_one = cases(Part::TierOne, kinds, every);
+    for (direction, count) in kinds.into_iter().enumerate() {
+        for kind in 0..count {
+            assert!(
+                tier_one.iter().any(|case| case[direction] == kind),
+                "kind {kind} of direction {direction} of {kinds:?} is not in Tier 1"
+            );
+        }
+    }
+    (cases(Part::All, kinds, every).len(), tier_one.len())
 }
 
 /// Combinations that found a fault, and that no part leaves out.
@@ -411,12 +456,100 @@ const ALWAYS: [(There, Here, Learns); 3] = [
     ),
 ];
 
+/// Where the old folder is, and how the device learns of the cloud.
+fn ways(here: Here) -> Vec<(OldOne, Learns)> {
+    // A folder that is still at its place is not at `mine`.
+    let old_ones: &[OldOne] = match here {
+        Here::AsBefore | Here::CopyBelow => &[OldOne::NotElsewhere],
+        _ => &[OldOne::NotElsewhere, OldOne::Mine],
+    };
+    let each = [Learns::Feed, Learns::Scan, Learns::ScanWithAFileOwed];
+    (old_ones.iter())
+        .flat_map(|&old_one| each.map(|learns| (old_one, learns)))
+        .collect()
+}
+
 impl Part {
+    /// Tier 1 runs each pair of the two sides one time, and the ways by turns.
     fn has(self, there: There, here: Here, old_one: OldOne, learns: Learns) -> bool {
-        let number = there as usize + here as usize + 2 * (old_one as usize) + learns as usize;
+        let ways = ways(here);
+        let turn = (there as usize + here as usize) % ways.len();
         self == Self::All
-            || number.is_multiple_of(3)
+            || ways[turn] == (old_one, learns)
             || (old_one == OldOne::NotElsewhere && ALWAYS.contains(&(there, here, learns)))
+    }
+
+    /// Tier 1 runs a quarter of the pairs in a mirror, another one for each mode.
+    fn has_in_a_mirror(self, mode: SyncMode, there: There, here: Here) -> bool {
+        let first = if mode == SyncMode::PushOnly { 2 } else { 0 };
+        self == Self::All
+            || (there as usize + here as usize + first).is_multiple_of(4)
+            || ALWAYS.contains(&(there, here, Learns::Feed))
+    }
+}
+
+type Case = (There, Here, OldOne, Learns);
+
+/// Tier 1 leaves out no kind and no pair of kinds, and the release gate no case.
+#[test]
+fn tier_one_runs_each_kind_of_the_table_at_one_folder() {
+    let mut all = 0;
+    let mut kept = Vec::new();
+    for there in ALL_THERE {
+        for here in ALL_HERE {
+            for (old_one, learns) in ways(here) {
+                assert!(Part::All.has(there, here, old_one, learns));
+                all += 1;
+                if Part::TierOne.has(there, here, old_one, learns) {
+                    kept.push((there, here, old_one, learns));
+                }
+            }
+        }
+    }
+    assert_eq!((all, kept.len()), (294, 58));
+    let has = |pair: &dyn Fn(&Case) -> bool| kept.iter().any(pair);
+    for there in ALL_THERE {
+        for here in ALL_HERE {
+            assert!(has(&|case| (case.0, case.1) == (there, here)));
+            for (old_one, learns) in ways(here) {
+                assert!(has(&|case| (case.0, case.3) == (there, learns)));
+                assert!(has(&|case| (case.0, case.2) == (there, old_one)));
+                assert!(has(&|case| (case.1, case.3) == (here, learns)));
+                assert!(has(&|case| (case.1, case.2) == (here, old_one)));
+            }
+        }
+    }
+    for mode in [SyncMode::PullOnly, SyncMode::PushOnly] {
+        let pairs = ALL_THERE.map(|there| ALL_HERE.map(|here| (there, here)));
+        let (all, kept): (Vec<_>, Vec<_>) = pairs
+            .into_iter()
+            .flatten()
+            .map(|(there, here)| {
+                (
+                    (there, here),
+                    Part::TierOne.has_in_a_mirror(mode, there, here),
+                )
+            })
+            .unzip();
+        assert_eq!(
+            (all.len(), kept.iter().filter(|kept| **kept).count()),
+            (56, 16)
+        );
+        let kept: Vec<_> = all
+            .into_iter()
+            .zip(kept)
+            .filter(|(_, kept)| *kept)
+            .collect();
+        assert!(
+            ALL_THERE
+                .iter()
+                .all(|there| kept.iter().any(|(case, _)| case.0 == *there))
+        );
+        assert!(
+            ALL_HERE
+                .iter()
+                .all(|here| kept.iter().any(|(case, _)| case.1 == *here))
+        );
     }
 }
 
@@ -453,14 +586,8 @@ fn only_the_files_tell(there: There, here: Here) -> bool {
 fn all_against(there: There, part: Part) {
     let mut wrong = Vec::new();
     for here in ALL_HERE {
-        for old_one in [OldOne::NotElsewhere, OldOne::Mine] {
-            for learns in [Learns::Feed, Learns::Scan, Learns::ScanWithAFileOwed] {
-                // A folder that is still at its place is not at `mine`.
-                let in_place = matches!(here, Here::AsBefore | Here::CopyBelow);
-                if (in_place && old_one == OldOne::Mine) || !part.has(there, here, old_one, learns)
-                {
-                    continue;
-                }
+        for (old_one, learns) in ways(here) {
+            if part.has(there, here, old_one, learns) {
                 let found = what_is_wrong(SyncMode::TwoWay, there, here, old_one, learns);
                 if !is_a_known_gap(IDS.get(), there, here, learns) {
                     wrong.extend(found);
@@ -477,37 +604,37 @@ fn all_against(there: There, part: Part) {
 
 #[test]
 fn nothing_is_lost_where_the_cloud_changed_nothing() {
-    all_against(There::AsBefore, Part::AThird);
+    all_against(There::AsBefore, Part::TierOne);
 }
 
 #[test]
 fn nothing_is_lost_where_the_cloud_moved_the_folder_away() {
-    all_against(There::MovedAway, Part::AThird);
+    all_against(There::MovedAway, Part::TierOne);
 }
 
 #[test]
 fn nothing_is_lost_where_the_cloud_moved_the_folder_away_and_has_a_new_one() {
-    all_against(There::MovedAwayWithANewOne, Part::AThird);
+    all_against(There::MovedAwayWithANewOne, Part::TierOne);
 }
 
 #[test]
 fn nothing_is_lost_where_the_cloud_moved_each_file_away() {
-    all_against(There::FilesMovedAway, Part::AThird);
+    all_against(There::FilesMovedAway, Part::TierOne);
 }
 
 #[test]
 fn nothing_is_lost_where_the_cloud_removed_the_folder() {
-    all_against(There::Removed, Part::AThird);
+    all_against(There::Removed, Part::TierOne);
 }
 
 #[test]
 fn nothing_is_lost_where_the_cloud_removed_the_folder_and_has_a_new_one() {
-    all_against(There::RemovedWithANewOne, Part::AThird);
+    all_against(There::RemovedWithANewOne, Part::TierOne);
 }
 
 #[test]
 fn nothing_is_lost_where_the_cloud_has_a_file_at_the_place_of_the_folder() {
-    all_against(There::RemovedWithAFile, Part::AThird);
+    all_against(There::RemovedWithAFile, Part::TierOne);
 }
 
 /// A mirror ends equal to the side that it follows, and that side keeps all.
@@ -516,7 +643,7 @@ fn all_in_a_mirror(mode: SyncMode, part: Part) {
     let (old_one, learns) = (OldOne::NotElsewhere, Learns::Feed);
     for there in ALL_THERE {
         for here in ALL_HERE {
-            if part.has(there, here, old_one, learns) {
+            if part.has_in_a_mirror(mode, there, here) {
                 wrong.extend(what_is_wrong(mode, there, here, old_one, learns));
             }
         }
@@ -526,12 +653,12 @@ fn all_in_a_mirror(mode: SyncMode, part: Part) {
 
 #[test]
 fn a_pull_only_mirror_ends_as_the_cloud_whatever_is_at_the_folder() {
-    all_in_a_mirror(SyncMode::PullOnly, Part::AThird);
+    all_in_a_mirror(SyncMode::PullOnly, Part::TierOne);
 }
 
 #[test]
 fn a_push_only_mirror_ends_as_this_device_whatever_is_at_the_folder() {
-    all_in_a_mirror(SyncMode::PushOnly, Part::AThird);
+    all_in_a_mirror(SyncMode::PushOnly, Part::TierOne);
 }
 
 /// What a cloud gives an id.
@@ -559,8 +686,8 @@ thread_local! {
 #[test]
 fn nothing_is_lost_where_only_the_folders_of_the_cloud_have_ids() {
     IDS.set(Ids::ForFolders);
-    all_against(There::MovedAwayWithANewOne, Part::AThird);
-    all_against(There::RemovedWithANewOne, Part::AThird);
+    all_against(There::MovedAwayWithANewOne, Part::TierOne);
+    all_against(There::RemovedWithANewOne, Part::TierOne);
 }
 
 fn the_whole_table(nothing_tells_folders_apart: bool, ids: Ids) {

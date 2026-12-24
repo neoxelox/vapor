@@ -607,6 +607,7 @@ fn map_event_kind(kind: &EventKind) -> WatchEventKind {
         EventKind::Modify(ModifyKind::Name(RenameMode::From)) => WatchEventKind::Removed,
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => WatchEventKind::Created,
         EventKind::Modify(ModifyKind::Name(_)) => WatchEventKind::Renamed,
+        EventKind::Modify(ModifyKind::Metadata(_)) => WatchEventKind::Attributes,
         EventKind::Modify(_) => WatchEventKind::Modified,
         EventKind::Remove(_) => WatchEventKind::Removed,
         _ => WatchEventKind::Other,

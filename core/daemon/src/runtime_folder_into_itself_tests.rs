@@ -4,7 +4,7 @@
 //! user gives that one the name of the first folder. The two moves that the
 //! cloud needs then wait for each other, so one of them goes in two steps.
 
-use super::same_folder::Ids;
+use super::same_folder::{Ids, Part, cases, count_of};
 use super::*;
 
 /// The two folders hold files of the same names.
@@ -24,6 +24,66 @@ fn on_each_kind_of_volume(test: impl Fn()) {
         crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(nothing_tells);
         test();
     }
+}
+
+/// Sets the kind of volume by its number in a table: 0 tells folders apart, and 1
+/// does not.
+fn on_volume(number: usize) {
+    println!("nothing tells folders apart: {}", number == 1);
+    crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(number == 1);
+}
+
+/// The kinds of each table here, the volumes last, and Tier 1 runs one case in so
+/// many. The release gate runs all (`scripts/perf.sh`).
+const BACK_TO_ITS_PLACE: ([usize; 3], usize) = ([3, 3, 2], 3);
+const OTHER_CAPITALS: ([usize; 3], usize) = ([3, 2, 2], 2);
+const TOO_EARLY: ([usize; 3], usize) = ([3, 3, 2], 2);
+const LATE_REPORT: ([usize; 3], usize) = ([10, 3, 2], 6);
+const A_COPY_THERE: ([usize; 2], usize) = ([2, 2], 2);
+const CANNOT_GO_BACK: ([usize; 3], usize) = ([3, 2, 2], 2);
+const INTO_EACH_OTHER: ([usize; 3], usize) = ([3, 3, 2], 3);
+
+/// Tier 1 leaves out no kind, and the release gate no case.
+#[test]
+fn tier_one_runs_each_kind_of_the_folder_tables() {
+    let counts = [
+        count_of(BACK_TO_ITS_PLACE.0, BACK_TO_ITS_PLACE.1),
+        count_of(OTHER_CAPITALS.0, OTHER_CAPITALS.1),
+        count_of(TOO_EARLY.0, TOO_EARLY.1),
+        count_of(LATE_REPORT.0, LATE_REPORT.1),
+        count_of(A_COPY_THERE.0, A_COPY_THERE.1),
+        count_of(CANNOT_GO_BACK.0, CANNOT_GO_BACK.1),
+        count_of(INTO_EACH_OTHER.0, INTO_EACH_OTHER.1),
+    ];
+    let wanted = [
+        (18, 6),
+        (12, 6),
+        (18, 9),
+        (60, 10),
+        (4, 2),
+        (12, 6),
+        (18, 6),
+    ];
+    assert_eq!(counts, wanted, "all cases, and those of Tier 1");
+}
+
+#[test]
+#[ignore = "142 cases: the release gate runs them (scripts/perf.sh)"]
+fn the_whole_table_of_a_folder_that_goes_into_itself() {
+    let tables: [fn(Part); 7] = [
+        back_to_its_place,
+        other_capitals_than_in_the_cloud,
+        work_that_began_early,
+        a_late_report,
+        a_copy_there,
+        cannot_go_back,
+        into_each_other,
+    ];
+    std::thread::scope(|scope| {
+        for table in tables {
+            scope.spawn(move || table(Part::All));
+        }
+    });
 }
 
 /// A device in `two-way` that synced `files` with a cloud that gives these ids.
@@ -67,61 +127,63 @@ fn a_folder_that_would_move_into_itself_on(ids: Ids, before: impl FnOnce(&mut De
 
 #[test]
 fn a_folder_that_would_move_into_itself_goes_back_to_its_place_first() {
-    on_each_kind_of_volume(|| {
-        for step_ms in [250, 1_000, 6_000] {
-            for (edited, stops) in [(false, false), (true, false), (false, true)] {
-                let case = format!("steps of {step_ms} ms, an edit: {edited}, a stop: {stops}");
-                let mut device = a_folder_that_would_move_into_itself();
-                let before = device.cloud.traffic();
-                let moves_made = |device: &Device| device.cloud.traffic().3.len() - before.3.len();
-                for _ in 0..200 {
-                    if moves_made(&device) > 0 {
-                        break;
-                    }
-                    device.tick(step_ms);
-                }
-                assert_eq!(moves_made(&device), 1, "{case}");
-                if edited {
-                    std::fs::write(device.local("in/in/a.txt"), b"an edit in the wait")
-                        .expect("edit");
-                }
-                if stops {
-                    device.stop();
-                    device.start();
-                }
-                device.converge();
-                device.scan();
-                device.converge();
+    back_to_its_place(Part::TierOne);
+}
 
-                let (uploads, downloads, _, moves) = traffic_since(&device, &before);
-                let moves: Vec<_> = moves
-                    .iter()
-                    .map(|(a, b)| (a.as_str(), b.as_str()))
-                    .collect();
-                assert_eq!(moves, [("in", "pics/in"), ("pics", "in")], "{case}");
-                assert_eq!((uploads, downloads), (usize::from(edited), 0), "{case}");
-                let here = names_and_bodies(&device.watch_root);
-                assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
-                let a: &[u8] = if edited {
-                    b"an edit in the wait"
-                } else {
-                    b"a of in"
-                };
-                let wanted: [(&str, &[u8]); 5] = [
-                    ("in/a.txt", b"the a of pics"),
-                    ("in/in/a.txt", a),
-                    ("in/in/x.raw", b"x of in, longer"),
-                    ("in/x.raw", b"the x of pics, longer still"),
-                    ("other/o.txt", b"the third folder"),
-                ];
-                let here: Vec<_> = here
-                    .iter()
-                    .map(|(n, b)| (n.as_str(), b.as_slice()))
-                    .collect();
-                assert_eq!(here, wanted, "{case}");
+fn back_to_its_place(part: Part) {
+    for [step, act, volume] in cases(part, BACK_TO_ITS_PLACE.0, BACK_TO_ITS_PLACE.1) {
+        on_volume(volume);
+        let step_ms = [250, 1_000, 6_000][step];
+        let (edited, stops) = [(false, false), (true, false), (false, true)][act];
+        let case = format!("steps of {step_ms} ms, an edit: {edited}, a stop: {stops}");
+        let mut device = a_folder_that_would_move_into_itself();
+        let before = device.cloud.traffic();
+        let moves_made = |device: &Device| device.cloud.traffic().3.len() - before.3.len();
+        for _ in 0..200 {
+            if moves_made(&device) > 0 {
+                break;
             }
+            device.tick(step_ms);
         }
-    });
+        assert_eq!(moves_made(&device), 1, "{case}");
+        if edited {
+            std::fs::write(device.local("in/in/a.txt"), b"an edit in the wait").expect("edit");
+        }
+        if stops {
+            device.stop();
+            device.start();
+        }
+        device.converge();
+        device.scan();
+        device.converge();
+
+        let (uploads, downloads, _, moves) = traffic_since(&device, &before);
+        let moves: Vec<_> = moves
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        assert_eq!(moves, [("in", "pics/in"), ("pics", "in")], "{case}");
+        assert_eq!((uploads, downloads), (usize::from(edited), 0), "{case}");
+        let here = names_and_bodies(&device.watch_root);
+        assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
+        let a: &[u8] = if edited {
+            b"an edit in the wait"
+        } else {
+            b"a of in"
+        };
+        let wanted: [(&str, &[u8]); 5] = [
+            ("in/a.txt", b"the a of pics"),
+            ("in/in/a.txt", a),
+            ("in/in/x.raw", b"x of in, longer"),
+            ("in/x.raw", b"the x of pics, longer still"),
+            ("other/o.txt", b"the third folder"),
+        ];
+        let here: Vec<_> = here
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        assert_eq!(here, wanted, "{case}");
+    }
 }
 
 /// The device sleeps after the first of the two moves landed. The feed of a
@@ -354,33 +416,34 @@ fn other_capitals_of_the_folder_do_not_let_its_work_go_before_the_first_move() {
 /// to rest, both sides hold the same, and no content is lost.
 #[test]
 fn the_name_in_other_capitals_than_in_the_cloud_ends_on_both_sides_too() {
-    on_each_kind_of_volume(|| {
-        for step_ms in [1_000, 6_000] {
-            for ids in Ids::ALL {
-                let case = format!("steps of {step_ms} ms, {ids:?}");
-                let mut device = synced_with(TWO_FOLDERS, ids);
-                device.start();
-                device.converge();
-                device.cloud.rename("in", "pics/in");
-                device.converge();
-                device.cloud.rename("pics/in", "in");
-                std::fs::rename(device.local("pics"), device.local("In"))
-                    .expect("the user renames it");
-                device.deliver_local_tree_changes();
-                device.converge_in_steps_of(step_ms);
-                device.converge();
-                device.scan();
-                device.converge();
+    other_capitals_than_in_the_cloud(Part::TierOne);
+}
 
-                let here = names_and_bodies(&device.watch_root);
-                assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
-                for (name, body) in TWO_FOLDERS {
-                    let is_there = here.iter().any(|(_, there)| there == body);
-                    assert!(is_there, "{case}: {name} is lost, {here:?}");
-                }
-            }
+fn other_capitals_than_in_the_cloud(part: Part) {
+    for [ids, step, volume] in cases(part, OTHER_CAPITALS.0, OTHER_CAPITALS.1) {
+        on_volume(volume);
+        let (step_ms, ids) = ([1_000, 6_000][step], Ids::ALL[ids]);
+        let case = format!("steps of {step_ms} ms, {ids:?}");
+        let mut device = synced_with(TWO_FOLDERS, ids);
+        device.start();
+        device.converge();
+        device.cloud.rename("in", "pics/in");
+        device.converge();
+        device.cloud.rename("pics/in", "in");
+        std::fs::rename(device.local("pics"), device.local("In")).expect("the user renames it");
+        device.deliver_local_tree_changes();
+        device.converge_in_steps_of(step_ms);
+        device.converge();
+        device.scan();
+        device.converge();
+
+        let here = names_and_bodies(&device.watch_root);
+        assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
+        for (name, body) in TWO_FOLDERS {
+            let is_there = here.iter().any(|(_, there)| there == body);
+            assert!(is_there, "{case}: {name} is lost, {here:?}");
         }
-    });
+    }
 }
 
 /// `in` is in `pics` on both sides. Then another device moves it out again, with
@@ -413,17 +476,21 @@ enum RunsTooEarly {
 /// wrong files. It is planned again after the first move.
 #[test]
 fn work_that_began_before_the_report_of_the_folder_is_planned_again() {
-    on_each_kind_of_volume(|| {
-        for runs in [
-            RunsTooEarly::Look,
-            RunsTooEarly::Comparison,
-            RunsTooEarly::Download,
-        ] {
-            for ids in Ids::ALL {
-                work_that_began_too_early(runs, ids);
-            }
-        }
-    });
+    work_that_began_early(Part::TierOne);
+}
+
+fn work_that_began_early(part: Part) {
+    // The comparison of files with ids, on a volume that tells folders apart, was
+    // red one time. The first case is in Tier 1.
+    let each = [
+        RunsTooEarly::Comparison,
+        RunsTooEarly::Look,
+        RunsTooEarly::Download,
+    ];
+    for [runs, ids, volume] in cases(part, TOO_EARLY.0, TOO_EARLY.1) {
+        on_volume(volume);
+        work_that_began_too_early(each[runs], Ids::ALL[ids]);
+    }
 }
 
 fn work_that_began_too_early(runs: RunsTooEarly, ids: Ids) {
@@ -495,65 +562,72 @@ fn work_that_began_too_early(runs: RunsTooEarly, ids: Ids) {
 /// to rest, both sides hold the same, and no content is lost.
 #[test]
 fn a_late_report_of_the_other_device_still_ends_on_both_sides() {
-    on_each_kind_of_volume(|| {
-        for ids in Ids::ALL {
-            for late in [0, 1, 2, 3, 4, 6, 9, 15, 40, 90] {
-                let case = format!("{late} s late, {ids:?}");
-                let mut device = both_sides_moved_and_the_feed_is_late(TWO_FOLDERS, ids);
-                for _ in 0..late {
-                    device.tick(1_000);
-                }
-                device.cloud.announce("pics/in", "in");
-                device.converge_in_steps_of(1_000);
-                device.converge();
-                device.scan();
-                device.converge();
+    a_late_report(Part::TierOne);
+}
 
-                let here = names_and_bodies(&device.watch_root);
-                assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
-                for (name, body) in TWO_FOLDERS {
-                    let is_there = here.iter().any(|(_, there)| there == body);
-                    assert!(is_there, "{case}: {name} is lost, {here:?}");
-                }
-            }
+fn a_late_report(part: Part) {
+    for [late, ids, volume] in cases(part, LATE_REPORT.0, LATE_REPORT.1) {
+        on_volume(volume);
+        let late = [0, 1, 2, 3, 4, 6, 9, 15, 40, 90][late];
+        let ids = Ids::ALL[ids];
+        let case = format!("{late} s late, {ids:?}");
+        let mut device = both_sides_moved_and_the_feed_is_late(TWO_FOLDERS, ids);
+        for _ in 0..late {
+            device.tick(1_000);
         }
-    });
+        device.cloud.announce("pics/in", "in");
+        device.converge_in_steps_of(1_000);
+        device.converge();
+        device.scan();
+        device.converge();
+
+        let here = names_and_bodies(&device.watch_root);
+        assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
+        for (name, body) in TWO_FOLDERS {
+            let is_there = here.iter().any(|(_, there)| there == body);
+            assert!(is_there, "{case}: {name} is lost, {here:?}");
+        }
+    }
 }
 
 /// Another device puts a copy of the folder at the place that it would go back
 /// to. The device never removed anything there, so the copy stays.
 #[test]
 fn a_copy_at_the_place_that_the_folder_goes_back_to_stays() {
-    on_each_kind_of_volume(|| {
-        for step_ms in [1_000, 6_000] {
-            let mut device = a_folder_that_would_move_into_itself();
-            std::fs::create_dir(device.cloud.root.join("pics/in")).expect("folder");
-            device.cloud.announce_folder("pics/in");
-            for name in ["a.txt", "x.raw"] {
-                let of = |folder: &str| device.cloud.root.join(folder).join(name);
-                let body = std::fs::read(of("in")).expect("file");
-                let time = std::fs::metadata(of("in")).and_then(|file| file.modified());
-                std::fs::write(of("pics/in"), body).expect("copy");
-                std::fs::File::options()
-                    .write(true)
-                    .open(of("pics/in"))
-                    .and_then(|file| file.set_modified(time.expect("time")))
-                    .expect("the time of the first one");
-                device.cloud.announce_file(&format!("pics/in/{name}"));
-            }
-            device.converge_in_steps_of(step_ms);
-            device.converge();
-            device.scan();
-            device.converge();
+    a_copy_there(Part::TierOne);
+}
 
-            let here = names_and_bodies(&device.watch_root);
-            assert_eq!(here, names_and_bodies(&device.cloud.root));
-            for name in ["pics/in/a.txt", "in/in/a.txt"] {
-                let is_there = here.contains(&(name.to_string(), b"a of in".to_vec()));
-                assert!(is_there, "steps of {step_ms} ms: {name}, {here:?}");
-            }
+fn a_copy_there(part: Part) {
+    for [step, volume] in cases(part, A_COPY_THERE.0, A_COPY_THERE.1) {
+        on_volume(volume);
+        let step_ms = [1_000, 6_000][step];
+        let mut device = a_folder_that_would_move_into_itself();
+        std::fs::create_dir(device.cloud.root.join("pics/in")).expect("folder");
+        device.cloud.announce_folder("pics/in");
+        for name in ["a.txt", "x.raw"] {
+            let of = |folder: &str| device.cloud.root.join(folder).join(name);
+            let body = std::fs::read(of("in")).expect("file");
+            let time = std::fs::metadata(of("in")).and_then(|file| file.modified());
+            std::fs::write(of("pics/in"), body).expect("copy");
+            std::fs::File::options()
+                .write(true)
+                .open(of("pics/in"))
+                .and_then(|file| file.set_modified(time.expect("time")))
+                .expect("the time of the first one");
+            device.cloud.announce_file(&format!("pics/in/{name}"));
         }
-    });
+        device.converge_in_steps_of(step_ms);
+        device.converge();
+        device.scan();
+        device.converge();
+
+        let here = names_and_bodies(&device.watch_root);
+        assert_eq!(here, names_and_bodies(&device.cloud.root));
+        for name in ["pics/in/a.txt", "in/in/a.txt"] {
+            let is_there = here.contains(&(name.to_string(), b"a of in".to_vec()));
+            assert!(is_there, "steps of {step_ms} ms: {name}, {here:?}");
+        }
+    }
 }
 
 /// The place that the folder would go back to is taken in the cloud, or its
@@ -561,43 +635,46 @@ fn a_copy_at_the_place_that_the_folder_goes_back_to_stays() {
 /// device comes to rest, both sides hold the same, and no content is lost.
 #[test]
 fn a_folder_that_cannot_go_back_to_its_place_still_ends_on_both_sides() {
-    on_each_kind_of_volume(|| {
-        type Cloud = fn(&Device);
-        let cases: [(&str, Cloud); 3] = [
-            ("the place is taken", |device| {
-                std::fs::create_dir(device.cloud.root.join("pics/in")).expect("folder");
-                device.cloud.announce_folder("pics/in");
-                device.cloud.create("pics/in/new.txt", b"of another device");
-            }),
-            ("its folder left the cloud", |device| {
-                device.cloud.rename("pics", "elsewhere")
-            }),
-            ("the cloud moves it again", |device| {
-                device.cloud.rename("in", "other/in")
-            }),
-        ];
-        for (case, change) in cases {
-            for step_ms in [1_000, 6_000] {
-                let mut device = a_folder_that_would_move_into_itself();
-                change(&device);
-                device.converge_in_steps_of(step_ms);
-                device.converge();
-                device.scan();
-                device.converge();
+    cannot_go_back(Part::TierOne);
+}
 
-                let here = names_and_bodies(&device.watch_root);
-                assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
-                for (name, body) in TWO_FOLDERS {
-                    let is_there = here.iter().any(|(_, there)| there == body);
-                    assert!(
-                        is_there,
-                        "{case}: {name} is lost, {:?}",
-                        files_under(&device.watch_root)
-                    );
-                }
-            }
+fn cannot_go_back(part: Part) {
+    type Cloud = fn(&Device);
+    let changes: [(&str, Cloud); 3] = [
+        ("the place is taken", |device| {
+            std::fs::create_dir(device.cloud.root.join("pics/in")).expect("folder");
+            device.cloud.announce_folder("pics/in");
+            device.cloud.create("pics/in/new.txt", b"of another device");
+        }),
+        ("its folder left the cloud", |device| {
+            device.cloud.rename("pics", "elsewhere")
+        }),
+        ("the cloud moves it again", |device| {
+            device.cloud.rename("in", "other/in")
+        }),
+    ];
+    for [change, step, volume] in cases(part, CANNOT_GO_BACK.0, CANNOT_GO_BACK.1) {
+        on_volume(volume);
+        let (case, change) = changes[change];
+        let step_ms = [1_000, 6_000][step];
+        let mut device = a_folder_that_would_move_into_itself();
+        change(&device);
+        device.converge_in_steps_of(step_ms);
+        device.converge();
+        device.scan();
+        device.converge();
+
+        let here = names_and_bodies(&device.watch_root);
+        assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
+        for (name, body) in TWO_FOLDERS {
+            let is_there = here.iter().any(|(_, there)| there == body);
+            assert!(
+                is_there,
+                "{case}: {name} is lost, {:?}",
+                files_under(&device.watch_root)
+            );
         }
-    });
+    }
 }
 
 /// The user puts `pics` into `other`, and another device puts `other` into
@@ -607,42 +684,45 @@ fn a_folder_that_cannot_go_back_to_its_place_still_ends_on_both_sides() {
 /// move then, and the two folders are compared file by file.
 #[test]
 fn two_folders_that_each_side_puts_into_the_other_end_on_both_sides() {
-    on_each_kind_of_volume(|| {
-        for step_ms in [250, 1_000, 6_000] {
-            for (cloud_first, cloud_name) in [(true, "pics"), (false, "pics"), (true, "shots")] {
-                let case = format!(
-                    "steps of {step_ms} ms, the cloud first: {cloud_first}, pics is {cloud_name}"
-                );
-                let mut device = Device::synced(SyncMode::TwoWay, TWO_FOLDERS);
-                device.start();
-                device.converge();
-                let in_the_cloud = |device: &Device| {
-                    if cloud_name != "pics" {
-                        device.cloud.rename("pics", cloud_name);
-                    }
-                    device.cloud.rename("other", &format!("{cloud_name}/other"));
-                };
-                if cloud_first {
-                    in_the_cloud(&device);
-                }
-                let (from, to) = (device.local("pics"), device.local("other/pics"));
-                std::fs::rename(from, to).expect("the user moves it");
-                device.deliver_local_tree_changes();
-                if !cloud_first {
-                    in_the_cloud(&device);
-                }
-                device.converge_in_steps_of(step_ms);
-                device.converge();
-                device.scan();
-                device.converge();
+    into_each_other(Part::TierOne);
+}
 
-                let here = names_and_bodies(&device.watch_root);
-                assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
-                for (name, body) in TWO_FOLDERS {
-                    let is_there = here.iter().any(|(_, there)| there == body);
-                    assert!(is_there, "{case}: {name} is lost, {here:?}");
-                }
+fn into_each_other(part: Part) {
+    for [step, shape, volume] in cases(part, INTO_EACH_OTHER.0, INTO_EACH_OTHER.1) {
+        on_volume(volume);
+        let step_ms = [250, 1_000, 6_000][step];
+        let shapes = [(true, "pics"), (false, "pics"), (true, "shots")];
+        let (cloud_first, cloud_name) = shapes[shape];
+        let case =
+            format!("steps of {step_ms} ms, the cloud first: {cloud_first}, pics is {cloud_name}");
+        let mut device = Device::synced(SyncMode::TwoWay, TWO_FOLDERS);
+        device.start();
+        device.converge();
+        let in_the_cloud = |device: &Device| {
+            if cloud_name != "pics" {
+                device.cloud.rename("pics", cloud_name);
             }
+            device.cloud.rename("other", &format!("{cloud_name}/other"));
+        };
+        if cloud_first {
+            in_the_cloud(&device);
         }
-    });
+        let (from, to) = (device.local("pics"), device.local("other/pics"));
+        std::fs::rename(from, to).expect("the user moves it");
+        device.deliver_local_tree_changes();
+        if !cloud_first {
+            in_the_cloud(&device);
+        }
+        device.converge_in_steps_of(step_ms);
+        device.converge();
+        device.scan();
+        device.converge();
+
+        let here = names_and_bodies(&device.watch_root);
+        assert_eq!(here, names_and_bodies(&device.cloud.root), "{case}");
+        for (name, body) in TWO_FOLDERS {
+            let is_there = here.iter().any(|(_, there)| there == body);
+            assert!(is_there, "{case}: {name} is lost, {here:?}");
+        }
+    }
 }

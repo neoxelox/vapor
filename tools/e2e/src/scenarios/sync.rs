@@ -157,6 +157,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: another_file_of_the_same_size_and_time,
         },
         Scenario {
+            id: "S299",
+            name: "write-with-the-old-date-before-a-move",
+            proves: "a tool writes into a synced file and gives it its old size and date while sync is paused, and the folder of the file moves into another one while Vapor does not run; after the next start the cloud has the new content at the new place, and the folder is still one move",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: write_with_the_old_date_before_a_move,
+        },
+        Scenario {
             id: "S41",
             name: "offline-same-size-cloud-edit",
             proves: "a cloud edit made while the daemon was down that keeps the byte count is found by the startup reconcile and downloaded, with no conflict copy",
@@ -1420,6 +1428,73 @@ fn another_file_of_the_same_size_and_time(ctx: &mut Ctx) -> Result<(), Failure> 
     ensure!(
         [inode_of(&licences[0])?, inode_of(&licences[1])?] == sent,
         "a copy with the same content went to the cloud again"
+    );
+    Ok(())
+}
+
+fn write_with_the_old_date_before_a_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let file = home.local.join("lib/package/index.js");
+    let mark = ctx.mark();
+    write_file(&file, "module.exports = 1;")?;
+    write_file(&home.local.join("lib/package/LICENSE"), "the same")?;
+    write_file(&home.local.join("other/notes.txt"), "a folder that stays")?;
+    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    ctx.wait_same_content(
+        &file,
+        &home.cloud.join("lib/package/index.js"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let folder = inode_of(&home.cloud.join("lib"))?;
+
+    ctx.cli().pause()?;
+    ctx.cli().wait_run_state("paused", CONVERGE_TIMEOUT)?;
+    // As `rsync --inplace --times` and `touch -r` do it: the same file, with its
+    // old size and its old time.
+    let before = fs::metadata(&file)?;
+    let which = inode_of(&file)?;
+    let mut writer = fs::File::options().write(true).open(&file)?;
+    std::io::Write::write_all(&mut writer, b"module.exports = 2;")?;
+    writer.set_modified(before.modified()?)?;
+    drop(writer);
+    let after = fs::metadata(&file)?;
+    ensure!(
+        inode_of(&file)? == which
+            && after.len() == before.len()
+            && after.modified()? == before.modified()?,
+        "the write shows in the metadata of the file"
+    );
+    let database = ctx.db();
+    ctx.wait_until(CONVERGE_TIMEOUT, "the write to be in the queue", || {
+        database
+            .scalar_i64(
+                "SELECT COUNT(*) FROM queue_intents WHERE path_text LIKE '%/package/index.js';",
+            )
+            .is_some_and(|rows| rows > 0)
+    })?;
+    // From here on only the index can say that the content is another one.
+    ctx.stop_daemon(first)?;
+    fs::rename(home.local.join("lib"), home.local.join("other/lib"))?;
+    ctx.start_daemon()?;
+    ctx.cli().resume()?;
+
+    let there = home.cloud.join("other/lib/package/index.js");
+    ctx.wait_exists(&there, CONVERGE_TIMEOUT)?;
+    ctx.wait_same_content(
+        &home.local.join("other/lib/package/index.js"),
+        &there,
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&there)? == "module.exports = 2;",
+        "the cloud holds the old content"
+    );
+    ensure!(
+        inode_of(&home.cloud.join("other/lib"))? == folder,
+        "the folder is not one move"
     );
     Ok(())
 }

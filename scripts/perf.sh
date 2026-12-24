@@ -161,13 +161,15 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-daemon --lib --release "$RULE_ORDERS"
 
-  # Tier 1 runs a third of this table.
+  # Tier 1 runs one case of each kind of these tables.
   FOLDER_TABLE="the_whole_table"
-  echo "[perf] the whole table of both sides at one folder"
-  if ! grep -q "fn $FOLDER_TABLE" "$ROOT_DIR/core/daemon/src/runtime_same_folder_tests.rs"; then
-    echo "[perf] no test has the name $FOLDER_TABLE any more" >&2
-    exit 1
-  fi
+  echo "[perf] the whole tables of what happens at one folder"
+  for table_file in same_folder folder_into_itself cloud_rename file_moved_over; do
+    if ! grep -q "fn $FOLDER_TABLE" "$ROOT_DIR/core/daemon/src/runtime_${table_file}_tests.rs"; then
+      echo "[perf] no test of $table_file has the name $FOLDER_TABLE any more" >&2
+      exit 1
+    fi
+  done
   VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-daemon --lib --release "$FOLDER_TABLE" -- --ignored

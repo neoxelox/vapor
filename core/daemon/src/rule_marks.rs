@@ -129,10 +129,18 @@ pub(crate) fn mark_a_part(
     };
     // A file that is gone from its name, and a new one here that the rules hide
     // has its size and its time: it got that name before the cloud knew. Another
-    // file with both keeps a cloud copy too much, and no file is lost.
-    let has_a_hidden_name = |file: &Path, version: &Option<SizeAndTime>| {
-        version.is_some_and(|version| pass.hidden_changes.contains(&version))
-            && !crate::name_collision::exactly_present(file)
+    // file with both keeps a cloud copy too much, and no file is lost. A row that
+    // lost its time, because a program wrote into the file, has the size only.
+    let hidden_sizes: std::collections::BTreeSet<u64> = (pass.hidden_changes.iter())
+        .map(|(size, _)| *size)
+        .collect();
+    let has_a_hidden_name = |file: &Path, version: &Option<SizeAndTime>, size: Option<u64>| {
+        let looks_like_it = match (version, size) {
+            (Some(version), _) => pass.hidden_changes.contains(version),
+            (None, Some(size)) => hidden_sizes.contains(&size),
+            (None, None) => false,
+        };
+        looks_like_it && !crate::name_collision::exactly_present(file)
     };
     let is_of_the_pass = |file: &Path| {
         let folder = pass.folder.as_deref();
@@ -152,12 +160,16 @@ pub(crate) fn mark_a_part(
     for (file, version) in &files {
         // The user answered that this cloud file goes, and the question named
         // it. Its row is what the answer rests on.
-        let is_of_an_answer = version.is_none()
-            && match state_db.sync_index(file)? {
-                Some(row) => state_db.is_row_of_a_look(&row)?,
-                None => false,
-            };
-        hidden.push(!is_of_an_answer && (hides(file) || has_a_hidden_name(file, version)));
+        let row = match version {
+            Some(_) => None,
+            None => state_db.sync_index(file)?,
+        };
+        let is_of_an_answer = match &row {
+            Some(row) => state_db.is_row_of_a_look(row)?,
+            None => false,
+        };
+        let size = row.map(|row| row.size_bytes);
+        hidden.push(!is_of_an_answer && (hides(file) || has_a_hidden_name(file, version, size)));
     }
     let mut first = 0;
     while let Some(is_hidden) = hidden.get(first) {
