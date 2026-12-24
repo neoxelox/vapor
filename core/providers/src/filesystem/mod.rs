@@ -257,6 +257,10 @@ thread_local! {
     /// between.
     static BEFORE_THE_FOLDERS_ARE_MADE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once in a move, after the last look at the source and before the
+    /// rename.
+    static BEFORE_THE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Runs once in an upload over a file on a volume with no exchange of
     /// two files, right before the last look at the file.
     static BEFORE_THE_LAST_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -1855,6 +1859,7 @@ impl FilesystemProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
+        source_id: Option<&str>,
     ) -> Result<(), ProviderError> {
         // An object that is out of sync is not moved, and no retry
         // changes that for this move: the caller uploads the new path.
@@ -1966,6 +1971,17 @@ impl FilesystemProvider {
             // A folder can have come since the look.
             no_name_is_taken()?;
         }
+        let is_another = |path: &Path| match source_id {
+            Some(asked) => fs::symlink_metadata(path).map(|metadata| {
+                FolderIds::on_the_volume_of(path).of(&metadata).as_deref() != Some(asked)
+            }),
+            None => Ok(false),
+        };
+        if is_another(&resolved_from).map_err(|error| cannot_move(&error))? {
+            return Err(ProviderError::move_source_is_another(from));
+        }
+        #[cfg(test)]
+        BEFORE_THE_RENAME.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         // An object can have come to the new name since the look. The new
         // name of a respelled source is the source itself.
         let moved = if respelling_the_source {
@@ -1980,6 +1996,14 @@ impl FilesystemProvider {
             }
             _ => cannot_move(&error),
         })?;
+        // A rename goes by the name, so it can take a folder that came to the
+        // name in that moment. That one goes back. A look that fails says
+        // nothing against the folder.
+        if is_another(&resolved_to).unwrap_or(false) {
+            open.rename_to_a_free_name(&resolved_to, &resolved_from)
+                .map_err(|error| cannot_move(&error))?;
+            return Err(ProviderError::move_source_is_another(from));
+        }
         self.looks.note_own_move(from, to);
         // A tag goes by the path. In another folder it would be on a file
         // that nobody moved.
@@ -2382,9 +2406,10 @@ impl Provider for FilesystemProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
+        source_id: Option<&str>,
     ) -> Result<(), ProviderError> {
         self.of_the_taken_root(
-            |taken| self.move_in(taken, from, to, op_id, folder_known),
+            |taken| self.move_in(taken, from, to, op_id, folder_known, source_id),
             |()| true,
         )
     }
@@ -5600,7 +5625,7 @@ mod tests {
         // Root reads a folder whatever its mode says: then there is no
         // refusal to see.
         let readable_anyway = fs::read_dir(cloud.join("docs")).is_ok();
-        let refused = provider.move_object(&from, &to, "op-move", None);
+        let refused = provider.move_object(&from, &to, "op-move", None, None);
         fs::set_permissions(cloud.join("docs"), readable).expect("unlock");
 
         if !readable_anyway {
@@ -5618,6 +5643,7 @@ mod tests {
                 &RemotePath::new("docs/none.txt").expect("path"),
                 &to,
                 "op-move",
+                None,
                 None,
             )
             .expect_err("no such file");
@@ -7466,12 +7492,13 @@ mod tests {
                 &RemotePath::new("photos/Report.txt").expect("path"),
                 "op-1",
                 None,
+                None,
             )
             .expect("a change of spelling is a move");
         assert_eq!(names(&root.join("photos")), vec!["Report.txt"]);
 
         provider
-            .move_object(&remote("photos"), &remote("Photos"), "op-2", None)
+            .move_object(&remote("photos"), &remote("Photos"), "op-2", None, None)
             .expect("a change of spelling of the folder is a move of the folder");
         if fs::symlink_metadata(root.join("PHOTOS")).is_ok() {
             // A volume that folds names holds one folder; it took the
@@ -7519,7 +7546,7 @@ mod tests {
             let held = || fs::read_dir(root.join(stored)).expect("list").count();
             let before = held();
             let error = provider
-                .move_object(&remote(source), &remote(target), "op-1", None)
+                .move_object(&remote(source), &remote(target), "op-1", None, None)
                 .expect_err("the name is taken");
 
             assert_eq!(
@@ -7558,7 +7585,7 @@ mod tests {
             return;
         }
         let error = provider
-            .move_object(&remote("Docs"), &remote("docs/Docs"), "op-1", None)
+            .move_object(&remote("Docs"), &remote("docs/Docs"), "op-1", None, None)
             .expect_err("the name is taken");
         assert_eq!(error.kind, vapor_shared::ProviderErrorKind::NameTaken);
         assert_eq!(
@@ -7598,7 +7625,7 @@ mod tests {
             });
 
             let error = provider
-                .move_object(&remote("a.txt"), &remote("docs/a.txt"), "op-1", None)
+                .move_object(&remote("a.txt"), &remote("docs/a.txt"), "op-1", None, None)
                 .expect_err("the cloud changed");
 
             assert_eq!(error.kind, kind, "{came}");
@@ -7609,6 +7636,56 @@ mod tests {
                 "{came}"
             );
             assert_eq!(fs::read(root.join("a.txt")).expect("source"), b"payload");
+        }
+    }
+
+    /// Another device moves the folder away and makes a new one of its name,
+    /// before the last look of the move or after it. The new one stays at its
+    /// name with what it holds.
+    #[test]
+    fn a_move_takes_no_folder_that_came_to_the_name() {
+        type Hook = &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+        let moments: [(&str, Hook); 2] = [
+            ("before the look", &BEFORE_THE_FOLDERS_ARE_MADE),
+            ("after the look", &BEFORE_THE_RENAME),
+        ];
+        for (when, moment) in moments {
+            let dir = tempfile::TempDir::new().expect("dir");
+            let provider = provider_at(dir.path());
+            let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+            fs::create_dir(root.join("in")).expect("folder");
+            let entry = provider.stat(&remote("in")).expect("stat").expect("there");
+            let Some(id) = entry.id else {
+                // This volume does not tell its folders apart.
+                return;
+            };
+            let cloud = root.clone();
+            moment.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::rename(cloud.join("in"), cloud.join("before")).expect("it leaves");
+                    fs::create_dir(cloud.join("in")).expect("a new folder");
+                    fs::write(cloud.join("in/new.txt"), b"another device").expect("file");
+                }));
+            });
+
+            let error = provider
+                .move_object(&remote("in"), &remote("out"), "op-1", None, Some(&id))
+                .expect_err("another folder is there");
+
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::NotFound,
+                "{when}"
+            );
+            assert_eq!(
+                fs::read(root.join("in/new.txt")).expect("it stays"),
+                b"another device",
+                "{when}"
+            );
+            assert!(!root.join("out").exists(), "{when}");
+            provider
+                .move_object(&remote("before"), &remote("out"), "op-2", None, Some(&id))
+                .expect("the folder of the id moves");
         }
     }
 
@@ -7633,6 +7710,7 @@ mod tests {
                     &target.expect("path"),
                     "op-1",
                     Some(&remote(known)),
+                    None,
                 )
                 .expect_err("the move waits");
             assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
@@ -7801,6 +7879,7 @@ mod tests {
                     &remote("beside.txt"),
                     &remote("docs/beside.txt"),
                     "op-move",
+                    None,
                     None,
                 )
                 .err(),
@@ -8133,7 +8212,7 @@ mod tests {
         fs::write(cloud.join("in/pics/a.txt"), b"a").expect("file");
         for to in ["in/in", "in/pics/in"] {
             let refusal = provider
-                .move_object(&remote("in"), &remote(to), "op-move", None)
+                .move_object(&remote("in"), &remote(to), "op-move", None, None)
                 .expect_err("the move is refused");
             assert_eq!(
                 refusal.kind,
@@ -8159,6 +8238,7 @@ mod tests {
                 &remote("docs/kept.txt"),
                 &remote("moved.txt"),
                 "op-move",
+                None,
                 None,
             )
             .expect_err("the move is refused");
@@ -8249,7 +8329,7 @@ mod tests {
             .expect("the download says nothing");
         transient(download, "begin_download");
         let moved = disk_after(1)
-            .move_object(&hidden, &remote("moved.txt"), "op-move", None)
+            .move_object(&hidden, &remote("moved.txt"), "op-move", None, None)
             .expect_err("the move says nothing");
         assert_eq!(moved.kind, vapor_shared::ProviderErrorKind::Permanent);
 
@@ -9157,7 +9237,7 @@ mod tests {
             }));
         });
         provider
-            .move_object(&remote("a.txt"), &remote("b.txt"), "op-move", None)
+            .move_object(&remote("a.txt"), &remote("b.txt"), "op-move", None, None)
             .expect("move");
         assert!(first.join("b.txt").is_file());
         assert!(!first.join("a.txt").exists());

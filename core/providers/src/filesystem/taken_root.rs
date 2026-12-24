@@ -724,7 +724,7 @@ mod tests {
                 "a move",
                 Box::new(|cloud| {
                     let (from, to) = (remote("sub/b.txt"), remote("new/b.txt"));
-                    cloud.provider.move_object(&from, &to, "op-2", None)
+                    cloud.provider.move_object(&from, &to, "op-2", None, None)
                 }),
             ),
             (
@@ -997,11 +997,11 @@ mod tests {
         let steps: [(&str, bool, Step); 8] = [
             ("a move", true, |cloud| {
                 let (from, to) = (remote("sub/b.txt"), remote("c.txt"));
-                cloud.provider.move_object(&from, &to, "op", None)
+                cloud.provider.move_object(&from, &to, "op", None, None)
             }),
             ("a move into a new folder", true, |cloud| {
                 let (from, to) = (remote("sub/b.txt"), remote("new/c.txt"));
-                cloud.provider.move_object(&from, &to, "op", None)
+                cloud.provider.move_object(&from, &to, "op", None, None)
             }),
             ("a deletion", true, |cloud| {
                 let seen = cloud.entry("a.txt");
@@ -1347,7 +1347,7 @@ mod tests {
             let (from, to) = (remote("a.txt"), remote("empty/report.txt"));
             ON_A_SHARE.set(Some(true));
             let answer = if act == "a move" {
-                cloud.provider.move_object(&from, &to, "op", None)
+                cloud.provider.move_object(&from, &to, "op", None, None)
             } else {
                 cloud.upload("empty/report.txt", RemotePrecondition::Absent)
             };
@@ -1646,7 +1646,7 @@ mod tests {
             }),
             ("a move", "empty/x", "adopted a.txt", |cloud| {
                 let (from, to) = (remote("a.txt"), remote("empty/x"));
-                cloud.provider.move_object(&from, &to, "op", None)
+                cloud.provider.move_object(&from, &to, "op", None, None)
             }),
             (
                 "a move of a folder",
@@ -1654,7 +1654,7 @@ mod tests {
                 "adopted sub/b.txt",
                 |cloud| {
                     let (from, to) = (remote("sub"), remote("empty/x"));
-                    cloud.provider.move_object(&from, &to, "op", None)
+                    cloud.provider.move_object(&from, &to, "op", None, None)
                 },
             ),
         ];

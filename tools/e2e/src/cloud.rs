@@ -260,7 +260,7 @@ impl CloudSide {
             |answer_lost| {
                 match self
                     .provider
-                    .move_object(&source, &target, &self.op_id(), None)
+                    .move_object(&source, &target, &self.op_id(), None, None)
                 {
                     // The move that lost its answer had landed: the source
                     // is gone, and the target is there.
@@ -288,7 +288,7 @@ impl CloudSide {
         let (source, target) = (Self::path(from)?, Self::path(to)?);
         self.patiently(&format!("ask for a move of {from} to {to}"), |_| match self
             .provider
-            .move_object(&source, &target, &self.op_id(), None)
+            .move_object(&source, &target, &self.op_id(), None, None)
         {
             Ok(()) => Ok(None),
             Err(error)

@@ -736,6 +736,7 @@ fn contract_a_write_never_makes_a_known_folder_again() {
                     &path("trip/old.txt"),
                     "op-move",
                     Some(&path("trip")),
+                    None,
                 )
                 .expect_err("no folder, no move");
             assert_eq!(error.kind, ProviderErrorKind::FolderGone, "{name}: {error}");
@@ -1464,13 +1465,41 @@ fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_objec
         // The id is the object's, not the path's: it stays under a new
         // name, in a lookup and in the listing.
         let moved = provider.capabilities().supports_server_side_move;
+        // A move that names an object takes that one and no other: the
+        // engine looked before, and another object can have the name now.
+        let no_other_moves = |from: &str, of_another: Option<&str>| {
+            let before = stat_id(from);
+            let error = provider
+                .move_object(
+                    &path(from),
+                    &path("ids-elsewhere"),
+                    "op-other",
+                    None,
+                    of_another.or(Some("an-id-of-no-object")),
+                )
+                .expect_err("another object is there");
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::NotFound,
+                "{name}: {from}"
+            );
+            assert_eq!(stat_id(from), before, "{name}: {from} stays");
+            assert!(
+                provider
+                    .stat(&path("ids-elsewhere"))
+                    .is_ok_and(|entry| entry.is_none()),
+                "{name}: {from} did not move"
+            );
+        };
         if moved {
+            no_other_moves("ids/first.txt", second.remote_id.as_deref());
             provider
                 .move_object(
                     &path("ids/first.txt"),
                     &path("ids/moved.txt"),
                     "op-move",
                     None,
+                    written.remote_id.as_deref(),
                 )
                 .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
             assert_eq!(stat_id("ids/moved.txt"), written.remote_id, "{name}");
@@ -1485,8 +1514,15 @@ fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_objec
         // another folder. The mock with ids moves files only.
         if moved && under_test.ids == Ids::Folders {
             let before = stat_id("ids");
+            no_other_moves("ids", None);
             provider
-                .move_object(&path("ids"), &path("named"), "op-folder", None)
+                .move_object(
+                    &path("ids"),
+                    &path("named"),
+                    "op-folder",
+                    None,
+                    before.as_deref(),
+                )
                 .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
             assert_eq!(stat_id("named"), before, "{name}");
             let made_again = upload(
@@ -1508,7 +1544,9 @@ fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_objec
             provider
                 .delete(&path("ids/new.txt"), "op-delete", None)
                 .and_then(|_| provider.delete(&path("ids"), "op-delete", None))
-                .and_then(|_| provider.move_object(&path("named"), &path("ids"), "op-back", None))
+                .and_then(|_| {
+                    provider.move_object(&path("named"), &path("ids"), "op-back", None, None)
+                })
                 .unwrap_or_else(|error| panic!("{name}: the way back failed: {error}"));
             assert_eq!(stat_id("ids"), before, "{name}");
         }
@@ -2241,9 +2279,13 @@ impl Provider for MockIdStoreProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
+        source_id: Option<&str>,
     ) -> Result<(), ProviderError> {
         let mut store = self.lock();
-        store.file(from)?;
+        let (id, _) = store.file(from)?;
+        if source_id.is_some_and(|asked| asked != id) {
+            return Err(ProviderError::move_source_is_another(from));
+        }
         store.holds_the_known_folder(folder_known, to)?;
         if store.objects.contains_key(to.as_str()) {
             return Err(ProviderError::precondition_failed(

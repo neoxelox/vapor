@@ -153,6 +153,14 @@ impl ProviderError {
         )
     }
 
+    /// The refusal of a move: the object at `from` is not the one that the
+    /// engine named ([`Provider::move_object`]).
+    pub fn move_source_is_another(from: &RemotePath) -> Self {
+        Self::not_found(format!(
+            "the object to move is not at {from} any more; another one is there"
+        ))
+    }
+
     /// The refusal of a write to `path`: `taken` says which name on the
     /// way to it the cloud folder holds under another spelling.
     pub fn name_taken(taken: TakenName, path: &RemotePath) -> Self {
@@ -1238,14 +1246,20 @@ pub trait Provider: Send + Sync {
     /// the folder itself gives it another one.
     /// `folder_known` is the deepest folder above `to` that the engine
     /// knows, with the rule of [`UploadRequest::folder_known`].
+    /// `source_id` is the id of the object that the engine asks to move.
+    /// The backend moves that object and no other. Another one can take
+    /// the name `from` at any moment, also after the engine looked: with
+    /// another object there, or one that has no id, nothing moves, and the
+    /// answer is `NotFound`, as for a missing source.
     fn move_object(
         &self,
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
+        source_id: Option<&str>,
     ) -> Result<(), ProviderError> {
-        let _ = (from, to, op_id, folder_known);
+        let _ = (from, to, op_id, folder_known, source_id);
         Err(ProviderError::permanent(
             "this provider cannot move objects server-side",
         ))

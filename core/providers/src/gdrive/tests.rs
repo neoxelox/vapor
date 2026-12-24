@@ -669,7 +669,13 @@ fn an_upload_does_not_write_into_an_object_that_a_move_of_this_device_took() {
         transport.push_response(200, r#"{"files":[]}"#);
         transport.push_transport_error("the connection broke");
         provider
-            .move_object(&path("doc.txt"), &path("doc.copy"), "dev-op-move", None)
+            .move_object(
+                &path("doc.txt"),
+                &path("doc.copy"),
+                "dev-op-move",
+                None,
+                None,
+            )
             .expect_err("no answer");
 
         // The provider knows the id by now, and asks for the object.
@@ -1963,6 +1969,7 @@ fn a_write_under_a_known_folder_that_left_reads_the_way_to_it_and_makes_nothing(
             &RemotePath::new("t/x.txt").expect("path"),
             "dev-op2",
             Some(&known),
+            None,
         )
         .expect_err("no folder, no move");
     assert_eq!(refused.kind, ProviderErrorKind::FolderGone, "{refused}");
@@ -5575,6 +5582,7 @@ fn a_folder_that_this_device_moves_keeps_the_paths_of_what_it_holds() {
         &RemotePath::new("Archive/Reports 2026").expect("path"),
         "dev-op-move",
         None,
+        None,
     );
     assert!(
         moved.is_ok(),
@@ -6236,6 +6244,7 @@ fn the_echo_of_a_folder_that_this_device_moved_says_nothing_new() {
             &RemotePath::new("Archive").expect("path"),
             &RemotePath::new("Old").expect("path"),
             "dev-op-move",
+            None,
             None,
         )
         .expect("move");
@@ -11276,6 +11285,7 @@ fn a_move_takes_its_object_out_of_a_trash_that_the_old_folder_went_to() {
             &RemotePath::new("plan.txt").expect("path"),
             "dev-op-move",
             None,
+            None,
         )
         .expect("move");
 
@@ -11301,6 +11311,60 @@ fn a_move_takes_its_object_out_of_a_trash_that_the_old_folder_went_to() {
     );
 }
 
+/// The engine finds `draft.txt`. Then another device removes it and makes a new
+/// file of that name, or a file of that name comes back under another id. The
+/// move asks for the object that the engine found, so the new one stays.
+#[test]
+fn a_move_sends_no_request_for_an_object_that_came_to_the_name() {
+    let path = |name: &str| RemotePath::new(name).expect("path");
+    let listed = |id: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"draft.txt","mimeType":"text/plain","size":"25","parents":["root-folder"]}}]}}"#
+        )
+    };
+    for (what, old_one) in [
+        (
+            "in the trash",
+            (
+                200,
+                r#"{"id":"old-id","name":"draft.txt","trashed":true,"parents":["root-folder"]}"#,
+            ),
+        ),
+        ("gone for good", (404, r#"{"error":{"code":404}}"#)),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        transport.push_response(200, listed("old-id"));
+        let found = provider.stat(&path("draft.txt")).expect("stat");
+        let id = found.expect("the file").id.expect("an id");
+        assert_eq!(id, "old-id");
+
+        transport.push_response(old_one.0, old_one.1);
+        transport.push_response(200, listed("new-id"));
+        let before = transport.recorded_requests().len();
+        let error = provider
+            .move_object(
+                &path("draft.txt"),
+                &path("doc.txt"),
+                "dev-op-move",
+                None,
+                Some(&id),
+            )
+            .expect_err("another object is there");
+
+        assert_eq!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::NotFound,
+            "{what}"
+        );
+        let requests = transport.recorded_requests();
+        let methods: Vec<&str> = (requests[before..].iter())
+            .map(|request| request.method)
+            .collect();
+        assert_eq!(methods, ["GET", "GET"], "{what}: nothing moves");
+    }
+}
+
 #[test]
 fn a_move_marks_its_tag_and_a_check_for_that_tag_ends_with_no_copy() {
     let transport = Arc::new(ScriptedHttpTransport::new());
@@ -11322,6 +11386,7 @@ fn a_move_marks_its_tag_and_a_check_for_that_tag_ends_with_no_copy() {
             &RemotePath::new("draft.txt").expect("path"),
             &RemotePath::new("doc.txt").expect("path"),
             "dev-op-move",
+            None,
             None,
         )
         .expect("move");

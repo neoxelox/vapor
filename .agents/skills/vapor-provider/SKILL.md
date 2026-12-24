@@ -186,7 +186,9 @@ Full checklist with acceptance criteria:
   `adopt_root`, or the backend's folder id) and never creates the root;
   `move_object` moves a file in one call when
   `supports_server_side_move`, refusing an occupied destination with
-  `PreconditionFailed`. Both feed safety paths (`data-flow.md` §Root
+  `PreconditionFailed`. When the call names the id of the object
+  (`source_id`), the backend moves that object and no other: with
+  another one at the name it answers `NotFound`. Both feed safety paths (`data-flow.md` §Root
   identity, item 14 of §Local to remote), so their answers must be
   exact, never a best guess. A backend with folder ids also reports
   the ids of the folders on the way to the root (`root_ancestry`,
