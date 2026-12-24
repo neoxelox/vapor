@@ -662,6 +662,8 @@ fn trash_of_a_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
     const BACK: &str = "notes/back.txt";
     ctx.restart_daemon_on_neutral_inputs()?;
     wait_running(ctx, &DEFAULT)?;
+    // A mirror of a folder in which nothing syncs asks one more time.
+    sync_file(ctx, &DEFAULT, "stays.txt", "stays.txt")?;
     let mut rows = Vec::new();
     for (file, place) in [
         (BACK, CLOUD),
