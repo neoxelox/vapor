@@ -256,6 +256,23 @@ pub mod state {
         format!("{UPLOAD_RECORD_KEY_PREFIX}{:016x}", hash_of(local_path))
     }
 
+    /// The cloud objects that this device asked for by the move of a file, and
+    /// whose move has no known outcome: written in the tick that sends the move,
+    /// removed when the outcome is known. One entry for each object.
+    pub const MOVE_ASKED_KEY_PREFIX: &str = "move.unrecorded.";
+    /// How many moves of one object its entry keeps, newest first: the cloud can
+    /// make an earlier one, whose answer was lost, after a later one was sent.
+    pub const MOVES_ASKED_PER_OBJECT: usize = 4;
+    /// An entry older than this counts no more, and goes when the next one is
+    /// written: the cloud makes no move that late.
+    pub const MOVE_ASKED_KEPT_MILLIS: u64 = 24 * 60 * 60 * 1_000;
+
+    /// The key of the entry of the object `id`: a hash of the id, since a key is
+    /// short. The value holds the id itself.
+    pub fn move_asked_key(id: &str) -> String {
+        format!("{MOVE_ASKED_KEY_PREFIX}{:016x}", hash_of(id))
+    }
+
     /// The old files that wait for the question whether a program still has
     /// them open, one entry for each.
     pub const FILE_ASIDE_KEY_PREFIX: &str = "files_aside.";

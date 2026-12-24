@@ -1191,14 +1191,15 @@ impl StagedExecutor {
     }
 
     /// Holds two kinds of work until [`Self::release_after_save`]: the
-    /// uploads dispatched from now on stay away from the worker
-    /// threads, and a local file that lost a race of uploads keeps its
-    /// name. The runtime holds them until the writes of its tick are
-    /// saved: the record of each upload, and the removal of the index
-    /// row of each file that goes to a conflict name. Work for a path
-    /// that a held rename moves from or to waits.
+    /// uploads, and the moves with a record, that are dispatched from now
+    /// on stay away from the worker threads, and a local file that lost a
+    /// race of uploads keeps its name. The runtime holds them until the
+    /// writes of its tick are saved: the record of each upload and of each
+    /// such move, and the removal of the index row of each file that goes to
+    /// a conflict name. Work for a path that a held rename moves from or to
+    /// waits.
     pub fn hold_until_saved(&mut self) {
-        self.jobs.hold_uploads();
+        self.jobs.hold_recorded();
         self.held_conflict_renames.get_or_insert_with(Vec::new);
     }
 
@@ -1237,14 +1238,14 @@ impl StagedExecutor {
             }
             rename_to_the_conflict_name(&rename, local_echoes, tags);
         }
-        self.jobs.release_uploads();
+        self.jobs.release_held();
     }
 
     /// Drops what [`Self::hold_until_saved`] held: the writes of the
     /// tick are lost, so nothing that they planned may happen.
     pub fn discard_held(&mut self) {
         self.held_conflict_renames = None;
-        self.jobs.discard_held_uploads();
+        self.jobs.discard_held();
     }
 
     /// For the stop of the runtime: no compared deletion starts from
@@ -2617,8 +2618,18 @@ impl StagedExecutor {
                         forget_upload_try(state_db, &plan.local_path, &plan.op_id);
                     }
                 }
-                ActiveStage::MoveRunning { permit, .. }
-                | ActiveStage::DownloadRunning { permit, .. } => {
+                ActiveStage::MoveRunning {
+                    permit,
+                    plan,
+                    source,
+                    ..
+                } => {
+                    app.release_work(permit);
+                    if let Some(id) = source.remote_id.as_deref() {
+                        state_db.end_move_asked(id, &plan.op_id)?;
+                    }
+                }
+                ActiveStage::DownloadRunning { permit, .. } => {
                     app.release_work(permit);
                 }
                 ActiveStage::RespellRunning {
@@ -3015,7 +3026,7 @@ impl StagedExecutor {
                 source,
                 from,
                 ..
-            } => match outcome.with_each_refusal_of_a_move_alike() {
+            } => match the_answer_of_a_move(state_db, &source, &plan.op_id, outcome)? {
                 ProviderJobOutcome::Move(Ok(())) => {
                     app.release_work(permit);
                     let made_again = env.folder_waits.seen(&plan.local_path);
@@ -5196,32 +5207,58 @@ impl StagedExecutor {
             let from_here = env.local_root.map(|root| from.to_local(root));
             let folder_known =
                 folder_to_keep(state_db, env, &plan.local_path, Some(&plan.remote_path))?;
-            self.jobs.dispatch(
-                intent.id,
-                context_of_a_change(
-                    app,
-                    env,
-                    &self.clock,
-                    &self.root_identity,
-                    &intent,
-                    &[Some(&source.path), from_here.as_deref()],
-                    false,
-                ),
-                ProviderJobKind::Move {
-                    from: from.clone(),
-                    to: plan.remote_path.clone(),
-                    op_id: plan.op_id.clone(),
-                    // A source that is gone only means a plain upload.
-                    cloud_root_if_missing: None,
-                    source: match FileMark::of(&source) {
-                        Some(FileMark::Id(id)) => MoveSource::Id(id),
-                        mark => MoveSource::File(mark),
-                    },
-                    folder_known,
-                    // The hash of the file named the source.
-                    rests_on: None,
-                },
+            let context = context_of_a_change(
+                app,
+                env,
+                &self.clock,
+                &self.root_identity,
+                &intent,
+                &[Some(&source.path), from_here.as_deref()],
+                false,
             );
+            let request = ProviderJobKind::Move {
+                from: from.clone(),
+                to: plan.remote_path.clone(),
+                op_id: plan.op_id.clone(),
+                // A source that is gone only means a plain upload.
+                cloud_root_if_missing: None,
+                source: match FileMark::of(&source) {
+                    Some(FileMark::Id(id)) => MoveSource::Id(id),
+                    mark => MoveSource::File(mark),
+                },
+                folder_known,
+                // The hash of the file named the source.
+                rests_on: None,
+            };
+            // The cloud can make the move after its answer was lost. Only a
+            // record then tells it from a rename by somebody else, so the move
+            // goes out when the record is saved.
+            let recorded = match source.remote_id.as_deref() {
+                Some(id) if env.sync_mode == vapor_shared::SyncMode::TwoWay => {
+                    let paths = (source.path.as_path(), plan.local_path.as_path());
+                    state_db
+                        .record_move_asked(id, &plan.op_id, paths, now)
+                        .map(|()| true)
+                }
+                _ => Ok(false),
+            };
+            if let Err(error) = &recorded {
+                // The record only keeps a file here. With none, the move goes
+                // all the same, as an upload does with none.
+                crate::logging::warning(
+                    "Could not record a move before it went out",
+                    &[
+                        ("path", plan.local_path.display().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+            }
+            if recorded.unwrap_or(false) {
+                self.jobs
+                    .dispatch_recorded_move(intent.id, context, request);
+            } else {
+                self.jobs.dispatch(intent.id, context, request);
+            }
             return Ok(Some(ActiveExecution {
                 intent,
                 stage: ActiveStage::MoveRunning {
@@ -11358,6 +11395,19 @@ fn apply_local_move(
     {
         return PlanOutcome::Download(plan);
     }
+    // A late move of this device took the object of that file for another one
+    // ([`send_again_after_a_late_move`]). Nobody renamed the file, so it keeps its
+    // name.
+    let object = (remote.id.as_deref(), remote.op_id.as_deref());
+    if let (Some(id), Some(op_id)) = object
+        && state_db.move_asked(id, now).is_ok_and(|asked| {
+            asked.is_some_and(|asked| {
+                asked.has_the_tag(op_id) && asked.is_for_another_file_than(&source.path)
+            })
+        })
+    {
+        return PlanOutcome::Download(plan);
+    }
     if let Some(parent) = plan.local_path.parent()
         && fs::create_dir_all(parent).is_err()
     {
@@ -11521,6 +11571,22 @@ fn continue_apply_remote_delete(
             failure: RetryFailureKind::Transient,
             message: "the check of the local files stopped while hashing is on hold".to_string(),
         };
+    }
+    if env.sync_mode == vapor_shared::SyncMode::TwoWay {
+        match send_again_what_a_move_took(state_db, &intent.path, now) {
+            Ok(true) => {
+                return PlanOutcome::Noop(
+                    "a move of this device took the cloud object; the file goes up again",
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the index before a removal: {error}"),
+                };
+            }
+        }
     }
     let cloud_holds_a_folder = the_probe_found_a_cloud_folder(probe);
     #[cfg(test)]
@@ -12774,6 +12840,31 @@ fn write_sync_index_entry(
     forget_upload_record(state_db, &plan.local_path);
 }
 
+/// The outcome of the move `op_id`, which asked for the object of `source`. The
+/// record of the move ends when the outcome is known: the cloud made the move,
+/// refused it, or took it back. With no answer, the cloud can still make it.
+fn the_answer_of_a_move(
+    state_db: &mut DurableStateDb,
+    source: &crate::state_db::SyncIndexEntry,
+    op_id: &str,
+    outcome: ProviderJobOutcome,
+) -> Result<ProviderJobOutcome, StateDbError> {
+    use vapor_shared::ProviderErrorKind::{FolderGone, NotFound, Permanent, PreconditionFailed};
+    let outcome = outcome.with_each_refusal_of_a_move_alike();
+    let is_known = match &outcome {
+        ProviderJobOutcome::Move(Ok(())) => true,
+        ProviderJobOutcome::Move(Err(error)) => matches!(
+            error.kind,
+            FolderGone | NotFound | PreconditionFailed | Permanent
+        ),
+        _ => false,
+    };
+    if is_known && let Some(id) = source.remote_id.as_deref() {
+        state_db.end_move_asked(id, op_id)?;
+    }
+    Ok(outcome)
+}
+
 /// A move took the object `id` to `moved_to`. When the index has it at another
 /// path, the object was there by then, and the file at that path has none any
 /// more. Its row would read as a removal in the cloud, so the row goes, and the
@@ -12810,6 +12901,96 @@ fn send_again_what_lost_its_object(
         )?;
     }
     Ok(())
+}
+
+/// Google Drive can make a move of this device after its answer was lost. The
+/// file at the old name can be back by then, and its save can be in the object.
+/// When such a move brought the object to `to`, that file has no object any more.
+/// Nobody renamed or removed it, so it goes up again
+/// ([`send_again_what_lost_its_object`]), and the answer is `true`.
+///
+/// `object` is the id and the op-id of what the cloud has at `to`. The op-id is
+/// the one of a move that this device asked for, for another file, and whose
+/// outcome nobody recorded ([`DurableStateDb::move_asked`]). A rename by somebody
+/// else has another op-id, or the one that is in the row of the file. An entry
+/// that this device moved on, and whose row waits for the cloud, is not at the
+/// path of its row: the move that it is owed takes the object along.
+pub(crate) fn send_again_after_a_late_move(
+    state_db: &mut DurableStateDb,
+    path_filter: Option<&crate::fs_events::SharedEventPathFilter>,
+    object: (Option<&str>, Option<&str>),
+    to: &Path,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let (Some(id), Some(op_id)) = object else {
+        return Ok(false);
+    };
+    let Some(asked) = state_db.move_asked(id, now)? else {
+        return Ok(false);
+    };
+    let Some((from, false)) = state_db.path_of_remote_id(id)? else {
+        return Ok(false);
+    };
+    if from == to {
+        // The move was made, and the row followed it. With a file at the old
+        // name, the answer of its last upload can still write a row there.
+        if let Some(old) = asked.taken_from(op_id)
+            && !crate::remote_move::is_at(old, false)
+        {
+            state_db.end_move_asked(id, op_id)?;
+        }
+        return Ok(false);
+    }
+    let in_the_row = state_db
+        .sync_index(&from)?
+        .is_none_or(|row| row.last_op_id == op_id);
+    // A name that a rule hides sends nothing.
+    let hidden = path_filter.is_some_and(|filter| {
+        filter.should_ignore_kind(&from, false) || filter.unknown_rules_above(&from).is_some()
+    });
+    let is_late = asked.has_the_tag(op_id)
+        && asked.is_for_another_file_than(&from)
+        && !in_the_row
+        && !hidden
+        && crate::remote_move::is_at(&from, false)
+        && !state_db.row_is_of_an_entry_elsewhere(&from)?;
+    if is_late {
+        send_again_what_lost_its_object(state_db, Some(id), to, now)?;
+    }
+    Ok(is_late)
+}
+
+/// The cloud has nothing at `path`, and the file here is to follow. When an open
+/// move of this device took the object of that file for another one, nobody
+/// removed the file. Its row goes, it goes up again, and the answer is `true`.
+///
+/// This is the last look before the trash, for what
+/// [`send_again_after_a_late_move`] does not see: the change names only the old
+/// path when the object is a second one under its new name, and the answer of an
+/// upload that ran at that moment writes the row again.
+fn send_again_what_a_move_took(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let Some(row) = state_db.synced_row(path)? else {
+        return Ok(false);
+    };
+    let taken = state_db.an_open_move_took_from(path, row.remote_id.as_deref(), now)?
+        && crate::remote_move::is_at(path, false)
+        && !state_db.row_is_of_an_entry_elsewhere(path)?;
+    if taken {
+        crate::logging::info(
+            "A move of this device took the cloud object of a file; the file goes up again",
+            &[("path", path.display().to_string())],
+        );
+        state_db.remove_sync_index(path)?;
+        state_db.enqueue_intents_coalesced(
+            &[(path.to_path_buf(), PendingIntentKind::Upload, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )?;
+    }
+    Ok(taken)
 }
 
 /// Records the id that the provider has for the cloud object of the
@@ -19457,6 +19638,94 @@ mod tests {
             })
             .collect();
         assert!(staging_leftovers.is_empty());
+    }
+
+    /// Without an answer the cloud can still make the move, so its record stays.
+    #[test]
+    fn the_answer_of_a_move_ends_its_record() {
+        use vapor_shared::ProviderErrorKind::{
+            CloudRootUnavailable, FolderGone, NotFound, Permanent, PreconditionFailed, Transient,
+        };
+        let mut fixture = Fixture::new();
+        let [file, copy] = ["gone.txt", "copy.txt"].map(|name| fixture.local_root.join(name));
+        let (now, state_db) = (timestamp_ms(0), &mut fixture.state_db);
+        state_db
+            .set_sync_index(&file, "hash", 6, None, None, "op-past", now)
+            .and_then(|_| state_db.set_sync_index_remote_id(&file, "id-1"))
+            .expect("its row");
+        let source = state_db.sync_index(&file).expect("read").expect("a row");
+        for (kind, stays) in [
+            (Some(FolderGone), false),
+            (Some(NotFound), false),
+            (Some(PreconditionFailed), false),
+            (Some(Permanent), false),
+            (Some(Transient), true),
+            (Some(CloudRootUnavailable), true),
+            (None, false),
+        ] {
+            state_db
+                .record_move_asked("id-1", "op-move", (&file, &copy), now)
+                .expect("the record");
+            let answer = ProviderJobOutcome::Move(match kind {
+                Some(kind) => Err(ProviderError::new(kind, "no")),
+                None => Ok(()),
+            });
+            the_answer_of_a_move(state_db, &source, "op-move", answer).expect("no error");
+            let left = state_db.move_asked("id-1", now).expect("read");
+            assert_eq!(left.is_some(), stays, "{kind:?}");
+        }
+    }
+
+    /// The cloud has no object at the name of a synced file. When an open move of
+    /// this device took the object, nobody removed the file. The row can have
+    /// lost the id to the file that asked, and the file can have another name since
+    /// the move. With the id of another object, or with no such move, somebody
+    /// removed the file there.
+    #[test]
+    fn a_file_whose_object_a_move_took_does_not_go_to_the_trash() {
+        for (taken_from, id_in_the_row, stays) in [
+            (Some("gone.txt"), Some("id-1"), true),
+            (Some("gone.txt"), None, true),
+            (Some("before.txt"), Some("id-1"), true),
+            (Some("before.txt"), None, false),
+            (Some("gone.txt"), Some("id-2"), false),
+            (None, Some("id-1"), false),
+        ] {
+            let mut fixture = Fixture::new();
+            let [file, copy] = ["gone.txt", "copy.txt"].map(|name| fixture.local_root.join(name));
+            std::fs::write(&file, b"synced").expect("a file");
+            let saved = std::fs::symlink_metadata(&file).and_then(|m| m.modified());
+            let hash = hash_hex_of_bytes(b"synced");
+            let (now, state_db) = (timestamp_ms(0), &mut fixture.state_db);
+            state_db
+                .set_sync_index(&file, &hash, 6, saved.ok(), None, "op-past", now)
+                .expect("its row");
+            if let Some(id) = id_in_the_row {
+                state_db
+                    .set_sync_index_remote_id(&file, id)
+                    .expect("its id");
+            }
+            if let Some(name) = taken_from {
+                let old = file.with_file_name(name);
+                state_db
+                    .record_move_asked("id-1", "op-move", (&old, &copy), now)
+                    .expect("the record of the move");
+            }
+
+            let intent = fixture.enqueue_and_lease(&file, PendingIntentKind::ApplyRemoteDelete);
+            let started = fixture.executor.try_start(&mut fixture.app, intent, now);
+            assert_eq!(started, StartDecision::Started);
+            fixture.run_to_quiescence(8);
+
+            let case = format!("taken from {taken_from:?}, id: {id_in_the_row:?}");
+            assert_eq!(file.exists(), stays, "{case}");
+            let queued = fixture.state_db.queued_kinds_at(&file).expect("read");
+            assert_eq!(
+                queued.contains(&PendingIntentKind::Upload),
+                stays,
+                "{case}: {queued:?}"
+            );
+        }
     }
 
     #[test]

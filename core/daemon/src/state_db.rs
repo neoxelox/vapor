@@ -2299,6 +2299,130 @@ impl DurableStateDb {
         delete_upload_records(&self.connection, record.as_slice())
     }
 
+    /// Records that this device asks for the cloud object `id` by a move with the
+    /// tag `op_id`: the file at `to` takes it from the one at `from`. The moves of
+    /// the object that were recorded before stay, up to a few.
+    pub fn record_move_asked(
+        &mut self,
+        id: &str,
+        op_id: &str,
+        (from, to): (&Path, &Path),
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let asked = AskedMove {
+            op_id: op_id.to_string(),
+            from: path_to_text(from)?,
+            to: path_to_text(to)?,
+        };
+        let mut moves = vec![asked];
+        if let Some(earlier) = self.move_asked(id, now)? {
+            moves.extend(earlier.moves);
+        }
+        moves.truncate(constants::state::MOVES_ASKED_PER_OBJECT);
+        let prefix = constants::state::MOVE_ASKED_KEY_PREFIX;
+        self.connection.execute(
+            "DELETE FROM state_entries WHERE key >= ?1 AND key < ?2 AND updated_at_ms < ?3",
+            params![
+                prefix,
+                key_after_prefix(prefix),
+                system_time_to_millis(oldest_move_asked(now))?
+            ],
+        )?;
+        let asked = MoveAsked {
+            id: id.to_string(),
+            moves,
+        };
+        self.write_moves_asked(&asked, now)
+    }
+
+    fn write_moves_asked(&mut self, asked: &MoveAsked, at: SystemTime) -> Result<(), StateDbError> {
+        let key = constants::state::move_asked_key(&asked.id);
+        if asked.moves.is_empty() {
+            self.delete_state(&key)?;
+        } else {
+            let value = serde_json::to_string(asked).expect("a record serializes");
+            self.set_state(&key, &value, at)?;
+        }
+        Ok(())
+    }
+
+    /// The moves by which this device asked for the cloud object `id`, and whose
+    /// outcome nobody knows. The cloud makes none of them once the last one is a
+    /// day old. A value that does not read as a record is none.
+    pub fn move_asked(&self, id: &str, now: SystemTime) -> Result<Option<MoveAsked>, StateDbError> {
+        let entry = self.state(&constants::state::move_asked_key(id))?;
+        Ok(entry
+            .filter(|entry| entry.updated_at >= oldest_move_asked(now))
+            .and_then(|entry| serde_json::from_str::<MoveAsked>(&entry.value).ok())
+            // Two ids can share a key.
+            .filter(|asked| asked.id == id))
+    }
+
+    /// The outcome of the move `op_id` of the cloud object `id` is known. An
+    /// earlier move of the object, whose answer was lost, stays on record.
+    pub fn end_move_asked(&mut self, id: &str, op_id: &str) -> Result<(), StateDbError> {
+        for (mut asked, at) in self.moves_asked()? {
+            if asked.id == id && asked.has_the_tag(op_id) {
+                asked.moves.retain(|tried| tried.op_id != op_id);
+                self.write_moves_asked(&asked, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Each record of moves, with its time. There are only as many as moves that
+    /// got no answer in the last day.
+    fn moves_asked(&self) -> Result<Vec<(MoveAsked, SystemTime)>, StateDbError> {
+        let prefix = constants::state::MOVE_ASKED_KEY_PREFIX;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT value, updated_at_ms FROM state_entries WHERE key >= ?1 AND key < ?2",
+        )?;
+        let rows = statement.query_map(params![prefix, key_after_prefix(prefix)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (value, at) = row?;
+            if let Ok(asked) = serde_json::from_str::<MoveAsked>(&value) {
+                records.push((asked, millis_to_system_time(at)?));
+            }
+        }
+        Ok(records)
+    }
+
+    /// Whether an open move of this device took the cloud object of the file at
+    /// `path` for another file. `id` is the one in the row of the file. A row has
+    /// none when the row of the other file has the object by now: then the path
+    /// that the file had at the move says it. A file that went up again has a new
+    /// object, and no move on record is for that one.
+    pub fn an_open_move_took_from(
+        &self,
+        path: &Path,
+        id: Option<&str>,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        let path = path_to_text(path)?;
+        Ok(self.moves_asked()?.iter().any(|(asked, at)| {
+            *at >= oldest_move_asked(now)
+                && id.is_none_or(|id| id == asked.id)
+                && asked
+                    .moves
+                    .iter()
+                    .any(|tried| tried.to != path && (id.is_some() || tried.from == path))
+        }))
+    }
+
+    /// Whether a move of any object has a record ([`Self::move_asked`]). With
+    /// none, a scan asks about no object.
+    pub fn any_move_asked(&self) -> Result<bool, StateDbError> {
+        let prefix = constants::state::MOVE_ASKED_KEY_PREFIX;
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM state_entries WHERE key >= ?1 AND key < ?2)",
+            params![prefix, key_after_prefix(prefix)],
+            |row| row.get(0),
+        )?)
+    }
+
     fn enqueue_intent_with_available_at(
         &mut self,
         path: &Path,
@@ -2526,6 +2650,51 @@ pub struct DeviceRoomWait {
     /// The trash gives each of them its room once the other downloads
     /// end, so the user has nothing to do.
     pub trash_gives_later: bool,
+}
+
+/// A record of a move that is older than this is over.
+fn oldest_move_asked(now: SystemTime) -> SystemTime {
+    let kept = Duration::from_millis(constants::state::MOVE_ASKED_KEPT_MILLIS);
+    now.checked_sub(kept)
+        .map_or(SystemTime::UNIX_EPOCH, |oldest| {
+            oldest.max(SystemTime::UNIX_EPOCH)
+        })
+}
+
+/// The moves by which this device asked for one cloud object, and whose outcome
+/// nobody knows. The cloud can have made one, or make it later.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MoveAsked {
+    id: String,
+    /// Newest first.
+    moves: Vec<AskedMove>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct AskedMove {
+    op_id: String,
+    /// The path of the file that had the object.
+    from: String,
+    /// The path of the file that asked for it.
+    to: String,
+}
+
+impl MoveAsked {
+    /// Whether one of the moves has the tag `op_id`.
+    pub fn has_the_tag(&self, op_id: &str) -> bool {
+        self.moves.iter().any(|tried| tried.op_id == op_id)
+    }
+
+    /// The path of the file that had the object when the move `op_id` went out.
+    pub fn taken_from(&self, op_id: &str) -> Option<&Path> {
+        let tried = self.moves.iter().find(|tried| tried.op_id == op_id)?;
+        Some(Path::new(&tried.from))
+    }
+
+    /// Whether a move asked for another file than the one at `path`.
+    pub fn is_for_another_file_than(&self, path: &Path) -> bool {
+        path_to_text(path).map_or(true, |path| self.moves.iter().any(|tried| tried.to != path))
+    }
 }
 
 /// The uploads that this install sent for one path and whose outcome no
@@ -7859,6 +8028,69 @@ mod tests {
     use crate::retry::RetryFailureKind;
     use std::fs;
     use tempfile::TempDir;
+
+    /// The answers of moves of one object were lost, one after the other. Each of
+    /// them counts until its own outcome is known, for a day at most.
+    #[test]
+    fn a_move_with_no_outcome_is_known_by_its_object_its_tag_and_its_files() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut state_db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let [file, one, two] =
+            ["/root/file.txt", "/root/one.txt", "/root/two\n.txt"].map(Path::new);
+        let at =
+            |hours: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + hours * 3_600);
+        let asked = |db: &DurableStateDb, hours| db.move_asked("x", at(hours)).expect("read");
+        let took = |db: &DurableStateDb, path: &Path, id: Option<&str>| {
+            db.an_open_move_took_from(path, id, at(2)).expect("read")
+        };
+        assert_eq!(asked(&state_db, 0), None);
+        assert!(!state_db.any_move_asked().expect("read"));
+
+        state_db
+            .record_move_asked("x", "op1", (file, two), at(0))
+            .expect("record");
+        let first = asked(&state_db, 0).expect("a record");
+        assert!(first.has_the_tag("op1") && !first.has_the_tag("op2"));
+        assert_eq!(first.taken_from("op1"), Some(file));
+        assert!(first.is_for_another_file_than(one));
+        assert!(!first.is_for_another_file_than(two), "a retry of one file");
+        assert!(took(&state_db, file, Some("x")) && took(&state_db, file, None));
+        assert!(!took(&state_db, file, Some("y")), "a later upload");
+        assert!(!took(&state_db, two, Some("x")), "the file that asked");
+        assert!(took(&state_db, one, Some("x")), "it has a new name by now");
+        assert!(!took(&state_db, one, None), "nothing says which file it is");
+
+        state_db
+            .record_move_asked("x", "op2", (file, one), at(1))
+            .and_then(|()| state_db.record_move_asked("y", "op2", (two, one), at(1)))
+            .and_then(|()| state_db.end_move_asked("x", "op2"))
+            .expect("the second one landed");
+        assert_eq!(asked(&state_db, 2), Some(first), "the first one is open");
+        assert!(took(&state_db, two, Some("y")), "the one of another object");
+        assert_eq!(
+            asked(&state_db, 26),
+            None,
+            "the cloud makes no move so late"
+        );
+        let late = state_db.an_open_move_took_from(two, Some("y"), at(26));
+        assert!(!late.expect("read"));
+
+        state_db
+            .end_move_asked("x", "op1")
+            .and_then(|()| state_db.end_move_asked("y", "op2"))
+            .expect("all are over");
+        assert!(!state_db.any_move_asked().expect("read"));
+        state_db
+            .record_move_asked("x", "op3", (file, one), at(3))
+            .and_then(|()| state_db.record_move_asked("y", "op4", (file, one), at(48)))
+            .expect("record");
+        assert_eq!(
+            asked(&state_db, 3),
+            None,
+            "the next one takes an old one away"
+        );
+    }
 
     #[test]
     fn opening_database_creates_schema_and_parent_directory() {

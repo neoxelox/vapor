@@ -1940,7 +1940,7 @@ fn is_respelled_on_a_folding_volume(
 
 /// Whether a file (or a folder, for `is_folder`) is on this device at
 /// exactly `path`. A link is neither.
-fn is_at(path: &Path, is_folder: bool) -> bool {
+pub(crate) fn is_at(path: &Path, is_folder: bool) -> bool {
     crate::name_collision::exactly_present(path)
         && fs::symlink_metadata(path).is_ok_and(|metadata| {
             if is_folder {

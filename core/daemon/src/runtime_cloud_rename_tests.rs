@@ -27,6 +27,8 @@ use vapor_shared::SyncMode;
 mod down;
 #[path = "runtime_file_number_tests.rs"]
 mod file_numbers;
+#[path = "runtime_late_move_tests.rs"]
+mod late_moves;
 #[path = "runtime_same_folder_tests.rs"]
 mod same_folder;
 #[path = "runtime_same_shape_tests.rs"]
@@ -11648,9 +11650,11 @@ fn after_both_sides_moved_it_back(
         false => device.deliver_local_tree_changes(),
     };
     std::fs::rename(device.local(first), device.local(&there)).expect("the user moves it");
+    // The answer of the move is here too: the row of a file follows it.
+    let is_answered = |device: &Device| first != "one.doc" || device.has_row(&there);
     for _ in 0..20 {
         device.tick(1_000);
-        if device.cloud.root.join(&there).exists() {
+        if device.cloud.root.join(&there).exists() && is_answered(&device) {
             break;
         }
     }
@@ -12245,17 +12249,24 @@ fn two_moves_and_a_lost_answer(after_the_second: bool) {
     let moves = |device: &Device| device.runtime().staged_executor.moves_running();
     std::fs::remove_file(device.local("gone.txt")).expect("removal");
     std::fs::write(device.local("one.txt"), b"one licence").expect("file");
-    for _ in 0..2 {
-        device.tick(250);
-    }
-    std::fs::write(device.local("two.txt"), b"one licence").expect("file");
-    crate::test_wait::until("the second move", || {
-        // The first move breaks before the time of the second one comes.
-        let step = if moves(&device).is_empty() { 250 } else { 0 };
-        device.tick(step);
-        waker.wait_timeout(Duration::from_millis(100));
-        moves(&device) == ["two.txt"]
+    let tick_until = |device: &mut Device, what: &str, done: &dyn Fn(&Device) -> bool| {
+        crate::test_wait::until(what, || {
+            let step = if moves(device).is_empty() { 250 } else { 0 };
+            device.tick(step);
+            waker.wait_timeout(Duration::from_millis(100));
+            done(device)
+        });
+    };
+    // The first move breaks, and its retry waits until the second one runs.
+    tick_until(&mut device, "the first move", &|device| {
+        device.cloud.book().tag_with_no_answer.is_some() && moves(device).is_empty()
     });
+    device.cloud.book().stat_fails_at = Some("one.txt".to_string());
+    std::fs::write(device.local("two.txt"), b"one licence").expect("file");
+    tick_until(&mut device, "the second move", &|device| {
+        moves(device) == ["two.txt"]
+    });
+    device.cloud.book().stat_fails_at = None;
     let is_at = match after_the_second {
         true => {
             writes.release();
