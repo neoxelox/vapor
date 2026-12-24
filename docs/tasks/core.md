@@ -86,6 +86,9 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       handle of the root (`FILE_RENAME_INFORMATION.RootDirectory`), and
       `fs_ops::FileStamp` needs the file id. `fs_ops::is_on_a_shared_volume`
       says "shared" for each volume until it asks `GetDriveTypeW`.
+      `fs_ops::what_tells_a_folder` says nothing on Windows yet, so a new
+      folder at the place of a moved one goes by its files there, and the
+      tests for a volume that tells folders apart check nothing.
 - [ ] C6-7 `core/platform/process/windows.rs`: `SetConsoleCtrlHandler` for
       interactive; `SERVICE_STOP` via `windows-service` for service runs;
       `WM_ENDSESSION` for logout.
@@ -332,23 +335,750 @@ runners. What remains before Linux ships a surface:
 
 ## After the first release
 
-Tasks that will be done, and that do not hold the first release
-(`README.md`).
+Tasks that will be done, and that do not hold the first release. The word
+after each id is the kind of the task (`README.md`). What a user can
+notice comes first, then speed, then the rest.
 
-- [ ] P-110 Remember between two looks at a removed cloud folder which of
-      its folders hold only hidden files. Each round of a removal opens
-      them all again today, so 10 000 of them are 10 000 requests in each
-      round (`docs/architecture/data-flow.md`, "The list of a removed
-      folder"). Nothing is lost and the removal ends. Done when a
-      removal with 10 000 such folders opens each one time, also when a
-      request fails between two rounds. 2026-12-24.
-- [ ] P-114 Ask for the state of a path less often. Many of these
+### A file goes to a trash, or a version can be lost
+
+Google Drive keeps a file in its trash for 30 days. Vapor's trash, on this
+device and in a cloud folder on a disk, keeps one for 7 days by default
+(`trash.retentionDays`), and for less time when the disk is full. With
+Vapor's trash off, such a file is gone at once.
+
+- [ ] P-200 (fault) Keep a file that the user put back when a stop cut its
+      removal short. The first core task after the release. The user
+      removes a file or a folder, and puts it back from a copy. Three
+      things have to come together: Vapor stops (a quit, a restart, a
+      crash) in about the one second between the request of the removal
+      and its answer, the file is back before the next start, and the
+      cloud folder has another file with that name by then (a second one
+      that Google Drive already had, or a new one of another device). The
+      sync index still says that the removed object is the synced one. So
+      the file here reads as unchanged, and the other file goes over it
+      with no conflict copy. The old content is in the trash of Google
+      Drive for 30 days, and not in the trash of Vapor. The exact repair
+      is a mark in the queue that lasts over a stop: a removal whose
+      request went out is no proof any more of what the cloud holds. To
+      drop the index row for each removal that the file outlives is one
+      line, and wrong: an editor that saves by a removal and a new file
+      would get conflict copies. Done when a test stops the daemon at that
+      moment and both files stay, and such an editor gets no copy more
+      than today. 2026-12-24.
+- [ ] P-139 (fault) Keep the cloud copy of a renamed file in the rare
+      orders that are left (`docs/architecture/data-flow.md`, "Some cases
+      are left"; `core/daemon/src/rule_marks.rs`). The user gives a file
+      another name, a rule hides that name before the cloud has it, and
+      the user removes the file: its cloud copy goes to the trash of the
+      cloud. Repair the cases with more than 256 waiting changes of one
+      kind, a storm of files into a synced folder or a rename while Vapor
+      is stopped, an error of the state database in the pass, a second
+      change of the rules during an upload, and the record of an upload
+      whose landing was not stored. The storm and the record of an upload
+      come from a review, and nobody reproduced them. Give the look at the
+      changes a limit in time, and let it enter no other volume: on a slow
+      network disk it can hold up all profiles. Done when each of the
+      seven points has a test that fails without its repair. 2026-12-24.
+- [ ] P-157 (fault) Know a file that got a hidden name also while its row
+      has no time of this device. After a pair of two folders that no
+      number proves, the rows have no such time until a worker compared
+      the files. When the user gives a file a name that a rule hides in
+      that time, Vapor does not recognise it (`got_a_hidden_name_in_work`
+      in `core/daemon/src/runtime.rs`), and its cloud copy goes to the
+      trash of the cloud. The file stays on this device. P-139 has the
+      same end. Done when a test with a rename to a hidden name between
+      the pair and its comparison keeps the cloud copy. 2026-12-24.
+- [ ] P-181 (fault) Give each row a note of the disk also when the disk is
+      silent right after the take of the cloud folder. The write that
+      adopts the folder holds the note. When the disk answers the take,
+      and does not answer the question about its names a moment later,
+      rows come with no note until the next check, about 15 seconds. A
+      stop in that time, and a copy of the folder to another kind of disk
+      before the next start, can cost a file. The take could give back the
+      names that it read. Two tests are missing next to it: the note in
+      the write of an answer about the root, and the note after a merge of
+      two cloud folders. From reading the code. Done when no row comes
+      before the note, and both tests are there. 2026-12-24.
+- [ ] P-184 (fault) Ask which folder a row is of before a scan of one
+      folder removes a file from the cloud. This device and another one
+      both make a new folder at the place of an old one, and the new cloud
+      folder has a file with the content that the old one had. A scan of
+      only that folder does not see that the cloud folder is another one,
+      so the file counts as one that the user removed here, and it goes to
+      the trash of the cloud. The rule for deletions allows it: the
+      content is exactly what the index saw. When the old folder has
+      another place now, the content is still there. When the other device
+      removed the old folder, the trash of the cloud has the only copy.
+      The same can happen in a scan of everything, when both devices give
+      the old folder the same new name while Vapor does not run, and the
+      other device puts a copy with the same content at the old name: the
+      copy goes to the trash of the cloud, and the folder under the new
+      name has the content. Found by reading, not reproduced. A way to
+      repair both: when the id of a cloud folder says that it is another
+      one than the index knew at the path, the old rows there go before
+      the comparison, also when this device has nothing at the path. Done
+      when a test for each of the two orders keeps the file of the other
+      device. 2026-12-24.
+- [ ] P-186 (fault) Ask for the number of a file at the last step of its
+      removal. A removal that came from the cloud compares the size and
+      the time of the file when it moves it to the trash. Another file
+      with both, which takes the path between the decision and that step,
+      goes to the trash in place of the first one. The moment is very
+      short on the tick, and longer when a worker makes the move. The
+      trash keeps the file. From reading the code (`Takes::TheJudged`).
+      The check whether a file that a crash left set aside equals the
+      original (`SetAsideVerdict::still_same_as`) compares the size and
+      the time in the same way. Done when such a file stays in both
+      places, with a test that swaps it at that moment. 2026-12-24.
+- [ ] P-201 (fault) Move an object back out of the trash of Google Drive
+      also when the question after its move got no answer (`move_object`
+      and `take_back_out` in `core/providers/src/gdrive/mod.rs`). The
+      folder of the move left, and the question fails with a 429, a 5xx,
+      or a timeout. The call returns before the move back. The next try
+      finds no source, and the files go up one by one. What this device
+      does not have (Google Docs, files that a rule hides, files that
+      still come down) stays in the trash of Google Drive, where the user
+      can restore it. Ask again before the next plan, and move the object
+      back then. A review found it by reading, and nobody ran it. Done
+      when a test with that order leaves nothing of the folder in the
+      trash. 2026-12-24.
+- [ ] P-213 (fault) Keep a file out of the trash of this device in two
+      rare orders after a move that had no answer. Google Drive only, from
+      reading, no run showed one. Both begin the same way: a copy asks for
+      the object of a file, the answer is lost, and the save of the file
+      is in that object. Order 1: Drive makes the move late, the upload of
+      the file answers after that, and the user renames the folder of the
+      file in that moment. The record of the move keeps the old path. The
+      text stays in the cloud under the name of the copy. Repair: the
+      record follows the rename of a folder in `rekey_sync_index_under`,
+      as the upload records do. Order 2: the folder of the copy left the
+      cloud, and the request that takes the move back fails. The object is
+      in the trash of Drive, and the file goes to the trash here. Repair:
+      the provider says that the way back failed, and the record stays
+      then. Done when a test holds each order. 2026-12-24.
+
+### A file or a folder comes back, stays, or gets a second copy
+
+- [ ] P-113 (fault) Take `Photos` out of the cloud in `push-only` when
+      this device has only `photos`, and the cloud holds both. A Mac finds
+      `photos` at the name `Photos`, so the walk calls the cloud folder a
+      clash and leaves it, and the mirror does not end exact. In `two-way`
+      the walk carries that removal, on the evidence of the index. From
+      reading the code. Done when the mirror ends with the files of this
+      device only. 2026-12-24.
+- [ ] P-118 (fault) Keep the trash folder of a volume while `vapor.json`
+      cannot be written. An install that cannot store its device id has no
+      name for that folder in this run. A local folder on a card or a
+      share then gets a conflict copy after each change from the cloud.
+      Done when such a run has one name for the folder, or says in the
+      status why the copies come. 2026-12-24.
+- [ ] P-119 (fault) Say what is wrong when a file has the name of Vapor's
+      trash folder on a card. Each change from the cloud then leaves a
+      conflict copy of the old version, and only the log names the cause.
+      Done when the status names the file, or the trash takes another
+      name. 2026-12-24.
+- [ ] P-120 (fault) End an old version that a stop left under its
+      temporary name without a scan. A move into the trash by a copy can
+      still run when the daemon stops, and the file that it leaves has no
+      record. The next scan gives it its name back. Done when the stop
+      waits for that copy within its time, or the next start ends the
+      file. 2026-12-24.
+- [ ] P-122 (fault) Keep the right start of an owed move when the cloud
+      refuses a change of a spelling. The user renamed `Photos` to
+      `photos`, and a folder in it owes the cloud a move. When the cloud
+      refuses the new spelling, `abandon_respelling` in
+      `core/daemon/src/executor.rs` takes the start of that move to the
+      new spelling too, and in the cloud the folder still has the old one.
+      The move then looks in the wrong place. The worst end is one copy
+      more on both sides, and a scan of everything settles it. No content
+      is lost. From reading the code. Done when a test with a refused
+      change of a spelling and an owed move below it ends with one folder
+      on both sides and no copy. 2026-12-24.
+- [ ] P-127 (fault) Keep the move of a folder whose old place another
+      folder has. While a move is owed to the cloud, an upload into a new
+      folder at the old place gives that path the id of the new cloud
+      folder. The provider can then refuse the move, because the id is
+      another one. The folder goes up again, and the moved one comes down
+      as a second copy. No file is lost. This comes from reading the code.
+      Done when a test with a new folder at the old place during an owed
+      move ends with one cloud folder for each folder of the device.
+      2026-12-24.
+- [ ] P-130 (fault) Take no empty cloud folder of another device when the
+      user removes a file. The user has a file `Top` where the cloud has a
+      folder `Top`, and the open question is the one about files that do
+      not sync in it. When the user removes the file, Vapor takes that for
+      a removal of the folder. No file is lost: each one is compared. This
+      was read in the code and not run. With the question about the file
+      open, a run showed that nothing leaves. The question can say that a
+      file has the name here. Done when a test is red first, and the
+      folder of the other device stays, with a provider that has ids and
+      with one that has none. 2026-12-24.
+- [ ] P-131 (fault) Try again to remove an empty cloud folder that the
+      cloud refused for good. A scan queues the removal of a folder while
+      the index holds a row of a file in it. An empty folder has none, so
+      it stays in the cloud when the refusal ends. Done when a scan takes
+      such a folder after the refusal ends, and one that another device
+      made stays. 2026-12-24.
+- [ ] P-132 (fault) Ask the server of a network share before a deletion
+      counts as done already. macOS remembers for up to a minute that a
+      name is free. When the user removes a file here in that time, the
+      provider answers "already gone" from that memory, and the file in
+      the cloud stays. The next scan brings it back here. No file is lost.
+      Done when a deletion on a share asks as `claim::metadata_at` does,
+      also for a name that the memory holds in other capitals, and a test
+      with an old answer proves it. 2026-12-24.
+- [ ] P-133 (fault) Leave a file in its place when another device has it
+      open to write and this device wants to remove it. The provider moves
+      the file into the trash of the cloud folder first and compares it
+      there. On SMB that look is refused while the file is open, so the
+      file goes back to its name, and the deletion tries again, at most
+      every five minutes, until the file is closed. The other device sees
+      its file leave and come back. Done when a refused look is known
+      before the file moves, or the listing of the folder decides, and
+      S275 or S276 removes a file that the other device has open.
+      2026-12-24.
+- [ ] P-141 (fault) Give each folder that took the place of another one
+      its new number, and not only the folders above an uploaded file. Two
+      orders are left. In the first one a program saves a folder again as
+      a whole, and an edit from the cloud in a folder below it makes a
+      conflict copy that nobody needs. The second one needs a cloud
+      without ids. The user removes a synced folder and makes an empty one
+      with its name, another device sends a file into it, and then the
+      file is removed in the cloud. The file stays here and goes up again.
+      Both end with the next scan, after a day at most. A way: after a
+      download, do what an upload does (`record_folders_with_no_id` and
+      `compare_a_folder_that_took_a_place` in
+      `core/daemon/src/executor.rs`). Done when a test of the first order
+      makes no copy, and one of the second order keeps the removal.
+      2026-12-24.
+- [ ] P-146 (fault) Keep what Vapor knows of a removal that waits when
+      another device made the folder again. The removal in work ends with
+      `AnotherFolder`, and the mark of the second one, which waits, goes
+      too. It then counts as one of the user, and an empty folder of
+      another device can leave. Done when a test with the two leaves that
+      folder. 2026-12-24.
+- [ ] P-147 (fault) Say it when a folder stays for more refused files than
+      one list holds. The list of a removed folder ends at 10 000 entries.
+      With more files that the cloud refuses, the ones after them are
+      never tried, and nothing says so. Done when each file is tried one
+      time for each scan, or `vapor blocked` says how many were not.
+      2026-12-24.
+- [ ] P-161 (fault) End an old version with a very long name. With the
+      trash off, it cannot get its name back when another file has it, and
+      the name of a copy has no room (`give_its_name_back` in
+      `core/daemon/src/conflict.rs`). It waits under its temporary name
+      for good, and the passes of `core/daemon/src/files_aside.rs` try
+      again with longer and longer pauses. Done when such a file gets a
+      name that it can have, and no pass tries it again. The short name of
+      P-160 does it. 2026-12-24.
+- [ ] P-165 (fault) In a `pull-only` profile with a cloud folder on a
+      disk, pair a file that moved along with its folder. The removal of a
+      file waits for a running scan only when the row of the file has an
+      id (`core/daemon/src/executor.rs`, the wait of a half rename). On a
+      disk only folders have one, so a file can go to the trash and come
+      down again. No content is lost. Done when that wait also counts the
+      id of the folder above, and a test moves a cloud folder in
+      `pull-only` with no download. 2026-12-24.
+- [ ] P-174 (fault) Leave no rest of a folder whose removal stopped, with
+      the trash off. A file that comes into a folder while Vapor removes
+      it stops the removal, and no file is lost. In a cloud folder on a
+      disk the emptied folder can come back at its place, and a rest stays
+      in the folder of the day until the trash is on again. Done when a
+      later step ends both. 2026-12-24.
+- [ ] P-176 (fault) Keep the scan away from a version that an answer to a
+      conflict set aside, until the answer is over. The trash refuses a
+      version, and the answer is undone. Between its two renames the scan
+      of the daemon can find the version that waits aside and make it a
+      conflict copy. Then both versions are copies, no file has the name,
+      and the daemon can take the empty name for a removal. No byte is
+      lost: the cloud has its trash, and both copies go up. It needs a
+      volume with no exchange of two files (exFAT, FAT32, HFS+, a share).
+      `keep_with` in `core/daemon/src/conflict.rs`,
+      `recover_set_aside_file` in `core/daemon/src/reconcile_walk.rs`.
+      Done when a test runs the scan between the two renames and both
+      versions have their names after it. 2026-12-24.
+- [ ] P-177 (fault) Keep a removal by the user when the file left with a
+      folder that goes back to its place in the cloud (`finish_respelling`
+      in `core/daemon/src/executor.rs`). A file goes up under `in` before
+      the feed says that the cloud has another folder there. The user
+      removes the file while the move of that folder waits. The move takes
+      the cloud file along, the row goes, and the file comes down one time
+      in the folder that moved. A review found it, and nobody reproduced
+      it. Done when a test with that order ends with the file on neither
+      side. 2026-12-24.
+- [ ] P-178 (fault) Do not take an old report of a move that this device
+      made for news, on a cloud without ids (`DeviceRenames::settle` in
+      `core/daemon/src/remote_move.rs`). The feed of a cloud folder on a
+      disk is read between two moves of this device, and its answer is
+      applied after the second one, later than the device remembers its
+      own moves (30 seconds, or 5 with little memory). The folder that has
+      the name here then gets the old name until a scan. A review found
+      it, and nobody reproduced it. Done when a test with that order
+      renames nothing on this device. 2026-12-24.
+- [ ] P-180 (fault) Correct a time that a wrong clock wrote for another
+      folder. While the clock of the device is ahead, another folder takes
+      the path of a synced one, and the index notes a time in the future
+      (`another_since_ms` of `sync_folders`). After the clock is right
+      again, no row of that folder is renewed until the clock passes that
+      time. A file that is removed in the cloud then goes up again. No
+      file is lost. A way: `another_folder_in_a_list_since` in
+      `core/daemon/src/state_db.rs` takes a time that is later than now as
+      now. Done when a test with a clock that goes back keeps the removal.
+      2026-12-24.
+- [ ] P-185 (fault) Keep the owed move of a folder when another cloud
+      folder takes its old place. The cloud is owed the move of a folder
+      that it renamed too, and another device makes a new folder at the
+      old place. An upload into that place writes the id of the new folder
+      over the one of the move. The cloud then refuses the move, and the
+      folder is on both sides under both names. No content is lost. Found
+      by reading, not reproduced. Done when a test makes the new cloud
+      folder while a move is owed, and one folder is left at the end.
+      2026-12-24.
+- [ ] P-188 (fault) Remove the record of a folder with no id when its last
+      row goes. The record of a folder stays with no id while index rows
+      are left at a place that its cloud folder left. When these rows go
+      one by one and the empty folder leaves while Vapor does not run,
+      nothing removes the record. A new folder at that place then counts
+      as one that took the place, and one file that another device removes
+      can stay here until the next scan. Found by reading, not reproduced.
+      Done when the last row under such a record takes it along, and a
+      test removes the files one by one. 2026-12-24.
+- [ ] P-189 (fault) Keep the removal of a single file that both sides had
+      moved back. The content of such a file is compared first, and its
+      row goes for that time. When the user removes the file within a few
+      seconds, before the comparison, the removal finds no row, and the
+      file comes back from the cloud. Nothing is lost.
+      `what_the_user_does_after_both_sides_moved_an_entry_back_stands`
+      names this one case. A way: `take_the_common_name` in
+      `core/daemon/src/remote_move.rs` keeps the row at the old place with
+      the mark of a name that left both sides
+      (`mark_rows_that_left_both_sides`), so that a deletion finds it by
+      the id of the cloud file. Two points need a look first: who removes
+      the marked row, and a folder with no number. Done when that test has
+      no such case. 2026-12-24.
+- [ ] P-190 (fault) Make no extra conflict copy on a share where the Mac
+      makes the number of a file from its name. A download moves the file
+      here aside and asks whether a worker read the same file. On such a
+      share the new name gives another number, so the answer does not
+      count. A file that the user only touched then stays as a conflict
+      copy when the cloud has a new version. Nothing is lost. Nobody
+      measured it. Done when the number counts only on a volume that keeps
+      it, with a test of a number that changes with the name. 2026-12-24.
+- [ ] P-192 (fault) Put a changed file back in a `pull-only` profile also
+      when it has the size and the date of the synced one. The user or a
+      tool changes a file on this device, and the mirror compares only the
+      size, the date, and the number of the file. On exFAT, FAT32, a
+      network share, and Windows there is no number, so any other file
+      with the same size and date stays. On a normal disk only a tool that
+      writes into the same file and sets the old date does it. The cloud
+      stays right, and nothing is lost. The cases are named in
+      `is_a_known_gap` in
+      `core/daemon/src/runtime_file_moved_over_tests.rs`. Done when a
+      report of the watcher for such a file reads its content one time,
+      and the function has no case left. 2026-12-24.
+- [ ] P-195 (fault) Keep the rows of a folder that a scan listed before
+      Vapor moved it back (`forget_names_that_left_both_sides` in
+      `core/daemon/src/reconcile_walk.rs`). The scan compares its old list
+      after the move landed, finds the folder on neither side, and takes
+      the rows away. An edit made in the wait can then become a question
+      about two versions, and a file removed in the wait can come back. No
+      content is lost. A review found it, and nobody reproduced it. Done
+      when a test with that order asks nothing and brings nothing back.
+      2026-12-24.
+- [ ] P-198 (fault) Keep the record of an upload that landed in the trash
+      of Google Drive (`forget_upload_try` in
+      `core/daemon/src/executor.rs`). The provider says that the folder
+      left, and the engine forgets the try as one that landed nothing.
+      When the other device undoes the removal and the user saves again
+      within seconds, the cloud holds the first save of this device and no
+      record says so: a needless conflict copy comes, or a file that the
+      user set back gets the version from before. Let the error say that
+      Drive answered the commit with success, and keep the record then. A
+      review found it, and nobody reproduced it. Done when a test with
+      that order makes no copy and undoes no save. 2026-12-24.
+- [ ] P-202 (fault) Keep a removal by the user when a folder goes back out
+      of the trash of Google Drive (`take_back_out` in
+      `core/providers/src/gdrive/mod.rs`). The user removed a file from
+      the folder before. The folder moves into one that leaves, Drive
+      marks what it holds, and the move back takes it out of the trash.
+      Drive brings the removed file back with it. No content is lost. A
+      review found it by reading, and nobody ran it. Done when a test with
+      that order ends with the file on neither side. 2026-12-24.
+- [ ] P-203 (fault) Keep the move of another device that comes between a
+      move and its move back (`take_back_out` in
+      `core/providers/src/gdrive/mod.rs`). The window is one to two
+      seconds. The move back asks nothing first and names a folder in
+      `removeParents` that the object left, so it can undo the name or the
+      place that the other device gave. Ask the real Google Drive first
+      what it does with such a request. No content is lost. A review found
+      it by reading, and nobody ran it. Done when the answer is in
+      `docs/architecture/provider-onboarding.md` and a test with that
+      order keeps the place of the other device. 2026-12-24.
+- [ ] P-205 (fault) Take the old name away when another device renames
+      what came here a moment ago. Another device copies a folder in the
+      cloud, and gives the copy another name while its files still come
+      down here. The new name comes here, and the old one stays too, as
+      one copy more. The next whole scan removes it (at a start, or within
+      24 hours). Nothing is lost. A file that another device moves into a
+      folder that was just removed does the same. Seen in two random runs
+      with their traces read: 31028 (the folder, red again in 4 of 48
+      replays) and 34749 (the file, 12 of 48). No fixed test shows it yet.
+      Done when a test forces both orders, and the old name is gone here
+      with no whole scan. 2026-12-24.
+- [ ] P-206 (fault) Take the old copy of a file out of the cloud at once
+      when its folder takes the name of another one. The disk gives its
+      files no number (exFAT, FAT32, a network share, Windows). A file
+      gets another name, and then its folder and another one take the name
+      of each other, before the cloud has the first change. The cloud
+      keeps the file under its old name too, until the next scan. No
+      content is lost. The cases are named in `is_a_known_gap` in
+      `core/daemon/src/runtime_file_moved_over_tests.rs`. Done when the
+      function has no case for them, and the whole table is green.
+      2026-12-24.
+- [ ] P-208 (fault) Make one conflict copy of a replaced version, also
+      when the user restores its folder (`note_unrecorded_write` in
+      `core/providers/src/gdrive/mod.rs`, and its call in
+      `core/daemon/src/executor.rs`). Two devices save one file in the
+      same moment, and the folder goes to the trash. The copy goes into
+      the cloud root, and its check ends. The user restores the folder
+      before the next try of the upload. The engine finds its own upload
+      with no record there and starts a second check, so the same version
+      comes a second time, in the folder. No content is lost. Look for the
+      copy in the cloud root too, or remember which versions have one. A
+      review found it by reading, and nobody ran it. Done when a test with
+      that order ends with one copy. 2026-12-24.
+- [ ] P-209 (fault) Carry the removal of a file to the cloud when the
+      answer of its move comes after the feed. The order: the user moves a
+      file, and the cloud makes the move. Another device moves it back,
+      and the feed says both before the answer of the first move is here.
+      The user moves the file back too, and removes it. The file is gone
+      here and stays in the cloud, with no work left. Google Drive only.
+      Nothing is lost. Seen in a form of
+      `what_the_user_does_after_both_sides_moved_an_entry_back_stands`
+      with steps of 6 seconds and an answer that came one tick after the
+      feed. The test as it is does not show it. Done when that test passes
+      with the answer after the feed too. 2026-12-24.
+- [ ] P-212 (fault) Let a removed file come back one time only while a
+      move is on record. Google Drive only, from reading, nothing was run.
+      A move of this device had no answer, so its record stays for 24
+      hours. Case 1: somebody renames the file in the cloud, this device
+      looks at the old name first, and both names stay. When somebody
+      removes the second name, that file comes back one time too. Case 2:
+      the file went up again, and somebody removes `q.txt` and gives the
+      file that name. A scan that hears it first takes the id off the row
+      of the file, so the old path in the record decides, and the file
+      comes back. That repeats with each more round of the same steps.
+      Nothing is lost. The repair for case 2: end the moves of a path when
+      the path alone decided (`send_again_what_a_move_took`). Done when a
+      test holds both cases. 2026-12-24.
+
+### A change comes late, waits, or goes file by file
+
+- [ ] P-112 (fault) Keep a clash of two folders of one name when a tick is
+      not saved. The daemon holds the clash in memory. When it ends, a
+      walk of the other folder goes into the queue in the same tick. If
+      the save of that tick fails (a full disk), the walk is gone and the
+      clash too, and the other folder comes down only with the next scan.
+      From reading the code. Done when the folder comes down after such a
+      tick with no scan of everything. 2026-12-24.
+- [ ] P-124 (fault) Give each folder its scan while others change all the
+      time. Two folders that get a burst of changes in one exact rhythm
+      (every 1.8 to 2.2 seconds, with scans of about a second) can keep a
+      third one from its scan for as long as the rhythm lasts. This comes
+      from reading the code and from a model of the times. Nobody saw it.
+      No file is lost or mixed, and a restart or Sync Now ends the wait.
+      When a scan ends, each other scan that is due soon becomes due at
+      once, the oldest first. Done when a test with three folders in that
+      rhythm gives each one its scan. 2026-12-24.
+- [ ] P-128 (gap) With a used-up quota, take the oldest days of Vapor's
+      trash in the cloud folder and try the upload again, as on a full
+      volume. A quota of the user does not show in the free space of a
+      volume, so the write is the first to find it. The upload waits then,
+      and a file that the user deletes to make room still counts while it
+      is in that trash. The status names the trash, and `vapor trash
+      empty` gives the room (`docs/architecture/data-flow.md`). Done when
+      a test with a quota error on the first write frees the oldest day
+      and the upload ends. 2026-12-24.
+- [ ] P-134 (fault) Report a new spelling of a name on a network share at
+      once. The feed drops the change of a name when macOS still remembers
+      the old capitals or the old Unicode form (`release_settled` in
+      `core/providers/src/filesystem/feed.rs`). Then the new spelling
+      comes down with the daily scan. Seen in the code, not measured. Done
+      when the feed takes the spelling from a listing on a share, and a
+      scenario renames `a.txt` to `A.txt` on the server and finds it here
+      after two rounds of looks. 2026-12-24.
+- [ ] P-135 (fault) Spend no try of a deletion when the hash of the cloud
+      file has to wait. A hash on SMB can answer that another device
+      changes the file at this moment. An upload waits for that with no
+      try spent. A deletion takes the class of the error and counts a try,
+      so it comes later and later. Done when the deletion waits as an
+      upload does, with the reason in the status, and a test finds the
+      count of tries unchanged. 2026-12-24.
+- [ ] P-136 (fault) Let one name with a lasting error silence no folder on
+      a network share. A round of looks passes by a name that is refused,
+      or that is listed and not there. Another error of one name, such as
+      an input or output error of a damaged file, ends the listing of its
+      folder in each round. What another device does in that folder comes
+      with the daily scan then. Done when such a name stays as the engine
+      knows it, the rest of the folder is told, and a test has one name
+      with such an error in a folder where another file changes.
+      2026-12-24.
+- [ ] P-140 (fault) Keep the new number of a folder when a long upload
+      from the old folder ends late. The upload began before another
+      folder took the place, and it ends after the index got that folder
+      with the same cloud id. It writes the old number back. The rows of
+      the folder then count for nothing until the next scan or upload. No
+      file is lost. Done when a test with such an upload keeps the new
+      number. 2026-12-24.
+- [ ] P-142 (fault) Queue the upload of a file that stays because its row
+      belongs to an entry at another place. Today the file goes up with
+      the next scan of its folder, up to a day later when no event names
+      it. Done when the file goes up with no scan and no event of its own.
+      2026-12-24.
+- [ ] P-148 (fault) Try a refused deletion again after the clock went
+      back. A removal leaves alone what failed since it was queued. A
+      failure from before the clock went back has a later time, so the
+      file gets no new try until the clock passes it. Done when a test
+      with a clock that goes back tries again at the next scan.
+      2026-12-24.
+- [ ] P-159 (fault) Send a file up at once when its rule goes and its
+      cloud folder is gone. A rule hides a file, another device removes
+      the cloud folder of the file, and the user takes the rule out. The
+      index still knows the cloud folder by its id, so the upload waits
+      for news of it, five minutes at the most, and the status shows the
+      reason. The scan that found the file read the cloud folder above
+      with no error, so it knows that the folder is gone. Done when that
+      scan ends the wait, with Google Drive and with a cloud folder on a
+      disk, and
+      `a_file_that_left_the_cloud_while_an_ignore_rule_hid_it_goes_up_when_the_rule_goes`
+      needs no more than 100 seconds of its clock. 2026-12-24.
+- [ ] P-164 (fault) Compare the folder at the old name at once when both
+      sides gave an entry the same new name. The rows of that folder go
+      with those of the entry, and only the next scan compares it. Until
+      then a removal in it does not reach the cloud, and an edit can make
+      a conflict copy. A way: `take_the_common_name` in
+      `core/daemon/src/remote_move.rs` queues a scan of the old name when
+      an entry is there. The end of a refused pair has the same gap:
+      `abandon_respelling` in `core/daemon/src/executor.rs` removes the
+      rows of a new folder at the old name too, and they have to stay. A
+      single file whose move got no answer also comes down one time only
+      to be compared, and the upload that `queue_a_comparison` asks for is
+      enough. Done when a test of each of the two orders compares the
+      folder with no scan of everything, and one of the single file
+      downloads nothing. 2026-12-24.
+- [ ] P-166 (fault) Give a folder its id as soon as this device knows it.
+      A folder whose rows came before its id is worked file by file when
+      another device renames it before the next scan, with Google Drive
+      and with a cloud folder on a disk. No content is lost. Done when a
+      table names each way in which rows come with no id, and each one of
+      them writes the id or says why it cannot. 2026-12-24.
+- [ ] P-167 (fault) Pair a renamed folder on exFAT and on a share also
+      when one of its files changed in the cloud. Nothing tells the
+      folders apart there, so each of the first 16 files has to be as the
+      last sync left it, and one edit of another device sends the rename
+      file by file. Both versions stay. Done when a share of unchanged
+      files is enough, as it is for the pairing on this device, and the
+      table of both sides loses no more than today. 2026-12-24.
+- [ ] P-175 (fault) Decide what a cloud folder does on a network volume
+      that refuses the flush of a folder. Suspected from the code, seen on
+      no server: SMB and NFS of a Mac take the call. The question to the
+      server needs that flush (`forget_what_is_in` in
+      `core/platform/src/fs_ops/open_folder.rs`), and each error of it but
+      "permission denied" ends the question. On such a volume a round of
+      looks says nothing, each 35 seconds as on every share. A removal in
+      the cloud does not come to this device, and an upload over a file
+      that is there fails at its last look, after its bytes were sent.
+      Both try again after 2 seconds, then later each time, up to 15
+      minutes, and end after 10,000 tries. So a changed file is sent again
+      each 15 minutes, for about 100 days. The repair: the last look
+      before an upload (`rename_over_the_verified_file` in
+      `core/providers/src/filesystem/mod.rs`) waits with a reason before
+      it sends a byte, or takes a plain look, as `is_free_now` in
+      `core/platform/src/fs_ops.rs` does for the local side. Done when no
+      upload there sends its bytes again and again, a removal still needs
+      the proof, and a test has a volume that refuses the call.
+      2026-12-24.
+- [ ] P-179 (fault) Do not take an edit of another device for an echo when
+      the index has no time of the cloud file. A row can hold no time of
+      its cloud object. A change of the object that comes in the feed is
+      then an echo when its size and its tag are the ones of the row, so
+      an edit that keeps both waits for the next scan. No content is lost.
+      Suspected from the code, no test yet. Done when a row with no time
+      is no proof of an echo, and a test makes such an edit and sees it
+      come down without a scan. 2026-12-24.
+- [ ] P-187 (fault) Tell another file of the same size and time from the
+      echo of a rename that Vapor made, on a disk that gives files no
+      number (exFAT, FAT32, a network share). For 30 seconds after Vapor
+      renames a file on this device, an event at that path counts as its
+      own when the file has the size and the time of the renamed one. A
+      tool that moves another such file there in that time gives no event,
+      and the next scan compares only the size and the time too. A file
+      that a program writes there is found, and so is any other file on a
+      disk with numbers. From reading the code (`own_rename_echo` in
+      `core/daemon/src/runtime.rs`). Done when the event of such a file
+      queues its comparison. 2026-12-24.
+- [ ] P-191 (fault) Keep the scan that is owed when the state database
+      fails in the check of the local root. The check can drop the index
+      in one write, and an error in the write after it loses the word that
+      a scan must follow. The index is then built again at the next start
+      or by the daily scan. From reading the code
+      (`settle_the_local_place`). Done when a scan follows also after such
+      an error. 2026-12-24.
+- [ ] P-193 (fault) Compare the files of a folder that another device made
+      again while Vapor moved it back (`RespellRunning` in
+      `core/daemon/src/executor.rs`, `made_again`). Only on a cloud
+      without ids. The move that puts a folder back lands, and before
+      Vapor takes its answer, another device removes the folder and makes
+      it again. A file there with the same name, size, and time to the
+      millisecond, but other content, then counts as unchanged. Count the
+      folder as the same one only when the report that it left
+      (`FolderWaits::told`) is older than the start of the move. A review
+      found it, and nobody reproduced it. Done when a test with that order
+      ends with the new content on both sides. 2026-12-24.
+- [ ] P-194 (fault) Move a folder in one step when another device moved
+      the folder above it away and back in the wait
+      (`other_folders_are_there_now` in
+      `core/daemon/src/folder_waits.rs`). Only on a cloud whose files have
+      no ids. The report of the return does not end the word that the
+      folder left, so its rows lose the times of the cloud files, and the
+      files go one by one. No file is lost. A review found it, and nobody
+      reproduced it. Done when a test with that order makes one move.
+      2026-12-24.
+- [ ] P-196 (fault) Bring a new version down when its cloud folder gets
+      another name in that moment. Another device saves a file and renames
+      its folder while the download is on its way here. The download finds
+      nothing under the old name and ends as done, because it waits for a
+      removal that the feed never reports. The folder gets its new name
+      here with the old version of the file, until the next whole scan (at
+      a start, or within 24 hours). The cloud holds the new version all
+      the time. Seen in the trace of one random run; no fixed test shows
+      it yet. Done when a test forces that order, the new version is here
+      with no scan, and an edit of the old version before that keeps both.
+      2026-12-24.
+- [ ] P-197 (fault) Bring the other file of a name down when the synced
+      one leaves. Google Drive can hold two files with one name. Vapor
+      syncs one of them and asks about the other. When the user removes
+      the synced one on this device, or moves it away, the other one is
+      the only file of that name, and no event says so. It comes down with
+      the next whole scan (at a start, or within 24 hours). Nothing is
+      lost. A scan of the folder when the question ends may be enough;
+      that is not tried. Done when a test with two files of one name has
+      the second one here with no whole scan, after a removal and after a
+      move. 2026-12-24.
+- [ ] P-199 (fault) Compare the exact time of a cloud file with the one in
+      the sync index. The index holds milliseconds
+      (`remote_modified_at_ms` in `core/daemon/src/state_db.rs`). Two
+      devices that save one file on an NFS share at once can reach the
+      server in one round trip, and the later upload replaces the other
+      version, which is the stated limit of a share. The device that lost
+      should then get the version of the other one. When both versions
+      have one size and the server wrote them in the same millisecond, it
+      takes the new one for its own write, and the two devices differ with
+      no word until the next edit. The tag of the last write tells the two
+      apart, but on NFS it is a file of its own and can stand next to the
+      other version. Measured in a guest, 200 names on NFS saved on two
+      devices at once: one version was replaced in 12, and in 5 of those
+      12 the file had the tag of the other version. None of the 12 had the
+      same millisecond; S275 had it one time in CI. The repair needs one
+      more column for the part of the time past the millisecond, so the
+      version of the state database goes up. A patch with tests is
+      written. Done when a scan and the changes feed find a version with
+      the same size, the same millisecond, and the same tag. 2026-12-24.
+- [ ] P-204 (fault) Make the move of a single file again when its folder
+      left and came back before Vapor read the feed
+      (`continue_plan_delete` and the wait for news of a folder in
+      `core/daemon/src/executor.rs`). The feed shows the folder at its
+      place, so no news of it comes. The deletion at the old path waits
+      300 seconds from an earlier start and goes first. The object goes to
+      the trash, and the file goes up as a new one. The version history
+      stays with the old object. No content is lost. A review found it by
+      reading, and nobody ran it. Done when a test with that order makes
+      one move and no upload. 2026-12-24.
+
+### A question, the status, or an ignore rule is not right
+
+- [ ] P-111 (fault) Ask no question about the file `Photos/Straße` and the
+      cloud folder `photos/Strasse`. Vapor asks nothing when such a pair
+      lies in one folder, because the two are two names. It judges the
+      first name on the way that the disk spells in another way, which is
+      `Photos` here, so the question can open. From reading the code. Done
+      when no question opens for the pair, and one still opens for
+      `Photos/Archive` and `photos/archive`. 2026-12-24.
+- [ ] P-115 (gap) Say in the status that a cloud folder stays in the cloud
+      because of its name. Two cloud folders can have names that are one
+      name on this device, such as `Photos` and `photos` on a Mac. The
+      files of one come down, and the other one stays in the cloud
+      (`docs/architecture/data-flow.md`). Only `vapor timeline` names it,
+      and a restart empties the timeline. Done when `vapor status`, its
+      `--json`, and the Diagnostics pane of the Mac app name each such
+      folder and the one that has its name, also after a restart, until
+      one of them gets another name. 2026-12-24.
+- [ ] P-145 (fault) Ask one time about a folder that the user keeps, also
+      when two removals run. When the removal of `Top/a` ends while the
+      one of `Top` is in work, what Vapor knows of `Top/a/f0` goes, and a
+      `keep` answer can get one more question. A review read this in the
+      code, and nobody ran it. Done when a test with the two at once asks
+      one time. 2026-12-24.
+- [ ] P-150 (fault) Read the ignore file of a folder for its content after
+      the folder became a conflict copy. A built-in rule hides `*.log`,
+      and the folder `docs` has an ignore file with `!keep.log`. When a
+      file takes the name `docs`, the folder is `docs~conflict-…`, and
+      `keep.log` in it stops syncing: its `!` rule names a path below the
+      copy, and the path with the name of the original is asked too. The
+      file stays on this device, and `vapor ignored` names it. Done when a
+      `!` rule of a folder counts in it also under the name of a copy.
+      2026-12-24.
+- [ ] P-151 (fault) Keep the second look at the path of a missing root
+      over a restart and a change of the mode. The 10 seconds are in
+      memory only, so after either one the question "which folder to sync"
+      opens at once for a disk that is on its way back. Done when the
+      profile looks a second time there too. 2026-12-24.
+- [ ] P-153 (fault) Let the provider for a cloud folder on a disk write
+      the full name of the original next to a copy whose name it had to
+      cut, so that a rule for the original hides the copy too. An upload
+      that replaces a version in the same moment keeps that version as a
+      copy, and a name over 255 bytes loses the end of its stem
+      (`copy_name_that_fits` in `core/providers/src/filesystem/mod.rs`).
+      The content was in the cloud folder already. But a rule that comes
+      later for the original does not hide the copy, so an edit of the
+      copy on this device goes up. Done when a copy with a cut name
+      carries the name of its original, a rule for the original hides it
+      on each device, and `vapor ignored` names it. 2026-12-24.
+- [ ] P-154 (fault) Ask at once when the cloud has a file at the place of
+      a folder and is still owed the move of that folder. Today the
+      download ends, and the scan leaves the folder out until the cloud
+      made the move. The question then comes with the next scan of
+      everything, up to a day later. No file is lost. A way: the download
+      waits while `row_waits_for_an_owed_move` says so. Done when a test
+      with such a file opens the question with no scan of everything.
+      2026-12-24.
+- [ ] P-160 (fault) Give the conflict copy of a file with a very long name
+      a short name that still knows its original. The name of a copy adds
+      about 45 bytes (`conflict_copy_path` in
+      `core/daemon/src/conflict.rs`), so a name over about 200 bytes has
+      no room for it. When two devices edit such a file at once, the edit
+      of this device ends as `recovered-file~conflict-…`: it stays on this
+      device, and no question asks about it. Close to P-153, which has the
+      same gap in a cloud folder on a disk; one way for the name of the
+      original can serve both. Done when the conflict opens its question,
+      and a rule for the original hides the copy. 2026-12-24.
+
+### Speed
+
+- [ ] P-110 (speed) Remember between two looks at a removed cloud folder
+      which of its folders hold only hidden files. Each round of a removal
+      opens them all again today, so 10 000 of them are 10 000 requests in
+      each round (`docs/architecture/data-flow.md`, "The list of a removed
+      folder"). Nothing is lost and the removal ends. Done when a removal
+      with 10 000 such folders opens each one time, also when a request
+      fails between two rounds. 2026-12-24.
+- [ ] P-114 (speed) Ask for the state of a path less often. Many of these
       questions protect files: they ask whether a path is still the one
       that the plan saw. A look right before an act stays where it is. A
       question that one step asks twice can be answered one time, when no
-      more time passes between the look and the act than today.
-      What was measured, for each operation of a `pull-only` mirror of
-      many small files:
+      more time passes between the look and the act than today. What was
+      measured, for each operation of a `pull-only` mirror of many small
+      files:
       - Linux, over five minutes with changes on both sides: 178 `statx`
         calls, and 35 with the daemon of 2026-11-22.
       - macOS, while files change in the cloud: 353 questions of all
@@ -376,28 +1106,27 @@ Tasks that will be done, and that do not hold the first release
       GitHub. Done when the questions that one step asks twice are asked
       once, and the CPU for 1 000 operations is measured before and after
       on macOS and on Linux. 2026-12-24.
-- [ ] P-115 Say in the status that a cloud folder stays in the cloud
-      because of its name. Two cloud folders can have names that are one
-      name on this device, such as `Photos` and `photos` on a Mac. The
-      files of one come down, and the other one stays in the cloud
-      (`docs/architecture/data-flow.md`). Only `vapor timeline` names it,
-      and a restart empties the timeline. Done when `vapor status`, its
-      `--json`, and the Diagnostics pane of the Mac app name each such
-      folder and the one that has its name, also after a restart, until
-      one of them gets another name. 2026-12-24.
-- [ ] P-116 A budget of CPU and memory for each load of the soak. The
-      one CPU budget, 5% of a core on average, was made for the `steady`
-      load with about one operation each second. The `bulk` load makes
-      about 20 each second, so its report says "over", and nobody can
-      tell whether the daemon got slower. CPU seconds for 1 000
+- [ ] P-116 (speed) A budget of CPU and memory for each load of the soak.
+      The one CPU budget, 5% of a core on average, was made for the
+      `steady` load with about one operation each second. The `bulk` load
+      makes about 20 each second, so its report says "over", and nobody
+      can tell whether the daemon got slower. CPU seconds for 1 000
       operations compare such runs. The runners of GitHub have different
-      processors, and one daemon differed by 28% between two of them, so
-      a budget needs that room. Done when each cell of `soak.yml` has a
+      processors, and one daemon differed by 28% between two of them, so a
+      budget needs that room. Done when each cell of `soak.yml` has a
       budget for the CPU of 1 000 operations and for the highest memory,
       taken from three runs or more, and a run over one of them fails.
       2026-12-24.
-- [ ] P-126 Linux: ask for one mount and not for the whole list, and end
-      idle worker threads after a minute. What was measured in a
+- [ ] P-123 (speed) Leave a longer break between two scans of a folder
+      that changes all the time. When such a scan takes longer than 30
+      seconds, the folder is scanned again after each burst, one scan
+      after the other, within the limits of the throttle state. A longer
+      break would cost less, and a change would wait longer. Done when the
+      break grows with the length of the last scan up to a stated limit, a
+      test shows it, and a file that lands in such a folder still reaches
+      the cloud within that limit. 2026-12-24.
+- [ ] P-126 (speed) Linux: ask for one mount and not for the whole list,
+      and end idle worker threads after a minute. What was measured in a
       `pull-only` mirror of many small files on Linux:
       - Each call to a cloud folder on a disk reads the list of all
         mounts, about 13 times for each operation. That is 28% of the
@@ -413,39 +1142,236 @@ Tasks that will be done, and that do not hold the first release
       CPU for 1 000 operations, the highest memory, and the threads of a
       daemon with nothing to do are measured before and after with the
       same load. 2026-12-24.
-- [ ] P-128 With a used-up quota, take the oldest days of Vapor's trash in
-      the cloud folder and try the upload again, as on a full volume. A
-      quota of the user does not show in the free space of a volume, so
-      the write is the first to find it. The upload waits then, and a
-      file that the user deletes to make room still counts while it is
-      in that trash. The status names the trash, and `vapor trash empty`
-      gives the room (`docs/architecture/data-flow.md`). Done when a test
-      with a quota error on the first write frees the oldest day and the
-      upload ends. 2026-12-24.
-- [ ] P-5 Decide the Google verification path again before other
-      people use Vapor. The owner decided on 2026-11-29 (D16 of
+- [ ] P-129 (speed) Let a removed folder wait for the next try of a file
+      that the cloud refuses for a while. The folder asks the cloud every
+      few seconds in that time, and the answer cannot change before the
+      file is tried again. With one such file the daemon made 353 requests
+      in the first 15 minutes and 42 in the last of an hour. With a wait
+      for the next try, a test made 57 and 5. Done when the folder asks
+      once for each try of the first file under it, and goes in the
+      minutes after the last refusal ends. 2026-12-24.
+- [ ] P-137 (speed) Spare calls to the server of a network share. Three
+      places ask more than they have to (`docs/architecture/data-flow.md`,
+      "What another device changes on a network share"). A name that is
+      listed and not there asks for each folder on its way again in each
+      round. A look that is refused, because another device has the file
+      open to write, reads the whole folder at each try. Each hash on SMB
+      opens the file with a shared lock, and for about a millisecond a
+      program on another device cannot open the file to write. In a small
+      folder the listing gives the same proof with no lock. Done when the
+      calls for one round, for one refused look, and for one hash are
+      counted before and after, and a hash in a folder of up to 500
+      entries takes no lock. 2026-12-24.
+- [ ] P-143 (speed) Read the owed moves one time for a scan or for a page
+      of the feed. `row_is_of_an_entry_elsewhere` reads all of them for
+      each file, which is slow with many owed moves. Done when a test
+      counts one read for a scan of many files. 2026-12-24.
+- [ ] P-144 (speed) Move a renamed folder as one, also when one of its
+      first rows has the mark of a name that left both sides. Today such a
+      row ends the pairing, and the files go one by one. No file is lost.
+      Done when a test with such a row moves the folder as one.
+      2026-12-24.
+- [ ] P-149 (speed) Forget a kept file when nothing waits for it. When the
+      deletion of a single file is refused, Vapor notes the file until a
+      removal above it ends, or until a restart. Done when the note goes
+      with the deletion that nothing waits for. 2026-12-24.
+- [ ] P-155 (speed) Find what brought 5 MB more memory to a sync of 10 000
+      files. The daemon held 45.0 MB in that case of the latency suite on
+      2026-12-24 (`sync-10k-rss` on a Mac runner of GitHub, one round),
+      and 39.5 MB on 2026-12-06, where three rounds of another run gave
+      38.1 to 39.9 MB. The budget is 49.9 MB, so one more such step turns
+      the release gate red. Done when a comparison of commits names the
+      change that brought it, and the memory is back near 40 MB or this
+      row says what the memory is for. 2026-12-24.
+- [ ] P-163 (speed) Let the read before a move wait for the throttle at no
+      cost. When the throttle stops the read of the files that a pair of
+      two folders rests on, the try costs an attempt, and the next one
+      starts again at the first file. The read also holds the one place
+      that the planner has at `Throttled`. A way: put the intent off as
+      the planner does, and read under a hash permit
+      (`the_files_of_the_pair_are_the_synced_ones` in
+      `core/daemon/src/provider_jobs.rs`). The same function can answer
+      before it reads a file when the cloud has nothing at the old place
+      and the move goes by no id. Done when a test with such a stop counts
+      no attempt and reads each file one time. 2026-12-24.
+- [ ] P-169 (speed) Fewer looks while the cloud refuses to remove a file.
+      A file has the name of a folder in the cloud, and the cloud refuses
+      to remove a file in that folder. Each save of the file then costs
+      one scan of the folder above and one refused removal, until the
+      saves stop. Done when a save after a refusal that still stands costs
+      neither. 2026-12-24.
+- [ ] P-173 (speed) Ask the server one time for all files that land in one
+      folder of a share in one tick. With the local folder on a network
+      share, each rename that must replace nothing asks whether the name
+      is free (`is_free_now` in `core/platform/src/fs_ops.rs`). It runs on
+      the tick thread. In a guest, with no network between, one question
+      took 43 ms on SMB in the median and 93 ms at most, and 0.3 ms on NFS
+      (200 tries each). So about 20 files land in a second on SMB. One
+      page of the changes feed can hold 256 files that the cloud moved,
+      and one tick works the whole page
+      (`core/daemon/src/remote_sync.rs`): about 11 s with no other work of
+      that profile. Nobody measured the steps of the question one by one.
+      Each file still needs a look of its own right before its rename, so
+      that the gap stays one round trip. Done when 1,000 small files come
+      down to a folder on an SMB share with at most one question for the
+      folder in a tick, S283 is green, and its ten names stay. 2026-12-24.
+- [ ] P-207 (speed) Read the hash of a cloud file for a `pull-only`
+      profile before a download that only a new tag asks for. The object
+      has the size and the time of its index row, and the tag of another
+      write: another device gave the same bytes, or a scan found a change
+      of only the capitals. The planner (`mirror_holds_the_cloud_file` in
+      `core/daemon/src/executor.rs`) sends the whole download, because the
+      `stat` of a cloud folder on a disk has no hash. `two-way` reads the
+      hash there and downloads nothing. The download lands one time, puts
+      the same bytes, and the row takes the tag. On a full disk it takes
+      the oldest days of Vapor's trash first, and then waits with "no
+      room", although the file is in sync. Done when such a file costs a
+      read of the cloud object and no download. 2026-12-24.
+
+### Tests, and what no user should meet
+
+- [ ] P-117 (fault) Take a failed look at a folder for a failed look in
+      three more places. Each one takes every error for "not there" and
+      goes on to the folder above, so a share that does not answer for a
+      moment is read as the disk above it: the room for a download
+      (`core/daemon/src/device_room.rs`), the restore from the trash of a
+      cloud folder (`core/providers/src/filesystem/cloud_trash.rs`), and
+      `vapor trash` (`core/cli/src/commands/trash.rs`). Checks after them
+      stop a loss. Done when only "not found" goes on to the folder above,
+      as in `fs_ops::volume_of`, with a test for each place. 2026-12-24.
+- [ ] P-121 (test) Test that the WARNING about a volume that refuses a
+      trash folder comes one time for old versions and one time for copies
+      (`first_refusal_on_the_volume_of` in `core/daemon/src/trash.rs`).
+      With one memory for both, no test fails today. Done when one does.
+      2026-12-24.
+- [ ] P-125 (test) Let the test that draws orders around an ignore rule
+      (`core/daemon/src/runtime_rule_order_tests.rs`) find each known
+      fault by itself. With the repair taken away, 1 600 orders do not
+      find three of them: a folder that the cloud moves under a rule, a
+      row that is written under a rule, and an upload that outlives its
+      rule. A fixed test holds each of the three. Draw a part of the kinds
+      of steps for each order, and the time after a step. At the end,
+      remove each ignore file, also one that moved with its folder, and
+      compare the files of both sides. Done when 4 000 orders find each of
+      the five faults with its repair taken away, and 4 000 orders find
+      nothing in the code as it is. 2026-12-24.
+- [ ] P-138 (test) Test two ways of a look at a file on SMB that no test
+      reaches. A server can refuse the shared lock, and then the listing
+      of the folder decides (`look_at` in
+      `core/platform/src/fs_ops/open_folder.rs`). No server in the tests
+      refuses it. The second way is a look while a program on this device
+      has the file open. It was measured by hand and was right 60 of 60
+      times. Done when a test gives each way the version that is on the
+      server, and fails when the comparison with the listing is taken out.
+      2026-12-24.
+- [ ] P-152 (test) Let S290 prove for the cloud folder that nobody is
+      asked. It allows each warning that holds "cloud root", and the line
+      "Sync root replaced" for the cloud folder holds that text. Only the
+      unit test proves it today. Done when the scenario is red for that
+      line. 2026-12-24.
+- [ ] P-156 (test) Give the soak a step "twins", in which one folder can
+      be taken for another one. Each file of the soak has a size and a
+      time of its own, so no run could meet two folders with files of the
+      same names, sizes, and time, as npm packages have. The step makes
+      two such folders with other content and one fixed time. Then it does
+      one of three things: it removes `a` and gives `b` the name `a`, it
+      swaps the two, or it moves `a` away and makes a new folder in its
+      place. It does that in one burst, and also with a crash in between.
+      The model needs no change: it compares content by SHA-256. The
+      `steady` load does not get the step, because a Tier 1 test holds its
+      stream for the budgets. An old seed gives another run in each load
+      that gets it. Done when a run on a commit from before the repair
+      stops with `wrong-content`, and the same seed is green after it.
+      2026-12-24.
+- [ ] P-168 (fault) Check an id of a folder on a volume that was set back
+      to an older snapshot. The volume can then give a new folder the
+      number that a later folder had, and the index can still know that
+      one. Suspected, not seen. Done when a test sets an APFS volume back
+      to a snapshot in a guest, and either no number comes back or the
+      scan compares the content before it moves a folder. 2026-12-24.
+- [ ] P-170 (fault) Stop the work that runs when the check of the cloud
+      root finds another kind of disk. The check drops the sync index, and
+      a transfer or a walk in progress goes on, where the `reattach`
+      answer stops both. Nothing is lost: the provider refuses each call
+      on that disk until the index went, a download that lands reads its
+      row again and keeps both versions when there is none, and a removal
+      on either side needs the row. The cost is work that ends with a
+      refusal. From reading the code. Done when no work that started
+      before the drop goes on after it. 2026-12-24.
+- [ ] P-171 (fault) Ask for the rule about capitals again when another
+      disk takes the path of the cloud folder. The filesystem provider
+      asks for it only when the path is new, so it keeps the rule of the
+      first disk. It uses the rule for a disk that is mounted inside the
+      cloud folder. From reading the code. Done when a mount inside the
+      folder is found by the rule of the disk that is there now.
+      2026-12-24.
+- [ ] P-182 (fault) Give the check of the cloud root a pause when it finds
+      the root in order and the first look refuses it. The next tick asks
+      again, with no end, and nothing syncs. Three inputs do that, all on
+      a disk where the answer about capitals is "joined": the disk always
+      fails for `.VAPOR-ROOT` alone; that name is a file made by hand with
+      the size and the time of the marker and another content; or it is a
+      link to the marker, which the check does not follow and the look
+      does. No file is lost, and no such disk or program is known. From
+      reading the code. Done when each of the three is asked at the pace
+      of the other retries, and the status names the cause. 2026-12-24.
+- [ ] P-210 (system) Read the time of the last change of a file on
+      Windows. A tool that writes into a file in the seconds after it came
+      down, and gives it its old size and date, looks like Vapor's own
+      write there: `fs_ops::change_time` gives the later one of the two
+      times that Windows has in its metadata, and a program can set both.
+      So the edit stays on this device until the file changes again. macOS
+      and Linux are right. Done when `change_time` asks Windows for
+      `ChangeTime` (`FILE_BASIC_INFO`), and
+      `a_write_between_any_two_steps_of_a_change_of_the_cloud_stays` in
+      `core/daemon/src/runtime_file_moved_over_tests.rs` has no exception
+      for Windows. 2026-12-24.
+- [ ] P-214 (system) Find what made a folder test red on Windows one time.
+      `the_first_move_and_the_work_in_the_folder_do_not_wait_for_each_other`
+      (`core/daemon/src/runtime_folder_into_itself_tests.rs`) was red on
+      the Windows runner, for `ADownloadThatFails` with no file numbers.
+      Both sides held the same files, and no content was lost. The two
+      files of `in` were there two times, in `in/in` and in `pics/in`, the
+      two files of `pics` were conflict copies in `in`, and `in/a.txt` was
+      missing. On a Mac, 1,500 runs with no file numbers, random delays,
+      and refused moves were green. With a cloud that stands still for 310
+      ticks the test is red in 1 to 4 of 42 runs, and with another end
+      (`two moves: never there`): the clock of the test runs ahead of the
+      workers there. Done when a forced order gives the end of the Windows
+      run, and the product or the test is repaired. 2026-12-24.
+- [ ] P-215 (system) Ask for a report also for a file with no row at the
+      landing of a download. A new file comes down, and the same content
+      is here with no row. A worker reads the file here. Another file with
+      its size and date takes the path before the landing.
+      `take_a_report_that_waits` in `core/daemon/src/executor.rs` gives
+      `false` with no row, so the hash of the first file counts for the
+      second one, and it goes with no copy. It needs a system that gives a
+      file no number (Windows, a Linux volume with no creation time).
+      Found by reading, not reproduced. Done when a forced order is red
+      without the repair and green with it. 2026-12-24.
+- [ ] P-5 (decision) Decide the Google verification path again before
+      other people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
       full `drive` scope, the Google client stays in Testing with the
-      owner as a tester, and no verification is asked from Google for
-      now. A sign-in then ends after 7 days
+      owner as a tester, and no verification is asked from Google for now.
+      A sign-in then ends after 7 days
       (`docs/operations/provider-auth-operations.md`). The scope is
-      restricted: Google requires app verification and a yearly
-      security assessment before more than 100 users can sign in. The
-      choice then is verification, or a narrower scope with what it
-      costs. It gates general availability of the Drive provider. Done
-      when the owner chose one of the two, and people other than the
-      owner can sign in for longer than 7 days, or the scope is the
-      narrower one.
-- [ ] P-73 `AppInstall` on Linux and on Windows
+      restricted: Google requires app verification and a yearly security
+      assessment before more than 100 users can sign in. The choice then
+      is verification, or a narrower scope with what it costs. It gates
+      general availability of the Drive provider. Done when the owner
+      chose one of the two, and people other than the owner can sign in
+      for longer than 7 days, or the scope is the narrower one.
+- [ ] P-73 (system) `AppInstall` on Linux and on Windows
       (`core/platform/src/app_install`), so `vapor uninstall` removes a
-      whole install there. Both answer `unsupported` today, because
-      Vapor has no package on either, and the command removes one
-      runtime directory that is not the default one. It is work of the
-      packages (C7-10, C6-11), and it opens with a question: those
-      systems remove a package with a tool of their own (`apt`, `dnf`,
-      Installed apps), which leaves the jobs, the sign-ins, and
-      `~/.vapor` of each account. Done when the native one keeps the
-      contract of the trait on each system that ships a package.
+      whole install there. Both answer `unsupported` today, because Vapor
+      has no package on either, and the command removes one runtime
+      directory that is not the default one. It is work of the packages
+      (C7-10, C6-11), and it opens with a question: those systems remove a
+      package with a tool of their own (`apt`, `dnf`, Installed apps),
+      which leaves the jobs, the sign-ins, and `~/.vapor` of each account.
+      Done when the native one keeps the contract of the trait on each
+      system that ships a package.
 
 ## Backlog
 

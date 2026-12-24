@@ -4898,9 +4898,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   drops the index first, and the provider takes the folder at the check
   after that, so no work of the profile meets the new disk with the old
   rows. A disk that does not say how it takes names is taken as the
-  noted one, and the provider asks again when it looks at the marker. A
-  root that the provider took with no note is asked only by the check of
-  the root, until the provider takes it again.
+  noted one, and the provider asks again when it looks at the marker.
+  When there is no note and the disk does not say it at the take either,
+  only the check of the root asks, until the provider takes the root
+  again.
   `.VAPOR-ROOT` is the marker when it has the number of `.vapor-root`,
   or its size and its time: `sshfs` and some shares give one file a
   number for each spelling. Any other file there says that the disk

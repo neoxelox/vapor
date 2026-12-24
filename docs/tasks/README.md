@@ -43,6 +43,9 @@ A task list has three states:
   files, sends a hidden file to the cloud, or makes Vapor work without
   end. Any other fault, and each improvement of the performance that
   somebody finds, is saved here (owner, 2026-12-24).
+  The word after the id says what kind of task it is: a `fault`, a `gap`
+  (something is missing), `speed`, a `test`, a `decision` of the owner, or
+  work for another `system`. What a user can notice comes first.
 - **BACKLOG**: an idea that may be done. It sits under `## Backlog` at
   the end of its file, in the same form as a task (a checkbox and an
   id). It never holds a release, a stage, or another task back, and
