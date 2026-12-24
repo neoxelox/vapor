@@ -2377,7 +2377,9 @@ Nobody compared the file that it saved, so each step keeps it:
   file first gets a temporary name in its folder, is compared there, and
   only then goes. A file that a program saved in between gets its name
   back and goes up. When a later save has the name by then, the file is
-  a conflict copy.
+  a conflict copy. A folder that goes for good goes entry by entry, each
+  while it is as that look read it. What came or changed since stays,
+  and the folder gets its name back with it.
 - **The index holds what Vapor wrote.** The size and the time that the
   index and the echo record of a landing get are read before the payload
   has its name. A file that a program saves right after differs from
@@ -2397,6 +2399,12 @@ This has limits:
 - A one-way mode has one side that decides. A `pull-only` download
   replaces the file at its name, and a mirror removal takes what it
   finds there. An overwrite has no undo.
+- On a network share a Mac has no rename that refuses a taken name.
+  There Vapor looks at the name right before a plain rename, and a file
+  that a program saves in that instant is replaced.
+- An item whose way to the trash is a copy goes entry by entry after it,
+  each while it is as the copy read it. A file that a program puts in the
+  place of one between that look and the removal goes too.
 
 ### The check after a Google Drive overwrite
 
@@ -2760,12 +2768,13 @@ say which reading is right. The rules:
   down; a local folder moves on a worker, and the answer is applied on
   the tick after the move lands). With the trash off nothing brings the
   local side back, so an item that changed after the answer stays, and
-  the question comes again. Vapor gives the file or the folder a
-  temporary name in the same folder, compares the change times in it
-  with the time of the answer, and removes it or gives it its name back.
-  The change time is the one that the system keeps, and no program can
-  set it. The change time of the folder itself does not count, because
-  the rename sets it. After a stop in the middle the next start gives
+  the question comes again. Vapor reads the change time of the file or
+  the folder, gives it a temporary name in the same folder, and compares
+  the change times of all that is in it with the time of the answer. Then
+  it removes the item or gives it its name back. The change time is the
+  one that the system keeps, and no program can set it. On a Mac only
+  APFS has one that counts: not exFAT, FAT32, HFS+, or a share. There the local side gets the name of a
+  conflict copy, and the answer is over. After a stop in the middle the next start gives
   the item its name back, and the question is open again: an answer from
   before a stop removes nothing. A rename that the disk refuses removes
   nothing either, and `vapor status` shows the reason. When the clock of
@@ -2913,8 +2922,8 @@ say which reading is right. The rules:
   each answer does to it. After `remove`, the folder goes from the
   cloud when it holds nothing more, and the file goes up in its place.
   The empty folder here goes too, with the files that an OS wrote into
-  it. With the trash off it goes only when nothing in it changed since
-  Vapor looked at it, compared as for `prefer-cloud`. Else it stays, and
+  it. With the trash off it first gets a temporary name, and goes only
+  when it still holds nothing else. Else it gets its name back, and
   Vapor looks again after a wait that `vapor status` shows.
   After `keep`, a walk of the path at once asks the `type-mismatch`
   question. A link or a special file that took the name stays too:

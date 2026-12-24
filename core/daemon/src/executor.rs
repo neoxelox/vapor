@@ -493,6 +493,8 @@ pub struct StagedExecutor {
     /// path that the index rows are under and the path that they go
     /// to: one intent carries each, the others wait.
     respells_running: BTreeMap<PathBuf, PathBuf>,
+    /// A download in this tick brought an ignore file.
+    an_ignore_file_landed: bool,
     /// What the look for a folder that this device renamed found so
     /// far, so that the files of one folder do not ask one by one.
     folder_pairs: crate::remote_move::FolderPairs,
@@ -1081,6 +1083,7 @@ impl StagedExecutor {
             held_conflict_renames: None,
             owed_transfer_waits_for_cloud_room: false,
             questions_not_applied: None,
+            an_ignore_file_landed: false,
             folders_made_for_nothing: BTreeSet::new(),
         }
     }
@@ -1368,6 +1371,14 @@ impl StagedExecutor {
         self.advance_owed_transfer(app, env);
 
         self.harvest_jobs(app, state_db, env, now, report)?;
+        // One time for all that landed in this tick: a landing waits while
+        // the ignore files are read, so a request after each ignore file
+        // would let them land one by one.
+        if std::mem::take(&mut self.an_ignore_file_landed)
+            && let Some(filter) = env.path_filter
+        {
+            filter.request_reload();
+        }
         Ok(())
     }
 
@@ -3824,14 +3835,12 @@ impl StagedExecutor {
                     // the download worker read counts only while that
                     // file has the size and the time the worker saw.
                     let mut reverts_this_device = false;
-                    if let Some(filter) = env.path_filter
-                        && filter.is_ignore_file(&plan.local_path)
-                    {
-                        // The landing leaves the name empty for a moment.
-                        // A read of the ignore files that runs can find
-                        // no file there, so they are read once more.
-                        filter.request_reload();
-                    }
+                    // The landing leaves the name empty for a moment. A
+                    // read of the ignore files that runs can find no file
+                    // there, so they are read once more.
+                    self.an_ignore_file_landed |= env
+                        .path_filter
+                        .is_some_and(|filter| filter.is_ignore_file(&plan.local_path));
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
                             env,
@@ -3987,6 +3996,7 @@ impl StagedExecutor {
                         }
                         Err(message) => {
                             discard_staged_payload(env.local_root, &plan);
+                            walk_for_what_waits_aside(state_db, &plan.local_path, now);
                             self.resolve_failure(
                                 app,
                                 state_db,
@@ -10410,6 +10420,17 @@ fn the_probe_found_a_cloud_folder(probe: &ProbeResult) -> bool {
     )
 }
 
+/// Queues the walk of the folder that holds `path` when an item that had
+/// this name could not get it back. No event reports the name that it has
+/// now, and only a walk gives it another one.
+fn walk_for_what_waits_aside(state_db: &mut DurableStateDb, path: &Path, now: SystemTime) {
+    if crate::conflict::waits_aside(path)
+        && let Some(folder) = path.parent()
+    {
+        walk_the_folder(state_db, folder, now);
+    }
+}
+
 /// Queues the walk of a folder whose name was in question: it took the
 /// name of a file here, and its files come down now that the name is
 /// free, or it was removed in the cloud and is there again.
@@ -12217,27 +12238,13 @@ fn discard_on_worker(
         return Err(why_a_worker_stopped(rules_are_unknown));
     }
     a_link_took_a_folder_above(local_root, path)?;
-    let changed = || {
-        format!(
-            "{} changed while its removal waited for a worker",
-            path.display()
-        )
-    };
     if judged.is_some() && size_and_time(path) != judged {
-        return Err(LocalWorkError::ChangedWhileCopied(changed()));
+        return Err(another_file_stays(path, path.to_path_buf()));
     }
     let takes = judged.map_or(Takes::WhatIsThere, Takes::TheJudged);
     let (done, failed) = match trash {
         Some(trash) => match trash.discard_only(path, takes, reason, at, &may_go_on) {
-            Ok(Disposition::Kept(at)) if at == path => {
-                return Err(LocalWorkError::ChangedWhileCopied(changed()));
-            }
-            Ok(Disposition::Kept(copy)) => {
-                return Err(LocalWorkError::KeptAsACopy {
-                    copy,
-                    message: changed(),
-                });
-            }
+            Ok(Disposition::Kept(at)) => return Err(another_file_stays(path, at)),
             done => (done.map(|_| ()), "cannot move to the trash"),
         },
         // No trash: the removal itself, which never enters a disk
@@ -12248,6 +12255,20 @@ fn discard_on_worker(
         LocalWorkError::NotTheAdoptedRoot => why_a_worker_stopped(rules_are_unknown),
         error => error,
     })
+}
+
+/// The answer of a worker for a file at `path` that a program saved after
+/// the look that decided for the removal, and that is `at` this path now.
+fn another_file_stays(path: &Path, at: PathBuf) -> LocalWorkError {
+    let message = format!(
+        "{} changed while its removal waited for a worker",
+        path.display()
+    );
+    if at == path {
+        LocalWorkError::ChangedWhileCopied(message)
+    } else {
+        LocalWorkError::KeptAsACopy { copy: at, message }
+    }
 }
 
 /// Why a worker stopped before a step that moves or removes: the trash
@@ -12495,13 +12516,17 @@ impl OsFileWalk<'_> {
                     goes
                 }
             };
+            let Some(seen) = size_and_time(&file) else {
+                continue;
+            };
+            let takes = Takes::TheJudged(seen);
             let (done, failed) = match self.trash {
-                Some(trash) => (
-                    trash
-                        .discard(&file, self.reason, self.at, &may_go)
-                        .map(|_| ()),
-                    "cannot move to the trash",
-                ),
+                Some(trash) => {
+                    match trash.discard_only(&file, takes, self.reason, self.at, &may_go) {
+                        Ok(Disposition::Kept(at)) => return Err(another_file_stays(&file, at)),
+                        done => (done.map(|_| ()), "cannot move to the trash"),
+                    }
+                }
                 None => {
                     if (self.may_go_on)() {
                         a_link_took_a_folder_above(self.local_root, &file)?;
@@ -12681,14 +12706,15 @@ fn apply_remote_delete_locally(
     // path can hold what the user hid.
     // Its folder can have got a spelling that a rule hides, too. Both go
     // back to the planner, which waits for the rules or ends the removal.
+    let here = entry_here(env.local_root, path);
     if env
         .path_filter
         .is_some_and(|filter| !filter.may_start(path, PendingIntentKind::ApplyRemoteDelete))
-        || is_spelled_hidden_here(env, path, &[false, true])
+        || (here.is_ok() && is_spelled_hidden_here(env, path, &[false, true]))
     {
         return PlanOutcome::RulesNotKnown;
     }
-    match entry_here(env.local_root, path) {
+    match here {
         Err(error) if nothing_is_there(&error) => PlanOutcome::Noop("local file already gone"),
         Err(error) => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
@@ -12766,10 +12792,15 @@ fn apply_remote_delete_locally(
                         judged,
                     }
                 }
-                Err(error) => PlanOutcome::Fail {
-                    failure: RetryFailureKind::Transient,
-                    message: format!("cannot delete local file for remote-delete apply: {error}"),
-                },
+                Err(error) => {
+                    walk_for_what_waits_aside(state_db, path, now);
+                    PlanOutcome::Fail {
+                        failure: RetryFailureKind::Transient,
+                        message: format!(
+                            "cannot delete local file for remote-delete apply: {error}"
+                        ),
+                    }
+                }
             }
         }
     }
@@ -13347,7 +13378,7 @@ fn apply_downloaded_payload_keep_both(
         if let Some(file) = set_the_local_file_aside(plan, tries)? {
             set_aside.push(file);
         }
-        match apply_downloaded_payload(env, plan, fs_ops::atomic_noclobber_rename) {
+        match apply_downloaded_payload(env, plan, fs_ops::noclobber_rename_in_its_folder) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists && tries < LANDING_TRIES => {}
             done => break done,
@@ -13361,7 +13392,7 @@ fn apply_downloaded_payload_keep_both(
         // Give the last file its name back, so a failed apply changes
         // nothing. When a program took the name, both files stay.
         if let Some(file) = set_aside.pop()
-            && fs_ops::atomic_noclobber_rename(&file.path, &plan.local_path)
+            && fs_ops::noclobber_rename_in_its_folder(&file.path, &plan.local_path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
         {
             set_aside.push(file);
@@ -35698,5 +35729,118 @@ mod tests {
                 hooks::set(&hooks::AT_THE_LOOK_OF_A_REMOVAL, || {});
             }
         }
+    }
+
+    /// A Mac has no rename on a network share that refuses a taken name.
+    /// What Vapor does in a folder there works all the same.
+    #[test]
+    fn a_landing_and_a_removal_work_in_a_folder_on_a_share() {
+        vapor_platform::fs_ops::a_share::pretend();
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        let local = root.join("doc.txt");
+        std::fs::write(&local, b"an edit").expect("a file that never synced");
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local).expect("landed"), b"from the cloud");
+        assert_eq!(bodies_in(&root), ["an edit", "from the cloud"]);
+        assert!(nothing_waits_aside(&root));
+
+        let removed = root.join("removed.txt");
+        seed_synced_file(&mut fixture, &removed, b"synced");
+        let [_, _, (_, no_trash)] = each_kind_of_trash(&fixture);
+        fixture.trash = Some(Arc::new(no_trash));
+        fixture
+            .state_db
+            .enqueue_intent(
+                &removed,
+                PendingIntentKind::ApplyRemoteDelete,
+                timestamp_ms(0),
+            )
+            .expect("the cloud removed it");
+        run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+        assert!(!removed.exists());
+        assert!(nothing_waits_aside(&root));
+    }
+
+    /// Every ignore file that comes down asks for a read of the ignore
+    /// files, and a landing waits for such a read. The ones of one tick
+    /// land together all the same.
+    #[test]
+    fn ignore_files_of_one_tick_land_together() {
+        let mut fixture = Fixture::new();
+        hide(&mut fixture, &[]);
+        let mut landed = Vec::new();
+        for folder in ["a", "b", "c"] {
+            let object = fixture.cloud_root.join(folder).join(".gitignore");
+            std::fs::create_dir_all(object.parent().expect("folder")).expect("cloud folder");
+            std::fs::create_dir_all(fixture.local_root.join(folder)).expect("local folder");
+            std::fs::write(&object, b"*.log\n").expect("cloud");
+            let local = fixture.local_root.join(folder).join(".gitignore");
+            let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+            start(&mut fixture, intent);
+            landed.push(local);
+        }
+
+        let report = fixture.run_to_quiescence(8);
+
+        assert_eq!((report.completed, report.failed), (3, 0));
+        assert!(landed.iter().all(|file| file.is_file()));
+        let filter = fixture.path_filter.as_ref().expect("rules");
+        assert!(filter.rebuild_pending(), "one read is asked for");
+    }
+
+    /// The path is on neither side, and a rule for folders hides it as the
+    /// disk spells the folder above. The work ends: the planner asks about
+    /// a file, and would start the download again without end.
+    #[test]
+    fn a_mirror_removal_of_nothing_ends_under_a_spelling_that_a_rule_hides() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            return;
+        }
+        hide(&mut fixture, &["[!A-Z]hotos/gone/"]);
+        std::fs::create_dir(fixture.local_root.join("photos")).expect("folder");
+
+        let report = run_one(&mut fixture, "Photos/gone", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed, report.retried), (1, 0, 0));
+    }
+
+    /// An OS can refuse a look into the trash of the user. That says
+    /// nothing of the file, and the removal is over.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_of_the_user_that_shows_nothing_keeps_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let bin = fixture.local_root.with_file_name("bin");
+        let shut = |bin: &Path, mode| {
+            std::fs::set_permissions(bin, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        let [(_, mut trash), _, _] = each_kind_of_trash(&fixture);
+        trash.after_move = Some(Arc::new({
+            let bin = bin.clone();
+            move || shut(&bin, 0o000)
+        }));
+        fixture.trash = Some(Arc::new(trash));
+
+        let report = run_one(
+            &mut fixture,
+            "doc.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        shut(&bin, 0o700);
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(!local.exists());
+        assert_eq!(bodies_in(&bin), ["synced"]);
+        assert!(queued_kinds(&fixture).is_empty());
     }
 }

@@ -105,13 +105,14 @@ pub enum Takes {
     /// The file that was judged. The discard compares after its move, and
     /// puts back another one.
     TheJudged(SizeAndTime),
-    /// With the trash off, an item in which nothing changed after this
-    /// time. With the trash on, whatever is at the path: it can come back.
+    /// With the trash off, an item that did not change after this time, and
+    /// in which nothing did. With the trash on, whatever is at the path: it
+    /// can come back.
     UnchangedSince(SystemTime),
+    /// With the trash off, a folder that holds only files that an OS wrote
+    /// into it. With the trash on, whatever is at the path.
+    OnlyFilesOfAnOs,
 }
-
-/// Whether the item at a path is still the one that a discard may take.
-type IsStillIt = Box<dyn Fn(&Path) -> io::Result<bool>>;
 
 /// The `meta.json` of a managed-trash entry.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -161,6 +162,9 @@ pub struct LocalTrash {
     pub(crate) before_move: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) after_move: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs between the look at an item that is aside and its removal.
+    #[cfg(test)]
+    pub(crate) after_look: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Tests copy a tree in parts of this many entries.
     #[cfg(test)]
     pub(crate) copy_room: Option<usize>,
@@ -214,6 +218,8 @@ impl LocalTrash {
             before_move: None,
             #[cfg(test)]
             after_move: None,
+            #[cfg(test)]
+            after_look: None,
             #[cfg(test)]
             copy_room: None,
             #[cfg(test)]
@@ -375,6 +381,8 @@ impl LocalTrash {
             #[cfg(test)]
             after_move: self.after_move.clone(),
             #[cfg(test)]
+            after_look: self.after_look.clone(),
+            #[cfg(test)]
             copy_room: self.copy_room,
             #[cfg(test)]
             volume_with_no_mount_point: self.volume_with_no_mount_point.clone(),
@@ -521,39 +529,13 @@ impl LocalTrash {
             None
         };
         if !self.settings.enabled {
-            let is_still_it: IsStillIt = match takes {
-                Takes::UnchangedSince(time) if metadata.is_dir() => {
-                    let volume = volume.clone();
-                    Box::new(move |aside| nothing_in_it_changed_after(aside, &volume, time))
-                }
-                // The rename below changes the change time of the file, so
-                // it is read here, and the file is compared as a judged one.
-                Takes::UnchangedSince(time) => {
-                    let seen = size_and_time(path);
-                    if fs_ops::change_time(&fs::symlink_metadata(path)?)
-                        .is_none_or(|changed| changed > time)
-                    {
-                        return Ok(Disposition::Kept(path.to_path_buf()));
-                    }
-                    Box::new(move |aside| Ok(size_and_time(aside) == seen))
-                }
-                Takes::TheJudged(judged) => {
-                    Box::new(move |aside| Ok(size_and_time(aside) == Some(judged)))
-                }
-                Takes::WhatIsThere => {
-                    self.run_before_move();
-                    still_at_its_path()?;
-                    fs_ops::remove_on_volume(path, &volume)?;
-                    return Ok(Disposition::Removed);
-                }
-            };
-            return self.remove_when_still_it(
-                path,
-                &volume,
-                &*is_still_it,
-                now,
-                &still_at_its_path,
-            );
+            if takes == Takes::WhatIsThere {
+                self.run_before_move();
+                still_at_its_path()?;
+                fs_ops::remove_on_volume(path, &volume)?;
+                return Ok(Disposition::Removed);
+            }
+            return self.remove_when_still_it(path, takes, &volume, now, &still_at_its_path);
         }
         let size_bytes = if metadata.is_dir() {
             tree_size(path)
@@ -890,11 +872,12 @@ impl LocalTrash {
                 self.holds_a_disk_now(&landed_folder)
             };
         if !held {
-            let is_another = matches!(
-                takes,
-                Takes::TheJudged(judged) if size_and_time(landed) != Some(judged)
-            );
-            if !is_another {
+            // An OS can refuse a look into the trash of the user, which
+            // says nothing of the file.
+            let is_another = |judged: SizeAndTime| {
+                landed.symlink_metadata().is_ok() && size_and_time(landed) != Some(judged)
+            };
+            if !matches!(takes, Takes::TheJudged(judged) if is_another(judged)) {
                 return AfterTheMove::Clear;
             }
             return match self.put_back(landed, path, now) {
@@ -932,7 +915,7 @@ impl LocalTrash {
     /// conflict copy when another file has its name by now. Returns where
     /// it is.
     fn put_back(&self, aside: &Path, path: &Path, now: SystemTime) -> io::Result<PathBuf> {
-        match fs_ops::atomic_noclobber_rename(aside, path) {
+        match fs_ops::noclobber_rename_in_its_folder(aside, path) {
             Ok(()) => return Ok(path.to_path_buf()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -948,12 +931,14 @@ impl LocalTrash {
         Ok(copy)
     }
 
-    /// Removes the item at `path` for good when `is_still_it` says so. A
+    /// Removes the item at `path` for good when it is what `takes` names. A
     /// removal goes by path and takes whatever is there. So the item gets
     /// a name of Vapor in its folder first, where no program saves into
-    /// it by its path, and is looked at under that name. An item that
-    /// changed goes back ([`Self::put_back`]), and so does one that cannot
-    /// be removed.
+    /// it by its path, and is looked at under that name. The removal takes
+    /// what that look read and nothing else: a program that works in a
+    /// folder can save into it under each name. An item that is another one
+    /// goes back ([`Self::put_back`]), and so does one that cannot be
+    /// removed, or what stays of it.
     ///
     /// After a stop in between, the next walk gives the item its name back
     /// ([`crate::conflict::aside_path`]). Until then no scan and no event
@@ -961,11 +946,25 @@ impl LocalTrash {
     fn remove_when_still_it(
         &self,
         path: &Path,
+        takes: Takes,
         volume: &fs_ops::VolumeId,
-        is_still_it: &dyn Fn(&Path) -> io::Result<bool>,
         now: SystemTime,
         still_at_its_path: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<Disposition> {
+        // The rename sets the change time of the item, so this look comes
+        // before it.
+        let before = fs::symlink_metadata(path)?;
+        if let Takes::UnchangedSince(time) = takes {
+            if !fs_ops::volume_keeps_change_times(path) {
+                // Nobody can say what changed after that time.
+                still_at_its_path()?;
+                let copy = crate::conflict::rename_to_a_copy(path, path, &self.device_id, now)?;
+                return Ok(Disposition::Kept(copy));
+            }
+            if fs_ops::change_time(&before).is_none_or(|changed| changed > time) {
+                return Ok(Disposition::Kept(path.to_path_buf()));
+            }
+        }
         let aside = crate::conflict::aside_path(
             path,
             &format!(
@@ -977,16 +976,13 @@ impl LocalTrash {
         let _in_work = InRemoval::of(&aside);
         self.run_before_move();
         still_at_its_path()?;
-        fs_ops::atomic_noclobber_rename(path, &aside)?;
+        fs_ops::noclobber_rename_in_its_folder(path, &aside)?;
         #[cfg(test)]
         if let Some(hook) = &self.after_move {
             hook();
         }
-        let stopped = match is_still_it(&aside) {
-            Ok(true) => match fs_ops::remove_on_volume(&aside, volume) {
-                Ok(()) => return Ok(Disposition::Removed),
-                Err(error) => Some(error),
-            },
+        let stopped = match self.remove_the_same(&aside, &before, takes, volume) {
+            Ok(true) => return Ok(Disposition::Removed),
             Ok(false) => None,
             Err(error) => Some(error),
         };
@@ -997,7 +993,55 @@ impl LocalTrash {
                 aside.display()
             ))
         })?;
-        stopped.map_or(Ok(Disposition::Kept(at)), Err)
+        match stopped {
+            None => Ok(Disposition::Kept(at)),
+            // For a caller this kind says that the item itself is gone.
+            Some(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::other(
+                format!("cannot read what is in it: {error}"),
+            )),
+            Some(error) => Err(error),
+        }
+    }
+
+    /// Removes the item at `aside` when it is the one that `before` was read
+    /// from and `takes` names it. `false` when it is not, or when something
+    /// in it came or changed since the look.
+    fn remove_the_same(
+        &self,
+        aside: &Path,
+        before: &fs::Metadata,
+        takes: Takes,
+        volume: &fs_ops::VolumeId,
+    ) -> io::Result<bool> {
+        let there = fs::symlink_metadata(aside)?;
+        // exFAT and FAT32 make the number of an item up, and can give it
+        // another one with its new name.
+        if fs_ops::volume_keeps_change_times(aside)
+            && fs_ops::node_of_metadata(&there) != fs_ops::node_of_metadata(before)
+        {
+            return Ok(false);
+        }
+        let look = fs_ops::look_at_the_tree(aside, volume)?;
+        let is_the_same = match takes {
+            Takes::WhatIsThere => true,
+            Takes::TheJudged(judged) => size_and_time(aside) == Some(judged),
+            Takes::UnchangedSince(time) => {
+                let as_before = there.is_dir()
+                    || (there.len(), there.modified().ok())
+                        == (before.len(), before.modified().ok());
+                as_before && look.newest_change.is_none_or(|changed| changed <= time)
+            }
+            Takes::OnlyFilesOfAnOs => crate::executor::holds_nothing_of_the_user(aside, None),
+        };
+        if !is_the_same {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_look {
+            hook();
+        }
+        let removal = fs_ops::remove_as_copied(aside, volume, &look.record)?;
+        Ok(matches!(removal, fs_ops::Removal::All))
     }
 
     fn run_before_move(&self) {
@@ -2561,30 +2605,6 @@ enum AfterTheMove {
     /// The item is not the file that was judged, and it is at this path
     /// again.
     Kept(PathBuf),
-}
-
-/// Whether nothing in `folder` changed after `time`, by the change time
-/// that the system keeps. The folder itself does not count: a rename of it
-/// changes its own time only. An entry of another volume does not count
-/// either, because no removal enters it.
-fn nothing_in_it_changed_after(
-    folder: &Path,
-    volume: &fs_ops::VolumeId,
-    time: SystemTime,
-) -> io::Result<bool> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?.path();
-        let metadata = fs::symlink_metadata(&entry)?;
-        if fs_ops::volume_of_metadata(&metadata).is_some_and(|its| its != *volume) {
-            continue;
-        }
-        if fs_ops::change_time(&metadata).is_none_or(|changed| changed > time)
-            || (metadata.is_dir() && !nothing_in_it_changed_after(&entry, volume, time)?)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// An item that this process has set aside to remove it, until this drops.
@@ -5438,7 +5458,14 @@ mod tests {
                     fs::write(&folder, b"took the name").expect("a program saves");
                 }));
             }
-            let answered_at = SystemTime::now() - Duration::from_secs(60);
+            let answered_at = SystemTime::now();
+            let inner = folder.join("sub/inner.txt");
+            // The clock of a volume can be a little behind.
+            crate::test_wait::until("a save after the answer", || {
+                fs::write(&inner, b"inner").expect("a program saves");
+                let changed = fs_ops::change_time(&fs::symlink_metadata(&inner).expect("a look"));
+                changed.is_some_and(|changed| changed > answered_at)
+            });
             let Disposition::Kept(stays) = trash
                 .discard_only(
                     &folder,
@@ -5466,6 +5493,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Another folder takes the name after the answer. A rename changes no
+    /// time of what is in it.
+    #[test]
+    fn with_no_trash_a_folder_that_took_the_name_after_the_time_stays() {
+        let temp = TempDir::new().expect("temp");
+        let (trash, folder) = no_trash_and_a_folder(&temp);
+        let other = temp.path().join("other");
+        fs::create_dir(&other).expect("another folder");
+        fs::write(other.join("mine.txt"), b"mine").expect("a file");
+        let answered_at = SystemTime::now();
+        fs::rename(&folder, temp.path().join("notes-old")).expect("away");
+        // The clock of a volume can be a little behind.
+        crate::test_wait::until("a rename after the answer", || {
+            fs::rename(&other, &folder).expect("the name");
+            let changed = fs_ops::change_time(&fs::symlink_metadata(&folder).expect("a look"));
+            let is_later = changed.is_some_and(|changed| changed > answered_at);
+            if !is_later {
+                fs::rename(&folder, &other).expect("once more");
+            }
+            is_later || cfg!(windows)
+        });
+
+        let done = trash.discard_only(
+            &folder,
+            Takes::UnchangedSince(answered_at),
+            "test",
+            at(100),
+            &|| true,
+        );
+
+        if cfg!(windows) {
+            // It gives no change time, and has no app yet.
+            return;
+        }
+        assert_eq!(done.expect("a look"), Disposition::Kept(folder.clone()));
+        assert_eq!(fs::read(folder.join("mine.txt")).expect("whole"), b"mine");
+    }
+
+    /// A program works in the folder and saves a file by a relative path
+    /// while the folder has another name.
+    #[test]
+    fn with_no_trash_a_file_that_comes_after_the_look_stays_with_its_folder() {
+        let temp = TempDir::new().expect("temp");
+        let (mut trash, folder) = no_trash_and_a_folder(&temp);
+        let above = temp.path().to_path_buf();
+        trash.after_look = Some(Arc::new(move || {
+            let aside = names_in_folder(&above)
+                .into_iter()
+                .find(|name| crate::conflict::set_aside_original_name(name).is_some())
+                .expect("the folder is aside");
+            fs::write(above.join(aside).join("sub/new.txt"), b"new").expect("a program saves");
+        }));
+
+        let done = trash
+            .discard_only(
+                &folder,
+                Takes::UnchangedSince(SystemTime::now() + Duration::from_secs(60)),
+                "test",
+                at(100),
+                &|| true,
+            )
+            .expect("a removal");
+
+        assert_eq!(done, Disposition::Kept(folder.clone()));
+        assert_eq!(names_in_folder(&folder.join("sub")), ["new.txt"]);
+    }
+
+    /// On exFAT, on FAT32, and on a share nobody can say what changed after
+    /// a time. Nothing goes, and the name is free.
+    #[test]
+    fn with_no_trash_an_item_on_a_volume_with_no_change_times_gets_a_name_of_its_own() {
+        let temp = TempDir::new().expect("temp");
+        let (trash, folder) = no_trash_and_a_folder(&temp);
+        fs_ops::a_share::pretend();
+
+        let done = trash.discard_only(
+            &folder,
+            Takes::UnchangedSince(SystemTime::now()),
+            "test",
+            at(100),
+            &|| true,
+        );
+
+        let Ok(Disposition::Kept(copy)) = done else {
+            panic!("{done:?}");
+        };
+        assert!(!folder.exists());
+        assert_eq!(
+            fs::read(copy.join("sub/inner.txt")).expect("whole"),
+            b"inner"
+        );
     }
 
     /// The folder above can be read and not written, so the item keeps its

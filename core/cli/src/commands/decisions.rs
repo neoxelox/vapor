@@ -981,6 +981,11 @@ mod tests {
                 // change places again.
                 (THEIRS, "a later save", "the other mac's version"),
             ] {
+                if cfg!(windows) && choice == THEIRS {
+                    // With no exchange of two files the replaced version
+                    // has a temporary name by then, and not this one.
+                    continue;
+                }
                 let mut setup = setup();
                 let current = record(&setup);
                 let written = setup.original.with_file_name(THEIRS);

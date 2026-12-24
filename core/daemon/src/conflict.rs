@@ -152,7 +152,7 @@ pub fn rename_to_a_copy(
         });
         #[cfg(test)]
         BEFORE_THE_RENAME_TO_A_COPY.with(|hook| hook.borrow_mut().take().map(|hook| hook(&name)));
-        match vapor_platform::fs_ops::atomic_noclobber_rename(from, &name) {
+        match vapor_platform::fs_ops::noclobber_rename_in_its_folder(from, &name) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken.push(name),
             renamed => return renamed.map(|()| name),
         }
@@ -498,8 +498,19 @@ fn keep_with(
                     None
                 };
                 move_onto_the_name(kept, destination, set_aside.as_deref(), &rename)?;
-                if let Some(aside) = &set_aside {
-                    discard_one(aside, destination)?;
+                if let Some(aside) = &set_aside
+                    && let Err(error) = discard_one(aside, destination)
+                {
+                    // Both versions get their names back. One that cannot
+                    // waits aside, and the next walk gives it one.
+                    let undone =
+                        rename(destination, kept).and_then(|()| rename(aside, destination));
+                    return Err(match undone {
+                        Ok(()) => error,
+                        Err(undo) => KeepError::Io(format!(
+                            "{error}; the renames could not be undone: {undo}"
+                        )),
+                    });
                 }
             }
         }
@@ -996,8 +1007,7 @@ mod tests {
             THEIRS.as_bytes()
         );
 
-        // With no exchange, the replaced version stays set aside under
-        // a name that the next walk reads back.
+        // With no exchange, both renames are undone.
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
         let folder = original.parent().expect("folder").to_path_buf();
@@ -1006,16 +1016,110 @@ mod tests {
             .expect("a conflict");
         let refused = keep_with(&conflict, THEIRS, no_exchange, no_clobber, refuse);
         assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
-        assert_eq!(fs::read(&original).expect("read"), THEIRS.as_bytes());
-        let aside: Vec<_> = names_in(&folder)
-            .into_iter()
-            .filter(|name| name != "report.md")
-            .collect();
-        let [aside] = aside.as_slice() else {
-            panic!("one file set aside, got {aside:?}");
+        assert_eq!(names_in(&folder), ["report.md", THEIRS]);
+        assert_eq!(fs::read(&original).expect("read"), b"report.md");
+        assert_eq!(
+            fs::read(original.with_file_name(THEIRS)).expect("read"),
+            THEIRS.as_bytes()
+        );
+
+        // A file that takes the name in that moment keeps it, and the
+        // replaced version waits under a name that the next walk reads.
+        let conflict = Conflict::find(&original)
+            .expect("listable")
+            .expect("a conflict");
+        let saves = std::cell::Cell::new(0);
+        let a_save_comes = |from: &Path, to: &Path| {
+            no_clobber(from, to)?;
+            saves.set(saves.get() + 1);
+            if saves.get() == 3 {
+                fs::write(from, b"a later save")?;
+            }
+            Ok(())
         };
-        assert_eq!(set_aside_original_name(aside), Some(Some("report.md")));
+        let refused = keep_with(&conflict, THEIRS, no_exchange, a_save_comes, refuse);
+        assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
+        assert_eq!(fs::read(&original).expect("read"), b"a later save");
+        let names = names_in(&folder);
+        let [aside] = names
+            .iter()
+            .filter(|name| set_aside_original_name(name) == Some(Some("report.md")))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one file set aside, got {names:?}");
+        };
         assert_eq!(fs::read(folder.join(aside)).expect("read"), b"report.md");
+    }
+
+    /// A volume with no exchange of two files, such as an exFAT card, and
+    /// a program that has a version open. It writes into it after the last
+    /// look, right before the replaced version goes to the trash.
+    #[test]
+    fn with_no_exchange_a_later_save_into_either_version_stays() {
+        use crate::trash::{Disposition, LocalTrash, Takes, TrashSettings, size_and_time};
+        use std::io::Write as _;
+        for into_the_kept_one in [true, false] {
+            let temp = TempDir::new().expect("temp");
+            let original = seed(temp.path(), &[THEIRS]);
+            let folder = original.parent().expect("folder").to_path_buf();
+            let conflict = Conflict::find(&original)
+                .expect("listable")
+                .expect("a conflict");
+            let replaced = size_and_time(&original).expect("the replaced version");
+            let trash = LocalTrash::new(
+                "default",
+                temp.path().join("trash"),
+                TrashSettings::default(),
+                std::sync::Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            );
+            let open = if into_the_kept_one {
+                original.with_file_name(THEIRS)
+            } else {
+                original.clone()
+            };
+            let mut program = fs::File::options()
+                .append(true)
+                .open(open)
+                .expect("a program has it open");
+
+            let answer = keep_with(
+                &conflict,
+                THEIRS,
+                no_exchange,
+                no_clobber,
+                |path, recorded| {
+                    program.write_all(b", a later save").expect("it saves");
+                    match trash.discard_recorded_as(
+                        path,
+                        recorded,
+                        Takes::TheJudged(replaced),
+                        "conflict",
+                        SystemTime::UNIX_EPOCH,
+                        &|| true,
+                    )? {
+                        Disposition::Kept(_) => Err(io::Error::other("a program saved it")),
+                        _ => Ok(()),
+                    }
+                },
+            );
+            drop(program);
+
+            let body = |path: &Path| fs::read_to_string(path).expect("a version");
+            if into_the_kept_one {
+                // The save has the name, and the trash has the other one.
+                answer.expect("the replaced version is as it was");
+                assert_eq!(body(&original), format!("{THEIRS}, a later save"));
+                assert_eq!(names_in(&folder), ["report.md"]);
+                assert_eq!(trash.list().len(), 1);
+            } else {
+                // Both versions are back, and the trash has nothing.
+                assert!(matches!(answer, Err(KeepError::Io(_))), "{answer:?}");
+                assert_eq!(names_in(&folder), ["report.md", THEIRS]);
+                assert_eq!(body(&original), "report.md, a later save");
+                assert_eq!(body(&original.with_file_name(THEIRS)), THEIRS);
+                assert!(trash.list().is_empty());
+            }
+        }
     }
 
     #[test]

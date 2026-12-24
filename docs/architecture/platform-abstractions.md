@@ -365,7 +365,14 @@ with OK and makes a plain rename. Measured in a guest with macOS 27.2:
 | APFS | yes | yes | one call |
 | HFS+ | no | yes | one call |
 | exFAT, FAT32 | no | no | a look at the name, then a plain rename |
-| SMB, NFS | no | no | a look at the name, and Vapor stops there when it is free |
+| SMB, NFS | no | no | a look at the name. A new name in the same folder on this device then takes a plain rename; any other move stops there |
+
+A share on which nothing gets a new name in its own folder could take no
+download, so a file that lands there, that goes aside, or that gets its
+name back uses `fs_ops::noclobber_rename_in_its_folder`. It replaces a
+file that another device saved under the name and that this device does
+not know of yet: a Mac remembers what a folder of a share holds for some
+seconds, up to a minute.
 
 On a disk of this device a plain rename follows at once. Two moves
 through this function do not replace each other there, from two threads
@@ -449,6 +456,12 @@ Windows goes by the path.
 changed last. macOS and Linux keep that time themselves, so no program
 can set it back. Windows gives the later one of the modification time
 and the creation time, which misses a time that a program set back.
+exFAT and FAT32 keep no such time and give the modification time. HFS+
+counts whole seconds, and a rename does not set it there. A share gives the
+time of its server. `fs_ops::volume_keeps_change_times` says whether the
+time counts: on a Mac on APFS only. Seen in a guest with macOS 27: a copy
+that keeps the date of a file has that date as its change time on exFAT and
+FAT32, and a renamed folder keeps its change time on all three.
 
 `fs_ops::volume_mark` gives the UUID of a volume only when it is on the
 disk. macOS makes the one of a FAT or exFAT volume from its serial number

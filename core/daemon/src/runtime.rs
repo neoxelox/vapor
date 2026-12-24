@@ -1104,7 +1104,7 @@ enum PreferLocal {
 }
 
 /// Where the item on this device is that an answer removes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LocalSide {
     /// A worker still moves it, or the move waits for the local root.
     Moves,
@@ -1112,6 +1112,9 @@ enum LocalSide {
     Gone,
     /// It stays: something in it changed too late for the answer.
     Changed,
+    /// Under the name of a conflict copy: its disk does not say what
+    /// changed after the answer. The name is free.
+    ACopy(PathBuf),
 }
 
 /// The retry state of an answer that could not be applied.
@@ -9170,7 +9173,8 @@ impl DaemonRuntime {
         if present && vapor_platform::fs_ops::remove_empty_folder(&path).is_err() {
             // Something that came into the folder since this look keeps
             // it here, and the next try looks again.
-            let moved = self.local_side_in_the_trash(decision.id, &path, now, now);
+            let takes = crate::trash::Takes::OnlyFilesOfAnOs;
+            let moved = self.local_side_in_the_trash(decision.id, &path, takes, now);
             if !matches!(moved, Ok(LocalSide::Gone)) {
                 self.cloud_only_removals
                     .insert(decision.id, CloudOnlyRemoval::FolderNext { removed });
@@ -10020,9 +10024,20 @@ impl DaemonRuntime {
             }
             OPTION_PREFER_CLOUD => {
                 let answered_at = decision.resolved_at.unwrap_or(SystemTime::UNIX_EPOCH);
-                match self.local_side_in_the_trash(decision.id, &path, answered_at, now)? {
+                let takes = crate::trash::Takes::UnchangedSince(answered_at);
+                let mut summary =
+                    "preferred the cloud side: the local side is removed; the cloud side comes down"
+                        .to_string();
+                match self.local_side_in_the_trash(decision.id, &path, takes, now)? {
                     LocalSide::Moves => return Ok(None),
                     LocalSide::Gone => {}
+                    LocalSide::ACopy(copy) => {
+                        summary = format!(
+                            "preferred the cloud side: it comes down; the local side is {} now, \
+                             because its disk does not say what changed after the answer",
+                            copy.display()
+                        );
+                    }
                     LocalSide::Changed => {
                         let is_a_folder = path.is_dir();
                         return self
@@ -10038,8 +10053,7 @@ impl DaemonRuntime {
                 }
                 self.local_echoes
                     .record_delete(crate::executor::path_key(&path), now);
-                "preferred the cloud side: the local side is removed; the cloud side comes down"
-                    .to_string()
+                summary
             }
             OPTION_PREFER_LOCAL => {
                 // The removal rests on the rows of what the look read:
@@ -10335,16 +10349,14 @@ impl DaemonRuntime {
     /// tick thread walks no folder and copies no file, so a folder, and
     /// an item that only a copy moves, go on a worker, and a later tick
     /// takes the answer. With the trash off nothing brings the item
-    /// back: then it stays when something in it changed after
-    /// `unchanged_since`, by the clock of this device.
+    /// back: then it stays when it is not what `takes` names.
     fn local_side_in_the_trash(
         &mut self,
         decision_id: i64,
         path: &Path,
-        unchanged_since: SystemTime,
+        takes: crate::trash::Takes,
         now: SystemTime,
     ) -> Result<LocalSide, String> {
-        let takes = crate::trash::Takes::UnchangedSince(unchanged_since);
         let trash = self
             .trash
             .clone()
@@ -10415,15 +10427,17 @@ impl DaemonRuntime {
         };
         match moved {
             Ok(crate::trash::Disposition::Kept(at)) => {
-                // Another item took the name, and this one is a conflict
-                // copy now.
+                // This one is a conflict copy now.
                 if at != path {
                     self.state_db
                         .enqueue_intents_coalesced(
-                            &[(at, PendingIntentKind::Upload, now)],
+                            &[(at.clone(), PendingIntentKind::Upload, now)],
                             crate::safeguards::IntentSource::Fresh,
                         )
                         .map_err(|error| error.to_string())?;
+                    if std::fs::symlink_metadata(path).is_err() {
+                        return Ok(LocalSide::ACopy(at));
+                    }
                 }
                 Ok(LocalSide::Changed)
             }
@@ -26291,6 +26305,41 @@ mod tests {
                 "folder: {local_is_dir}: the question is open again"
             );
         }
+    }
+
+    /// The volume keeps no change times, so nobody can say what the user
+    /// saved after the answer. The local side gets a name of its own, and
+    /// the answer is over.
+    #[test]
+    fn prefer_cloud_with_no_trash_on_a_share_keeps_the_local_side_as_a_copy() {
+        let fixture = OfflineFixture::new();
+        let local = mismatched_pair(&fixture, true);
+        let question = open_mismatch(&fixture.run(&[]));
+        vapor_platform::fs_ops::a_share::pretend();
+        let (mut runtime, clock) = start_with_no_trash(&fixture);
+        runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "prefer-cloud", after_this_test())
+            .expect("answer");
+
+        tick_for_a_minute(&mut runtime, &clock);
+
+        assert_eq!(std::fs::read(&local).expect("it came"), b"the cloud file");
+        let copy = names_in(&fixture.watch_root)
+            .into_iter()
+            .find(|name| name.starts_with("notes~conflict-"))
+            .expect("the local side");
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join(copy).join("inner.txt")).expect("whole"),
+            b"inside the local folder"
+        );
+        assert!(
+            runtime
+                .state_db()
+                .decisions(false)
+                .expect("open")
+                .is_empty()
+        );
     }
 
     #[test]

@@ -777,7 +777,7 @@ impl ReconcileWalker {
         // An answer that removed it when Vapor stopped does not go on.
         reopen_the_answer_about(state_db, &original, now)?;
         if verdict.file.original_name.is_some() && sync_mode != SyncMode::PullOnly {
-            match vapor_platform::fs_ops::atomic_noclobber_rename(aside, &original) {
+            match vapor_platform::fs_ops::noclobber_rename_in_its_folder(aside, &original) {
                 Ok(()) => {
                     state_db.enqueue_intents_coalesced(
                         &[(original.clone(), PendingIntentKind::Upload, now)],

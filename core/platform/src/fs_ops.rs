@@ -97,6 +97,10 @@ fn rename_within(from: &Path, to: &Path, longest_wait: std::time::Duration) -> i
     // A folder cannot go into itself. Refused here, before a fallback
     // that claims the new name could make a folder inside the old one.
     goes_not_into_itself(from, to)?;
+    #[cfg(all(target_os = "macos", any(test, feature = "copy-hook")))]
+    if a_share::is_pretended() && to.symlink_metadata().is_err() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
     atomic_noclobber_rename_impl(from, to, longest_wait)
 }
 
@@ -124,6 +128,46 @@ pub fn volume_has_no_noclobber_rename(error: &io::Error) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn volume_has_no_noclobber_rename(_error: &io::Error) -> bool {
     false
+}
+
+/// [`atomic_noclobber_rename`] for a new name in the folder of the entry
+/// itself, on this device. A network share of a Mac has no such call and
+/// answers with an error for each name that is free. There a look at the
+/// name and a plain rename take its place, so a file that a program saves
+/// under the name in that instant is replaced. The entry never waits
+/// under a name of Vapor for a call that no try can make.
+pub fn noclobber_rename_in_its_folder(from: &Path, to: &Path) -> io::Result<()> {
+    match atomic_noclobber_rename(from, to) {
+        Err(error) if volume_has_no_noclobber_rename(&error) => {
+            match std::fs::symlink_metadata(to) {
+                Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
+                Err(error) => Err(error),
+            }
+        }
+        done => done,
+    }
+}
+
+/// Makes the folders of a test behave as ones on a network share: a Mac
+/// has no rename there that refuses a taken name, and nobody can say what
+/// the change time of an entry means.
+#[cfg(any(test, feature = "copy-hook"))]
+pub mod a_share {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PRETENDED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// From now on, on this thread.
+    pub fn pretend() {
+        PRETENDED.set(true);
+    }
+
+    pub(super) fn is_pretended() -> bool {
+        PRETENDED.get()
+    }
 }
 
 /// Atomically exchanges the files at `a` and `b`: after the call each
@@ -1852,6 +1896,36 @@ pub fn remove_as_copied(
     Ok(tally.removal())
 }
 
+/// Reads the state of the item at `path`, on `volume` only, and of
+/// everything in it: the record that [`remove_as_copied`] takes, with no
+/// copy. An entry that goes in the meantime is no error. A walk of the
+/// tree: run it on a worker.
+pub fn look_at_the_tree(path: &Path, volume: &VolumeId) -> io::Result<TreeLook> {
+    let mut look = TreeLook {
+        record: CopyRecord::new(CopyRecord::MOST_ENTRIES),
+        newest_change: None,
+    };
+    look_at_the_tree_impl(path, volume, &mut look)?;
+    look.record.seen.sort_unstable();
+    Ok(look)
+}
+
+/// What [`look_at_the_tree`] found.
+pub struct TreeLook {
+    pub record: CopyRecord,
+    /// The latest change time of an entry in the item. The item itself
+    /// does not count, because a rename of it sets its own. `None` with
+    /// nothing in it.
+    pub newest_change: Option<std::time::SystemTime>,
+}
+
+impl TreeLook {
+    fn note(&mut self, seen: &impl std::hash::Hash, changed: Option<std::time::SystemTime>) {
+        self.record.note(seen);
+        self.newest_change = self.newest_change.max(changed);
+    }
+}
+
 /// What [`copy_on_volume`] read: one digest of 16 bytes for each entry,
 /// of its place in the tree and its state when the copy read it. The
 /// digests use keys that are random for each record, and an entry
@@ -2053,6 +2127,12 @@ fn copy_on_volume_impl(
 }
 
 #[cfg(unix)]
+fn look_at_the_tree_impl(path: &Path, volume: &VolumeId, look: &mut TreeLook) -> io::Result<()> {
+    let VolumeIdInner::Device(device) = volume.0;
+    one_volume::look_on_device(path, device as libc::dev_t, look)
+}
+
+#[cfg(unix)]
 fn remove_as_copied_impl(
     path: &Path,
     volume: &VolumeId,
@@ -2076,6 +2156,14 @@ fn copy_on_volume_impl(
         return Err(on_another_volume(source));
     }
     by_path::copy(source, destination, record, &mut Vec::new())
+}
+
+#[cfg(windows)]
+fn look_at_the_tree_impl(path: &Path, volume: &VolumeId, look: &mut TreeLook) -> io::Result<()> {
+    if volume_of_existing(path)? != *volume {
+        return Err(on_another_volume(path));
+    }
+    by_path::look(path, look, &mut Vec::new())
 }
 
 #[cfg(windows)]
@@ -2306,6 +2394,37 @@ mod by_path {
         }
     }
 
+    /// [`super::look_at_the_tree`] by paths.
+    pub(super) fn look(
+        path: &Path,
+        look: &mut super::TreeLook,
+        place: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !look.record.has_room() {
+            return Ok(());
+        }
+        let changed = match place.is_empty() {
+            true => None,
+            false => super::change_time(&metadata),
+        };
+        look.note(&Seen::of(place, &metadata), changed);
+        if !metadata.is_dir() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(path)? {
+            let name = entry?.file_name();
+            let mark = enter(place, &name);
+            let seen = self::look(&path.join(&name), look, place);
+            place.truncate(mark);
+            match seen {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
     /// [`super::remove_as_copied`] by paths.
     pub(super) fn remove_as_copied(
         path: &Path,
@@ -2516,6 +2635,57 @@ fn volume_in_metadata(_metadata: &std::fs::Metadata) -> Option<VolumeId> {
     None
 }
 
+/// Whether the volume of `path` keeps the change time of an entry
+/// ([`change_time`]), and a rename and each write set it. On a Mac that is
+/// APFS. exFAT and FAT32 have none and give the modification time in its
+/// place, which a program can set back. HFS+ counts whole seconds, and a
+/// rename does not set it. A share gives what its server has. `false` when
+/// nobody can say.
+pub fn volume_keeps_change_times(path: &Path) -> bool {
+    #[cfg(any(test, feature = "copy-hook"))]
+    if a_share::is_pretended() {
+        return false;
+    }
+    volume_keeps_change_times_impl(path)
+}
+
+#[cfg(target_os = "macos")]
+fn volume_keeps_change_times_impl(path: &Path) -> bool {
+    file_system_of(path).is_ok_and(|stats| {
+        let kind = stats.f_fstypename.map(|byte| byte as u8);
+        kind.starts_with(b"apfs\0")
+    })
+}
+
+/// FAT32 and exFAT, and a file system in a program, which can be either.
+#[cfg(target_os = "linux")]
+fn volume_keeps_change_times_impl(path: &Path) -> bool {
+    file_system_of(path)
+        .is_ok_and(|stats| ![0x4d44, 0x2011_bab0, 0x6573_5546].contains(&(stats.f_type as u32)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn volume_keeps_change_times_impl(_path: &Path) -> bool {
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code)]
+fn file_system_of(path: &Path) -> io::Result<libc::statfs> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated C string that lives for the call,
+    // and `stats` has room for one `statfs`, which the call fills when it
+    // returns 0.
+    if unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call returned 0, so it wrote the whole struct.
+    Ok(unsafe { stats.assume_init() })
+}
+
 /// When anything of an entry changed last: its content, its name, its
 /// mode, or an attribute. The system sets this time, and no program can
 /// set it back, as one can with the modification time. A host that does
@@ -2528,10 +2698,13 @@ pub fn change_time(metadata: &std::fs::Metadata) -> Option<std::time::SystemTime
 #[cfg(unix)]
 fn change_time_impl(metadata: &std::fs::Metadata) -> Option<std::time::SystemTime> {
     use std::os::unix::fs::MetadataExt;
-    use std::time::{Duration, SystemTime};
-    let seconds = u64::try_from(metadata.ctime()).ok()?;
-    let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+    time_of(metadata.ctime(), metadata.ctime_nsec())
+}
+
+#[cfg(unix)]
+fn time_of(seconds: i64, nanos: i64) -> Option<std::time::SystemTime> {
+    let since = std::time::Duration::new(seconds.try_into().ok()?, nanos.try_into().ok()?);
+    std::time::SystemTime::UNIX_EPOCH.checked_add(since)
 }
 
 #[cfg(windows)]
@@ -3900,6 +4073,75 @@ mod volume_tests {
             .expect("another device");
         assert!(is_on_another_volume(&error), "{error}");
         assert!(!root.join("new").exists(), "the folder made goes again");
+    }
+
+    #[test]
+    fn on_a_share_a_rename_in_a_folder_takes_a_free_name_and_no_other() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [from, to] = ["from.txt", "to.txt"].map(|name| temp.path().join(name));
+        std::fs::write(&from, b"from").expect("a file");
+        std::fs::write(&to, b"to").expect("a file");
+        a_share::pretend();
+
+        let taken = noclobber_rename_in_its_folder(&from, &to).expect_err("a taken name");
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).expect("it stays"), b"to");
+
+        std::fs::remove_file(&to).expect("the name is free");
+        noclobber_rename_in_its_folder(&from, &to).expect("a free name");
+        assert_eq!(std::fs::read(&to).expect("renamed"), b"from");
+    }
+
+    #[test]
+    fn a_removal_by_a_look_takes_what_the_look_read_and_nothing_else() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let folder = temp.path().join("folder");
+        std::fs::create_dir_all(folder.join("sub")).expect("folders");
+        for name in ["a.txt", "sub/b.txt", "sub/c.txt"] {
+            std::fs::write(folder.join(name), name).expect("a file");
+        }
+        let volume = volume_of(&folder).expect("volume");
+        let look = look_at_the_tree(&folder, &volume).expect("a look");
+        let newest = ["a.txt", "sub", "sub/b.txt", "sub/c.txt"]
+            .iter()
+            .filter_map(|name| change_time(&folder.join(name).symlink_metadata().ok()?))
+            .max();
+        assert_eq!(look.newest_change, newest);
+
+        std::fs::write(folder.join("sub/new.txt"), b"new").expect("a new file");
+        std::fs::write(folder.join("sub/c.txt"), b"another size").expect("a changed file");
+        let removal = remove_as_copied(&folder, &volume, &look.record).expect("a removal");
+
+        assert_eq!(removal, Removal::Part);
+        assert!(!folder.join("a.txt").exists() && !folder.join("sub/b.txt").exists());
+        assert_eq!(
+            std::fs::read(folder.join("sub/new.txt")).expect("it stays"),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("sub/c.txt")).expect("it stays"),
+            b"another size"
+        );
+    }
+
+    /// macOS takes such a file for its own when it removes the folder.
+    #[test]
+    fn a_removal_by_a_look_keeps_a_new_file_whose_name_starts_with_a_dot_and_an_underscore() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let folder = temp.path().join("folder");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join("a.txt"), b"a").expect("a file");
+        let volume = volume_of(&folder).expect("volume");
+        let look = look_at_the_tree(&folder, &volume).expect("a look");
+        std::fs::write(folder.join("._mine.txt"), b"mine").expect("a new file");
+
+        let removal = remove_as_copied(&folder, &volume, &look.record).expect("a removal");
+
+        assert_eq!(removal, Removal::Part);
+        assert_eq!(
+            std::fs::read(folder.join("._mine.txt")).expect("it stays"),
+            b"mine"
+        );
     }
 
     /// Tests with real disk images. They make, attach, and detach

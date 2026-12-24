@@ -248,6 +248,20 @@ runners. What remains before Linux ships a surface:
       can answer `ready_for_write`, which a sign-in asks before it opens
       the browser: it answers yes today, so on a locked keyring the
       consent comes first and then the write refuses it.
+- [ ] P-109 A rename that refuses a taken name and removes nothing of a
+      program, where the system or the volume has no such call. The way
+      out of `fs_ops::atomic_noclobber_rename` on Windows, and on a Linux
+      volume with no `RENAME_NOREPLACE`, makes a hard link under the new
+      name and then removes the old name. A program that saves a file
+      under the old name between the two loses that file: it is not on
+      this device, not in the cloud, and not in the trash.
+      - Where: `link_based_noclobber`. Each removal of a synced file, with
+        the trash on or off, and the answer `keep-both`.
+      - Done when: the old name goes only while it is still the file of
+        the link, in one call, or the system has a call for the whole
+        rename (`MoveFileExW` on Windows, C6-13). A test saves a file
+        between the two steps and finds it. Before the first package for
+        Windows or Linux.
 - [ ] PL-11 Know a mount by more than its device number on Linux. The
       volume boundary of a sync root compares `st_dev`
       (`core/daemon/src/volumes.rs`). A bind mount of a folder of the
