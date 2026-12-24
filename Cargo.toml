@@ -40,11 +40,11 @@ unicode-normalization = "=0.1.25"
 rusqlite = "=0.42.0"
 proptest = "=1.11.0"
 
-# The tests of the daemon compile the ignore rules thousands of times.
-# These crates do that work, and with no optimization it was a quarter of
-# the time of the tests. They change only with a new version, so a
-# checkout compiles them once for each kind of build. A release build
-# takes nothing from here.
+# The tests of the daemon compile the ignore rules thousands of times, and
+# hash files of more than one hash step. These crates do that work, and
+# with no optimization it was a quarter of the time of the tests. They
+# change only with a new version, so a checkout compiles them once for
+# each kind of build. A release build takes nothing from here.
 [profile.dev.package]
 aho-corasick = { opt-level = 3 }
 bstr = { opt-level = 3 }
@@ -52,6 +52,7 @@ globset = { opt-level = 3 }
 memchr = { opt-level = 3 }
 regex-automata = { opt-level = 3 }
 regex-syntax = { opt-level = 3 }
+sha2 = { opt-level = 3 }
 
 [profile.release]
 opt-level = 3

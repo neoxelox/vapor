@@ -774,7 +774,7 @@ impl NewObjectReport {
             .twins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let due = Instant::now() + state.wait();
+        let due = crate::time::instant() + state.wait();
         let Some(made) = state.made.get_mut(&self.key) else {
             return;
         };
@@ -1229,7 +1229,7 @@ impl GoogleDriveProvider {
         let Ok(parsed) = serde_json::from_str::<TwinRecord>(&record) else {
             return self.resume_root_record(record);
         };
-        if parsed.is_out_of_date(SystemTime::now()) {
+        if parsed.is_out_of_date(crate::time::wall()) {
             return Err(record);
         }
         let mut state = self.twin_state();
@@ -1240,7 +1240,7 @@ impl GoogleDriveProvider {
         // The text is kept as it came: the daemon finds its entry by
         // it.
         state.made.entry(record).or_insert_with(|| Made {
-            due: Some(Instant::now()),
+            due: Some(crate::time::instant()),
             ..Made::new(parsed)
         });
         Ok(())
@@ -1281,7 +1281,7 @@ impl GoogleDriveProvider {
             told_at: Some(path.as_str().to_string()),
         });
         let key = text_of(&record);
-        let due = Instant::now() + state.wait();
+        let due = crate::time::instant() + state.wait();
         state.changes.push(FollowUpChange::Started(key.clone()));
         state.made.insert(
             key,
@@ -1296,7 +1296,7 @@ impl GoogleDriveProvider {
     /// this provider did not know that folder. The id is in memory
     /// after most lookups of the path, and costs no request then.
     fn place_the_told_creates(&self, budget: &mut Budget) {
-        let now = Instant::now();
+        let now = crate::time::instant();
         let waiting: Vec<(String, TwinRecord)> = self
             .twin_state()
             .made
@@ -1506,7 +1506,7 @@ impl GoogleDriveProvider {
     fn ask_for_a_walk(&self, path: Option<String>, left: &GdFile) {
         let made = left.created_time.as_deref().and_then(parse_rfc3339_millis);
         let asked_about = made.is_some_and(|made| {
-            SystemTime::now()
+            crate::time::wall()
                 .duration_since(made)
                 .is_ok_and(|age| age > TWIN_GRACE)
         });
@@ -1751,8 +1751,8 @@ impl GoogleDriveProvider {
     /// another cloud root, or one too old to be worth a check, ends
     /// here.
     fn twin_checks_due(&self, root_id: &str) -> BTreeMap<String, Vec<String>> {
-        let now = Instant::now();
-        let wall = SystemTime::now();
+        let now = crate::time::instant();
+        let wall = crate::time::wall();
         let mut state = self.twin_state();
         let ended: Vec<String> = state
             .made
@@ -2570,7 +2570,7 @@ impl GoogleDriveProvider {
                     // before this one goes on.
                     if let Some(made) = self.twin_state().made.get_mut(&child_key) {
                         made.merge.get_or_insert(Merge::into(&first.id, None));
-                        made.due.get_or_insert_with(Instant::now);
+                        made.due.get_or_insert_with(crate::time::instant);
                         waits = true;
                     }
                     continue;
@@ -2734,7 +2734,7 @@ impl GoogleDriveProvider {
     /// can be the later one of two again.
     fn the_record_moved(&self, key: &str, record: &TwinRecord, into_id: &str, id: &str) {
         let mut state = self.twin_state();
-        let due = Instant::now() + state.wait();
+        let due = crate::time::instant() + state.wait();
         let moved = record.moved_into(into_id).with_the_id(id);
         let new_key = state.replace(key, moved);
         if let Some(made) = state.made.get_mut(&new_key) {

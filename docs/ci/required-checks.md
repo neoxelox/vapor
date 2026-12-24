@@ -196,12 +196,18 @@ to scripts.
   - runner matrix: `macos-latest` with the host class `github-macos-arm64` (a platform joins when its class has measured budgets)
   - cell shape via env: `VAPOR_PERF_SOAK_DURATION` (default `12m`), `VAPOR_PERF_SOAK_SEED` (default `11`)
   - cases for each property via env: `VAPOR_PERF_PROPERTY_CASES` (default `4000`)
+  - seconds of random work of real tools via env: `VAPOR_PERF_DRIVE_MODEL_SECONDS` (default `240`)
   - input `rounds` (default `1`): more than one measures budgets and gates no latency figure
   - `./scripts/perf.sh --budgets <host class> --rounds <rounds>`, with `--supervisor` from the macOS entry of the matrix (the supervisor case installs a real service, which only a GitHub-hosted runner may do)
 - Soak workflow (`.github/workflows/soak.yml`)
   - triggers: `workflow_call` from `.github/workflows/release.yml`, `workflow_dispatch`
   - runner matrix: `macos-latest` × five cells, `ubuntu-latest` × five (the `mixed` cell without the disk-full fault, which needs a disk image); a run by hand can choose one system with the input `systems`, and one cell with `cell`
   - `./scripts/soak.sh`, one cell per matrix entry
+- Search workflow (`.github/workflows/search.yml`)
+  - trigger: `workflow_dispatch` only; no gate
+  - up to ten `ubuntu-latest` machines at the same time, up to 300 minutes each
+  - inputs: `minutes`, `machines`, `seed`, `orders` (for each seed), `faults` (one in this many writes gets no answer), `strict`
+  - `./scripts/perf.sh --search`
 - Release workflow (`.github/workflows/release.yml`)
   - trigger: pushed `v*` tags
   - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, and the assets of every published release (`./scripts/rollback.sh`)

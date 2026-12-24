@@ -30,7 +30,7 @@
 - Release body for a version (the changelog section, cut at GitHub's limit): `./scripts/notes.sh <version>`
 - Whether each published release still holds its installers (reads GitHub with `gh`; release preflight runs it): `./scripts/rollback.sh`; the same for a draft before its publish: `./scripts/rollback.sh --draft <tag>`; the tag of the last published release that holds an asset: `./scripts/rollback.sh --last <asset>`
 - What a CI job runs for a change (`docs/ci/overview.md`): `./scripts/scope.sh <lint|test|build> <macos|linux|windows>` (with several runner labels, such as `macos-latest ubuntu-latest`, it also says which runner each job takes)
-- Performance gate (the property tests at 4 000 cases each, one release-profile soak cell with SLO assertions, then the latency suite): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`; `--budgets <class>` gates the latency figures with the budgets of a class of host, `--rounds <n>` measures budgets, `--only <groups>` runs a part of the latency suite alone, `--supervisor` adds a case that installs a real service and is refused unless the host is a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`); see `docs/performance/acceptance-budgets-and-benchmark-harness.md`)
+- Performance gate (the property tests at 4 000 cases each, four minutes of random work against a Google Drive in memory, one release-profile soak cell with SLO assertions, then the latency suite): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_DRIVE_MODEL_SECONDS`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`; `--budgets <class>` gates the latency figures with the budgets of a class of host, `--rounds <n>` measures budgets, `--only <groups>` runs a part of the latency suite alone, `--replay "<words>"` runs a red run of the random work again, `--supervisor` adds a case that installs a real service and is refused unless the host is a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`); see `docs/performance/acceptance-budgets-and-benchmark-harness.md`)
 - Fuzz targets of the parsers: `./scripts/fuzz.sh --stable` on any host (`proptest` edits the corpus, 4 000 cases for each target; `--cases <n>`, `--target <name>`); `./scripts/fuzz.sh` runs `cargo-fuzz` (`--seconds <n>`), which needs a pinned nightly toolchain that the script installs only on a GitHub-hosted runner (`--install`), so the perf gate runs it; see `docs/architecture/testing-strategy.md` (Fuzz tests)
 - Soak verification (Tier S): `./scripts/soak.sh` (`--duration`, `--seed`, `--mode`, `--load`, `--faults`, `--throttle`, `--release`, `--provider gdrive` with `--drive-prefix` for the Google Drive test account, `--status`, `--verify`; see `docs/development/soak-testing.md`)
 - Verification of the installed Mac app in a macOS virtual machine (Tier VM): `./scripts/vm.sh` (`--only Vxx`, `--keep`, `--video`, `--skip-build`, `--json`, `--build-only`, `--list`, `--guest`, `--guest-stop`, `--setup`, `--clean`; needs Tart; see `docs/development/vm-verification.md`)
@@ -327,6 +327,59 @@ Fast facts for local dev:
 
   The first run compiles `cargo-deny` into the target volume; later
   runs find it there.
+
+## A red run of the random work on Google Drive
+
+`scripts/perf.sh` runs random work of tools against a Google Drive in memory
+for four minutes, and the workflow `search.yml` for hours when somebody starts
+it (`docs/architecture/testing-strategy.md`, "The work of real tools on Google
+Drive"). When it is red, somebody has to read it. Do not start it again to get a
+green one: the same seed can be green the next time, because real threads take
+part. A run of `search.yml` gives each red one as a file of its own.
+
+1. **Find the red run in the log.** It begins with `RED <words>` and ends with
+   `END <words>`. The words are the seed, the order, the delay of the feed,
+   whether requests fail, and the steps. The first seed of the whole run is in
+   the line `<n> seeds from <first>`.
+2. **Read what is wrong.** It is in the lines after `RED`:
+   - `LOST "<content>"`: nobody removed or replaced that content, and it is on no
+     side and not in the trash of this device. Below it stands the story of each
+     file that had the content: who had it, where, and when. The file to look for
+     is the one with no line `gone`. Its last line says who took it, and `no act
+     explains it` marks the moment.
+   - `DIFFERENT`: the two sides do not hold the same after a whole scan, and
+     Vapor asks nothing about it.
+   - `RESTLESS`: the work does not end.
+   - `FAILED`: Vapor gave a piece of work up, before the last scan or after it.
+   - `PANIC`: the test or a thread of the daemon panicked. The daemon catches a
+     panic in one of its threads and goes on.
+   - `UNKNOWN`: the provider sent a request that the stand-in does not know. The
+     stand-in needs it, and Vapor has no fault.
+3. **Follow that one content or path through the trace.** `Here` and `Cloud` are
+   the steps of the user and of the other device. The lines that begin with
+   `GET`, `POST`, and `PATCH` are the requests, in the order in which Google Drive
+   did them, with the fault that a request had. `log:` is the log of the daemon,
+   and `in work:` is what it had in hand.
+4. **Decide what it is.** One cause is known, and it is an open task in
+   `docs/tasks/core.md`: a file that the user put back gives way to another one of
+   its name. The trace must show each step of it, for one path, in this order:
+   the daemon stops, with no `Removed from the cloud` for the path before that.
+   Then come `Dropped a deletion: the file is on this device again` and `Remote
+   changed while the local copy stayed at the last sync; downloading instead of
+   uploading`. That a run looks like it is not enough.
+5. **Anything else is a new fault.** Keep the trace, and force its order in a test
+   of its own in `core/daemon/src/runtime_drive_model_tests.rs`. The tests there
+   show how: a request is held at the gate while the other steps happen.
+   `./scripts/perf.sh --replay "<words>"` runs the same steps 100 times in other
+   orders, prints the trace of each red one, and says how many were red.
+
+A green run says that no content was lost and that both sides hold the same. It
+does not say that each file is at the right place. When a trace shows a `PATCH`
+that gives a cloud file a name that nobody asked for, that is a fault too, also
+when the run is green.
+
+A trace can hold the name of the machine, in the name of a conflict copy. Take
+it out before the trace goes into an issue or a pull request.
 
 ## Release build policy
 

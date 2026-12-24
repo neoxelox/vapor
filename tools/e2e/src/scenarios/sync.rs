@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use vapor_shared::constants;
 
 use crate::host::Need;
+use crate::sandbox::Home;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string,
     tree_contains_content, write_file,
@@ -275,6 +276,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: save_next_to_a_storm,
+        },
+        Scenario {
+            id: "S301",
+            name: "folder-removed-in-the-cloud-during-a-save",
+            proves: "another device removes a synced folder while the user saves one of its files and puts a new one in it: the other files leave this device and are in the trash, and the two saved files stay and are in the cloud again",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: folder_removed_during_a_save,
         },
         Scenario {
             id: "S85",
@@ -1791,6 +1800,63 @@ fn cloud_renames_among_files_of_one_size(ctx: &mut Ctx) -> Result<(), Failure> {
         "a cloud rename put the old name in the trash of this device: {trash}"
     );
     Ok(())
+}
+
+/// The trash of this device holds a file with each of `contents`.
+pub(crate) fn each_is_in_the_trash(home: &Home, contents: &[Vec<u8>]) -> Result<(), Failure> {
+    let trash = home.dir.join(constants::runtime::TRASH_DIRECTORY_NAME);
+    for content in contents {
+        ensure!(
+            tree_contains_content(&trash, content),
+            "a file that left this device is not in its trash: {:?}",
+            String::from_utf8_lossy(content).lines().next()
+        );
+    }
+    Ok(())
+}
+
+fn folder_removed_during_a_save(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let removed = ["trip/days/one.txt", "trip/days/two.txt", "trip/map.txt"];
+    let saved = ["trip/plan.txt", "trip/new.txt"];
+    let text = |name: &str| format!("{name} before the trip\n").into_bytes();
+    let synced = [removed[0], removed[1], removed[2], saved[0], "stays.txt"];
+    for name in synced {
+        write_file(&home.local.join(name), text(name))?;
+    }
+    ctx.wait_until(CONVERGE_TIMEOUT, "the files in the cloud", || {
+        synced.iter().all(|name| home.cloud.join(name).exists())
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // Vapor sees the saves and the removal together.
+    ctx.cli().pause()?;
+    for name in saved {
+        write_file(&home.local.join(name), format!("{name}, saved\n"))?;
+    }
+    fs::remove_dir_all(home.cloud.join("trip"))?;
+    ctx.cli().resume()?;
+
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "the other files to leave this device",
+        || removed.iter().all(|name| !home.local.join(name).exists()),
+    )?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the saved files in the cloud", || {
+        saved.iter().all(|name| {
+            fs::read(home.cloud.join(name))
+                .is_ok_and(|now| now == format!("{name}, saved\n").as_bytes())
+        })
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in saved {
+        ensure!(
+            read_string(&home.local.join(name))? == format!("{name}, saved\n"),
+            "{name} has other content than the user gave it"
+        );
+    }
+    each_is_in_the_trash(&home, &removed.map(text))
 }
 
 fn deletion_burst_needs_no_answer(ctx: &mut Ctx) -> Result<(), Failure> {

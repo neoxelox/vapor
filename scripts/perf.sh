@@ -3,7 +3,8 @@
 # all against the release profile:
 #
 #   1. the property tests at a case count that Tier 1 has no time for,
-#      and the whole table of what both sides did at one folder;
+#      the whole table of what both sides did at one folder, and minutes
+#      of random work of real tools against a Google Drive in memory;
 #   2. one bounded soak cell, with the SLO checks asserted on its report;
 #   3. the latency suite: what a user waits for (one change at a time in
 #      both directions, bursts, large files, catch-ups, a restart, the
@@ -36,6 +37,20 @@
 #                                         and the sign-in of the account from
 #                                         the environment or from .env, and
 #                                         never runs in CI
+#   ./scripts/perf.sh --replay "<words>"  run the words of a red run of the
+#                                         random work on Google Drive again,
+#                                         100 times in other orders, and
+#                                         nothing else; exit 1 when one of
+#                                         them is red (docs/development/
+#                                         runbook.md, how to read a red run)
+#   ./scripts/perf.sh --search            only the random work on Google Drive,
+#                                         for VAPOR_PERF_DRIVE_MODEL_SECONDS.
+#                                         Each red run gets a file of its own
+#                                         under .vapor/search/, next to a
+#                                         summary; exit 1 when one is red. The
+#                                         VAPOR_DRIVE_MODEL_* variables say what
+#                                         runs (docs/architecture/
+#                                         testing-strategy.md)
 #   ./scripts/perf.sh --no-skip           a host that cannot run the soak
 #                                         cell or the latency suite fails
 #                                         the gate (exit 3) in place of a
@@ -72,6 +87,8 @@ only=""
 supervisor=0
 provider="filesystem"
 no_skip=0
+replay=""
+search=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --budgets) needs_value "$@"; budgets="$2"; shift 2 ;;
@@ -80,6 +97,8 @@ while [[ $# -gt 0 ]]; do
     --supervisor) supervisor=1; shift ;;
     --provider) needs_value "$@"; provider="$2"; shift 2 ;;
     --no-skip) no_skip=1; shift ;;
+    --replay) needs_value "$@"; replay="$2"; shift 2 ;;
+    --search) search=1; shift ;;
     *) echo "[perf] unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -109,9 +128,68 @@ if [[ ! "$rounds" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+REAL_TOOLS_SECONDS="${VAPOR_PERF_DRIVE_MODEL_SECONDS:-240}"
+if [[ ! "$REAL_TOOLS_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[perf] VAPOR_PERF_DRIVE_MODEL_SECONDS needs a number of seconds from 1 up, with no unit, and got: $REAL_TOOLS_SECONDS" >&2
+  exit 2
+fi
+
 # shellcheck source=scripts/heavy.sh
 source "$ROOT_DIR/scripts/heavy.sh"
 vapor_heavy_script "guest build" "${BASH_SOURCE[0]}" ${arguments[@]+"${arguments[@]}"}
+
+if [[ -n "$replay" ]]; then
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" VAPOR_DRIVE_MODEL_REPLAY="$replay" \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-daemon --lib --release a_report_runs_again -- --nocapture
+  exit
+fi
+
+if [[ "$search" -eq 1 ]]; then
+  found="$ROOT_DIR/.vapor/search"
+  rm -rf "$found"
+  mkdir -p "$found"
+  echo "[perf] a search for lost files: $REAL_TOOLS_SECONDS seconds, from the seed ${VAPOR_DRIVE_MODEL_SEED:-1}"
+  status=0
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" VAPOR_DRIVE_MODEL_SECONDS="$REAL_TOOLS_SECONDS" \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-daemon --lib --release \
+    the_work_of_real_tools_loses_no_file_on_google_drive -- --nocapture \
+    >"$found/search.log" 2>&1 || status=$?
+  python3 - "$found" "$status" <<'PY'
+import pathlib
+import re
+import sys
+
+found, status = pathlib.Path(sys.argv[1]), int(sys.argv[2])
+log = (found / "search.log").read_text(encoding="utf-8", errors="replace")
+# A conflict copy has the name of the machine in its own, and each path the
+# folder of the test.
+log = re.sub(r"~conflict-(?!replaced-)[^\s\"~]*?-(\d{12,})", r"~conflict-device-\1", log)
+log = re.sub(r"/(?:private/)?(?:var|tmp)/\S*?/watch(?=[/\"])", "~", log)
+ran = re.findall(r"^\d+ seeds from .*", log, re.M)
+# The test prints each red run two times: when it is red, and at the end.
+red = dict(re.findall(r"^RED (\S+)\n(.*?)^END \1$", log, re.M | re.S))
+lines = ["## " + (ran[-1] if ran else "The search did not end"), ""]
+if red:
+    lines += ["| The words of the run | What is wrong |", "|---|---|"]
+for words, trace in red.items():
+    name = "red-" + "-".join(words.split(":")[:2]) + ".txt"
+    (found / name).write_text(f"RED {words}\n{trace}END {words}\n", encoding="utf-8")
+    wrong = [
+        line.strip()
+        for line in trace.split("\n")
+        if re.match(r"  (LOST|DIFFERENT|RESTLESS|FAILED|PANIC|UNKNOWN)", line)
+    ]
+    lines.append(f"| `{words}` | " + "<br>".join(line[:200] for line in wrong) + " |")
+if not ran:
+    lines += ["", "```", *log.split("\n")[-60:], "```"]
+(found / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+(found / "search.log").unlink()
+print("\n".join(lines))
+sys.exit(1 if status or red or not ran else 0)
+PY
+  exit
+fi
 
 # The tool is built for release: one of its cases times the provider
 # inside the tool's own process. It is built first, so that a gate on a
@@ -164,7 +242,7 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
   # Tier 1 runs one case of each kind of these tables.
   FOLDER_TABLE="the_whole_table"
   echo "[perf] the whole tables of what happens at one folder"
-  for table_file in same_folder folder_into_itself cloud_rename file_moved_over; do
+  for table_file in same_folder folder_into_itself cloud_rename file_moved_over drive_model change_time; do
     if ! grep -q "fn $FOLDER_TABLE" "$ROOT_DIR/core/daemon/src/runtime_${table_file}_tests.rs"; then
       echo "[perf] no test of $table_file has the name $FOLDER_TABLE any more" >&2
       exit 1
@@ -173,6 +251,20 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
   VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-daemon --lib --release "$FOLDER_TABLE" -- --ignored
+
+  # Tier 1 runs a few seeds of it. A red run prints everything that happened in
+  # it, because the same seed can be green the next time.
+  REAL_TOOLS="the_work_of_real_tools_loses_no_file_on_google_drive"
+  echo "[perf] the work of real tools against a Google Drive in memory: $REAL_TOOLS_SECONDS seconds"
+  if ! grep -q "fn $REAL_TOOLS(" "$ROOT_DIR/core/daemon/src/runtime_drive_model_tests.rs"; then
+    echo "[perf] no test has the name $REAL_TOOLS any more" >&2
+    exit 1
+  fi
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
+    VAPOR_DRIVE_MODEL_SECONDS="$REAL_TOOLS_SECONDS" VAPOR_DRIVE_MODEL_SEED="$RANDOM" \
+    VAPOR_DRIVE_MODEL_THREADS=4 \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-daemon --lib --release "$REAL_TOOLS" -- --nocapture
 
   for ((round = 1; round <= rounds; round++)); do
     echo "[perf] soak cell $round of $rounds: two-way, steady load, crash faults, release profile, $DURATION, seed $SEED"

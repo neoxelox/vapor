@@ -470,7 +470,11 @@ impl World {
                 if !self.moved_here.contains(name)
                     && let Ok(old) = std::fs::read(here.join(name))
                 {
+                    // The save takes the place of the text that the user has
+                    // here, wherever the cloud has that text by now. What
+                    // another device wrote there is another text.
                     self.stays.remove(&old);
+                    self.replaced.insert(old);
                 }
                 let body = self.new_body(name);
                 self.write_here(name, &body);
@@ -687,6 +691,48 @@ fn the_orders_that_lost_a_file_lose_none() {
     for (what, steps) in orders {
         for pass_ms in [250, LONG_PASS_MS] {
             assert_eq!(run(steps, pass_ms), Ok(()), "{what}, {pass_ms} ms");
+        }
+    }
+}
+
+/// Another device moves a folder to a place where a rule hides one of its files,
+/// and the user saves that file before Vapor sees the move. The save does not go
+/// up there. Then the user moves the folder back. That is one move in the cloud,
+/// with the hidden file in it, and the save takes the place of the text that it
+/// replaced here. A text that the other device wrote meanwhile stays next to it.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "no number of a file there yet, so the folder goes back file by file"
+)]
+fn a_save_follows_its_folder_out_of_a_rule() {
+    use Step::*;
+    let theirs: &[u8] = b"2 pics/in/x.raw";
+    for they_write in [false, true] {
+        let mut steps = vec![
+            Ticks(1, 1),
+            Rule(1, 0),
+            CloudMovesFolder(0),
+            Write(0),
+            Ticks(1, 1_000),
+        ];
+        steps.extend(they_write.then_some(CloudWrites(3)));
+        steps.push(MoveFolder(1));
+        for pass_ms in [250, LONG_PASS_MS] {
+            let case = format!("they write: {they_write}, {pass_ms} ms");
+            assert_eq!(run(&steps, pass_ms), Ok(()), "{case}");
+
+            let mut world = World::new(&steps);
+            for step in &steps {
+                world.take(step);
+            }
+            assert!(!world.stays.contains(&b"first in/x.raw"[..]), "{case}");
+            assert_eq!(world.stays.contains(theirs), they_write, "{case}");
+            world.come_to_rest(pass_ms).expect("rest");
+            assert!(world.in_the_cloud(b"1 in/x.raw"), "{case}: the save");
+            assert_eq!(world.in_the_cloud(theirs), they_write, "{case}");
+            let left = world.device.cloud.root.join("pics/in");
+            assert!(!left.exists(), "{case}: the folder went back as one");
         }
     }
 }

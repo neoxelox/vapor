@@ -811,9 +811,13 @@ impl<T: Send + 'static> ProviderCall<T> {
             ProviderCallMode::Threaded { waker } => {
                 let (tx, rx) = mpsc::channel();
                 let waker = waker.clone();
+                #[cfg(test)]
+                let ahead = vapor_providers::time::ahead();
                 let spawned = std::thread::Builder::new()
                     .name(format!("vapor-provider-{name}"))
                     .spawn(move || {
+                        #[cfg(test)]
+                        vapor_providers::time::run_ahead_by(ahead);
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
                             .map_err(|payload| panic_message(payload.as_ref()));
                         let _ = tx.send(result);
@@ -903,6 +907,9 @@ struct QueuedJob {
     generation: u64,
     context: JobContext,
     kind: ProviderJobKind,
+    /// The time of the thread that dispatched the job.
+    #[cfg(test)]
+    ahead: std::time::Duration,
 }
 
 enum PoolMode {
@@ -1077,6 +1084,8 @@ impl ProviderJobPool {
             generation,
             context,
             kind,
+            #[cfg(test)]
+            ahead: vapor_providers::time::ahead(),
         };
         if has_a_record && let Some(held) = &mut self.held {
             held.push(job);
@@ -1224,7 +1233,11 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         generation,
         context,
         kind,
+        #[cfg(test)]
+        ahead,
     } = job;
+    #[cfg(test)]
+    vapor_providers::time::run_ahead_by(ahead);
     // Counted before the look at the generation, so a stop that saw
     // none running knows that none starts after it.
     let compared_deletion = match &kind {

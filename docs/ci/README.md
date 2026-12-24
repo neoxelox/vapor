@@ -19,7 +19,7 @@ triggers them, and which ones gate a release.
 ## Documents
 
 - `overview.md`: workflow catalog (`lint.yml`, `test.yml`, `build.yml`,
-  `perf.yml`, `soak.yml`, `release.yml`), triggers (`pull_request`,
+  `perf.yml`, `soak.yml`, `search.yml`, `release.yml`), triggers (`pull_request`,
   `push` to `main`, `workflow_call`, `workflow_dispatch`, `v*` tags),
   toolchain defaults (`macos-latest`,
   latest-stable Xcode/Swift, stable Rust), pinned CI action versions,

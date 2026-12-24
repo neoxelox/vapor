@@ -31,7 +31,7 @@ use crate::scenario::{
 };
 use crate::scenarios::modes::{RULES_NOT_KNOWN, make_unreadable, wait_for_the_held_folder};
 use crate::scenarios::resilience::wait_open_decision;
-use crate::scenarios::sync::timeline_of;
+use crate::scenarios::sync::{each_is_in_the_trash, timeline_of};
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -276,6 +276,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(packages_of_one_shape_keep_their_content(ctx)),
+        },
+        Scenario {
+            id: "S300",
+            name: "drive-folder-removed-in-the-cloud-during-a-save",
+            proves: "with Google Drive, another device removes a synced folder while a large file that the user saved in it goes up: its other files leave this device and are in the trash, and the saved file stays and is in the cloud again, byte for byte",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_removed_during_a_save(ctx)),
         },
         Scenario {
             id: "S282",
@@ -1237,6 +1245,79 @@ fn conflict_keeps_both(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether the daemon sends the file `name` now.
+fn is_uploading(ctx: &Ctx, home: &Home, name: &str) -> bool {
+    let report = ctx.cli_for(home).json(&["diagnostics", "--json"]);
+    report.is_ok_and(|report| {
+        report["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(name))
+                    && item["stage"] == constants::intent::STAGE_UPLOADING
+            })
+        })
+    })
+}
+
+fn folder_removed_during_a_save(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let removed = ["trip/plan.txt", "trip/days/one.txt", "trip/days/two.txt"];
+    let names = [removed[0], removed[1], removed[2], "stays.txt"];
+    for name in names {
+        write_file(&home.local.join(name), document(name))?;
+    }
+    wait_for_the_cloud(TO_THE_CLOUD, "the files in the cloud", || {
+        Ok(cloud.listing()?.files.len() == names.len())
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    let film = home.local.join("trip/film.bin");
+    let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(29).wrapping_add(3))
+        .collect();
+    write_file(&film, &payload)?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of film.bin to be on its way",
+        || is_uploading(ctx, &home, "film.bin"),
+    )?;
+    let started = Instant::now();
+    cloud.remove("trip")?;
+    ensure!(
+        is_uploading(ctx, &home, "film.bin"),
+        "the removal of the folder came too late: the upload of film.bin was over"
+    );
+
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the files of the folder to leave this device",
+        || removed.iter().all(|name| !home.local.join(name).exists()),
+    )?;
+    measured(ctx, "a cloud removal of a folder", started);
+    let expected = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
+    // It can go up two times: the first one can end in the folder in the trash.
+    wait_for_the_cloud(LARGE_UPLOAD * 2, "the saved file in the cloud", || {
+        ensure!(film.exists(), "the saved file left this device");
+        Ok(cloud
+            .entry("trip/film.bin")?
+            .is_some_and(|entry| entry.content_hash.as_deref() == Some(expected.as_str())))
+    })?;
+    measured(ctx, "a save in it back in the cloud", started);
+    ctx.settle(LARGE_UPLOAD)?;
+    ensure!(
+        fs::read(&film)? == payload,
+        "the saved file has other content than the user gave it"
+    );
+    let listing = cloud.listing()?;
+    ensure!(
+        listing.files.keys().eq(["stays.txt", "trip/film.bin"]),
+        "the cloud holds other files than the two that stay: {:?}",
+        listing.files.keys().collect::<Vec<_>>()
+    );
+    each_is_in_the_trash(&home, &removed.map(document))
+}
+
 fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     let (home, cloud, daemon) = signed_in_device(ctx)?;
     ctx.settle(TO_THE_CLOUD)?;
@@ -1250,22 +1331,10 @@ fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     // The daemon has taken the upload of this file. The intent is held
     // by a worker (the next start says that it took it back), and the
     // cloud has no whole file yet (checked after the kill).
-    let cli = ctx.cli_for(&home);
     ctx.wait_until(
         TO_THE_CLOUD,
         "the upload of footage.bin to be on its way",
-        || {
-            cli.json(&["diagnostics", "--json"]).is_ok_and(|report| {
-                report["items"].as_array().is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item["path"]
-                            .as_str()
-                            .is_some_and(|path| path.ends_with("footage.bin"))
-                            && item["stage"] == constants::intent::STAGE_UPLOADING
-                    })
-                })
-            })
-        },
+        || is_uploading(ctx, &home, "footage.bin"),
     )?;
     measured(ctx, "a large file to its upload on its way", started);
     ctx.kill_daemon(daemon)?;
@@ -2855,6 +2924,8 @@ fn refused_access_token_is_refreshed(ctx: &mut Ctx) -> Result<(), Failure> {
 /// How long S148 watches an idle profile: eight checks of the root on
 /// the short timer, and less than the long one.
 const IDLE_WINDOW: Duration = Duration::from_secs(120);
+/// How many of them the scenario tries, when the account is busy.
+const IDLE_WINDOWS: usize = 3;
 const _: () =
     assert!(IDLE_WINDOW.as_secs() * 2 < constants::engine::CLOUD_ROOT_CHECK_FALLBACK_SECONDS);
 
@@ -2866,35 +2937,70 @@ fn idle_profile_checks_its_root_through_the_feed(ctx: &mut Ctx) -> Result<(), Fa
     std::thread::sleep(Duration::from_secs(
         constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 5,
     ));
-    let log = home.daemon_log();
-    let before = requests_to_drive(&log)?.len();
-    std::thread::sleep(IDLE_WINDOW);
-    let requests = requests_to_drive(&log)?.split_off(before);
-    let polls = requests
-        .iter()
-        .filter(|request| request.as_str() == "GET drive/v3/changes")
-        .count();
-    let files: Vec<&String> = requests
-        .iter()
-        .filter(|request| request.ends_with(" drive/v3/files"))
-        .collect();
-    ctx.note(format!(
-        "measured: an idle profile in {}s: {} requests, {polls} polls of the feed, {} for files: {requests:?}",
-        IDLE_WINDOW.as_secs(),
-        requests.len(),
-        files.len()
-    ));
-    ensure!(
-        files.is_empty(),
-        "an idle profile looked up files in Google Drive: {files:?}"
-    );
+    // Other scenarios work in the same account, and the feed names what they do
+    // too. A window in which it had much to tell shows little of an idle
+    // profile, so another one follows.
     let least = IDLE_WINDOW.as_secs() / constants::engine::REMOTE_POLL_IDLE_SECONDS / 2;
-    ensure!(
-        polls as u64 >= least,
-        "the feed was polled {polls} times in {}s",
+    let log = home.daemon_log();
+    for _ in 0..IDLE_WINDOWS {
+        let before = requests_to_drive(&log)?.len();
+        std::thread::sleep(IDLE_WINDOW);
+        let requests = requests_to_drive(&log)?.split_off(before);
+        let (idle_polls, lookups) = what_an_idle_profile_asks(&requests);
+        let polls = requests.iter().filter(|(_, what)| what == POLL).count();
+        ctx.note(format!(
+            "measured: an idle profile in {}s: {} requests, {polls} polls of the feed, {idle_polls} of them with nothing left to read before, {} for files with nothing left to read",
+            IDLE_WINDOW.as_secs(),
+            requests.len(),
+            lookups.len()
+        ));
+        ensure!(
+            lookups.is_empty(),
+            "an idle profile looked up files in Google Drive: {lookups:?}"
+        );
+        ensure!(
+            polls as u64 >= least,
+            "the feed was polled {polls} times in {}s",
+            IDLE_WINDOW.as_secs()
+        );
+        if idle_polls as u64 >= least {
+            return Ok(());
+        }
+    }
+    Err(Failure::new(format!(
+        "the changes feed of the account was never quiet for half of {}s, in {IDLE_WINDOWS} tries: run this scenario when nothing else works in the account",
         IDLE_WINDOW.as_secs()
-    );
-    Ok(())
+    )))
+}
+
+/// A poll of the changes feed, and a look at a folder by its name.
+const POLL: &str = "GET drive/v3/changes";
+const LOOKUP: &str = "GET drive/v3/files";
+
+/// How many polls of `requests` came at the cadence of an idle profile, and
+/// when it looked up files between two such polls. While a page of the feed is
+/// left to read, the next poll comes at once. The feed says nothing sure about
+/// the cloud root then, so a look at the root is right.
+fn what_an_idle_profile_asks(requests: &[(u64, String)]) -> (usize, Vec<u64>) {
+    let (mut idle_polls, mut lookups) = (0, Vec::new());
+    let (mut last_poll, mut since) = (None, Vec::new());
+    for (at, what) in requests {
+        if what == LOOKUP {
+            since.push(*at);
+        } else if what == POLL {
+            let had_nothing_left = last_poll.is_none_or(|last| {
+                at.saturating_sub(last) >= constants::engine::REMOTE_POLL_IDLE_SECONDS * 1_000
+            });
+            if had_nothing_left {
+                idle_polls += 1;
+                lookups.append(&mut since);
+            }
+            since.clear();
+            last_poll = Some(*at);
+        }
+    }
+    // No poll says yet what the feed held at the end.
+    (idle_polls, lookups)
 }
 
 /// How many times the daemon checked its cloud root because the
@@ -2906,15 +3012,16 @@ fn root_reports(log: &Path) -> Result<usize, Failure> {
         .count())
 }
 
-/// The method and the endpoint of each request that the daemon sent
-/// to Google Drive, in order, from its log.
-fn requests_to_drive(log: &Path) -> Result<Vec<String>, Failure> {
+/// Each request that the daemon sent to Google Drive, in order, from its log:
+/// the time in milliseconds, then the method and the endpoint.
+fn requests_to_drive(log: &Path) -> Result<Vec<(u64, String)>, Failure> {
     Ok(fs::read_to_string(log)?
         .lines()
         .filter(|line| line.contains("Sending a request to Google Drive"))
         .filter_map(|line| {
             let field = |key: &str| line.split(' ').find_map(|word| word.strip_prefix(key));
-            Some(format!("{} {}", field("method=")?, field("endpoint=")?))
+            let at = line.split(' ').next()?.parse().ok()?;
+            Some((at, format!("{} {}", field("method=")?, field("endpoint=")?)))
         })
         .collect())
 }
@@ -4569,6 +4676,35 @@ mod tests {
             "the folder under the new name is another folder"
         );
         assert!(with_the_cloud_in_mind(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn a_lookup_counts_unless_a_page_of_the_feed_was_left_to_read() {
+        let asks = |requests: &[(u64, &str)]| {
+            let requests: Vec<_> = requests
+                .iter()
+                .map(|(at, what)| (*at, what.to_string()))
+                .collect();
+            what_an_idle_profile_asks(&requests)
+        };
+        // Pages of the feed, one after the other, with the root looked up.
+        let busy = [
+            (10_000, POLL),
+            (11_260, LOOKUP),
+            (11_260, POLL),
+            (11_505, LOOKUP),
+            (11_771, POLL),
+            (17_040, POLL),
+        ];
+        assert_eq!(asks(&busy), (2, Vec::new()));
+        // The same looks of a profile that has nothing left to read.
+        let idle = [
+            (10_000, POLL),
+            (12_000, "GET drive/v3/files/{id}"),
+            (13_000, LOOKUP),
+            (15_240, POLL),
+        ];
+        assert_eq!(asks(&idle), (2, vec![13_000]));
     }
 
     #[test]

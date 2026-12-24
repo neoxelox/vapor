@@ -1,0 +1,134 @@
+name: search
+
+# Hours of random work of real tools against a Google Drive in memory, on
+# many seeds: a search for an order in which Vapor loses a file. The release
+# gate runs four minutes of it (perf.yml). This one runs by hand only, never on
+# a schedule, and it is no gate: a red run is a trace to read
+# (docs/development/runbook.md, "A red run of the random work on Google Drive").
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long each machine searches (up to 300)"
+        type: string
+        default: "60"
+      machines:
+        description: "How many machines (up to 10)"
+        type: string
+        default: "4"
+      seed:
+        description: "The first seed. Machine n begins n million later"
+        type: string
+        default: "1000000"
+      orders:
+        description: "In how many orders each seed runs"
+        type: string
+        default: "1"
+      faults:
+        description: "One in this many writes gets no answer (0 = the usual share)"
+        type: string
+        default: "0"
+      strict:
+        description: "Count a file as lost also when it is in the trash of the device"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One search at a time, so that pull requests still get their runners.
+concurrency:
+  group: search
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      machines: ${{ steps.plan.outputs.machines }}
+    steps:
+      - name: Check the numbers
+        id: plan
+        shell: bash
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          MACHINES: ${{ inputs.machines }}
+          SEED: ${{ inputs.seed }}
+          ORDERS: ${{ inputs.orders }}
+          FAULTS: ${{ inputs.faults }}
+        run: |
+          set -euo pipefail
+          for name in MINUTES MACHINES SEED ORDERS FAULTS; do
+            if [[ ! "${!name}" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
+              echo "$name is no number: ${!name}" >&2
+              exit 1
+            fi
+          done
+          if ((MINUTES < 1 || MINUTES > 300 || MACHINES < 1 || MACHINES > 10 || ORDERS < 1)); then
+            echo "minutes are 1 to 300, machines 1 to 10, and orders 1 or more" >&2
+            exit 1
+          fi
+          echo "machines=[$(seq -s, 0 $((MACHINES - 1)))]" >>"$GITHUB_OUTPUT"
+
+  search:
+    name: search (${{ matrix.machine }})
+    needs: plan
+    runs-on: ubuntu-latest
+    # The search and its build.
+    timeout-minutes: 345
+
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        machine: ${{ fromJSON(needs.plan.outputs.machines) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # No cache of the build: it would push out the ones of the pull requests.
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+
+      - name: Search
+        shell: bash
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          SEED: ${{ inputs.seed }}
+          FAULTS: ${{ inputs.faults }}
+          STRICT: ${{ inputs.strict }}
+          MACHINE: ${{ matrix.machine }}
+          VAPOR_DRIVE_MODEL_ORDERS: ${{ inputs.orders }}
+        run: |
+          set -euo pipefail
+          export VAPOR_PERF_DRIVE_MODEL_SECONDS="$((MINUTES * 60))"
+          export VAPOR_DRIVE_MODEL_SEED="$((SEED + MACHINE * 1000000))"
+          export VAPOR_DRIVE_MODEL_THREADS="$(nproc)"
+          if [[ "$FAULTS" != "0" ]]; then
+            export VAPOR_DRIVE_MODEL_FAULTS="$FAULTS"
+          fi
+          if [[ "$STRICT" == "true" ]]; then
+            export VAPOR_DRIVE_MODEL_STRICT=1
+          fi
+          ./scripts/perf.sh --search
+
+      - name: Write the summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f .vapor/search/summary.md ]]; then
+            cat .vapor/search/summary.md >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the red runs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: search-${{ matrix.machine }}
+          path: .vapor/search/
+          if-no-files-found: ignore

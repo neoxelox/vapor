@@ -264,7 +264,7 @@ impl RootReport {
             .twins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let due = Instant::now() + state.wait();
+        let due = crate::time::instant() + state.wait();
         let Some(made) = state.roots.get(&self.key) else {
             return;
         };
@@ -422,7 +422,7 @@ impl GoogleDriveProvider {
         };
         let is_worth_it = match &parsed.joins {
             Some(join) => join.level < parsed.names.len(),
-            None => parsed.age(SystemTime::now()) <= TWIN_GRACE,
+            None => parsed.age(crate::time::wall()) <= TWIN_GRACE,
         };
         if !is_worth_it {
             return Err(record);
@@ -434,7 +434,7 @@ impl GoogleDriveProvider {
         state
             .roots
             .entry(record)
-            .or_insert(RootMade::new(parsed, Some(Instant::now())));
+            .or_insert(RootMade::new(parsed, Some(crate::time::instant())));
         Ok(())
     }
 
@@ -475,7 +475,7 @@ impl GoogleDriveProvider {
         let Some(parent) = file.parents.first() else {
             return;
         };
-        let now = Instant::now();
+        let now = crate::time::instant();
         for made in state.roots.values_mut() {
             if made.record.joins.is_some() {
                 continue;
@@ -503,8 +503,8 @@ impl GoogleDriveProvider {
     /// Works on the records of walks to the cloud root. A changes poll
     /// calls it, on a worker.
     pub(super) fn settle_root_twins(&self, budget: &mut Budget) {
-        let wall = SystemTime::now();
-        let now = Instant::now();
+        let wall = crate::time::wall();
+        let now = crate::time::instant();
         let keys: Vec<String> = self.twin_state().roots.keys().cloned().collect();
         for key in keys {
             let Some((record, due)) = self
@@ -833,7 +833,7 @@ impl GoogleDriveProvider {
         }) else {
             return Ok(RootStep::Off);
         };
-        if !record.is_over(SystemTime::now()) {
+        if !record.is_over(crate::time::wall()) {
             return self.join_step_of(key, &record, &join, false, leave, budget);
         }
         let step = self.join_step_of(key, &record, &join, true, leave, budget);
@@ -1209,7 +1209,7 @@ impl GoogleDriveProvider {
             return Ok(None);
         };
         if record.joins.is_none() {
-            if record.age(SystemTime::now()) > TWIN_GRACE {
+            if record.age(crate::time::wall()) > TWIN_GRACE {
                 self.twin_state().end_root(key);
                 return Ok(None);
             }
