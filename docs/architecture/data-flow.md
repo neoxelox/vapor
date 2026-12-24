@@ -4596,6 +4596,42 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   it. A mirror does not ask the index before it removes a file, so a
   `push-only` profile takes what the copy does not hold out of the
   cloud, as its mode says.
+- **A cloud folder on a disk has the same note**
+  (`root_identity.cloud_names`). A copy of it on another kind of disk
+  would read as a removal of the one file and as an edit of the other,
+  and this device would lose what is the last version by then. Only a
+  worker asks that disk. The write that adopts the folder holds the
+  note, because the first files sync at once. The check of the cloud
+  root compares the note, and so does the provider wherever it looks
+  whether the folder at the path is still the one that it took, which is
+  after each read and before each step that takes something away. A disk
+  that takes names in another way is not the root for the provider: it
+  refuses the call, and the profile checks the root. The check then
+  drops the index first, and the provider takes the folder at the check
+  after that, so no work of the profile meets the new disk with the old
+  rows. A disk that does not say how it takes names is taken as the
+  noted one, and the provider asks again when it looks at the marker.
+  `.VAPOR-ROOT` is the marker when it has the number of `.vapor-root`,
+  or its size and its time: `sshfs` and some shares give one file a
+  number for each spelling. Any other file there says that the disk
+  keeps capitals apart. A disk that does not answer fails the call for
+  now: nothing is removed or written over, and the index stays. A
+  `pull-only` profile removes here what the copy does not hold, as its
+  mode says. On a disk of this device a look asks for the names only
+  when the marker file has another state, as it has on each other disk.
+  On a network share, which opens the marker for each look, one open
+  answers for both where the share joins capitals, because the provider
+  opens the marker by its name in capitals. Where the share keeps them
+  apart, it is one open more, which finds nothing. A call that was
+  refused waits for the check of the root, with no try spent. A folder
+  that a cloud program keeps on this Mac (iCloud Drive, a folder in
+  `~/Library/CloudStorage`) is asked in the same way: a `stat` of the
+  marker, one of its name in capitals, and `statfs` for the type. On
+  macOS 27 both are plain folders on the volume of the home folder, with
+  no mount of their own, so that volume answers, whether the program
+  runs or not. No test of Vapor restarts such a program. An error there
+  is an answer that does not come. Google Drive as the provider has no
+  such disk.
 - **An answer acts only while the profile holds for its question.**
   An answer can wait for its turn: `recreate` for the cloud root needs
   the cloud, and the device may have no network. The root can settle

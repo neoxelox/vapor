@@ -12,7 +12,7 @@ use crate::cli::Cli;
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::scenario::{
-    CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copies, read_string, write_file,
+    CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copies, read_string, write_file,
 };
 use crate::wait;
 use crate::{Failure, ensure};
@@ -103,6 +103,14 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
             expect: Expect::Pass,
             run: two_names_here_and_one_in_the_cloud,
+        },
+        Scenario {
+            id: "S291",
+            name: "sync-folder-copied-to-a-disk-that-joins-capitals",
+            proves: "A.txt and a.txt sync between two disks that keep capitals apart, and the user copies the folder of one side, with its root marker, to a disk that takes the two for one name, at the same path: the copy holds one file with the name of one and the content of the other. The profile starts from an empty index with no question about the folder. Both contents stay on both sides, and nothing goes to the trash of this device; once with the folder of this device and once with the cloud folder. Before, the missing name counted as a removal and the other content as an edit",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: sync_folder_copied_to_a_disk_that_joins_capitals,
         },
         Scenario {
             id: "S268",
@@ -583,6 +591,129 @@ fn two_names_here_and_one_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.keep_alive(Box::new(disk));
+    Ok(())
+}
+
+/// Whether a file under `root` that a listing shows holds `content`. The
+/// trash of a cloud folder is one of the names with a dot.
+fn a_file_holds(root: &Path, content: &str) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        !entry.file_name().to_string_lossy().starts_with('.')
+            && if path.is_dir() {
+                a_file_holds(&path, content)
+            } else {
+                read_string(&path).is_ok_and(|found| found == content)
+            }
+    })
+}
+
+fn sync_folder_copied_to_a_disk_that_joins_capitals(ctx: &mut Ctx) -> Result<(), Failure> {
+    let files = [
+        ("A.txt", "the file with a capital\n"),
+        ("a.txt", "the other file\n"),
+    ];
+    ctx.allow_warning("cannot be synced");
+    ctx.allow_warning("differ only by case");
+    ctx.allow_warning("collides with a differently-cased local file");
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    ctx.set_oracle(OracleMode::Skip(
+        "one side holds two names that are one name on the other side".to_string(),
+    ));
+    for copied in ["local", "cloud"] {
+        let mut home = ctx.new_home(&format!("copied-{copied}"))?;
+        let root = ctx.sandbox.root.clone();
+        let apart = |name: &str| {
+            let name = format!("{copied}-{name}");
+            DiskImage::create(&root, &name, 64, ImageFs::ApfsCaseSensitive)
+        };
+        let (mut here, mut there) = (apart("here")?, apart("there")?);
+        home.local = here.mount_point.join("sync");
+        home.cloud = there.mount_point.join("Vapor");
+        for (name, content) in files {
+            write_file(&home.local.join(name), content)?;
+        }
+        ctx.register_home(home.clone());
+        ctx.configure_scope(&home)?;
+        let daemon = ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+        for (name, content) in files {
+            ctx.wait_until(CONVERGE_TIMEOUT, "both files in the cloud", || {
+                read_string(&home.cloud.join(name)).is_ok_and(|found| found == content)
+            })?;
+        }
+        ctx.settle_home(&home, Duration::from_secs(3), CONVERGE_TIMEOUT)?;
+        ctx.stop_daemon(daemon)?;
+
+        let before = if copied == "local" {
+            &mut here
+        } else {
+            &mut there
+        };
+        let mut joined = DiskImage::create(
+            &ctx.sandbox.root,
+            &format!("{copied}-joined"),
+            64,
+            ImageFs::Apfs,
+        )?;
+        let done = std::process::Command::new("cp")
+            .arg("-Rp")
+            .arg(format!("{}/", before.mount_point.display()))
+            .arg(&joined.mount_point)
+            .output()?;
+        joined.disconnect();
+        before.disconnect();
+        joined.mount_point = before.mount_point.clone();
+        joined.connect()?;
+        let folder = if copied == "local" {
+            &home.local
+        } else {
+            &home.cloud
+        };
+        let names = crate::scenarios::structure::stored_names(folder);
+        let marker = folder.join(constants::provider::ROOT_MARKER_FILE_NAME);
+        ensure!(
+            names.len() == 1 && marker.exists(),
+            "the copy holds the marker and one file: {names:?}, {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+
+        let daemon = ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+        let both_are_on =
+            |side: &Path| files.iter().all(|(_, content)| a_file_holds(side, content));
+        ctx.wait_until(CONVERGE_TIMEOUT, "both contents on both sides", || {
+            both_are_on(&home.local) && both_are_on(&home.cloud)
+        })?;
+        ctx.settle_home(&home, Duration::from_secs(3), CONVERGE_TIMEOUT)?;
+        ensure!(
+            both_are_on(&home.local) && both_are_on(&home.cloud),
+            "a content left with the {copied} folder on another disk"
+        );
+        let cli = ctx.cli_for(&home);
+        let trash = cli.json(&["trash", "list", "--json"])?;
+        ensure!(
+            trash["entries"].as_array().is_some_and(Vec::is_empty),
+            "a file of this device went to the trash: {trash}"
+        );
+        // Questions about the two files are right: one name holds both.
+        let about_the_files = [
+            constants::decision::KIND_CONFLICT,
+            constants::decision::KIND_UNSYNCABLE_NAME,
+        ];
+        let asked = crate::scenarios::modes::open_decisions(&cli)?;
+        ensure!(
+            asked
+                .iter()
+                .all(|open| about_the_files.iter().any(|kind| open["kind"] == *kind)),
+            "Vapor asks about more than the two files: {asked:?}"
+        );
+        ctx.stop_daemon(daemon)?;
+        for disk in [here, there, joined] {
+            ctx.keep_alive(Box::new(disk));
+        }
+    }
     Ok(())
 }
 

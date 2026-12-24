@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use vapor_platform::fs_caps::NativeFilesystemCapabilities;
 use vapor_platform::fs_watch::native_watcher_available;
 use vapor_providers::Provider;
+use vapor_providers::root_marker::DiskNames;
 use vapor_providers::tags::OpIdTagStore;
 use vapor_shared::{RunState, constants};
 
@@ -140,7 +141,15 @@ enum CloudRootOutcome {
         /// The look of a first contact, for a mirror that copies from the
         /// folder.
         source: Option<SourceLook>,
+        /// How the disk of the root takes names, for a cloud folder on a
+        /// disk.
+        names: DiskNames,
     },
+    /// The root carries the recorded identity, on a disk that takes names in
+    /// another way than the one that the profile knows: a copy of the folder.
+    /// The provider did not take it. The profile drops its index first, and
+    /// the next probe takes the root.
+    OnAnotherDisk(DiskNames),
     Missing,
     /// The configuration names another place than the adopted root, and
     /// no folder is there. Nothing was made: the profile first records
@@ -183,14 +192,17 @@ enum CloudRootOutcome {
     /// of it is in the state database yet.
     Answered {
         identity: String,
+        /// How the disk of the folder takes names.
+        names: DiskNames,
     },
 }
 
 impl CloudRootOutcome {
-    fn ready(adopted: Option<String>) -> Self {
+    fn ready(adopted: Option<String>, names: DiskNames) -> Self {
         Self::Ready {
             adopted,
             source: None,
+            names,
         }
     }
 }
@@ -237,14 +249,16 @@ enum Taken {
 /// keeps the root that it works in. The identity is the one that the
 /// take found, never of a second read of the path, which another folder
 /// can answer by then. A root with no identity is known by its place
-/// alone, and is only taken.
+/// alone, and is only taken. A folder whose disk does not take names as
+/// `names` says is not taken either.
 fn take_the_root(
     provider: &dyn Provider,
     cloud_root: &str,
     identity: &str,
+    names: &DiskNames,
 ) -> Result<Taken, vapor_providers::ProviderError> {
     let expected = (!identity.is_empty()).then_some(identity);
-    let found = match provider.take_cloud_root(cloud_root, expected) {
+    let found = match provider.take_cloud_root_on(cloud_root, expected, names) {
         Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
             return Ok(Taken::Gone);
         }
@@ -378,7 +392,7 @@ impl RootHolds {
 
 /// A try of [`probe_cloud_root`] to adopt a cloud folder that failed.
 struct FailedTry {
-    outcome: CloudRootOutcome,
+    outcome: Box<CloudRootOutcome>,
     /// The identity that the try read at the path.
     read: Option<String>,
     /// The create of the try may have made a folder: it returned, or
@@ -479,6 +493,7 @@ fn probe_cloud_root(
         _ if error.passes() => CloudRootOutcome::Away(error.message),
         _ => CloudRootOutcome::Unreachable(error.message),
     };
+    let names_now = || crate::root_identity::names_of_the_cloud_disk(provider.as_ref(), cloud_root);
     // Adopts the folder at the path and has the provider take it. The
     // identity is read before the folder is taken, and checked after,
     // so the provider never works in a folder other than the one that
@@ -498,13 +513,13 @@ fn probe_cloud_root(
             Some(Err(error)) => {
                 return Err(FailedTry {
                     may_have_made: error.kind == vapor_shared::ProviderErrorKind::Transient,
-                    outcome: unreachable(error),
+                    outcome: Box::new(unreachable(error)),
                     read: None,
                 });
             }
         };
         let failed = |outcome, read| FailedTry {
-            outcome,
+            outcome: Box::new(outcome),
             read,
             may_have_made,
         };
@@ -516,8 +531,13 @@ fn probe_cloud_root(
             return Err(failed(changed(), None));
         }
         let read = Some(identity.clone()).filter(|identity| !identity.is_empty());
-        match take_the_root(provider.as_ref(), cloud_root, &identity)
-            .map_err(|error| failed(unreachable(error), read.clone()))?
+        match take_the_root(
+            provider.as_ref(),
+            cloud_root,
+            &identity,
+            &DiskNames::default(),
+        )
+        .map_err(|error| failed(unreachable(error), read.clone()))?
         {
             Taken::Yes => {
                 logging::info(
@@ -553,7 +573,7 @@ fn probe_cloud_root(
             read,
             may_have_made,
         } = failed;
-        let (message, away) = match outcome {
+        let (message, away) = match *outcome {
             CloudRootOutcome::Unreachable(message) => (message, false),
             CloudRootOutcome::Away(message) => (message, true),
             outcome => return outcome,
@@ -574,7 +594,7 @@ fn probe_cloud_root(
         }
     };
     let first_contact = |found: Option<&String>, saw_none: bool| match adopt(true, found) {
-        Ok(identity) => CloudRootOutcome::ready(Some(identity)),
+        Ok(identity) => CloudRootOutcome::ready(Some(identity), names_now()),
         Err(failed) => failed_try(failed, found, saw_none),
     };
     let Some(mut adopted) = adopted else {
@@ -609,6 +629,7 @@ fn probe_cloud_root(
                         Ok((source, true)) => CloudRootOutcome::Ready {
                             adopted: Some(identity),
                             source,
+                            names: names_now(),
                         },
                         Ok((_, false)) => changed(),
                         Err(error) => unreachable(error),
@@ -655,19 +676,33 @@ fn probe_cloud_root(
         match provider.adopt_root(cloud_root, device_id) {
             Ok(Some(identity)) if !identity.is_empty() => {
                 return match adopt(false, Some(&identity)) {
-                    Ok(identity) => CloudRootOutcome::ready(Some(identity)),
-                    Err(failed) => failed.outcome,
+                    Ok(identity) => CloudRootOutcome::ready(Some(identity), names_now()),
+                    Err(failed) => *failed.outcome,
                 };
             }
             Ok(_) => {}
             Err(error) => return unreachable(error),
         }
     }
+    // The index describes the files of the disk before. No work of the
+    // profile may meet the folder on this one until the index went, so the
+    // provider takes it only at the probe after that.
+    let names = match status {
+        RootStatus::Ready | RootStatus::Taken => names_now(),
+        _ => DiskNames::default(),
+    };
+    if adopted.names.differs_from(&names) {
+        return CloudRootOutcome::OnAnotherDisk(names);
+    }
+    // What the disk did not say now, the take asks again.
+    let names = names.or(adopted.names);
     match status {
-        RootStatus::Ready | RootStatus::Taken if holds_the_root => CloudRootOutcome::ready(None),
+        RootStatus::Ready | RootStatus::Taken if holds_the_root => {
+            CloudRootOutcome::ready(None, names)
+        }
         RootStatus::Ready | RootStatus::Taken => {
-            match take_the_root(provider.as_ref(), cloud_root, &adopted.identity) {
-                Ok(Taken::Yes) => CloudRootOutcome::ready(None),
+            match take_the_root(provider.as_ref(), cloud_root, &adopted.identity, &names) {
+                Ok(Taken::Yes) => CloudRootOutcome::ready(None, names),
                 // The root went away between the read and the take.
                 Ok(Taken::Gone) => CloudRootOutcome::Missing,
                 // Another folder took its place in that moment.
@@ -677,7 +712,10 @@ fn probe_cloud_root(
         }
         RootStatus::Missing if answer == Some(CloudAnswer::Recreate) && makes_a_new_folder => {
             match adopt(true, None) {
-                Ok(identity) => CloudRootOutcome::Answered { identity },
+                Ok(identity) => CloudRootOutcome::Answered {
+                    identity,
+                    names: names_now(),
+                },
                 Err(failed) => failed_try(failed, None, true),
             }
         }
@@ -707,7 +745,10 @@ fn probe_cloud_root(
                 && makes_a_new_folder =>
         {
             match adopt(false, found.as_ref()) {
-                Ok(identity) => CloudRootOutcome::Answered { identity },
+                Ok(identity) => CloudRootOutcome::Answered {
+                    identity,
+                    names: names_now(),
+                },
                 Err(failed) => failed_try(failed, found.as_ref(), false),
             }
         }
@@ -718,8 +759,11 @@ fn probe_cloud_root(
                 }) =>
         {
             match adopt(false, found.as_ref()) {
-                Ok(identity) => CloudRootOutcome::Answered { identity },
-                Err(failed) => failed.outcome,
+                Ok(identity) => CloudRootOutcome::Answered {
+                    identity,
+                    names: names_now(),
+                },
+                Err(failed) => *failed.outcome,
             }
         }
         RootStatus::Replaced {
@@ -729,8 +773,8 @@ fn probe_cloud_root(
                 Ok(vapor_providers::RootMerge::UnderWay) => CloudRootOutcome::Merging,
                 Ok(vapor_providers::RootMerge::Done) if merge_may_act => {
                     match adopt(false, Some(&found)) {
-                        Ok(identity) => CloudRootOutcome::ready(Some(identity)),
-                        Err(failed) => failed.outcome,
+                        Ok(identity) => CloudRootOutcome::ready(Some(identity), names_now()),
+                        Err(failed) => *failed.outcome,
                     }
                 }
                 Ok(vapor_providers::RootMerge::Done) => CloudRootOutcome::Merging,
@@ -1370,11 +1414,12 @@ pub struct DaemonRuntime {
     /// early; after that it rides on the probes of the hold, at their
     /// pace.
     cloud_answer_requested: Option<i64>,
-    /// A probe carried out this answer (the decision and the identity
-    /// that it adopted), and the write that records it has not landed
-    /// yet. No probe runs until it lands: a check would read the folder
-    /// of the answer as one that the profile never adopted.
-    cloud_answer_taken: Option<(i64, String)>,
+    /// A probe carried out this answer (the decision, the identity that it
+    /// adopted, and how the disk of the folder takes names), and the write
+    /// that records it has not landed yet. No probe runs until it lands: a
+    /// check would read the folder of the answer as one that the profile
+    /// never adopted.
+    cloud_answer_taken: Option<(i64, String, DiskNames)>,
     /// The provider works in the adopted cloud root: a probe had it
     /// take that folder, and no probe since found anything else. A
     /// check then only reads the identity at the path, and calls
@@ -3995,6 +4040,15 @@ impl DaemonRuntime {
                     )?;
                     probe(&state_db)?
                 }
+                CloudRootOutcome::OnAnotherDisk(names) => {
+                    crate::root_identity::settle_cloud_names(
+                        &mut state_db,
+                        sync_scope.cloud_root.as_str(),
+                        names,
+                        now,
+                    )?;
+                    probe(&state_db)?
+                }
                 outcome => outcome,
             }
         } else {
@@ -4007,7 +4061,9 @@ impl DaemonRuntime {
         let mut startup_sign_in_hold: Option<String> = None;
         let cloud_root_ready = match cloud_outcome {
             CloudRootOutcome::Ready {
-                adopted, source, ..
+                adopted,
+                source,
+                names,
             } => {
                 match adopted {
                     Some(identity) => {
@@ -4026,20 +4082,21 @@ impl DaemonRuntime {
                                 &sync_scope.cloud_root,
                             )
                         });
-                        cloud_root_is_another_folder =
-                            crate::root_identity::adopt_cloud_of_a_mirror(
-                                &mut state_db,
-                                provider_name,
-                                sync_scope.cloud_root.as_str(),
-                                &identity,
-                                mirror.as_deref().zip(source.as_ref()),
-                                now,
-                            )?;
+                        cloud_root_is_another_folder = crate::root_identity::adopt_cloud_on(
+                            &mut state_db,
+                            provider_name,
+                            sync_scope.cloud_root.as_str(),
+                            &identity,
+                            &names,
+                            mirror.as_deref().zip(source.as_ref()),
+                            now,
+                        )?;
                     }
                     None => crate::root_identity::note_cloud_place(
                         &mut state_db,
                         provider_name,
                         sync_scope.cloud_root.as_str(),
+                        names,
                         now,
                     )?,
                 }
@@ -4077,6 +4134,7 @@ impl DaemonRuntime {
                 false
             }
             CloudRootOutcome::NewPlaceIsFree
+            | CloudRootOutcome::OnAnotherDisk(_)
             | CloudRootOutcome::Unreachable(_)
             | CloudRootOutcome::Away(_)
             | CloudRootOutcome::StoreUnavailable(_) => false,
@@ -5343,7 +5401,7 @@ impl DaemonRuntime {
     ) -> Result<(), DaemonRuntimeError> {
         // An answer that is no longer waiting (the user changed the
         // profile, a question closed it) has no write to wait for.
-        if let Some((decision_id, _)) = &self.cloud_answer_taken
+        if let Some((decision_id, ..)) = &self.cloud_answer_taken
             && !self.answer_waits(*decision_id)?
         {
             self.cloud_answer_taken = None;
@@ -5428,26 +5486,31 @@ impl DaemonRuntime {
             self.cloud_away_at_the_last_plain_probe = false;
         }
         match outcome {
-            CloudRootOutcome::Answered { identity } => match answer {
+            CloudRootOutcome::Answered { identity, names } => match answer {
                 // Applied with the rest of the answer, in its one write,
                 // later in this tick.
-                Some(decision_id) => self.cloud_answer_taken = Some((decision_id, identity)),
+                Some(decision_id) => {
+                    self.cloud_answer_taken = Some((decision_id, identity, names));
+                }
                 None => logging::warning(
                     "A cloud root probe carried out an answer that it did not carry",
                     &[("identity", identity)],
                 ),
             },
             CloudRootOutcome::Ready {
-                adopted, source, ..
+                adopted,
+                source,
+                names,
             } => {
                 let mirror = self.mirror_that_copies_from(crate::root_identity::RootSide::Cloud);
                 let cloud_root = self.sync_scope.cloud_root.as_str();
                 let recorded = match adopted {
-                    Some(identity) => crate::root_identity::adopt_cloud_of_a_mirror(
+                    Some(identity) => crate::root_identity::adopt_cloud_on(
                         &mut self.state_db,
                         provider_name,
                         cloud_root,
                         &identity,
+                        &names,
                         mirror.as_deref().zip(source.as_ref()),
                         now,
                     ),
@@ -5455,6 +5518,7 @@ impl DaemonRuntime {
                         &mut self.state_db,
                         provider_name,
                         cloud_root,
+                        names,
                         now,
                     )
                     .map(|()| false),
@@ -5552,6 +5616,18 @@ impl DaemonRuntime {
             CloudRootOutcome::Missing => {
                 crate::root_identity::forget_cloud_creation(&mut self.state_db)?;
                 self.hold_for_missing_root(crate::root_identity::RootSide::Cloud, now)?;
+            }
+            CloudRootOutcome::OnAnotherDisk(names) => {
+                // The next probe, on a later tick, takes the root. Until
+                // then the provider refuses each call.
+                crate::root_identity::settle_cloud_names(
+                    &mut self.state_db,
+                    self.sync_scope.cloud_root.as_str(),
+                    names,
+                    now,
+                )?;
+                self.first_cloud_probe_pending = first_probe;
+                self.last_cloud_root_attempt_inst = None;
             }
             CloudRootOutcome::NewPlaceIsFree => {
                 // The worker makes the folder at the next probe, which
@@ -5675,7 +5751,7 @@ impl DaemonRuntime {
                 adopted: Some(identity),
                 ..
             } => Some(Some(identity.clone())),
-            CloudRootOutcome::Answered { identity } => {
+            CloudRootOutcome::Answered { identity, .. } => {
                 match answer.map(|decision_id| self.state_db.decision(decision_id)) {
                     Some(Ok(decision)) => decision
                         .is_some_and(|decision| {
@@ -7208,10 +7284,28 @@ impl DaemonRuntime {
                 } => {
                     self.mark_cloud_root_unavailable("the cloud root got an identity", now);
                 }
-                CloudRootOutcome::Ready { adopted: None, .. } => {
+                CloudRootOutcome::Ready {
+                    adopted: None,
+                    names,
+                    ..
+                } => {
+                    // A word that the disk did not say before.
+                    crate::root_identity::settle_cloud_names(
+                        &mut self.state_db,
+                        self.sync_scope.cloud_root.as_str(),
+                        names,
+                        now,
+                    )?;
                     if self.release_sign_in_hold(now) {
                         self.restore_run_state_after_root_recovery("signed in again");
                     }
+                }
+                // The retry drops the index with the profile held.
+                CloudRootOutcome::OnAnotherDisk(_) => {
+                    self.mark_cloud_root_unavailable(
+                        "the cloud folder is on a disk that takes names in another way",
+                        now,
+                    );
                 }
                 CloudRootOutcome::SignInRequired(message) => {
                     self.mark_sign_in_required(&message, now);
@@ -11066,7 +11160,7 @@ impl DaemonRuntime {
             RootSide::Cloud => self
                 .cloud_answer_taken
                 .as_ref()
-                .is_some_and(|(id, _)| *id == decision.id),
+                .is_some_and(|(id, ..)| *id == decision.id),
             RootSide::Local => self
                 .local_answer_taken
                 .as_ref()
@@ -11127,7 +11221,7 @@ impl DaemonRuntime {
                 PathBuf,
                 Result<crate::root_identity::MarkerSeen, crate::root_identity::NoMarker>,
             ),
-            Cloud(String),
+            Cloud(String, DiskNames),
         }
         let adopted = match side {
             RootSide::Local => {
@@ -11289,7 +11383,9 @@ impl DaemonRuntime {
                 }
             }
             RootSide::Cloud => match &self.cloud_answer_taken {
-                Some((id, identity)) if *id == decision.id => Adopted::Cloud(identity.clone()),
+                Some((id, identity, names)) if *id == decision.id => {
+                    Adopted::Cloud(identity.clone(), names.clone())
+                }
                 _ => {
                     // The next probe carries the answer out. For
                     // `recreate`, the record that the profile makes the
@@ -11354,12 +11450,14 @@ impl DaemonRuntime {
                     Adopted::Local(root, adopted) => {
                         crate::root_identity::reattach_local(state_db, root, adopted, now)?
                     }
-                    Adopted::Cloud(identity) => {
-                        crate::root_identity::adopt_cloud(
+                    Adopted::Cloud(identity, names) => {
+                        crate::root_identity::adopt_cloud_on(
                             state_db,
                             provider_name,
                             cloud_root.as_str(),
                             identity,
+                            names,
+                            None,
                             now,
                         )?;
                         false
@@ -16627,7 +16725,7 @@ mod tests {
         assert!(warned(CloudRootOutcome::StoreUnavailable(
             LOCKED.to_string()
         )));
-        assert!(!warned(CloudRootOutcome::ready(None)));
+        assert!(!warned(CloudRootOutcome::ready(None, DiskNames::default())));
     }
 
     /// A ready root whose check meets a lasting cause writes one WARNING
@@ -16655,7 +16753,7 @@ mod tests {
         assert!(!warned(CloudRootOutcome::Away(
             "Drive API unreachable: Proxy Failed to connect".to_string()
         )));
-        assert!(!warned(CloudRootOutcome::ready(None)));
+        assert!(!warned(CloudRootOutcome::ready(None, DiskNames::default())));
         assert!(warned(lasting(DENIED)), "a cause that comes back");
         assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
     }
@@ -18266,6 +18364,9 @@ mod tests {
         /// How often the provider was asked to merge the folder at the
         /// path with the adopted one. It always says that it does.
         merges_asked: std::sync::atomic::AtomicUsize,
+        /// How the disk takes names, each time that the provider was told to
+        /// work in the folder.
+        takes: Mutex<Vec<DiskNames>>,
     }
 
     impl ScriptedRoot {
@@ -18283,6 +18384,7 @@ mod tests {
                 answers: usize::MAX,
                 listings: std::sync::atomic::AtomicUsize::new(0),
                 merges_asked: std::sync::atomic::AtomicUsize::new(0),
+                takes: Mutex::default(),
             }
         }
 
@@ -18354,6 +18456,15 @@ mod tests {
                 self.taken
                     .map_or_else(|| self.at_the_path(), str::to_string),
             ))
+        }
+        fn take_cloud_root_on(
+            &self,
+            cloud_root: &str,
+            identity: Option<&str>,
+            names: &DiskNames,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            self.takes.lock().expect("takes").push(names.clone());
+            self.take_cloud_root(cloud_root, identity)
         }
         fn root_identity(
             &self,
@@ -18547,6 +18658,60 @@ mod tests {
         assert!(fixture.cloud_root.join("kept.txt").is_file());
     }
 
+    /// The folder has the identity of the root, on a disk that takes names in
+    /// another way than the profile knows. The provider does not take it: no
+    /// work may meet that disk before the index of the other one went. A disk
+    /// that the profile has no note of is no other disk. One that does not say
+    /// how it takes names is taken as the noted one, so the provider refuses it
+    /// when it answers later that it is not.
+    #[test]
+    fn a_cloud_root_on_another_kind_of_disk_is_not_taken() {
+        use crate::root_identity::{AdoptedCloudRoot, CLOUD_DISK_NAMES, DiskHooks};
+        let _hooks = DiskHooks;
+        let names = |joins_capitals| DiskNames {
+            joins_capitals: Some(joins_capitals),
+            file_system: Some("apfs".to_string()),
+        };
+        let silent = DiskNames::default();
+        let temp = TempDir::new().expect("temp dir");
+        for (noted, says, taken_as) in [
+            (names(false), names(true), None),
+            (names(true), names(true), Some(names(true))),
+            (silent.clone(), names(true), Some(names(true))),
+            (names(false), silent.clone(), Some(names(false))),
+        ] {
+            let case = format!("noted {noted:?}, the disk says {says:?}");
+            CLOUD_DISK_NAMES.set(Some(says.clone()));
+            let provider = Arc::new(ScriptedRoot::new(&["adopted"], None));
+            let outcome = probe_cloud_root(
+                provider.clone(),
+                &temp.path().to_string_lossy(),
+                Some(AdoptedCloudRoot {
+                    identity: "adopted".to_string(),
+                    elsewhere: false,
+                    adopted_at: None,
+                    creation: crate::root_identity::CloudCreation::None,
+                    names: noted,
+                }),
+                &CloudFolder::IsMade,
+                ProbeLeave::default(),
+                None,
+                "testdev",
+            );
+            match outcome {
+                CloudRootOutcome::OnAnotherDisk(found) => {
+                    assert!(taken_as.is_none() && found == says, "{case}");
+                }
+                CloudRootOutcome::Ready { names: found, .. } => {
+                    assert_eq!(Some(found), taken_as, "{case}");
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+            let takes = provider.takes.lock().expect("takes").clone();
+            assert_eq!(takes, Vec::from_iter(taken_as), "{case}");
+        }
+    }
+
     #[test]
     fn a_take_that_lands_in_another_folder_is_another_folder() {
         use crate::root_identity::AdoptedCloudRoot;
@@ -18563,6 +18728,7 @@ mod tests {
                 elsewhere: false,
                 adopted_at: None,
                 creation: crate::root_identity::CloudCreation::None,
+                names: Default::default(),
             }),
             &CloudFolder::IsMade,
             ProbeLeave::default(),
@@ -18791,15 +18957,17 @@ mod tests {
             let CloudRootOutcome::Ready {
                 adopted: Some(identity),
                 source: Some(source),
+                ..
             } = outcome
             else {
                 panic!("{what}: {outcome:?}");
             };
-            crate::root_identity::adopt_cloud_of_a_mirror(
+            crate::root_identity::adopt_cloud_on(
                 &mut state_db,
                 provider_name,
                 &cloud_root,
                 &identity,
+                &DiskNames::default(),
                 Some((&mirror, &source)),
                 now,
             )
@@ -18873,6 +19041,7 @@ mod tests {
                     elsewhere,
                     adopted_at: None,
                     creation: CloudCreation::None,
+                    names: Default::default(),
                 }),
                 &CloudFolder::IsMade,
                 ProbeLeave::default(),
@@ -18916,6 +19085,7 @@ mod tests {
                     elsewhere,
                     adopted_at: None,
                     creation: CloudCreation::Made("made".to_string()),
+                    names: Default::default(),
                 }),
                 &CloudFolder::IsMade,
                 ProbeLeave::default(),
@@ -18964,6 +19134,7 @@ mod tests {
                     elsewhere,
                     adopted_at: None,
                     creation: CloudCreation::Recent,
+                    names: Default::default(),
                 }),
                 &CloudFolder::IsMade,
                 ProbeLeave::default(),
@@ -19026,6 +19197,7 @@ mod tests {
                     elsewhere,
                     adopted_at: None,
                     creation,
+                    names: Default::default(),
                 }),
                 &CloudFolder::IsMade,
                 ProbeLeave::default(),
