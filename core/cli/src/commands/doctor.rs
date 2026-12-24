@@ -387,6 +387,7 @@ fn check_profile(
             ));
         }
     } else if constants::provider::SIGN_IN_REQUIRED.contains(&profile.provider_kind.as_str()) {
+        let provider = constants::provider::display_name(&profile.provider_kind);
         // Names only: a check must not read a secret, which could
         // open a keychain dialog.
         let token_name =
@@ -401,8 +402,7 @@ fn check_profile(
                     name,
                     status: DoctorCheckStatus::Warning,
                     detail: format!(
-                        "cannot tell whether {} is signed in: {error}",
-                        profile.provider_kind
+                        "cannot tell whether the profile is signed in to {provider}: {error}"
                     ),
                 };
             }
@@ -413,12 +413,12 @@ fn check_profile(
                 name,
                 status: DoctorCheckStatus::Warning,
                 detail: format!(
-                    "not signed in to {}; run `vapor auth login --profile {}`",
-                    profile.provider_kind, profile.id
+                    "not signed in to {provider}; run `vapor auth login --profile {}`",
+                    profile.id
                 ),
             };
         }
-        notes.push(format!("signed in to {}", profile.provider_kind));
+        notes.push(format!("signed in to {provider}"));
     }
     DoctorCheck {
         name,
@@ -944,7 +944,7 @@ mod tests {
         assert!(
             drive
                 .detail
-                .starts_with("cannot tell whether gdrive is signed in: "),
+                .starts_with("cannot tell whether the profile is signed in to Google Drive: "),
             "{}",
             drive.detail
         );

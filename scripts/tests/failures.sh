@@ -43,11 +43,6 @@ case_green() {
 run_cases sample "$2" case_silent_command case_silent_substitution case_assertion case_silent_pipeline case_early_end case_green
 SAMPLE
 
-if bash "$fixture/sample.sh" "$ROOT_DIR/scripts/tests/cases.sh" "$fixture" >"$fixture/said" 2>&1; then
-  fail "a run with cases that fail passed"
-fi
-said="$(cat "$fixture/said")"
-
 expect() {
   [[ "$said" == *"$1"* ]] || fail "want [$1] in: $said"
 }
@@ -56,25 +51,44 @@ expect() {
 line=4
 ((BASH_VERSINFO[0] > 3)) || line=3
 
-expect "[sample] case_silent_command failed with status 7:
+# Runs the sample in the folder $1 and checks what it says about each case.
+check() {
+  local said
+  if bash "$1/sample.sh" "$ROOT_DIR/scripts/tests/cases.sh" "$1" >"$1/said" 2>&1; then
+    fail "a run with cases that fail passed"
+  fi
+  said="$(cat "$1/said")"
+
+  expect "[sample] case_silent_command failed with status 7:
 status 7 from: sh -c 'exit 7'
   at sample.sh:$line, in silent
   at sample.sh:7, in case_silent_command
 "
-expect "[sample] case_silent_substitution failed with status 7:
+  expect "[sample] case_silent_substitution failed with status 7:
 status 7 from: sh -c 'exit 7'
   at sample.sh:$line, in silent
   at sample.sh:11, in case_silent_substitution
 status 7 from: got="
-expect "[sample] case_assertion failed with status 1:
+  expect "[sample] case_assertion failed with status 1:
 FAIL: the two differ
   at sample.sh:15, in case_assertion
 "
-expect "[sample] case_silent_pipeline failed with status 1:
+  expect "[sample] case_silent_pipeline failed with status 1:
 status 1 from: grep x (statuses of the pipeline: 7 1)
   at sample.sh:"
-expect "[sample] case_early_end failed with status 0:
+  expect "[sample] case_early_end failed with status 0:
 the case ended before its last step"
-[[ "$said" != *green* && "$said" != *"not reached"* ]] || fail "more than the cases that fail: $said"
+  [[ "$said" != *green* && "$said" != *"not reached"* ]] || fail "more than the cases that fail: $said"
+}
+
+check "$fixture"
+
+# A `wait` that knows none of the pids, as on Windows when a later case got
+# the pid of an earlier one: the green case passes, and each other one has
+# its own status.
+mkdir "$fixture/lost"
+sed 's/^run_cases /wait() { builtin wait "$@" || true; return 127; }; &/' "$fixture/sample.sh" >"$fixture/lost/sample.sh"
+grep -q '^wait()' "$fixture/lost/sample.sh" || fail "the sample keeps its wait"
+check "$fixture/lost"
 
 echo "[failures-test] OK"

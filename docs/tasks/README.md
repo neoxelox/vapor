@@ -153,8 +153,9 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
 - `core.md` C7-7: the Linux trust chain doc; then the
   `release-linux` environment's secrets (the environment itself exists,
   protected like `release-macos`).
-- `cli.md` L2-6: `vapor service install` round-trip automated on
-  Linux CI (a `systemctl --user` session on the runner).
+- `cli.md` L2-6: the e2e scenario of the `vapor service` round-trip on
+  Linux CI. The runner has a `systemctl --user` session, and the
+  contract of the service runs in it.
 - `core.md` PL-3: the interface speed on Linux, the starting figure of
   the bandwidth ceiling.
 - `core.md` PL-10: a check of the Secret Service store against a real

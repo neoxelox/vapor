@@ -295,6 +295,7 @@ public enum AccessibilityID {
     public static func ignoredCause(_ shownPath: String) -> String {
       "diagnostics.ignored-cause.\(shownPath)"
     }
+    public static let unreadRulesMore = "diagnostics.unread-rules-more"
     /// An ignore file that cannot be read, or a folder that cannot be
     /// listed, by its path under the local folder. One folder can hold two
     /// such files.

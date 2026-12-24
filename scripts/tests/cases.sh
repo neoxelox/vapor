@@ -61,8 +61,12 @@ print_calls() {
 # The log is the one place that says why a case failed, so a case keeps
 # the error output of the script that it tests.
 #
-# A case passes only when it got past its last step: a shell that ends
-# early with status 0 leaves no `.done` file, and the case fails.
+# A case passes when it got past its last step, and leaves a `.done` file
+# then: a shell that ends early with status 0 leaves none, and the case
+# fails. The status of `wait` decides nothing. Windows can give the pid of
+# a case that ended to a later one, and `wait` then has one status for the
+# two and says 127 for the other. So a case writes its own status too, for
+# the text, and `wait` gives the one of a case that was killed.
 #
 # usage: run_cases <tag> <log directory> <case>...
 #
@@ -76,6 +80,7 @@ run_cases() {
 
   for name in "${cases[@]}"; do
     (
+      trap 'echo "$?" >"$log_dir/$name.status"' EXIT
       explain_failures
       "$name"
       : >"$log_dir/$name.done"
@@ -86,13 +91,14 @@ run_cases() {
   for index in "${!cases[@]}"; do
     status=0
     wait "${pids[$index]}" || status=$?
-    if [[ "$status" != 0 || ! -e "$log_dir/${cases[$index]}.done" ]]; then
-      failed=true
-      printf '[%s] %s failed with status %s:\n' "$tag" "${cases[$index]}" "$status" >&2
-      [[ "$status" != 0 ]] || echo "the case ended before its last step" >&2
-      cat "$log_dir/${cases[$index]}.log" >&2 ||
-        printf 'the log is not printed: cat ended with status %s\n' "$?" >&2
-    fi
+    name="${cases[$index]}"
+    [[ ! -e "$log_dir/$name.done" ]] || continue
+    failed=true
+    [[ ! -s "$log_dir/$name.status" ]] || status="$(<"$log_dir/$name.status")"
+    printf '[%s] %s failed with status %s:\n' "$tag" "$name" "$status" >&2
+    [[ "$status" != 0 ]] || echo "the case ended before its last step" >&2
+    cat "$log_dir/$name.log" >&2 ||
+      printf 'the log is not printed: cat ended with status %s\n' "$?" >&2
   done
 
   [[ "$failed" == false ]] || exit 1

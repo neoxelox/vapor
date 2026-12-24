@@ -467,6 +467,22 @@ func aFolderWithUnreadRulesIsNamedAndNoTextSaysThatAllIsWell() async throws {
   #expect(app.viewModel.profileHold == .unknown)
 }
 
+/// The folder that waits is one of the last things in the list.
+@MainActor
+@Test
+func aListThatIsCutBeforeTheFolderThatWaitsGivesNoCount() async throws {
+  let app = try await DiagnosticsApp(
+    status(homeBlocked: 1_001, unreadRules: 1), onScreen: false)
+  app.controller.cannotSync["home"] = CannotSyncList(
+    files: [cannotSync(4)], blocked: 1_001, isTruncated: true)
+  app.show()
+  await app.settle()
+  #expect(
+    app.viewModel.cannotSyncContent
+      == .files(
+        held: [], waiting: [cannotSync(4)], stopped: [], count: nil, isCut: true, unread: []))
+}
+
 @MainActor
 @Test
 func aFolderThatCannotBeListedAndTheTopFolderAreNamedByTheirOwnPaths() async throws {

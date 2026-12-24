@@ -321,6 +321,7 @@
   "diagnostics_ignored_unread_file": "Vapor cannot read the ignore file of this folder, so nothing in the folder syncs. Let Vapor read the file, or remove it. Without the file, what it hides syncs too.",
   "diagnostics_ignored_unlisted_folder": "Vapor cannot look into this folder, so nothing in it syncs. Let Vapor read the folder.",
   "diagnostics_ignored_unread_cause_format": "%@: %@",
+  "diagnostics_ignored_unread_more_format": "The pane shows the first %lld ignore files and folders that Vapor cannot read. vapor ignored lists all of them.",
   "diagnostics_ignored_rule_format": "Rule: %@",
   "diagnostics_ignored_other_disk": "On another disk",
   "diagnostics_ignored_cut_format": "The list stops at %lld paths.",

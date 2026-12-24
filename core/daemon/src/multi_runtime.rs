@@ -3393,7 +3393,8 @@ fn compose_slot_next_to(
         Err(error) => {
             let reason = format!(
                 "invalid provider '{}': {}",
-                profile.provider_kind, error.message
+                vapor_shared::constants::provider::display_name(&profile.provider_kind),
+                error.message
             );
             logging::error(
                 "Profile has an invalid provider; suspending it until the config is fixed",

@@ -41,6 +41,19 @@ pub enum IpcCliError {
     Client(ClientError),
 }
 
+impl IpcCliError {
+    /// Whether no daemon runs: nothing listens on the socket, or this
+    /// system has no transport to one. A command that lists what it can
+    /// with no daemon says so in its answer and warns of nothing.
+    pub fn is_no_daemon(&self) -> bool {
+        matches!(
+            self,
+            Self::DaemonNotRunning
+                | Self::Client(ClientError::Transport(TransportError::Unsupported(_)))
+        )
+    }
+}
+
 impl Display for IpcCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -222,7 +235,7 @@ pub fn render_status(status: &StatusResponse) -> String {
         } else {
             status.throttle.reason.clone()
         },
-        status.provider,
+        constants::provider::display_name(&status.provider),
         status.daemon,
         status.schema_version,
         status.queued,
@@ -349,7 +362,7 @@ pub fn render_status(status: &StatusResponse) -> String {
             "\nProfile {}: {} ({}, {}) queue {} failed {}{}",
             profile.id,
             profile.run.state,
-            profile.provider,
+            constants::provider::display_name(&profile.provider),
             profile.sync_mode,
             profile.queued,
             profile.failed,
@@ -560,6 +573,14 @@ mod tests {
     }
 
     #[test]
+    fn a_system_with_no_transport_runs_no_daemon_and_a_daemon_that_hangs_runs() {
+        let unsupported = ClientError::Transport(TransportError::Unsupported("not here"));
+        assert!(IpcCliError::from(unsupported).is_no_daemon());
+        assert!(IpcCliError::DaemonNotRunning.is_no_daemon());
+        assert!(!IpcCliError::DaemonUnresponsive.is_no_daemon());
+    }
+
+    #[test]
     fn daemon_not_running_classification_picks_up_connection_refused() {
         let error = ClientError::Transport(TransportError::Io(io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -661,7 +682,7 @@ mod tests {
             rendered.contains("Run state: error (Vapor needs to sign in to Google Drive again)")
         );
         assert!(rendered.contains("Throttle: idle (idle, plugged in, and cool)"));
-        assert!(rendered.contains("Provider: filesystem"));
+        assert!(rendered.contains("Provider: Filesystem"));
         assert!(rendered.contains("Daemon: vapord/0.2.0-alpha.3"));
         assert!(rendered.contains("IPC schema: 5"));
         assert!(rendered.contains("Queue: 3 queued, 1 failed"));
@@ -670,7 +691,7 @@ mod tests {
         assert!(rendered.contains(
             "Scan: waiting for an idle moment: user activity is active (vapor reconcile scans anyway)"
         ));
-        assert!(rendered.contains("Profile mirror: running (filesystem, pull-only)"));
+        assert!(rendered.contains("Profile mirror: running (Filesystem, pull-only)"));
         assert!(rendered.contains(
             "Sign-in required: profile work is on hold (vapor auth login --profile work)"
         ));
@@ -712,13 +733,13 @@ mod tests {
         );
         assert!(
             rendered.contains(&format!(
-                "Profile home: starting (gdrive, two-way) queue 0 failed 0; {starting}"
+                "Profile home: starting (Google Drive, two-way) queue 0 failed 0; {starting}"
             )),
             "{rendered}"
         );
         assert!(
             rendered.contains(&format!(
-                "Profile work: running (gdrive, two-way) queue 0 failed 0; {running}"
+                "Profile work: running (Google Drive, two-way) queue 0 failed 0; {running}"
             )),
             "{rendered}"
         );

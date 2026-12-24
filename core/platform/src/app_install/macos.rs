@@ -286,6 +286,9 @@ impl Helper {
 
     fn of_program(program: &mut Program) -> Result<Self, AppInstallError> {
         let (ours, theirs) = UnixStream::pair().map_err(failed)?;
+        // Before the start: a helper can end at once, and macOS refuses
+        // the option on a socket whose other end is gone.
+        no_signal_from(&ours).map_err(failed)?;
         let child = program
             .stdin(Stdio::from(std::os::fd::OwnedFd::from(
                 theirs.try_clone().map_err(failed)?,
@@ -299,11 +302,23 @@ impl Helper {
         Self::started(ours, Some(child))
     }
 
-    /// Waits until the helper says that it has the rights.
-    pub(super) fn started(
-        stream: UnixStream,
-        child: Option<Child>,
-    ) -> Result<Self, AppInstallError> {
+    /// A helper that runs already, on the other end of `stream`. One
+    /// that is gone can have said that it is ready, so what it said does
+    /// not count, and it never gets the word.
+    pub(super) fn that_runs(stream: UnixStream) -> Result<Self, AppInstallError> {
+        no_signal_from(&stream).map_err(|error| match error.raw_os_error() {
+            // What macOS says when the other end is gone.
+            Some(libc::EINVAL) => AppInstallError::Failed(
+                "the helper with administrator rights ended before the removal started".to_string(),
+            ),
+            _ => failed(error),
+        })?;
+        Self::started(stream, None)
+    }
+
+    /// Waits until the helper says that it has the rights. A write to
+    /// `stream` gives no signal already.
+    fn started(stream: UnixStream, child: Option<Child>) -> Result<Self, AppInstallError> {
         let mut helper = Self {
             stream: BufReader::new(stream),
             _child: child.map(|child| Ending {
@@ -311,7 +326,6 @@ impl Helper {
                 wait: HELPER_END_WAIT,
             }),
         };
-        no_signal_from(helper.stream.get_ref()).map_err(failed)?;
         let mut line = String::new();
         helper.stream.read_line(&mut line).map_err(failed)?;
         if line.trim_end() == READY {
@@ -764,6 +778,34 @@ mod tests {
     fn a_helper_that_never_gets_the_rights_is_a_refusal() {
         let refused = Helper::of_program(&mut Program::new("/usr/bin/false"));
         assert!(matches!(refused, Err(AppInstallError::Refused(_))));
+    }
+
+    /// `sudo` can end before this process looks at its socket.
+    #[test]
+    fn a_helper_that_ended_with_no_word_is_a_refusal() {
+        let (ours, theirs) = UnixStream::pair().expect("a pair");
+        drop(theirs);
+        let refused = Helper::started(ours, None).map(|_| ());
+        assert!(
+            matches!(refused, Err(AppInstallError::Refused(_))),
+            "{refused:?}"
+        );
+    }
+
+    /// The dialog gives a helper that runs already. The word to one that
+    /// is gone would end `vapor` with SIGPIPE.
+    #[test]
+    fn a_running_helper_that_is_gone_after_it_was_ready_is_a_failure() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+        theirs
+            .write_all(format!("{READY}\n").as_bytes())
+            .expect("it says that it is ready");
+        drop(theirs);
+        let gone = Helper::that_runs(ours).map(|_| ());
+        let Err(AppInstallError::Failed(reason)) = gone else {
+            panic!("{gone:?}");
+        };
+        assert!(reason.contains("ended before the removal"), "{reason}");
     }
 
     /// `vapor` dies on SIGPIPE, and a test binary ignores it, so the

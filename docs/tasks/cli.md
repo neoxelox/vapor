@@ -22,9 +22,14 @@ stable and are never reused.
 
 - [ ] L2-6 The `vapor service` round-trip (install, start, status,
       crash-loop supervision, acknowledge, stop, uninstall) automated on
-      Linux CI against a systemd user unit. The e2e scenario needs a
-      `systemctl --user` session on the runner, which `ubuntu-latest`
-      does not give a plain job.
+      Linux CI against a systemd user unit. The Ubuntu job starts the
+      systemd of its user and runs the contract of the service there
+      (`scripts/service-contract.sh`), so the installer itself is
+      covered. Left: the e2e scenario with the real `vapor` and `vapord`.
+      `service-round-trip` does it on the macOS runner with `--full`, and
+      its steps ask launchd for the process and the job files, so they
+      need the same for systemd. The job starts systemd after its e2e
+      step today, and has to do that before.
 - [ ] L2-7 The same round-trip automated on Windows CI (Task Scheduler)
       once `docs/tasks/core.md` C6-2 lands.
 

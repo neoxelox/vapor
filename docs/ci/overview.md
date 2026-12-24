@@ -91,9 +91,12 @@ Three things about when a run exists, and what it tests:
   changed, so code of a cancelled run is tested by the next merge that
   touches code, and a red run can come from an earlier pull request.
 - A run of a pull request tests the merge with the `main` of the moment
-  of its push. A later merge that makes a job shorter or repairs a test
-  does not reach that run. It reaches the pull request at its next change
-  of code ("A push with the same code").
+  that the run started. A run starts when the pull request is opened or
+  reopened, and at each push. A later merge that makes a job shorter or
+  repairs a test reaches the pull request with a new run only: the next
+  push, or a pull request that is closed and reopened. `test` and `build`
+  do not repeat there when the same code passed already ("A push with
+  the same code").
 
 ## What a job runs for a change
 
@@ -302,8 +305,9 @@ and the repository enforces `sha_pinning_required`:
   `build`), so the three do not overwrite each other inside one
   release run. The lint key also carries the cargo-deny version,
   because the cache holds that binary. The Rust keys follow
-  `Cargo.lock`, and in `lint.yml` and `test.yml` the root `Cargo.toml`
-  too: it holds the profile of the test builds. GitHub writes an entry
+  `Cargo.lock`, and in `lint.yml`, `test.yml`, `soak.yml`, and
+  `perf.yml` the root `Cargo.toml` too: it holds the profile of the
+  debug and test builds. GitHub writes an entry
   one time for each key, so with the old key a changed profile would
   compile its crates again in every run. The SwiftPM key follows
   `apps/macos/Package.swift`. The `package` job of `release.yml` has

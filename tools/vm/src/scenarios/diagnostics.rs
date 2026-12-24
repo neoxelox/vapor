@@ -677,15 +677,19 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
 
-    ctx.guest.sh_ok(&format!(
-        "cd ~/{LOCAL_ROOT} && chmod 000 {RULES} && echo later > private/later.txt \
-         && echo open > open.txt"
-    ))?;
+    ctx.guest
+        .sh_ok(&format!("chmod 000 ~/{LOCAL_ROOT}/{RULES}"))?;
     let reason = wait_for(
         STATUS_TIMEOUT,
         "the daemon to hold the folder whose ignore file it cannot read",
         || reason_of_the_held_folder(ctx),
     )?;
+    // Written before the hold, the first file could be work in the queue
+    // and one more thing that cannot sync. The second one shows that both
+    // had the time to go to the cloud.
+    ctx.guest.sh_ok(&format!(
+        "cd ~/{LOCAL_ROOT} && echo later > private/later.txt && echo open > open.txt"
+    ))?;
     let banner = ctx.wait_banner(ctx.copy.get("notification_blocked_title_uncounted")?)?;
     let body = filled(
         ctx,

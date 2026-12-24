@@ -21,6 +21,9 @@ here.
   you in `vapor decisions`. Rename the file, or change the rule: the
   question goes with the next scan. The question and its answer leave the
   hidden folder as it is.
+- A folder cannot take the name of a file in the cloud that a rule hides
+  either: its files wait until you rename the folder or change the rule.
+  No question tells you about this one.
 - When you remove a folder on this device, a hidden file that the cloud
   holds in it stays there, with its folder. A `push-only` mirror removes
   the folder with all that is in it.

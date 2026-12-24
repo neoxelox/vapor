@@ -308,9 +308,22 @@ and does not empty the trash of a cloud folder. The rules:
   is there. A folder that the system does not show is not one that is
   missing: the profile waits with the cause, and the confirmation stays.
 
-  An exact copy of a disk passes for the original, because the marker of
-  Vapor and the mark of the volume are in the copy too. An old copy in
-  the place of the disk that the user confirmed runs the mirror.
+  The rule has limits. An exact copy of a disk passes for the original,
+  because the marker of Vapor and the mark of the volume are in the copy
+  too: an old copy in the place of the disk that the user confirmed runs
+  the mirror. A swap from one folder to another one and back within one
+  look is not seen, and neither is a change of `vapor.json` in the
+  milliseconds between the write of a profile and the record of its yes
+  (`vapor profiles add`). In some cases the user answers one time more:
+  after an answer that attaches another folder that is empty
+  (`reattach`), because its question does not say that it is empty; for a
+  look that takes about 8 seconds, where the reason can change between
+  "empty" and "not everything could be read"; and in Google Drive when a
+  folder and a file have one name, or when the check of one object fails.
+  With no answer of the account in 10 seconds, a yes after the first
+  contact is refused, and the user answers again. An open question that a
+  build before wrote in other words, and for which the state holds no
+  reason, keeps its words; a yes to it goes by the tables all the same.
 - **What the look reads.** It ends at the first file that syncs, by the
   rules that a scan uses: the ones of `vapor.json`, and the ignore files
   of the device folder, for the cloud folder too. The
