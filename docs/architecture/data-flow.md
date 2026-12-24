@@ -1162,11 +1162,11 @@ what this device synced: a file with an index row, a folder that held one,
 and a folder whose id the index holds, where the provider has ids. An empty
 folder that another device made since stays, and so does a folder with
 hidden files. So does an empty folder that another device made again under
-the name of one that this removal is for, when its id is another one. A
-cloud folder on a disk has no ids, so there it goes. This record and the one above are in memory only
-(`KeptFolders`). After a restart in the middle, the removal asks the cloud
-one time more, can ask the user again about a folder that they keep, and
-counts as a removal by the user.
+the name of one that this removal is for, when its id is another one. Where
+a cloud folder on a disk has no ids (**Ids** below), it goes. This record
+and the one above are in memory only (`KeptFolders`). After a restart in the
+middle, the removal asks the cloud one time more, can ask the user again
+about a folder that they keep, and counts as a removal by the user.
 
 Two limits. Many folders that no rule hides, each with only hidden files,
 are all opened in each round, and a removal has two rounds at least: 10 000
@@ -1892,7 +1892,9 @@ The decisions are in
 
 **Ids.** The provider trait carries an optional opaque id on a listed
 entry, on a change, and on the outcome of a transfer
-(`RemoteEntry::id`). The id stays with the object under a new name.
+(`RemoteEntry::id`). The id stays with the object under a new name. A
+provider gives one to every object (Google Drive), to every folder and no
+file (a cloud folder on a disk), or to none.
 The engine stores it and compares two of them for equality; it never
 reads one. The sync index holds the id of each synced file
 (`sync_index.remote_id`) and of each synced folder (`sync_folders`).
@@ -1940,8 +1942,36 @@ it every stored id and every move that the cloud was owed (§Root
 identity), and the Drive provider drops the paths it knew. It also
 withdraws every open question about a path, and every answer to one
 that was not applied yet: such an answer would act on a folder that
-its question was not about. The `filesystem` provider has no
-ids. Its feed reports a folder renamed while the daemon runs as one
+its question was not about.
+
+**The ids of a cloud folder on a disk.** The id of a folder is a digest of
+the mark of its volume and of its number there
+(`core/providers/src/filesystem/folder_ids.rs`). On Linux it is the number
+with the time when the folder was made. A folder keeps it under another name
+and in another place on the volume, and one that is made again gets another
+one. So the engine tells a cloud folder from another one that only took its
+name.
+
+- **Files have none.** Programs save a file as a new one under the old name,
+  and its number changes with each save.
+- **The volume counts,** because the engine looks for an id at every path. The
+  numbers of a volume count up from a small one, so after a copy onto another
+  disk any folder can have the number that another one had before.
+- **A cloned disk has the same ids.** That is right: with its mark and its
+  numbers it holds the same folders.
+- **No folder has an id** on exFAT, FAT32, a network share, and Windows. The
+  files are the evidence there, as in `folder_here` above.
+- **A cloud folder that came back from a backup**, or was copied, has other
+  ids for all its folders. The scan writes them, and nothing goes because of
+  an id: the rows of the files decide as before. Vapor compares the content of
+  each file one time then, because another folder can hold a file of the same
+  size and time with other content. When this device has other
+  folders too, as after a whole Mac came back from a backup, the rows of each
+  folder go. Vapor then compares each file one time by its content, and a file
+  that only one side has comes to the other one, also when it was removed
+  there just before.
+
+The feed reports a folder renamed while the daemon runs as one
 `Moved` change when it can tell the folder by its inode and its first
 entries (§Remote to local); a rename that it cannot tell, and every
 file, is worked file by file.
@@ -2139,10 +2169,10 @@ and `vapor status` shows the reason of each. A later report that
 touches a folder that waits is made after the one that waits, in the
 order of the feed. The records are in memory. After a start, the scan
 of the start pairs the folder by its id, and a save that goes up
-before the scan gets there meets the first wait again. A cloud folder
-on a disk has no ids: after a start, the files of a folder that got
-another name while Vapor was stopped are worked file by file (**Ids**
-above).
+before the scan gets there meets the first wait again. In a cloud folder
+on exFAT, FAT32, or a share no folder has an id: after a start, the files
+of a folder that got another name while Vapor was stopped are worked file
+by file (**Ids** above).
 
 **Priority.** When both sides gave one entry another name or place
 before either synced, one side has priority and no time is compared.
@@ -2391,7 +2421,9 @@ in the cloud: a copy from a backup can have the same files, and the user put the
 there. The first upload from the new folder asks for a scan of it. The scan renews
 the row of each file that both sides have, and a file that only this device has goes
 up. When the folder gets another path first, its older rows go, and the files are
-compared as ones that never synced.
+compared as ones that never synced. When the cloud folder left the path and this
+device has another folder there, the old rows go too. A disk that covers the path is
+no other folder: the rows of the files under it stay.
 
 When both sides gave an entry the same new name and no number proves it, the two
 are compared as a pair that never synced, which keeps both versions where they

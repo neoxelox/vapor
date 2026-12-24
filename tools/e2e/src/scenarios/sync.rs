@@ -237,6 +237,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: second_burst_during_the_scan_of_the_first,
         },
         Scenario {
+            id: "S295",
+            name: "cloud-folder-replaced-while-stopped",
+            proves: "while Vapor does not run, another device moves one cloud folder away and removes another one, and makes a new folder with new files at each of the two places; this device has a copy from a backup at both. After the start the old folder is at its new place, each copy and each new folder has all its files, both sides are equal, and nobody is asked. A cloud folder that got another place in that time is the same folder on this device (same inode)",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_folder_replaced_while_stopped,
+        },
+        Scenario {
             id: "S152",
             name: "save-next-to-a-storm",
             proves: "a save in a folder next to one where a tool rewrites 300 files twice a second reaches the cloud in seconds, and does not wait for the scan that the storm put off",
@@ -2136,6 +2144,105 @@ fn edit_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         read_string(&local)? == "edited while hidden\n",
         "the edit lost its name on this device"
+    );
+    Ok(())
+}
+
+/// Puts a copy of the folder in its place, with the times of its files, as a
+/// restore from a backup does.
+fn replace_with_a_copy(folder: &Path, aside: &Path) -> Result<(), Failure> {
+    fs::create_dir(aside)?;
+    for entry in fs::read_dir(folder)? {
+        let from = entry?.path();
+        let to = aside.join(from.file_name().unwrap_or_default());
+        fs::write(&to, fs::read(&from)?)?;
+        fs::File::options()
+            .write(true)
+            .open(&to)?
+            .set_modified(fs::metadata(&from)?.modified()?)?;
+    }
+    fs::remove_dir_all(folder)?;
+    Ok(fs::rename(aside, folder)?)
+}
+
+fn cloud_folder_replaced_while_stopped(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    for folder in ["moved", "removed", "named"] {
+        for name in ["a.txt", "x.raw"] {
+            let text = format!("{folder}: old {name}\n");
+            write_file(&home.local.join(folder).join(name), text)?;
+        }
+    }
+    write_file(&home.local.join("third/t.txt"), "a folder that stays\n")?;
+    for name in ["moved/x.raw", "removed/x.raw", "named/x.raw", "third/t.txt"] {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let number = inode_of(&home.local.join("named"))?;
+    ctx.stop_daemon(first)?;
+
+    // Another device.
+    fs::rename(home.cloud.join("moved"), home.cloud.join("third/moved"))?;
+    fs::rename(home.cloud.join("named"), home.cloud.join("third/named"))?;
+    fs::remove_dir_all(home.cloud.join("removed"))?;
+    for folder in ["moved", "removed"] {
+        for name in ["a.txt", "theirs.txt"] {
+            let text = format!("{folder}: new {name}\n");
+            write_file(&home.cloud.join(folder).join(name), text)?;
+        }
+        // And the user of this one.
+        let aside = ctx.sandbox.root.join(format!("backup-of-{folder}"));
+        replace_with_a_copy(&home.local.join(folder), &aside)?;
+    }
+    ctx.start_daemon()?;
+
+    let mut texts = Vec::new();
+    for folder in ["moved", "removed"] {
+        for name in ["old a.txt", "old x.raw", "new a.txt", "new theirs.txt"] {
+            texts.push(format!("{folder}: {name}\n"));
+        }
+    }
+    for text in &texts {
+        for (side, root) in [("this device", &home.local), ("the cloud", &home.cloud)] {
+            let what = format!("{:?} on {side}", text.trim_end());
+            ctx.wait_until(CONVERGE_TIMEOUT, &what, || {
+                tree_contains_content(root, text.as_bytes())
+            })?;
+        }
+    }
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in [
+        "moved/theirs.txt",
+        "removed/theirs.txt",
+        "third/moved/x.raw",
+    ] {
+        ensure!(
+            home.local.join(name).is_file(),
+            "{name} is not on this device"
+        );
+    }
+    for name in ["moved/x.raw", "removed/x.raw"] {
+        ensure!(
+            home.cloud.join(name).is_file(),
+            "the copy of {name} left its folder"
+        );
+    }
+    ensure!(
+        inode_of(&home.local.join("third/named"))? == number,
+        "the folder that got another place is another folder on this device"
+    );
+    let decisions = ctx.cli().json(&["decisions", "list", "--json"])?;
+    ensure!(
+        decisions["decisions"].as_array().is_some_and(|all| all
+            .iter()
+            .all(|one| one["kind"] == constants::decision::KIND_CONFLICT)),
+        "a question that nobody needs: {decisions}"
     );
     Ok(())
 }

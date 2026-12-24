@@ -23,7 +23,7 @@ fn device_with_a_file_at_top() -> Device {
 fn remove_cloud_folder(device: &Device, path: &str) -> Option<String> {
     std::fs::remove_dir_all(device.cloud.root.join(path)).expect("cloud folder delete");
     let mut book = device.cloud.book();
-    let id = (!book.without_ids).then(|| book.id_of(path));
+    let id = book.id_for(path, true);
     book.forget(path);
     id
 }

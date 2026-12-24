@@ -151,14 +151,15 @@ Google Drive serves My Drive (`src/gdrive/folders.rs`).
 
 ## A renamed folder on the filesystem provider
 
-The `filesystem` provider has no id for a file or a folder. Its
-changes feed still reports a folder that gets another name or place
-as one move, with both paths, when it can tell that the folder is the
-same one: the new folder has the device and the inode of a folder
-whose removal still waits in the feed (a few seconds at most), and
-the same first 16 entries by name. A file among them counts with its
-size and modification time, a folder with its inode, and the files
-that an OS writes into a folder by itself do not count.
+The `filesystem` provider gives a folder an id on a volume that tells
+its folders apart, and a file none (`src/filesystem/folder_ids.rs`). Its
+changes feed names a change by its path. It reports a folder that gets
+another name or place as one move, with both paths, when it can tell
+that the folder is the same one: the new folder has the device and the
+inode of a folder whose removal still waits in the feed (a few seconds
+at most), and the same first 16 entries by name. A file among them
+counts with its size and modification time, a folder with its inode, and
+the files that an OS writes into a folder by itself do not count.
 
 The feed keeps one digest of these for each folder that a listing or
 the feed read, with the inode of the folder and a placement number:

@@ -128,7 +128,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S73",
             name: "cloud-folder-rename-leaves-no-empty-folder",
-            proves: "a synced folder that is renamed in the cloud while Vapor does not run: the next start moves its files on this device and removes the old folder, which the move left empty",
+            proves: "a synced folder that is renamed in the cloud while Vapor does not run: after the next start this device has it under the new name with its files, and no empty folder is left under the old one",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: cloud_folder_rename_leaves_no_empty_folder,
@@ -136,7 +136,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S86",
             name: "cloud-folder-rename-leftover-folder",
-            proves: "a folder that a rename in the cloud emptied of synced files is removed when everything left in it is a file that an OS wrote there by itself (.DS_Store, Thumbs.db), and those files are in the trash; a folder that holds anything else (an ignored build tree) stays as it is",
+            proves: "a folder whose files another device moved into a new cloud folder, one by one, while Vapor did not run, is removed when everything left in it is a file that an OS wrote there by itself (.DS_Store, Thumbs.db), and those files are in the trash; a folder that holds anything else (an ignored build tree) stays as it is",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: cloud_folder_rename_leftover_folder,
@@ -2361,7 +2361,7 @@ fn cloud_folder_rename_leaves_no_empty_folder(ctx: &mut Ctx) -> Result<(), Failu
 
     // Another device renames the folder while Vapor does not run. No
     // event says that the old folder went away: the scan of the next
-    // start finds the files under the new name.
+    // start finds the new name.
     ctx.stop_daemon(first)?;
     fs::rename(home.cloud.join("albums"), home.cloud.join("archive"))?;
     ctx.start_daemon()?;
@@ -2400,8 +2400,8 @@ fn cloud_folder_rename_leftover_folder(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // While Vapor does not run: the file managers of two systems write
     // their view settings into one folder, the other folder gets a
-    // build tree that an ignore rule hides, and another device gives
-    // both folders another name. The scan of the next start moves the
+    // build tree that an ignore rule hides, and another device moves the
+    // files of both into new folders. The scan of the next start moves the
     // synced files, and each old folder is left behind.
     ctx.stop_daemon(first)?;
     write_file(&home.local.join("albums/.DS_Store"), "a view\n")?;
@@ -2411,11 +2411,17 @@ fn cloud_folder_rename_leftover_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         &home.local.join("projects/app/node_modules/pkg/index.js"),
         "a dependency\n",
     )?;
-    fs::rename(home.cloud.join("albums"), home.cloud.join("archive"))?;
-    fs::rename(
-        home.cloud.join("projects/app"),
-        home.cloud.join("projects/tool"),
-    )?;
+    for (old, new, files) in [
+        ("albums", "archive", &["first.txt", "second.txt"][..]),
+        ("projects/app", "projects/tool", &["main.txt"]),
+    ] {
+        let [old, new] = [old, new].map(|name| home.cloud.join(name));
+        fs::create_dir(&new)?;
+        for file in files {
+            fs::rename(old.join(file), new.join(file))?;
+        }
+        vapor_platform::fs_ops::remove_empty_folder(&old)?;
+    }
     ctx.start_daemon()?;
     ctx.wait_exists(
         &home.local.join("archive/second.txt"),

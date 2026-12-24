@@ -135,9 +135,13 @@ fn what_is_wrong(
         .map(|(path, (_, body))| (path.as_str(), body.as_slice()))
         .collect();
     files.push(("third/t.txt", b"a folder that stays"));
-    let mut device = Device::synced_on(mode, &files, WITHOUT_IDS.get());
-    // As Google Drive.
-    device.cloud.book().lists_hashes = true;
+    let ids = IDS.get();
+    let mut device = Device::synced_on(mode, &files, ids != Ids::ForEachObject);
+    // As Google Drive. A cloud folder on a disk lists none.
+    device.cloud.book().lists_hashes = ids == Ids::ForEachObject;
+    // The index knew the folders with no id until now, as at the first start
+    // of a version that has ids for them.
+    device.cloud.book().folders_have_ids = ids == Ids::ForFolders;
     device.start();
     device.converge();
     let names_there = |names: &[(String, Vec<u8>)]| -> Vec<String> {
@@ -416,20 +420,27 @@ impl Part {
     }
 }
 
-/// Known gaps of a cloud without ids: nothing there says that the cloud folder
-/// at a path is another one than before. A copy at its place counts as the old
-/// folder, a folder that the user moved takes the new cloud folder along, and a
-/// file whose move is owed is seen with the next scan only.
-fn is_a_known_gap_without_ids(there: There, here: Here, old_one: OldOne, learns: Learns) -> bool {
+/// Known gaps of a cloud whose files have no id. A file whose move is owed is
+/// seen with the next scan only. When another device moved each file away, a
+/// download can take a file of a copy along in the moment in which it goes up:
+/// the cloud keeps it at both places until the next scan. Where the folders
+/// have no id either, nothing says that the cloud folder at a path is another
+/// one than before, and a copy at its place counts as the old folder.
+fn is_a_known_gap(ids: Ids, there: There, here: Here, old_one: OldOne, learns: Learns) -> bool {
     let is_a_copy = matches!(here, Here::Copy | Here::LargeCopy);
     let moved_and_nothing_new = here == Here::Nothing && old_one == OldOne::Mine;
-    match there {
-        There::AsBefore => {
+    match (ids, there) {
+        (Ids::ForEachObject, _) => false,
+        (_, There::AsBefore) => {
             learns == Learns::ScanWithAFileOwed
                 && matches!(here, Here::New | Here::NewWithAnOldName)
         }
-        There::RemovedWithANewOne => moved_and_nothing_new || (is_a_copy && learns != Learns::Feed),
-        There::MovedAwayWithANewOne => {
+        (_, There::FilesMovedAway) => {
+            here == Here::LargeCopy && old_one == OldOne::NotElsewhere && learns == Learns::Scan
+        }
+        (Ids::ForFolders, _) => false,
+        (_, There::RemovedWithANewOne) => is_a_copy && learns != Learns::Feed,
+        (_, There::MovedAwayWithANewOne) => {
             (moved_and_nothing_new && learns == Learns::ScanWithAFileOwed)
                 || (is_a_copy && learns != Learns::Feed)
         }
@@ -464,7 +475,7 @@ fn all_against(there: There, part: Part) {
                 {
                     continue;
                 }
-                if WITHOUT_IDS.get() && is_a_known_gap_without_ids(there, here, old_one, learns) {
+                if is_a_known_gap(IDS.get(), there, here, old_one, learns) {
                     continue;
                 }
                 let mode = SyncMode::TwoWay;
@@ -534,15 +545,35 @@ fn a_push_only_mirror_ends_as_this_device_whatever_is_at_the_folder() {
     all_in_a_mirror(SyncMode::PushOnly, Part::AThird);
 }
 
-thread_local! {
-    /// The cloud of this thread gives no ids, as a folder on a disk.
-    static WITHOUT_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// What a cloud gives an id.
+#[derive(Clone, Copy, PartialEq)]
+enum Ids {
+    /// As Google Drive.
+    ForEachObject,
+    /// As a cloud folder on a disk that tells its folders apart.
+    ForFolders,
+    /// As one on exFAT, FAT32, or a network share.
+    None,
 }
 
-fn the_whole_table(nothing_tells_folders_apart: bool, without_ids: bool) {
+thread_local! {
+    /// The ids of the cloud of this thread.
+    static IDS: std::cell::Cell<Ids> = const { std::cell::Cell::new(Ids::ForEachObject) };
+}
+
+/// A cloud folder on a disk: only its folders have an id, and the id says that
+/// another folder is at the path.
+#[test]
+fn nothing_is_lost_where_only_the_folders_of_the_cloud_have_ids() {
+    IDS.set(Ids::ForFolders);
+    all_against(There::MovedAwayWithANewOne, Part::AThird);
+    all_against(There::RemovedWithANewOne, Part::AThird);
+}
+
+fn the_whole_table(nothing_tells_folders_apart: bool, ids: Ids) {
     let switch = move || {
         crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(nothing_tells_folders_apart);
-        WITHOUT_IDS.set(without_ids);
+        IDS.set(ids);
     };
     std::thread::scope(|scope| {
         for there in ALL_THERE {
@@ -563,19 +594,25 @@ fn the_whole_table(nothing_tells_folders_apart: bool, without_ids: bool) {
 #[test]
 #[ignore = "406 combinations: the release gate runs them (scripts/perf.sh)"]
 fn the_whole_table_of_both_sides_at_one_folder() {
-    the_whole_table(false, false);
+    the_whole_table(false, Ids::ForEachObject);
 }
 
 #[test]
 #[ignore = "the release gate runs it (scripts/perf.sh)"]
 fn the_whole_table_where_only_the_files_tell_folders_apart() {
-    the_whole_table(true, false);
+    the_whole_table(true, Ids::ForEachObject);
 }
 
 #[test]
 #[ignore = "the release gate runs it (scripts/perf.sh)"]
 fn the_whole_table_with_a_cloud_that_gives_no_ids() {
-    the_whole_table(false, true);
+    the_whole_table(false, Ids::None);
+}
+
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_with_a_cloud_that_gives_ids_for_folders_only() {
+    the_whole_table(false, Ids::ForFolders);
 }
 
 /// Ticks in which the cloud does not make the move that it is owed.
@@ -615,4 +652,152 @@ fn a_copy_in_the_cloud_at_the_old_place_of_an_owed_move_stays() {
     let there = files_under(&device.cloud.root);
     assert!(there.contains(&"in/a.txt".to_string()), "{there:?}");
     assert_eq!(files_under(&device.watch_root), there);
+}
+
+/// A device in `two-way` with the synced folder `in`, on a cloud with `ids`.
+fn device_on_a_cloud_with(ids: Ids) -> Device {
+    let files: [(&str, &[u8]); 3] = [
+        ("in/a.txt", b"old a"),
+        ("in/x.raw", b"old x, longer"),
+        ("third/t.txt", b"a folder that stays"),
+    ];
+    let mut device = Device::synced_on(SyncMode::TwoWay, &files, ids != Ids::ForEachObject);
+    device.cloud.book().lists_hashes = ids == Ids::ForEachObject;
+    device.cloud.book().folders_have_ids = ids == Ids::ForFolders;
+    device.start();
+    device.converge();
+    device
+}
+
+/// While Vapor does not run, both sides give the folder the same new place, and
+/// the user puts a copy of it back at the old one. The copy stays.
+#[test]
+fn a_copy_stays_at_the_place_that_the_folder_left_on_both_sides() {
+    for ids in [Ids::ForEachObject, Ids::ForFolders] {
+        let mut device = device_on_a_cloud_with(ids);
+        let folder = device.local("in");
+        if crate::root_identity::what_tells_a_folder_inside(&folder).is_none() {
+            return;
+        }
+        device.stop();
+        device.cloud.rename("in", "third/in");
+        device.cloud.lose_the_feed_history();
+        let backup = device.temp.path().join("backup");
+        copy_with_times(&folder, &backup, &["a.txt", "x.raw"]);
+        std::fs::rename(&folder, device.local("third/in")).expect("the same move");
+        std::fs::rename(&backup, &folder).expect("the copy");
+        device.start();
+        comes_to_rest(&mut device).expect("the work ends");
+
+        let both = [
+            "in/a.txt",
+            "in/x.raw",
+            "third/in/a.txt",
+            "third/in/x.raw",
+            "third/t.txt",
+        ];
+        assert_eq!(files_under(&device.watch_root), both);
+        assert_eq!(files_under(&device.cloud.root), both);
+    }
+}
+
+/// The same, and another device makes a new folder at the old place too. The
+/// scan sees the new place first, whose name sorts before the old one. The rows
+/// of the folder that left say nothing about the new one.
+#[test]
+fn a_copy_stays_next_to_a_new_cloud_folder_at_the_old_place() {
+    for ids in [Ids::ForEachObject, Ids::ForFolders] {
+        let mut device = device_on_a_cloud_with(ids);
+        let folder = device.local("in");
+        if crate::root_identity::what_tells_a_folder_inside(&folder).is_none() {
+            return;
+        }
+        device.stop();
+        device.cloud.rename("in", "archive");
+        std::fs::create_dir(device.cloud.root.join("in")).expect("folder");
+        device.cloud.create("in/theirs.txt", NEW_THERE);
+        device.cloud.lose_the_feed_history();
+        let backup = device.temp.path().join("backup");
+        copy_with_times(&folder, &backup, &["a.txt", "x.raw"]);
+        std::fs::rename(&folder, device.local("archive")).expect("the same move");
+        std::fs::rename(&backup, &folder).expect("the copy");
+        device.start();
+        comes_to_rest(&mut device).expect("the work ends");
+
+        let all = [
+            "archive/a.txt",
+            "archive/x.raw",
+            "in/a.txt",
+            "in/theirs.txt",
+            "in/x.raw",
+            "third/t.txt",
+        ];
+        assert_eq!(files_under(&device.watch_root), all);
+        assert_eq!(files_under(&device.cloud.root), all);
+    }
+}
+
+/// Another device replaces the folder with one whose file has the same name,
+/// size, and time, as a package tool does. This device gets the new content.
+#[test]
+fn a_new_cloud_folder_with_files_of_the_same_shape_comes_down() {
+    let mut device = device_on_a_cloud_with(Ids::ForFolders);
+    if crate::root_identity::what_tells_a_folder_inside(&device.local("in")).is_none() {
+        return;
+    }
+    device.stop();
+    let there = device.cloud.root.join("in/a.txt");
+    let time = std::fs::metadata(&there)
+        .and_then(|metadata| metadata.modified())
+        .expect("time");
+    device.cloud.remove_folder("in");
+    std::fs::create_dir(device.cloud.root.join("in")).expect("folder");
+    device.cloud.create("in/a.txt", b"new a");
+    let file = std::fs::File::options().write(true).open(&there);
+    file.and_then(|file| file.set_modified(time)).expect("time");
+    device.cloud.lose_the_feed_history();
+    device.start();
+    comes_to_rest(&mut device).expect("the work ends");
+
+    let here = std::fs::read(device.local("in/a.txt")).expect("file");
+    assert_eq!(here, b"new a");
+    assert_eq!(files_under(&device.watch_root), ["in/a.txt", "third/t.txt"]);
+}
+
+/// Another device gives two folders the name of each other. A file in the one
+/// has the name, the size, and the time of a file in the other. Each folder
+/// here ends with the content that the cloud has at its name.
+#[test]
+fn two_cloud_folders_that_swap_their_names_bring_their_content() {
+    let files: [(&str, &[u8]); 2] = [("in/a.txt", b"one"), ("next/a.txt", b"two")];
+    let mut device = Device::synced_on(SyncMode::TwoWay, &files, true);
+    if crate::root_identity::what_tells_a_folder_inside(&device.local("in")).is_none() {
+        return;
+    }
+    device.cloud.book().folders_have_ids = true;
+    device.start();
+    device.converge();
+    device.stop();
+    let there = ["in/a.txt", "next/a.txt"].map(|path| device.cloud.root.join(path));
+    let times = there.clone().map(|file| {
+        let metadata = std::fs::metadata(file).expect("file");
+        metadata.modified().expect("time")
+    });
+    for (from, to) in [("in", "third"), ("next", "in"), ("third", "next")] {
+        device.cloud.rename(from, to);
+    }
+    for (file, time) in there.iter().zip(times) {
+        let file = std::fs::File::options().write(true).open(file);
+        file.and_then(|file| file.set_modified(time)).expect("time");
+    }
+    device.cloud.lose_the_feed_history();
+    device.start();
+    comes_to_rest(&mut device).expect("the work ends");
+
+    let swapped = [
+        ("in/a.txt".to_string(), b"two".to_vec()),
+        ("next/a.txt".to_string(), b"one".to_vec()),
+    ];
+    assert_eq!(names_and_bodies(&device.cloud.root), swapped);
+    assert_eq!(names_and_bodies(&device.watch_root), swapped);
 }

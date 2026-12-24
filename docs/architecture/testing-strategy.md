@@ -242,23 +242,23 @@ Priority scenarios:
   no byte of it, and a create whose record a kill lost is told to the
   provider at the look of the engine and checked at the next poll.
 
-The provider contract suite (`core/providers/tests/provider_contract.rs`)
-runs every case against four backends: the filesystem provider, the
-same provider without extended attributes, an object-store mock with
-no tags and no ids, and a mock with ids in the shape of Google Drive.
-On a backend with ids, an id is on every entry, unique, the same in a
-listing, a lookup, and a transfer, kept by a move and an overwrite,
-and new for a name that is free again; on a backend without ids, no
-call reports one. On every backend, an upload whose file is not what
-the request planned lands nothing and keeps the object and its tag,
-and a completed upload reports the hash of what the backend holds.
-The two mocks have a store that can hold other bytes than it was
-sent, so the suite also holds that case: the outcome says what the
-store holds, and the upload completes. On every backend a deletion
-removes only the object that the caller saw: a file that changed
-since stays at its path, a folder that holds an entry stays, and the
-object that was seen goes. The filesystem provider also keeps a link
-that has the name of the file that the caller saw.
+The provider contract suite
+(`core/providers/tests/provider_contract.rs`) runs every case against
+four backends: the filesystem provider, the same provider without
+extended attributes, an object-store mock with no tags and no ids, and a
+mock with ids in the shape of Google Drive. A backend has ids for every
+entry, for its folders only, or for none. An id is unique, the same in a
+listing, a lookup, and a transfer, kept by a move and an overwrite, and
+new for a name that is free again. On every backend, an upload whose
+file is not what the request planned lands nothing and keeps the object
+and its tag, and a completed upload reports the hash of what the backend
+holds. The two mocks have a store that can hold other bytes than it was
+sent, so the suite also holds that case: the outcome says what the store
+holds, and the upload completes. On every backend a deletion removes
+only the object that the caller saw: a file that changed since stays at
+its path, a folder that holds an entry stays, and the object that was
+seen goes. The filesystem provider also keeps a link that has the name
+of the file that the caller saw.
 
 Cloud-provider logic (Google Drive) is tested offline in Tier 1,
 through the injectable `HttpTransport` seam: `ScriptedHttpTransport`
@@ -286,12 +286,13 @@ a file, nothing), with and without a move that the cloud is owed, by the feed
 and by a scan, and in both mirrors. One check holds for all 406: no content
 that somebody wrote is lost, the work ends or asks, and both sides are equal.
 Tier 1 runs 143 of them, the same ones each time, with each of the 56 pairs of
-states in `two-way`. `scripts/perf.sh` runs all in three forms: as it is, with a
-cloud that gives no ids (a folder on a disk), and as on a volume that does not
-tell two folders at one path apart (exFAT, a share, and Windows today). A copy
-counts as the old folder in the last form, so for a copy it asks for less: each
-content is on a side or in a trash. The form without ids names its known gaps
-(`is_a_known_gap_without_ids`), 24 of the 406.
+states in `two-way`. `scripts/perf.sh` runs all in four forms: as it is, with a
+cloud that gives ids for its folders only (a folder on a disk), with one that
+gives none (exFAT, a share, and Windows today), and as on a volume that does not
+tell two folders at one path apart. A copy counts as the old folder in the last
+form, so for a copy it asks for less: each content is on a side or in a trash.
+Two forms name their known gaps (`is_a_known_gap`): 5 of the 406 with ids for
+folders only, none of which loses content, and 22 without ids.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 

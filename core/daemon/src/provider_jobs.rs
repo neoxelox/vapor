@@ -499,6 +499,51 @@ impl ProbeResult {
     }
 }
 
+/// What tells that a cloud file is the one that the index holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FileMark {
+    Id(String),
+    /// On a backend that gives its files no id: the size and the time that
+    /// the file had at the last sync.
+    AsSynced {
+        size_bytes: u64,
+        modified_at: std::time::SystemTime,
+    },
+}
+
+impl FileMark {
+    pub(crate) fn of(row: &crate::state_db::SyncIndexEntry) -> Option<Self> {
+        match (&row.remote_id, row.remote_modified_at) {
+            (Some(id), _) => Some(Self::Id(id.clone())),
+            (None, Some(modified_at)) => Some(Self::AsSynced {
+                size_bytes: row.size_bytes,
+                modified_at,
+            }),
+            (None, None) => None,
+        }
+    }
+
+    fn is_of(&self, found: &vapor_providers::RemoteEntry) -> bool {
+        match self {
+            Self::Id(id) => found.id.as_deref() == Some(id.as_str()),
+            // An id that the index does not hold compares with nothing.
+            Self::AsSynced {
+                size_bytes,
+                modified_at,
+            } => {
+                found.id.is_none()
+                    && found.kind == vapor_providers::RemoteEntryKind::File
+                    && crate::state_db::is_the_same_version(
+                        Some(*modified_at),
+                        *size_bytes,
+                        found.size_bytes,
+                        Some(found.modified_at),
+                    )
+            }
+        }
+    }
+}
+
 /// What the sync index holds for the cloud object that a move takes.
 /// The cloud can have put another object at the old path since the
 /// index saw it, and a move of that one would carry the name of this
@@ -508,8 +553,13 @@ pub(crate) enum MoveSource {
     /// The id of the object.
     Id(String),
     /// A folder whose id the index does not hold: each first file under
-    /// it that has an id, at its cloud path. Never empty.
-    Files(Vec<(RemotePath, String)>),
+    /// it that something tells, at its cloud path. Never empty.
+    Files(Vec<(RemotePath, FileMark)>),
+    /// A file on a backend that gives its files no id. It moves only as the
+    /// last sync left it: with any other content it can be another file that
+    /// has the name now. With `None` the index says too little about it, and
+    /// nothing moves.
+    File(Option<FileMark>),
     /// No id. Only an object that has no id moves: on a backend with
     /// ids, nothing could be compared.
     NoId,
@@ -1611,15 +1661,19 @@ fn source_is_at(
         MoveSource::NoId if found.id.is_none() => Ok(true),
         MoveSource::NoId => refused("the index holds no id to compare the cloud object with"),
         MoveSource::Files(files) => {
-            for (path, id) in files {
+            for (path, mark) in files {
                 let file = provider.stat(path)?;
-                if file.and_then(|file| file.id).as_deref() != Some(id.as_str()) {
+                if !file.is_some_and(|file| mark.is_of(&file)) {
                     return refused(
                         "the cloud folder at the old path does not hold the files that the index holds",
                     );
                 }
             }
             Ok(true)
+        }
+        MoveSource::File(Some(mark)) if mark.is_of(&found) => Ok(true),
+        MoveSource::File(_) => {
+            refused("the cloud file at the old path can be another one than the index holds")
         }
     }
 }

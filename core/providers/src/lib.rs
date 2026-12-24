@@ -311,8 +311,9 @@ pub struct RemoteEntry {
     /// The id that the backend has for this object, when it has ids: a
     /// text that stays with the object when the object gets another
     /// name or another place, and that no other object under the root
-    /// has. The engine stores it and never reads it. `None` on a
-    /// backend without ids, for every object.
+    /// has, now or before. The engine stores it and never reads it. A
+    /// backend gives one to every object, to every folder and no file
+    /// (a cloud folder on a disk), or to none.
     pub id: Option<String>,
 }
 
@@ -491,7 +492,7 @@ pub struct TransferOutcome {
     /// object. `None` when the provider cannot say.
     pub remote_modified_at: Option<SystemTime>,
     /// The id of the remote object that the transfer wrote or read
-    /// ([`RemoteEntry::id`]). `None` on a backend without ids.
+    /// ([`RemoteEntry::id`]). `None` on a backend without ids for files.
     pub remote_id: Option<String>,
     /// The folders above the object that the transfer used, from the
     /// top down, each with its id: the ones that it found or made on its
@@ -599,8 +600,10 @@ pub struct RemoteChange {
     /// The object's mtime as the feed reports it, the second half of
     /// that quick check.
     pub modified_at: Option<SystemTime>,
-    /// The id of the changed object ([`RemoteEntry::id`]). `None` on a
-    /// backend without ids.
+    /// The id of the changed object ([`RemoteEntry::id`]), from the same
+    /// look that named the change: another object can have the path by
+    /// now. `None` where the backend has none for it, and in a change that
+    /// only asks for a walk.
     pub id: Option<String>,
 }
 

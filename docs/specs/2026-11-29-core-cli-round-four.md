@@ -45,8 +45,8 @@ Read from the tree at `de1be01` on 2026-11-29.
   the latest stable one (`AGENTS.md` §8.2). `ThrottleWorkgate` and
   `BoundedFsEventRecorder` hold a `Mutex` each and no atomics now, so
   `loom` has no interleaving to explore there (`core.md` CT-9, CT-10).
-- The `filesystem` provider reports no ids (D10 of
-  `2026-11-25-cloud-folder-rename.md`). An upload replaces the file,
+- The `filesystem` provider reported no ids when this round began (D10 of
+  `2026-11-25-cloud-folder-rename.md`; D82 below gives its folders one). An upload replaces the file,
   so the inode of a file does not stay. The inode of a folder stays on
   APFS and ext4, and not on every volume. A volume can give the inode
   number of a removed folder to a new one (`core.md` P-20).
@@ -97,7 +97,7 @@ sixth.
 | D5 | A copy of a replaced Google Drive version that is made late goes next to the file where the file is now. When the file is in the trash of Google Drive or outside the synced folder, the copy goes to the folder of the upload, and to the cloud root when that folder is gone (owner, 2026-11-29). |
 | D6 | The contract of `ServiceInstaller` runs against the real launchd in a Tier VM guest. No test registers a job with the launchd of a contributor's Mac (owner, 2026-11-29). |
 | D7 | Fuzz targets for the parsers run on the nightly toolchain in the perf gate job only, with the reason in the toolchain document. The `loom` task is closed with no build, because the two types that it names hold a `Mutex` each (owner, 2026-11-29). |
-| D8 | The `filesystem` provider pairs a renamed folder by the inode of the folder and a check of the content, on a volume that keeps inodes. Files, and folders on other volumes, work file by file as before (owner, 2026-11-29). D8 replaces D10 of `2026-11-25-cloud-folder-rename.md` for folders. |
+| D8 | The `filesystem` provider pairs a renamed folder by the inode of the folder and a check of the content, on a volume that keeps inodes. Files, and folders on other volumes, work file by file as before (owner, 2026-11-29). D8 replaces D10 of `2026-11-25-cloud-folder-rename.md` for folders. The check of the content is there because a volume can give a number again. After a start, the scan pairs a folder by its id alone (D82): the id also holds the volume, and on Linux the time when the folder was made, so it names one folder (coordinator, 2026-12-24). |
 
 A later ruling on a local root with no marker is D86 of
 `2026-11-29-mac-app-ux.md`: when nothing tells the folder from another
@@ -546,6 +546,7 @@ the cloud.
 | D78 | The six small gaps above are accepted limits (owner, 2026-12-24). The way out that was not taken: with the trash off, a conflict copy for each old version, after each change that the cloud sends. |
 | D79 | A folder with no marker at the path of a missing root gets a second look 10 seconds later (the cloud folder with the next check after that), before anybody is asked which folder to sync. macOS makes the folder of a mount point a moment before the disk is there. The profile is held for the missing root all that time, and the status says that Vapor looks again. It holds for both roots, whatever is in the folder. An answer to the question about the missing root never waits for that look (coordinator, 2026-12-24). |
 | D81 | A file that was left under a temporary name with no room for its own name stays on this device until the user gives it a name. A crash can leave one, and so can a conflict on a file whose name has no room for the one of a copy. A rule can hide the file that it was, nobody can tell, and an upload of a hidden file cannot be undone. `vapor ignored` lists it with a rule that no user rule changes (coordinator, 2026-12-24). |
+| D82 | The provider for a cloud folder on a disk gives each folder an id made of its volume and its number, and files none (coordinator, 2026-12-24). It builds on D8. After a whole Mac came back from a backup, a file that was removed on one side just before can come back: a stated limit, because no file is lost (coordinator, 2026-12-24). |
 
 ### The `._` files of macOS
 

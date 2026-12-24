@@ -2581,7 +2581,7 @@ impl SyncIndexEntry {
     /// every quick check into a full hash. An index row without an mtime
     /// never matches, so the caller falls through to hashing.
     pub fn matches_local(&self, size_bytes: u64, modified_at: Option<SystemTime>) -> bool {
-        Self::quick_check(
+        is_the_same_version(
             self.local_modified_at,
             self.size_bytes,
             size_bytes,
@@ -2595,29 +2595,31 @@ impl SyncIndexEntry {
     /// remote mtime (written before the provider reported one) never
     /// matches, so the caller falls through to hashing.
     pub fn matches_remote(&self, size_bytes: u64, modified_at: SystemTime) -> bool {
-        Self::quick_check(
+        is_the_same_version(
             self.remote_modified_at,
             self.size_bytes,
             size_bytes,
             Some(modified_at),
         )
     }
+}
 
-    fn quick_check(
-        indexed: Option<SystemTime>,
-        indexed_size: u64,
-        size_bytes: u64,
-        modified_at: Option<SystemTime>,
-    ) -> bool {
-        let Some(indexed) = indexed else {
-            return false;
-        };
-        let Some(observed) = modified_at else {
-            return false;
-        };
-        indexed_size == size_bytes
-            && system_time_to_millis(observed).ok() == system_time_to_millis(indexed).ok()
-    }
+/// Whether a file with this size and this time is the version that the index
+/// holds.
+pub(crate) fn is_the_same_version(
+    indexed: Option<SystemTime>,
+    indexed_size: u64,
+    size_bytes: u64,
+    modified_at: Option<SystemTime>,
+) -> bool {
+    let Some(indexed) = indexed else {
+        return false;
+    };
+    let Some(observed) = modified_at else {
+        return false;
+    };
+    indexed_size == size_bytes
+        && system_time_to_millis(observed).ok() == system_time_to_millis(indexed).ok()
 }
 
 impl DurableStateDb {
@@ -4221,6 +4223,31 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// The cloud has another folder at `folder` than the index knew. Takes the
+    /// time of the cloud object off the row of each file right in it, where
+    /// files have no id of their own: the new folder can hold a file of the
+    /// same size and time with other content. The next look compares the
+    /// content of each one time.
+    fn compare_the_files_of_another_cloud_folder(
+        &mut self,
+        folder: &Path,
+    ) -> Result<(), StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET remote_modified_at_ms = NULL
+                 WHERE path_text >= ?1 AND path_text < ?2 AND remote_id IS NULL
+                   AND instr(substr(path_text, ?3), ?4) = 0",
+            )?
+            .execute(params![
+                lower,
+                upper,
+                i64::try_from(lower.chars().count() + 1).unwrap_or(i64::MAX),
+                std::path::MAIN_SEPARATOR.to_string()
+            ])?;
+        Ok(())
+    }
+
     /// Takes the time of the cloud object off the row of the synced file
     /// `path` when the row holds another id than `remote_id`: the size and the
     /// time of another object do not say that it holds the same content.
@@ -4316,11 +4343,16 @@ impl DurableStateDb {
             }
             Some((Some(id), _)) if id != remote_id => {
                 self.forget_the_rows_of_a_folder_that_left(path, folder_here.as_deref(), now)?;
+                self.compare_the_files_of_another_cloud_folder(path)?;
             }
+            // The cloud folder of these rows has another path by now.
+            Some((None, _)) => self.compare_the_files_of_another_cloud_folder(path)?,
             _ => {}
         }
         // The record of the other path goes, and with it what says that this
-        // device has another folder there. The old rows go first.
+        // device has another folder there. The old rows go first. While rows
+        // stay, the record stays with no id: the files that they describe are
+        // compared with those of the next cloud folder there.
         let other: Option<String> = self
             .connection
             .prepare_cached(
@@ -4329,9 +4361,18 @@ impl DurableStateDb {
             .query_row(params![remote_id, path_text], |row| row.get(0))
             .optional()?;
         if let Some(other) = other.map(path_from_text) {
-            let here = crate::root_identity::what_tells_a_folder_inside(&other);
+            // A disk that covers the place is no other folder of the user.
+            let here = crate::volumes::are_on_one_volume(&other, path)
+                .then(|| crate::root_identity::what_tells_a_folder_inside(&other))
+                .flatten();
             self.forget_the_rows_of_a_folder_that_left(&other, here.as_deref(), now)?;
-            self.end_the_record_of_a_folder(&other)?;
+            if self.sync_index_has_rows_under(&other)? {
+                self.connection
+                    .prepare_cached("UPDATE sync_folders SET remote_id = NULL WHERE path_text = ?")?
+                    .execute(params![path_to_text(&other)?])?;
+            } else {
+                self.end_the_record_of_a_folder(&other)?;
+            }
         }
         self.connection.execute(
             "INSERT INTO sync_folders (path_text, remote_id, folder_here, updated_at_ms)
@@ -4401,6 +4442,7 @@ impl DurableStateDb {
     ) -> Result<(), StateDbError> {
         let folder_here = crate::root_identity::what_tells_a_folder_inside(path);
         self.forget_the_rows_of_a_folder_that_left(path, folder_here.as_deref(), now)?;
+        self.compare_the_files_of_another_cloud_folder(path)?;
         self.end_the_record_of_a_folder(path)
     }
 

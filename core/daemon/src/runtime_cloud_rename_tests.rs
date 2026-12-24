@@ -67,8 +67,11 @@ struct CloudBook {
     /// The files that a daemon asked the cloud to remove, in order.
     deletions_of_files: Vec<String>,
     moves: Vec<(String, String)>,
-    /// A cloud that has no id for its objects, as a folder on a disk.
+    /// A cloud that has no id for its files.
     without_ids: bool,
+    /// With [`Self::without_ids`]: the folders have one all the same, as
+    /// those of a cloud folder on a disk that tells them apart.
+    folders_have_ids: bool,
     /// A listing and a stat of this cloud name the hash of each file.
     lists_hashes: bool,
     /// Transfers that name no folder above their object: the index has
@@ -157,6 +160,11 @@ enum MoveFault {
 }
 
 impl CloudBook {
+    /// The id that this cloud gives the object at `path`.
+    fn id_for(&mut self, path: &str, is_folder: bool) -> Option<String> {
+        (!self.without_ids || (is_folder && self.folders_have_ids)).then(|| self.id_of(path))
+    }
+
     fn id_of(&mut self, path: &str) -> String {
         if let Some(id) = self.ids.get(path) {
             return id.clone();
@@ -249,7 +257,7 @@ impl IdCloud {
         let metadata = std::fs::metadata(&target).expect("renamed entry");
         let mut book = self.book();
         let now = timestamp_ms(book.now_ms);
-        let id = (!book.without_ids).then(|| book.id_of(to));
+        let id = book.id_for(to, metadata.is_dir());
         book.feed.push(RemoteChange {
             path: RemotePath::new(to).expect("path"),
             kind: RemoteChangeKind::Moved {
@@ -290,7 +298,7 @@ impl IdCloud {
         std::fs::remove_file(self.root.join(path)).expect("cloud delete");
         carry_the_tag(&self.root.join(path), None);
         let mut book = self.book();
-        let id = (!book.without_ids).then(|| book.id_of(path));
+        let id = book.id_for(path, false);
         book.forget(path);
         id
     }
@@ -318,7 +326,7 @@ impl IdCloud {
         let ids: Vec<Option<String>> = {
             let mut book = self.book();
             gone.iter()
-                .map(|known| (!book.without_ids).then(|| book.id_of(known)))
+                .map(|known| book.id_for(known, self.root.join(known).is_dir()))
                 .collect()
         };
         std::fs::remove_dir_all(self.root.join(path)).expect("cloud folder delete");
@@ -356,7 +364,7 @@ impl IdCloud {
         let metadata = std::fs::metadata(self.root.join(path)).expect("cloud file");
         let mut book = self.book();
         let now = timestamp_ms(book.now_ms);
-        let id = (!book.without_ids).then(|| book.id_of(path));
+        let id = book.id_for(path, false);
         book.feed.push(RemoteChange {
             path: RemotePath::new(path).expect("path"),
             kind: RemoteChangeKind::CreatedOrModified,
@@ -400,7 +408,7 @@ impl IdCloud {
     fn announce_folder(&self, path: &str) {
         let mut book = self.book();
         let now = timestamp_ms(book.now_ms);
-        let id = (!book.without_ids).then(|| book.id_of(path));
+        let id = book.id_for(path, true);
         book.feed.push(RemoteChange {
             path: RemotePath::new(path).expect("path"),
             kind: RemoteChangeKind::FolderMoved,
@@ -476,9 +484,8 @@ impl IdProvider {
 
     fn with_id(&self, mut entry: RemoteEntry) -> RemoteEntry {
         let mut book = self.cloud.book();
-        if !book.without_ids {
-            entry.id = Some(book.id_of(entry.path.as_str()));
-        }
+        let is_folder = entry.kind == RemoteEntryKind::Directory;
+        entry.id = book.id_for(entry.path.as_str(), is_folder);
         if book.lists_hashes && entry.kind == RemoteEntryKind::File {
             entry.content_hash = self.inner.content_hash(&entry.path).ok();
         }
@@ -521,17 +528,17 @@ impl TransferSession for IdSession {
                 // As Google Drive: the folders are the ones that the transfer
                 // went through, also when they move before its answer comes.
                 let mut book = self.cloud.book();
-                if !book.without_ids {
-                    outcome.remote_id = Some(book.id_of(&self.path));
-                    let mut folder = RemotePath::new(self.path.as_str())
-                        .expect("path")
-                        .parent()
-                        .filter(|_| !book.transfers_name_no_folders);
-                    while let Some(above) = folder.filter(|above| !above.is_root()) {
-                        let id = book.id_of(above.as_str());
+                outcome.remote_id = book.id_for(&self.path, false);
+                outcome.folder_ids.clear();
+                let mut folder = RemotePath::new(self.path.as_str())
+                    .expect("path")
+                    .parent()
+                    .filter(|_| !book.transfers_name_no_folders);
+                while let Some(above) = folder.filter(|above| !above.is_root()) {
+                    if let Some(id) = book.id_for(above.as_str(), true) {
                         outcome.folder_ids.insert(0, (above.clone(), id));
-                        folder = above.parent();
                     }
+                    folder = above.parent();
                 }
                 drop(book);
                 self.landed.pass();
@@ -820,7 +827,8 @@ impl Provider for IdProvider {
                 book.folder_tags
                     .insert(to.as_str().to_string(), op_id.to_string());
             }
-            !book.without_ids
+            let is_folder = self.cloud.root.join(to.as_str()).is_dir();
+            book.id_for(to.as_str(), is_folder).is_some()
         };
         // A cloud with ids has the move in its feed, also when this
         // daemon made it.
@@ -3063,9 +3071,10 @@ fn pull_only_renames_on_this_device_and_push_only_moves_the_cloud_object_back() 
     assert!(push.local("Photos/a.jpg").exists());
 }
 
-/// A folder with two synced files on the filesystem provider, which
-/// has no ids: a rename of the folder in the cloud is worked file by
-/// file, and the old folder is left behind on this device.
+/// A folder with two synced files on the filesystem provider. When another
+/// device moves its files into a new folder ([`move_each_file_to_archive`]),
+/// they are worked file by file, and the old folder is left behind on this
+/// device.
 fn offline_fixture_with_albums() -> OfflineFixture {
     let fixture = OfflineFixture::new();
     std::fs::create_dir(fixture.watch_root.join("albums")).expect("dir");
@@ -3084,6 +3093,20 @@ fn offline_fixture_with_albums() -> OfflineFixture {
     fixture
 }
 
+/// Another device makes `archive` in the cloud, moves each file of `albums`
+/// into it, and removes `albums`. The file next to it that holds its tag, where
+/// the file system has no attributes for it, goes along.
+fn move_each_file_to_archive(fixture: &OfflineFixture) {
+    let [albums, archive] = ["albums", "archive"].map(|name| fixture.cloud_root.join(name));
+    std::fs::create_dir(&archive).expect("a new cloud folder");
+    let entries: Vec<_> = std::fs::read_dir(&albums).expect("list").collect();
+    for entry in entries {
+        let entry = entry.expect("an entry");
+        std::fs::rename(entry.path(), archive.join(entry.file_name())).expect("cloud rename");
+    }
+    vapor_platform::fs_ops::remove_empty_folder(&albums).expect("the old cloud folder");
+}
+
 #[test]
 fn a_folder_left_with_only_the_files_an_os_wrote_is_removed_and_they_go_to_the_trash() {
     let fixture = offline_fixture_with_albums();
@@ -3099,11 +3122,7 @@ fn a_folder_left_with_only_the_files_an_os_wrote_is_removed_and_they_go_to_the_t
     ] {
         std::fs::write(fixture.watch_root.join("albums").join(name), content).expect("os file");
     }
-    std::fs::rename(
-        fixture.cloud_root.join("albums"),
-        fixture.cloud_root.join("archive"),
-    )
-    .expect("cloud rename");
+    move_each_file_to_archive(&fixture);
 
     let runtime = fixture.run(&[]);
 
@@ -3155,11 +3174,7 @@ fn a_folder_left_with_anything_else_stays_as_it_is() {
         std::fs::write(albums.join(".DS_Store"), b"a view").expect("os file");
         std::fs::create_dir_all(albums.join(kept).parent().expect("parent")).expect("folders");
         std::fs::write(albums.join(kept), b"of the user").expect("another entry");
-        std::fs::rename(
-            fixture.cloud_root.join("albums"),
-            fixture.cloud_root.join("archive"),
-        )
-        .expect("cloud rename");
+        move_each_file_to_archive(&fixture);
 
         let runtime = fixture.run(&[]);
 
