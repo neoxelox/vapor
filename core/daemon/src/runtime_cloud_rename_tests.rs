@@ -25,6 +25,8 @@ use vapor_shared::SyncMode;
 
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
+#[path = "runtime_file_number_tests.rs"]
+mod file_numbers;
 #[path = "runtime_same_folder_tests.rs"]
 mod same_folder;
 #[path = "runtime_same_shape_tests.rs"]

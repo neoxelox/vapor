@@ -312,6 +312,7 @@ public enum VaporConstants {
       case localDelete = "local-delete"
       case cloudDelete = "cloud-delete"
       case reconcile
+      case compare
     }
 
     public enum Stage: String, Sendable {

@@ -300,6 +300,7 @@
   "diagnostics_action_local_delete": "Delete on this Mac",
   "diagnostics_action_cloud_delete": "Delete in the cloud",
   "diagnostics_action_reconcile": "Scan",
+  "diagnostics_action_compare": "Compare",
   "diagnostics_stage_queued": "Queued",
   "diagnostics_stage_retrying": "Retrying",
   "diagnostics_stage_planning": "Planning",

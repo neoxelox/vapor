@@ -71,6 +71,10 @@ Target modules with heavy coverage expected in `core/daemon`:
   next event of its file, is read one time for each step of its
   wait while the file goes on changing, and takes its op-id out of
   the record of the uploads of the path.
+- `runtime_file_number_tests.rs`: another file with the size and the
+  time of the synced one is an edit in each mode, a thousand equal
+  copies ask the cloud nothing, a restore and a first number read no
+  file, and a volume with no numbers gives the index none.
 - `local_hash.rs`: which local files a worker reads (the quick check
   and the size decide); a hash is not used for a file that changed
   after it was read.

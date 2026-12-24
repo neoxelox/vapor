@@ -817,6 +817,7 @@ func theTextsOfThePaceAndTheLimitsAreThoseOfTheCatalog() async throws {
   #expect(viewModel.itemsText(3) == "3 items")
   #expect(viewModel.stageLabel("waiting-to-upload") == "Waiting to upload")
   #expect(viewModel.actionLabel("local-delete") == "Delete on this Mac")
+  #expect(viewModel.actionLabel("compare") == "Compare")
 }
 
 @MainActor

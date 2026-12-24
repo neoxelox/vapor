@@ -8,11 +8,12 @@ use vapor_shared::{constants, logging::sanitize_diagnostic_text, runtime_paths};
 
 use crate::decision_loss::Loss;
 use crate::event_intents::PendingIntentKind;
+use crate::local_version::LocalVersion;
 use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 15;
+const CURRENT_SCHEMA_VERSION: i64 = 16;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -305,6 +306,9 @@ pub struct DurableStateDb {
     /// The folders whose scan was asked for while a row for it waited in the
     /// queue, since [`Self::take_scans_asked_again`].
     scans_asked_again: std::collections::BTreeSet<PathBuf>,
+    /// The volume of the local root keeps the number of each file, so the rows
+    /// hold them ([`Self::keep_the_numbers_of_files`]).
+    keeps_file_numbers: bool,
     /// How often the rows of the look of an answer were looked for
     /// under a whole folder ([`Self::remove_rows_of_a_look`]).
     #[cfg(test)]
@@ -596,6 +600,7 @@ impl DurableStateDb {
             reads_only,
             rows_written: Vec::new(),
             scans_asked_again: std::collections::BTreeSet::new(),
+            keeps_file_numbers: false,
             #[cfg(test)]
             searches_for_rows_of_a_look: 0,
         }
@@ -2497,6 +2502,10 @@ pub struct SyncIndexEntry {
     /// Local mtime at the moment the transfer completed; the cheap
     /// pre-filter for local-divergence checks (rsync-style quick check).
     pub local_modified_at: Option<SystemTime>,
+    /// The number of the file with that time ([`LocalVersion::number`]).
+    /// `None` when the row has none yet, and on a volume that keeps no
+    /// numbers: it says nothing then.
+    pub local_number: Option<u64>,
     /// The remote object's mtime as the provider reported it when the
     /// transfer completed; the same quick check for the cloud side.
     pub remote_modified_at: Option<SystemTime>,
@@ -2580,12 +2589,49 @@ impl SyncIndexEntry {
     /// equality on the raw value never matched, which silently turned
     /// every quick check into a full hash. An index row without an mtime
     /// never matches, so the caller falls through to hashing.
-    pub fn matches_local(&self, size_bytes: u64, modified_at: Option<SystemTime>) -> bool {
+    ///
+    /// Another file with the same size and time does not match either. Only
+    /// its number tells it, and only its content says whether it changed
+    /// anything.
+    pub fn is_the_version(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
+        self.has_the_size_and_the_time(size_bytes, version) && !self.is_of_another_file(version)
+    }
+
+    /// [`Self::is_the_version`] for a look at a file.
+    pub fn is_the_file(&self, metadata: &std::fs::Metadata) -> bool {
+        self.is_the_version(metadata.len(), LocalVersion::of(metadata))
+    }
+
+    /// Whether another file with the size and the time of this row is there.
+    pub fn is_only_another_file(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
+        self.has_the_size_and_the_time(size_bytes, version) && self.is_of_another_file(version)
+    }
+
+    fn has_the_size_and_the_time(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
         is_the_same_version(
             self.local_modified_at,
             self.size_bytes,
             size_bytes,
-            modified_at,
+            version.map(|version| version.modified_at),
+        )
+    }
+
+    fn is_of_another_file(&self, version: Option<LocalVersion>) -> bool {
+        let number = version.and_then(|version| version.number);
+        self.local_number
+            .zip(number)
+            .is_some_and(|(known, found)| known != found)
+    }
+
+    /// [`Self::is_the_version`] for a test that has no number at hand.
+    #[cfg(test)]
+    pub fn matches_local(&self, size_bytes: u64, modified_at: Option<SystemTime>) -> bool {
+        self.is_the_version(
+            size_bytes,
+            modified_at.map(|modified_at| LocalVersion {
+                modified_at,
+                number: None,
+            }),
         )
     }
 
@@ -2636,6 +2682,8 @@ impl DurableStateDb {
         std::mem::take(&mut self.rows_written)
     }
 
+    /// [`Self::record_synced_version`] for a test that has no number at hand.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn set_sync_index(
         &mut self,
@@ -2647,11 +2695,39 @@ impl DurableStateDb {
         last_op_id: &str,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
+        self.record_synced_version(
+            path,
+            content_hash,
+            size_bytes,
+            local_modified_at.map(|modified_at| LocalVersion {
+                modified_at,
+                number: None,
+            }),
+            remote_modified_at,
+            last_op_id,
+            now,
+        )
+    }
+
+    /// Records that `path` synced with this content. `local` is the version of
+    /// the file here that has it, from one look. With none, the next look
+    /// reads the file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_synced_version(
+        &mut self,
+        path: &Path,
+        content_hash: &str,
+        size_bytes: u64,
+        local: Option<LocalVersion>,
+        remote_modified_at: Option<SystemTime>,
+        last_op_id: &str,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
         self.write_sync_index(
             path,
             content_hash,
             size_bytes,
-            local_modified_at,
+            local,
             remote_modified_at,
             last_op_id,
             now,
@@ -2667,12 +2743,14 @@ impl DurableStateDb {
         path: &Path,
         content_hash: &str,
         size_bytes: u64,
-        local_modified_at: Option<SystemTime>,
+        local: Option<LocalVersion>,
         remote_modified_at: Option<SystemTime>,
         last_op_id: &str,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
-        let local_modified_at_ms = local_modified_at.map(system_time_to_millis).transpose()?;
+        let local_modified_at_ms = local
+            .map(|local| system_time_to_millis(local.modified_at))
+            .transpose()?;
         let remote_modified_at_ms = remote_modified_at.map(system_time_to_millis).transpose()?;
         let path_text = path_to_text(path)?;
         if let Some(folder) = path.parent() {
@@ -2682,12 +2760,13 @@ impl DurableStateDb {
             .prepare_cached(
                 "INSERT INTO sync_index
                      (path_text, fold_key, content_hash, size_bytes, local_modified_at_ms,
-                      remote_modified_at_ms, last_op_id, updated_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                      local_number, remote_modified_at_ms, last_op_id, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(path_text) DO UPDATE SET
                      content_hash = excluded.content_hash,
                      size_bytes = excluded.size_bytes,
                      local_modified_at_ms = excluded.local_modified_at_ms,
+                     local_number = excluded.local_number,
                      remote_modified_at_ms = excluded.remote_modified_at_ms,
                      last_op_id = excluded.last_op_id,
                      updated_at_ms = excluded.updated_at_ms,
@@ -2701,6 +2780,7 @@ impl DurableStateDb {
                 content_hash,
                 i64::try_from(size_bytes).unwrap_or(i64::MAX),
                 local_modified_at_ms,
+                self.number_to_keep(local),
                 remote_modified_at_ms,
                 last_op_id,
                 system_time_to_millis(now)?
@@ -2729,22 +2809,55 @@ impl DurableStateDb {
         Ok(())
     }
 
-    /// Records the time of the file here at `path`, for a row whose
+    /// Records the version of the file here at `path`, for a row whose
     /// content did not change: a worker read the bytes of the row in
-    /// the file with this time. The rest of the row stays as it is.
-    pub fn set_sync_index_local_time(
+    /// the file with this version, or the row has no number yet. The rest of
+    /// the row stays as it is.
+    pub fn set_sync_index_local_version(
         &mut self,
         path: &Path,
-        local_modified_at: SystemTime,
+        local: LocalVersion,
     ) -> Result<(), StateDbError> {
-        self.connection.execute(
-            "UPDATE sync_index SET local_modified_at_ms = ? WHERE path_text = ?",
-            params![
-                system_time_to_millis(local_modified_at)?,
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET local_modified_at_ms = ?, local_number = ?
+                 WHERE path_text = ?",
+            )?
+            .execute(params![
+                system_time_to_millis(local.modified_at)?,
+                self.number_to_keep(Some(local)),
                 path_to_text(path)?
-            ],
-        )?;
+            ])?;
         Ok(())
+    }
+
+    /// The number of `local` as a row holds it: a signed integer with the same
+    /// bits.
+    fn number_to_keep(&self, local: Option<LocalVersion>) -> Option<i64> {
+        let number = local.filter(|_| self.keeps_file_numbers)?.number?;
+        Some(i64::from_ne_bytes(number.to_ne_bytes()))
+    }
+
+    /// Whether `row` can take the number of `local`, which has its size and its
+    /// time: it holds none yet, and the volume keeps numbers.
+    pub fn lacks_the_number_of(&self, row: &SyncIndexEntry, local: Option<LocalVersion>) -> bool {
+        row.local_number.is_none() && self.number_to_keep(local).is_some()
+    }
+
+    /// Whether the rows hold the number of each file from here on: only on a
+    /// volume that keeps them. FAT32 and exFAT make them up at each mount, and
+    /// a share has those of its server.
+    pub fn keep_the_numbers_of_files(&mut self, keep: bool) {
+        self.keeps_file_numbers = keep;
+    }
+
+    /// Takes the number off each row. After the restore of a disk each file has
+    /// another one, and none of them says that somebody replaced the file.
+    pub fn forget_the_numbers_of_files(&mut self) -> Result<usize, StateDbError> {
+        Ok(self.connection.execute(
+            "UPDATE sync_index SET local_number = NULL WHERE local_number IS NOT NULL",
+            [],
+        )?)
     }
 
     /// Records what a look at the cloud read of the object at `path`,
@@ -2804,7 +2917,7 @@ impl DurableStateDb {
         let row = self
             .connection
             .prepare_cached(
-                "SELECT content_hash, size_bytes, local_modified_at_ms, remote_modified_at_ms,
+                "SELECT content_hash, size_bytes, local_modified_at_ms, remote_modified_at_ms, local_number,
                         last_op_id, updated_at_ms, remote_id
                  FROM sync_index WHERE path_text = ?1 AND (hidden_by_rule = 2) = ?2",
             )?
@@ -2814,9 +2927,10 @@ impl DurableStateDb {
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             })
             .optional()?;
@@ -2829,6 +2943,7 @@ impl DurableStateDb {
                 last_op_id,
                 updated_at_ms,
                 remote_id,
+                local_number,
             )| {
                 Ok(SyncIndexEntry {
                     path: path.to_path_buf(),
@@ -2837,6 +2952,7 @@ impl DurableStateDb {
                     local_modified_at: local_modified_at_ms
                         .map(millis_to_system_time)
                         .transpose()?,
+                    local_number: local_number.map(number_from_row),
                     remote_modified_at: remote_modified_at_ms
                         .map(millis_to_system_time)
                         .transpose()?,
@@ -4051,7 +4167,8 @@ impl DurableStateDb {
     pub(crate) fn compare_the_content_of(&mut self, file: &Path) -> Result<(), StateDbError> {
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET local_modified_at_ms = NULL WHERE path_text = ?",
+                "UPDATE sync_index SET local_modified_at_ms = NULL, local_number = NULL
+                 WHERE path_text = ?",
             )?
             .execute(params![path_to_text(file)?])?;
         Ok(())
@@ -4068,7 +4185,7 @@ impl DurableStateDb {
         let (lower, upper) = rows_under_bounds(path)?;
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET local_modified_at_ms = NULL
+                "UPDATE sync_index SET local_modified_at_ms = NULL, local_number = NULL
                  WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)",
             )?
             .execute(params![path_to_text(path)?, lower, upper])?;
@@ -4135,7 +4252,7 @@ impl DurableStateDb {
         let (lower, upper) = rows_under_bounds(directory)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT path_text, content_hash, size_bytes, local_modified_at_ms,
-                    remote_modified_at_ms, last_op_id, updated_at_ms, remote_id
+                    remote_modified_at_ms, last_op_id, updated_at_ms, remote_id, local_number
              FROM sync_index WHERE path_text >= ?1 AND path_text < ?2
              ORDER BY path_text LIMIT ?3",
         )?;
@@ -4151,6 +4268,7 @@ impl DurableStateDb {
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             },
         )?;
@@ -4165,6 +4283,7 @@ impl DurableStateDb {
                 last_op_id,
                 updated_at_ms,
                 remote_id,
+                local_number,
             ) = row?;
             entries.push(SyncIndexEntry {
                 path: path_from_text(path_text),
@@ -4173,6 +4292,7 @@ impl DurableStateDb {
                 local_modified_at: local_modified_at_ms
                     .map(millis_to_system_time)
                     .transpose()?,
+                local_number: local_number.map(number_from_row),
                 remote_modified_at: remote_modified_at_ms
                     .map(millis_to_system_time)
                     .transpose()?,
@@ -5090,11 +5210,12 @@ impl DurableStateDb {
         (remote_from, remote_to): (&str, &str),
         now: SystemTime,
     ) -> Result<usize, StateDbError> {
-        const KINDS: [PendingIntentKind; 4] = [
+        const KINDS: [PendingIntentKind; 5] = [
             PendingIntentKind::Upload,
             PendingIntentKind::Rename,
             PendingIntentKind::Delete,
             PendingIntentKind::Download,
+            PendingIntentKind::CompareContent,
         ];
         let (lower, upper) = rows_under_bounds(from)?;
         let to_prefix = format!("{}{}", path_to_text(to)?, std::path::MAIN_SEPARATOR);
@@ -5102,7 +5223,7 @@ impl DurableStateDb {
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         transaction.execute(
             "DELETE FROM queue_intents
-             WHERE state = ?1 AND path_text = ?2 AND kind IN (?3, ?4, ?5, ?6)",
+             WHERE state = ?1 AND path_text = ?2 AND kind IN (?3, ?4, ?5, ?6, ?7)",
             params![
                 STATE_PENDING,
                 path_to_text(from)?,
@@ -5110,13 +5231,14 @@ impl DurableStateDb {
                 intent_kind_label(KINDS[1]),
                 intent_kind_label(KINDS[2]),
                 intent_kind_label(KINDS[3]),
+                intent_kind_label(KINDS[4]),
             ],
         )?;
         let waiting: Vec<(i64, String, String, Option<String>, i64)> = transaction
             .prepare_cached(
                 "SELECT id, path_text, kind, remote_path_text, approved FROM queue_intents
                  WHERE state = ?1 AND path_text >= ?2 AND path_text < ?3
-                   AND kind IN (?4, ?5, ?6, ?7)
+                   AND kind IN (?4, ?5, ?6, ?7, ?8)
                  ORDER BY id",
             )?
             .query_map(
@@ -5128,6 +5250,7 @@ impl DurableStateDb {
                     intent_kind_label(KINDS[1]),
                     intent_kind_label(KINDS[2]),
                     intent_kind_label(KINDS[3]),
+                    intent_kind_label(KINDS[4]),
                 ],
                 |row| {
                     Ok((
@@ -6938,7 +7061,7 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          CREATE TABLE IF NOT EXISTS queue_intents (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              path_text TEXT NOT NULL,
-             kind TEXT NOT NULL CHECK(kind IN ('upload', 'delete', 'rename', 'download', 'apply_remote_delete', 'reconcile_subtree')),
+             kind TEXT NOT NULL CHECK(kind IN ('upload', 'delete', 'rename', 'download', 'apply_remote_delete', 'reconcile_subtree', 'compare_content')),
              state TEXT NOT NULL CHECK(state IN ('pending', 'leased')),
              priority_rank INTEGER NOT NULL DEFAULT 4 CHECK(priority_rank >= 0),
              enqueued_at_ms INTEGER NOT NULL,
@@ -6994,7 +7117,7 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          CREATE TABLE IF NOT EXISTS failed_intents (
              id INTEGER PRIMARY KEY,
              path_text TEXT NOT NULL,
-             kind TEXT NOT NULL CHECK(kind IN ('upload', 'delete', 'rename', 'download', 'apply_remote_delete', 'reconcile_subtree')),
+             kind TEXT NOT NULL CHECK(kind IN ('upload', 'delete', 'rename', 'download', 'apply_remote_delete', 'reconcile_subtree', 'compare_content')),
              failure_kind TEXT NOT NULL CHECK(failure_kind IN ('authentication', 'permanent')),
              enqueued_at_ms INTEGER NOT NULL,
              failed_at_ms INTEGER NOT NULL,
@@ -7016,6 +7139,9 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              content_hash TEXT NOT NULL,
              size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
              local_modified_at_ms INTEGER,
+             -- What tells the file of this device from another one with its
+             -- size and its time. NULL where the volume does not keep it.
+             local_number INTEGER,
              remote_modified_at_ms INTEGER,
              last_op_id TEXT NOT NULL,
              updated_at_ms INTEGER NOT NULL,
@@ -7680,6 +7806,10 @@ fn validate_state_value(value: &str) -> Result<(), StateDbError> {
     Ok(())
 }
 
+fn number_from_row(number: i64) -> u64 {
+    u64::from_ne_bytes(number.to_ne_bytes())
+}
+
 fn intent_kind_label(kind: PendingIntentKind) -> &'static str {
     match kind {
         PendingIntentKind::Upload => "upload",
@@ -7688,6 +7818,7 @@ fn intent_kind_label(kind: PendingIntentKind) -> &'static str {
         PendingIntentKind::Download => "download",
         PendingIntentKind::ApplyRemoteDelete => "apply_remote_delete",
         PendingIntentKind::ReconcileSubtree => "reconcile_subtree",
+        PendingIntentKind::CompareContent => "compare_content",
     }
 }
 
@@ -7699,6 +7830,7 @@ fn intent_kind_from_label(label: &str) -> Result<PendingIntentKind, StateDbError
         "download" => Ok(PendingIntentKind::Download),
         "apply_remote_delete" => Ok(PendingIntentKind::ApplyRemoteDelete),
         "reconcile_subtree" => Ok(PendingIntentKind::ReconcileSubtree),
+        "compare_content" => Ok(PendingIntentKind::CompareContent),
         other => Err(StateDbError::InvalidIntentKind(other.to_string())),
     }
 }
@@ -10773,6 +10905,23 @@ mod tests {
             let row = database.row_behind_a_cloud_removal(&new.join("a.jpg"));
             assert_eq!(row.expect("read"), None, "a row from before the folder");
         }
+    }
+
+    #[test]
+    fn a_comparison_that_waits_moves_along_with_its_folder() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let [from, to] = ["Photos", "Pics"].map(|name| Path::new("/tmp/vapor-root").join(name));
+        let compare = PendingIntentKind::CompareContent;
+        database
+            .enqueue_intent(&from.join("a.txt"), compare, timestamp_ms(1))
+            .expect("queue");
+        let mirrors = ("/Photos", "/Pics");
+        database
+            .move_waiting_work_under(&from, &to, mirrors, timestamp_ms(2))
+            .expect("move");
+        let waits = |path: &Path| database.queued_kinds_at(path).expect("read");
+        assert!(waits(&from.join("a.txt")).is_empty());
+        assert_eq!(waits(&to.join("a.txt")), [compare]);
     }
 
     /// While the cloud is owed the move of a folder, another folder at the old

@@ -47,6 +47,7 @@ pub mod ipc_service;
 pub mod lane_pace;
 mod left_cloud_folders;
 pub(crate) mod local_hash;
+pub mod local_version;
 pub mod logging;
 pub mod metrics;
 pub mod mirror_source;

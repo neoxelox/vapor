@@ -44,6 +44,7 @@ use vapor_shared::{ProviderErrorKind, SyncMode};
 use crate::event_intents::PendingIntentKind;
 use crate::fs_events::SharedEventPathFilter;
 use crate::local_hash::{SetAsideFile, SetAsideVerdict};
+use crate::local_version::LocalVersion;
 use crate::path_filter::{UnknownRules, ignore_file_state};
 use crate::provider_jobs::{ProviderCall, ProviderCallMode};
 use crate::state_db::{DurableStateDb, HiddenBy, HiddenRows, StateDbError};
@@ -107,7 +108,7 @@ struct LocalEntry {
     path: PathBuf,
     is_dir: bool,
     size_bytes: u64,
-    modified_at: Option<SystemTime>,
+    version: Option<LocalVersion>,
 }
 
 /// What a name of a folder is on each side, as the two listings read
@@ -1400,7 +1401,7 @@ impl ReconcileWalker {
                             path: here.clone(),
                             is_dir: metadata.is_dir(),
                             size_bytes: metadata.len(),
-                            modified_at: metadata.modified().ok(),
+                            version: LocalVersion::of(&metadata),
                         });
                     }
                 }
@@ -2526,7 +2527,7 @@ impl ReconcileWalker {
                         path: entry.path(),
                         is_dir: metadata.is_dir(),
                         size_bytes: metadata.len(),
-                        modified_at: metadata.modified().ok(),
+                        version: LocalVersion::of(&metadata),
                     });
                 }
             }
@@ -2959,10 +2960,14 @@ impl ReconcileWalker {
                         self.pending_dirs.push_back(local.path);
                     }
                     (false, RemoteEntryKind::File) => {
-                        let diverged = local.size_bytes != remote.size_bytes
-                            || touched_since_last_sync(state_db, &local_path, &local)?
+                        let the_cloud_changed = local.size_bytes != remote.size_bytes
                             || remote_touched_since_last_sync(state_db, &local_path, &remote)?;
-                        if diverged {
+                        let here = file_since_last_sync(state_db, &local_path, &local)?;
+                        if here == SinceLastSync::AnotherFile && !the_cloud_changed {
+                            batch.push((local_path, PendingIntentKind::CompareContent, now));
+                            continue;
+                        }
+                        if the_cloud_changed || here != SinceLastSync::Unchanged {
                             match sync_mode {
                                 SyncMode::TwoWay
                                     if only_the_cloud_changed(state_db, &local_path, &local)? =>
@@ -3617,6 +3622,16 @@ fn synced_under_a_third_spelling(
     Ok((third != local_path && third.parent() == Some(directory)).then_some(third))
 }
 
+/// What the row of a file says of the one that is here now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SinceLastSync {
+    Unchanged,
+    /// Another file with the size and the time of the synced one is at the
+    /// path. Its content decides, and only a worker reads it.
+    AnotherFile,
+    Touched,
+}
+
 /// Equal sizes are not enough: a local edit that kept the byte count
 /// (the common case for config files and source edits) is only visible
 /// through the mtime the sync index recorded at the last transfer. No
@@ -3629,15 +3644,29 @@ fn synced_under_a_third_spelling(
 /// of the bytes that went up, and no time vouches for the file that is
 /// here now. The planner hashes the file one time and records its
 /// time, so the next walk passes on the quick check.
-fn touched_since_last_sync(
-    state_db: &DurableStateDb,
+///
+/// A row that has no number yet takes the one of this file, which says nothing
+/// about it.
+fn file_since_last_sync(
+    state_db: &mut DurableStateDb,
     local_path: &Path,
     local: &LocalEntry,
-) -> Result<bool, WalkError> {
-    Ok(match state_db.sync_index(local_path)? {
-        None => true,
-        Some(index) => !index.matches_local(local.size_bytes, local.modified_at),
-    })
+) -> Result<SinceLastSync, WalkError> {
+    let Some(row) = state_db.sync_index(local_path)? else {
+        return Ok(SinceLastSync::Touched);
+    };
+    if row.is_only_another_file(local.size_bytes, local.version) {
+        return Ok(SinceLastSync::AnotherFile);
+    }
+    if !row.is_the_version(local.size_bytes, local.version) {
+        return Ok(SinceLastSync::Touched);
+    }
+    if let Some(version) = local.version
+        && state_db.lacks_the_number_of(&row, local.version)
+    {
+        state_db.set_sync_index_local_version(local_path, version)?;
+    }
+    Ok(SinceLastSync::Unchanged)
 }
 
 /// The index has a row that records the local file's modification
@@ -3649,12 +3678,11 @@ fn only_the_cloud_changed(
     local: &LocalEntry,
 ) -> Result<bool, WalkError> {
     Ok(state_db.sync_index(local_path)?.is_some_and(|index| {
-        index.local_modified_at.is_some()
-            && index.matches_local(local.size_bytes, local.modified_at)
+        index.local_modified_at.is_some() && index.is_the_version(local.size_bytes, local.version)
     }))
 }
 
-/// The cloud-side twin of [`touched_since_last_sync`]: a remote edit
+/// The cloud-side twin of [`file_since_last_sync`]: a remote edit
 /// that kept the byte count is only visible through the remote mtime
 /// the index recorded at the last transfer. A row with no remote time
 /// vouches for nothing either: taken for "not touched", an edit in the
@@ -3714,7 +3742,7 @@ fn swap_made_by_one_side(
         (true, None, true) => local_folder_as_synced(state_db, local_path, is_hidden)?
             .map(OneSidedSwap::FileInCloudOverSyncedFolder),
         // A file here, a folder in the cloud.
-        (false, Some(row), false) if row.matches_local(local.size_bytes, local.modified_at) => {
+        (false, Some(row), false) if row.is_the_version(local.size_bytes, local.version) => {
             Some(OneSidedSwap::FolderInCloudOverSyncedFile)
         }
         (false, None, true) => Some(OneSidedSwap::FileHereOverSyncedFolder),
@@ -3744,9 +3772,8 @@ fn local_folder_as_synced(
         {
             return Ok(None);
         }
-        let unchanged = fs::symlink_metadata(&row.path).is_ok_and(|metadata| {
-            metadata.is_file() && row.matches_local(metadata.len(), metadata.modified().ok())
-        });
+        let unchanged = fs::symlink_metadata(&row.path)
+            .is_ok_and(|metadata| metadata.is_file() && row.is_the_file(&metadata));
         if !unchanged {
             return Ok(None);
         }
@@ -3797,7 +3824,7 @@ fn deleted_in_cloud_while_away(
 ) -> Result<bool, WalkError> {
     Ok(match state_db.sync_index(local_path)? {
         // The guard of each removal here says whether the row is evidence.
-        Some(index) if index.matches_local(local.size_bytes, local.modified_at) => {
+        Some(index) if index.is_the_version(local.size_bytes, local.version) => {
             state_db.row_behind_a_cloud_removal(local_path)?.is_some()
         }
         Some(_) => false,
