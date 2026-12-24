@@ -2628,7 +2628,7 @@ that it does not end keeps its entry. `vapor profiles remove` and `vapor uninsta
 crash left. When the profile has another local folder at the next start,
 that start ends the files in the old one. A file that is not there keeps
 its entry for the next starts, until 30 days after the first one that did
-not find it. These three ask no trash. A file that a
+not find it. The days begin again when the profile had the folder meanwhile. These three ask no trash. A file that a
 program can have open gets its name back or is a conflict copy, also where
 nobody can be asked. A file with no entry is one that a crash
 left before the entry was written. The next scan gives it its name back or
@@ -2653,10 +2653,6 @@ This has limits too:
 - A program that works in a folder can open a file of it in the moment in
   which the folder goes, with the trash off or on another volume. What it
   writes after that is lost.
-- A conflict copy has a name of its own. A rule that you add while an old
-  version waits, and that names exactly that file, does not match the
-  copy, so the copy goes to the cloud. A rule with a wildcard that matches
-  both names hides both.
 - A mirror asks nobody. Its other side decides.
 - A program can have a file in the trash open when the retention of the
   trash ends. The file goes then.
@@ -3855,6 +3851,13 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   identity holds the profile and opens a `root-replaced` decision,
   unless the provider merges the adopted root into it (below, "Two
   cloud roots of one path").
+  A system makes the folder of a mount point before the disk is there. So
+  a folder with no marker at the path of a missing root gets a second
+  look 10 seconds later, and for the cloud folder with the next check after
+  that. Until then the profile stays held for the
+  missing root, the status says that Vapor looks again, and nobody is
+  asked which folder to sync. An answer to the question about the missing
+  root never waits for that look.
   Each root has its own hold, so a root that comes back lifts its own
   hold only. While held, nothing is leased, the status reason names
   the decision, and ingest keeps capturing intent durably. A profile

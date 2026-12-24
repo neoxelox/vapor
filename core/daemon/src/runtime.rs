@@ -294,6 +294,9 @@ struct RootHold {
     /// A hold with no question, while the provider merges the adopted
     /// cloud root into the folder at its path: since when.
     merging: Option<Instant>,
+    /// The hold is for a missing root, and a folder with no identity is at
+    /// its path: since when.
+    unmarked_since: Option<Instant>,
 }
 
 impl RootHold {
@@ -6532,7 +6535,8 @@ impl DaemonRuntime {
         use crate::root_identity::{DECISION_KIND, question, replaced_options};
         if self.root_holds.of(side).is_some_and(|hold| {
             !hold.missing && hold.merging.is_none() && hold.found.is_still(&found)
-        }) {
+        }) || self.waits_for_the_disk_at(side, &found)
+        {
             return Ok(());
         }
         self.note_a_root_merge_that_stopped(side, "asks which folder to sync");
@@ -6560,6 +6564,7 @@ impl DaemonRuntime {
             missing: false,
             found,
             merging: None,
+            unmarked_since: None,
         });
         if self.app.snapshot().run_state != RunState::Paused {
             self.app.set_run_state(RunState::Error, reason);
@@ -6567,9 +6572,52 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// The hold of `side` names why the answer to its question is not
-    /// carried out yet. The status would else go on with the question
-    /// that the user answered.
+    /// Whether the folder that is now at the path of a missing root can be
+    /// the one of a mount point. A system makes it a moment before the disk
+    /// is there, and nobody has to choose a folder then. The hold for the
+    /// missing root goes on, and a second look decides. An answer to the
+    /// question about the missing root never waits for that.
+    fn waits_for_the_disk_at(
+        &mut self,
+        side: crate::root_identity::RootSide,
+        found: &crate::root_identity::FoundFolder,
+    ) -> bool {
+        use constants::engine::{ROOT_CHECK_INTERVAL_SECONDS, UNMARKED_ROOT_SECOND_LOOK_SECONDS};
+        let now = self.clock.now();
+        let asks_the_user = (self.root_holds.of(side))
+            .and_then(|hold| hold.decision_id)
+            .and_then(|id| self.state_db.decision(id).ok().flatten())
+            .is_some_and(|question| question.is_open());
+        let Some(hold) = self.root_holds.slot(side) else {
+            return false;
+        };
+        if !hold.missing || !asks_the_user || found.identity.is_some() {
+            return false;
+        }
+        let begins = hold.unmarked_since.is_none();
+        let since = *hold.unmarked_since.get_or_insert(now);
+        if now.saturating_duration_since(since)
+            >= Duration::from_secs(UNMARKED_ROOT_SECOND_LOOK_SECONDS)
+        {
+            return false;
+        }
+        // The next check comes for that look, and not at its cadence.
+        self.last_root_check_inst = since.checked_sub(Duration::from_secs(
+            ROOT_CHECK_INTERVAL_SECONDS - UNMARKED_ROOT_SECOND_LOOK_SECONDS,
+        ));
+        if begins {
+            let reason = format!(
+                "a folder with no marker of Vapor is at {} now; Vapor looks at it again in a few seconds, and asks when it stays",
+                self.root_text(side)
+            );
+            self.say_why_a_root_answer_waits(side, reason);
+        }
+        true
+    }
+
+    /// The hold of `side` names why it goes on, for example why the answer
+    /// to its question is not carried out yet. The status would else go on
+    /// with the question that the user answered.
     fn say_why_a_root_answer_waits(
         &mut self,
         side: crate::root_identity::RootSide,
@@ -6614,7 +6662,10 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         use crate::root_identity::{MISSING_DECISION_KIND, MissingRoot};
-        if self.root_holds.of(side).is_some_and(|hold| hold.missing) {
+        // A hold that waited for a disk names the missing root again.
+        if (self.root_holds.of(side))
+            .is_some_and(|hold| hold.missing && hold.unmarked_since.is_none())
+        {
             return Ok(());
         }
         let mode = self.sync_scope.sync_mode;
@@ -6654,6 +6705,7 @@ impl DaemonRuntime {
             missing: true,
             found: Default::default(),
             merging: None,
+            unmarked_since: None,
         });
         if self.app.snapshot().run_state != RunState::Paused {
             self.app.set_run_state(RunState::Error, reason);
@@ -6696,6 +6748,7 @@ impl DaemonRuntime {
             missing: false,
             found: Default::default(),
             merging: Some(self.clock.now()),
+            unmarked_since: None,
         });
         if self.app.snapshot().run_state != RunState::Paused {
             self.app.set_run_state(RunState::Starting, reason);
@@ -21391,6 +21444,79 @@ mod tests {
         );
     }
 
+    /// A card comes back: the system makes the folder of the mount point, and
+    /// the disk is there a few seconds later. Another folder stays.
+    #[test]
+    fn a_folder_at_the_path_of_a_missing_root_gets_a_second_look_before_the_question() {
+        let questions = |fixture: &BidirectionalFixture| -> Vec<String> {
+            let open = fixture.runtime.state_db().decisions(false).expect("open");
+            open.into_iter().map(|decision| decision.kind).collect()
+        };
+        for on_this_device in [true, false] {
+            for the_disk_comes in [true, false] {
+                let case = format!("here: {on_this_device}, the disk comes: {the_disk_comes}");
+                let mut fixture = BidirectionalFixture::new();
+                fixture.tick(6_000);
+                let root = if on_this_device {
+                    fixture.watch_root.clone()
+                } else {
+                    fixture.cloud_root.clone()
+                };
+                let away = fixture._temp.path().join("away");
+                std::fs::rename(&root, &away).expect("the disk leaves");
+                for _ in 0..12 {
+                    fixture.tick(6_000);
+                }
+                let missing = crate::root_identity::MISSING_DECISION_KIND;
+                assert_eq!(questions(&fixture), [missing], "{case}");
+
+                std::fs::create_dir(&root).expect("the folder of the mount point");
+                fixture.runtime.last_root_check_inst = None;
+                fixture.runtime.last_cloud_root_attempt_inst = None;
+                for _ in 0..3 {
+                    fixture.tick(1_000);
+                    assert_eq!(questions(&fixture), [missing], "{case}");
+                }
+                let status = fixture.runtime.app().snapshot();
+                assert_eq!(status.run_state, RunState::Error, "{case}");
+                assert!(
+                    status.reason.contains("Vapor looks at it again"),
+                    "{case}: {}",
+                    status.reason
+                );
+                if the_disk_comes {
+                    std::fs::remove_dir(&root).expect("the disk mounts");
+                    std::fs::rename(&away, &root).expect("the disk mounts");
+                }
+                for _ in 0..12 {
+                    fixture.tick(6_000);
+                }
+
+                if the_disk_comes {
+                    assert!(questions(&fixture).is_empty(), "{case}");
+                    let state = fixture.runtime.app().snapshot().run_state;
+                    assert_eq!(state, RunState::Running, "{case}");
+                } else {
+                    let replaced = crate::root_identity::DECISION_KIND;
+                    assert_eq!(questions(&fixture), [replaced], "{case}");
+                    let side = if on_this_device {
+                        crate::root_identity::RootSide::Local
+                    } else {
+                        crate::root_identity::RootSide::Cloud
+                    };
+                    let open = fixture.runtime.state_db().decisions(false).expect("open");
+                    let mode = vapor_shared::SyncMode::TwoWay;
+                    let root = fixture.runtime.root_text(side);
+                    assert_eq!(
+                        open[0].question,
+                        crate::root_identity::question(side, &root, None, mode),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Parks the adopted cloud root away from its path, and puts a
     /// folder that another device adopted at the path, with the files
     /// `theirs`: the root that the other device made first. The
@@ -24112,6 +24238,7 @@ mod tests {
                         missing: true,
                         found: Default::default(),
                         merging: None,
+                        unmarked_since: None,
                     });
                 } else {
                     runtime
@@ -31526,6 +31653,96 @@ mod tests {
         }
         assert_eq!(runtime.conflict_count(), 0);
         assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
+    }
+
+    /// One copy is on both sides already when the rule for its file comes,
+    /// and one is made on this device after that.
+    #[test]
+    fn a_conflict_copy_is_hidden_with_its_file_and_syncs_again_when_the_rule_goes() {
+        const THEIRS: &str = "plan~conflict-other-mac-1766000000000.txt";
+        const OURS: &str = "plan~conflict-this-mac-1766000000001.txt";
+        let fixture = offline_fixture_with_synced("plan.txt", b"the plan");
+        let (here, cloud) = (&fixture.watch_root, &fixture.cloud_root);
+        std::fs::write(cloud.join(THEIRS), b"theirs").expect("a copy");
+        let run = || {
+            let (mut runtime, clock) = fixture.start();
+            tick_for_a_minute(&mut runtime, &clock);
+            runtime
+        };
+        let questions = |runtime: &DaemonRuntime| -> Vec<Option<PathBuf>> {
+            let open = runtime.state_db().decisions(false).expect("decisions");
+            open.into_iter().map(|decision| decision.path).collect()
+        };
+        let runtime = run();
+        assert_eq!(
+            std::fs::read(here.join(THEIRS)).expect("it came"),
+            b"theirs"
+        );
+        assert_eq!(questions(&runtime), [Some(here.join("plan.txt"))]);
+        drop(runtime);
+
+        std::fs::write(here.join(".vaporignore"), "plan.txt\n").expect("rule");
+        std::fs::write(here.join(THEIRS), b"edited while hidden").expect("edit");
+        std::fs::write(here.join(OURS), b"only here").expect("a copy");
+        let runtime = run();
+        assert_eq!(std::fs::read(cloud.join(THEIRS)).expect("cloud"), b"theirs");
+        assert!(!cloud.join(OURS).exists(), "the rule hides the copy too");
+        assert_eq!(
+            questions(&runtime),
+            [Some(here.join("plan.txt"))],
+            "the versions are here, so the user can still choose"
+        );
+        drop(runtime);
+
+        std::fs::remove_file(here.join(".vaporignore")).expect("rule gone");
+        let runtime = run();
+        assert_eq!(
+            std::fs::read(cloud.join(THEIRS)).expect("cloud"),
+            b"edited while hidden"
+        );
+        assert_eq!(
+            std::fs::read(cloud.join(OURS)).expect("cloud"),
+            b"only here"
+        );
+        assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
+    }
+
+    /// The user hides the file while its old version waits, and a program has
+    /// that one open.
+    #[test]
+    fn an_old_version_of_a_file_that_a_rule_hides_now_stays_on_this_device() {
+        let fixture = OfflineFixture::new();
+        let local = fixture.watch_root.join("plan.txt");
+        std::fs::write(&local, b"new").expect("the file");
+        std::fs::write(fixture.watch_root.join(".vaporignore"), "plan.txt\n").expect("rule");
+        let (mut runtime, clock) = start_with_no_trash(&fixture);
+        runtime
+            .files_aside
+            .ask(Arc::new(vapor_platform::InMemoryOpenFiles::answering(
+                |_| vapor_platform::Hold::Program(Some("an editor".to_string())),
+            )));
+        let aside = crate::conflict::aside_path(&local, "waits-for-a-rule-1");
+        std::fs::write(&aside, b"old, and private").expect("the old version");
+        let file = crate::files_aside::FileAside::at(&aside, &local, "replaced")
+            .expect("a look")
+            .expect("a file");
+        runtime.files_aside.files().add(file);
+
+        tick_for_a_minute(&mut runtime, &clock);
+
+        let copy = names_in(&fixture.watch_root)
+            .into_iter()
+            .find(|name| name.starts_with("plan~conflict-"))
+            .expect("the program writes on into the copy");
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join(copy)).expect("the copy"),
+            b"old, and private"
+        );
+        assert!(
+            (names_in(&fixture.cloud_root).iter()).all(|name| !name.starts_with("plan")),
+            "{:?}",
+            names_in(&fixture.cloud_root)
+        );
     }
 
     #[test]

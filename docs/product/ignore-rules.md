@@ -122,6 +122,25 @@ name nothing in git, where Vapor reads them as `/logs` and `logs/`. This
 holds for a rule that hides. A `!` rule in such a form shows nothing, as
 in git: a `!keep.txt` that you indent has no effect.
 
+## Conflict copies
+
+A rule that hides a file hides its conflict copies too: `secret.txt` also
+hides `secret~conflict-macbook-air-1731500000000.txt`. A copy holds what the
+file held, so it is as private as the file. The same goes for a folder that
+has the name of a copy, and for what is in it. Vapor knows a copy by that
+name. A copy that you gave another name is a file of its own, and so is a
+copy whose name was cut because it was too long.
+
+- A copy that is in the cloud when the rule comes stays there, as the file
+  does (§When a rule changes).
+- A rule can also name only the copies: `*~conflict-*` hides them all, on
+  this device and in the cloud, and the files themselves sync.
+- A `!` rule brings no copy of a hidden file back. Give the copy another
+  name, and it syncs like any file.
+- A question about the versions of a file stays open when you hide the
+  file, and you can answer it. The answer changes the files on this device
+  only.
+
 ## Capitals and accents
 
 A rule takes a name as the disk of the local folder does.

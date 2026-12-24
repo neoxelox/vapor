@@ -236,14 +236,31 @@ pub fn parse_conflict_copy_name(file_name: &str) -> Option<ConflictCopyName> {
     }
     let rest = &file_name[marker_index + CONFLICT_MARKER.len()..];
     // The generator splits the original name at its last dot, so the
-    // copy's extension is whatever follows the last dot after the
-    // marker (device ids are hostname-derived slugs; they never
-    // contain dots).
+    // copy's extension is whatever follows the last dot after the marker.
+    // A name with no extension has none, and a device id that a person set
+    // can hold a dot: `.env~conflict-studio.local-1766000000000`.
     let (meta, extension) = match rest.rfind('.') {
         Some(index) => rest.split_at(index),
         None => (rest, ""),
     };
+    let (device_id, timestamp_ms, sequence, extension) = parse_conflict_copy_meta(meta)
+        .map(|(device_id, at, sequence)| (device_id, at, sequence, extension))
+        .or_else(|| {
+            parse_conflict_copy_meta(rest)
+                .map(|(device_id, at, sequence)| (device_id, at, sequence, ""))
+        })?;
 
+    Some(ConflictCopyName {
+        canonical_file_name: format!("{stem}{extension}"),
+        device_id,
+        timestamp_ms,
+        sequence,
+    })
+}
+
+/// The device id, the time, and the sequence of
+/// `{device_id}-{timestamp_ms}[-{seq}]`.
+fn parse_conflict_copy_meta(meta: &str) -> Option<(String, u64, Option<u64>)> {
     let segments: Vec<&str> = meta.split('-').collect();
     let timestamp_index = segments
         .iter()
@@ -258,13 +275,7 @@ pub fn parse_conflict_copy_name(file_name: &str) -> Option<ConflictCopyName> {
         [seq] => Some(seq.parse::<u64>().ok()?),
         _ => return None,
     };
-
-    Some(ConflictCopyName {
-        canonical_file_name: format!("{stem}{extension}"),
-        device_id,
-        timestamp_ms,
-        sequence,
-    })
+    Some((device_id, timestamp_ms, sequence))
 }
 
 /// The original a conflict copy belongs to.
@@ -1565,6 +1576,9 @@ mod tests {
             ("Makefile", "dev", 1_750_000_000_123),
             (".env", "mbp2", 1_750_000_000_123),
             ("archive.tar.gz", "work-mac-2", 1_750_000_000_123),
+            // An id that a person set.
+            (".env", "studio.local", 1_750_000_000_123),
+            ("notes.txt", "studio.local-2", 1_750_000_000_123),
         ];
         for (original, device_id, timestamp_ms) in cases {
             let derived = conflict_copy_path(

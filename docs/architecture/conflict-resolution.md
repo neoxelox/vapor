@@ -84,6 +84,14 @@ and the files themselves are the durable conflict record:
   A name that holds the marker twice (a copy of a copy) is read at its
   last marker.
 
+The ignore rules read a copy by its own name and by the one of its
+original (`EventPathFilter::deciding_rule`): a rule that hides the original
+hides each copy of it. An upload of a file that the user hid cannot be
+undone. The question about a hidden file stays open while a copy is on this
+device. A copy that never synced gets no new one once its upload left the
+queue: a question is made from the sync index and from the uploads that
+wait. During a pause such an upload waits, so a question can open then.
+
 What the user answers is a decision, the same kind of question as a
 missing root (`data-flow.md` §Decisions), so every surface lists and
 answers one thing: `vapor decisions`. A `conflict`

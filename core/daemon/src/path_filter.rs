@@ -956,8 +956,8 @@ impl EventPathFilter {
         let Some(normalized) = self.below_the_root(path) else {
             return is_internal_artifact(path);
         };
-        let path = AskedPath::new(&normalized, self.fold);
-        is_internal(&path) || self.deciding_rule(&path, is_folder).is_some()
+        is_internal(&AskedPath::new(&normalized, self.fold))
+            || self.deciding_rule(&normalized, is_folder).is_some()
     }
 
     /// `path` relative to the watch root, as the rules read it. `None` for
@@ -967,8 +967,16 @@ impl EventPathFilter {
         (!normalized.is_empty()).then_some(normalized)
     }
 
-    fn deciding_rule(&self, path: &AskedPath<'_>, is_folder: &dyn Fn() -> bool) -> Option<usize> {
-        ignoring_rule(&self.rules, &self.matcher, self.fold, path, is_folder)
+    fn deciding_rule(&self, path: &str, is_folder: &dyn Fn() -> bool) -> Option<usize> {
+        let ignored = |path: &str| {
+            let path = AskedPath::new(path, self.fold);
+            ignoring_rule(&self.rules, &self.matcher, self.fold, &path, is_folder)
+        };
+        ignored(path).or_else(|| {
+            with_the_names_of_originals(path)
+                .iter()
+                .find_map(|path| ignored(path))
+        })
     }
 
     /// Whether the rules can hide `path` under another spelling of its names
@@ -987,6 +995,12 @@ impl EventPathFilter {
         let Some(normalized) = self.below_the_root(path) else {
             return false;
         };
+        std::iter::once(&normalized)
+            .chain(&with_the_names_of_originals(&normalized))
+            .any(|path| self.may_hide_a_spelling_of(path))
+    }
+
+    fn may_hide_a_spelling_of(&self, normalized: &str) -> bool {
         let is_asked_as_written = match normalized.is_ascii() {
             true => !self.matcher.written.is_empty() || self.matcher.can_miss_an_ascii_path,
             false => !self.matcher.written_not_ascii.is_empty(),
@@ -994,7 +1008,7 @@ impl EventPathFilter {
         if is_asked_as_written || !self.matcher.has_allow_rules {
             return is_asked_as_written;
         }
-        let path = AskedPath::new(&normalized, self.fold);
+        let path = AskedPath::new(normalized, self.fold);
         let mut an_ignore_rule_names_it = false;
         each_match(&self.matcher.key, &path.hides, |owner| {
             an_ignore_rule_names_it |= owner.action == RuleAction::Ignore;
@@ -1007,11 +1021,10 @@ impl EventPathFilter {
     /// Vapor's own files, which no rule decides and no user misses.
     pub fn ignored_by_rule(&self, path: &Path, is_folder: bool) -> Option<&str> {
         let normalized = self.below_the_root(path)?;
-        let path = AskedPath::new(&normalized, self.fold);
-        if is_internal(&path) {
+        if is_internal(&AskedPath::new(&normalized, self.fold)) {
             return None;
         }
-        self.deciding_rule(&path, &|| is_folder)
+        self.deciding_rule(&normalized, &|| is_folder)
             .map(|index| self.rules[index].pattern.as_str())
     }
 
@@ -1040,6 +1053,42 @@ impl EventPathFilter {
             .chain(rules)
             .collect()
     }
+}
+
+/// `path` with the names of originals in place of the names of conflict
+/// copies in it, in each combination: `a~C/b~C.txt` gives `a~C/b.txt`,
+/// `a/b~C.txt`, and `a/b.txt`, where `~C` is the part that marks a copy.
+/// Empty for a path with no such name.
+///
+/// A copy holds what its original held, so a rule that hides the original
+/// hides the copy, whatever the copy is called. A `!` rule for the copy
+/// changes nothing: `!*.txt` before `secret.txt` names each copy of that file
+/// and was not written for one.
+fn with_the_names_of_originals(path: &str) -> Vec<String> {
+    /// Ten names of copies in one path. A name has room for seven.
+    const MOST_COMBINATIONS: usize = 1024;
+    if !path.contains(constants::conflict::COPY_MARKER) {
+        return Vec::new();
+    }
+    let mut found = vec![String::new()];
+    for name in path.split('/') {
+        let mut forms = vec![name.to_string()];
+        // A copy of a copy has two originals.
+        while let Some(copy) = crate::conflict::parse_conflict_copy_name(&forms[forms.len() - 1]) {
+            forms.push(copy.canonical_file_name);
+        }
+        found = (found.iter())
+            .flat_map(|above| {
+                forms.iter().map(move |form| match above.is_empty() {
+                    true => form.clone(),
+                    false => format!("{above}/{form}"),
+                })
+            })
+            .take(MOST_COMBINATIONS)
+            .collect();
+    }
+    // The first one is the path as it is written.
+    found.split_off(1)
 }
 
 /// Whether `spelled` is the path of `folder`, a folder of this device
@@ -1332,20 +1381,26 @@ impl FoundIgnoreFiles {
             return true;
         };
         let normalized = normalize_relative_path(relative_path);
-        let path = AskedPath::new(&normalized, first.fold);
-        if is_internal(&path) {
+        if is_internal(&AskedPath::new(&normalized, first.fold)) {
             return false;
         }
         let folders_above = || {
             std::iter::successors(nearest, |place| self.folders[*place].above)
                 .map(|place| &self.folders[place])
         };
-        let decision = std::iter::once(last)
-            .chain(folders_above().map(|folder| &folder.vaporignore))
-            .chain(folders_above().map(|folder| &folder.gitignore))
-            .chain(std::iter::once(first))
-            .find_map(|rules| rules.decides(&path, is_folder));
-        decision != Some(RuleAction::Ignore)
+        let is_ignored = |path: &String| {
+            let path = AskedPath::new(path, first.fold);
+            let decision = std::iter::once(last)
+                .chain(folders_above().map(|folder| &folder.vaporignore))
+                .chain(folders_above().map(|folder| &folder.gitignore))
+                .chain(std::iter::once(first))
+                .find_map(|rules| rules.decides(&path, is_folder));
+            decision == Some(RuleAction::Ignore)
+        };
+        !is_ignored(&normalized)
+            && !with_the_names_of_originals(&normalized)
+                .iter()
+                .any(is_ignored)
     }
 
     /// All rules in the order in which they apply: `first`, each
@@ -2616,6 +2671,9 @@ mod tests {
         assert!(asks(&["/*", "!/ΟΔΟΣ/"], "ΟΔΟΣ/a.txt"));
         assert!(asks(&["/*", "!/Strasse/"], "Strasse/a.txt"));
         assert!(!asks(&["build/", "!Strasse/"], "Strasse/a.txt"));
+        // A conflict copy asks as its original does.
+        let copy = "Strasse~conflict-mac-1766000000000.txt";
+        assert!(asks(&["Strasse.txt", "!/Strasse.txt"], copy));
     }
 
     /// The folder of an ignore file is that folder under each spelling, and
@@ -3048,6 +3106,76 @@ mod tests {
         // A folder that a later rule includes again is not excluded.
         assert!(!filter.should_ignore_kind(&watch_root.join("cache"), true));
         assert!(!filter.should_ignore(&watch_root.join("cache/kept/note.txt")));
+    }
+
+    /// A copy holds what its original held, so it is hidden with it.
+    #[test]
+    fn a_rule_that_hides_a_file_hides_its_conflict_copies() {
+        const COPY: &str = "~conflict-mac-mini-2-1766000000000";
+        // The rules, a path, and whether it is hidden.
+        let cases = [
+            ("secret.txt", format!("secret{COPY}.txt"), true),
+            ("secret.txt", format!("docs/secret{COPY}-2.txt"), true),
+            ("/secret.txt", format!("docs/secret{COPY}.txt"), false),
+            (".env", format!(".env{COPY}"), true),
+            // A copy of a copy.
+            ("secret.txt", format!("secret{COPY}{COPY}.txt"), true),
+            // A wildcard that names the original and not the copy.
+            ("report.*", format!("report{COPY}.md"), true),
+            ("???.txt", format!("abc{COPY}.txt"), true),
+            ("???.txt", format!("abcd{COPY}.txt"), false),
+            // One that names the copy only.
+            ("*-1766*", format!("report{COPY}.md"), true),
+            // The `!` rule was not written for the copy.
+            ("*\n!*.txt\nsecret.txt", format!("secret{COPY}.txt"), true),
+            ("*\n!*.txt\nsecret.txt", format!("public{COPY}.txt"), false),
+            ("*.txt\n!public*.txt", format!("public{COPY}.txt"), false),
+            // A folder gets such a name when it clashed with a file.
+            ("build/", format!("build{COPY}/out.o"), true),
+            ("build/", format!("build{COPY}"), false),
+            ("src/gen.rs", format!("src{COPY}/gen{COPY}.rs"), true),
+            // A rule for copies in a folder that is a copy itself now.
+            (
+                "docs/*~conflict-*",
+                format!("docs{COPY}/plan{COPY}.txt"),
+                true,
+            ),
+            ("docs/*~conflict-*", format!("docs{COPY}/plan.txt"), false),
+            // The user gave the device this id.
+            (
+                ".env",
+                ".env~conflict-studio.local-1766000000000".into(),
+                true,
+            ),
+            // The user gave these names.
+            ("secret.txt", "secret~conflict-notes.txt".to_string(), false),
+            ("secret.txt", "secret-copy.txt".to_string(), false),
+        ];
+        for (rules, path, is_hidden) in cases {
+            let (_guard, root) = create_test_directory();
+            fs::write(root.join(".vaporignore"), rules).expect("rules");
+            let filter = EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default());
+            let path = root.join(path);
+
+            assert_eq!(
+                filter.should_ignore_kind(&path, false),
+                is_hidden,
+                "{rules:?}: {}",
+                path.display()
+            );
+            assert_eq!(filter.ignored_by_rule(&path, false).is_some(), is_hidden);
+            if path.parent() == Some(&root) {
+                let options = EventPathFilterOptions::default();
+                let mut walk = RulesOnTheWay::new(&root, &options);
+                let entered = walk.enter(&root, Entered::default()).expect("known rules");
+                assert_eq!(
+                    walk.let_sync(&path, false, entered),
+                    !is_hidden,
+                    "{rules:?}: {} on the way",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[test]
