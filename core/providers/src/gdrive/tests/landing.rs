@@ -206,6 +206,7 @@ fn a_move_into_a_folder_that_went_to_the_trash_did_not_land() {
             &RemotePath::new("t/p/x.txt").expect("path"),
             "dev-op-move",
             Some(&RemotePath::new("t/p").expect("path")),
+            None,
         );
 
         let refused = moved.err().map(|error| error.kind);

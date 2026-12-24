@@ -1634,6 +1634,11 @@ fn the_files_of_the_pair_are_the_synced_ones(
 /// stored the answer, or by another device. Nothing is moved then.
 /// Only an id says so: a file at `to` can hold other content, and a
 /// folder with no id can be another folder.
+///
+/// The look and the move are two requests, and another device can put a new
+/// object at `from` between them. So the request names the object that the look
+/// found. A look that found nothing ends the move: nobody compared what
+/// is at `from` after it.
 fn move_unless_made(
     provider: &dyn Provider,
     from: &RemotePath,
@@ -1642,15 +1647,19 @@ fn move_unless_made(
     source: &MoveSource,
     folder_known: Option<&RemotePath>,
 ) -> Result<MoveDone, ProviderError> {
-    if !source_is_at(provider, from, source)?
-        && let MoveSource::Id(id) = source
-        && let Some(found) = provider.stat(to)?
-        && found.kind == vapor_providers::RemoteEntryKind::Directory
-        && found.id.as_deref() == Some(id.as_str())
-    {
-        return Ok(MoveDone::Earlier { op_id: found.op_id });
-    }
-    match provider.move_object(from, to, op_id, folder_known) {
+    let Some(found) = source_at(provider, from, source)? else {
+        if let MoveSource::Id(id) = source
+            && let Some(found) = provider.stat(to)?
+            && found.kind == vapor_providers::RemoteEntryKind::Directory
+            && found.id.as_deref() == Some(id.as_str())
+        {
+            return Ok(MoveDone::Earlier { op_id: found.op_id });
+        }
+        return Err(ProviderError::not_found(format!(
+            "move source {from} does not exist"
+        )));
+    };
+    match provider.move_object(from, to, op_id, folder_known, Some(&found)) {
         Ok(()) => Ok(MoveDone::Now),
         Err(error) if error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed => {
             Ok(MoveDone::NameIsThere(error))
@@ -1659,25 +1668,23 @@ fn move_unless_made(
     }
 }
 
-/// Whether an object is at `from`, with a refusal for a move when it
-/// is not the one that the index holds. An object that is not there
-/// passes: the move says so itself. The look and the move are two
-/// requests, so the cloud can change the object between them.
-fn source_is_at(
+/// The object at `from`, with a refusal for a move when it is not the one
+/// that the index holds.
+fn source_at(
     provider: &dyn Provider,
     from: &RemotePath,
     source: &MoveSource,
-) -> Result<bool, ProviderError> {
+) -> Result<Option<vapor_providers::RemoteEntry>, ProviderError> {
     let Some(found) = provider.stat(from)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let refused = |why: &str| Err(ProviderError::precondition_failed(why.to_string()));
     match source {
-        MoveSource::Id(id) if found.id.as_deref() == Some(id.as_str()) => Ok(true),
+        MoveSource::Id(id) if found.id.as_deref() == Some(id.as_str()) => Ok(Some(found)),
         MoveSource::Id(_) => {
             refused("the cloud object at the old path is another one than the index holds")
         }
-        MoveSource::NoId if found.id.is_none() => Ok(true),
+        MoveSource::NoId if found.id.is_none() => Ok(Some(found)),
         MoveSource::NoId => refused("the index holds no id to compare the cloud object with"),
         MoveSource::Files(files) => {
             for (path, mark) in files {
@@ -1688,9 +1695,9 @@ fn source_is_at(
                     );
                 }
             }
-            Ok(true)
+            Ok(Some(found))
         }
-        MoveSource::File(Some(mark)) if mark.is_of(&found) => Ok(true),
+        MoveSource::File(Some(mark)) if mark.is_of(&found) => Ok(Some(found)),
         MoveSource::File(_) => {
             refused("the cloud file at the old path can be another one than the index holds")
         }

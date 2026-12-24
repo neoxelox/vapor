@@ -675,6 +675,7 @@ mod tests {
     fn requests(cloud: &Cloud) -> Vec<(&'static str, Request)> {
         let of_a = || RemotePrecondition::HashEquals(hash_hex_of_bytes(b"adopted a.txt"));
         let seen = cloud.entry("a.txt");
+        let seen_to_move = cloud.entry("sub/b.txt");
         let unlisted = UnlistedObject {
             id: "00".to_string(),
             name: "gone".to_string(),
@@ -722,9 +723,10 @@ mod tests {
             ),
             (
                 "a move",
-                Box::new(|cloud| {
+                Box::new(move |cloud| {
                     let (from, to) = (remote("sub/b.txt"), remote("new/b.txt"));
-                    cloud.provider.move_object(&from, &to, "op-2", None)
+                    let seen = Some(&seen_to_move);
+                    cloud.provider.move_object(&from, &to, "op-2", None, seen)
                 }),
             ),
             (
@@ -997,11 +999,19 @@ mod tests {
         let steps: [(&str, bool, Step); 8] = [
             ("a move", true, |cloud| {
                 let (from, to) = (remote("sub/b.txt"), remote("c.txt"));
-                cloud.provider.move_object(&from, &to, "op", None)
+                let seen = cloud.entry("sub/b.txt");
+                swap_when_the_root_is_open(&cloud.root);
+                cloud
+                    .provider
+                    .move_object(&from, &to, "op", None, Some(&seen))
             }),
             ("a move into a new folder", true, |cloud| {
                 let (from, to) = (remote("sub/b.txt"), remote("new/c.txt"));
-                cloud.provider.move_object(&from, &to, "op", None)
+                let seen = cloud.entry("sub/b.txt");
+                swap_when_the_root_is_open(&cloud.root);
+                cloud
+                    .provider
+                    .move_object(&from, &to, "op", None, Some(&seen))
             }),
             ("a deletion", true, |cloud| {
                 let seen = cloud.entry("a.txt");
@@ -1345,9 +1355,12 @@ mod tests {
                 }));
             });
             let (from, to) = (remote("a.txt"), remote("empty/report.txt"));
+            let seen = cloud.entry("a.txt");
             ON_A_SHARE.set(Some(true));
             let answer = if act == "a move" {
-                cloud.provider.move_object(&from, &to, "op", None)
+                cloud
+                    .provider
+                    .move_object(&from, &to, "op", None, Some(&seen))
             } else {
                 cloud.upload("empty/report.txt", RemotePrecondition::Absent)
             };
@@ -1646,7 +1659,10 @@ mod tests {
             }),
             ("a move", "empty/x", "adopted a.txt", |cloud| {
                 let (from, to) = (remote("a.txt"), remote("empty/x"));
-                cloud.provider.move_object(&from, &to, "op", None)
+                let seen = cloud.entry("a.txt");
+                cloud
+                    .provider
+                    .move_object(&from, &to, "op", None, Some(&seen))
             }),
             (
                 "a move of a folder",
@@ -1654,7 +1670,10 @@ mod tests {
                 "adopted sub/b.txt",
                 |cloud| {
                     let (from, to) = (remote("sub"), remote("empty/x"));
-                    cloud.provider.move_object(&from, &to, "op", None)
+                    let seen = cloud.entry("sub");
+                    cloud
+                        .provider
+                        .move_object(&from, &to, "op", None, Some(&seen))
                 },
             ),
         ];

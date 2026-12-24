@@ -6318,8 +6318,9 @@ mod tests {
             to: &vapor_providers::RemotePath,
             op_id: &str,
             folder_known: Option<&vapor_providers::RemotePath>,
+            seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.move_object(from, to, op_id, folder_known)
+            self.inner.move_object(from, to, op_id, folder_known, seen)
         }
         fn poll_changes(
             &self,
@@ -13073,8 +13074,9 @@ mod tests {
             to: &vapor_providers::RemotePath,
             op_id: &str,
             folder_known: Option<&vapor_providers::RemotePath>,
+            seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.move_object(from, to, op_id, folder_known)
+            self.inner.move_object(from, to, op_id, folder_known, seen)
         }
         fn poll_changes(
             &self,

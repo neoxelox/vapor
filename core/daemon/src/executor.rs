@@ -23973,12 +23973,13 @@ mod tests {
             to: &RemotePath,
             op_id: &str,
             folder_known: Option<&RemotePath>,
+            seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<(), ProviderError> {
             if from.as_str() == self.stored {
                 self.taken.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             self.takes(to)?;
-            self.inner.move_object(from, to, op_id, folder_known)
+            self.inner.move_object(from, to, op_id, folder_known, seen)
         }
         fn begin_download(
             &self,
@@ -30388,9 +30389,9 @@ mod tests {
         /// objects by id finds the object by its path, then removes it
         /// by its id.
         delete_by_id: bool,
-        /// Whether the next move fails as a request that never reached
-        /// the cloud.
-        refuse_next_move: bool,
+        /// The next `stat` of this path fails as a request that never
+        /// reached the cloud.
+        refuse_next_stat_of: Option<String>,
         /// The cloud paths that hold something, so that no move goes there.
         names_there: Vec<String>,
         /// The moves that were refused for one of them.
@@ -30497,6 +30498,10 @@ mod tests {
             let mut answer = self.inner.stat(path);
             let mut state = self.held.state.lock().expect("held");
             state.stats.push(path.as_str().to_string());
+            let is_this_one = |refused: &mut String| refused == path.as_str();
+            if state.refuse_next_stat_of.take_if(is_this_one).is_some() {
+                return Err(ProviderError::transient("the cloud did not answer"));
+            }
             if let Ok(Some(entry)) = &mut answer {
                 entry.id = state.ids.get(path.as_str()).cloned();
             }
@@ -30567,9 +30572,10 @@ mod tests {
             to: &RemotePath,
             op_id: &str,
             folder_known: Option<&RemotePath>,
+            seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<(), ProviderError> {
             self.held.wait_while(|state| state.hold_moves);
-            let (refused, is_taken) = {
+            let is_taken = {
                 let mut state = self.held.state.lock().expect("held");
                 state.move_tries += 1;
                 let is_taken = state.names_there.iter().any(|name| name == to.as_str());
@@ -30577,15 +30583,27 @@ mod tests {
                     let refused = (from.as_str().to_string(), to.as_str().to_string());
                     state.moves_refused.push(refused);
                 }
-                (std::mem::take(&mut state.refuse_next_move), is_taken)
+                is_taken
             };
-            if refused {
-                return Err(ProviderError::transient("the cloud did not answer"));
-            }
             if is_taken {
                 return Err(ProviderError::precondition_failed("the name is there"));
             }
-            self.inner.move_object(from, to, op_id, folder_known)?;
+            // The ids are of this fake, and the volume below knows none of them.
+            // An object with none is compared there.
+            let below = seen.filter(|seen| seen.id.is_none());
+            let id = self
+                .held
+                .state
+                .lock()
+                .expect("held")
+                .ids
+                .get(from.as_str())
+                .cloned();
+            if seen.is_some_and(|seen| seen.id != id) {
+                return Err(ProviderError::move_source_is_another(from));
+            }
+            self.inner
+                .move_object(from, to, op_id, folder_known, below)?;
             self.held
                 .state
                 .lock()
@@ -34477,16 +34495,22 @@ mod tests {
         std::fs::remove_dir_all(fixture.cloud_root.join("Photos")).expect("removed in the cloud");
         start_the_move_of_the_renamed_folder(&mut fixture);
         fixture.run_on_worker_threads();
-        assert_eq!(held.state.lock().expect("held").move_tries, 1);
-        held.state.lock().expect("held").refuse_next_move = true;
+        // Each try looks at the old name two times: before it reads the files
+        // that the pair rests on, and before it moves.
+        let looks = || {
+            (held.stats().iter())
+                .filter(|path| *path == "Photos")
+                .count()
+        };
+        assert_eq!(looks(), 2);
+        held.state.lock().expect("held").refuse_next_stat_of = Some("Photos".to_string());
 
         run_the_queue_to_its_end(&mut fixture);
 
-        // Each wait, the failure, and the try after the last wait.
-        assert_eq!(
-            held.state.lock().expect("held").move_tries,
-            constants::engine::MOVE_SETTLE_MAX_DEFERRALS as usize + 2
-        );
+        // Each wait, the failure, and the try after the last wait. The failure
+        // ended its try at the first look.
+        let tries = constants::engine::MOVE_SETTLE_MAX_DEFERRALS as usize + 2;
+        assert_eq!(looks(), 2 * tries - 1);
         assert!(
             fixture.state_db.name_carries().expect("read").is_empty(),
             "the move is given up"
@@ -34734,6 +34758,8 @@ mod tests {
         run_the_queue_to_its_end(&mut fixture);
 
         assert_eq!(held.state.lock().expect("held").move_tries, 0);
+        // A move begins with a look at the old name.
+        assert!(!held.stats().iter().any(|path| path == "Photos"));
         assert!(has_row(&fixture, "Photos/f00.txt"));
         assert_eq!(
             std::fs::read(fixture.local_root.join("photos/b.txt")).expect("the file"),

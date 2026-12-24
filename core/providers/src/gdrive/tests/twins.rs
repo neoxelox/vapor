@@ -2656,6 +2656,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
                 &RemotePath::new("other.txt").expect("path"),
                 "dev-x-op8",
                 None,
+                None,
             )
             .err(),
         // A folder that an upload would make inside the own folder.
@@ -3366,6 +3367,7 @@ fn a_write_to_an_object_in_a_later_folder_waits_for_the_merge() {
             &b,
             &RemotePath::new("c.txt").expect("path"),
             "dev-x-op9",
+            None,
             None,
         )
         .expect_err("the move waits");

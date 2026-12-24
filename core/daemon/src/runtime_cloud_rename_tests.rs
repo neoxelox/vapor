@@ -31,6 +31,8 @@ mod file_moved_over;
 mod file_numbers;
 #[path = "runtime_late_move_tests.rs"]
 mod late_moves;
+#[path = "runtime_move_source_tests.rs"]
+mod move_sources;
 #[path = "runtime_same_folder_tests.rs"]
 mod same_folder;
 #[path = "runtime_same_shape_tests.rs"]
@@ -56,6 +58,8 @@ mod unknown_rules;
 
 /// A change of the cloud root, at the stat of a path with a count.
 type OnStat = (String, usize, Box<dyn FnOnce(&Path) + Send>);
+/// The same for a change right after the cloud looked.
+type AfterStat = (String, usize, Box<dyn FnOnce(&IdCloud) + Send>);
 
 /// What the cloud keeps: the id of each object, the changes feed, and
 /// a count of what a daemon asked of it.
@@ -115,6 +119,9 @@ struct CloudBook {
     /// Another device changes the cloud just before the cloud answers
     /// the stat of the path with this count.
     on_stat: Option<OnStat>,
+    /// Another device changes the cloud after it looked for the stat of the
+    /// path with this count, and before that answer is here.
+    after_stat: Option<AfterStat>,
     /// The reads of the content of a file that a daemon asked for, by
     /// path.
     hash_reads: BTreeMap<String, usize>,
@@ -735,11 +742,14 @@ impl Provider for IdProvider {
     }
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
         self.answers()?;
-        let (written_first, change) = {
+        let (written_first, change, change_after) = {
             let mut book = self.cloud.book();
             let count = book.stats.entry(path.as_str().to_string()).or_default();
             *count += 1;
             let count = *count;
+            let is_this_one =
+                |(at, at_count, _): &mut AfterStat| at == path.as_str() && *at_count == count;
+            let change_after = book.after_stat.take_if(is_this_one);
             if book.stat_fails_at.as_deref() == Some(path.as_str()) {
                 return Err(ProviderError::transient("the cloud did not answer"));
             }
@@ -757,7 +767,7 @@ impl Provider for IdProvider {
                 }
                 _ => None,
             };
-            (written_first, change)
+            (written_first, change, change_after)
         };
         if let Some(file) = written_first {
             std::fs::write(
@@ -784,7 +794,11 @@ impl Provider for IdProvider {
                 id: None,
             }));
         }
-        Ok(found.map(|entry| self.with_id(entry)))
+        let found = found.map(|entry| self.with_id(entry));
+        if let Some((_, _, change)) = change_after {
+            change(&self.cloud);
+        }
+        Ok(found)
     }
     fn look_for_removal(
         &self,
@@ -948,6 +962,7 @@ impl Provider for IdProvider {
         to: &RemotePath,
         op_id: &str,
         folder_known: Option<&RemotePath>,
+        seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
         self.answers()?;
         let fault = self.cloud.book().next_move.take();
@@ -965,16 +980,29 @@ impl Provider for IdProvider {
             let ids = (!book.without_ids).then_some(&book.ids);
             ids.and_then(|ids| ids.get(from.as_str()).cloned())
         };
+        let id_there = self.cloud.book().ids.get(from.as_str()).cloned();
+        let asked = seen.and_then(|seen| seen.id.as_ref());
+        if asked.is_some() && id_there.as_ref() != asked {
+            return Err(ProviderError::move_source_is_another(from));
+        }
         let writes = self.cloud.book().writes.clone();
         writes.pass();
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
-        let is_at = id.and_then(|id| self.cloud.path_of(&id));
+        let is_at = id.as_deref().map(|id| self.cloud.path_of(id));
         let from = &match is_at {
-            Some(path) => RemotePath::new(path).expect("path"),
-            None => from.clone(),
+            Some(Some(path)) => RemotePath::new(path).expect("path"),
+            // The object left while the request was on its way.
+            Some(None) if asked.is_some() => {
+                return Err(ProviderError::move_source_is_another(from));
+            }
+            _ => from.clone(),
         };
-        self.inner.move_object(from, to, op_id, folder_known)?;
+        // The volume below does not know the ids of this cloud. An object with
+        // none is compared there.
+        let below = seen.filter(|seen| seen.id.is_none());
+        self.inner
+            .move_object(from, to, op_id, folder_known, below)?;
         drop(turn);
         let landed = self.cloud.book().landed.clone();
         landed.pass();
