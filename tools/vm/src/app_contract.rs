@@ -5,6 +5,7 @@
 //! The contract installs and removes the app of the machine that it runs
 //! on, so it passes the same guard as the contract of the service.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use vapor_platform::app_install::contract::AppInstallHost;
 use vapor_platform::app_install::{AppInstall, AppProcess};
 use vapor_shared::constants::install as names;
 
+use crate::scenario::{CLOUD_ROOT, LOCAL_ROOT};
 use crate::service_contract::check_machine;
 
 /// How long the app of a guest gets to start.
@@ -35,6 +37,9 @@ const EXECUTABLES: [&str; 3] = [
 pub struct NativeAppHost {
     app: NativeAppInstall,
     installer: PathBuf,
+    /// Why an install failed. Each point installs, so the ones after it
+    /// would wait for the same thing again.
+    failed: RefCell<Option<String>>,
 }
 
 impl NativeAppHost {
@@ -45,18 +50,14 @@ impl NativeAppHost {
         // A guest only: the line above refuses any other machine.
         #[allow(clippy::disallowed_methods)]
         let app = NativeAppInstall::for_current_user().map_err(|error| error.to_string())?;
-        Ok(Self { app, installer })
-    }
-}
-
-impl AppInstallHost for NativeAppHost {
-    type Install = NativeAppInstall;
-
-    fn app_install(&self) -> &Self::Install {
-        &self.app
+        Ok(Self {
+            app,
+            installer,
+            failed: RefCell::default(),
+        })
     }
 
-    fn install(&self) -> Result<(), String> {
+    fn install_and_start(&self) -> Result<(), String> {
         self.app.end_app().map_err(|error| error.to_string())?;
         // What an earlier point put at the places of the install.
         root(&[
@@ -76,6 +77,18 @@ impl AppInstallHost for NativeAppHost {
             "-bool",
             "true",
         ])?;
+        // An app with no profile opens its setup, and registers nothing
+        // before Start.
+        run(&[
+            "/bin/sh",
+            "-c",
+            &format!(
+                "/bin/mkdir -p \"$HOME/{LOCAL_ROOT}\" \"$HOME/{CLOUD_ROOT}\" \
+                 && {command} config set localRoot \"$HOME/{LOCAL_ROOT}\" \
+                 && {command} config set cloudRoot \"$HOME/{CLOUD_ROOT}\"",
+                command = names::MACOS_COMMAND_PATH
+            ),
+        ])?;
         wait_until(PATIENCE, "the app to run", || {
             let runs = || {
                 self.app
@@ -89,6 +102,22 @@ impl AppInstallHost for NativeAppHost {
             self.login_item_registered()
         })
         .map_err(|failure| failure.to_string())
+    }
+}
+
+impl AppInstallHost for NativeAppHost {
+    type Install = NativeAppInstall;
+
+    fn app_install(&self) -> &Self::Install {
+        &self.app
+    }
+
+    fn install(&self) -> Result<(), String> {
+        if let Some(why) = &*self.failed.borrow() {
+            return Err(format!("not tried again after: {why}"));
+        }
+        self.install_and_start()
+            .inspect_err(|why| *self.failed.borrow_mut() = Some(why.clone()))
     }
 
     /// `sfltool` prints the records of the background task manager of
