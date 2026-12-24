@@ -49,6 +49,8 @@ pub struct Share {
     pub served: PathBuf,
     /// The same folder as this device has it.
     pub mounted: PathBuf,
+    /// And as one more device has it.
+    second: Option<PathBuf>,
 }
 
 impl Share {
@@ -83,6 +85,7 @@ impl Share {
             // The servers refuse a folder under a home.
             served: Path::new("/private/var").join(&name),
             mounted: directory.join(format!("{kind}-mnt")),
+            second: None,
             name,
         };
         let served = share.served.display().to_string();
@@ -149,15 +152,29 @@ impl Share {
 
     /// Mounts the share, as a user who connects to it.
     pub fn mount(&self) -> Result<(), Failure> {
-        std::fs::create_dir_all(&self.mounted)?;
+        self.mount_at(&self.mounted, "127.0.0.1")
+    }
+
+    /// The folder for one more device: a second mount, which shares no
+    /// answer of the server with the first. macOS mounts an SMB share one
+    /// time for each address of the server, so this one has another address.
+    pub fn for_a_second_device(&mut self) -> Result<PathBuf, Failure> {
+        let second = self.mounted.with_extension("2");
+        self.mount_at(&second, "[::1]")?;
+        self.second = Some(second.clone());
+        Ok(second)
+    }
+
+    fn mount_at(&self, place: &Path, smb_server: &str) -> Result<(), Failure> {
+        std::fs::create_dir_all(place)?;
         let mut last = Failure::new("no try to mount the share");
         // The server needs a moment after its start.
         for _ in 0..20 {
             let tried = match self.protocol {
                 Protocol::Smb => run(Command::new("mount_smbfs")
                     .arg("-N")
-                    .arg(format!("//{ACCOUNT}:{PASSWORD}@127.0.0.1/{}", self.name))
-                    .arg(&self.mounted)),
+                    .arg(format!("//{ACCOUNT}:{PASSWORD}@{smb_server}/{}", self.name))
+                    .arg(place)),
                 Protocol::Nfs => sudo(&[
                     "mount",
                     "-t",
@@ -165,7 +182,7 @@ impl Share {
                     "-o",
                     "vers=3,resvport,nolocks,soft,timeo=100",
                     &format!("127.0.0.1:{}", self.served.display()),
-                    &self.mounted.display().to_string(),
+                    &place.display().to_string(),
                 ]),
             };
             match tried {
@@ -186,6 +203,10 @@ impl Share {
 
 impl Drop for Share {
     fn drop(&mut self) {
+        if let Some(second) = &self.second {
+            let _ = sudo(&["umount", "-f", &second.display().to_string()]);
+            let _ = std::fs::remove_dir(second);
+        }
         let _ = self.leave();
         let _ = std::fs::remove_dir(&self.mounted);
         match self.protocol {

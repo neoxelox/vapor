@@ -34,13 +34,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use vapor_platform::fs_ops::{NodeId, node_of_metadata};
+use vapor_platform::fs_ops::{Asked, NodeId, node_of_metadata};
 use vapor_platform::fs_watch::{
     FsWatcher, WatchEvent, WatchEventKind, start_native_watcher_with_error_handler,
 };
 use vapor_shared::constants;
 
-use super::{FileVersion, VolumeEdge, claim, is_internal_file_name};
+use super::{FileVersion, VolumeEdge, claim, is_internal_file_name, taken_root};
 use crate::logging;
 use crate::tags::OpIdTagStore;
 use crate::{
@@ -120,6 +120,9 @@ pub(crate) struct ChangesFeed {
     /// takes it after the ring and holds it while it reads folders, so
     /// a listing waits for that part of a poll.
     folders: Mutex<FolderPrints>,
+    /// The folders that came and that the engine walks: the next poll
+    /// reports each as one that has to be walked, after the events.
+    to_walk: Mutex<BTreeSet<PathBuf>>,
 }
 
 /// One print of each folder of the cloud folder that a listing or the
@@ -837,8 +840,9 @@ impl FeedRing {
     }
 
     /// Looks at each path that waits, and reports the ones that stayed
-    /// the same for their quiet window. One stat for each path, and one
-    /// more reading of the mounts for the paths that are gone.
+    /// the same for their quiet window. One stat for each path, a question
+    /// to the server of a share for one that is due, and one more reading
+    /// of the mounts for the paths that are gone.
     fn release_settled(
         &mut self,
         root: &Path,
@@ -850,6 +854,9 @@ impl FeedRing {
         let FeedRing {
             settling, refusals, ..
         } = self;
+        let is_shared =
+            !settling.is_empty() && taken_root::is_a_folder_on_a_share(root).unwrap_or(false);
+        let mut asked = Asked::default();
         let mut mounts_now: Option<VolumeEdge> = None;
         let mut done = Vec::new();
         let mut reports = Vec::new();
@@ -881,7 +888,15 @@ impl FeedRing {
                 continue;
             }
             let path = waiting.remote_path.to_local(root);
-            let found = claim::metadata_at(&path);
+            // On a share two looks can give the same old answer, so the
+            // last one before the report asks the server.
+            let found = if !is_shared {
+                claim::metadata_at(&path)
+            } else if waiting.is_quiet(now) {
+                claim::metadata_now(&path, &mut asked)
+            } else {
+                claim::remembered_at(&path)
+            };
             match &found {
                 // Something that is not a folder is at the path: a
                 // print there is the print of a folder that left.
@@ -1079,6 +1094,7 @@ impl ChangesFeed {
             poll_time: Arc::new(Mutex::new(None)),
             waiting_for_writer: Mutex::new(Vec::new()),
             folders: Mutex::new(FolderPrints::default()),
+            to_walk: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -1257,6 +1273,27 @@ impl ChangesFeed {
         }
     }
 
+    /// Has the engine walk the folder at `path`, which came. It is one event
+    /// too, so that it can be the other half of a removal.
+    pub(crate) fn hand_in_a_folder(&self, path: PathBuf) {
+        self.to_walk
+            .lock()
+            .expect("changes feed walk mutex poisoned")
+            .insert(path.clone());
+        self.hand_in(path, WatchEventKind::Created);
+    }
+
+    /// Takes a change of the root that no watcher reports.
+    pub(crate) fn hand_in(&self, path: PathBuf, kind: WatchEventKind) {
+        let observed_at = self.time_of_poll().unwrap_or_else(SystemTime::now);
+        // The receiver lives as long as this feed.
+        let _ = self.sender.send(WatchEvent {
+            path,
+            kind,
+            observed_at,
+        });
+    }
+
     pub(crate) fn poll_within(
         &self,
         root: &Path,
@@ -1337,14 +1374,31 @@ impl ChangesFeed {
         // that time can be, for a feed with no clock.
         if let Some(newest) = events.iter().map(|event| event.observed_at).max() {
             let found_gone_at = now.map_or(newest, |now| now.max(newest));
+            let to_walk = std::mem::take(
+                &mut *self
+                    .to_walk
+                    .lock()
+                    .expect("changes feed walk mutex poisoned"),
+            );
             let batch = Batch {
                 root,
                 tags,
                 edge,
                 now,
                 found_gone_at,
+                to_walk: &to_walk,
             };
             batch.take(&mut ring, &mut folders, events);
+            // After the moves of the batch: the walk is of the new place.
+            for folder in &to_walk {
+                if let Some(path) = RemotePath::from_local(root, folder) {
+                    ring.push(change_of(
+                        &path,
+                        RemoteChangeKind::FolderMoved,
+                        found_gone_at,
+                    ));
+                }
+            }
         }
         if let Some(now) = now {
             ring.release_settled(root, tags, edge, &mut folders, now);
@@ -1369,6 +1423,8 @@ struct Batch<'a> {
     now: Option<SystemTime>,
     /// When an object that is gone now was found gone.
     found_gone_at: SystemTime,
+    /// The folders that the engine walks, so the feed does not.
+    to_walk: &'a BTreeSet<PathBuf>,
 }
 
 /// A folder that appeared and the removed folder that it is.
@@ -1651,6 +1707,9 @@ impl Batch<'_> {
             moved.push(pair);
         }
         for (folder, observed_at) in walks {
+            if self.to_walk.contains(&folder) {
+                continue;
+            }
             let mut reported = 0usize;
             self.report_directory_files(
                 folders,

@@ -194,10 +194,22 @@ fn adopt_on_a_share(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
+    let is_written = || {
+        io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "another device writes the marker of the cloud folder at this moment",
+        )
+    };
     let (mut file, _) = fs_ops::OpenFolder::open(root)?
-        .look_at_file(Path::new(constants::provider::ROOT_MARKER_FILE_NAME))?;
+        .look_at_file(Path::new(constants::provider::ROOT_MARKER_FILE_NAME))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock => is_written(),
+            _ => error,
+        })?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
+    // On SMB nobody can replace the file while it is open here.
+    drop(file);
     if let Some(there) = marker_in(&bytes) {
         return Ok(there);
     }
@@ -215,10 +227,7 @@ fn adopt_on_a_share(
         }
     };
     if since.elapsed() < LONGEST_WRITE {
-        return Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            "another device writes the marker of the cloud folder at this moment",
-        ));
+        return Err(is_written());
     }
     std::fs::rename(stage_marker(root, &marker)?, &target)?;
     Ok(marker)

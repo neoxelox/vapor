@@ -19,7 +19,7 @@ use vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME;
 use crate::ProviderError;
 use crate::root_marker;
 
-use super::claim;
+use super::{FileVersion, claim};
 
 #[cfg(test)]
 thread_local! {
@@ -28,6 +28,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// Every volume is a network share while this is set.
     pub(super) static ON_A_SHARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Another device has each file open to write while this is set.
+    pub(super) static OPEN_ELSEWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A read of a marker fails with this, after as many good ones as the
     /// number says.
     pub(super) static READ_FAILS: std::cell::Cell<Option<(usize, io::ErrorKind)>> =
@@ -36,12 +38,24 @@ thread_local! {
     static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn is_on_a_share(open: &fs::File) -> bool {
+pub(super) fn is_on_a_share(open: &fs::File) -> bool {
     #[cfg(test)]
     if ON_A_SHARE.get() {
         return true;
     }
     fs_ops::is_on_a_shared_volume(open)
+}
+
+/// Whether the folder at `path` is on a network share. The error says that
+/// no folder is there, or that the system did not say. A pipe at the path
+/// does not hold the call.
+pub(super) fn is_a_folder_on_a_share(path: &Path) -> io::Result<bool> {
+    let folder = OpenFolder::open(path)?;
+    #[cfg(test)]
+    if ON_A_SHARE.get() {
+        return Ok(cfg!(unix));
+    }
+    Ok(folder.is_on_a_shared_volume())
 }
 
 /// The state of the marker file when its content was read last and held the
@@ -80,6 +94,20 @@ impl TakenRoot {
 
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The path and the identity of the root, which tell it from another one.
+    pub(super) fn key(&self) -> String {
+        format!(
+            "{}\0{}",
+            self.path.display(),
+            self.identity.as_deref().unwrap_or_default()
+        )
+    }
+
+    /// Whether other devices can write there with no word to this one.
+    pub(super) fn is_on_a_share(&self) -> bool {
+        is_a_folder_on_a_share(&self.path).unwrap_or(false)
     }
 
     pub(super) fn has_an_identity(&self) -> bool {
@@ -234,7 +262,31 @@ impl OpenRoot {
 
     /// The file at `path` as the server of a share has it now.
     pub(super) fn look_at_file(&self, path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+        #[cfg(test)]
+        if OPEN_ELSEWHERE.get() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         self.folder.look_at_file(self.below(path)?)
+    }
+
+    /// The version of the file at `path`, as its folder lists it.
+    pub(super) fn listed(&self, path: &Path) -> io::Result<FileVersion> {
+        let (len, modified) = self.folder.listed(self.below(path)?)?;
+        Ok(FileVersion {
+            len,
+            modified: Some(modified),
+        })
+    }
+
+    /// What is at `path`, or that nothing is, as the server of a share says.
+    pub(super) fn look_at(&self, path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+        self.folder
+            .look_at(self.below(path)?, &mut fs_ops::Asked::default())
+    }
+
+    /// The folder at `path` as the server of a share has it now.
+    pub(super) fn look_at_folder(&self, path: &Path) -> io::Result<fs::Metadata> {
+        self.folder.look_at_folder(self.below(path)?)
     }
 
     pub(super) fn open_file(&self, path: &Path) -> io::Result<fs::File> {
@@ -994,6 +1046,132 @@ mod tests {
         assert_eq!(there, "a newer version");
     }
 
+    /// No watcher tells of what another device does on a share. The next round
+    /// of looks does, and the poll reports it as any change.
+    #[cfg(unix)]
+    #[test]
+    fn a_poll_on_a_share_reports_what_another_device_did() {
+        use super::super::looks;
+        use crate::{ChangesPoll, RemoteChangeKind};
+        let cloud = cloud_with(native(), true);
+        ON_A_SHARE.set(true);
+        let mut cursor = None;
+        let mut poll = |seconds: u64| {
+            looks::LATER.set(Duration::from_secs(seconds));
+            let answer = cloud.provider.poll_changes(cursor.as_deref(), 100);
+            let ChangesPoll::Page(page) = answer.expect("poll") else {
+                panic!("the cursor expired");
+            };
+            cursor = Some(page.next_cursor);
+            let mut changes: Vec<(String, RemoteChangeKind)> = page
+                .changes
+                .into_iter()
+                .map(|change| (change.path.as_str().to_string(), change.kind))
+                .collect();
+            changes.sort_by(|a, b| a.0.cmp(&b.0));
+            changes
+        };
+        for folder in ["", "sub", "empty", "left"] {
+            let folder = RemotePath::new(folder).unwrap_or_else(|_| RemotePath::root());
+            cloud.provider.enumerate(&folder).expect("the scan");
+        }
+        assert_eq!(poll(0), [], "the baseline");
+        assert_eq!(poll(40), [], "nothing changed");
+
+        // This device and another one.
+        cloud
+            .upload("empty/ours.txt", RemotePrecondition::Absent)
+            .expect("upload");
+        fs::write(cloud.root.join("sub/theirs.txt"), "theirs").expect("a new file");
+        fs::write(cloud.root.join("a.txt"), "a longer save").expect("a save");
+        fs::remove_file(cloud.root.join("sub/b.txt")).expect("a removal");
+        fs::create_dir(cloud.root.join("new")).expect("a new folder");
+        fs::write(cloud.root.join("new/in.txt"), "in it").expect("a file in it");
+        assert_eq!(poll(60), [], "the next round is not due");
+        let found = poll(80);
+        looks::LATER.set(Duration::ZERO);
+        ON_A_SHARE.set(false);
+        // The engine walks the new folder.
+        assert_eq!(
+            found,
+            [
+                ("a.txt", RemoteChangeKind::CreatedOrModified),
+                ("new", RemoteChangeKind::FolderMoved),
+                ("sub/b.txt", RemoteChangeKind::Removed),
+                ("sub/theirs.txt", RemoteChangeKind::CreatedOrModified),
+            ]
+            .map(|(path, kind)| (path.to_string(), kind))
+        );
+    }
+
+    /// Another device saves with a backup, and this one asked for the name in
+    /// the moment in which it was empty. The system remembers that nothing is
+    /// there. No scan, no poll, and no look takes the file for removed. The
+    /// same when it remembers a file at the name of a folder on the way.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_answer_that_a_name_is_free_removes_nothing() {
+        for remembered in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
+            an_old_answer_removes_nothing(remembered);
+        }
+    }
+
+    #[cfg(unix)]
+    fn an_old_answer_removes_nothing(remembered: io::ErrorKind) {
+        use super::super::looks;
+        use crate::ChangesPoll;
+        let cloud = cloud_with(native(), true);
+        let listed = |folder: &RemotePath| -> Vec<String> {
+            let entries = cloud.provider.enumerate(folder).expect("list");
+            let names = entries.iter().map(|entry| entry.path.as_str());
+            names.map(str::to_string).collect()
+        };
+        ON_A_SHARE.set(true);
+        for folder in [RemotePath::root(), remote("sub")] {
+            listed(&folder);
+        }
+        let poll = |cursor: Option<&str>, seconds: u64| {
+            looks::LATER.set(Duration::from_secs(seconds));
+            match cloud.provider.poll_changes(cursor, 100).expect("poll") {
+                ChangesPoll::Page(page) => page,
+                ChangesPoll::CursorExpired => panic!("the cursor expired"),
+            }
+        };
+        let start = poll(None, 0);
+        let first = poll(Some(&start.next_cursor), 40);
+        for path in ["sub", "sub/b.txt", "a.txt"] {
+            let path = cloud.root.join(path);
+            claim::NOT_THERE_BEFORE.with_borrow_mut(|paths| paths.insert(path, remembered));
+        }
+        // The folder changed, so the round lists it.
+        fs::write(cloud.root.join("sub/new.txt"), "new").expect("a new file");
+        fs::write(cloud.root.join("one-more.txt"), "new").expect("a new file");
+        let second = poll(Some(&first.next_cursor), 80);
+        let found = (listed(&RemotePath::root()), listed(&remote("sub")));
+        let stat = cloud.provider.stat(&remote("sub/b.txt"));
+        claim::NOT_THERE_BEFORE.with_borrow_mut(|paths| paths.clear());
+        looks::LATER.set(Duration::ZERO);
+        ON_A_SHARE.set(false);
+
+        let mut changed: Vec<_> = second
+            .changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.kind.clone()))
+            .collect();
+        changed.sort_by(|a, b| a.0.cmp(b.0));
+        assert_eq!(
+            changed,
+            [
+                ("one-more.txt", crate::RemoteChangeKind::CreatedOrModified),
+                ("sub/new.txt", crate::RemoteChangeKind::CreatedOrModified),
+            ]
+        );
+        assert!(stat.expect("stat").is_some());
+        assert!(found.0.contains(&"a.txt".to_string()), "{found:?}");
+        assert!(found.0.contains(&"sub".to_string()), "{found:?}");
+        assert!(found.1.contains(&"sub/b.txt".to_string()), "{found:?}");
+    }
+
     /// A share has no exchange of two files either. A save of another device
     /// that comes before the last look stays.
     #[cfg(unix)]
@@ -1023,6 +1201,105 @@ mod tests {
                 answer.expect("the upload lands");
                 assert_eq!(there, "from this device");
             }
+        }
+    }
+
+    /// The rounds hold the version that the system opened, so nothing asks
+    /// the server for more. The file that another device put there meanwhile
+    /// is news to the next round.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_of_the_version_before_does_not_hide_the_new_one() {
+        use super::super::looks;
+        use crate::ChangesPoll;
+        let cloud = cloud_with(native(), true);
+        let file = cloud.root.join("a.txt");
+        ON_A_SHARE.set(true);
+        cloud.provider.enumerate(&RemotePath::root()).expect("list");
+        let poll = |cursor: Option<&str>, seconds: u64| {
+            looks::LATER.set(Duration::from_secs(seconds));
+            match cloud.provider.poll_changes(cursor, 100).expect("poll") {
+                ChangesPoll::Page(page) => page,
+                ChangesPoll::CursorExpired => panic!("the cursor expired"),
+            }
+        };
+        let start = poll(None, 0);
+        let first = poll(Some(&start.next_cursor), 40);
+        super::super::AFTER_THE_FILE_IS_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&file).expect("removed");
+                fs::write(&file, "a new file").expect("a new file");
+            }));
+        });
+        let download = cloud.download("a.txt");
+        let second = poll(Some(&first.next_cursor), 80);
+        looks::LATER.set(Duration::ZERO);
+        ON_A_SHARE.set(false);
+        download.expect("the version before is whole");
+        let changed: Vec<_> = second.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(changed, ["a.txt"]);
+    }
+
+    /// Another device has the file open to write, as an office program does
+    /// for as long as a document is open. An upload over it waits with that
+    /// reason until it is closed. A download has no reason to wait.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_waits_for_a_file_that_is_open_elsewhere_and_a_download_does_not() {
+        let cloud = cloud_with(native(), true);
+        let there = || fs::read_to_string(cloud.root.join("a.txt")).expect("file");
+        let upload = || {
+            let of_a = RemotePrecondition::HashEquals(hash_hex_of_bytes(b"adopted a.txt"));
+            cloud.upload("a.txt", of_a)
+        };
+        ON_A_SHARE.set(true);
+        OPEN_ELSEWHERE.set(true);
+        let read = (
+            cloud.download("a.txt"),
+            cloud.provider.content_hash(&remote("a.txt")),
+        );
+        let waits = upload();
+        OPEN_ELSEWHERE.set(false);
+        let while_open = there();
+        let ends = upload();
+        ON_A_SHARE.set(false);
+        read.0.expect("a download");
+        assert_eq!(read.1.expect("a hash"), hash_hex_of_bytes(b"adopted a.txt"));
+        let error = waits.expect_err("the file is open");
+        assert_eq!(error.kind, ProviderErrorKind::SourceChanged);
+        assert!(error.message.contains("open"), "{}", error.message);
+        assert_eq!(while_open, "adopted a.txt");
+        ends.expect("the upload lands");
+        assert_eq!(there(), "from this device");
+    }
+
+    /// The system gives an open the file that had the name before. Neither
+    /// its content nor its hash counts as the one of the new file.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_that_shows_the_file_before_reads_nothing() {
+        type Step = fn(&Cloud) -> Result<(), ProviderError>;
+        let steps: [(&str, Step); 2] = [
+            ("a download", |cloud| cloud.download("a.txt")),
+            ("a hash", |cloud| {
+                cloud.provider.content_hash(&remote("a.txt")).map(drop)
+            }),
+        ];
+        for (what, step) in steps {
+            let cloud = cloud_with(native(), true);
+            let (file, aside) = (cloud.root.join("a.txt"), cloud.root.join("before.txt"));
+            super::super::AFTER_THE_FILE_IS_OPEN.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::rename(&file, aside).expect("a backup");
+                    fs::write(&file, "a new file").expect("a new file");
+                }));
+            });
+            ON_A_SHARE.set(true);
+            let (first, second) = (step(&cloud), step(&cloud));
+            ON_A_SHARE.set(false);
+            let error = first.expect_err("it is another file");
+            assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{what}");
+            second.unwrap_or_else(|error| panic!("{what}: {error:?}"));
         }
     }
 
@@ -1106,6 +1383,22 @@ mod tests {
         assert_eq!(moved.len(), 1);
         let back = fs::read_to_string(&moved[0]).expect("file");
         assert_eq!(back, "of the user");
+        // A long name too, and the first name next to it is claimed as well.
+        let long = format!("{}.txt", "n".repeat(245));
+        fs::write(entry.join("notes.txt"), "again").expect("file");
+        fs::write(entry.join(&long), "long").expect("file");
+        fs::write(root.join(&long), &claim).expect("claim");
+        fs::rename(&moved[0], root.join("back.txt")).expect("the user moves it");
+        fs::write(&moved[0], &claim).expect("one more claim");
+        moved.clear();
+        super::super::comparing::put_back_into(&taken, &entry, root, "2026-12-24", &mut moved)
+            .expect("both files are back");
+        let mut back: Vec<_> = moved
+            .iter()
+            .map(|path| fs::read_to_string(path).expect("file"))
+            .collect();
+        back.sort();
+        assert_eq!(back, ["again", "long"]);
         let there = fs::read_to_string(root.join("notes.txt")).expect("claim");
         assert_eq!(there, claim);
     }

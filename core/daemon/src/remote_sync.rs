@@ -671,7 +671,9 @@ impl RemotePoller {
         let page_landed = Arc::clone(&self.page_landed);
         self.reads.started += 1;
         let read = (self.reads.started, now);
+        let under_load = throttle_state == ThrottleState::Throttled;
         let mut call = ProviderCall::start(mode, "poll-changes", move || {
+            provider.set_under_load(under_load);
             let page = provider.poll_changes(
                 cursor.as_deref(),
                 constants::engine::REMOTE_CHANGES_PAGE_MAX,

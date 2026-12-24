@@ -41,6 +41,7 @@ mod cloud_trash;
 mod comparing;
 mod deletions;
 mod feed;
+mod looks;
 mod taken_root;
 mod trash_room;
 
@@ -51,6 +52,7 @@ pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, purge
 pub use deletions::LeftFolder;
 pub use feed::ManualFeedHandle;
 
+use std::cell::RefCell;
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Write};
@@ -256,6 +258,10 @@ thread_local! {
     /// two files, right before the last look at the file.
     static BEFORE_THE_LAST_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once when a file was opened to read its content, before the
+    /// look that says which file has the name.
+    static AFTER_THE_FILE_IS_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -318,6 +324,9 @@ pub struct FilesystemProvider {
     /// Where a compared deletion keeps its object until the comparison
     /// ends ([`comparing`]).
     comparing: comparing::ComparingArea,
+    /// What the engine was told of a cloud folder on a network share, to
+    /// find what other devices change there.
+    looks: Arc<looks::Looks>,
 }
 
 /// The mount points inside the cloud root, as one reading of the
@@ -553,6 +562,7 @@ impl FilesystemProvider {
             held_identity: Mutex::new(HeldIdentity::default()),
             deletions: Arc::default(),
             comparing: comparing::ComparingArea::of(constants::profile::DEFAULT_PROFILE_ID),
+            looks: Arc::default(),
         }
     }
 
@@ -1450,6 +1460,14 @@ impl FilesystemProvider {
     ) -> Result<(crate::RemoteListing, LeftOut), ProviderError> {
         let root = taken.path();
         let mut unsyncable = Vec::new();
+        // The time first: a change in the middle of the listing is found by
+        // the next look.
+        let time_on_a_share = taken.is_on_a_share().then(|| {
+            taken
+                .open()
+                .and_then(|open| open.look_at_folder(resolved)?.modified())
+                .ok()
+        });
         let edge = self.volume_edge(root);
         let mut left_out = Vec::new();
         let reader = fs::read_dir(resolved).map_err(|error| {
@@ -1565,6 +1583,11 @@ impl FilesystemProvider {
             )
         {
             self.feed.note_listed_folder(directory, resolved, &first);
+        }
+        if let Some(time) = time_on_a_share {
+            self.looks.of_root(taken.key());
+            self.looks
+                .note_listed(directory, time, looks::entries_in(&entries));
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1695,7 +1718,126 @@ impl Default for FilesystemProvider {
     }
 }
 
+/// The share as a round of looks sees it: the root stays open for the part of
+/// one poll.
+struct ShareNow<'a> {
+    taken: &'a TakenRoot,
+    open: OpenRoot,
+    edge: &'a VolumeEdge,
+    /// Many names can go from one folder: one question for all of them.
+    asked: RefCell<fs_ops::Asked>,
+}
+
+impl ShareNow<'_> {
+    fn path_of(&self, remote: &RemotePath) -> PathBuf {
+        remote.to_local(self.taken.path())
+    }
+
+    /// The entry at `path`, when it is one that a listing shows the engine.
+    fn entry_of(&self, path: &Path, metadata: &fs::Metadata) -> Option<looks::Entry> {
+        if self.edge.entry_is_beyond(path, metadata) {
+            return None;
+        }
+        if metadata.is_dir() {
+            return Some(looks::Entry::Folder);
+        }
+        metadata
+            .is_file()
+            .then(|| looks::Entry::File(FileVersion::of_metadata(metadata)))
+    }
+}
+
+impl looks::Share for ShareNow<'_> {
+    fn time_of(&self, folder: &RemotePath) -> io::Result<Option<SystemTime>> {
+        let folder = self.open.look_at_folder(&self.path_of(folder))?;
+        Ok(folder.modified().ok())
+    }
+
+    fn entries_of(&self, folder: &RemotePath) -> io::Result<looks::Listing> {
+        *self.asked.borrow_mut() = fs_ops::Asked::default();
+        let mut listing = looks::Listing::default();
+        for entry in fs::read_dir(self.path_of(folder))? {
+            let entry = entry?;
+            let (path, name) = (entry.path(), entry.file_name());
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if is_internal_file_name(name)
+                || folder.join(name).is_err()
+                || self.edge.mount_at_or_above(&path).is_some()
+            {
+                continue;
+            }
+            match claim::metadata_at(&path) {
+                Ok(metadata) => {
+                    if let Some(entry) = self.entry_of(&path, &metadata) {
+                        listing.entries.insert(name.into(), entry);
+                    }
+                }
+                Err(error) if nothing_is_there(&error) && claim::is_at(&path) => {}
+                // Listed, and not there: it went right after, or a program
+                // has it open that was removed. Or nobody may look at it.
+                Err(error)
+                    if nothing_is_there(&error)
+                        || error.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    listing.in_doubt.insert(name.into());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(listing)
+    }
+
+    fn entry_at(&self, path: &RemotePath) -> io::Result<Option<looks::Entry>> {
+        let path = self.path_of(path);
+        if is_stored_otherwise(&path)? {
+            return Ok(None);
+        }
+        match claim::metadata_now(&path, &mut self.asked.borrow_mut()) {
+            Ok(metadata) => Ok(self.entry_of(&path, &metadata)),
+            Err(error) if nothing_is_there(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn is_still_the_root(&self) -> bool {
+        self.taken.look().is_ok()
+    }
+}
+
 impl FilesystemProvider {
+    /// Goes on with the looks at a cloud folder on a share, and hands what
+    /// they found to the feed. A share that does not answer says nothing.
+    fn look_around(&self, taken: &TakenRoot, edge: &VolumeEdge) {
+        let Ok(open) = taken.open() else {
+            return;
+        };
+        self.looks.of_root(taken.key());
+        let started = Instant::now();
+        let part = Duration::from_millis(constants::provider::SHARE_LOOKS_PER_POLL_MILLIS);
+        let now = looks::now();
+        let share = ShareNow {
+            taken,
+            open,
+            edge,
+            asked: RefCell::default(),
+        };
+        let news = self.looks.go_on(&share, now, || started.elapsed() >= part);
+        for news in news {
+            let path = news.path.to_local(taken.path());
+            if news.came_with_content {
+                self.feed.hand_in_a_folder(path);
+            } else {
+                self.feed.hand_in(path, news.kind);
+            }
+        }
+    }
+
+    fn looks_are_due(&self) -> bool {
+        self.looks.is_due(looks::now())
+    }
+
     /// The move of [`Provider::move_object`]. The folders on the way and the
     /// rename are made below the open root.
     fn move_in(
@@ -1823,6 +1965,7 @@ impl FilesystemProvider {
             }
             _ => cannot_move(&error),
         })?;
+        self.looks.note_own_move(from, to);
         // A tag goes by the path. In another folder it would be on a file
         // that nobody moved.
         if taken.look().is_err() {
@@ -1849,13 +1992,12 @@ impl FilesystemProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let (resolved, root) = self.resolve_with_root(&request.remote_path)?;
         let taken = taken.at(&root);
-        let opened = if holds_no_object(&resolved) {
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        } else {
-            taken.open().and_then(|open| open.open_file(&resolved))
-        };
-        let source = match opened.and_then(claim::no_claim) {
+        let told = self.looks.version_of(&request.remote_path);
+        let source = match open_to_read(&taken, &resolved, told) {
             Ok(source) => source,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(is_open_elsewhere(&request.remote_path));
+            }
             Err(error) if nothing_is_there(&error) => {
                 self.still_in_scope(&request.remote_path, &root)?;
                 return Err(ProviderError::not_found(format!(
@@ -2361,18 +2503,13 @@ impl Provider for FilesystemProvider {
         self.of_the_taken_root(
             |taken| -> Result<String, ProviderError> {
                 let (resolved, root) = self.resolve_with_root(path)?;
-                let hashed = if holds_no_object(&resolved) {
-                    Err(io::Error::from(io::ErrorKind::NotFound))
-                } else {
-                    taken
-                        .at(&root)
-                        .open()
-                        .and_then(|open| open.open_file(&resolved))
-                        .and_then(claim::no_claim)
-                        .and_then(|file| hash_hex_of_open_file(file, HashAlgorithm::Sha256))
-                };
+                let hashed = open_to_read(&taken.at(&root), &resolved, None)
+                    .and_then(|file| hash_hex_of_open_file(file, HashAlgorithm::Sha256));
                 match hashed {
                     Ok(hash) => Ok(hash),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        Err(is_open_elsewhere(path))
+                    }
                     Err(error) if nothing_is_there(&error) => {
                         self.still_in_scope(path, &root)?;
                         Err(ProviderError::not_found(format!(
@@ -2609,6 +2746,7 @@ impl Provider for FilesystemProvider {
                     planned_hash: request.planned_hash,
                     room,
                     root: taken.at(&root),
+                    looks: self.looks.clone(),
                     finished: false,
                 }))
             },
@@ -2629,10 +2767,14 @@ impl Provider for FilesystemProvider {
         _op_id: &str,
         seen: Option<&RemoteEntry>,
     ) -> Result<DeleteOutcome, ProviderError> {
-        self.of_the_taken_root(
+        let outcome = self.of_the_taken_root(
             |taken| self.delete_in(taken, path, seen),
             |outcome| *outcome == DeleteOutcome::Removed,
-        )
+        )?;
+        if outcome == DeleteOutcome::Removed {
+            self.looks.note_own(path, None);
+        }
+        Ok(outcome)
     }
 
     fn remove_unlisted(
@@ -2716,11 +2858,18 @@ impl Provider for FilesystemProvider {
                 let _ =
                     self.sweep_comparing(&root, |_| false, deletions::NextSweep::AtTheNextStart);
                 let edge = self.volume_edge(&root);
+                if cursor.is_some() && self.looks_are_due() && taken.is_on_a_share() {
+                    self.look_around(&taken, &edge);
+                }
                 self.feed
                     .poll_within(&root, &self.tags, &edge, cursor, max_changes)
             },
             |_| false,
         )
+    }
+
+    fn set_under_load(&self, under_load: bool) {
+        self.looks.set_slow(under_load);
     }
 
     fn set_deleted_retention(&self, retention: Option<std::time::Duration>) {
@@ -3011,6 +3160,23 @@ fn stored_under_another_spelling(resolved: &Path) -> Option<PathBuf> {
         vapor_shared::paths::StoredSpelling::Other(stored) => Some(stored),
         _ => None,
     }
+}
+
+/// [`stored_under_another_spelling`] for a caller that takes the entry for
+/// gone then. On a share the system can remember a spelling that another
+/// device changed, so a listing of the folder decides.
+fn is_stored_otherwise(resolved: &Path) -> io::Result<bool> {
+    let Some(stored) = stored_under_another_spelling(resolved) else {
+        return Ok(false);
+    };
+    let mut folder = PathBuf::new();
+    for (wanted, stored) in resolved.components().zip(stored.components()) {
+        if wanted != stored && claim::lists(&folder, wanted.as_os_str())? != Some(true) {
+            return Ok(true);
+        }
+        folder.push(wanted);
+    }
+    Ok(false)
 }
 
 /// The walk of [`FilesystemProvider::holds_only_mount_points`]. It
@@ -3360,10 +3526,13 @@ fn entry_metadata(
     remote: &RemotePath,
     resolved: &Path,
 ) -> Result<Option<fs::Metadata>, ProviderError> {
-    if stored_under_another_spelling(resolved).is_some() {
-        return Ok(None);
-    }
-    match claim::metadata_at(resolved) {
+    let found = is_stored_otherwise(resolved).and_then(|is_stored_otherwise| {
+        if is_stored_otherwise {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        claim::metadata_at(resolved)
+    });
+    match found {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if nothing_is_there(&error) => Ok(None),
         Err(error) => Err(ProviderError::transient(format!(
@@ -3455,6 +3624,7 @@ struct FilesystemUploadSession {
     /// bytes that it still has to write.
     room: trash_room::RoomClaim,
     root: TakenRoot,
+    looks: Arc<looks::Looks>,
     finished: bool,
 }
 
@@ -3472,12 +3642,65 @@ impl KnownFolder {
     }
 }
 
+/// Opens the file at `path` to read its content.
+///
+/// On SMB the open can show a file that is not at the name any more, for some
+/// seconds after this device had it open. Its content would count as the one
+/// of the new file, and the new one would never come down. So the version
+/// that was opened needs a proof:
+///
+/// - It is `told`, the version that the rounds of looks hold for the file.
+///   What the server has besides is news to the next round.
+/// - A look says that the file has the name.
+/// - Another device has the file open to write and the look is refused. An
+///   office program does that for as long as a document is open. Then the
+///   listing of the folder says it.
+///
+/// The error is [`io::ErrorKind::WouldBlock`] when the file with the name is
+/// another one. That ends when the system closes the old one.
+fn open_to_read(taken: &TakenRoot, path: &Path, told: Option<FileVersion>) -> io::Result<fs::File> {
+    if holds_no_object(path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let open = taken.open()?;
+    let file = claim::no_claim(open.open_file(path)?)?;
+    #[cfg(test)]
+    AFTER_THE_FILE_IS_OPEN.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+    let is = file.metadata()?;
+    let version = FileVersion::of_metadata(&is);
+    if !is.is_file() || told == Some(version) || !taken_root::is_on_a_share(&file) {
+        return Ok(file);
+    }
+    let there = match open.look_at_file(path) {
+        Ok((_, there)) => FileVersion::of_metadata(&there),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            open.listed(path).map_err(|_| error)?
+        }
+        Err(error) => return Err(error),
+    };
+    if there == version {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
 /// The refusal of a write to `path` while another device puts a file there.
 /// The write waits, with no try spent.
 fn on_its_way(path: &RemotePath) -> ProviderError {
     ProviderError::new(
         vapor_shared::ProviderErrorKind::SourceChanged,
         format!("another device puts a file at {path} in the cloud folder at this moment"),
+    )
+}
+
+/// The refusal of a transfer of the file at `path` while another device has
+/// it open to write, or right after it put another file there. The transfer
+/// waits, with no try spent.
+fn is_open_elsewhere(path: &RemotePath) -> ProviderError {
+    ProviderError::new(
+        vapor_shared::ProviderErrorKind::SourceChanged,
+        format!("another device has {path} open in the cloud folder, or changes it at this moment"),
     )
 }
 
@@ -3730,6 +3953,13 @@ impl FilesystemUploadSession {
         }
 
         self.finished = true;
+        self.looks.note_own(
+            &self.remote_path,
+            Some(looks::Entry::File(FileVersion {
+                len: self.bytes_total,
+                modified: modified_at,
+            })),
+        );
         Ok(TransferOutcome {
             bytes_total: self.bytes_total,
             content_hash: sent,
@@ -3822,6 +4052,9 @@ impl FilesystemUploadSession {
                         == guard.verified_size_mtime =>
             {
                 self.rename_into_place()
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(is_open_elsewhere(&self.remote_path))
             }
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(ProviderError::transient(
                 format!("cannot look at upload target {}: {error}", self.remote_path),
@@ -4115,13 +4348,15 @@ fn keep_replaced_version(
     }
 }
 
+/// The longest name that the volumes of the shipping systems take.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
 /// The name of the copy of a replaced version of `name`. A copy name is
 /// longer than the name it comes from, and a file name has a limit:
 /// the stem is cut, at a character, by what the copy name has too
 /// much. The copy of such a name no longer says which file it belongs
 /// to, and it is still a file that syncs.
 fn copy_name_that_fits(name: &str, replaced_at_ms: u64, sequence: Option<u64>) -> String {
-    const MAX_FILE_NAME_BYTES: usize = 255;
     let build = |name: &str| {
         vapor_shared::conflict::copy_name(
             name,
@@ -4138,15 +4373,23 @@ fn copy_name_that_fits(name: &str, replaced_at_ms: u64, sequence: Option<u64>) -
     else {
         return full;
     };
-    let (stem, extension) = match name.rfind('.') {
-        Some(0) | None => (name, ""),
-        Some(index) => name.split_at(index),
-    };
+    let (stem, extension) = stem_and_extension(name);
     let mut keep = stem.len().saturating_sub(excess);
     while keep > 0 && !stem.is_char_boundary(keep) {
         keep -= 1;
     }
     build(&format!("{}{extension}", &stem[..keep]))
+}
+
+/// The two parts of `name`, the dot with the second one. What follows the
+/// last dot of a sentence is no extension: a cut of the stem would make no
+/// room there.
+fn stem_and_extension(name: &str) -> (&str, &str) {
+    const LONGEST_EXTENSION: usize = 32;
+    match name.rfind('.') {
+        Some(at) if at > 0 && name.len() - at <= LONGEST_EXTENSION => name.split_at(at),
+        _ => (name, ""),
+    }
 }
 
 /// The target's (size, mtime) if it can be stat'd, for the pre-commit
@@ -6857,8 +7100,10 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
         assert_eq!(names, vec!["a.txt"], "the listing skips the pipe");
         // No call opens the pipe: an open would wait for a writer and
-        // never return.
-        assert_no_object_at(&provider, "pipe", &dir.path().join("staging"));
+        // never return. The same for a pipe that took the name of a folder.
+        for path in ["pipe", "pipe/in.txt"] {
+            assert_no_object_at(&provider, path, &dir.path().join("staging"));
+        }
     }
 
     // Symlink scope tests are Unix-only: creating symlinks on Windows

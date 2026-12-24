@@ -2552,6 +2552,58 @@ When local and remote versions of the same path diverge (both sides modified, or
 - **Two uploads that land in the same moment.** The guard of an upload is a check of what the cloud holds, then the write. A second device can write between the two, and both uploads then land: the later one replaced a version that its device never compared. That version is not lost. It stays next to the file as a copy named `{stem}~conflict-replaced-{timestamp_ms}{ext}`, where `replaced` stands in the place of a device id because no device chose to make the copy, and the time is when the replaced version was written. The copy syncs to every device like any file and joins the `conflict` decision of the file. The filesystem provider commits a guarded overwrite as an exchange of two files, so the file it replaced is in its hands at once; a volume with no such exchange (exFAT, FAT32, a network share) keeps a check right before the rename as its one protection. Version 3 of the Google Drive API has no conditional write of content, so the Drive provider reads the versions of the file after the upload (§The check after a Google Drive overwrite).
 - **A conflict that cannot finish yet.** A keep-both whose download fails (the cloud is away) puts the local version back under its name and is tried again; the local file is never left only under a temporary name.
 
+### What another device changes on a network share
+
+A watcher on a network share reports what this device does there, and nothing of what another device does. So the filesystem provider looks (`core/providers/src/filesystem/looks.rs`). The looks run in the changes poll, on a worker, and `Suspended` stops them with it.
+
+**A round.** A round comes each 35 seconds, and each two minutes in `Throttled`. macOS keeps an old answer about a folder on SMB for up to 29.9 seconds, so a round that comes later asks the server. On NFS a look opens the folder and flushes it, which asked the server 48 of 48 times. One poll looks for 0.4 seconds at most and the next one goes on, so a change of this device is not held up.
+
+**What a round looks at.** The time of a folder says that an entry came, went, or got another name. A round looks at 500 folders, and goes on from there in the next one. Each folder that changed in the last ten minutes is in every round, up to 100 of them, so the place where somebody works does not wait for its turn in a large tree. A write into a file changes no time of a folder. So a round also lists the next few folders in turn, about 100 KB of answers, and looks at each file that changed in the last ten minutes.
+
+| Folders in the cloud folder | Until each was looked at | Until each was listed |
+|---|---|---|
+| up to 80 | 35 seconds | 35 seconds |
+| 500 | 35 seconds | about 4 minutes |
+| 2,000 | 2.5 minutes | about 14 minutes |
+| 10,000 | 12 minutes | about 70 minutes |
+
+The second column counts folders with no files. Each 600 files are one more round.
+
+**What a listing costs.** A large folder whose turn came pays for its listing: the next listings in turn wait until its answers are worked off. A folder whose time changed is listed in the same round and takes no turn from the others. A poll ends the folder that it lists, also when that takes longer than its 0.4 seconds.
+
+**The memory.** The provider remembers the names, the sizes, and the times that a folder had when the engine listed it first, and after that what each round told. A later listing of the engine is no word that it compared each name: a repeat of a scan looks for some names only. So when such a listing differs from the memory, the next round lists the folder and tells the difference. An upload, a move, and a removal of this device go into the memory when they end. They count for their own name only, so steady uploads into a folder hold up no news of it. The memory takes about 100 bytes for each file.
+
+**How a change comes to the engine.** As an event of the watcher, through the same feed. A file waits until it stays the same, and on a share the last look before the report asks the server. A removal and a new entry of one round can be one move. A folder that came is walked by the engine, one time. That is a scan of the folder in the durable queue, and it compares all that is in it, also after a move. The folder gets into the memory by that walk, so nothing in it counts as told before the engine saw it.
+
+**When a name is gone.** A wrong answer here would take a file of the user off this device. macOS remembers that a name is free, for up to 30 seconds on SMB and about 60 on NFS. Another device that saves with a backup leaves its name empty for a moment, and a look in that moment is remembered. So a "not there" of the memory counts for nothing on a share:
+
+- A name that a listing shows is there. When a look at it finds nothing, the name stays as it is. A server can list a removed file for as long as a program has it open. The rest of the folder is told, and the folder is listed again in each round for up to ten minutes.
+- A name that a listing lacks is asked of the server.
+- A name that the folder has in other capitals or in another Unicode form is gone only when a listing says the same.
+- The feed asks the server once more after its quiet window.
+- The engine asks the provider before it removes the file here, for a scan as for the feed, and the provider asks the server.
+
+The question is a look at a name that nothing has, in the same folder, then an open of the file and a flush. The first one makes the client ask for the folder again. When a file was there and the client remembered none, it was right 48 of 48 times on SMB and on NFS. One question for a folder is enough for all the names that went from it: 120 of 120 times on both. Another answer than "it is not there" is no removal: a refused folder and a share that does not answer say nothing.
+
+The question starts at the top of the share, above the cloud folder, and goes down to the folder of the name. So the look at the marker of the cloud folder, which comes after it, sees another folder that took its place. On NFS the marker was the old one 12 of 12 times without that, and 0 of 12 with it.
+
+**Which file has the name.** macOS keeps the handle of a file on SMB for two to four seconds after its close, and an open to read gets it back. After a program on the server renamed the file and put another one at the name, it showed the old one up to 59 of 60 times. So a look that decides what is replaced opens the file with a shared lock there, for the moment of the look: right 60 of 60 times in each case, with nothing changed on the server. These looks do it:
+
+- The last look before an upload replaces a file, and the look at a claim.
+- The comparison of a removed file in the trash.
+- The start of a hash. Without it, the content of the old file would count as the one of the new file, and the new one would never come down.
+- The start of a download that opened another version than the rounds hold for the file. The version that they hold needs no look: a download notes the size and the time of what it read, so what the server has besides is news to the next round.
+
+**What other devices feel of it: a short error in a program that opens the file.** The look holds the file for about one millisecond (1.3 at most, on a share with no network between), and for as long as three answers of the server take on a slow network. In that time another device can read the file and rename it. A program there that opens it to write gets an error at once: "Resource temporarily unavailable" on a Mac, and on Windows most likely that another process uses the file (not measured). The next try works. It can happen only at these moments, only on SMB, and only for the one file: right before Vapor replaces it with a save of this device, at the start of a hash, and at the start of a download whose version the rounds do not hold. A round of looks never takes the lock.
+
+**When another device has the file open to write,** the look is refused. An upload over the file waits with that reason, spends no try, and goes on when the file is closed. A read does not wait, because an office program keeps a document open all day. The listing of the folder says which version the server has then, with no open and no lock: right 30 of 30 times for an edit and for another file at the name. When the read has another version, it waits until the system closes the old file.
+
+**A server that gives no such lock.** The listing decides there too, for each of these looks. When it shows another version than the opened file has, the step waits and asks again.
+
+A folder that cannot be read says nothing, and the next round lists it. The news of a round goes out only when the whole round is over and the root is still the one that was taken.
+
+**Not found by a round:** a write that leaves the size and the time of a file as they were. The whole-scope scan each 24 hours does not find it either.
+
 ### A new name on a network share
 
 A cloud folder on a network share has no rename that refuses a taken name, and another device can write there at any moment. So a file claims its name first: the last step of an upload of a new file, a move, and the way back from the trash of the cloud folder all go through it (`core/providers/src/filesystem/claim.rs`).
@@ -2563,7 +2615,7 @@ A cloud folder on a network share has no rename that refuses a taken name, and a
 
 **What a claim is to others.** Every Vapor knows a claim by its bytes. For a listing, a `stat`, a download, and the changes feed nothing is under the name yet, so the text never comes down and never counts as a version. A file that cannot be read is no claim. An upload to a name that another device claims waits with that reason and spends no try, before it sends a byte. A folder with a claim in it is not removed: a file is on its way into it.
 
-**A stop between the steps.** After step 2 the claim stays. The next upload of this device to the name takes it away, because the try that its id names does not run. A claim of another device goes when it is 24 hours old by the time of the server: a small file that this device writes next to it at that moment tells what the server calls now. The clock of no device counts, and a restart changes nothing. An age that cannot be read keeps the claim. The claim leaves its name by a rename to the name of a copy, is looked at once more, and only then is removed. A file that another device put there in that moment goes back to the name. A stop between step 1 and step 2 leaves an empty file, which syncs as a file of the user.
+**A stop between the steps.** After step 2 the claim stays. The next upload of this device to the name takes it away, because the try that its id names does not run. A claim of another device goes when it is 24 hours old by the time of the server: a small file that this device writes next to it at that moment tells what the server calls now. The clock of no device counts, and a restart changes nothing. An age that cannot be read keeps the claim. The claim leaves its name by a rename to the name of a copy, is looked at once more, and only then is removed. A file that another device put there in that moment goes back to the name, and a disk with a rename that refuses a taken name uses that one. A stop between step 1 and step 2 leaves an empty file, which syncs as a file of the user.
 
 **What stays open.** Two moments of one round trip to the server each. What another device writes under the name between the look and the rename of step 4 is replaced. And a changed file of this device replaces what another device saves between the last look at the old file and the rename, because a share has no exchange of two files either. The look of the second case asks the server too, so an older save is never replaced. The owner accepted both.
 

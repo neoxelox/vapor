@@ -194,8 +194,17 @@ again.
 #### A cloud folder on a network share
 
 With `filesystem` the cloud folder can be on a share that the Mac has
-mounted (SMB or NFS), and other devices can use the same share. Two
-moments stay in which a file of another device can be replaced with no
+mounted (SMB or NFS), and other devices can use the same share. The
+system does not say when another device changes something there, so Vapor
+looks. For a cloud folder with up to 500 folders a new, a moved, or a
+removed file shows after about 35 seconds, and after about a minute at
+most. A larger one takes longer: up to 12 minutes with 10,000 folders. A
+folder that changed in the last ten minutes does not wait for its turn. A
+program that writes into a file that is there already shows later, in a
+few minutes, and the next write into that file in half a minute. Under
+load Vapor looks each two minutes.
+
+Two moments stay in which a file of another device can be replaced with no
 trace. Each is one round trip to the server, some milliseconds long:
 
 - Another device writes a file under a name in the moment in which Vapor
@@ -205,6 +214,11 @@ trace. Each is one round trip to the server, some milliseconds long:
 
 A share has no call that closes them. A cloud folder on a disk of this
 Mac and Google Drive keep both versions in these cases.
+
+On an SMB share, a program on another device can get a short error, such
+as "Resource temporarily unavailable", when it opens a file to write. Vapor
+holds the file for about a millisecond right before it replaces it, and
+when it has to compare its content. The next try works.
 
 While Vapor puts a new file on a share, a small text file has the name
 for a moment. It says "Vapor is putting a file here". Vapor on another

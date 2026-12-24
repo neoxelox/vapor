@@ -359,7 +359,12 @@ fn place_beside(
         let target = to.join(restored_name(name, day, attempt));
         match rename_to_a_free_name(cloud, source, &target) {
             Ok(()) => return Ok(target),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            // Taken, or claimed by another device at this moment.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy
+                ) => {}
             Err(error) => return Err(error),
         }
     }

@@ -442,18 +442,22 @@ device that takes no lock. Another device can write there, and what the
 client knows of a name can be old: on NFS a file that did not change for
 a year read as unchanged for 58.7 seconds after another device had
 changed it, by `stat`, by an open, and by a read. On SMB an old answer
-lasted up to 30 seconds. `OpenFolder::look_at_file` asks the server. On
-SMB each open does that. On NFS the flush of an open file or folder does,
-with nothing written. The folder is flushed first, because another file
-can have the name by now while the old one is still there under another
-name, as after a save that keeps a backup. Then the file is opened to
-read and flushed, and the answer comes from the open file. On NFS that
-was right 24 of 24 times for an edit in the file, for a new file at the
-name, and for a file that this device may not write. Without the folder
-it was right 12 of 24 times. NFS also said that it made a hard link under a taken name, and a
-folder that another device had just made, so neither tells who was first.
-The exclusive create of a file does. The cloud folder on a share uses it
-to claim a name (`data-flow.md`, §A new name on a network share).
+lasted up to 30 seconds. `OpenFolder::look_at` asks the server
+whether something has a name: it looks at a name that nothing has in
+each folder on the way, then opens the file and flushes it. A row of
+looks asks each folder one time (`Asked`). `OpenFolder::look_at_file`
+says which file has the name. On SMB it opens the file with a shared
+lock, because macOS gives an open to read the handle that it kept of the
+file before. When another device has the file open to write, that look is
+refused, and `OpenFolder::listed` says which version the folder lists.
+The numbers for the three are in `data-flow.md` (§What another device
+changes on a network share). NFS also said that it made a hard link under
+a taken name, and a folder that another device had just made, so neither
+tells who was first. The exclusive create of a file does. The cloud
+folder on a share uses it to claim a name (`data-flow.md`, §A new name on
+a network share).
+`OpenFolder::look_at_folder` asks the server for the time of a folder in
+the same way.
 
 The number of a file on its volume (`fs_ops::node_of_metadata`) does not
 name the file. A volume can give the number of a removed file to a new

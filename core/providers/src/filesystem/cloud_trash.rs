@@ -24,8 +24,9 @@ use vapor_shared::constants;
 
 use super::taken_root::{MarkerState, TakenRoot};
 use super::{
-    cloud_trash_root, is_a_trash_day, is_internal_file_name, look_at_trash_folder, marker_identity,
-    purge_cloud_trash, remove_empty_trash_folders, trash_folder,
+    MAX_FILE_NAME_BYTES, cloud_trash_root, is_a_trash_day, is_internal_file_name,
+    look_at_trash_folder, marker_identity, purge_cloud_trash, remove_empty_trash_folders,
+    stem_and_extension, trash_folder,
 };
 use crate::tags::OpIdTagStore;
 use crate::{ProviderError, RemotePath};
@@ -572,6 +573,7 @@ fn restored_beside(wanted: &RemotePath, day: &str, attempt: u8) -> Option<Remote
 /// The name next to `name` that a restore gives a file whose path is
 /// taken: `notes~restored-2026-12-06.txt` for `notes.txt`, and
 /// `notes~restored-2026-12-06-2.txt` at the second attempt. A name that
+/// would be too long for a volume loses the end of its stem. A name that
 /// is not text keeps its bytes, and the mark goes at its end.
 pub(super) fn restored_name(name: &OsStr, day: &str, attempt: u8) -> OsString {
     let suffix = if attempt == 1 {
@@ -584,11 +586,15 @@ pub(super) fn restored_name(name: &OsStr, day: &str, attempt: u8) -> OsString {
         marked.push(format!("~restored-{suffix}"));
         return marked;
     };
-    let (stem, extension) = match text.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
-        _ => (text, String::new()),
-    };
-    format!("{stem}~restored-{suffix}{extension}").into()
+    let (stem, extension) = stem_and_extension(text);
+    let mark = format!("~restored-{suffix}{extension}");
+    let mut keep = stem
+        .len()
+        .min(MAX_FILE_NAME_BYTES.saturating_sub(mark.len()));
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{mark}", &stem[..keep]).into()
 }
 
 /// The day folders of the trash folder `trash` that hold one of
@@ -1193,6 +1199,22 @@ mod tests {
         assert_eq!(name("notes.txt", 2), "notes~restored-2026-12-06-2.txt");
         assert_eq!(name(".profile", 1), ".profile~restored-2026-12-06");
         assert_eq!(name("docs", 1), "docs~restored-2026-12-06");
+        // Also one whose last dot ends a sentence.
+        for long in [
+            format!("{}.txt", "n".repeat(251)),
+            format!("1. {}", "ü".repeat(120)),
+        ] {
+            for (what, name) in [
+                ("restored", name(&long, 8).into_string().expect("text")),
+                (
+                    "copy",
+                    super::super::copy_name_that_fits(&long, 1, Some(u64::MAX)),
+                ),
+            ] {
+                assert!(name.len() <= MAX_FILE_NAME_BYTES, "{what}: {name}");
+                assert!(name.starts_with(&long[..1]), "{what}: {name}");
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::{OsStrExt, OsStringExt};

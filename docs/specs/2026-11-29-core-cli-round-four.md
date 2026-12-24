@@ -1195,7 +1195,9 @@ D63 is built 2026-12-23.
 
 D70 is built 2026-12-24.
 
-D74 is built 2026-12-24.
+D74 is built 2026-12-24. The looks at a share, which tell this device what
+another one changes there, are built the same day: one pace of 35 seconds
+for SMB and NFS (coordinator, 2026-12-24).
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.
