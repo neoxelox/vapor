@@ -343,13 +343,14 @@ pub(super) fn put_back_into(
 }
 
 /// Gives the object at `source` its name `target` back, as [`put_back_into`]
-/// does for one object. With the name taken again, the object lands next to it.
+/// does for one object, and says where it is then. With the name taken again,
+/// the object lands next to it.
 pub(super) fn put_one_back(
     cloud: &TakenRoot,
     source: &Path,
     target: &Path,
     day: &str,
-) -> io::Result<()> {
+) -> io::Result<PathBuf> {
     let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
@@ -363,9 +364,9 @@ pub(super) fn put_one_back(
                 io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy
             ) =>
         {
-            place_beside(cloud, source, folder, name, day).map(|_| ())
+            place_beside(cloud, source, folder, name, day)
         }
-        answer => answer,
+        answer => answer.map(|()| target.to_path_buf()),
     }
 }
 

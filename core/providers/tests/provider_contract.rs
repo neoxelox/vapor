@@ -1476,12 +1476,14 @@ fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_objec
         };
         let no_other_moves = |from: &str| {
             let before = stat_id(from);
-            // The object that the engine saw had another id, or for a file on
-            // a backend with no id another size.
+            // The object that the engine saw had another id. A backend with no
+            // id for the entry can be unable to tell the two apart.
             let there = look(from);
+            if there.id.is_none() {
+                return;
+            }
             let seen = RemoteEntry {
-                id: there.id.as_ref().map(|_| "an-id-of-no-object".to_string()),
-                size_bytes: there.size_bytes + 1,
+                id: Some("an-id-of-no-object".to_string()),
                 ..there
             };
             let error = provider

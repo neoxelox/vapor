@@ -1251,7 +1251,8 @@ pub trait Provider: Send + Sync {
     /// Another one can take the name at any moment, also after the engine
     /// looked: then nothing moves, and the answer is `NotFound`, as for a
     /// missing source. Where the backend has an id for the object, the id
-    /// tells the two apart.
+    /// tells the two apart. A backend that cannot tell them apart moves what
+    /// has the name.
     fn move_object(
         &self,
         from: &RemotePath,

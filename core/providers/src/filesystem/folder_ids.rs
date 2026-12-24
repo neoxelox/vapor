@@ -24,6 +24,12 @@ use vapor_platform::fs_ops::FolderMarks;
 use super::hash_hex_of_bytes;
 use crate::RemotePath;
 
+#[cfg(test)]
+thread_local! {
+    /// No volume says which one it is while this is set.
+    pub(super) static NO_ANSWER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Half of a SHA-256, as hex.
 const LENGTH: usize = 32;
 
@@ -33,6 +39,10 @@ pub(super) struct FolderIds(Option<FolderMarks>);
 impl FolderIds {
     /// For the volume that `path` is on.
     pub(super) fn on_the_volume_of(path: &Path) -> Self {
+        #[cfg(test)]
+        if NO_ANSWER.get() {
+            return Self(None);
+        }
         Self(FolderMarks::on_the_volume_of(path))
     }
 

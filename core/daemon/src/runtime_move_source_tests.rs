@@ -97,6 +97,7 @@ fn a_move_takes_no_entry_that_came_to_the_old_name() {
     const FILE: &[&str] = &["in/a.txt"];
     const FOLDER: &[&str] = &["in/a.txt", "in/b.txt", "in"];
     let (synced, next, new) = ("the synced one", "next to it", "the new one");
+    let the_disk_tells = vapor_platform::fs_ops::volume_tells_folders_apart(&std::env::temp_dir());
     let mut wrong = String::new();
     for (moved, gone, came, wanted) in [
         (
@@ -130,9 +131,13 @@ fn a_move_takes_no_entry_that_came_to_the_old_name() {
             Ids::None,
         ] {
             for when in [Leaves::BeforeTheLook, Leaves::AfterTheLook] {
-                // Nothing tells two folders apart there. A file shows by its size
-                // and its time.
-                let nothing_tells = ids == Ids::None && gone == FOLDER;
+                // The disk under this cloud compares a file that has no id by its
+                // size and its time, when it keeps the numbers of its files.
+                // Nothing tells two folders with no id apart.
+                let has_an_id = ids == Ids::Each
+                    || ids == Ids::EachAndNoFolderInTheIndex
+                    || (ids == Ids::Folders && gone == FOLDER);
+                let nothing_tells = !has_an_id && (gone == FOLDER || !the_disk_tells);
                 if when == Leaves::AfterTheLook && nothing_tells {
                     continue;
                 }
@@ -172,8 +177,20 @@ fn a_move_takes_no_entry_that_came_to_the_old_name() {
 /// A cloud folder on a disk moved the new folder, and the disk refused to put it
 /// back. So the folder of another device stands at the name of the user. The two
 /// become one folder there, and each content stays.
+///
+/// Where folders have no number here, the engine looks one time more before the
+/// move, so the new folder comes after the look that a move follows.
 #[test]
 fn a_new_folder_that_cannot_go_back_takes_no_content_away() {
+    for nothing_tells in [false, true] {
+        crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(nothing_tells);
+        let moved = (1..5).any(a_new_folder_stays_at_the_new_name);
+        assert!(moved, "no move followed a look, {nothing_tells}");
+    }
+}
+
+/// The case for one look at the old name. Whether a move follows the look.
+fn a_new_folder_stays_at_the_new_name(look: usize) -> bool {
     let files: &[(&str, &[u8])] = &[("in/a.txt", b"the synced one"), ("in/b.txt", b"next to it")];
     let mut device = Device::synced_on(SyncMode::TwoWay, files, true);
     device.cloud.book().folders_have_ids = true;
@@ -191,10 +208,12 @@ fn a_new_folder_that_cannot_go_back_takes_no_content_away() {
         cloud.create("kept/n.txt", b"next to the new one");
         cloud.book().next_move = Some(MoveFault::NotMade);
     };
-    device.cloud.book().after_stat = Some(("in".to_string(), looks + 1, Box::new(comes)));
+    device.cloud.book().after_stat = Some(("in".to_string(), looks + look, Box::new(comes)));
     device.converge_in_steps_of(1_000);
-    assert!(device.cloud.book().after_stat.is_none(), "no look at it");
-    assert!(device.cloud.book().next_move.is_none(), "no move of it");
+    if device.cloud.book().after_stat.is_some() {
+        return false;
+    }
+    let was_moved = device.cloud.book().next_move.take().is_none();
     device.converge();
     device.scan();
 
@@ -210,4 +229,5 @@ fn a_new_folder_that_cannot_go_back_takes_no_content_away() {
     ];
     assert_eq!(bodies, wanted, "{here:?}");
     assert!(device.trash_is_empty(), "{here:?}");
+    was_moved
 }
