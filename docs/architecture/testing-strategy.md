@@ -291,8 +291,9 @@ cloud that gives ids for its folders only (a folder on a disk), with one that
 gives none (exFAT, a share, and Windows today), and as on a volume that does not
 tell two folders at one path apart. A copy counts as the old folder in the last
 form, so for a copy it asks for less: each content is on a side or in a trash.
-Two forms name their known gaps (`is_a_known_gap`): 5 of the 406 with ids for
-folders only, none of which loses content, and 22 without ids.
+Two forms name their known gaps (`is_a_known_gap`): one of the 406 with ids
+for folders only, which loses no content, and 17 without ids. A named gap that is
+none any more makes the table red.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 

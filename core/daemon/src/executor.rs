@@ -31512,8 +31512,21 @@ mod tests {
     fn two_new_files_with_the_content_of_one_that_left_do_not_move_one_object_twice() {
         let mut fixture = Fixture::new();
         let left = fixture.local_root.join("left.txt");
-        seed_synced_index(&mut fixture, &left, b"synced");
-        std::fs::write(fixture.cloud_root.join("left.txt"), b"synced").expect("object");
+        let object = fixture.cloud_root.join("left.txt");
+        std::fs::write(&object, b"synced").expect("object");
+        let cloud_time = std::fs::metadata(&object).and_then(|object| object.modified());
+        fixture
+            .state_db
+            .set_sync_index(
+                &left,
+                &hash_hex_of_bytes(b"synced"),
+                6,
+                None,
+                cloud_time.ok(),
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("the row of a synced file");
         let mut slots = Vec::new();
         for class in [WorkClass::SmallUpload, WorkClass::Upload] {
             while let Ok(permit) = fixture.app.try_acquire_work(class) {
