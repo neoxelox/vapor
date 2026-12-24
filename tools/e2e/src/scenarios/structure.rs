@@ -360,7 +360,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S231",
             name: "respelling-into-a-hidden-spelling-is-a-removal",
-            proves: "a synced folder that gets capitals on this device that a .vaporignore rule hides is a removal and not a move: each file that the index vouches for leaves the cloud folder for the trash of that folder, a folder in it leaves the cloud with its file, a file that changed in the cloud and one that this device never had stay in the cloud and do not come down, the folder stays on this device with its files, and nothing under the hidden spelling reaches the cloud",
+            proves: "a synced folder that gets a spelling on this device that a .vaporignore rule with a wildcard hides, and that did not hide the one it had, is a removal and not a move, for the rule `[!A-Z]rchive/` and other capitals and for the rule `Cafe*/` and a name with an accent: each file that the index vouches for leaves the cloud folder for the trash of that folder, a folder in it leaves the cloud with its file, a file that changed in the cloud and one that this device never had stay in the cloud and do not come down, the folder stays on this device with its files, and nothing under the hidden spelling reaches the cloud",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
@@ -2431,85 +2431,106 @@ fn cloud_rename_meets_a_respelled_folder(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The spelling that syncs, and the one that a rule hides.
+    const FOLDERS: [(&str, &str); 2] = [("Archive", "archive"), ("CAF\u{c9}", "Caf\u{e9}")];
     let home = ctx.primary.clone();
     start_primary(ctx)?;
     let mark = ctx.mark();
-    write_file(&home.local.join(".vaporignore"), "archive/\n")?;
-    write_file(&home.local.join("Archive/a.txt"), "the first page\n")?;
-    write_file(&home.local.join("Archive/b.txt"), "the second page\n")?;
-    write_file(&home.local.join("Archive/old/d.txt"), "an old page\n")?;
-    ctx.converge_from(&mark, 4, CONVERGE_TIMEOUT)?;
-    ctx.wait_exists(&home.cloud.join("Archive/b.txt"), CONVERGE_TIMEOUT)?;
-    ctx.wait_exists(&home.cloud.join("Archive/old/d.txt"), CONVERGE_TIMEOUT)?;
+    write_file(&home.local.join(".vaporignore"), "[!A-Z]rchive/\nCafe*/\n")?;
+    for (synced, _) in FOLDERS {
+        let here = home.local.join(synced);
+        write_file(&here.join("a.txt"), "the first page\n")?;
+        write_file(&here.join("b.txt"), "the second page\n")?;
+        write_file(&here.join("old/d.txt"), "an old page\n")?;
+    }
+    ctx.converge_from(&mark, 7, CONVERGE_TIMEOUT)?;
+    for (synced, _) in FOLDERS {
+        ctx.wait_exists(&home.cloud.join(synced).join("b.txt"), CONVERGE_TIMEOUT)?;
+        ctx.wait_exists(&home.cloud.join(synced).join("old/d.txt"), CONVERGE_TIMEOUT)?;
+    }
     settle_past_the_longest_debounce(ctx)?;
 
     // Vapor is paused, so the changes in the cloud reach the daemon with
-    // the new capitals, before it syncs either.
+    // the new spelling, before it syncs either.
     ctx.cli().pause()?;
     let changed = "the second page, changed in the cloud\n";
-    write_file(&home.cloud.join("Archive/b.txt"), changed)?;
-    write_file(&home.cloud.join("Archive/c.txt"), "a page of the cloud\n")?;
-    // The new capitals are a name that the rule hides: the folder stays
-    // here, out of sync, and the oracle leaves it out. The two files that
-    // the index cannot vouch for stay in the cloud, under the name that
-    // the hidden folder holds on this device: the oracle leaves them out
-    // too, and the checks below name each file.
-    ctx.oracle_ignore("archive/");
-    ctx.oracle_ignore("Archive/");
-    // The removal of the changed file is refused, and the user hears it:
-    // the deletion of this device did not win.
-    ctx.allow_warning(&format!(
-        "Remote changed since last sync; preserving it over a local deletion. path={}",
-        home.local.join("Archive/b.txt").display()
-    ));
-    fs::rename(home.local.join("Archive"), home.local.join("archive"))?;
+    for (synced, hidden) in FOLDERS {
+        let there = home.cloud.join(synced);
+        write_file(&there.join("b.txt"), changed)?;
+        write_file(&there.join("c.txt"), "a page of the cloud\n")?;
+        // The new spelling is a name that the rule hides: the folder stays
+        // here, out of sync, and the oracle leaves it out. The two files
+        // that the index cannot vouch for stay in the cloud, under the name
+        // that the hidden folder holds on this device: the oracle leaves
+        // them out too, and the checks below name each file.
+        ctx.oracle_ignore(&format!("{synced}/"));
+        ctx.oracle_ignore(&format!("{hidden}/"));
+        // The removal of the changed file is refused, and the user hears
+        // it: the deletion of this device did not win.
+        ctx.allow_warning(&format!(
+            "Remote changed since last sync; preserving it over a local deletion. path={}",
+            home.local.join(synced).join("b.txt").display()
+        ));
+        fs::rename(home.local.join(synced), home.local.join(hidden))?;
+    }
     ctx.cli().resume()?;
     let cloud = home.cloud.clone();
     ctx.wait_until(
         Duration::from_secs(90),
-        "the files that the index vouches for leave the cloud folder",
-        || !cloud.join("Archive/a.txt").exists() && !cloud.join("Archive/old/d.txt").exists(),
+        "the files that the index vouches for leave the cloud folders",
+        || {
+            FOLDERS.iter().all(|(synced, _)| {
+                let there = cloud.join(synced);
+                !there.join("a.txt").exists() && !there.join("old/d.txt").exists()
+            })
+        },
     )?;
     ctx.settle(Duration::from_secs(60))?;
 
-    ensure!(
-        fs::read_to_string(home.cloud.join("Archive/b.txt"))
-            .ok()
-            .as_deref()
-            == Some(changed),
-        "the file that changed in the cloud must stay there with its change: {:?}",
-        stored_names(&home.cloud.join("Archive"))
-    );
-    ensure!(
-        stored_names(&home.cloud) == ["Archive"]
-            && stored_names(&home.cloud.join("Archive")) == ["b.txt", "c.txt"],
-        "the cloud must keep the two files that the index cannot vouch for, and no folder that holds neither: {:?}",
-        stored_names(&home.cloud.join("Archive"))
-    );
-    ensure!(
-        stored_names(&home.local) == ["archive"],
-        "the folder must stay on this device under its new capitals: {:?}",
-        stored_names(&home.local)
-    );
-    ensure!(
-        stored_names(&home.local.join("archive")) == ["a.txt", "b.txt", "old"]
-            && read_string(&home.local.join("archive/a.txt"))? == "the first page\n"
-            && read_string(&home.local.join("archive/b.txt"))? == "the second page\n"
-            && read_string(&home.local.join("archive/old/d.txt"))? == "an old page\n",
-        "the files must stay on this device as they are, and nothing comes down into them: {:?}",
-        stored_names(&home.local.join("archive"))
-    );
     let in_the_cloud_trash = |name: &str| {
         fs::read_dir(home.cloud.join(".vapor/cloud-trash"))
             .map(|days| days.flatten().any(|day| day.path().join(name).is_file()))
             .unwrap_or(false)
     };
+    for (synced, hidden) in FOLDERS {
+        let (here, there) = (home.local.join(hidden), home.cloud.join(synced));
+        ensure!(
+            fs::read_to_string(there.join("b.txt")).ok().as_deref() == Some(changed),
+            "the file that changed in the cloud must stay there with its change: {:?}",
+            stored_names(&there)
+        );
+        ensure!(
+            stored_names(&home.cloud).iter().any(|name| name == synced)
+                && stored_names(&there) == ["b.txt", "c.txt"],
+            "the cloud must keep the two files that the index cannot vouch for, and no folder that holds neither: {:?}",
+            stored_names(&there)
+        );
+        ensure!(
+            stored_names(&home.local).iter().any(|name| name == hidden),
+            "the folder must stay on this device under its new spelling: {:?}",
+            stored_names(&home.local)
+        );
+        ensure!(
+            stored_names(&here) == ["a.txt", "b.txt", "old"]
+                && read_string(&here.join("a.txt"))? == "the first page\n"
+                && read_string(&here.join("b.txt"))? == "the second page\n"
+                && read_string(&here.join("old/d.txt"))? == "an old page\n",
+            "the files must stay on this device as they are, and nothing comes down into them: {:?}",
+            stored_names(&here)
+        );
+        ensure!(
+            in_the_cloud_trash(&format!("{synced}/a.txt"))
+                && in_the_cloud_trash(&format!("{synced}/old/d.txt"))
+                && !in_the_cloud_trash(&format!("{synced}/b.txt"))
+                && !in_the_cloud_trash(&format!("{synced}/c.txt")),
+            "only the files that the index vouches for leave the cloud folder for its trash"
+        );
+    }
     ensure!(
-        in_the_cloud_trash("Archive/a.txt")
-            && in_the_cloud_trash("Archive/old/d.txt")
-            && !in_the_cloud_trash("Archive/b.txt")
-            && !in_the_cloud_trash("Archive/c.txt"),
-        "only the files that the index vouches for leave the cloud folder for its trash"
+        stored_names(&home.cloud).len() == 2 && stored_names(&home.local).len() == 2,
+        "no other folder comes on either side: {:?} and {:?}",
+        stored_names(&home.cloud),
+        stored_names(&home.local)
     );
     let trash = ctx.cli().json(&["trash", "list", "--json"])?;
     ensure!(

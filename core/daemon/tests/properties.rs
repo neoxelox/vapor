@@ -113,6 +113,142 @@ fn filter_of(
     )
 }
 
+/// Names whose letters a volume can fold: capitals, an accent, `ß`, the
+/// sigmas, `ﬁ`, the Kelvin sign, a long `s`, and the dotless `ı`.
+const NAMES: [&str; 9] = [
+    "Photos",
+    "Caf\u{e9}",
+    "Straße",
+    "οδος",
+    "ﬁnance",
+    "Kelvin",
+    "Haus.log",
+    "ırmak",
+    "A\u{f1}o.LOG",
+];
+
+/// The key that the spellings of one name share on a volume.
+fn key_of_a_name(name: &str) -> String {
+    vapor_shared::paths::fold_name_fully(name)
+}
+
+/// The spellings that a volume can take for `name`: capitals, the letters
+/// that fold to others, and both Unicode forms of each.
+fn spellings_of(name: &str) -> Vec<String> {
+    let letters = [
+        ("ß", "ss"),
+        ("ß", "ẞ"),
+        ("ς", "σ"),
+        ("ς", "Σ"),
+        ("ﬁ", "fi"),
+        ("K", "\u{212a}"),
+        ("k", "\u{212a}"),
+        ("s", "ſ"),
+        ("ı", "i"),
+    ];
+    let mut spellings = vec![name.to_string()];
+    for (letter, other) in letters {
+        spellings.push(name.replace(letter, other));
+    }
+    for spelling in spellings.clone() {
+        spellings.push(spelling.to_lowercase());
+        spellings.push(spelling.to_uppercase());
+    }
+    for spelling in spellings.clone() {
+        spellings.push(vapor_shared::paths::compose_name(&spelling));
+        spellings.push(vapor_shared::paths::take_name_apart(&spelling));
+    }
+    spellings.retain(|spelling| key_of_a_name(spelling) == key_of_a_name(name));
+    spellings.sort();
+    spellings.dedup();
+    spellings
+}
+
+/// One of `names`, plain or with a wildcard in the place of its first
+/// letter, of one letter in it, or of its end.
+fn name_in_a_rule(names: Vec<String>, is_plain: bool) -> impl Strategy<Value = String> {
+    let (first, rest) = match is_plain {
+        true => (vec!["FIRST"], vec![""]),
+        false => (
+            vec![
+                "FIRST",
+                "FIRST",
+                "FIRST",
+                "?",
+                "??",
+                "???",
+                "???",
+                "???",
+                "[a-z]",
+                "[A-Z]",
+                "[FIRST]",
+                "[xFIRST]",
+                "[!a-z]",
+                "[!A-Z]",
+                "[!FIRST]",
+                "[!x]",
+                "[\u{c0}-\u{ff}]",
+                "[!\u{e9}]",
+                "*",
+            ],
+            vec!["", "", "", "one letter", "a class", "a class", "star"],
+        ),
+    };
+    let parts = (
+        prop::sample::select(names),
+        prop::sample::select(first),
+        prop::sample::select(rest),
+        any::<prop::sample::Index>(),
+    );
+    parts.prop_map(|(name, first, rest, at)| {
+        let letters: Vec<char> = name.chars().collect();
+        let at = 1 + at.index(letters.len() - 1);
+        let text = |letters: &[char]| letters.iter().collect::<String>();
+        let rest = match rest {
+            "one letter" => format!("{}?{}", text(&letters[1..at]), text(&letters[at + 1..])),
+            "a class" => format!("{}*[\u{e9}\u{e8}]*", text(&letters[1..at])),
+            "star" => format!("{}*", text(&letters[1..at])),
+            _ => text(&letters[1..]),
+        };
+        format!("{}{rest}", first.replace("FIRST", &letters[0].to_string()))
+    })
+}
+
+/// An ignore rule or a `!` rule about `names`: anywhere or from the root
+/// down, for a folder, for what is in it, or for all names.
+fn rule_about(names: Vec<String>, is_plain: bool) -> impl Strategy<Value = String> {
+    let place = prop::sample::select(vec!["", "", "/", "**/"]);
+    let kind = prop::sample::select(vec!["", "", "/", "/*"]);
+    let name = || name_in_a_rule(names.clone(), is_plain);
+    let about = prop_oneof![
+        6 => (place, name(), kind).prop_map(|(place, name, kind)| format!("{place}{name}{kind}")),
+        2 => (name(), name()).prop_map(|(folder, name)| format!("{folder}/{name}")),
+        1 => Just("*".to_string()),
+        2 => Just("/*".to_string()),
+        4 => Just(if is_plain { "/*/*" } else { "*[\u{e9}\u{e8}\u{e0}]*" }.to_string()),
+    ];
+    (prop::sample::select(vec!["", "", "!"]), about)
+        .prop_map(|(sign, rule)| format!("{sign}{rule}"))
+}
+
+/// Two names, for a folder and an entry in it, and rules about spellings of
+/// them. One rule can open the look at the disk for all the others. So most
+/// cases have one rule only, and in half of them no rule has a wildcard in a
+/// name.
+fn names_and_rules_about_them() -> impl Strategy<Value = (&'static str, &'static str, Vec<String>)>
+{
+    let name = || prop::sample::select(NAMES.to_vec());
+    (name(), name(), any::<bool>()).prop_flat_map(|(folder, name, is_plain)| {
+        let spellings = [spellings_of(folder), spellings_of(name)].concat();
+        let rule = || rule_about(spellings.clone(), is_plain);
+        let rules = prop_oneof![
+            2 => prop::collection::vec(rule(), 1..2),
+            1 => prop::collection::vec(rule(), 2..6),
+        ];
+        (Just(folder), Just(name), rules)
+    })
+}
+
 /// The path and every folder above it, the shortest first.
 fn path_and_folders_above(segments: &[&str]) -> Vec<PathBuf> {
     (1..=segments.len())
@@ -472,6 +608,45 @@ proptest! {
                     );
                 }
             }
+        }
+    }
+
+    /// The rules can hide one spelling of a name and show another, which
+    /// the volume takes for the same name. A file of the cloud under the
+    /// shown one would land in the hidden entry, so the filter must ask for
+    /// a look at how the disk spells the path. It must not miss one.
+    #[test]
+    fn a_shown_spelling_of_a_hidden_name_asks_for_a_look_at_the_disk(
+        (folder, name, rules) in names_and_rules_about_them(),
+        is_folder in any::<bool>(),
+    ) {
+        // The disk is asked how it folds names, and holds no file.
+        static ROOT: std::sync::LazyLock<(tempfile::TempDir, PathBuf)> =
+            std::sync::LazyLock::new(|| {
+                let temp = tempfile::TempDir::new().expect("temp");
+                let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
+                (temp, root)
+            });
+        let root = &ROOT.1;
+        if !vapor_daemon::name_collision::folds_case_at(root) {
+            // Two spellings are two names on this volume.
+            return Ok(());
+        }
+        let filter = filter_of(root, &rules);
+        let names = spellings_of(name);
+        let (hidden, shown): (Vec<String>, Vec<String>) = spellings_of(folder)
+            .iter()
+            .flat_map(|folder| names.iter().map(move |name| format!("{folder}/{name}")))
+            .partition(|path| filter.should_ignore_kind(&root.join(path), is_folder));
+        let Some(hidden) = hidden.first() else {
+            return Ok(());
+        };
+        for shown in shown {
+            prop_assert!(
+                filter.may_hide_another_spelling_of(&root.join(&shown)),
+                "{:?} hide {:?} and show {:?}, with no look at the disk",
+                rules, hidden, shown
+            );
         }
     }
 

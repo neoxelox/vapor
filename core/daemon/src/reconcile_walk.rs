@@ -1387,10 +1387,11 @@ impl ReconcileWalker {
         // cloud lost it in that time. For the sync it is a new file, so
         // its row goes, and the comparison below sends it. Where one side
         // has a folder of the name by now, the row goes too: which of the
-        // two stays is for the user. The rules
-        // judge the names of a folder that the disk spells in another
-        // way only under that spelling, which this walk does not list:
-        // there the marks stay, and keep their rows from being evidence.
+        // two stays is for the user. A walk under another spelling of the
+        // folder than the one of the disk can ask the cloud for a name that
+        // is gone there, and its empty answer is no evidence. A rule with a
+        // wildcard can hide the names of the folder only as the disk spells
+        // it, too. So the marks and the rows stay there.
         let hidden_files = state_db.sync_index_hidden_files_in(directory)?;
         let spelled_as_listed = hidden_files.is_empty()
             || !matches!(
@@ -3012,7 +3013,8 @@ impl ReconcileWalker {
                     if let Some(existing) = crate::name_collision::colliding_local_path(&local_path)
                     {
                         // This device gave a synced folder capitals
-                        // that a rule hides. A name that a rule hides
+                        // that a rule with a wildcard hides, and not
+                        // the ones that it had. A name that a rule hides
                         // never syncs: the folder of the cloud goes as
                         // a removal, each file under the evidence of
                         // its row. With no row, nothing says that this
@@ -6639,26 +6641,21 @@ mod tests {
         assert_eq!(fixture.queued_kinds(), Vec::new());
     }
 
-    /// While no daemon ran, this device gave synced folders capitals
-    /// that a rule hides. A name that a rule hides never syncs: the walk
-    /// queues the removal of the cloud folder whose files the index
-    /// holds, which removes each file on the evidence of its row. A
-    /// folder that the index holds nothing of stays a collision, and so
-    /// does a file that a rule for folders does not hide.
-    #[test]
-    fn a_synced_folder_given_capitals_that_a_rule_hides_is_a_removal() {
+    /// The walk of a device that gave synced folders other capitals while
+    /// no daemon ran, by `rules`: what it queued, and the collisions that
+    /// it reported. `None` on a volume that keeps two spellings apart.
+    fn walk_after_other_capitals(rules: [&str; 3]) -> Option<(Vec<String>, Vec<String>)> {
         let mut fixture = Fixture::new();
         if !crate::name_collision::folds_case_at(&fixture.local_root) {
-            // Two spellings are two folders on this volume.
-            return;
+            return None;
         }
-        seed_synced_on_both_sides(&mut fixture, "Build/out.txt", b"built");
+        seed_synced_on_both_sides(&mut fixture, "Draft/out.txt", b"a draft");
         std::fs::create_dir_all(fixture.cloud_root.join("Cache")).expect("cloud folder");
         std::fs::write(fixture.cloud_root.join("Cache/c.bin"), b"cached").expect("cloud");
         std::fs::create_dir_all(fixture.local_root.join("cache")).expect("local folder");
         std::fs::rename(
-            fixture.local_root.join("Build"),
-            fixture.local_root.join("build"),
+            fixture.local_root.join("Draft"),
+            fixture.local_root.join("draft"),
         )
         .expect("local rename");
         seed_synced_on_both_sides(&mut fixture, "Logs/day.txt", b"logged");
@@ -6668,11 +6665,7 @@ mod tests {
             crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
                 &fixture.local_root,
                 crate::path_filter::EventPathFilterOptions {
-                    post_user_rules: vec![
-                        "build/".to_string(),
-                        "cache/".to_string(),
-                        "logs/".to_string(),
-                    ],
+                    post_user_rules: rules.map(str::to_string).to_vec(),
                     ..Default::default()
                 },
             ),
@@ -6694,29 +6687,54 @@ mod tests {
         });
 
         assert!(done, "the walk ends");
+        let root = fixture.local_root.clone();
+        let below = |path: &Path| {
+            let below = path.strip_prefix(&root).expect("below");
+            below.display().to_string()
+        };
+        let queued = fixture.queued_kinds();
+        let queued = queued
+            .iter()
+            .map(|(path, kind)| format!("{kind:?} {}", below(path)))
+            .collect();
+        let mut collisions: Vec<_> = walker
+            .take_name_collisions()
+            .iter()
+            .map(|(cloud, here)| format!("{} {}", below(cloud), below(here)))
+            .collect();
+        collisions.sort();
+        Some((queued, collisions))
+    }
+
+    /// A rule hides each spelling of a folder, on both sides: the walk
+    /// removes nothing and reports no collision. A file with the name of a
+    /// rule for folders still syncs.
+    #[test]
+    fn a_hidden_folder_that_got_other_capitals_stays_on_both_sides() {
+        let Some(found) = walk_after_other_capitals(["draft/", "cache/", "logs/"]) else {
+            return;
+        };
+        assert_eq!(found, (vec!["Upload logs".to_string()], Vec::new()));
+    }
+
+    /// The rules hide only the new spelling, by a wildcard. A name that a
+    /// rule hides never syncs: the walk queues the removal of the cloud
+    /// folder whose files the index holds, which removes each file on the
+    /// evidence of its row. A folder that the index holds nothing of stays
+    /// a collision, and so does a file that a rule for folders does not
+    /// hide.
+    #[test]
+    fn a_synced_folder_given_capitals_that_a_rule_hides_is_a_removal() {
+        let rules = ["[!A-Z]raft/", "[!A-Z]ache/", "[!A-Z]ogs/"];
+        let Some((queued, collisions)) = walk_after_other_capitals(rules) else {
+            return;
+        };
         assert_eq!(
-            fixture.queued_kinds(),
-            vec![
-                (fixture.local_root.join("Build"), PendingIntentKind::Delete),
-                (fixture.local_root.join("logs"), PendingIntentKind::Upload),
-            ],
+            queued,
+            vec!["Delete Draft", "Upload logs"],
             "no removal of the cloud folder whose name a file here holds"
         );
-        let mut collisions = walker.take_name_collisions();
-        collisions.sort();
-        assert_eq!(
-            collisions,
-            vec![
-                (
-                    fixture.local_root.join("Cache"),
-                    fixture.local_root.join("cache")
-                ),
-                (
-                    fixture.local_root.join("Logs"),
-                    fixture.local_root.join("logs")
-                ),
-            ]
-        );
+        assert_eq!(collisions, vec!["Cache cache", "Logs logs"]);
     }
 
     /// A walk that starts under capitals of a folder other than the ones

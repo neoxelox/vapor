@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
 use sha2::{Digest, Sha256};
+use vapor_platform::fs_caps::{
+    CaseSensitivity, FilesystemCapabilities, NativeFilesystemCapabilities,
+};
 use vapor_shared::constants;
 
 use crate::Failure;
@@ -91,6 +94,10 @@ pub struct TreeOracle {
 impl TreeOracle {
     pub fn new(options: &OracleOptions) -> Result<Self, Failure> {
         let mut rules = Vec::new();
+        // The product compares a rule as the volume of the local folder
+        // takes capitals. The harness takes the answer of the host.
+        let folds_case = NativeFilesystemCapabilities::for_current_host().case_sensitivity()
+            == CaseSensitivity::Insensitive;
         let defaults = constants::filtering::DEFAULT_PRE_IGNORE_RULES
             .iter()
             .map(|rule| (*rule).to_string());
@@ -104,6 +111,7 @@ impl TreeOracle {
             let path_scoped = body.contains('/');
             let glob = GlobBuilder::new(body)
                 .literal_separator(path_scoped)
+                .case_insensitive(folds_case)
                 .build()
                 .map_err(|error| Failure::new(format!("bad ignore rule {rule:?}: {error}")))?;
             rules.push(IgnoreRule {

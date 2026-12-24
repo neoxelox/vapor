@@ -24,21 +24,15 @@ here.
 - When you remove a folder on this device, a hidden file that the cloud
   holds in it stays there, with its folder. A `push-only` mirror removes
   the folder with all that is in it.
-- A rename to a name that the rules hide is a removal, also when only
-  the capitals change, and the file stays here under its new name. A
+- A rename to a name that the rules hide is a removal, and the file
+  stays here under its new name. A
   rename from such a name is a new file. Each does what a removal or a
   new file does in the sync mode of the profile: in `two-way`, the copy
   in the cloud goes to the trash of the cloud when it is still what
   synced, and a copy that changed in the cloud stays there.
 - On a disk that ignores capitals, as the disk of a Mac does by
-  default, `Archive` and `archive` are one folder. With the rule
-  `archive/`, a cloud file under `Archive/` would land in the hidden
-  folder, so it stays in the cloud, and a scan reports the clash of the
-  two names in `vapor timeline`. A rule that hides only a part of the
-  folder, as `archive/*` or `archive/old/`, keeps that part out the
-  same way. The disk of a Mac also takes the two Unicode forms of a
-  name such as `café` for one name, and Vapor's own folders, such as
-  `.vapor`, stay out under any capitals.
+  default, the rules ignore them too: `archive/` hides `Archive`
+  (below). A cloud file under `Archive/` stays in the cloud.
 
 ## Where the rules come from
 
@@ -125,8 +119,39 @@ name nothing in git, where Vapor reads them as `/logs` and `logs/`. This
 holds for a rule that hides. A `!` rule in such a form shows nothing, as
 in git: a `!keep.txt` that you indent has no effect.
 
-Capitals count in a rule, also on a disk that ignores them: `*.LOG` does
-not hide `app.log`. git on a Mac hides it by default.
+## Capitals and accents
+
+A rule takes a name as the disk of the local folder does.
+
+- On a disk that ignores capitals, as the disk of a Mac does by default,
+  so do the rules, the built-in ones too. `*.LOG` hides `app.log`, and
+  the built-in `build/` and `vendor/` hide `Build` and `Vendor`. git does
+  the same there. A class such as `[a-c]` ignores capitals too, and the
+  ignore file can be named `.GitIgnore`.
+- On a disk that keeps capitals apart, as most disks of Linux do, they
+  count in a rule.
+- A name such as `café` has two Unicode forms, and programs write one or
+  the other. On a Mac a rule hides both.
+- On a disk that ignores capitals a rule also joins letters that only
+  some disks take for one: `straße/` hides `STRASSE`, and `Masse/` hides
+  `Maße`, which are two folders on an exFAT card. In doubt a file stays
+  hidden.
+- A `!` rule takes other capitals too, as in git: with the rules `build/`
+  and `!Build/`, a folder `build` syncs, and so does a folder `Build`.
+  It shows only what is the same name on each such disk, so `!Masse/`
+  does not show `Maße`: write the name as the disk has it. While the folder
+  on your disk is hidden, a file that another device puts in `Masse` stays
+  in the cloud.
+- A rule with `*`, `?`, or a class also hides each name that it matches
+  as you wrote it: `[!a]x` hides `Ax`. So such a rule can take two
+  spellings of one name for two names: `Cafe*/` hides a folder `Café` and
+  not `CAFÉ`. Vapor then goes by the name that the folder has on your disk.
+  When that one is hidden, a file that another device puts in `CAFÉ` stays
+  in the cloud and does not come down.
+
+git on a Mac folds only the letters A to Z, and reads two classes in a
+way that Vapor does not copy: there `[A]x` hides neither `ax` nor `Ax`,
+and `[!A]x` hides both.
 
 ## The built-in list
 

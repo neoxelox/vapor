@@ -1,10 +1,14 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use globset::{Candidate, Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use vapor_shared::constants;
 
 use crate::logging;
+use crate::name_collision::NameFold;
+use crate::rule_glob::{self, PatternGlob, Wildcards};
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +63,7 @@ enum RuleAction {
 struct CompiledRule {
     action: RuleAction,
     globs: Vec<RuleGlob>,
+    wildcards: Wildcards,
     /// The rule as it was written (`build/`, `*.log`), for the list of
     /// what the rules hide.
     pattern: String,
@@ -67,11 +72,108 @@ struct CompiledRule {
     origin: Option<(PathBuf, usize)>,
 }
 
+impl CompiledRule {
+    /// The globs of the rule `rule` that are matched with `spelling`.
+    fn owned_globs(
+        &self,
+        rule: usize,
+        spelling: Spelling,
+    ) -> impl Iterator<Item = (&Glob, GlobOwner)> {
+        let has_written = self
+            .globs
+            .iter()
+            .any(|glob| glob.spelling == Spelling::WrittenNotAscii);
+        let of_the_spelling = move |glob: &&RuleGlob| match spelling {
+            Spelling::Key | Spelling::Written => glob.spelling == spelling,
+            // One set for such a path: a second one is a second match.
+            Spelling::WrittenNotAscii => glob.spelling != Spelling::Key,
+        };
+        self.globs.iter().filter(of_the_spelling).map(move |glob| {
+            let owner = GlobOwner {
+                rule,
+                action: self.action,
+                reach: glob.reach,
+                has_written,
+            };
+            (&glob.glob, owner)
+        })
+    }
+}
+
 /// One glob of a rule.
 #[derive(Debug)]
 struct RuleGlob {
     glob: Glob,
     reach: GlobReach,
+    spelling: Spelling,
+}
+
+/// The spelling of a path that a glob is matched with.
+///
+/// A key can lose what a wildcard counts: `ﬁ` is three bytes and its key
+/// `fi` is two, and `[!a]` names `A` but not its key `a`. So a rule whose
+/// wildcards can lose something ([`Wildcards`]) is also matched with the
+/// path as it is written. An ignore rule hides what either of them names. A
+/// `!` rule shows what both name. In doubt a file stays hidden.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Spelling {
+    /// The key of the path ([`NameFold`]).
+    Key,
+    /// The path as it is written, when it is not ASCII. It is asked in both
+    /// Unicode forms, so that each of them gets the same answer. A `!` rule
+    /// is asked in the composed one, as in git.
+    WrittenNotAscii,
+    /// The path as it is written.
+    Written,
+}
+
+impl Spelling {
+    /// The spelling that a rule with `wildcards` is matched with next to
+    /// the key; `None` when the key is enough.
+    fn next_to_the_key(action: RuleAction, wildcards: Wildcards, fold: NameFold) -> Option<Self> {
+        match (fold, action, wildcards) {
+            (NameFold::Nothing, _, _) | (_, _, Wildcards::LoseNothing) => None,
+            // What the key of a star names is the same name for sure.
+            (_, RuleAction::Allow, Wildcards::TakeAnAccent) => None,
+            (_, RuleAction::Ignore, Wildcards::LeaveOutALetter) => Some(Self::Written),
+            _ => Some(Self::WrittenNotAscii),
+        }
+    }
+}
+
+/// A path that the rules are asked about, relative to the watch root and
+/// with `/` between its names.
+struct AskedPath<'p> {
+    written: &'p str,
+    /// The key that an ignore rule is matched with: a rule hides each
+    /// spelling that the volume can take for the name.
+    hides: Cow<'p, str>,
+    fold: NameFold,
+    /// See [`Self::shows`]. Made at the first question of a `!` rule.
+    shows: std::cell::OnceCell<Option<Cow<'p, str>>>,
+}
+
+impl<'p> AskedPath<'p> {
+    fn new(written: &'p str, fold: NameFold) -> Self {
+        Self {
+            written,
+            hides: fold.widest(written),
+            fold,
+            shows: Default::default(),
+        }
+    }
+
+    /// The key that a `!` rule is matched with: it shows only what is the
+    /// same name for sure. `None` when it is the key of the ignore rules.
+    fn shows(&self) -> Option<&str> {
+        let key = self.shows.get_or_init(|| {
+            // The two keys differ only for a letter that is not ASCII.
+            (!self.written.is_ascii())
+                .then(|| self.fold.surest(self.written))
+                .filter(|shows| *shows != self.hides)
+        });
+        key.as_deref()
+    }
 }
 
 /// What a glob says about a path that it matches.
@@ -93,16 +195,19 @@ struct GlobOwner {
     rule: usize,
     action: RuleAction,
     reach: GlobReach,
+    /// The rule also has globs for a path that is not ASCII as it is
+    /// written.
+    has_written: bool,
 }
 
 #[derive(Debug)]
 pub struct EventPathFilter {
     watch_root: PathBuf,
     rules: Vec<CompiledRule>,
-    matcher: RuleMatcher,
-    /// The globs of the ignore rules, matched with a compare that folds
-    /// case; `None` when one of them did not build.
-    folded: Option<RuleMatcher>,
+    matcher: Arc<RuleMatcher>,
+    /// How the volume of the watch root folds names. The rules and the
+    /// paths are compared by it.
+    fold: NameFold,
     /// The ignore files these rules were read from, each with the
     /// state it had then. A walk that meets an ignore file in another
     /// state, or one that is not here, holds rules that are not in
@@ -328,9 +433,34 @@ const LOGGED_PATTERN_CHARS: usize = 80;
 /// Every rule glob, compiled into sets that are matched on the fs-watch
 /// callback thread. Each glob keeps the rule it came from, so the last
 /// rule that matches wins over all the sets as it does in one.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RuleMatcher {
-    sets: Vec<(GlobSet, Vec<GlobOwner>)>,
+    key: GlobSets,
+    /// What a path that is not ASCII is asked as it is written.
+    written_not_ascii: GlobSets,
+    /// What an ASCII path is asked as it is written.
+    written: GlobSets,
+    /// Whether one of the rules is a `!` rule.
+    has_allow_rules: bool,
+    /// Whether an ignore rule can name a spelling whose key is ASCII, and
+    /// not the key ([`Wildcards::TakePartOfALetter`]).
+    can_miss_an_ascii_path: bool,
+}
+
+/// The sets of the globs that are matched with one spelling of a path.
+type GlobSets = Vec<(GlobSet, Vec<GlobOwner>)>;
+
+/// Calls `found` for each glob in `sets` that matches `path`.
+fn each_match(sets: &GlobSets, path: &str, mut found: impl FnMut(GlobOwner)) {
+    if sets.is_empty() {
+        return;
+    }
+    let candidate = Candidate::new(path);
+    for (set, owners) in sets {
+        for glob_index in set.matches_candidate(&candidate) {
+            found(owners[glob_index]);
+        }
+    }
 }
 
 /// The last rules that match one path.
@@ -344,6 +474,23 @@ struct LastMatches {
     hides_above: Option<usize>,
     /// The last `!` rule that names a folder above the path.
     shows_above: Option<usize>,
+}
+
+impl LastMatches {
+    fn add(&mut self, owner: GlobOwner) {
+        let rule = Some(owner.rule);
+        match owner.reach {
+            GlobReach::Path => {
+                self.as_file = self.as_file.max(rule);
+                self.as_folder = self.as_folder.max(rule);
+            }
+            GlobReach::Folder => self.as_folder = self.as_folder.max(rule),
+            GlobReach::Below => match owner.action {
+                RuleAction::Ignore => self.hides_above = self.hides_above.max(rule),
+                RuleAction::Allow => self.shows_above = self.shows_above.max(rule),
+            },
+        }
+    }
 }
 
 impl RuleMatcher {
@@ -361,52 +508,79 @@ impl RuleMatcher {
     ) -> (Self, Vec<usize>) {
         let mut left_out = std::collections::BTreeSet::new();
         loop {
-            let globs: Vec<(&Glob, GlobOwner)> = rules
-                .iter()
-                .enumerate()
-                .filter(|(rule, _)| !left_out.contains(rule))
-                .flat_map(|(rule, compiled)| {
-                    compiled.globs.iter().map(move |rule_glob| {
-                        let owner = GlobOwner {
-                            rule,
-                            action: compiled.action,
-                            reach: rule_glob.reach,
-                        };
-                        (&rule_glob.glob, owner)
-                    })
-                })
-                .collect();
-            let mut sets = Vec::new();
+            let mut matcher = Self {
+                has_allow_rules: rules.iter().any(|rule| rule.action == RuleAction::Allow),
+                can_miss_an_ascii_path: rules.iter().any(|rule| {
+                    rule.action == RuleAction::Ignore
+                        && rule.wildcards == Wildcards::TakePartOfALetter
+                }),
+                ..Self::default()
+            };
             let mut failed = Vec::new();
-            for chunk in globs.chunks(globs_per_set.max(1)) {
-                build_sets(chunk, build_set, &mut sets, &mut failed);
+            for (spelling, sets) in [
+                (Spelling::Key, &mut matcher.key),
+                (Spelling::WrittenNotAscii, &mut matcher.written_not_ascii),
+                (Spelling::Written, &mut matcher.written),
+            ] {
+                let globs: Vec<(&Glob, GlobOwner)> = rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(rule, _)| !left_out.contains(rule))
+                    .flat_map(|(rule, compiled)| compiled.owned_globs(rule, spelling))
+                    .collect();
+                for chunk in globs.chunks(globs_per_set.max(1)) {
+                    build_sets(chunk, build_set, sets, &mut failed);
+                }
             }
             if failed.is_empty() {
-                return (Self { sets }, left_out.into_iter().collect());
+                return (matcher, left_out.into_iter().collect());
             }
             left_out.extend(failed);
         }
     }
 
-    fn last_matches(&self, normalized: &str) -> LastMatches {
+    fn last_matches(&self, path: &AskedPath<'_>) -> LastMatches {
         let mut last = LastMatches::default();
-        let candidate = Candidate::new(normalized);
-        for (set, owners) in &self.sets {
-            for glob_index in set.matches_candidate(&candidate) {
-                let owner = owners[glob_index];
-                let rule = Some(owner.rule);
-                match owner.reach {
-                    GlobReach::Path => {
-                        last.as_file = last.as_file.max(rule);
-                        last.as_folder = last.as_folder.max(rule);
+        let is_ascii = path.written.is_ascii();
+        let mut shown_as_written = Vec::new();
+        if is_ascii {
+            each_match(&self.written, path.written, |owner| last.add(owner));
+        } else if !self.written_not_ascii.is_empty() {
+            let composed = vapor_shared::paths::compose_name(path.written);
+            let apart = vapor_shared::paths::take_name_apart(path.written);
+            // A name can mix the two forms.
+            let is_mixed = path.written != composed && path.written != apart;
+            let mixed = is_mixed.then_some(path.written);
+            for form in [composed.as_str(), &apart].into_iter().chain(mixed) {
+                each_match(&self.written_not_ascii, form, |owner| match owner.action {
+                    RuleAction::Ignore => last.add(owner),
+                    RuleAction::Allow if form == composed => {
+                        shown_as_written.push((owner.rule, owner.reach));
                     }
-                    GlobReach::Folder => last.as_folder = last.as_folder.max(rule),
-                    GlobReach::Below => match owner.action {
-                        RuleAction::Ignore => last.hides_above = last.hides_above.max(rule),
-                        RuleAction::Allow => last.shows_above = last.shows_above.max(rule),
-                    },
-                }
+                    RuleAction::Allow => {}
+                });
             }
+        }
+        // A rule that may show a folder above only makes the filter ask that
+        // folder for itself, with no name below it that can hold an accent.
+        let is_sure = |owner: &GlobOwner| {
+            is_ascii
+                || !owner.has_written
+                || owner.reach == GlobReach::Below
+                || shown_as_written.contains(&(owner.rule, owner.reach))
+        };
+        let shows = self.has_allow_rules.then(|| path.shows()).flatten();
+        each_match(&self.key, &path.hides, |owner| {
+            if owner.action == RuleAction::Ignore || (shows.is_none() && is_sure(&owner)) {
+                last.add(owner);
+            }
+        });
+        if let Some(shows) = shows {
+            each_match(&self.key, shows, |owner| {
+                if owner.action == RuleAction::Allow && is_sure(&owner) {
+                    last.add(owner);
+                }
+            });
         }
         last
     }
@@ -443,9 +617,8 @@ fn build_sets(
     }
 }
 
-/// The rule that takes the path `normalized` (relative to the watch
-/// root) out of scope, or `None` when the path is in scope. `is_folder`
-/// is asked only when the kind of the path decides.
+/// The rule that takes `path` out of scope, or `None` when the path is in
+/// scope. `is_folder` is asked only when the kind of the path decides.
 ///
 /// The rules mean what they mean in git. The last rule that names a path
 /// decides it, and a path under a hidden folder is hidden, whatever
@@ -454,11 +627,12 @@ fn build_sets(
 fn ignoring_rule(
     rules: &[CompiledRule],
     matcher: &RuleMatcher,
-    normalized: &str,
+    fold: NameFold,
+    path: &AskedPath<'_>,
     is_folder: &dyn Fn() -> bool,
 ) -> Option<usize> {
     let hides = |rule: &usize| rules[*rule].action == RuleAction::Ignore;
-    let own = matcher.last_matches(normalized);
+    let own = matcher.last_matches(path);
     if own.hides_above.is_some() {
         // One look at the whole path is enough, unless a later `!` rule
         // names a folder above it too. Then it can be the same folder, and
@@ -466,11 +640,9 @@ fn ignoring_rule(
         if own.hides_above > own.shows_above {
             return own.hides_above;
         }
-        let hidden_above = normalized.match_indices('/').find_map(|(end, _)| {
-            matcher
-                .last_matches(&normalized[..end])
-                .as_folder
-                .filter(hides)
+        let hidden_above = path.written.match_indices('/').find_map(|(end, _)| {
+            let above = AskedPath::new(&path.written[..end], fold);
+            matcher.last_matches(&above).as_folder.filter(hides)
         });
         if hidden_above.is_some() {
             return hidden_above;
@@ -486,7 +658,7 @@ fn ignoring_rule(
 
 impl EventPathFilter {
     pub fn for_watch_root(watch_root: &Path, options: &EventPathFilterOptions) -> Self {
-        Self::build(watch_root, options, true)
+        Self::build(watch_root, options, true, NameFold::at(watch_root))
     }
 
     /// The rules `vapor.json` gives, with no ignore file read: what is
@@ -496,26 +668,46 @@ impl EventPathFilter {
         watch_root: &Path,
         options: &EventPathFilterOptions,
     ) -> Self {
-        Self::build(watch_root, options, false)
+        Self::build(watch_root, options, false, NameFold::at(watch_root))
     }
 
-    fn build(watch_root: &Path, options: &EventPathFilterOptions, read_ignore_files: bool) -> Self {
-        Self::build_in_sets(watch_root, options, read_ignore_files, GLOBS_PER_SET)
+    /// [`Self::for_watch_root`] on a volume that folds names by `fold`,
+    /// whatever the volume of the test does.
+    #[cfg(test)]
+    pub(crate) fn on_a_volume(
+        watch_root: &Path,
+        options: &EventPathFilterOptions,
+        fold: NameFold,
+    ) -> Self {
+        Self::build(watch_root, options, true, fold)
+    }
+
+    fn build(
+        watch_root: &Path,
+        options: &EventPathFilterOptions,
+        read_ignore_files: bool,
+        fold: NameFold,
+    ) -> Self {
+        Self::build_in_sets(watch_root, options, read_ignore_files, fold, GLOBS_PER_SET)
     }
 
     fn build_in_sets(
         watch_root: &Path,
         options: &EventPathFilterOptions,
         read_ignore_files: bool,
+        fold: NameFold,
         globs_per_set: usize,
     ) -> Self {
-        let first = RuleSet::of_user_rules(&options.pre_user_rules, globs_per_set);
-        let last = RuleSet::of_user_rules(&options.post_user_rules, globs_per_set);
+        let first = RuleSet::of_user_rules(&options.pre_user_rules, fold, globs_per_set);
+        let last = RuleSet::of_user_rules(&options.post_user_rules, fold, globs_per_set);
         let mut found = if read_ignore_files {
-            FoundIgnoreFiles::under(watch_root, options, &first, &last, globs_per_set)
+            FoundIgnoreFiles::under(watch_root, options, &first, &last)
         } else {
             FoundIgnoreFiles::default()
         };
+        // With no other rule, the matcher of the built-in ones is all.
+        let built_in = (first.is_built_in && last.rules.is_empty() && found.folders.is_empty())
+            .then(|| first.matcher().clone());
         let rules = found.take_rules(first, last);
         let files_named = |file_name: &str| {
             let is_one = |path: &&PathBuf| path.file_name().is_some_and(|name| name == file_name);
@@ -527,6 +719,7 @@ impl EventPathFilter {
             &[
                 ("watch_root", watch_root.display().to_string()),
                 ("ignore_files_read", read_ignore_files.to_string()),
+                ("names_folded", format!("{fold:?}")),
                 ("rule_count", rules.len().to_string()),
                 ("use_gitignore", options.use_gitignore.to_string()),
                 ("use_vaporignore", options.use_vaporignore.to_string()),
@@ -550,7 +743,13 @@ impl EventPathFilter {
             ],
         );
 
-        let (matcher, left_out) = RuleMatcher::build(&rules, globs_per_set);
+        let (matcher, left_out) = match built_in {
+            Some(matcher) => (matcher, Vec::new()),
+            None => {
+                let (matcher, left_out) = RuleMatcher::build(&rules, globs_per_set);
+                (Arc::new(matcher), left_out)
+            }
+        };
         if !left_out.is_empty() {
             let named: Vec<String> = left_out
                 .iter()
@@ -574,12 +773,11 @@ impl EventPathFilter {
                 ],
             );
         }
-        let folded = folded_ignore_matcher(&rules, &left_out, globs_per_set, build_glob_set);
         Self {
             watch_root: watch_root.to_path_buf(),
             rules,
             matcher,
-            folded,
+            fold,
             ignore_files: found.states,
             unknown_rules: found.unknown_rules,
         }
@@ -716,7 +914,26 @@ impl EventPathFilter {
     /// Whether these rules were read from the ignore file at `path` in
     /// the state it has now.
     pub(crate) fn has_loaded(&self, path: &Path, state: IgnoreFileState) -> bool {
-        self.ignore_files.get(path) == Some(&state)
+        self.ignore_files.get(&self.ignore_file_as_named(path)) == Some(&state)
+    }
+
+    /// The path of an ignore file with the name that git gives it. On a
+    /// volume that folds capitals, `.GitIgnore` is that file too.
+    pub(crate) fn ignore_file_as_named(&self, path: &Path) -> PathBuf {
+        [
+            constants::filtering::GIT_IGNORE_FILE_NAME,
+            constants::filtering::VAPOR_IGNORE_FILE_NAME,
+        ]
+        .into_iter()
+        .find(|name| self.is_named(path, name))
+        .map_or_else(|| path.to_path_buf(), |name| path.with_file_name(name))
+    }
+
+    /// Whether the entry at `path` is the one that the volume finds under
+    /// the name `wanted` of an ignore file.
+    pub(crate) fn is_named(&self, path: &Path, wanted: &str) -> bool {
+        path.file_name()
+            .is_some_and(|name| self.fold.finds(name, wanted))
     }
 
     /// Whether `path` is out of scope. For a path whose kind the caller
@@ -736,106 +953,91 @@ impl EventPathFilter {
     }
 
     fn ignores(&self, path: &Path, is_folder: &dyn Fn() -> bool) -> bool {
-        self.is_internal(path) || self.deciding_rule(path, is_folder).is_some()
-    }
-
-    /// Engine-internal artifacts (atomic-write temp files, op-id
-    /// side-files) and Vapor's own directories, each with everything
-    /// under it. They are unconditionally invisible: loop prevention
-    /// depends on them never becoming intents, so no user rule may
-    /// re-include them. A folder that has the name of an artifact
-    /// takes what it holds with it: the walk does not enter it, so the
-    /// watcher must not send what is inside either.
-    fn is_internal(&self, path: &Path) -> bool {
-        if is_internal_artifact(path) {
-            return true;
-        }
-        let Ok(relative_path) = path.strip_prefix(&self.watch_root) else {
-            return false;
+        let Some(normalized) = self.below_the_root(path) else {
+            return is_internal_artifact(path);
         };
-        relative_path
-            .components()
-            .any(|component| component.as_os_str().to_str().is_some_and(is_internal_name))
+        let path = AskedPath::new(&normalized, self.fold);
+        is_internal(&path) || self.deciding_rule(&path, is_folder).is_some()
     }
 
-    fn deciding_rule(&self, path: &Path, is_folder: &dyn Fn() -> bool) -> Option<usize> {
-        let relative_path = path.strip_prefix(&self.watch_root).ok()?;
-        let normalized_relative_path = normalize_relative_path(relative_path);
-        if normalized_relative_path.is_empty() {
-            return None;
-        }
-        ignoring_rule(
-            &self.rules,
-            &self.matcher,
-            &normalized_relative_path,
-            is_folder,
-        )
+    /// `path` relative to the watch root, as the rules read it. `None` for
+    /// the root itself and for a path outside it.
+    fn below_the_root(&self, path: &Path) -> Option<String> {
+        let normalized = normalize_relative_path(path.strip_prefix(&self.watch_root).ok()?);
+        (!normalized.is_empty()).then_some(normalized)
     }
 
-    /// Whether a rule or one of Vapor's own names may hide `path` under
-    /// another spelling of its names: a glob of an ignore rule matches
-    /// it with a compare that folds ASCII capitals, or a name of it folds
-    /// to one of Vapor's own. The globs fold no other letter and no
-    /// Unicode form, so a path with a name that is not ASCII may always
-    /// be hidden. A check in memory, so that only such a path costs a
-    /// look at how the disk spells it. A negation can only take a path
-    /// back, so it is left out: the answer is `true` for every path that
-    /// is hidden under some spelling.
+    fn deciding_rule(&self, path: &AskedPath<'_>, is_folder: &dyn Fn() -> bool) -> Option<usize> {
+        ignoring_rule(&self.rules, &self.matcher, self.fold, path, is_folder)
+    }
+
+    /// Whether the rules can hide `path` under another spelling of its names
+    /// and not as it is written. Two kinds of rule tell the spellings of one
+    /// name apart, and no built-in rule is one of them:
+    ///
+    /// - one with a wildcard that is asked with the path as it is written
+    ///   ([`Spelling`]);
+    /// - a `!` rule, which takes the narrow key. With `/*` and `!/Strasse/`,
+    ///   `Strasse` is shown and `Straße` is hidden. An ignore rule names both
+    ///   then: each spelling has the same wide key.
+    ///
+    /// A check in memory, so that only such rules cost a look at how the disk
+    /// spells a path.
     pub fn may_hide_another_spelling_of(&self, path: &Path) -> bool {
-        let Ok(relative_path) = path.strip_prefix(&self.watch_root) else {
+        let Some(normalized) = self.below_the_root(path) else {
             return false;
         };
-        if !relative_path.as_os_str().is_ascii() {
-            return true;
-        }
-        if relative_path.components().any(|component| {
-            component
-                .as_os_str()
-                .to_str()
-                .is_some_and(|name| is_internal_name(&vapor_shared::paths::fold_name(name)))
-        }) {
-            return true;
-        }
-        let Some(folded) = &self.folded else {
-            return true;
+        let is_asked_as_written = match normalized.is_ascii() {
+            true => !self.matcher.written.is_empty() || self.matcher.can_miss_an_ascii_path,
+            false => !self.matcher.written_not_ascii.is_empty(),
         };
-        let normalized = normalize_relative_path(relative_path);
-        !normalized.is_empty() && folded.sets.iter().any(|(set, _)| set.is_match(&normalized))
+        if is_asked_as_written || !self.matcher.has_allow_rules {
+            return is_asked_as_written;
+        }
+        let path = AskedPath::new(&normalized, self.fold);
+        let mut an_ignore_rule_names_it = false;
+        each_match(&self.matcher.key, &path.hides, |owner| {
+            an_ignore_rule_names_it |= owner.action == RuleAction::Ignore;
+        });
+        an_ignore_rule_names_it
     }
 
     /// The rule, as it was written, that keeps `path` out of sync:
     /// `build/`, `*.log`. `None` for a path that syncs, and for one of
     /// Vapor's own files, which no rule decides and no user misses.
     pub fn ignored_by_rule(&self, path: &Path, is_folder: bool) -> Option<&str> {
-        if self.is_internal(path) {
+        let normalized = self.below_the_root(path)?;
+        let path = AskedPath::new(&normalized, self.fold);
+        if is_internal(&path) {
             return None;
         }
-        self.deciding_rule(path, &|| is_folder)
+        self.deciding_rule(&path, &|| is_folder)
             .map(|index| self.rules[index].pattern.as_str())
     }
 
     /// The rules in the order they apply, as text. Two filters with the
     /// same signature decide every path the same way.
     pub fn signature(&self) -> Vec<String> {
-        self.rules
-            .iter()
-            .flat_map(|rule| {
-                rule.globs.iter().map(move |rule_glob| {
-                    format!(
-                        "{}{}{}",
-                        match rule.action {
-                            RuleAction::Ignore => '-',
-                            RuleAction::Allow => '+',
-                        },
-                        match rule_glob.reach {
-                            GlobReach::Path => ":",
-                            GlobReach::Folder => "d:",
-                            GlobReach::Below => "b:",
-                        },
-                        rule_glob.glob.glob()
-                    )
-                })
+        let rules = self.rules.iter().flat_map(|rule| {
+            rule.globs.iter().map(move |rule_glob| {
+                format!(
+                    "{:?}{}{}{}",
+                    rule_glob.spelling,
+                    match rule.action {
+                        RuleAction::Ignore => '-',
+                        RuleAction::Allow => '+',
+                    },
+                    match rule_glob.reach {
+                        GlobReach::Path => ":",
+                        GlobReach::Folder => "d:",
+                        GlobReach::Below => "b:",
+                    },
+                    rule_glob.glob.glob()
+                )
             })
+        });
+        std::iter::once(format!("{:?}", self.fold))
+            .chain(rules)
             .collect()
     }
 }
@@ -871,6 +1073,17 @@ pub(crate) fn has_another_spelling(root: &Path, path: &Path) -> bool {
     }
 }
 
+/// Engine-internal artifacts (atomic-write temp files, op-id
+/// side-files) and Vapor's own directories, each with everything
+/// under it. They are unconditionally invisible: loop prevention
+/// depends on them never becoming intents, so no user rule may
+/// re-include them. A folder that has the name of an artifact
+/// takes what it holds with it: the walk does not enter it, so the
+/// watcher must not send what is inside either.
+fn is_internal(path: &AskedPath<'_>) -> bool {
+    path.hides.split('/').any(is_internal_name)
+}
+
 /// Whether the file name marks a Vapor-internal artifact
 /// (`constants::filtering::INTERNAL_IGNORE_FILE_*`).
 fn is_internal_artifact(path: &Path) -> bool {
@@ -894,39 +1107,57 @@ pub(crate) fn is_internal_name(name: &str) -> bool {
 /// `vapor.json`.
 struct RuleSet {
     rules: Vec<CompiledRule>,
+    fold: NameFold,
     globs_per_set: usize,
+    /// Whether these are the built-in rules, and all of them.
+    is_built_in: bool,
     /// Built at the first question: most ignore files are in a folder
     /// with no folder to ask about.
-    matcher: std::cell::OnceCell<RuleMatcher>,
+    matcher: std::cell::OnceCell<Arc<RuleMatcher>>,
 }
 
 impl RuleSet {
-    fn new(rules: Vec<CompiledRule>, globs_per_set: usize) -> Self {
+    fn new(rules: Vec<CompiledRule>, fold: NameFold, globs_per_set: usize) -> Self {
         Self {
             rules,
+            fold,
             globs_per_set,
+            is_built_in: false,
             matcher: Default::default(),
         }
     }
 
-    fn of_user_rules(user_rules: &[String], globs_per_set: usize) -> Self {
+    fn of_user_rules(user_rules: &[String], fold: NameFold, globs_per_set: usize) -> Self {
         let mut rules = Vec::new();
-        append_user_rules(&mut rules, user_rules);
-        Self::new(rules, globs_per_set)
+        append_user_rules(&mut rules, user_rules, fold);
+        let built_in = constants::filtering::DEFAULT_PRE_IGNORE_RULES;
+        Self {
+            is_built_in: user_rules.iter().eq(built_in) && globs_per_set == GLOBS_PER_SET,
+            ..Self::new(rules, fold, globs_per_set)
+        }
     }
 
-    /// What the last of these rules that names `normalized`, a folder or a
-    /// file, does with it; `None` when none names it.
-    fn decides(&self, normalized: &str, is_folder: bool) -> Option<RuleAction> {
+    /// The matcher of these rules. The one of the built-in rules is compiled
+    /// one time for the process, for each way to fold names: every profile
+    /// and every read of the ignore files has the same.
+    fn matcher(&self) -> &Arc<RuleMatcher> {
+        static BUILT_IN: [OnceLock<Arc<RuleMatcher>>; 3] = [const { OnceLock::new() }; 3];
+        // A rule left out here is left out of the filter too, which says
+        // so.
+        let build = || Arc::new(RuleMatcher::build(&self.rules, self.globs_per_set).0);
+        self.matcher.get_or_init(|| match self.is_built_in {
+            true => BUILT_IN[self.fold as usize].get_or_init(build).clone(),
+            false => build(),
+        })
+    }
+
+    /// What the last of these rules that names `path`, a folder or a file,
+    /// does with it; `None` when none names it.
+    fn decides(&self, path: &AskedPath<'_>, is_folder: bool) -> Option<RuleAction> {
         if self.rules.is_empty() {
             return None;
         }
-        // A rule left out here is left out of the filter too, which says
-        // so.
-        let matcher = self
-            .matcher
-            .get_or_init(|| RuleMatcher::build(&self.rules, self.globs_per_set).0);
-        let last = matcher.last_matches(normalized);
+        let last = self.matcher().last_matches(path);
         let named_by = if is_folder {
             last.as_folder
         } else {
@@ -971,7 +1202,6 @@ impl FoundIgnoreFiles {
         options: &EventPathFilterOptions,
         first: &RuleSet,
         last: &RuleSet,
-        globs_per_set: usize,
     ) -> Self {
         let mut found = Self::default();
         let mut pending = vec![(watch_root.to_path_buf(), None)];
@@ -985,17 +1215,21 @@ impl FoundIgnoreFiles {
                     continue;
                 }
             };
-            let is_there = |file_name: &str| {
-                entries.iter().any(|(path, file_type)| {
-                    path.file_name().is_some_and(|name| name == file_name)
+            let ignore_file = |file_name: &str| {
+                let is_the_file = |(path, file_type): &&(PathBuf, fs::FileType)| {
+                    path.file_name()
+                        .is_some_and(|name| first.fold.finds(name, file_name))
                         && (file_type.is_file() || file_type.is_symlink())
-                })
+                };
+                entries
+                    .iter()
+                    .find(is_the_file)
+                    .map(|(path, _)| path.clone())
             };
-            let nearest = found.enter(watch_root, options, folder, above, &is_there, globs_per_set);
+            let nearest = found.enter(watch_root, options, folder, above, &ignore_file, first);
             for (path, file_type) in entries {
                 if file_type.is_dir()
                     && !is_git_folder(&path)
-                    && !is_internal_artifact(&path)
                     && found.let_sync(watch_root, &path, true, nearest, first, last)
                 {
                     pending.push((path, nearest));
@@ -1005,9 +1239,10 @@ impl FoundIgnoreFiles {
         found
     }
 
-    /// Reads the ignore files of `folder`, by the names that `is_there`
-    /// finds in it. `above` is the nearest folder above it that gives
-    /// rules, as its place in [`Self::folders`]. Returns that place for
+    /// Reads the ignore files of `folder`: those that `ignore_file` finds in
+    /// it by the name that git gives such a file. `above` is the nearest
+    /// folder above it that gives rules, as its place in [`Self::folders`].
+    /// The rules take names as those of `first` do. Returns the place for
     /// what is in the folder.
     fn enter(
         &mut self,
@@ -1015,12 +1250,15 @@ impl FoundIgnoreFiles {
         options: &EventPathFilterOptions,
         folder: PathBuf,
         above: Option<usize>,
-        is_there: &dyn Fn(&str) -> bool,
-        globs_per_set: usize,
+        ignore_file: &dyn Fn(&str) -> Option<PathBuf>,
+        first: &RuleSet,
     ) -> Option<usize> {
-        let mut rules_of = |used: bool, file_name: &str| match used && is_there(file_name) {
-            true => self.read(watch_root, &folder, folder.join(file_name)),
-            false => Vec::new(),
+        let (fold, globs_per_set) = (first.fold, first.globs_per_set);
+        let mut rules_of = |used: bool, file_name: &str| {
+            let file = used.then(|| ignore_file(file_name)).flatten();
+            file.map_or_else(Vec::new, |path| {
+                self.read(watch_root, &folder, &path, folder.join(file_name), fold)
+            })
         };
         let gitignore = rules_of(
             options.use_gitignore,
@@ -1036,32 +1274,40 @@ impl FoundIgnoreFiles {
         self.folders.push(FolderRules {
             folder,
             above,
-            gitignore: RuleSet::new(gitignore, globs_per_set),
-            vaporignore: RuleSet::new(vaporignore, globs_per_set),
+            gitignore: RuleSet::new(gitignore, fold, globs_per_set),
+            vaporignore: RuleSet::new(vaporignore, fold, globs_per_set),
         });
         Some(self.folders.len() - 1)
     }
 
-    /// The rules of the ignore file at `path` in `folder`.
-    fn read(&mut self, watch_root: &Path, folder: &Path, path: PathBuf) -> Vec<CompiledRule> {
+    /// The rules of the ignore file at `path` in `folder`. `named` is the
+    /// path with the name that git gives such a file.
+    fn read(
+        &mut self,
+        watch_root: &Path,
+        folder: &Path,
+        path: &Path,
+        named: PathBuf,
+        fold: NameFold,
+    ) -> Vec<CompiledRule> {
         let mut rules = Vec::new();
-        let state = ignore_file_state(&path);
-        let read = read_ignore_file(&path);
+        let state = ignore_file_state(path);
+        let read = read_ignore_file(path);
         // No rule was read from a file that left before its read, and one
         // that is put back can have the state that this one had.
         if let Some(state) = state
             && !matches!(read, IgnoreFileRead::Gone)
         {
-            self.states.insert(path.clone(), state);
+            self.states.insert(named, state);
         }
         match read {
             IgnoreFileRead::Read(bytes) => {
-                append_rules_from_bytes(&mut rules, watch_root, &path, &bytes);
+                append_rules_from_bytes(&mut rules, watch_root, path, &bytes, fold);
             }
             IgnoreFileRead::Gone => {}
             IgnoreFileRead::Refused(cause) => self.add_unknown(UnknownRules {
                 folder: folder.to_path_buf(),
-                ignore_file: Some(path),
+                ignore_file: Some(path.to_path_buf()),
                 cause,
             }),
         }
@@ -1086,6 +1332,10 @@ impl FoundIgnoreFiles {
             return true;
         };
         let normalized = normalize_relative_path(relative_path);
+        let path = AskedPath::new(&normalized, first.fold);
+        if is_internal(&path) {
+            return false;
+        }
         let folders_above = || {
             std::iter::successors(nearest, |place| self.folders[*place].above)
                 .map(|place| &self.folders[place])
@@ -1094,7 +1344,7 @@ impl FoundIgnoreFiles {
             .chain(folders_above().map(|folder| &folder.vaporignore))
             .chain(folders_above().map(|folder| &folder.gitignore))
             .chain(std::iter::once(first))
-            .find_map(|rules| rules.decides(&normalized, is_folder));
+            .find_map(|rules| rules.decides(&path, is_folder));
         decision != Some(RuleAction::Ignore)
     }
 
@@ -1145,11 +1395,20 @@ pub(crate) struct Entered(Option<usize>);
 
 impl<'a> RulesOnTheWay<'a> {
     pub(crate) fn new(watch_root: &'a Path, options: &'a EventPathFilterOptions) -> Self {
+        Self::on_a_volume(watch_root, options, NameFold::at(watch_root))
+    }
+
+    /// [`Self::new`] on a volume that folds names by `fold`.
+    fn on_a_volume(
+        watch_root: &'a Path,
+        options: &'a EventPathFilterOptions,
+        fold: NameFold,
+    ) -> Self {
         Self {
             watch_root,
             options,
-            first: RuleSet::of_user_rules(&options.pre_user_rules, GLOBS_PER_SET),
-            last: RuleSet::of_user_rules(&options.post_user_rules, GLOBS_PER_SET),
+            first: RuleSet::of_user_rules(&options.pre_user_rules, fold, GLOBS_PER_SET),
+            last: RuleSet::of_user_rules(&options.post_user_rules, fold, GLOBS_PER_SET),
             found: FoundIgnoreFiles::default(),
         }
     }
@@ -1160,11 +1419,15 @@ impl<'a> RulesOnTheWay<'a> {
     /// folder that is not there has none.
     pub(crate) fn enter(&mut self, folder: &Path, above: Entered) -> Option<Entered> {
         let is_known = std::cell::Cell::new(true);
-        let is_there = |file_name: &str| match fs::symlink_metadata(folder.join(file_name)) {
-            Ok(found) => !found.is_dir(),
-            Err(error) => {
-                is_known.set(is_known.get() && nothing_is_there(&error));
-                false
+        // The disk finds the file under each name that it takes for this one.
+        let ignore_file = |file_name: &str| {
+            let path = folder.join(file_name);
+            match fs::symlink_metadata(&path) {
+                Ok(found) => (!found.is_dir()).then_some(path),
+                Err(error) => {
+                    is_known.set(is_known.get() && nothing_is_there(&error));
+                    None
+                }
             }
         };
         let nearest = self.found.enter(
@@ -1172,8 +1435,8 @@ impl<'a> RulesOnTheWay<'a> {
             self.options,
             folder.to_path_buf(),
             above.0,
-            &is_there,
-            GLOBS_PER_SET,
+            &ignore_file,
+            &self.first,
         );
         let is_shown = match fs::read_dir(folder) {
             Ok(_) => true,
@@ -1210,6 +1473,7 @@ fn append_rules_from_bytes(
     watch_root: &Path,
     path: &Path,
     bytes: &[u8],
+    fold: NameFold,
 ) {
     let relative_parent = path
         .parent()
@@ -1244,9 +1508,9 @@ fn append_rules_from_bytes(
             rules,
             &rule,
             "file",
-            Some(path),
-            Some(index + 1),
+            Some((path, index + 1)),
             Some(relative_parent),
+            fold,
         );
     }
     if lines_not_text > 0 {
@@ -1260,9 +1524,9 @@ fn append_rules_from_bytes(
     }
 }
 
-fn append_user_rules(rules: &mut Vec<CompiledRule>, user_rules: &[String]) {
+fn append_user_rules(rules: &mut Vec<CompiledRule>, user_rules: &[String], fold: NameFold) {
     for rule in user_rules {
-        append_rule_line(rules, rule, "user", None, None, None);
+        append_rule_line(rules, rule, "user", None, None, fold);
     }
 }
 
@@ -1270,19 +1534,19 @@ fn append_rule_line(
     rules: &mut Vec<CompiledRule>,
     raw_line: &str,
     source: &str,
-    source_path: Option<&Path>,
-    line_number: Option<usize>,
+    origin: Option<(&Path, usize)>,
     base_directory: Option<&Path>,
+    fold: NameFold,
 ) {
     let rule = trim_rule(raw_line).and_then(|rule| {
         parse_rule_line(rule)
-            .map(|(action, pattern)| compile_rule(action, &pattern, base_directory))
+            .map(|(action, pattern)| compile_rule(action, &pattern, base_directory, fold))
             .transpose()
     });
     match rule {
         Ok(None) => {}
         Ok(Some(mut rule)) => {
-            rule.origin = source_path.map(Path::to_path_buf).zip(line_number);
+            rule.origin = origin.map(|(path, line)| (path.to_path_buf(), line));
             rules.push(rule);
         }
         Err(error) => {
@@ -1291,11 +1555,9 @@ fn append_rule_line(
                 ("pattern", raw_line.to_string()),
                 ("error", error),
             ];
-            if let Some(path) = source_path {
+            if let Some((path, line)) = origin {
                 metadata.push(("path", path.display().to_string()));
-            }
-            if let Some(line_number) = line_number {
-                metadata.push(("line", line_number.to_string()));
+                metadata.push(("line", line.to_string()));
             }
             if let Some(base_directory) = base_directory {
                 metadata.push(("base_directory", base_directory.display().to_string()));
@@ -1367,67 +1629,46 @@ fn parse_rule_line(trimmed: &str) -> Option<(RuleAction, String)> {
     Some((RuleAction::Ignore, trimmed.to_string()))
 }
 
-/// The globs of the ignore rules in `rules`, built again to compare
-/// with ASCII capitals folded. The rules in `left_out` apply to no path,
-/// so they are left out here too. `None` when one of the others does
-/// not build: then any path may be hidden under another spelling.
-fn folded_ignore_matcher(
-    rules: &[CompiledRule],
-    left_out: &[usize],
-    globs_per_set: usize,
-    build_set: SetBuilder,
-) -> Option<RuleMatcher> {
-    let mut folded = Vec::new();
-    for rule in rules
-        .iter()
-        .enumerate()
-        .filter(|(index, rule)| rule.action == RuleAction::Ignore && !left_out.contains(index))
-        .map(|(_, rule)| rule)
-    {
-        let mut globs = Vec::with_capacity(rule.globs.len());
-        for rule_glob in &rule.globs {
-            let glob = GlobBuilder::new(rule_glob.glob.glob())
-                .literal_separator(true)
-                .backslash_escape(true)
-                .case_insensitive(true)
-                .build()
-                .ok()?;
-            globs.push(RuleGlob {
-                glob,
-                reach: rule_glob.reach,
-            });
-        }
-        folded.push(CompiledRule {
-            action: RuleAction::Ignore,
-            globs,
-            pattern: String::new(),
-            origin: None,
-        });
-    }
-    let (matcher, left_out) = RuleMatcher::build_with(&folded, globs_per_set, build_set);
-    left_out.is_empty().then_some(matcher)
-}
-
 fn compile_rule(
     action: RuleAction,
     raw_pattern: &str,
     base_directory: Option<&Path>,
+    fold: NameFold,
 ) -> Result<CompiledRule, String> {
-    let patterns = expand_glob_patterns(raw_pattern, base_directory)?;
-    let mut globs = Vec::with_capacity(patterns.len());
-
-    for (pattern, reach) in patterns {
-        let glob = GlobBuilder::new(&pattern)
-            .literal_separator(true)
-            .backslash_escape(true)
-            .build()
-            .map_err(|error| error.to_string())?;
-        globs.push(RuleGlob { glob, reach });
+    let mut globs = Vec::new();
+    let mut add = |spelling: Spelling, key: &dyn Fn(&str) -> String| {
+        let (patterns, wildcards) = expand_glob_patterns(raw_pattern, base_directory, key)?;
+        for (pattern, reach) in patterns {
+            let glob = GlobBuilder::new(&pattern)
+                .literal_separator(true)
+                .backslash_escape(true)
+                .build()
+                .map_err(|error| error.to_string())?;
+            globs.push(RuleGlob {
+                glob,
+                reach,
+                spelling,
+            });
+        }
+        Ok::<_, String>(wildcards)
+    };
+    let wildcards = add(Spelling::Key, &|text| match action {
+        RuleAction::Ignore => fold.widest(text).into_owned(),
+        RuleAction::Allow => fold.surest(text).into_owned(),
+    })?;
+    if let Some(spelling) = Spelling::next_to_the_key(action, wildcards, fold) {
+        // A `!` rule is asked with the composed form of a path alone. The
+        // disk can spell the folder of its ignore file in the other one.
+        add(spelling, &|text| match action {
+            RuleAction::Ignore => text.to_string(),
+            RuleAction::Allow => vapor_shared::paths::compose_name(text),
+        })?;
     }
 
     Ok(CompiledRule {
         action,
         globs,
+        wildcards,
         pattern: match action {
             RuleAction::Ignore => raw_pattern.to_string(),
             RuleAction::Allow => format!("!{raw_pattern}"),
@@ -1436,12 +1677,14 @@ fn compile_rule(
     })
 }
 
-/// The glob patterns of one rule, each with its reach. A rule with no `/`
-/// at its end can name a folder too (`target`, `/build`).
+/// The glob patterns of one rule, each with its reach, and the wildcards of
+/// the rule. A rule with no `/` at its end can name a folder too (`target`,
+/// `/build`). `key` is the one of [`rule_glob::glob_of`].
 fn expand_glob_patterns(
     raw_pattern: &str,
     base_directory: Option<&Path>,
-) -> Result<Vec<(String, GlobReach)>, String> {
+    key: &dyn Fn(&str) -> String,
+) -> Result<(Vec<(String, GlobReach)>, Wildcards), String> {
     let anchored = raw_pattern.starts_with('/');
     let directory_only = raw_pattern.ends_with('/');
 
@@ -1458,12 +1701,12 @@ fn expand_glob_patterns(
     }
 
     let has_separator = body.contains('/');
-    let body = crate::rule_glob::glob_of(body)?;
+    let PatternGlob { glob, wildcards } = rule_glob::glob_of(body, key)?;
 
     let mut stems = if anchored || has_separator {
-        vec![body]
+        vec![glob]
     } else {
-        vec![format!("**/{body}"), body]
+        vec![format!("**/{glob}"), glob]
     };
     stems.sort();
     stems.dedup();
@@ -1476,7 +1719,8 @@ fn expand_glob_patterns(
             if !base_directory.is_empty() {
                 // The folder is a name, not a pattern: `[draft]` and
                 // `*` in it match themselves.
-                resolved = format!("{}/{resolved}", escape_glob(&base_directory));
+                let base_directory = rule_glob::escape(&key(&base_directory));
+                resolved = format!("{base_directory}/{resolved}");
             }
         }
 
@@ -1491,7 +1735,7 @@ fn expand_glob_patterns(
 
     patterns.sort();
     patterns.dedup();
-    Ok(patterns)
+    Ok((patterns, wildcards))
 }
 
 /// The glob for what is under each path that `glob` names.
@@ -1512,18 +1756,6 @@ fn normalize_relative_path(path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
-}
-
-/// `text` as a glob that matches it and nothing else.
-fn escape_glob(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if matches!(character, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
 }
 
 #[cfg(test)]
@@ -2151,17 +2383,17 @@ mod tests {
             post_user_rules: rules(&["by-config/"]),
             ..EventPathFilterOptions::default()
         };
-        let first = RuleSet::of_user_rules(&options.pre_user_rules, GLOBS_PER_SET);
-        let last = RuleSet::of_user_rules(&options.post_user_rules, GLOBS_PER_SET);
-        let listed = |last: &RuleSet| {
-            FoundIgnoreFiles::under(&root, &options, &first, last, GLOBS_PER_SET).folders_listed
-        };
+        let fold = NameFold::at(&root);
+        let first = RuleSet::of_user_rules(&options.pre_user_rules, fold, GLOBS_PER_SET);
+        let last = RuleSet::of_user_rules(&options.post_user_rules, fold, GLOBS_PER_SET);
+        let listed =
+            |last: &RuleSet| FoundIgnoreFiles::under(&root, &options, &first, last).folders_listed;
 
         assert_eq!(listed(&last), 1 + 20, "the root and each project");
         // A rule that shows one of those folders costs that folder only.
         let one = rules(&["by-config/", "!/project-7/node_modules/"]);
         assert_eq!(
-            listed(&RuleSet::of_user_rules(&one, GLOBS_PER_SET)),
+            listed(&RuleSet::of_user_rules(&one, fold, GLOBS_PER_SET)),
             1 + 20 + 3,
             "and node_modules, pkg, and lib of one project"
         );
@@ -2201,6 +2433,217 @@ mod tests {
             assert!(!filter.should_ignore_kind(&root.join("logs/a.txt"), false));
             assert!(filter.should_ignore_kind(&root.join("logs/old"), true));
             assert!(filter.should_ignore_kind(&root.join("logs/old/a.txt"), false));
+        }
+    }
+
+    /// The rules as `vapor.json` gives them, on a volume that folds names
+    /// by `fold`.
+    fn on_a_volume(root: &Path, user_rules: &[&str], fold: NameFold) -> EventPathFilter {
+        let options = EventPathFilterOptions {
+            pre_user_rules: rules(user_rules),
+            ..files_only()
+        };
+        EventPathFilter::on_a_volume(root, &options, fold)
+    }
+
+    /// Whether a walk that reads the rules on its way does not come to
+    /// `path`, or leaves it out.
+    fn a_walk_leaves_out(
+        root: &Path,
+        user_rules: &[&str],
+        fold: NameFold,
+        path: &Path,
+        is_folder: bool,
+    ) -> bool {
+        let options = EventPathFilterOptions {
+            pre_user_rules: rules(user_rules),
+            ..files_only()
+        };
+        let mut walk = RulesOnTheWay::on_a_volume(root, &options, fold);
+        let mut entered = walk.enter(root, Entered::default()).expect("known rules");
+        let mut way = root.to_path_buf();
+        let names: Vec<_> = path.components().collect();
+        for (index, name) in names.iter().enumerate() {
+            way.push(name);
+            let is_on_the_way = index + 1 < names.len();
+            if !walk.let_sync(&way, is_on_the_way || is_folder, entered) {
+                return true;
+            }
+            if is_on_the_way {
+                entered = walk.enter(&way, entered).expect("known rules");
+            }
+        }
+        false
+    }
+
+    /// One row for each case: the rules, a path, whether it is a folder,
+    /// and whether it is hidden on a volume that folds nothing, one that
+    /// folds the Unicode forms, and one that folds capitals too. The filter
+    /// and a walk that reads the rules on its way give the same answer.
+    #[test]
+    fn a_rule_takes_each_spelling_that_the_volume_takes_for_one_name() {
+        const NO: bool = false;
+        const YES: bool = true;
+        type Row = (&'static [&'static str], &'static str, bool, [bool; 3]);
+        #[rustfmt::skip]
+        let rows: &[Row] = &[
+            (&["archive/"], "Archive/b.txt", NO, [NO, NO, YES]),
+            (&["archive/*"], "Archive/b.txt", NO, [NO, NO, YES]),
+            (&["archive/sub/"], "Archive/sub", YES, [NO, NO, YES]),
+            (&["archive/sub/"], "Archive/sub", NO, [NO, NO, NO]),
+            (&["*.LOG"], "app.log", NO, [NO, NO, YES]),
+            (&["caf\u{e9}/"], "cafe\u{301}/b.txt", NO, [NO, YES, YES]),
+            (&["cafe\u{301}/"], "caf\u{e9}/b.txt", NO, [NO, YES, YES]),
+            (&["\u{e9}cole/"], "\u{c9}cole/b.txt", NO, [NO, NO, YES]),
+            (&["οδος/"], "ΟΔΟΣ/a.txt", NO, [NO, NO, YES]),
+            (&["straße/"], "STRASSE/a.txt", NO, [NO, NO, YES]),
+            (&["STRASSE/"], "straße/a.txt", NO, [NO, NO, YES]),
+            // A class takes no notice of capitals either.
+            (&["[A-C]x"], "bx", NO, [NO, NO, YES]),
+            (&["[a-c]x"], "Bx", NO, [NO, NO, YES]),
+            (&["[[:upper:]]x"], "bx", NO, [NO, NO, YES]),
+            (&["[A]x"], "ax", NO, [NO, NO, YES]),
+            // What a wildcard names as it is written, and not in the key.
+            (&["[!a]x"], "Ax", NO, [YES, YES, YES]),
+            (&["???le.txt"], "\u{fb01}le.txt", NO, [YES, YES, YES]),
+            (&["??et.txt"], "\u{17f}et.txt", NO, [YES, YES, YES]),
+            (&["Cafe*/"], "Cafe\u{301} Photos/a.txt", NO, [YES, YES, YES]),
+            (&["Cafe*/"], "Caf\u{e9} Photos/a.txt", NO, [NO, YES, YES]),
+            // A `!` rule shows the name under each spelling that is the
+            // same name on each such volume.
+            (&["build/", "!Build/"], "build", YES, [YES, YES, NO]),
+            (&["build/", "!build/"], "Build", YES, [NO, NO, NO]),
+            (&["\u{e9}tude/", "!\u{c9}tude/"], "\u{e9}tude", YES, [YES, YES, NO]),
+            (&["*.log", "!*.LOG"], "\u{e9}t\u{e9}.log", NO, [YES, YES, NO]),
+            (&["*.txt", "!caf??.txt"], "caf\u{e9}.txt", NO, [NO, NO, NO]),
+            (&["*.txt", "!caf??.txt"], "cafe\u{301}.txt", NO, [YES, NO, NO]),
+            // `Maße` and `Masse` are two folders on exFAT.
+            (&["masse/", "!Masse/"], "Maße", YES, [NO, NO, YES]),
+            (&["*.txt", "!strass?.txt"], "straße.txt", NO, [YES, YES, YES]),
+            (&["archive/", "!archive/keep.txt"], "Archive/keep.txt", NO, [NO, NO, YES]),
+            (&["archive/*", "!archive/keep.txt"], "Archive/Keep.txt", NO, [NO, NO, NO]),
+            // A `!` rule that names a folder is asked about the folder: an
+            // accent below it is no matter.
+            (&["build/", "!Buil?/"], "build/a.txt", NO, [YES, YES, NO]),
+            (&["build/", "!Buil?/"], "build/caf\u{e9}.txt", NO, [YES, YES, NO]),
+            // The key of the Kelvin sign is the letter `K`.
+            (&["[!\u{212a}]x"], "Kx", NO, [YES, YES, YES]),
+            (&["*x", "![!\u{212a}]x"], "\u{212a}x", NO, [YES, YES, YES]),
+            // Vapor's own names.
+            (&["!.vapor"], ".vapor/b.txt", NO, [YES, YES, YES]),
+            (&["!.vapor"], ".Vapor/b.txt", NO, [NO, NO, YES]),
+            (&[], ".VAPOR-ROOT", NO, [NO, NO, YES]),
+        ];
+        let (_guard, root) = create_test_directory();
+        for (user_rules, path, is_folder, hidden) in rows {
+            let folds = [
+                NameFold::Nothing,
+                NameFold::Forms,
+                NameFold::FormsAndCapitals,
+            ];
+            for (fold, hidden) in folds.into_iter().zip(hidden) {
+                let filter = on_a_volume(&root, user_rules, fold);
+                let answers = [
+                    filter.should_ignore_kind(&root.join(path), *is_folder),
+                    a_walk_leaves_out(&root, user_rules, fold, Path::new(path), *is_folder),
+                ];
+                assert_eq!(
+                    answers,
+                    [*hidden; 2],
+                    "{user_rules:?} and {} on a volume that folds {fold:?}",
+                    path.escape_default()
+                );
+            }
+        }
+        let on_each = [
+            NameFold::Nothing,
+            NameFold::Forms,
+            NameFold::FormsAndCapitals,
+        ]
+        .map(|fold| on_a_volume(&root, &["*.log"], fold).signature());
+        assert!(
+            on_each[0] != on_each[1] && on_each[1] != on_each[2],
+            "filters that decide in two ways have two signatures"
+        );
+        let filter = on_a_volume(&root, &["Build/"], NameFold::FormsAndCapitals);
+        assert_eq!(
+            filter.ignored_by_rule(&root.join("build/a.o"), false),
+            Some("Build/"),
+            "the rule is named as it was written"
+        );
+    }
+
+    /// The disk spells the folder of an ignore file with each accent as a
+    /// character of its own, as programs of macOS do. A `!` rule in it that
+    /// counts bytes shows what it names, under both forms of the folder.
+    #[test]
+    fn a_rule_shows_names_in_a_folder_of_the_other_unicode_form() {
+        let (_guard, root) = create_test_directory();
+        let rules_in_it = "*.log\n!note?.log\nbuild/\n![Bb]uild/\n";
+        write_files(&root, &[("Disen\u{303}o/.gitignore", rules_in_it)]);
+        for fold in [NameFold::Forms, NameFold::FormsAndCapitals] {
+            let filter = on_a_volume(&root, &[], fold);
+            for folder in ["Disen\u{303}o", "Dise\u{f1}o"] {
+                let hides = |name: &str| filter.should_ignore(&root.join(folder).join(name));
+                assert!(!hides("note1.log"), "{} {fold:?}", folder.escape_default());
+                assert!(!hides("build/a.o"), "{} {fold:?}", folder.escape_default());
+                assert!(hides("today.log"), "{} {fold:?}", folder.escape_default());
+            }
+        }
+    }
+
+    /// Only rules that take two spellings of a name for two names make the
+    /// caller look at the disk, and no built-in rule does.
+    #[test]
+    fn no_built_in_rule_asks_for_a_look_at_the_disk() {
+        let (_guard, root) = create_test_directory();
+        let asks = |rules: &[&str], path: &str| {
+            on_a_volume(&root, rules, NameFold::FormsAndCapitals)
+                .may_hide_another_spelling_of(&root.join(path))
+        };
+        let built_in = constants::filtering::DEFAULT_PRE_IGNORE_RULES;
+        for path in ["photos/a.txt", "caf\u{e9}/a.txt"] {
+            assert!(!asks(built_in, path), "{path}");
+        }
+        assert!(asks(&["[!a-z]*/"], "photos/a.txt"));
+        assert!(asks(&["Cafe*/"], "CAF\u{c9}/a.txt"));
+        for rule in ["Cafe*/", "[Dd]ebug/", "*.py[cod]", "npm-debug.log*"] {
+            assert!(!asks(&[rule], "photos/a.txt"), "{rule}");
+        }
+        for rule in ["???nance/", "*[\u{e9}\u{e8}]*"] {
+            assert!(asks(&[rule], "finance/a.txt"), "{rule}");
+        }
+        assert!(asks(&["/*", "!/ΟΔΟΣ/"], "ΟΔΟΣ/a.txt"));
+        assert!(asks(&["/*", "!/Strasse/"], "Strasse/a.txt"));
+        assert!(!asks(&["build/", "!Strasse/"], "Strasse/a.txt"));
+    }
+
+    /// The folder of an ignore file is that folder under each spelling, and
+    /// the file has each name that the volume finds it by.
+    #[test]
+    fn an_ignore_file_counts_under_each_name_that_the_volume_finds_it_by() {
+        let (_guard, root) = create_test_directory();
+        write_files(
+            &root,
+            &[
+                (".GitIgnore", "secret.env\n"),
+                ("Docs/.VAPORIGNORE", "/a.txt\n"),
+            ],
+        );
+        for (fold, counts) in [
+            (NameFold::Nothing, false),
+            (NameFold::Forms, false),
+            (NameFold::FormsAndCapitals, true),
+        ] {
+            let filter = on_a_volume(&root, &[], fold);
+            let hides = |path: &str| filter.should_ignore_kind(&root.join(path), false);
+            assert_eq!(hides("secret.env"), counts, "{fold:?}");
+            assert_eq!(hides("docs/A.txt"), counts, "{fold:?}");
+            assert!(!hides("a.txt"), "{fold:?}");
+            let state = ignore_file_state(&root.join(".GitIgnore")).expect("a state");
+            for name in [".gitignore", ".GitIgnore"] {
+                assert_eq!(filter.has_loaded(&root.join(name), state), counts, "{name}");
+            }
         }
     }
 
@@ -2468,7 +2911,7 @@ mod tests {
         assert!(filter.should_ignore(&watch_root.join("etude.txt")));
         // Such a byte comes after `z`, also in a range.
         assert!(filter.should_ignore(&watch_root.join("b.bak")));
-        assert!(!filter.should_ignore(&watch_root.join("B.bak")));
+        assert!(!filter.should_ignore(&watch_root.join("1.bak")));
         assert!(!filter.should_ignore(&watch_root.join("xay")));
         // A NUL ends a rule, as in git.
         assert!(filter.should_ignore(&watch_root.join("cut.env")));
@@ -2852,14 +3295,15 @@ mod tests {
             "app/cache/x",
             "notes.txt",
         ];
-        let one = EventPathFilter::build_in_sets(&root, &options, true, usize::MAX);
-        assert_eq!(one.matcher.sets.len(), 1);
+        let in_sets = |globs_per_set| {
+            let fold = NameFold::FormsAndCapitals;
+            EventPathFilter::build_in_sets(&root, &options, true, fold, globs_per_set)
+        };
+        let one = in_sets(usize::MAX);
+        assert_eq!(one.matcher.key.len(), 1);
         for globs_per_set in 1..=5 {
-            let split = EventPathFilter::build_in_sets(&root, &options, true, globs_per_set);
-            assert!(
-                split.matcher.sets.len() > 1,
-                "{globs_per_set} globs per set"
-            );
+            let split = in_sets(globs_per_set);
+            assert!(split.matcher.key.len() > 1, "{globs_per_set} globs per set");
             assert_eq!(
                 split.signature(),
                 one.signature(),
@@ -2893,36 +3337,22 @@ mod tests {
     #[test]
     fn a_rule_with_a_glob_that_does_not_build_is_left_out_whole() {
         let mut rules = Vec::new();
-        append_user_rules(&mut rules, &["*.key".into(), "huge".into(), ".env".into()]);
+        let user_rules = ["*.key".into(), "huge".into(), ".env".into()];
+        append_user_rules(&mut rules, &user_rules, NameFold::Nothing);
 
         let (matcher, left_out) = RuleMatcher::build_with(&rules, 2, refuse_one_glob);
 
         assert_eq!(left_out, vec![1]);
-        let decide = |path: &str| ignoring_rule(&rules, &matcher, path, &|| false);
+        let decide = |path: &str| {
+            let fold = NameFold::Nothing;
+            ignoring_rule(&rules, &matcher, fold, &AskedPath::new(path, fold), &|| {
+                false
+            })
+        };
         assert_eq!(decide("id.key"), Some(0));
         assert_eq!(decide(".env"), Some(2));
         // The globs of the rule that did build are left out with it.
         assert_eq!(decide("huge"), None);
         assert_eq!(decide("a/huge"), None);
-    }
-
-    /// A rule that is left out hides no path, so the check of other
-    /// capitals leaves it out too: the other rules still say which paths
-    /// a rule may hide under other capitals, and the rest costs no look
-    /// at the disk.
-    #[test]
-    fn a_rule_left_out_is_left_out_of_the_check_of_capitals() {
-        let mut rules = Vec::new();
-        append_user_rules(&mut rules, &["*.key".into(), "huge".into(), ".env".into()]);
-        let (_, left_out) = RuleMatcher::build_with(&rules, 2, refuse_one_glob);
-
-        let folded = folded_ignore_matcher(&rules, &left_out, 2, refuse_one_glob)
-            .expect("the rules that apply build with case folded");
-
-        let may_hide = |path: &str| folded.sets.iter().any(|(set, _)| set.is_match(path));
-        assert!(may_hide("ID.KEY"));
-        assert!(may_hide("App/.ENV"));
-        assert!(!may_hide("Huge"));
-        assert!(!may_hide("notes.txt"));
     }
 }

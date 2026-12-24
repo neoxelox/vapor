@@ -253,11 +253,12 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S254",
             name: "name-taken-by-a-hidden-cloud-folder",
-            proves: "a folder here whose name the cloud folder holds under other capitals, as a folder that an ignore rule hides, opens one unsyncable-name decision that names both, whatever it holds; nothing lands in the hidden folder and no upload is tried again; when the folder in the cloud gets another name, the question closes and both folders sync, with no restart",
+            proves: "on a device whose disk keeps capitals apart, a folder here whose name the cloud folder holds under other capitals, as a folder that an ignore rule hides, opens one unsyncable-name decision that names both, whatever it holds; nothing lands in the hidden folder and no upload is tried again; when the folder in the cloud gets another name, the question closes and both folders sync, with no restart",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
                 Need::CaseInsensitiveFs,
+                Need::DiskImage,
             ],
             expect: Expect::Pass,
             run: name_taken_by_a_hidden_cloud_folder,
@@ -3388,7 +3389,16 @@ pub(crate) fn wait_for_a_taken_name(
 }
 
 fn name_taken_by_a_hidden_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
-    let home = ctx.primary.clone();
+    let mut home = ctx.primary.clone();
+    // On a disk that ignores capitals the rule hides both names.
+    let image = DiskImage::create(
+        &ctx.sandbox.root,
+        "cs-device",
+        64,
+        ImageFs::ApfsCaseSensitive,
+    )?;
+    home.local = image.mount_point.join("Vapor");
+    ctx.register_home(home.clone());
     ctx.allow_warning("cannot be synced");
     write_file(&home.local.join(".vaporignore"), "Photos/\n")?;
     write_file(&home.local.join("Photos/here.txt"), "out of sync here\n")?;
@@ -3434,6 +3444,8 @@ fn name_taken_by_a_hidden_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "the cloud folder has the name of this device: {:?}",
         crate::scenarios::structure::stored_names(&home.cloud)
     );
+    // The drop detaches the image after the daemon has stopped.
+    ctx.keep_alive(Box::new(image));
     Ok(())
 }
 
