@@ -2698,14 +2698,20 @@ This has limits:
   replaces the file at its name, and a mirror removal takes what it
   finds there. An overwrite has no undo.
 - On a network share a Mac has no rename that refuses a taken name. When
-  the folder on this device is on one, Vapor looks at the name and then
-  renames. What the Mac knows of a folder there can be a minute old, so the
-  look can miss a file that another device saved in the last minute under a
-  name that was free before. A download, a restore from the trash, a
-  rename that follows one in the cloud, or a file that gets its own name
-  back then replaces that file, and no trash has it. An answer to a conflict takes only a name that it freed
-  itself right before. A cloud folder on a share has another way (§A new
-  name on a network share).
+  the folder on this device is on one, Vapor asks the server whether the
+  name is free, with the question of §What another device changes on a
+  network share, and then renames. What another device saves under the name
+  between the two is replaced, and no trash has it. They are one round trip
+  to the server apart. With no network between, 200 renames on each share
+  ended 1.3 ms after the answer on SMB in the median (2.4 ms at most), and
+  0.4 ms on NFS (3.7 ms at most). A plain look asks the memory of the Mac,
+  which is up to a minute old. The owner accepted the gap. The question
+  itself took 43 ms on SMB (93 ms at most) and 0.3 ms on NFS (13 ms at
+  most). This holds for a download, a restore from the trash, a rename that
+  follows one in the cloud, a file that gets its own name back, and an
+  answer to a conflict. No empty file claims the name here, as one does in a
+  cloud folder on a share (§A new name on a network share): a claim leaves
+  the same gap, and one that stayed would go up as an edit of the user.
 - A folder that a Mac removes when it is empty takes a file with it that
   came in that instant, when the name of the file starts with `._`. No
   call of macOS prevents it.

@@ -367,18 +367,18 @@ all the same. Measured in a guest with macOS 27.2:
 | APFS | yes | yes | one call |
 | HFS+ | no | yes | one call |
 | exFAT, FAT32 | no | no | a look at the name, then a plain rename |
-| SMB, NFS | no | no | in the cloud folder a claim of the name, then a plain rename; in the folder on this device a look at the name, then a plain rename |
+| SMB, NFS | no | no | in the cloud folder a claim of the name, then a plain rename; in the folder on this device a question to the server, then a plain rename |
 
 A share on which nothing gets a new name could take no download and give
 nothing back from the trash. So each rename of the folder on this device uses
 `fs_ops::noclobber_rename_on_this_device`: a look at the name, and then a
-plain rename. The look can be wrong there. A Mac remembers what a folder of
-a share holds for some seconds, up to a minute, so a file that another
-device just saved under the name can be replaced (`data-flow.md`, §A save
-in the middle of a step). `fs_ops::a_look_can_be_old_in` says whether a
-folder is on a share. A name of Vapor needs no look
-(`rename_to_a_name_of_vapor`): a temporary name, and a name in an entry of
-the trash.
+plain rename. A Mac remembers what a folder of a share holds for some
+seconds, up to a minute, so the look asks the server (`OpenFolder::look_at`).
+What another device saves between the look and the rename is replaced
+(`data-flow.md`, §A save in the middle of a step). `fs_ops::node_now_at` says
+which file has a name now, also with a question to the server. A name of
+Vapor needs no look (`rename_to_a_name_of_vapor`): a temporary name, and a
+name in an entry of the trash.
 
 On a disk of this device a plain rename follows at once. Two moves
 through this function do not replace each other there, from two threads

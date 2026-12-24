@@ -122,6 +122,8 @@ impl OpenFolder {
     /// one, and then the memory of the system for the names in it is out of
     /// date from here on. An empty name is the open folder itself.
     pub fn forget_what_is_in(&self, name: &Path) -> io::Result<bool> {
+        #[cfg(any(test, feature = "copy-hook"))]
+        super::a_share::the_server_is_asked();
         self.0.forget_what_is_in(folder_name(name)?)
     }
 

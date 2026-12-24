@@ -215,6 +215,10 @@ trace. Each is one round trip to the server, some milliseconds long:
 A share has no call that closes them. A cloud folder on a disk of this
 Mac and Google Drive keep both versions in these cases.
 
+The first moment is there too when the local folder is on a share: another
+device writes a file there under a name in the moment in which a file with
+that name comes down.
+
 On an SMB share, a program on another device can get a short error, such
 as "Resource temporarily unavailable", when it opens a file to write. Vapor
 holds the file for about a millisecond right before it replaces it, and

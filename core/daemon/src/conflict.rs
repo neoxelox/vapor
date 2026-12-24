@@ -23,6 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use vapor_platform::fs_ops::{NodeId, node_now_at};
 use vapor_shared::constants;
 
 use crate::state_db::DecisionOption;
@@ -497,13 +498,13 @@ fn keep_with(
             .any(|version| version == destination);
         match replaces_a_version.then(|| swap(kept, destination)) {
             Some(Ok(())) => {
-                let moved_in = node_at(destination);
+                let moved_in = node_now_at(destination);
                 // The replaced version stands under the kept copy's
                 // name now. When the trash refuses it, the exchange is
                 // undone, so no copy holds bytes its name does not
                 // describe.
                 if let Err(error) = discard_one(kept, destination) {
-                    if node_at(destination) != moved_in {
+                    if !is_still_at(destination, &moved_in) {
                         // A program saved a file over the kept version. That
                         // one gets no other name, and the replaced version
                         // gets the one of a new copy at the next walk.
@@ -549,30 +550,15 @@ fn keep_with(
                 } else {
                     None
                 };
-                let on_a_share = destination
-                    .parent()
-                    .is_some_and(vapor_platform::fs_ops::a_look_can_be_old_in);
-                // A name that this answer did not free itself can have a file
-                // that the system does not know of yet.
-                if set_aside.is_none() && on_a_share {
-                    return Err(KeepError::Io(format!(
-                        "cannot move {} to {}: on a network share Vapor cannot tell whether \
-                         another device saved a file under that name a moment ago; give the file \
-                         that name yourself, and the question ends",
-                        kept.display(),
-                        destination.display()
-                    )));
-                }
                 move_onto_the_name(kept, destination, set_aside.as_deref(), &rename)?;
-                let moved_in = node_at(destination);
+                let moved_in = node_now_at(destination);
                 if let Some(aside) = &set_aside
                     && let Err(error) = discard_one(aside, destination)
                 {
-                    // A program saved a file over the kept version, or
-                    // another device could have taken the name that this one
-                    // had. Then nothing moves back, and the replaced version
-                    // waits aside until the next walk makes it a copy.
-                    if on_a_share || node_at(destination) != moved_in {
+                    // A program saved a file over the kept version. Then
+                    // nothing moves back, and the replaced version waits
+                    // aside until the next walk makes it a copy.
+                    if !is_still_at(destination, &moved_in) {
                         return Err(error);
                     }
                     // Both versions get their names back. One that cannot
@@ -599,11 +585,14 @@ fn keep_with(
     Ok(())
 }
 
-/// The file at `path`, which stays the same one after a write into it, and
-/// is another one after a save that puts a new file in its place.
-fn node_at(path: &Path) -> Option<vapor_platform::fs_ops::NodeId> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    vapor_platform::fs_ops::node_of_metadata(&metadata)
+/// Whether the file at `path` is the one that `before` found there. It stays
+/// the same one after a write into it, and is another one after a save that
+/// puts a new file in its place. A look that failed is no proof.
+fn is_still_at(path: &Path, before: &io::Result<Option<NodeId>>) -> bool {
+    match (before, node_now_at(path)) {
+        (Ok(before), Ok(now)) => *before == now,
+        _ => false,
+    }
 }
 
 /// Moves the file under the name aside for a volume with no exchange.
@@ -1164,15 +1153,12 @@ mod tests {
         }
     }
 
-    /// The trash can take long to refuse a file, and the name of the kept
-    /// version is free all that time.
     #[cfg(target_os = "macos")]
     #[test]
-    fn an_answer_on_a_share_that_the_trash_stops_moves_nothing_back() {
+    fn an_answer_on_a_share_that_the_trash_stops_is_undone() {
         vapor_platform::fs_ops::a_share::pretend();
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
-        let folder = original.parent().expect("folder").to_path_buf();
         let conflict = Conflict::find(&original)
             .expect("listable")
             .expect("a conflict");
@@ -1182,38 +1168,82 @@ mod tests {
         });
 
         assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
-        assert_eq!(fs::read(&original).expect("read"), THEIRS.as_bytes());
-        let names = names_in(&folder);
-        let [aside] = names
-            .iter()
-            .filter(|name| set_aside_original_name(name) == Some(Some("report.md")))
-            .collect::<Vec<_>>()[..]
-        else {
-            panic!("the next walk finds the replaced version: {names:?}");
-        };
-        assert_eq!(fs::read(folder.join(aside)).expect("read"), b"report.md");
-        assert_eq!(names.len(), 2, "{names:?}");
+        let folder = original.parent().expect("folder");
+        assert_eq!(names_in(folder), ["report.md", THEIRS]);
+        for name in ["report.md", THEIRS] {
+            assert_eq!(
+                fs::read(folder.join(name)).expect("read"),
+                name.as_bytes(),
+                "each version has its own name back"
+            );
+        }
     }
 
+    /// The trash can take long to refuse a file, and the name of the kept
+    /// version is free all that time.
     #[cfg(target_os = "macos")]
     #[test]
-    fn an_answer_on_a_share_takes_no_name_that_was_free_before() {
-        vapor_platform::fs_ops::a_share::pretend();
+    fn an_undo_on_a_share_replaces_no_file_of_another_device() {
+        use vapor_platform::fs_ops::a_share;
+        a_share::pretend();
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
-        let folder = original.parent().expect("folder").to_path_buf();
-        fs::remove_file(&original).expect("the user removed it");
+        let folder = original.parent().expect("folder");
         let conflict = Conflict::find(&original)
             .expect("listable")
             .expect("a conflict");
 
-        let refused = keep(&conflict, THEIRS, |_, _| panic!("nothing is discarded"));
+        let refused = keep(&conflict, THEIRS, |_, _| {
+            a_share::another_device_saves(&folder.join(THEIRS), b"another file");
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
 
-        let Err(KeepError::Io(text)) = refused else {
-            panic!("{refused:?}");
-        };
-        assert!(text.contains("give the file that name yourself"), "{text}");
-        assert_eq!(names_in(&folder), [THEIRS]);
+        assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
+        assert_eq!(fs::read(&original).expect("read"), THEIRS.as_bytes());
+        assert_eq!(
+            fs::read(folder.join(THEIRS)).expect("read"),
+            b"another file"
+        );
+        let names = names_in(folder);
+        let aside = names
+            .iter()
+            .find(|name| set_aside_original_name(name) == Some(Some("report.md")))
+            .expect("the next walk finds the replaced version");
+        assert_eq!(fs::read(folder.join(aside)).expect("read"), b"report.md");
+        assert_eq!(names.len(), 3, "{names:?}");
+    }
+
+    /// The user removed the file under the name, and another device can save
+    /// one there of which this device has no word yet.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_answer_on_a_share_takes_a_free_name_and_no_other() {
+        use vapor_platform::fs_ops::a_share;
+        a_share::pretend();
+        for is_taken in [false, true] {
+            let temp = TempDir::new().expect("temp");
+            let original = seed(temp.path(), &[THEIRS]);
+            let folder = original.parent().expect("folder");
+            fs::remove_file(&original).expect("the user removed it");
+            let conflict = Conflict::find(&original)
+                .expect("listable")
+                .expect("a conflict");
+            if is_taken {
+                a_share::another_device_saves(&original, b"another file");
+            }
+
+            let answer = keep(&conflict, THEIRS, |_, _| panic!("nothing is discarded"));
+
+            if is_taken {
+                assert!(matches!(answer, Err(KeepError::Io(_))), "{answer:?}");
+                assert_eq!(names_in(folder), ["report.md", THEIRS]);
+                assert_eq!(fs::read(&original).expect("read"), b"another file");
+            } else {
+                answer.expect("the name is free");
+                assert_eq!(names_in(folder), ["report.md"]);
+                assert_eq!(fs::read(&original).expect("read"), THEIRS.as_bytes());
+            }
+        }
     }
 
     /// The temp name of a file with a very long name holds no part of it.
