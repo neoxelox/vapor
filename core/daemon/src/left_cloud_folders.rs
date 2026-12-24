@@ -149,8 +149,14 @@ impl Look {
 /// Puts back what stopped deletions of the profile took out in each of
 /// `folders`, and waits for all of them for `wait` at the most. Each
 /// folder has a thread of its own, so a disk that hangs keeps its own
-/// thread and holds up no other folder.
-pub(crate) fn look_into(profile_id: &str, folders: &[DiskFolder], wait: Duration) -> Vec<Look> {
+/// thread and holds up no other folder. `looks_again` says whether a
+/// later look follows one that can end by itself.
+pub(crate) fn look_into(
+    profile_id: &str,
+    folders: &[DiskFolder],
+    wait: Duration,
+    looks_again: bool,
+) -> Vec<Look> {
     let profile_id = profile_id.to_string();
     look_with(
         folders,
@@ -159,7 +165,7 @@ pub(crate) fn look_into(profile_id: &str, folders: &[DiskFolder], wait: Duration
             LeftFolder::take(&profile_id, &folder.cloud_root, &folder.identity)
                 .map(|left| (left.root().to_path_buf(), left))
         },
-        LeftFolder::put_back,
+        move |left| left.put_back(looks_again),
     )
 }
 
@@ -308,7 +314,7 @@ impl LeftCloudFolders {
             let _in_use = provider;
             let folders: Vec<DiskFolder> = due.iter().map(|(_, folder)| folder.clone()).collect();
             let wait = Duration::from_secs(constants::state::LEFT_CLOUD_FOLDER_WAIT_SECONDS);
-            let looks = look_into(&profile_id, &folders, wait);
+            let looks = look_into(&profile_id, &folders, wait, true);
             due.into_iter()
                 .zip(looks)
                 .map(|((entry, folder), look)| (entry, folder, look))
