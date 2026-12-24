@@ -40,6 +40,7 @@ use vapor_platform::fs_watch::{
 };
 use vapor_shared::constants;
 
+use super::folder_ids::FolderIds;
 use super::{FileVersion, VolumeEdge, claim, is_internal_file_name, taken_root};
 use crate::logging;
 use crate::tags::OpIdTagStore;
@@ -52,6 +53,9 @@ thread_local! {
     /// Runs once in a new watch, after the lock of the watch is let go
     /// and before the old watcher stops: another poll at that moment.
     pub(crate) static WHILE_THE_OLD_WATCH_ENDS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once right after the look that says which folder came.
+    static AFTER_THE_LOOK_AT_A_FOLDER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -391,8 +395,10 @@ impl BatchReads {
 /// What a read of a folder for its print found.
 enum FolderRead {
     /// The node and the first entries of the folder, and the name of
-    /// each entry with whether it is a folder.
+    /// each entry with whether it is a folder. `metadata` is the look
+    /// that gave the node.
     Read {
+        metadata: Box<fs::Metadata>,
         node: NodeId,
         first: FirstEntries,
         children: Vec<(String, bool)>,
@@ -483,6 +489,7 @@ fn read_folder(
         first.offer(&name, &metadata);
     }
     FolderRead::Read {
+        metadata: Box::new(metadata),
         node,
         first,
         children,
@@ -1431,6 +1438,9 @@ struct Batch<'a> {
 struct FolderPair {
     from: RemotePath,
     to: RemotePath,
+    /// The id of the folder that the pairing looked at. Another folder can
+    /// have the path when the move is reported.
+    id: Option<String>,
     node: NodeId,
     first: FirstEntries,
     children: Vec<(String, bool)>,
@@ -1702,7 +1712,7 @@ impl Batch<'_> {
                 content_hash: None,
                 size_bytes: None,
                 modified_at: None,
-                id: None,
+                id: pair.id.clone(),
             });
             moved.push(pair);
         }
@@ -1756,6 +1766,7 @@ impl Batch<'_> {
         }
         let mut names_left = constants::provider::CHANGES_FEED_NAMES_READ_PER_LOOK;
         let FolderRead::Read {
+            metadata,
             node,
             first,
             children,
@@ -1769,6 +1780,8 @@ impl Batch<'_> {
         else {
             return None;
         };
+        #[cfg(test)]
+        AFTER_THE_LOOK_AT_A_FOLDER.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         let mut matches = removed
             .keys
             .iter()
@@ -1785,6 +1798,7 @@ impl Batch<'_> {
         Some(FolderPair {
             from,
             to,
+            id: FolderIds::on_the_volume_of(folder).of(&metadata),
             node,
             first,
             children,
@@ -1833,6 +1847,7 @@ impl Batch<'_> {
                     node,
                     first,
                     children,
+                    ..
                 } => {
                     folders.note(new.as_str(), node, parent, Some(&first));
                     reads.read.insert(path_key(new.as_str()));
@@ -4914,6 +4929,49 @@ mod tests {
 
         let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
         assert_eq!(changes, vec![("Archive".to_string(), moved("Scans"), None)]);
+    }
+
+    /// Another folder takes the name right after the look that paired the
+    /// move. The id in the feed is the one of the folder that moved.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_has_the_id_of_the_folder_that_moved_and_not_of_the_one_there_now() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Scans")).expect("folder");
+        std::fs::write(root.join("Scans/s.txt"), b"scan").expect("file");
+        let id_at = |path: &Path| {
+            let metadata = std::fs::symlink_metadata(path).expect("folder");
+            FolderIds::on_the_volume_of(path).of(&metadata)
+        };
+        let id = id_at(&root.join("Scans"));
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Scans");
+        std::fs::rename(root.join("Scans"), root.join("Archive")).expect("rename");
+        handle.emit(root.join("Scans"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("Archive"), WatchEventKind::Renamed, ts(100));
+        let (archive, away) = (root.join("Archive"), root.join("Away"));
+        AFTER_THE_LOOK_AT_A_FOLDER.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&archive, &away).expect("one more move");
+                std::fs::create_dir(&archive).expect("another folder");
+            }));
+        });
+
+        handle.set_poll_time(ts(100));
+        let page = expect_page(feed.poll(root, &tags, Some(&cursor), 100).expect("poll"));
+        let ids: Vec<_> = page
+            .changes
+            .iter()
+            .filter(|change| change.kind == moved("Scans"))
+            .map(|change| change.id.clone())
+            .collect();
+        assert_eq!(ids, std::slice::from_ref(&id));
+        assert_eq!(id_at(&root.join("Away")), id);
+        if id.is_some() {
+            assert_ne!(id_at(&root.join("Archive")), id);
+        }
     }
 
     #[cfg(unix)]

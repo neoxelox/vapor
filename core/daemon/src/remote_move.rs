@@ -312,8 +312,8 @@ impl DeviceRenames<'_> {
     /// Why the object that the cloud moved does not pair with the entry
     /// that the index holds at `rows_at`, when the change gives its id:
     /// the index holds another id there, or none to compare it with. A
-    /// provider gives an id to every object or to none, so a change with
-    /// no id says nothing.
+    /// provider that gives ids to folders gives one to each, and the same
+    /// for files, so a change with no id says nothing.
     fn id_forbids_the_pair(
         &self,
         rows_at: &Path,

@@ -41,6 +41,7 @@ mod cloud_trash;
 mod comparing;
 mod deletions;
 mod feed;
+mod folder_ids;
 mod looks;
 mod taken_root;
 mod trash_room;
@@ -71,6 +72,7 @@ use vapor_shared::constants;
 
 use crate::root_marker::DiskNames;
 use crate::tags::OpIdTagStore;
+use folder_ids::FolderIds;
 use taken_root::{OpenRoot, TakenRoot};
 
 use crate::{
@@ -1264,7 +1266,7 @@ impl FilesystemProvider {
             if let Some(Ok(child)) = name.to_str().map(|name| directory.join(name))
                 && (edge.entry_is_beyond(&place, &metadata)
                     || self
-                        .entry_from_metadata(&child, &place, &metadata)
+                        .entry_from_metadata(&child, &place, &metadata, &FolderIds::none())
                         .is_some())
             {
                 // A listing shows it, or leaves it out as on another disk.
@@ -1486,6 +1488,7 @@ impl FilesystemProvider {
 
         let mut entries = Vec::new();
         let mut first = feed::FirstEntries::default();
+        let ids = FolderIds::on_the_volume_of(resolved);
         for dir_entry in reader {
             let dir_entry = dir_entry.map_err(|error| {
                 ProviderError::transient(format!(
@@ -1573,7 +1576,7 @@ impl FilesystemProvider {
                 left_out.push(name.to_string());
                 continue;
             }
-            if let Some(entry) = self.entry_from_metadata(&child, &child_path, &metadata) {
+            if let Some(entry) = self.entry_from_metadata(&child, &child_path, &metadata, &ids) {
                 first.offer(name, &metadata);
                 entries.push(entry);
             }
@@ -1614,8 +1617,10 @@ impl FilesystemProvider {
         remote: &RemotePath,
         resolved: &Path,
     ) -> Result<Option<RemoteEntry>, ProviderError> {
-        Ok(entry_metadata(remote, resolved)?
-            .and_then(|metadata| self.entry_from_metadata(remote, resolved, &metadata)))
+        Ok(entry_metadata(remote, resolved)?.and_then(|metadata| {
+            let ids = FolderIds::on_the_volume_of(resolved);
+            self.entry_from_metadata(remote, resolved, &metadata, &ids)
+        }))
     }
 
     /// The entry that `metadata` describes, or `None` for what is no
@@ -1625,6 +1630,7 @@ impl FilesystemProvider {
         remote: &RemotePath,
         resolved: &Path,
         metadata: &fs::Metadata,
+        ids: &FolderIds,
     ) -> Option<RemoteEntry> {
         if metadata.file_type().is_symlink() {
             // Symlinks are outside the provider's contract: following
@@ -1657,9 +1663,7 @@ impl FilesystemProvider {
             modified_at: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             content_hash: None,
             op_id,
-            // A path on a mounted volume has no id that stays with the
-            // object when a tool that is not Vapor moves it.
-            id: None,
+            id: ids.of(metadata),
         })
     }
 
@@ -1996,6 +2000,8 @@ impl FilesystemProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let (resolved, root) = self.resolve_with_root(&request.remote_path)?;
         let taken = taken.at(&root);
+        let ids = FolderIds::on_the_volume_of(taken.path());
+        let above = ids.above(taken.path(), &request.remote_path);
         let told = self.looks.version_of(&request.remote_path);
         let source = match open_to_read(&taken, &resolved, told) {
             Ok(source) => source,
@@ -2016,6 +2022,8 @@ impl FilesystemProvider {
                 )));
             }
         };
+        let folder_ids =
+            folder_ids::that_stayed(above, &ids.above(taken.path(), &request.remote_path));
         let began_with = FileVersion::of(&source).map_err(|error| {
             ProviderError::transient(format!(
                 "cannot read the size of remote file {}: {error}",
@@ -2054,6 +2062,7 @@ impl FilesystemProvider {
             hasher: Sha256::new(),
             bytes_total: 0,
             began_with,
+            folder_ids,
             feed: self.feed.clone(),
             root: taken,
             finished: false,
@@ -2624,19 +2633,31 @@ impl Provider for FilesystemProvider {
                         (true, None, UploadPhase::Streaming)
                     }
                     RemotePrecondition::HashEquals(expected) => {
-                        let target_file = fs::File::open(&target).map_err(|error| {
-                    if error.kind() == io::ErrorKind::NotFound {
-                        ProviderError::precondition_failed(format!(
-                            "upload target {} vanished while guarded by a hash precondition",
-                            request.remote_path
-                        ))
-                    } else {
-                        ProviderError::transient(format!(
-                            "cannot open upload target {} to verify precondition: {error}",
-                            request.remote_path
-                        ))
-                    }
-                })?;
+                        // Through the open root, so a pipe that took the name
+                        // does not hold the call.
+                        let opened = taken
+                            .at(&root)
+                            .open()
+                            .and_then(|open| open.open_file(&target));
+                        let target_file = opened.map_err(|error| {
+                            if error.kind() == io::ErrorKind::NotFound {
+                                ProviderError::precondition_failed(format!(
+                                    "upload target {} vanished while guarded by a hash precondition",
+                                    request.remote_path
+                                ))
+                            } else {
+                                ProviderError::transient(format!(
+                                    "cannot open upload target {} to verify precondition: {error}",
+                                    request.remote_path
+                                ))
+                            }
+                        })?;
+                        if target_file.metadata().is_ok_and(|is| !is.is_file()) {
+                            return Err(ProviderError::precondition_failed(format!(
+                                "upload target {} is no file any more",
+                                request.remote_path
+                            )));
+                        }
                         let target_began_with = FileVersion::of(&target_file).map_err(|error| {
                             ProviderError::transient(format!(
                                 "cannot read the size of upload target {}: {error}",
@@ -3964,6 +3985,8 @@ impl FilesystemUploadSession {
         // The rename keeps the time, and the name can lead to another folder
         // after it.
         let modified_at = current_size_mtime(&self.temp_path).map(|(_, mtime)| mtime);
+        let ids = FolderIds::on_the_volume_of(&self.temp_path);
+        let above = ids.above(self.root.path(), &self.remote_path);
         if let Err(error) = self.commit() {
             if let Some(replaced) = replaced_tag {
                 let _ = self
@@ -3986,7 +4009,10 @@ impl FilesystemUploadSession {
             content_hash: sent,
             remote_modified_at: modified_at,
             remote_id: None,
-            folder_ids: Vec::new(),
+            folder_ids: folder_ids::that_stayed(
+                above,
+                &ids.above(self.root.path(), &self.remote_path),
+            ),
         })
     }
 
@@ -4559,6 +4585,8 @@ struct FilesystemDownloadSession {
     bytes_total: u64,
     /// The remote file as the download began: the version it fetches.
     began_with: FileVersion,
+    /// The folders that held the file when it was opened, with their ids.
+    folder_ids: Vec<(RemotePath, String)>,
     /// Told when the file changed while it was read, so its report
     /// comes when the engine tries the download again.
     feed: Arc<feed::ChangesFeed>,
@@ -4594,7 +4622,7 @@ impl FilesystemDownloadSession {
             content_hash: hex_encode(&std::mem::take(&mut self.hasher).finalize()),
             remote_modified_at: self.began_with.modified,
             remote_id: None,
-            folder_ids: Vec::new(),
+            folder_ids: std::mem::take(&mut self.folder_ids),
         }))
     }
 }
@@ -7125,6 +7153,24 @@ mod tests {
         for path in ["pipe", "pipe/in.txt"] {
             assert_no_object_at(&provider, path, &dir.path().join("staging"));
         }
+        // It took the name of a file since the engine looked at it.
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"new").expect("source");
+        let error = provider
+            .begin_upload(UploadRequest {
+                folder_known: None,
+                planned_hash: crate::PlannedHash::new(hash_hex_of_bytes(b"new")).expect("hash"),
+                local_source: source,
+                remote_path: RemotePath::new("pipe").expect("path"),
+                op_id: "op-pipe".to_string(),
+                precondition: RemotePrecondition::HashEquals(hash_hex_of_bytes(b"old")),
+            })
+            .map(drop)
+            .expect_err("no file is there");
+        assert_eq!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::PreconditionFailed
+        );
     }
 
     // Symlink scope tests are Unix-only: creating symlinks on Windows

@@ -2936,6 +2936,54 @@ pub fn what_tells_a_folder(path: &Path) -> Option<String> {
         .then(|| what_tells_a_folder_impl(number, &metadata))?
 }
 
+/// What tells the folders of one volume apart, and each of them from the
+/// folders of another volume. It is read one time for many folders.
+///
+/// The number of a folder alone is not enough for that. The numbers of a
+/// volume count up from a small one, so after a copy onto another disk a
+/// folder can have the number that another one had before. A copy of the whole
+/// volume, with its mark and its numbers, tells the same: it holds the same
+/// folders.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FolderMarks {
+    volume: String,
+}
+
+impl FolderMarks {
+    /// For the volume of `path`. `None` where it does not tell its folders
+    /// apart ([`volume_tells_folders_apart`]), and where nobody can say which
+    /// volume it is.
+    pub fn on_the_volume_of(path: &Path) -> Option<Self> {
+        volume_tells_folders_apart(path)
+            .then(|| what_tells_a_volume(path))?
+            .map(|volume| Self { volume })
+    }
+
+    /// The mark of the folder that `metadata` describes: the one of
+    /// [`what_tells_a_folder`], with the one of the volume. It can name a
+    /// device of the user, so a caller keeps a digest of it, never the value.
+    pub fn of(&self, metadata: &std::fs::Metadata) -> Option<String> {
+        let number = node_of_metadata(metadata)?.number_on_the_volume();
+        let told = metadata
+            .is_dir()
+            .then(|| what_tells_a_folder_impl(number, metadata))??;
+        Some(format!("{}/{told}", self.volume))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn what_tells_a_volume(path: &Path) -> Option<String> {
+    let path = one_volume::c_name(path.as_os_str()).ok()?;
+    uuid_of_the_volume(&path).ok().flatten()
+}
+
+/// The time when a folder was made is a part of its mark, to the nanosecond.
+/// It tells the folder from one of another volume too.
+#[cfg(not(target_os = "macos"))]
+fn what_tells_a_volume(_path: &Path) -> Option<String> {
+    Some(String::new())
+}
+
 /// APFS and HFS+ give no number a second time. The time when the folder was
 /// made says less: a tool that gives a folder an older modification time
 /// (`touch -t`, `rsync -a`) moves that time too.
@@ -3365,20 +3413,100 @@ fn is_on_the_disk(uuid: &[u8; 16], kind: &str) -> bool {
     uuid[6] >> 4 != RANDOM || !matches!(kind, "msdos" | "exfat")
 }
 
-/// Two `getattrlist` calls: the system gives the attributes of a folder
-/// and those of its volume in separate calls only.
+/// `getattrlist` for the attributes of one volume, or of one folder: the
+/// system gives the two in separate calls only. `Ok(false)` where the volume
+/// does not answer the question.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+fn volume_or_folder_attributes<T>(
+    path: &std::ffi::CStr,
+    volume: u32,
+    folder: u32,
+    reply: &mut T,
+) -> io::Result<bool> {
+    let mut asked = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: volume,
+        dirattr: folder,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // SAFETY: `path` is NUL-terminated, `asked` is a whole attribute
+    // list, and `reply` is a buffer of `size_of::<T>()` bytes, which
+    // the call writes at most. All three live for the duration of the
+    // call.
+    let rc = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            std::ptr::from_mut(&mut asked).cast(),
+            std::ptr::from_mut(reply).cast(),
+            size_of::<T>(),
+            0,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    // A volume whose file system does not answer the question:
+    // `getattrlist(2)` gives `ENOTSUP` for that, a network or a
+    // third-party file system gives `EOPNOTSUPP`, and one that does
+    // not know an attribute of this fixed request gives `EINVAL`.
+    // Each lasts. Any other error stays an error.
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL) => Ok(false),
+        _ => Err(error),
+    }
+}
 
+/// Whether a reply is as long as `size` and says which attributes it holds.
+/// One that does not holds none.
+#[cfg(target_os = "macos")]
+fn is_whole(length: u32, returned: &libc::attribute_set_t, size: usize) -> bool {
+    length as usize >= size && returned.commonattr & libc::ATTR_CMN_RETURNED_ATTRS != 0
+}
+
+#[cfg(target_os = "macos")]
+const NO_ATTRIBUTES: libc::attribute_set_t = libc::attribute_set_t {
+    commonattr: 0,
+    volattr: 0,
+    dirattr: 0,
+    fileattr: 0,
+    forkattr: 0,
+};
+
+#[cfg(target_os = "macos")]
+fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
     #[repr(C)]
     struct MountStatus {
         length: u32,
         returned: libc::attribute_set_t,
         status: u32,
     }
+
+    let path = one_volume::c_name(folder.as_os_str())?;
+    let mut mount = MountStatus {
+        length: 0,
+        returned: NO_ATTRIBUTES,
+        status: 0,
+    };
+    // A file, or a folder that is not the top of a volume: a folder of
+    // the volume of the system that a firmlink shows at `/Users` is not.
+    if !volume_or_folder_attributes(&path, 0, libc::ATTR_DIR_MOUNTSTATUS, &mut mount)?
+        || !is_whole(mount.length, &mount.returned, size_of::<MountStatus>())
+        || mount.returned.dirattr & libc::ATTR_DIR_MOUNTSTATUS == 0
+        || mount.status & libc::DIR_MNTSTATUS_MNTPOINT == 0
+    {
+        return Ok(None);
+    }
+    uuid_of_the_volume(&path)
+}
+
+/// The UUID that is on the volume of the file or the folder at `path`.
+#[cfg(target_os = "macos")]
+fn uuid_of_the_volume(path: &std::ffi::CStr) -> io::Result<Option<String>> {
     /// `sys/attr.h`; the `libc` crate does not name it.
     const ATTR_VOL_FSTYPENAME: libc::attrgroup_t = 0x0010_0000;
     /// `MFSTYPENAMELEN` in `sys/mount.h`, with the NUL byte.
@@ -3392,76 +3520,9 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
         kind_at: libc::attrreference_t,
         kind: [u8; KIND_LENGTH],
     }
-    /// `Ok(false)` where the volume does not answer the question.
-    fn get<T>(path: &CString, volume: u32, folder: u32, reply: &mut T) -> io::Result<bool> {
-        let mut asked = libc::attrlist {
-            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-            reserved: 0,
-            commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
-            volattr: volume,
-            dirattr: folder,
-            fileattr: 0,
-            forkattr: 0,
-        };
-        // SAFETY: `path` is NUL-terminated, `asked` is a whole attribute
-        // list, and `reply` is a buffer of `size_of::<T>()` bytes, which
-        // the call writes at most. All three live for the duration of the
-        // call.
-        let rc = unsafe {
-            libc::getattrlist(
-                path.as_ptr(),
-                std::ptr::from_mut(&mut asked).cast(),
-                std::ptr::from_mut(reply).cast(),
-                size_of::<T>(),
-                0,
-            )
-        };
-        if rc == 0 {
-            return Ok(true);
-        }
-        // A volume whose file system does not answer the question:
-        // `getattrlist(2)` gives `ENOTSUP` for that, a network or a
-        // third-party file system gives `EOPNOTSUPP`, and one that does
-        // not know an attribute of this fixed request gives `EINVAL`.
-        // Each lasts. Any other error stays an error.
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL) => Ok(false),
-            _ => Err(error),
-        }
-    }
-    // A reply that is shorter than asked, or that does not say which
-    // attributes it holds, holds none.
-    let whole = |length: u32, returned: &libc::attribute_set_t, size: usize| {
-        length as usize >= size && returned.commonattr & libc::ATTR_CMN_RETURNED_ATTRS != 0
-    };
-    let none = || libc::attribute_set_t {
-        commonattr: 0,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
-
-    let path = CString::new(folder.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    let mut mount = MountStatus {
-        length: 0,
-        returned: none(),
-        status: 0,
-    };
-    // A file, or a folder that is not the top of a volume: a folder of
-    // the volume of the system that a firmlink shows at `/Users` is not.
-    if !get(&path, 0, libc::ATTR_DIR_MOUNTSTATUS, &mut mount)?
-        || !whole(mount.length, &mount.returned, size_of::<MountStatus>())
-        || mount.returned.dirattr & libc::ATTR_DIR_MOUNTSTATUS == 0
-        || mount.status & libc::DIR_MNTSTATUS_MNTPOINT == 0
-    {
-        return Ok(None);
-    }
     let mut volume = Volume {
         length: 0,
-        returned: none(),
+        returned: NO_ATTRIBUTES,
         uuid: [0; 16],
         kind_at: libc::attrreference_t {
             attr_dataoffset: 0,
@@ -3471,12 +3532,12 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
     };
     // The name is as long as it is, so a whole reply can end before the
     // end of its field.
-    if !get(
-        &path,
+    if !volume_or_folder_attributes(
+        path,
         libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID | ATTR_VOL_FSTYPENAME,
         0,
         &mut volume,
-    )? || !whole(
+    )? || !is_whole(
         volume.length,
         &volume.returned,
         std::mem::offset_of!(Volume, kind),
@@ -4683,6 +4744,68 @@ mod volume_tests {
         std::fs::create_dir(&folder).expect("another folder");
         assert_eq!(what_tells_a_folder(&moved).as_ref(), Some(&before));
         assert_ne!(what_tells_a_folder(&folder).as_ref(), Some(&before));
+
+        // The same with the volume, and nothing but a folder has a mark.
+        let marks = FolderMarks::on_the_volume_of(&folder).expect("this volume");
+        assert_eq!(
+            FolderMarks::on_the_volume_of(temp.path()).as_ref(),
+            Some(&marks)
+        );
+        let mark = |path: &Path| marks.of(&std::fs::symlink_metadata(path).expect("metadata"));
+        let of_moved = mark(&moved).expect("a mark");
+        assert!(of_moved.ends_with(&before), "{of_moved} and {before}");
+        assert_ne!(mark(&folder), Some(of_moved));
+        let file = temp.path().join("file.txt");
+        std::fs::write(&file, b"file").expect("file");
+        assert_eq!(mark(&file), None);
+    }
+
+    /// No mark comes back with another folder, also with one that is made in
+    /// the moment in which the first one goes. A Mac gives no number again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn thousands_of_folders_never_have_one_mark_twice() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let folder = temp.path().join("folder");
+        let marks = FolderMarks::on_the_volume_of(temp.path()).expect("APFS or HFS+");
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..5_000 {
+            std::fs::create_dir(&folder).expect("folder");
+            let metadata = std::fs::symlink_metadata(&folder).expect("metadata");
+            assert!(seen.insert(marks.of(&metadata).expect("a mark")));
+            remove_empty_folder(&folder).expect("removal");
+        }
+    }
+
+    /// Linux gives the number of a removed folder to the next one at once.
+    /// The time when a folder was made tells the two apart, as soon as the
+    /// clock of the file system went on by one tick, a few milliseconds. So a
+    /// mark can come back only from a folder that lived for less than that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_takes_the_number_of_another_one_has_another_mark() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [folder, clock] = ["folder", "clock"].map(|name| temp.path().join(name));
+        let Some(marks) = FolderMarks::on_the_volume_of(temp.path()) else {
+            return;
+        };
+        let look = || std::fs::symlink_metadata(&folder).expect("metadata");
+        let mut seen = std::collections::BTreeSet::new();
+        std::fs::create_dir(&folder).expect("folder");
+        for _ in 0..500 {
+            let before = look();
+            assert!(seen.insert(marks.of(&before).expect("a mark")));
+            loop {
+                std::fs::create_dir(&clock).expect("a folder of this tick");
+                let now = std::fs::symlink_metadata(&clock).expect("metadata");
+                remove_empty_folder(&clock).expect("removal");
+                if now.created().expect("time") > before.created().expect("time") {
+                    break;
+                }
+            }
+            remove_empty_folder(&folder).expect("removal");
+            std::fs::create_dir(&folder).expect("another folder in the same moment");
+        }
     }
 
     #[test]
@@ -4690,6 +4813,7 @@ mod volume_tests {
         let temp = tempfile::TempDir::new().expect("temp");
         if cfg!(target_os = "macos") {
             assert!(volume_tells_folders_apart(temp.path()));
+            assert!(FolderMarks::on_the_volume_of(temp.path()).is_some());
         }
         a_share::pretend();
         assert!(!volume_tells_folders_apart(temp.path()));
@@ -4997,7 +5121,9 @@ mod volume_tests {
                 ("MS-DOS FAT32", false),
                 ("HFS+", true),
                 ("APFS", true),
+                ("APFS", true),
             ];
+            let mut volumes = Vec::new();
             for (filesystem, tells) in kinds {
                 let temp = tempfile::TempDir::new().expect("temp");
                 let at = temp.path().join("disk");
@@ -5006,9 +5132,14 @@ mod volume_tests {
                 let (folder, moved) = (at.join("folder"), at.join("moved"));
                 std::fs::create_dir(&folder).expect("folder");
                 assert_eq!(volume_tells_folders_apart(&folder), tells, "{filesystem}");
+                let marks = FolderMarks::on_the_volume_of(&folder);
+                assert_eq!(marks.is_some(), tells, "{filesystem}");
                 if !tells {
                     continue;
                 }
+                // Another disk can give the same number, never the same mark.
+                assert!(!volumes.contains(&marks), "{filesystem}: {marks:?}");
+                volumes.push(marks);
                 let mark = |path: &Path| what_tells_a_folder(path).expect("a mark");
                 let before = mark(&folder);
                 std::fs::rename(&folder, &moved).expect("rename");

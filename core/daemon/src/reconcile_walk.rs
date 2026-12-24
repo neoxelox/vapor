@@ -1924,10 +1924,11 @@ impl ReconcileWalker {
             // were written at. A file holds its own row and none under
             // it. The row of a file that left its name while the walk
             // went on stays too: it is the evidence for that removal.
+            // A link and a special file are no entry.
             let a_file_has_the_name = match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_file() => true,
-                Ok(_) => continue,
-                Err(_) => a_file_had_the_name,
+                Ok(metadata) if metadata.is_dir() => continue,
+                _ => a_file_had_the_name,
             };
             if crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)? {
                 continue;
@@ -3461,7 +3462,7 @@ fn reopen_the_answer_about(
 
 /// Whether the index rows of the name `path` hold the id of a cloud
 /// object: the row of the name, its folder row, or the first row under
-/// it. A provider gives an id to every object or to none, so the first
+/// it. A provider gives an id to every file or to none, so the first
 /// row answers for the rest, and the look is three seeks whatever the
 /// size of the folder.
 fn rows_hold_an_id(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {

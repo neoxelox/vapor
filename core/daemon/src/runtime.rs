@@ -25858,6 +25858,7 @@ mod tests {
         use crate::clock::Clock as _;
         let end = Instant::now() + Duration::from_secs(60);
         let mut passes = 400;
+        let mut news_passes = 1_400;
         while passes > 0 {
             passes -= 1;
             clock.advance(Duration::from_millis(250));
@@ -25880,6 +25881,16 @@ mod tests {
             if waits_for_a_file && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
                 passes = 400;
+            }
+            // The wait for news of a cloud folder ends after five minutes of
+            // the clock, when the feed says nothing.
+            if news_passes > 0
+                && queued.iter().any(|intent| {
+                    intent.last_error.as_deref() == Some(constants::engine::FOLDER_NEWS_WAIT_REASON)
+                })
+            {
+                news_passes -= 1;
+                passes += 1;
             }
         }
     }

@@ -43,8 +43,8 @@ use crate::event_intents::PendingIntentKind;
 use crate::files_aside::FileAside;
 use crate::local_hash::{DisplacedFileCheck, LocalFileHash, LocalHashes, TouchedFileCheck};
 use crate::provider_jobs::{
-    HiddenObject, JobContext, LocalWorkError, MoveSource, ProbeHash, ProbeRequest, ProbeResult,
-    ProviderJobKind, ProviderJobOutcome, TransferDirection, TransferPhase,
+    FileMark, HiddenObject, JobContext, LocalWorkError, MoveSource, ProbeHash, ProbeRequest,
+    ProbeResult, ProviderJobKind, ProviderJobOutcome, TransferDirection, TransferPhase,
 };
 use crate::retry::RetryFailureKind;
 use crate::self_write_cache::SelfWriteCache;
@@ -3281,6 +3281,7 @@ impl StagedExecutor {
                     Err(error)
                         if error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
                             && looked_at_its_files
+                            && !the_new_name_is_there
                             && !the_feed_was_read_for_its_files
                             && app.provider().capabilities().supports_remote_changes_feed =>
                     {
@@ -5123,10 +5124,10 @@ impl StagedExecutor {
                     op_id: plan.op_id.clone(),
                     // A source that is gone only means a plain upload.
                     cloud_root_if_missing: None,
-                    source: source
-                        .remote_id
-                        .clone()
-                        .map_or(MoveSource::NoId, MoveSource::Id),
+                    source: match FileMark::of(&source) {
+                        Some(FileMark::Id(id)) => MoveSource::Id(id),
+                        mark => MoveSource::File(mark),
+                    },
                     folder_known,
                     // The hash of the file named the source.
                     rests_on: None,
@@ -6641,9 +6642,10 @@ fn cloud_place_is_about_to_move(
 
 /// What the sync index holds for the cloud object that `respelling`
 /// moves: the id of the file or the folder, or, for a folder that has
-/// no id there, the ids of its first files at their cloud paths. A file
+/// no id there, what tells its first files at their cloud paths. A file
 /// that this device holds under another name than its cloud name has
-/// no cloud path under its own name, so it is left out.
+/// no cloud path under its own name, so it is left out, and so is one
+/// whose own move the cloud is owed.
 ///
 /// `after_the_feed`: the feed was read after a look at these files
 /// refused the move. A file whose removal from the cloud it reported
@@ -6666,22 +6668,33 @@ fn what_the_index_holds_for(
         return Ok(Some(MoveSource::Id(id)));
     }
     let cloud_at = respelling.owed_from.as_deref().unwrap_or(rows_at);
-    let mut files: Vec<(RemotePath, String)> = Vec::new();
+    // The cloud has these somewhere else until their own move is made.
+    let owed_elsewhere: Vec<PathBuf> = state_db
+        .name_carries()?
+        .into_iter()
+        .map(|carry| carry.rows_at)
+        .filter(|owed| owed != rows_at && owed.starts_with(rows_at))
+        .collect();
+    let mut files: Vec<(RemotePath, FileMark)> = Vec::new();
     let mut looked_at = 0;
     for row in state_db
         .sync_index_first_rows_under(rows_at, constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES)?
     {
-        if state_db.alias_remote_for_local(&row.path)?.is_some() {
+        if state_db.alias_remote_for_local(&row.path)?.is_some()
+            || owed_elsewhere.iter().any(|owed| row.path.starts_with(owed))
+        {
             continue;
         }
-        let Some(id) = row.remote_id else {
-            continue;
-        };
         let Ok(under) = row.path.strip_prefix(rows_at) else {
             continue;
         };
         let at_the_cloud_path = cloud_at.join(under);
         looked_at += 1;
+        // Such a row says too little, and it counts against the move: the
+        // cloud can have made the folder again since the last sync.
+        let Some(mark) = FileMark::of(&row) else {
+            continue;
+        };
         if after_the_feed {
             let mut removed_in_the_cloud = false;
             for path in [&row.path, &at_the_cloud_path] {
@@ -6697,7 +6710,7 @@ fn what_the_index_holds_for(
             .local_root
             .and_then(|root| RemotePath::from_local(root, &at_the_cloud_path))
         {
-            files.push((path, id));
+            files.push((path, mark));
         }
     }
     if files.len() < crate::remote_move::unchanged_rows_needed(looked_at) {
@@ -15899,8 +15912,36 @@ mod tests {
             .expect("seed index");
     }
 
-    /// The row at `rows_at` of the file that this device holds at `here` now.
-    fn seed_the_row_of(fixture: &mut Fixture, here: &Path, rows_at: &Path) {
+    /// The time that the cloud has for the file that this device has at
+    /// `local_file`, as an index row holds it after a sync.
+    fn cloud_time_of(fixture: &Fixture, local_file: &Path) -> Option<SystemTime> {
+        let below = local_file.strip_prefix(&fixture.local_root).expect("below");
+        let metadata = std::fs::metadata(fixture.cloud_root.join(below)).expect("cloud file");
+        metadata.modified().ok()
+    }
+
+    /// [`seed_synced_index`] with the time of the cloud file, which the cloud
+    /// has at `cloud_at`, as a path of this device.
+    fn seed_as_synced(fixture: &mut Fixture, row: &Path, cloud_at: &Path, body: &[u8]) {
+        let cloud_time = cloud_time_of(fixture, cloud_at);
+        fixture
+            .state_db
+            .set_sync_index(
+                row,
+                &hash_hex_of_bytes(body),
+                body.len() as u64,
+                None,
+                cloud_time,
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("seed index");
+    }
+
+    /// The row at `rows_at` of the file that this device holds at `here` now,
+    /// and the cloud at `cloud_at`, as a path of this device.
+    fn seed_the_row_of(fixture: &mut Fixture, here: &Path, rows_at: &Path, cloud_at: &Path) {
+        let cloud_time = cloud_time_of(fixture, cloud_at);
         let body = std::fs::read(here).expect("the file");
         let modified = std::fs::metadata(here).and_then(|file| file.modified());
         fixture
@@ -15910,7 +15951,7 @@ mod tests {
                 &hash_hex_of_bytes(&body),
                 body.len() as u64,
                 Some(modified.expect("time")),
-                None,
+                cloud_time,
                 "op-mine",
                 timestamp_ms(0),
             )
@@ -19230,6 +19271,7 @@ mod tests {
         std::fs::write(&name, b"kept here").expect("the file kept");
         let (old, new) = (name.join("old.txt"), fixture.local_root.join("new.txt"));
         std::fs::write(fixture.cloud_root.join("Top/old.txt"), b"synced").expect("cloud file");
+        let cloud_time = cloud_time_of(&fixture, &old);
         fixture
             .state_db
             .set_sync_index(
@@ -19237,7 +19279,7 @@ mod tests {
                 &hash_hex_of_bytes(b"synced"),
                 6,
                 Some(timestamp_ms(0)),
-                None,
+                cloud_time,
                 "op-mine",
                 timestamp_ms(0),
             )
@@ -20321,7 +20363,7 @@ mod tests {
                 std::fs::create_dir_all(fixture.local_root.join("Docs")).expect("folder");
                 std::fs::write(&new, b"synced").expect("renamed here");
                 std::fs::write(fixture.cloud_root.join("old.txt"), b"synced").expect("cloud");
-                seed_synced_index(&mut fixture, &old, b"synced");
+                seed_as_synced(&mut fixture, &old, &old, b"synced");
                 let held = hold_every_upload_slot(&mut fixture);
                 let renamed = fixture.enqueue_and_lease(&new, PendingIntentKind::Rename);
                 start(&mut fixture, renamed);
@@ -20431,6 +20473,7 @@ mod tests {
             let modified = std::fs::metadata(new.join("a.txt"))
                 .and_then(|metadata| metadata.modified())
                 .ok();
+            let cloud_time = cloud_time_of(&fixture, &old.join("a.txt"));
             fixture
                 .state_db
                 .set_sync_index(
@@ -20438,7 +20481,7 @@ mod tests {
                     &hash_hex_of_bytes(b"synced"),
                     6,
                     modified,
-                    None,
+                    cloud_time,
                     "op-mine",
                     timestamp_ms(0),
                 )
@@ -20533,7 +20576,8 @@ mod tests {
             std::fs::create_dir_all(fixture.cloud_root.join("Top/Docs")).expect("cloud");
             std::fs::create_dir_all(fixture.cloud_root.join("Other/Sub")).expect("cloud");
             std::fs::write(fixture.cloud_root.join("Other/Sub/a.txt"), b"synced").expect("cloud");
-            seed_the_row_of(&mut fixture, &new.join("a.txt"), &rows_at.join("a.txt"));
+            let [here, row, there] = [&new, &rows_at, &cloud_at].map(|folder| folder.join("a.txt"));
+            seed_the_row_of(&mut fixture, &here, &row, &there);
             assert!(
                 crate::remote_move::owe_cloud_move(
                     &mut fixture.state_db,
@@ -20629,7 +20673,7 @@ mod tests {
             std::fs::create_dir_all(cloud.join("notes")).expect("cloud folder");
             std::fs::write(cloud.join("notes/a.txt"), b"synced").expect("cloud");
             let row = fixture.local_root.join("Docs/notes/a.txt");
-            seed_synced_index(&mut fixture, &row, b"synced");
+            seed_as_synced(&mut fixture, &row, &row, b"synced");
             if link_comes {
                 DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root);
             }
@@ -23563,7 +23607,18 @@ mod tests {
                 }
                 let indexed = at(&fixture, &format!("{rows_at}{inside}"));
                 let here = at(&fixture, &format!("{new}{inside}"));
-                seed_the_row_of(&mut fixture, &here, &indexed);
+                let there = at(&fixture, &format!("{cloud_at}{inside}"));
+                seed_the_row_of(&mut fixture, &here, &indexed, &there);
+                // A scan recorded the folder, where the cloud gives it an id.
+                let docs = RemotePath::new("Docs").expect("path");
+                let found = fixture.app.provider().stat(&docs).expect("a look");
+                if let Some(id) = found.and_then(|found| found.id) {
+                    let docs = at(&fixture, "Docs");
+                    fixture
+                        .state_db
+                        .record_synced_folder_as(&docs, &id, None, timestamp_ms(0))
+                        .expect("the id");
+                }
                 let owed = [recorded, rows_at, cloud_at].map(|name| at(&fixture, name));
                 owe_the_move(&mut fixture, &owed[0], &owed[1], &owed[2]);
 
@@ -23596,12 +23651,16 @@ mod tests {
                 std::fs::write(path, b"synced").expect("file");
             }
         }
-        for (row, here) in [
-            ("Docs/Trip/plan.txt", "docs/Journey/plan.txt"),
-            ("Docs/b.txt", "docs/b.txt"),
+        for (here, row, there) in [
+            (
+                "docs/Journey/plan.txt",
+                "Docs/Trip/plan.txt",
+                "Docs/Voyage/plan.txt",
+            ),
+            ("docs/b.txt", "Docs/b.txt", "Docs/b.txt"),
         ] {
-            let (row, here) = (at(&fixture, row), at(&fixture, here));
-            seed_the_row_of(&mut fixture, &here, &row);
+            let [here, row, there] = [here, row, there].map(|name| at(&fixture, name));
+            seed_the_row_of(&mut fixture, &here, &row, &there);
         }
         let (new, rows_at, cloud_at) = (
             at(&fixture, "docs/Journey"),
@@ -23647,6 +23706,7 @@ mod tests {
             let modified = std::fs::metadata(&here)
                 .and_then(|metadata| metadata.modified())
                 .ok();
+            let cloud_time = cloud_time_of(&fixture, &fixture.local_root.join(old));
             fixture
                 .state_db
                 .set_sync_index(
@@ -23654,7 +23714,7 @@ mod tests {
                     &hash_hex_of_bytes(old.as_bytes()),
                     old.len() as u64,
                     modified,
-                    None,
+                    cloud_time,
                     "op-mine",
                     timestamp_ms(0),
                 )
@@ -29788,6 +29848,7 @@ mod tests {
             let modified = std::fs::metadata(&local)
                 .and_then(|metadata| metadata.modified())
                 .ok();
+            let cloud_time = cloud_time_of(&fixture, &local);
             fixture
                 .state_db
                 .set_sync_index(
@@ -29795,7 +29856,7 @@ mod tests {
                     &hash_hex_of_bytes(&body),
                     body.len() as u64,
                     modified,
-                    None,
+                    cloud_time,
                     "op-mine",
                     timestamp_ms(0),
                 )
@@ -32699,19 +32760,23 @@ mod tests {
         // that this device synced.
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         held.release();
-        held.state
-            .lock()
-            .expect("held")
-            .ids
-            .insert("Photos".to_string(), "id-photos".to_string());
+        {
+            let mut state = held.state.lock().expect("held");
+            for object in ["Photos", "Photos/f00.txt", "Photos/f01.txt"] {
+                state.ids.insert(object.to_string(), format!("id-{object}"));
+            }
+        }
         std::fs::rename(
             fixture.local_root.join("Photos"),
             fixture.local_root.join("Pics"),
         )
         .expect("local rename");
 
-        start_the_move_of_the_renamed_folder(&mut fixture);
+        // The look at its files waits for the feed one time.
+        let carrier = start_the_move_of_the_renamed_folder(&mut fixture);
         fixture.run_on_worker_threads();
+        the_feed_answers(&mut fixture);
+        after_a_window(&mut fixture, &carrier);
 
         assert!(held.moves().is_empty(), "{:?}", held.moves());
         assert!(fixture.state_db.name_carries().expect("read").is_empty());
@@ -32772,6 +32837,53 @@ mod tests {
                 Vec::new()
             };
             assert_eq!(held.moves(), expected, "aliased {aliased:?}");
+        }
+    }
+
+    /// The cloud gives its files no id. The file at the old name moves along
+    /// only as the last sync left it. Another one stays, and the file of this
+    /// device goes up.
+    #[test]
+    fn a_file_without_an_id_moves_only_as_the_last_sync_left_it() {
+        for replaced in [false, true] {
+            let mut fixture = Fixture::new();
+            let (old, new) = (
+                fixture.local_root.join("Docs/old.txt"),
+                fixture.local_root.join("Docs/new.txt"),
+            );
+            let there = fixture.cloud_root.join("Docs");
+            std::fs::create_dir_all(new.parent().expect("folder")).expect("folder");
+            std::fs::create_dir_all(&there).expect("cloud folder");
+            std::fs::write(&new, b"of this device").expect("file");
+            std::fs::write(there.join("old.txt"), b"of this device").expect("cloud file");
+            let time = |path: &Path| {
+                let metadata = std::fs::metadata(path).expect("metadata");
+                metadata.modified().expect("time")
+            };
+            fixture
+                .state_db
+                .set_sync_index(
+                    &old,
+                    &hash_hex_of_bytes(b"of this device"),
+                    14,
+                    Some(time(&new)),
+                    Some(time(&there.join("old.txt"))),
+                    "op-mine",
+                    timestamp_ms(0),
+                )
+                .expect("row");
+            if replaced {
+                std::fs::write(there.join("old.txt"), b"of another one, longer").expect("another");
+            }
+            let upload = fixture.enqueue_and_lease(&new, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            fixture.run_to_quiescence(16);
+
+            let sent = std::fs::read(there.join("new.txt")).expect("the new name");
+            assert_eq!(sent, b"of this device", "replaced: {replaced}");
+            let left = std::fs::read(there.join("old.txt")).ok();
+            let other = replaced.then(|| b"of another one, longer".to_vec());
+            assert_eq!(left, other, "replaced: {replaced}");
         }
     }
 
@@ -33134,6 +33246,7 @@ mod tests {
         let modified = std::fs::metadata(&second)
             .and_then(|metadata| metadata.modified())
             .ok();
+        let cloud_time = cloud_time_of(&fixture, &second);
         fixture
             .state_db
             .set_sync_index(
@@ -33141,7 +33254,7 @@ mod tests {
                 &hash_hex_of_bytes(body),
                 body.len() as u64,
                 modified,
-                None,
+                cloud_time,
                 "op-mine",
                 timestamp_ms(0),
             )
@@ -33662,13 +33775,12 @@ mod tests {
                     std::fs::write(folder.join("plan.txt"), b"the plan").expect("file");
                 }
                 let rows_at = fixture.local_root.join("Trip");
-                seed_synced_index(&mut fixture, &rows_at.join("plan.txt"), b"the plan");
+                let plan = rows_at.join("plan.txt");
+                seed_as_synced(&mut fixture, &plan, &plan, b"the plan");
                 let hidden = photos.join("id.key");
-                seed_synced_index(&mut fixture, &hidden, b"hidden");
-                fixture
-                    .state_db
-                    .mark_sync_index_hidden(&hidden, timestamp_ms(0))
-                    .expect("a rule hides it");
+                std::fs::write(fixture.cloud_root.join("Photos/id.key"), b"hidden").expect("file");
+                seed_as_synced(&mut fixture, &hidden, &hidden, b"hidden");
+                hide_and_mark(&mut fixture, &["id.key"]);
                 owe_the_move(&mut fixture, &here, &rows_at, &rows_at);
             }
             fixture
@@ -33936,7 +34048,7 @@ mod tests {
                     std::fs::write(path, file).expect("file");
                 }
                 let row = fixture.local_root.join(file);
-                seed_synced_index(&mut fixture, &row, file.as_bytes());
+                seed_as_synced(&mut fixture, &row, &row, file.as_bytes());
             }
             let (old, new) = (
                 fixture.local_root.join("Masse"),

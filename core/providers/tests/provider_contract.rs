@@ -41,9 +41,8 @@ struct ProviderUnderTest {
     /// and gives it back. An entry of one that does not reads `None`,
     /// and the engine then tells its own writes by their hash.
     stores_op_ids: bool,
-    /// Whether this provider gives every file and folder an id
-    /// ([`RemoteEntry::id`]).
-    has_ids: bool,
+    /// Which objects this provider gives an id ([`RemoteEntry::id`]).
+    ids: Ids,
     /// For a backend whose store answers an upload with a checksum of
     /// its own: the bytes that the store holds after the next upload,
     /// in place of the bytes that it was sent. The filesystem provider
@@ -54,6 +53,30 @@ struct ProviderUnderTest {
     manual_feed: Option<(ManualFeedHandle, PathBuf)>,
     roots: RootPlaces,
     _sandbox: Option<tempfile::TempDir>,
+}
+
+/// The objects that a provider gives an id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ids {
+    None,
+    Folders,
+    All,
+}
+
+impl Ids {
+    fn are_for(self, kind: RemoteEntryKind) -> bool {
+        self == Self::All || (self == Self::Folders && kind == RemoteEntryKind::Directory)
+    }
+}
+
+/// A cloud folder on a disk gives its folders an id where the volume tells
+/// them apart.
+fn ids_on_disk(sandbox: &std::path::Path) -> Ids {
+    if vapor_platform::fs_ops::FolderMarks::on_the_volume_of(sandbox).is_some() {
+        Ids::Folders
+    } else {
+        Ids::None
+    }
 }
 
 /// Cloud root paths of a provider under contract.
@@ -115,7 +138,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         name: "filesystem",
         provider: Box::new(FilesystemProvider::with_root(&cloud).expect("provider")),
         stores_op_ids: true,
-        has_ids: false,
+        ids: ids_on_disk(sandbox.path()),
         kept_instead: None,
         manual_feed: None,
         roots: RootPlaces::on_disk(sandbox.path(), &cloud),
@@ -137,7 +160,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         name: "filesystem-no-xattr",
         provider: Box::new(provider),
         stores_op_ids: true,
-        has_ids: false,
+        ids: ids_on_disk(sandbox.path()),
         kept_instead: None,
         // The provider watches the canonical path of its root.
         manual_feed: Some((
@@ -154,7 +177,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         kept_instead: Some(Arc::clone(&object_store.kept_instead)),
         provider: Box::new(object_store),
         stores_op_ids: false,
-        has_ids: false,
+        ids: Ids::None,
         manual_feed: None,
         roots: RootPlaces::without_folders(),
         _sandbox: None,
@@ -166,7 +189,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         kept_instead: Some(Arc::clone(&id_store.kept_instead)),
         provider: Box::new(id_store),
         stores_op_ids: true,
-        has_ids: true,
+        ids: Ids::All,
         manual_feed: None,
         roots: RootPlaces::without_folders(),
         _sandbox: None,
@@ -1190,8 +1213,8 @@ fn contract_changes_feed_reports_new_writes_or_is_unadvertised() {
 
 /// A folder that a tool renamed in the cloud, and that the provider
 /// listed before, comes as one move that names both of its paths and
-/// nothing of what is in it. A backend without ids sends it with no id:
-/// the move needs no id on the entries.
+/// nothing of what is in it. It has the id of the folder, and none from a
+/// backend without ids: the move needs no id on the entries.
 #[test]
 fn contract_a_listed_folder_that_gets_another_name_is_one_move_with_both_paths() {
     // The filesystem provider knows a folder by its node, which Windows
@@ -1226,6 +1249,15 @@ fn contract_a_listed_folder_that_gets_another_name_is_one_move_with_both_paths()
             .enumerate(&path("album"))
             .unwrap_or_else(|error| panic!("{name}: listing failed: {error}"));
 
+        let id = provider
+            .stat(&path("album"))
+            .unwrap_or_else(|error| panic!("{name}: stat failed: {error}"))
+            .and_then(|entry| entry.id);
+        assert_eq!(
+            id.is_some(),
+            under_test.ids.are_for(RemoteEntryKind::Directory)
+        );
+
         std::fs::rename(cloud.join("album"), cloud.join("pictures")).expect("rename");
         let renamed_at = start + Duration::from_millis(100);
         feed.emit(cloud.join("album"), WatchEventKind::Renamed, renamed_at);
@@ -1248,7 +1280,7 @@ fn contract_a_listed_folder_that_gets_another_name_is_one_move_with_both_paths()
                     from: path("album"),
                     entry_kind: RemoteEntryKind::Directory,
                 },
-                None
+                id
             )],
             "{name}"
         );
@@ -1305,7 +1337,7 @@ fn contract_a_provider_that_owes_no_work_after_a_write_reports_none_and_takes_no
 }
 
 #[test]
-fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_object() {
+fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_object() {
     for under_test in providers_under_test() {
         let provider = under_test.provider.as_ref();
         let name = under_test.name;
@@ -1329,10 +1361,10 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
         )
         .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
 
-        // A folder and two files: a backend with ids has one for each
-        // of them, and a backend without ids has none anywhere. The
-        // engine pairs a renamed entry by its id, so an id on some
-        // entries only would pair some renames and not others.
+        // A folder and two files: a backend has ids for each of them, for
+        // the folder and no file, or for none. The engine pairs a renamed
+        // entry by its id, so an id on some files only would pair some
+        // renames and not others.
         let listed = |folder: &str| {
             let folder = if folder.is_empty() {
                 RemotePath::root()
@@ -1350,12 +1382,13 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
             .iter()
             .filter_map(|entry| entry.id.as_deref())
             .collect();
-        let expected = if under_test.has_ids { entries.len() } else { 0 };
-        assert_eq!(
-            ids.len(),
-            expected,
-            "{name}: an id for every entry or for none: {entries:?}"
-        );
+        for entry in &entries {
+            assert_eq!(
+                entry.id.is_some(),
+                under_test.ids.are_for(entry.kind),
+                "{name}: an id for each entry of a kind, or for none: {entries:?}"
+            );
+        }
         let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "{name}: one id, one object");
 
@@ -1448,6 +1481,38 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
             );
         }
 
+        // The same for a folder, and one that is made at the free name is
+        // another folder. The mock with ids moves files only.
+        if moved && under_test.ids == Ids::Folders {
+            let before = stat_id("ids");
+            provider
+                .move_object(&path("ids"), &path("named"), "op-folder", None)
+                .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
+            assert_eq!(stat_id("named"), before, "{name}");
+            let made_again = upload(
+                provider,
+                scratch.path(),
+                "ids/new.txt",
+                b"in a new folder",
+                RemotePrecondition::Absent,
+            )
+            .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+            let new = stat_id("ids");
+            assert!(new.is_some() && new != before, "{name}: {new:?}");
+            assert_eq!(
+                made_again.folder_ids,
+                [(path("ids"), new.expect("an id"))],
+                "{name}: the upload names the folder that it made"
+            );
+            // Back as it was, for the rest of the test.
+            provider
+                .delete(&path("ids/new.txt"), "op-delete", None)
+                .and_then(|_| provider.delete(&path("ids"), "op-delete", None))
+                .and_then(|_| provider.move_object(&path("named"), &path("ids"), "op-back", None))
+                .unwrap_or_else(|error| panic!("{name}: the way back failed: {error}"));
+            assert_eq!(stat_id("ids"), before, "{name}");
+        }
+
         // The ids that the engine stored come back at a start. They
         // are what the engine believed: an id for a path makes no
         // object, and a backend without ids keeps nothing.
@@ -1470,7 +1535,7 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
 
         // A name that is free again, after a removal or a move, holds a
         // new object, with an id that no object had before.
-        if under_test.has_ids {
+        if under_test.ids == Ids::All {
             provider
                 .delete(&path("ids/second.txt"), "op-delete", None)
                 .unwrap_or_else(|error| panic!("{name}: delete failed: {error}"));

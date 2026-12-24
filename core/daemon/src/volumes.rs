@@ -86,6 +86,7 @@ impl VolumeBoundary {
     #[cfg(test)]
     pub(crate) fn pretend_outside(&mut self, folder: &Path) {
         self.pretend_outside.push(folder.to_path_buf());
+        UNDER_A_DISK.with_borrow_mut(|disks| disks.push(folder.to_path_buf()));
     }
 
     /// A folder that is a volume of its own with no mount point: only
@@ -98,6 +99,7 @@ impl VolumeBoundary {
     #[cfg(test)]
     pub(crate) fn pretend_nothing_outside(&mut self) {
         self.pretend_outside.clear();
+        UNDER_A_DISK.with_borrow_mut(Vec::clear);
     }
 
     /// The folders inside the root that a volume is mounted at, spelled
@@ -143,8 +145,24 @@ impl VolumeBoundary {
     }
 }
 
+/// Whether the volume of `one` is the one of `other`, for code that has no
+/// boundary at hand. A look that fails says that nothing is known: `false`.
+pub(crate) fn are_on_one_volume(one: &Path, other: &Path) -> bool {
+    #[cfg(test)]
+    if UNDER_A_DISK.with_borrow(|disks| {
+        let is_under_one = |path: &Path| disks.iter().any(|disk| path.starts_with(disk));
+        is_under_one(one) != is_under_one(other)
+    }) {
+        return false;
+    }
+    fs_ops::same_volume(one, other).unwrap_or(false)
+}
+
 #[cfg(test)]
 thread_local! {
+    /// The folders of [`VolumeBoundary::pretend_outside`] on this thread.
+    static UNDER_A_DISK: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

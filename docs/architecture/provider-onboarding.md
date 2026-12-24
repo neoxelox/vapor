@@ -122,7 +122,11 @@ compare the two as text.
   records the id of a folder that the index knows nothing of yet, so
   a folder that a transfer made or brought pairs at its first rename
   in the cloud. The contract suite checks the list.
-- A backend without ids (`filesystem`) reports none. A folder that is
+- A backend can have ids for its folders and none for its files. The
+  `filesystem` provider does, on a volume that tells its folders apart. The
+  id of a change comes from the look that named the change, never from a
+  later one: another folder can have the path by then.
+- A backend without ids reports none. A folder that is
   renamed in such a cloud is one folder that is gone and one that is
   new, and the device works file by file, unless the feed can tell
   that the two are one folder. A `Moved` change needs no id: the

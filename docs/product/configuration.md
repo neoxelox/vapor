@@ -191,6 +191,20 @@ nothing with it until you answer `reattach`. Once a profile has its
 cloud folder, a folder that goes missing is waited for and never made
 again.
 
+#### When both folders come back from a backup
+
+After a whole Mac came back from a backup, or moved to a new Mac, all the
+folders of a profile are new to Vapor, on both sides. With a cloud folder on
+a disk it then compares each file one time. Equal files stay as they are. Of
+a file that differs, both versions stay. A file that is on one side only
+goes to the other one, also when you removed it there just before the
+backup, so such a file can come back. No file is lost.
+
+When only the cloud folder came back, or was copied, the files that a sync
+recorded decide as before. Vapor also reads each cloud file one time, to see
+that its content is the one it knows. In `pull-only` it copies each one again.
+It does that slowly, so a large folder takes a while.
+
 #### A cloud folder on a network share
 
 With `filesystem` the cloud folder can be on a share that the Mac has
