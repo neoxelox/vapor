@@ -24483,6 +24483,23 @@ mod tests {
                 .expect("schedule a scan");
         };
         scan(fixture);
+        // The walk asks about `Top` with no reason, and a download of the
+        // file in the cloud folder asks again with its name. A slice that
+        // reads another folder can queue that download, when the listing of
+        // `Top` lands before the slice ends. So the question has its reason
+        // from the start, and no order of the workers changes it.
+        fixture.feed.emit_modified(
+            fixture.cloud_root.join("Top/new.txt"),
+            timestamp_ms(fixture.now_ms),
+        );
+        let top = fixture.watch_root.join("Top");
+        crate::test_wait::until("the question with its reason", || {
+            fixture.tick(6_000);
+            path_questions(fixture).iter().any(|asked| {
+                asked.path.as_deref() == Some(top.as_path())
+                    && crate::type_mismatch::shows_a_file(&top, &asked.question)
+            })
+        });
         fixture.converge(20);
         let asked = path_questions(fixture);
         assert_eq!(asked.len(), 2, "{asked:?}");

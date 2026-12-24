@@ -4267,6 +4267,23 @@ mod volume_tests {
         assert!(root.join("there/new/other.txt").is_file());
     }
 
+    /// macOS takes a folder that holds only files with a name `._*` for
+    /// an empty one, and removes it with them.
+    #[test]
+    fn a_folder_that_was_made_stays_with_a_file_named_like_one_of_macos() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path();
+        let mut folder = FolderOnOneVolume::open_or_make(root, Path::new("new/deeper"))
+            .expect("the folders are made");
+        let theirs = root.join("new/deeper/._notes.txt");
+        std::fs::write(&theirs, b"of the user").expect("a file of another writer");
+        let error = folder
+            .remove_made_folders()
+            .expect_err("the folder is not empty");
+        assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}");
+        assert_eq!(std::fs::read(&theirs).expect("the file"), b"of the user");
+    }
+
     #[test]
     fn a_folder_on_one_volume_makes_no_folder_at_or_above_a_known_one() {
         let temp = tempfile::TempDir::new().expect("temp");

@@ -320,6 +320,8 @@ mod imp {
     use std::path::Path;
     use std::time::SystemTime;
 
+    #[cfg(target_os = "macos")]
+    use super::super::one_volume::remove_empty_at;
     use super::super::one_volume::{c_name, mkdir_at, open_dir, stat_at, unlink_at};
     use super::super::{at, rename_to_a_free_name_at};
 
@@ -475,18 +477,15 @@ mod imp {
             unlink_at(&self.0, &c_name(name.as_os_str())?, 0)
         }
 
-        /// macOS takes a folder that holds nothing but `._` files for an
-        /// empty one, and removes it with these files, whatever is in them.
-        /// So the folder is listed right before.
+        #[cfg(target_os = "macos")]
         pub(super) fn remove_folder(&self, name: &Path) -> io::Result<()> {
-            #[cfg(target_os = "macos")]
-            {
-                let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-                let folder = OwnedFd::from(at::open(self.base(), name, flags)?);
-                if !super::super::one_volume::names_in(&folder)?.is_empty() {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
-                }
-            }
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            let folder = OwnedFd::from(at::open(self.base(), name, flags)?);
+            remove_empty_at(&self.0, &c_name(name.as_os_str())?, &folder)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub(super) fn remove_folder(&self, name: &Path) -> io::Result<()> {
             unlink_at(&self.0, &c_name(name.as_os_str())?, libc::AT_REMOVEDIR)
         }
     }

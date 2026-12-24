@@ -432,7 +432,8 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     never enters another volume (`remove_on_one_volume`). A purge of the
     trash in a cloud folder acts only when that folder is the adopted
     root. An empty folder goes only through `remove_empty_folder`
-    (clippy's `disallowed-methods` enforces it, tests included). On macOS
+    (clippy's `disallowed-methods` enforces it, tests included), and one
+    that is held open through `remove_empty_at`. On macOS
     `std::fs::remove_dir` also removes a folder that holds only files
     named `._*`, with these files, and a user can have one.
   - Unlock a file lock before its file is closed. A child process that
