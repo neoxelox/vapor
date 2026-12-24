@@ -1,11 +1,12 @@
 # shellcheck shell=bash
 # Sourced by every script that compiles, tests, or drives a guest. On a
-# contributor's machine one build job runs next to one guest run, and a
-# job that takes both lanes runs alone (AGENTS.md §8.4). While no guest
-# run needs its lane, a second build job, of another checkout, runs in
-# it. This file holds that rule: a job takes the lock of each of its
-# lanes, runs, and gives them back. The next job of a lane waits, whatever
-# checkout it runs in.
+# contributor's machine two build jobs of two checkouts run next to one
+# guest run, or three next to each other while no guest run needs its
+# lane, and a job that takes both lanes runs alone (AGENTS.md §8.4). The
+# third job at one time, when it is a build, starts only while the machine
+# has the memory for it. This file holds that rule: a job takes the lock of
+# each of its lanes, runs, and gives them back. The next job of a lane
+# waits, whatever checkout it runs in.
 #
 #   vapor_heavy_script <lanes> "${BASH_SOURCE[0]}" "$@"
 #       The rest of the script is a heavy job.
@@ -28,10 +29,12 @@
 # wait. It knows that from its parents, never from a variable, so no
 # environment turns the rule off.
 
-# How many lanes there are. With 2, one build job runs next to one guest
-# run or next to a second build job, and a job that names both lanes runs
-# alone. With 1, a job of any kind runs alone.
-VAPOR_HEAVY_LANES=2
+# How many jobs run at one time. With 3, a build job has a place next to the
+# lane of the builds and the one of the guests: the "third" one. With 2,
+# one build job runs next to one guest run or next to a second build job.
+# With both numbers a job that names both lanes runs alone. With 1, a job
+# of any kind runs alone.
+VAPOR_HEAVY_LANES=3
 
 VAPOR_HEAVY_SYSTEM="$(uname -s 2>/dev/null || echo unknown)"
 VAPOR_HEAVY_CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -156,10 +159,10 @@ vapor_heavy_try() {
 # can still name a process that ended, and between the moment in which a
 # job takes the lock and the one in which it writes its number, it names
 # the job before. The lanes are those that the job asked for: a build job
-# can be in the lane of the guests.
+# can be in the lane of the guests, or in the third place.
 vapor_heavy_job_above() {
   local lane file lanes
-  for lane in guest build; do
+  for lane in guest build third; do
     if vapor_heavy_held_above "$lane"; then
       file="$(vapor_heavy_file "$lane")"
       IFS=$'\t' read -r _ _ _ _ lanes <"$file" || true
@@ -197,13 +200,15 @@ vapor_heavy_held_above() {
 vapor_heavy_rule() {
   if [[ "$VAPOR_HEAVY_LANES" -eq 1 ]]; then
     echo "one heavy job at a time on this machine"
-  else
+  elif [[ "$VAPOR_HEAVY_LANES" -eq 2 ]]; then
     echo "two jobs at a time on this machine, and one of them at most in a guest"
+  else
+    echo "three jobs at a time on this machine, and one of them at most in a guest"
   fi
 }
 
 # The lock of the guests is on the descriptor 8 of this shell, the one of
-# the builds on 9, and the one of the checkout on 6.
+# the builds on 9, the third one on 5, and the one of the checkout on 6.
 vapor_heavy_open() {
   local file
   file="$(vapor_heavy_file "$1")"
@@ -211,6 +216,7 @@ vapor_heavy_open() {
   case "$1" in
     guest) exec 8<>"$file" ;;
     build) exec 9<>"$file" ;;
+    third) exec 5<>"$file" ;;
     *) exec 6<>"$file" ;;
   esac
 }
@@ -229,17 +235,30 @@ vapor_heavy_open() {
 # a queue. The job for both lanes gets its turn all the same: nothing
 # passes it when it is the oldest one.
 #
-# A build job can take the lane of the guests in place of its own: the
-# oldest one that waits, while no guest run waits and no job for both lanes
-# is before it. It then ends with status 3.
+# A build job can take another place than its own lane: the oldest one that
+# waits, while no job for both lanes is before it. It takes the third place
+# first, so that a guest run still finds its lane, and ends with status 4.
+# The lane of the guests is for it only while no guest run waits, and then
+# it ends with status 3. In whatever place, a build that would be the third
+# job at one time waits until the machine has the memory for it.
+#
+# A job for both lanes takes the third place too, so it runs alone. A
+# checkout from before that place takes two locks only. The record of such a
+# job says that it has both lanes, and no build starts next to it.
 #
 # A build job also takes the lock of its checkout. One whose checkout has a
 # build job that runs cannot start, so the younger ones do not wait for it.
 VAPOR_HEAVY_TURN='
-import fcntl, os, signal, sys, time
-queue, rule, files, spare, checkout = sys.argv[1:6]
-wanted = sys.argv[6:]
+import fcntl, os, re, signal, subprocess, sys, time
+
+MEMORY_FOR_THE_THIRD = 8 << 30
+LOCKS = {"guest": 8, "build": 9, "third": 5}
+BOTH = {"guest", "build"}
+
+queue, rule, files, others, checkout = sys.argv[1:6]
+wanted, others = sys.argv[6:], others.split()
 shell, asked, said = os.getppid(), time.time(), False
+looked_at, had_memory, needs_memory = 0, False, False
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 def take(lock):
@@ -252,9 +271,16 @@ def take(lock):
 def numbers():
     return sorted(name for name in os.listdir(queue) if name.isdigit())
 
-def is_busy(place):
-    with open(files % ("checkout-" + place), "a") as lock:
+def is_taken(name):
+    with open(files % name, "a") as lock:
         return not take(lock)
+
+def record_of(lane):
+    # The process and the lanes of the job that has this lock.
+    with open(files % lane) as record:
+        pid, _, name, place, lanes = record.read().strip().split("\t")
+    os.kill(int(pid), 0)
+    return pid, name, place, set(lanes.split())
 
 def jobs():
     # The lanes of each job that waits: of the older ones, then of the
@@ -269,7 +295,7 @@ def jobs():
                 os.unlink(other.name)
                 continue
             place, *lanes = other.read().split()
-            if lanes != ["build"] or not is_busy(place):
+            if lanes != ["build"] or not is_taken("checkout-" + place):
                 found.append(set(lanes))
     return older, found
 
@@ -280,13 +306,64 @@ def is_next(older):
             return False
     return True
 
-def may_use_the_lane_of_the_guests(older, younger):
-    # Each older job is a build job that has the first claim, or it needs
-    # the lane itself.
-    return spare == "spare" and not older and {"guest"} not in younger
+def one_runs_alone():
+    for lane in BOTH:
+        try:
+            if is_taken(lane) and BOTH <= record_of(lane)[3]:
+                return True
+        except (OSError, ValueError):
+            # The job took its lock and did not write its record yet.
+            return True
+    return False
+
+def memory_to_give():
+    if sys.platform == "linux":
+        with open("/proc/meminfo") as said:
+            return int(re.search(r"MemAvailable:\s+(\d+) kB", said.read()).group(1)) << 10
+    said = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=10).stdout
+    pages = [re.search(r"Pages %s:\s+(\d+)" % kind, said).group(1) for kind in ("free", "inactive", "speculative")]
+    return sum(map(int, pages)) * int(re.search(r"page size of (\d+) bytes", said).group(1))
+
+def has_memory():
+    global looked_at, had_memory
+    if time.time() - looked_at > 1:
+        try:
+            had_memory = memory_to_give() >= MEMORY_FOR_THE_THIRD
+        except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
+            # A machine that does not say it gets no third job.
+            had_memory = False
+        looked_at = time.time()
+    return had_memory
+
+def places(older, younger):
+    # What the job may take now, the best place first. An older build job
+    # has the first claim on another place, and an older job for both lanes
+    # would wait for each build that passes it.
+    if is_next(older):
+        yield wanted
+    if others and not any("build" in job for job in older) and not one_runs_alone():
+        for place in others:
+            # A guest run that waits needs the lane itself.
+            if place != "guest" or {"guest"} not in older + younger:
+                yield [place]
+
+def take_a_place(older, younger):
+    global needs_memory
+    needs_memory = False
+    for place in places(older, younger):
+        if any(map(is_taken, place)):
+            continue
+        if wanted == ["build"] and sum(map(is_taken, LOCKS)) == 2 and not has_memory():
+            needs_memory = True
+            return None
+        if take_all(place):
+            return place
+    return None
 
 def take_all(lanes):
-    locks = [{"guest": 8, "build": 9}[lane] for lane in lanes]
+    locks = [LOCKS[lane] for lane in lanes]
+    if BOTH <= set(lanes):
+        locks.append(LOCKS["third"])
     if "build" in wanted:
         locks.append(6)
     if all([take(lock) for lock in locks]):
@@ -296,12 +373,11 @@ def take_all(lanes):
     return False
 
 def holder():
-    for lane in wanted + (["guest"] if spare == "spare" else []):
+    if needs_memory:
+        return "%d GB of memory" % (MEMORY_FOR_THE_THIRD >> 30)
+    for lane in wanted + others + ["third"]:
         try:
-            with open(files % lane) as record:
-                pid, _, name, checkout, _ = record.read().strip().split("\t")
-            os.kill(int(pid), 0)
-            return "%s in %s (pid %s)" % (name, checkout, pid)
+            return "%s in %s (pid %s)" % (record_of(lane)[1], record_of(lane)[2], record_of(lane)[0])
         except (OSError, ValueError):
             pass
     return "another heavy job"
@@ -317,11 +393,9 @@ ticket.flush()
 status = None
 while status is None:
     older, younger = jobs()
-    if is_next(older) and take_all(wanted):
-        status = 0
-        break
-    if may_use_the_lane_of_the_guests(older, younger) and take_all(["guest"]):
-        status = 3
+    place = take_a_place(older, younger)
+    if place:
+        status = 0 if place == wanted else {"guest": 3, "third": 4}[place[0]]
         break
     fcntl.flock(gate, fcntl.LOCK_UN)
     if not said:
@@ -342,7 +416,7 @@ sys.exit(status)
 # cannot ask for the other one. So no two jobs wait for each other.
 # VAPOR_HEAVY_TAKEN has the files of the locks.
 vapor_heavy_take() {
-  local order lane file me above checkout status=0 spare=no wanted=()
+  local order lane file me above checkout status=0 others="" wanted=()
   VAPOR_HEAVY_TAKEN=()
   order="$(vapor_heavy_order "$1")" || exit $?
   for lane in $order; do
@@ -357,9 +431,11 @@ vapor_heavy_take() {
     return 0
   fi
   if [[ "${wanted[*]}" == build ]]; then
-    spare=spare
+    others=guest
+    [[ "$VAPOR_HEAVY_LANES" -eq 2 ]] || others="third guest"
     vapor_heavy_open guest
   fi
+  vapor_heavy_open third
   for lane in "${wanted[@]}"; do
     vapor_heavy_open "$lane"
   done
@@ -367,12 +443,13 @@ vapor_heavy_take() {
   vapor_heavy_open "checkout-$checkout"
 
   python3 -I -c "$VAPOR_HEAVY_TURN" \
-    "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "$spare" "$checkout" "${wanted[@]}" \
+    "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "$others" "$checkout" "${wanted[@]}" \
     || status=$?
   order="${wanted[*]}"
   case "$status" in
     0) ;;
     3) wanted=(guest) ;;
+    4) wanted=(third) ;;
     *) exit "$status" ;;
   esac
 
@@ -398,12 +475,12 @@ vapor_heavy() {
 
   # The job gets no descriptor of a lock. What it leaves behind (a daemon
   # of a sandbox, a manual guest, a compiler server) keeps no lock.
-  "$@" 6<&- 8<&- 9<&- || status=$?
+  "$@" 5<&- 6<&- 8<&- 9<&- || status=$?
 
   for file in ${VAPOR_HEAVY_TAKEN[@]+"${VAPOR_HEAVY_TAKEN[@]}"}; do
     : >"$file"
   done
-  exec 6<&- 8<&- 9<&-
+  exec 5<&- 6<&- 8<&- 9<&-
   return "$status"
 }
 

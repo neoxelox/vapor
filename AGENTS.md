@@ -501,23 +501,27 @@ under the change. CI runs every check before a merge. A test that starts
 to read a file outside its own crate gets a rule in `scripts/parts.sh` in
 the same change.
 
-Heavy jobs take turns on a contributor's machine, in two lanes: one
-build job runs next to one guest run, and a script that takes both lanes
-runs alone (owner, 2026-12-23). While no guest run waits or runs, and no
-job for both lanes is before it, one more build job takes the lane of the
-guests. A guest run that comes later waits for the end of that build
-(owner, 2026-12-23). Two build jobs of one checkout never run together,
-because they write the same files. A build job compiles or tests on the
-machine: `lint`, `test`, `build`, `fuzz`, the packaging, and the
-pre-commit hook. A guest run is a run of `vm`, which builds first, as a
-build job, and then takes the lane of the guests. `e2e`, `soak`, `perf`,
-and `release` take both lanes. The rule counts the whole machine: every
-checkout, every agent, and the person. The scripts hold it: each takes
-the lock of its lanes (`scripts/heavy.sh`), and a job whose lane is
-taken waits and says for which job. So a heavy job always goes through a
-script: a raw `cargo build` or `swift test` takes no lock. A new script
-that compiles takes the lock too, and a Tier 1 test fails when one does
-not. No variable turns the rule off, and none is to be added.
+Heavy jobs take turns on a contributor's machine, three at one time at
+most: two build jobs run next to one guest run, and a script that takes
+both lanes, the one of the builds and the one of the guests, runs alone
+(owner, 2026-12-24). While no guest run waits or runs, and no job for
+both lanes is before it, a third build job takes the lane of the guests.
+A guest run that comes later waits for the end of that build (owner,
+2026-12-23). A build that would be the third job starts only while the
+machine has 8 GB of memory to give, on a Mac its free, inactive, and
+speculative pages (owner, 2026-12-24). Two build jobs of one checkout
+never run together, because they write the same files. A build job
+compiles or tests on the machine: `lint`, `test`, `build`, `fuzz`, the
+packaging, and the pre-commit hook. A guest run is a run of `vm`, which
+builds first, as a build job, and then takes the lane of the guests.
+`e2e`, `soak`, `perf`, and `release` take both lanes. The rule counts
+the whole machine: every checkout, every agent, and the person. The
+scripts hold it: each takes the lock of its lanes (`scripts/heavy.sh`),
+and a job whose lane is taken waits and says for which job. So a heavy
+job always goes through a script: a raw `cargo build` or `swift test`
+takes no lock. A new script that compiles takes the lock too, and a Tier
+1 test fails when one does not. No variable turns the rule off, and none
+is to be added.
 
 ## 8.5) Runtime data directory policy
 

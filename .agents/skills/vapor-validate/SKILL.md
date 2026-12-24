@@ -22,8 +22,9 @@ relies on.
 
 Heavy jobs take turns on the machine, whatever checkout they come from
 (`AGENTS.md` §8.4). `lint`, `test`, and the pre-commit hook are build
-jobs. One of them runs next to a guest run (`vm.sh`), or next to a second
-build job while no guest run needs the lane. `e2e.sh` runs alone. The scripts take the locks for that.
+jobs. Two of them run next to a guest run (`vm.sh`), or three while no
+guest run needs its lane and the machine has 8 GB of memory to give.
+`e2e.sh` runs alone. The scripts take the locks for that.
 `[heavy] waits for ...` is not a hang: another job runs, and the line
 names it. Run a long one
 in the background and do not start it again. Never start `cargo` or
