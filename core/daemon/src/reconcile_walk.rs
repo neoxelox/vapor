@@ -716,7 +716,9 @@ impl ReconcileWalker {
     /// A local file is set aside under a temp name for a moment: while
     /// a download takes its place, on the thread that also runs this
     /// walk, and while an answer to a conflict puts the kept copy at
-    /// its name on a volume with no exchange. One that the walk finds
+    /// its name on a volume with no exchange. With the trash off, a file
+    /// or a folder that Vapor removes is set aside too, for the look that
+    /// comes before the removal. One that the walk finds
     /// was left by a crash or a failed step, and it may hold an edit
     /// that exists nowhere else. The walk can also meet the file of an
     /// answer that runs right then in another process: no rename on
@@ -756,10 +758,15 @@ impl ReconcileWalker {
         {
             return Ok(());
         }
+        // A worker of this process has it in hand and gives it its name
+        // back itself when it stays.
+        if crate::trash::is_in_removal(aside) {
+            return Ok(());
+        }
         let Ok(metadata) = crate::executor::entry_here(Some(&self.scope_root), aside) else {
             return Ok(());
         };
-        if !metadata.is_file() {
+        if !metadata.is_file() && !metadata.is_dir() {
             return Ok(());
         }
         let original = crate::local_hash::set_aside_original_path(&verdict.file);
@@ -767,15 +774,17 @@ impl ReconcileWalker {
             let _ = fs::remove_file(aside);
             return Ok(());
         }
+        // An answer that removed it when Vapor stopped does not go on.
+        reopen_the_answer_about(state_db, &original, now)?;
         if verdict.file.original_name.is_some() && sync_mode != SyncMode::PullOnly {
-            match vapor_platform::fs_ops::atomic_noclobber_rename(aside, &original) {
+            match vapor_platform::fs_ops::noclobber_rename_in_its_folder(aside, &original) {
                 Ok(()) => {
                     state_db.enqueue_intents_coalesced(
                         &[(original.clone(), PendingIntentKind::Upload, now)],
                         crate::safeguards::IntentSource::Fresh,
                     )?;
                     crate::logging::info(
-                        "Put a local file that was set aside before a crash back at its name",
+                        "Put a local item that was set aside before a crash back at its name",
                         &[("path", original.display().to_string())],
                     );
                     return Ok(());
@@ -783,7 +792,7 @@ impl ReconcileWalker {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     crate::logging::warning(
-                        "Could not put a local file that was set aside before a crash back at its name",
+                        "Could not put a local item that was set aside before a crash back at its name",
                         &[
                             ("path", aside.display().to_string()),
                             ("error", error.to_string()),
@@ -793,30 +802,25 @@ impl ReconcileWalker {
                 }
             }
         }
-        let millis = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let copy =
-            crate::conflict::conflict_copy_path(&original, &self.device_id, millis, |path| {
-                path.exists() || crate::name_collision::colliding_local_path(path).is_some()
-            });
-        if let Err(error) = fs::rename(aside, &copy) {
-            crate::logging::warning(
-                "Could not recover a local file that was set aside before a crash",
-                &[
-                    ("path", aside.display().to_string()),
-                    ("error", error.to_string()),
-                ],
-            );
-            return Ok(());
-        }
+        let copy = match crate::conflict::rename_to_a_copy(aside, &original, &self.device_id, now) {
+            Ok(copy) => copy,
+            Err(error) => {
+                crate::logging::warning(
+                    "Could not recover a local item that was set aside before a crash",
+                    &[
+                        ("path", aside.display().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+                return Ok(());
+            }
+        };
         state_db.enqueue_intents_coalesced(
             &[(copy.clone(), PendingIntentKind::Upload, now)],
             crate::safeguards::IntentSource::Fresh,
         )?;
         crate::logging::info(
-            "Recovered a local file that was set aside before a crash as a conflict copy",
+            "Recovered a local item that was set aside before a crash as a conflict copy",
             &[("conflict_copy", copy.display().to_string())],
         );
         Ok(())
@@ -2225,7 +2229,14 @@ impl ReconcileWalker {
                     };
                     // The ignore file of the folder holds the rules for
                     // the name of the pass, so it is read in the pass.
-                    let outside = self.outside_the_pass(directory, &name);
+                    // An item that was set aside counts under the name
+                    // that it had.
+                    let outside = self.outside_the_pass(
+                        directory,
+                        crate::conflict::set_aside_original_name(&name)
+                            .flatten()
+                            .unwrap_or(&name),
+                    );
                     if outside
                         && !self
                             .path_filter
@@ -2245,10 +2256,13 @@ impl ReconcileWalker {
                     }
                     if vapor_providers::filesystem::is_internal_file_name(&name) {
                         if let Some(original) = crate::conflict::set_aside_original_name(&name) {
-                            // Vapor sets aside files only. Any other
-                            // entry under such a name never goes back,
-                            // so it holds no name from the comparison.
-                            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                            // Vapor sets aside files and folders. A link
+                            // under such a name never goes back, so it
+                            // holds no name from the comparison.
+                            if entry
+                                .file_type()
+                                .is_ok_and(|kind| kind.is_file() || kind.is_dir())
+                            {
                                 self.set_aside_found.push(SetAsideFile {
                                     aside: entry.path(),
                                     original_name: original.map(str::to_owned),
@@ -2592,9 +2606,10 @@ impl ReconcileWalker {
             }
         }
 
-        // The names whose file a crash left set aside in this folder.
-        // The file goes back after this comparison, so an empty name is
-        // no removal while its file waits: the next comparison judges it.
+        // The names whose file or folder a crash left set aside in this
+        // folder, or that a worker removes right now. It goes back after
+        // this comparison, so an empty name is no removal while its item
+        // waits: the next comparison judges it.
         let set_aside_names: std::collections::BTreeSet<String> = self
             .set_aside_found
             .iter()
@@ -3156,6 +3171,32 @@ impl ReconcileWalker {
 pub(crate) const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const SPELLING_WAIT_LONGEST: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
+
+/// Asks a question about a file against a folder at `path` again when
+/// its answer was not over at the last stop of Vapor. The answer was
+/// about to remove the item that is there again now, and a removal acts
+/// on an answer that the user gives while the item is in view.
+fn reopen_the_answer_about(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    for decision in state_db.resolved_unapplied_decisions()? {
+        if decision.kind == crate::type_mismatch::DECISION_KIND
+            && decision.path.as_deref() == Some(path)
+        {
+            state_db.reopen_decision(decision.id, now)?;
+            crate::logging::info(
+                "Reopened a question: Vapor stopped while it carried out the answer",
+                &[
+                    ("decision_id", decision.id.to_string()),
+                    ("path", path.display().to_string()),
+                ],
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Whether the index rows of the name `path` hold the id of a cloud
 /// object: the row of the name, its folder row, or the first row under
@@ -4299,38 +4340,169 @@ mod tests {
         );
     }
 
-    /// Only a file waits aside. A folder or a link under a set-aside
-    /// name holds no name, so a deletion made by the user goes on.
+    /// A file or a folder waits aside. A link under a set-aside name
+    /// holds no name, so a deletion made by the user goes on.
     #[cfg(unix)]
     #[test]
-    fn an_entry_under_a_set_aside_name_that_is_no_file_holds_no_deletion_back() {
+    fn a_link_under_a_set_aside_name_holds_no_deletion_back() {
         for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
-            for kind in ["folder", "link"] {
-                let mut fixture = Fixture::new();
-                let original = seed_synced_on_both_sides(&mut fixture, "plan.md", b"synced");
-                let aside = crate::conflict::aside_path(&original, "keep-1-1");
-                if kind == "folder" {
-                    std::fs::create_dir(&aside).expect("a folder");
-                } else {
-                    std::os::unix::fs::symlink(&original, &aside).expect("a link");
-                }
-                std::fs::remove_file(&original).expect("the user deletes the file");
+            let mut fixture = Fixture::new();
+            let original = seed_synced_on_both_sides(&mut fixture, "plan.md", b"synced");
+            let aside = crate::conflict::aside_path(&original, "keep-1-1");
+            std::os::unix::fs::symlink(&original, &aside).expect("a link");
+            std::fs::remove_file(&original).expect("the user deletes the file");
 
-                fixture.run_walk(mode);
+            fixture.run_walk(mode);
 
-                assert!(
-                    fixture
-                        .queued_kinds()
-                        .contains(&(original.clone(), PendingIntentKind::Delete)),
-                    "{mode:?}, {kind}: {:?}",
-                    fixture.queued_kinds()
-                );
-                assert!(
-                    std::fs::symlink_metadata(&aside).is_ok(),
-                    "{mode:?}, {kind}: the entry stays"
-                );
-            }
+            let queued = fixture.queued_kinds();
+            assert!(
+                queued.contains(&(original.clone(), PendingIntentKind::Delete)),
+                "{mode:?}: {queued:?}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&aside).is_ok(),
+                "{mode:?}: the link stays"
+            );
         }
+    }
+
+    /// A folder that an answer removes with the trash off waits aside for
+    /// the look at what it holds. After a stop in that moment it comes
+    /// back, and the answer does not go on with it.
+    #[test]
+    fn a_folder_set_aside_before_a_stop_comes_back_and_its_answer_opens_again() {
+        for (name_is_taken, one_name_only) in [(false, false), (true, false), (false, true)] {
+            let case = format!("name taken: {name_is_taken}, one name only: {one_name_only}");
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let original = root.join("notes");
+            std::fs::write(fixture.cloud_root.join("notes"), b"the cloud file").expect("cloud");
+            let aside = crate::conflict::aside_path(&original, "removal-1-1");
+            std::fs::create_dir(&aside).expect("the folder");
+            std::fs::write(aside.join("inner.txt"), b"of the user").expect("a file in it");
+            if name_is_taken {
+                std::fs::write(&original, b"saved since").expect("a file at the name");
+            }
+            let question = fixture
+                .state_db
+                .create_decision(
+                    crate::type_mismatch::DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&original),
+                    "notes is a folder here and a file in the cloud",
+                    &[crate::state_db::DecisionOption {
+                        key: crate::type_mismatch::OPTION_PREFER_CLOUD.to_string(),
+                        label: "Keep the cloud side".to_string(),
+                    }],
+                    &serde_json::json!({ "local": "directory", "cloud": "file" }),
+                    ts(0),
+                )
+                .expect("question");
+            fixture
+                .state_db
+                .resolve_decision(question, crate::type_mismatch::OPTION_PREFER_CLOUD, ts(0))
+                .expect("answer");
+
+            if one_name_only {
+                // The walk of the name after an answer compares no other
+                // name in the folder above.
+                let mut walker = ReconcileWalker::new(&root, &original, None)
+                    .with_volumes(fixture.volumes())
+                    .with_holder_pass();
+                walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+            } else {
+                fixture.run_walk(SyncMode::TwoWay);
+            }
+
+            assert!(!crate::conflict::waits_aside(&original), "{case}");
+            let folder = if name_is_taken {
+                assert_eq!(
+                    std::fs::read(&original).expect("the file"),
+                    b"saved since",
+                    "{case}"
+                );
+                let copy = names_in(&root)
+                    .into_iter()
+                    .find(|name| name.starts_with("notes~conflict-"))
+                    .expect("the folder has the name of a copy");
+                root.join(copy)
+            } else {
+                original.clone()
+            };
+            assert_eq!(
+                std::fs::read(folder.join("inner.txt")).expect("the folder is back"),
+                b"of the user",
+                "{case}"
+            );
+            assert!(
+                fixture
+                    .state_db
+                    .decision(question)
+                    .expect("read")
+                    .expect("the question")
+                    .is_open(),
+                "{case}: the user is asked again"
+            );
+            let queued = fixture.queued_kinds();
+            assert!(
+                queued.contains(&(folder, PendingIntentKind::Upload)),
+                "{case}: {queued:?}"
+            );
+            assert!(
+                !queued.contains(&(original.clone(), PendingIntentKind::Download)),
+                "{case}: nothing took the name while the folder waited: {queued:?}"
+            );
+        }
+    }
+
+    /// The worker that set an item aside gives it its name back itself,
+    /// and until then its empty name is no removal made on this device.
+    #[test]
+    fn a_walk_leaves_an_item_that_a_worker_removes_right_now() {
+        let mut fixture = Fixture::new();
+        let original = seed_synced_on_both_sides(&mut fixture, "plan.md", b"synced");
+        let aside = crate::conflict::aside_path(&original, "removal-1-1");
+        std::fs::rename(&original, &aside).expect("set aside");
+        let in_removal = crate::trash::InRemoval::of(&aside);
+
+        fixture.run_walk(SyncMode::TwoWay);
+
+        assert!(aside.is_file(), "the worker has it");
+        assert_eq!(fixture.queued_kinds(), vec![]);
+
+        drop(in_removal);
+        fixture.run_walk(SyncMode::TwoWay);
+        assert!(original.is_file(), "the worker is gone, and the walk helps");
+    }
+
+    #[test]
+    fn a_file_that_comes_back_as_a_conflict_copy_replaces_none_that_takes_its_name() {
+        let mut fixture = Fixture::new();
+        let original = fixture.local_root.join("plan.md");
+        std::fs::write(&original, b"what the download put here").expect("seed");
+        let aside = crate::conflict::aside_path(&original, "dev-1-1");
+        std::fs::write(&aside, b"an edit").expect("seed");
+        crate::conflict::BEFORE_THE_RENAME_TO_A_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|name: &Path| {
+                std::fs::write(name, b"took the name").expect("a program saves");
+            }));
+        });
+
+        fixture.run_walk(SyncMode::TwoWay);
+
+        let mut bodies: Vec<_> = names_in(&fixture.local_root)
+            .into_iter()
+            .map(|name| std::fs::read(fixture.local_root.join(name)).expect("a file"))
+            .collect();
+        bodies.sort();
+        assert_eq!(
+            bodies,
+            [
+                b"an edit".to_vec(),
+                b"took the name".to_vec(),
+                b"what the download put here".to_vec(),
+            ]
+        );
     }
 
     #[test]

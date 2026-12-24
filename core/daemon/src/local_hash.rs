@@ -204,10 +204,10 @@ impl DisplacedFileCheck {
     }
 }
 
-/// A file a reconcile walk found under a set-aside name.
+/// A file or a folder that a reconcile walk found under a set-aside name.
 pub(crate) struct SetAsideFile {
     pub aside: PathBuf,
-    /// The name the file had, when the set-aside name carries it.
+    /// The name it had, when the set-aside name carries it.
     pub original_name: Option<String>,
 }
 

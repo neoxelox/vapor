@@ -475,6 +475,12 @@ first (the Finder's Trash on macOS, the freedesktop trash on Linux) and
 keeps the managed trash as the fallback. The version that your answer
 to a conflict replaces goes to the managed trash all the same, which
 keeps the name that version had. `enabled: false` deletes for good.
+Nothing brings such a file back, so an answer that removes a file or a
+folder here takes only what did not change after you answered, and Vapor
+asks again when something did. On a Mac only a disk with APFS says that for
+sure. On a card with exFAT or FAT32, on a disk with Mac OS Extended, and on
+a network share it does not. There the file or the folder gets the name
+of a conflict copy instead, and you remove it yourself.
 
 The same settings cover a cloud folder that is a folder on a disk (the
 `filesystem` provider). A file that a deletion removes from it moves

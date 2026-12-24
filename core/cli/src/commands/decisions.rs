@@ -21,7 +21,7 @@ use vapor_daemon::one_way::{self, Yes};
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::root_identity::{AdoptedLocalRoot, LOCAL_ROOT_NOT_ADOPTED};
 use vapor_daemon::state_db::{DecisionOption, DecisionRecord, DurableStateDb, StateDbError};
-use vapor_daemon::trash::{LocalTrash, TrashSettings};
+use vapor_daemon::trash::{Disposition, LocalTrash, Takes, TrashSettings, size_and_time};
 use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants;
 use vapor_shared::constants::decision as codes;
@@ -417,7 +417,7 @@ pub(crate) fn answer_conflict(
         in_the_adopted_root()?;
         Ok(asked)
     };
-    let Some((_, fresh)) = versions_now()? else {
+    let Some((found, fresh)) = versions_now()? else {
         db.withdraw_decision(id, now).map_err(refused)?;
         return Err(Refusal {
             code: codes::REFUSAL_QUESTION_CLOSED,
@@ -450,6 +450,13 @@ pub(crate) fn answer_conflict(
             .map_err(refused)?;
         return Err(changed());
     }
+    // The files that the answer moves. A program can save one after the
+    // last look at the versions, and the user never saw that file.
+    let seen: std::collections::BTreeMap<_, _> = found
+        .versions
+        .iter()
+        .map(|version| (version.clone(), size_and_time(version)))
+        .collect();
     db.answer_question(current, choice, None, now)
         .map_err(refused)?;
     // The claim waits for another process that writes, and a version can
@@ -458,15 +465,22 @@ pub(crate) fn answer_conflict(
     let outcome = match versions_now() {
         Ok(Some((found, asked))) if is_current(&asked) => {
             conflict::keep(&found, choice, |path, recorded| {
-                trash
-                    .discard_recorded_as(
-                        path,
-                        recorded,
-                        constants::trash::REASON_CONFLICT,
-                        now,
-                        root_is_there,
-                    )
-                    .map(|_| ())
+                let judged = seen.get(recorded).copied().flatten().ok_or_else(|| {
+                    std::io::Error::other("it was not there when the answer began")
+                })?;
+                match trash.discard_recorded_as(
+                    path,
+                    recorded,
+                    Takes::TheJudged(judged),
+                    constants::trash::REASON_CONFLICT,
+                    now,
+                    root_is_there,
+                )? {
+                    Disposition::Kept(_) => {
+                        Err(std::io::Error::other("a program saved it a moment ago"))
+                    }
+                    _ => Ok(()),
+                }
             })
             .map_err(|error| {
                 failed(format!(
@@ -954,6 +968,54 @@ mod tests {
             assert_eq!(error.code, codes::REFUSAL_QUESTION_CLOSED);
             assert!(error.message.contains("nothing to decide"), "{error:?}");
             assert_eq!(record(&setup).choice.as_deref(), Some("withdrawn"));
+        }
+
+        /// A program has a version open and writes it after the answer
+        /// looked at the versions for the last time. Nobody saw that
+        /// file, so it stays.
+        #[test]
+        fn a_version_saved_after_the_last_look_goes_back_and_the_question_opens_again() {
+            for (choice, name, copy) in [
+                ("report.md", "the cloud's version", "a later save"),
+                // The two versions have changed places by then, and they
+                // change places again.
+                (THEIRS, "a later save", "the other mac's version"),
+            ] {
+                if cfg!(windows) && choice == THEIRS {
+                    // With no exchange of two files the replaced version
+                    // has a temporary name by then, and not this one.
+                    continue;
+                }
+                let mut setup = setup();
+                let current = record(&setup);
+                let written = setup.original.with_file_name(THEIRS);
+                // Two looks at the root go with each look at the versions,
+                // and the next one comes right before the move.
+                let looks = std::cell::Cell::new(0);
+                let look = || {
+                    looks.set(looks.get() + 1);
+                    if looks.get() == 5 {
+                        fs::write(&written, b"a later save").expect("a program saves");
+                    }
+                    true
+                };
+                answer_conflict(
+                    &mut setup.db,
+                    &current,
+                    choice,
+                    "this-mac",
+                    &setup.trash,
+                    &look,
+                    SystemTime::now(),
+                )
+                .expect_err("a version nobody saw");
+                assert!(looks.get() >= 5, "{choice}: the save came too late");
+                let read = |path: &Path| fs::read_to_string(path).expect("a version");
+                assert_eq!(read(&setup.original), name, "{choice}");
+                assert_eq!(read(&written), copy, "{choice}");
+                assert!(setup.trash.list().is_empty(), "{choice}");
+                assert!(record(&setup).is_open(), "{choice}");
+            }
         }
 
         #[test]

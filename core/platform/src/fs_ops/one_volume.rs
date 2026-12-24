@@ -17,7 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
-use super::{CopyRecord, Tally, on_another_volume};
+use super::{CopyRecord, Tally, TreeLook, on_another_volume};
 
 /// [`super::remove_on_one_volume`].
 pub(super) fn remove(path: &Path) -> io::Result<()> {
@@ -47,6 +47,63 @@ pub(super) fn copy_on_device(
         place: Vec::new(),
     };
     copy.entry(&parent, &name, destination, source)
+}
+
+/// [`super::look_at_the_tree`].
+pub(super) fn look_on_device(
+    path: &Path,
+    device: libc::dev_t,
+    look: &mut TreeLook,
+) -> io::Result<()> {
+    let (parent, name) = parent_and_name(path)?;
+    look_at_entry(&parent, &name, device, path, look, &mut Vec::new())
+}
+
+/// Notes `name` in `folder`, and for a folder everything in it, as long as
+/// each entry is on `device`.
+fn look_at_entry(
+    folder: &OwnedFd,
+    name: &CStr,
+    device: libc::dev_t,
+    shown: &Path,
+    look: &mut TreeLook,
+    place: &mut Vec<u8>,
+) -> io::Result<()> {
+    let found = stat_at(folder, name)?;
+    if found.st_dev != device {
+        return Err(on_another_volume(shown));
+    }
+    if !look.record.has_room() {
+        return Ok(());
+    }
+    let changed = |found: &libc::stat| {
+        (!place.is_empty())
+            .then(|| super::time_of(found.st_ctime, found.st_ctime_nsec))
+            .flatten()
+    };
+    if found.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        let changed = changed(&found);
+        look.note(&Seen::entry(place, &found), changed);
+        return Ok(());
+    }
+    let inner = open_dir_at(folder, name)?;
+    let opened = stat_of(&inner)?;
+    if opened.st_dev != device {
+        return Err(on_another_volume(shown));
+    }
+    let changed = changed(&opened);
+    look.note(&Seen::folder(place, &opened), changed);
+    for child in names_in(&inner)? {
+        let shown_child = shown.join(OsStr::from_bytes(child.to_bytes()));
+        let mark = enter(place, &child);
+        let seen = look_at_entry(&inner, &child, device, &shown_child, look, place);
+        place.truncate(mark);
+        match seen {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    Ok(())
 }
 
 /// [`super::remove_as_copied`].
@@ -285,6 +342,12 @@ impl TreeRemoval<'_> {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 result => result?,
             }
+        }
+        // macOS removes a folder that holds only files whose names start
+        // with `._`, and those files with it, also ones of the user.
+        if !names_in(&inner)?.is_empty() {
+            self.tally.left = true;
+            return Ok(());
         }
         match unlink_at(folder, name, libc::AT_REMOVEDIR) {
             Ok(()) => self.tally.took = true,
@@ -766,6 +829,10 @@ pub(super) fn names_in(folder: &OwnedFd) -> io::Result<Vec<CString>> {
         unsafe { libc::close(raw) };
         return Err(error);
     }
+    // The copy shares its place in the listing with `folder`, which an
+    // earlier listing left at the end.
+    // SAFETY: `stream` is an open directory stream.
+    unsafe { libc::rewinddir(stream) };
     let mut names = Vec::new();
     let result = loop {
         // SAFETY: `errno` of this thread; `readdir` sets it only on an

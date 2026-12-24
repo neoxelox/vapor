@@ -49,6 +49,7 @@ use crate::retry::RetryFailureKind;
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableIntentRecord, DurableStateDb, StateDbError};
 use crate::timeline::{FileAction, FileDirection, SyncedFile};
+use crate::trash::{Disposition, SizeAndTime, Takes, size_and_time};
 use crate::workgate::WorkgateSnapshot;
 use crate::{DaemonApp, workgate::WorkClass};
 
@@ -492,6 +493,8 @@ pub struct StagedExecutor {
     /// path that the index rows are under and the path that they go
     /// to: one intent carries each, the others wait.
     respells_running: BTreeMap<PathBuf, PathBuf>,
+    /// A download in this tick brought an ignore file.
+    an_ignore_file_landed: bool,
     /// What the look for a folder that this device renamed found so
     /// far, so that the files of one folder do not ask one by one.
     folder_pairs: crate::remote_move::FolderPairs,
@@ -873,6 +876,14 @@ enum HeldDownload {
         outcome: vapor_providers::TransferOutcome,
         check: Box<crate::local_hash::DisplacedFileCheck>,
     },
+    /// A finished transfer whose payload is staged. The ignore files are
+    /// read again right now, and the rules of a moment ago can miss one
+    /// that hides the file: it lands, or ends, by the rules after that
+    /// read, which is over soon.
+    ForTheRules {
+        outcome: vapor_providers::TransferOutcome,
+        displaced: Option<LocalFileHash>,
+    },
 }
 
 /// Planner continuation state carried across a remote probe: which
@@ -1012,6 +1023,9 @@ enum PlanOutcome {
     DiscardOnWorker {
         cloud_folder_waits: bool,
         what: DiscardOf,
+        /// The file that the plan compared with the sync index. `None`
+        /// for a folder, and for a removal that compares nothing.
+        judged: Option<SizeAndTime>,
     },
     /// A cloud deletion is about to remove a local file, and the cloud
     /// root is not known to be the folder the profile adopted. The
@@ -1069,6 +1083,7 @@ impl StagedExecutor {
             held_conflict_renames: None,
             owed_transfer_waits_for_cloud_room: false,
             questions_not_applied: None,
+            an_ignore_file_landed: false,
             folders_made_for_nothing: BTreeSet::new(),
         }
     }
@@ -1356,6 +1371,14 @@ impl StagedExecutor {
         self.advance_owed_transfer(app, env);
 
         self.harvest_jobs(app, state_db, env, now, report)?;
+        // One time for all that landed in this tick: a landing waits while
+        // the ignore files are read, so a request after each ignore file
+        // would let them land one by one.
+        if std::mem::take(&mut self.an_ignore_file_landed)
+            && let Some(filter) = env.path_filter
+        {
+            filter.request_reload();
+        }
         Ok(())
     }
 
@@ -1653,7 +1676,8 @@ impl StagedExecutor {
             stage_started_inst,
         } = execution;
         // This work was planned under the rules of before and changed
-        // nothing so far. A transfer that runs goes to its end.
+        // nothing so far. A transfer that runs goes to its end, and a
+        // download asks the rules again before it lands.
         if let ActiveStage::WaitingForProbePlace { .. }
         | ActiveStage::WaitingForHash { .. }
         | ActiveStage::HashHeld { .. }
@@ -2211,6 +2235,25 @@ impl StagedExecutor {
             ActiveStage::DownloadHeld {
                 permit,
                 plan,
+                held: HeldDownload::ForTheRules { outcome, displaced },
+            } => self.apply_job_outcome(
+                app,
+                state_db,
+                env,
+                ActiveExecution {
+                    intent,
+                    stage: ActiveStage::DownloadRunning { permit, plan },
+                    stage_started_inst,
+                },
+                ProviderJobOutcome::TransferCompleted { outcome, displaced },
+                now,
+                now_inst,
+                report,
+            ),
+
+            ActiveStage::DownloadHeld {
+                permit,
+                plan,
                 held: HeldDownload::Transfer { session, resume_at },
             } => {
                 if !app.workgate_snapshot().caps.allow_downloads
@@ -2346,6 +2389,7 @@ impl StagedExecutor {
             PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits,
                 what,
+                judged,
             } => {
                 if self.discard_copy_must_wait(app, state_db, &intent, now, report)? {
                     return Ok(None);
@@ -2359,6 +2403,7 @@ impl StagedExecutor {
                         mirror_delete: false,
                         cloud_folder_waits,
                         what,
+                        judged,
                     },
                     now_inst,
                 )
@@ -3272,6 +3317,22 @@ impl StagedExecutor {
                     self.complete(state_db, &intent, report)?;
                     Ok(None)
                 }
+                // A program saved the file two times while the worker
+                // moved it. The first one is a conflict copy, and it goes
+                // up. The other one is at the path and is planned again.
+                ProviderJobOutcome::LocalWork(Err(LocalWorkError::KeptAsACopy {
+                    copy,
+                    message,
+                })) => {
+                    state_db.enqueue_intents_coalesced(
+                        &[(copy, PendingIntentKind::Upload, now)],
+                        crate::safeguards::IntentSource::Fresh,
+                    )?;
+                    report.conflict_paths.push(intent.path.clone());
+                    wait_for_the_file_to_stay(state_db, &intent, &message, now)?;
+                    report.retried += 1;
+                    Ok(None)
+                }
                 ProviderJobOutcome::LocalWork(Err(LocalWorkError::MovedInPart)) => {
                     state_db.requeue_leased(intent.id, now, None)?;
                     report.retried += 1;
@@ -3670,6 +3731,19 @@ impl StagedExecutor {
 
             ActiveStage::DownloadRunning { permit, plan } => match outcome {
                 ProviderJobOutcome::TransferCompleted { outcome, displaced } => {
+                    #[cfg(test)]
+                    hooks::run(&hooks::AT_THE_END_OF_A_TRANSFER);
+                    if !may_start(env, &intent) && waits_for_a_read_alone(env, &intent) {
+                        return Ok(Some(ActiveExecution {
+                            intent,
+                            stage: ActiveStage::DownloadHeld {
+                                permit,
+                                plan,
+                                held: HeldDownload::ForTheRules { outcome, displaced },
+                            },
+                            stage_started_inst,
+                        }));
+                    }
                     app.release_work(permit);
                     let began = now
                         .checked_sub(now_inst.saturating_duration_since(stage_started_inst))
@@ -3698,6 +3772,25 @@ impl StagedExecutor {
                         return self.apply_plan_outcome(
                             app, state_db, env, intent, settled, now, now_inst, report,
                         );
+                    }
+                    // The plan asked the ignore rules before the transfer
+                    // began. A rule that hides the file since then, or a
+                    // spelling of its folder that one hides, keeps the
+                    // landing away from it. With rules that nobody
+                    // knows, the download waits for them.
+                    if unknown_rules_that_hold(env, &intent).is_some() {
+                        discard_staged_payload(env.local_root, &plan);
+                        put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
+                        return Ok(None);
+                    }
+                    if is_hidden_here(env, &plan.local_path) {
+                        discard_staged_payload(env.local_root, &plan);
+                        crate::logging::info(
+                            "An ignore rule hides a file since its download began; nothing changed here",
+                            &[("path", plan.local_path.display().to_string())],
+                        );
+                        self.complete(state_db, &intent, report)?;
+                        return Ok(None);
                     }
                     // Last line of defence for name collisions: between
                     // planning and apply another download may have
@@ -3742,14 +3835,12 @@ impl StagedExecutor {
                     // the download worker read counts only while that
                     // file has the size and the time the worker saw.
                     let mut reverts_this_device = false;
-                    if let Some(filter) = env.path_filter
-                        && filter.is_ignore_file(&plan.local_path)
-                    {
-                        // The landing leaves the name empty for a moment.
-                        // A read of the ignore files that runs can find
-                        // no file there, so they are read once more.
-                        filter.request_reload();
-                    }
+                    // The landing leaves the name empty for a moment. A
+                    // read of the ignore files that runs can find no file
+                    // there, so they are read once more.
+                    self.an_ignore_file_landed |= env
+                        .path_filter
+                        .is_some_and(|filter| filter.is_ignore_file(&plan.local_path));
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
                             env,
@@ -3774,8 +3865,14 @@ impl StagedExecutor {
                             &outcome.content_hash,
                             displaced.as_ref(),
                         );
-                        apply_downloaded_payload(env, &plan)
-                            .map(|()| DownloadApply::Applied(replaced))
+                        apply_downloaded_payload(env, &plan, rename_over)
+                            .map(|modified_at| {
+                                DownloadApply::Landed(Landed {
+                                    displaced: replaced,
+                                    kept_both: false,
+                                    modified_at,
+                                })
+                            })
                             .map_err(|error| {
                                 format!("local apply of downloaded payload failed: {error}")
                             })
@@ -3806,20 +3903,35 @@ impl StagedExecutor {
                             }
                             Ok(None)
                         }
-                        Ok(applied) => {
-                            if applied == DownloadApply::KeptBoth {
+                        Ok(DownloadApply::NameTaken { kept_both }) => {
+                            discard_staged_payload(env.local_root, &plan);
+                            if kept_both {
+                                report.conflict_paths.push(plan.local_path.clone());
+                            }
+                            wait_for_the_file_to_stay(
+                                state_db,
+                                &intent,
+                                &format!(
+                                    "a program saves {} each time its cloud version takes the name",
+                                    plan.local_path.display()
+                                ),
+                                now,
+                            )?;
+                            report.retried += 1;
+                            Ok(None)
+                        }
+                        Ok(DownloadApply::Landed(landed)) => {
+                            if landed.kept_both {
                                 report.conflict_paths.push(plan.local_path.clone());
                             }
                             if reverts_this_device {
                                 report.mirror_reverts += 1;
                             }
-                            let action = match applied {
-                                DownloadApply::Applied(Displaced::Nothing) => {
-                                    Some(FileAction::Added)
-                                }
+                            let action = match landed.displaced {
+                                Displaced::Nothing => Some(FileAction::Added),
                                 // Both sides held the same bytes.
-                                DownloadApply::Applied(Displaced::SameBytes) => None,
-                                _ => Some(FileAction::Changed),
+                                Displaced::SameBytes => None,
+                                Displaced::OtherBytes => Some(FileAction::Changed),
                             };
                             if let Some(action) = action {
                                 env.synced_files.push(
@@ -3851,9 +3963,7 @@ impl StagedExecutor {
                                 Some(plan.op_id.clone()),
                                 Some(outcome.content_hash.clone()),
                                 Some(outcome.bytes_total),
-                                fs::symlink_metadata(&plan.local_path)
-                                    .and_then(|metadata| metadata.modified())
-                                    .ok(),
+                                landed.modified_at,
                                 now,
                             );
                             record_download_index(
@@ -3861,6 +3971,7 @@ impl StagedExecutor {
                                 &plan,
                                 &outcome.content_hash,
                                 outcome.bytes_total,
+                                landed.modified_at,
                                 outcome.remote_modified_at,
                                 now,
                             );
@@ -3885,6 +3996,7 @@ impl StagedExecutor {
                         }
                         Err(message) => {
                             discard_staged_payload(env.local_root, &plan);
+                            walk_for_what_waits_aside(state_db, &plan.local_path, now);
                             self.resolve_failure(
                                 app,
                                 state_db,
@@ -4070,6 +4182,7 @@ impl StagedExecutor {
             env,
             state_db,
             &intent.path,
+            None,
             &LocalHashes::default(),
             LinkInTheRemoval::Stays,
             now,
@@ -4078,6 +4191,7 @@ impl StagedExecutor {
             PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits,
                 what,
+                judged,
             } => {
                 if self.discard_copy_must_wait(app, state_db, intent, now, report)? {
                     return Ok(None);
@@ -4092,6 +4206,7 @@ impl StagedExecutor {
                         mirror_delete: true,
                         cloud_folder_waits,
                         what,
+                        judged,
                     },
                     now_inst,
                 );
@@ -4882,10 +4997,11 @@ impl StagedExecutor {
         let trash = env.trash.cloned();
         let local_root = env.local_root.map(Path::to_path_buf);
         let path = intent.path.clone();
-        // The planner judged the file as it is now. The worker may get
-        // to it later, and a save in between is a file nobody judged:
-        // the worker looks again and leaves such a file alone.
-        let judged = file_size_and_time(&path);
+        // The worker may get to the file later, and a save in between is
+        // a file nobody judged: the worker looks again and leaves such a
+        // file alone. A plan that compared the file says which one it
+        // was; any other plan takes the file as it is now.
+        let judged = kind.judged.or_else(|| size_and_time(&path));
         let reason = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
             constants::trash::REASON_CLOUD_DELETE
         } else {
@@ -4899,10 +5015,25 @@ impl StagedExecutor {
         let hides = env.path_filter.cloned();
         let rules_are_unknown = {
             let (filter, path, kind) = (env.path_filter.cloned(), path.clone(), intent.kind);
+            let root = local_root.clone();
             move || {
-                filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter.may_start(&path, kind))
+                filter.as_ref().is_some_and(|filter| {
+                    !filter.may_start(&path, kind)
+                        || root.as_deref().is_some_and(|root| {
+                            let spelling = std::cell::OnceCell::new();
+                            hidden_under_the_spelling_of_the_disk(
+                                filter,
+                                root,
+                                &path,
+                                &[false, true],
+                                || {
+                                    spelling.get_or_init(|| {
+                                        crate::name_collision::local_spelling(&path)
+                                    })
+                                },
+                            )
+                        })
+                })
             }
         };
         self.jobs.dispatch(
@@ -5890,7 +6021,7 @@ impl StagedExecutor {
                 | ActiveStage::DownloadHeld {
                     permit,
                     plan,
-                    held: HeldDownload::Landing { .. },
+                    held: HeldDownload::Landing { .. } | HeldDownload::ForTheRules { .. },
                 } => {
                     discard_staged_payload(local_root, &plan);
                     app.release_work(permit);
@@ -6958,6 +7089,23 @@ fn stored_under_a_hidden_spelling<'s>(
         return false;
     };
     hidden_under_the_spelling_of_the_disk(filter, root, path, kinds, spelling_of_path)
+}
+
+/// Whether an ignore rule hides the file at `path` now, as the path is
+/// written or as this device spells it.
+fn is_hidden_here(env: &ExecutionEnv<'_>, path: &Path) -> bool {
+    env.path_filter
+        .is_some_and(|filter| filter.should_ignore_kind(path, false))
+        || is_spelled_hidden_here(env, path, &[false])
+}
+
+/// [`stored_under_a_hidden_spelling`] for a caller that did not read how
+/// the disk spells `path`.
+fn is_spelled_hidden_here(env: &ExecutionEnv<'_>, path: &Path, kinds: &[bool]) -> bool {
+    let spelling = std::cell::OnceCell::new();
+    stored_under_a_hidden_spelling(env, path, kinds, || {
+        spelling.get_or_init(|| crate::name_collision::local_spelling(path))
+    })
 }
 
 /// Whether the rules hide `path` once the names that the disk spells in
@@ -10041,12 +10189,17 @@ fn apply_local_move(
     // source that changed in that time is not the cloud object any
     // more, and a file that appeared at the target must not be
     // replaced: the download takes over, and it keeps both.
-    let source_untouched = fs::symlink_metadata(&source.path).is_ok_and(|metadata| {
-        metadata.is_file() && source.matches_local(metadata.len(), metadata.modified().ok())
-    });
-    if !source_untouched
-        || vapor_platform::fs_ops::atomic_noclobber_rename(&source.path, &plan.local_path).is_err()
-    {
+    let untouched = size_and_time(&source.path)
+        .filter(|(size_bytes, modified_at)| source.matches_local(*size_bytes, *modified_at));
+    #[cfg(test)]
+    hooks::run(&hooks::BEFORE_A_LOCAL_MOVE);
+    // The time of the file that was compared. A program can save the file
+    // before the rename or right after it: the file then differs from
+    // what is recorded below, and goes up as an edit.
+    let Some((_, local_modified_at)) = untouched else {
+        return PlanOutcome::Download(plan);
+    };
+    if vapor_platform::fs_ops::atomic_noclobber_rename(&source.path, &plan.local_path).is_err() {
         return PlanOutcome::Download(plan);
     }
     let _ = env.tags.remove(&source.path);
@@ -10059,9 +10212,6 @@ fn apply_local_move(
     // The watcher reports the rename as a delete and a create; both
     // are this daemon's own writes.
     env.local_echoes.record_delete(path_key(&source.path), now);
-    let local_modified_at = fs::symlink_metadata(&plan.local_path)
-        .and_then(|metadata| metadata.modified())
-        .ok();
     env.local_echoes.record_write(
         path_key(&plan.local_path),
         plan.remote_op_id.clone(),
@@ -10194,6 +10344,11 @@ fn continue_apply_remote_delete(
         };
     }
     let cloud_holds_a_folder = the_probe_found_a_cloud_folder(probe);
+    #[cfg(test)]
+    hooks::run(&hooks::AT_THE_LOOK_OF_A_REMOVAL);
+    // Read before the comparison: a file that a program saves from here
+    // on is another one than the file that is compared.
+    let judged = size_and_time(&intent.path);
     match deletion_loses_to_local_state(state_db, intent, &probe.local_hashes) {
         Ok(Some(reason)) => {
             // The file that stays can have the name of a synced folder
@@ -10220,13 +10375,15 @@ fn continue_apply_remote_delete(
         env,
         state_db,
         &intent.path,
+        judged,
         &probe.local_hashes,
         LinkInTheRemoval::Stays,
         now,
     ) {
-        PlanOutcome::DiscardOnWorker { what, .. } => PlanOutcome::DiscardOnWorker {
+        PlanOutcome::DiscardOnWorker { what, judged, .. } => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: cloud_holds_a_folder,
             what,
+            judged,
         },
         other => other,
     };
@@ -10261,6 +10418,17 @@ fn the_probe_found_a_cloud_folder(probe: &ProbeResult) -> bool {
         probe.stat.as_ref(),
         Some(Ok(Some(entry))) if entry.kind == vapor_providers::RemoteEntryKind::Directory
     )
+}
+
+/// Queues the walk of the folder that holds `path` when an item that had
+/// this name could not get it back. No event reports the name that it has
+/// now, and only a walk gives it another one.
+fn walk_for_what_waits_aside(state_db: &mut DurableStateDb, path: &Path, now: SystemTime) {
+    if crate::conflict::waits_aside(path)
+        && let Some(folder) = path.parent()
+    {
+        walk_the_folder(state_db, folder, now);
+    }
 }
 
 /// Queues the walk of a folder whose name was in question: it took the
@@ -10549,6 +10717,7 @@ fn continue_mirror_remote_delete(
         env,
         state_db,
         &intent.path,
+        None,
         &LocalHashes::default(),
         if cloud_holds_the_name {
             LinkInTheRemoval::GivesWay
@@ -10557,9 +10726,10 @@ fn continue_mirror_remote_delete(
         },
         now,
     ) {
-        PlanOutcome::DiscardOnWorker { what, .. } => PlanOutcome::DiscardOnWorker {
+        PlanOutcome::DiscardOnWorker { what, judged, .. } => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: cloud_holds_a_folder,
             what,
+            judged,
         },
         other => other,
     };
@@ -11378,14 +11548,10 @@ fn record_download_index(
     plan: &TransferPlan,
     content_hash: &str,
     size_bytes: u64,
+    local_modified_at: Option<SystemTime>,
     remote_modified_at: Option<SystemTime>,
     now: SystemTime,
 ) {
-    // We just wrote this file; its current mtime describes exactly the
-    // content we applied, so the mtime fast-path is safe to record.
-    let local_modified_at = fs::symlink_metadata(&plan.local_path)
-        .and_then(|metadata| metadata.modified())
-        .ok();
     // Record the REMOTE object's op-id (whoever wrote it), not this
     // device's download id, so a later upload of this path correlates by
     // op-id. An untagged remote records an empty id (never matches), which
@@ -11878,15 +12044,6 @@ pub(crate) fn rows_may_have_moved(
     })
 }
 
-/// The size and the modification time of the file at `path`; `None`
-/// for a folder and for a path with nothing at it.
-fn file_size_and_time(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    metadata
-        .is_file()
-        .then(|| (metadata.len(), metadata.modified().ok()))
-}
-
 fn local_size(path: &Path) -> u64 {
     fs::symlink_metadata(path)
         .map(|metadata| metadata.len())
@@ -11997,12 +12154,14 @@ fn local_root_is_in_doubt(env: &ExecutionEnv<'_>, state_db: &DurableStateDb) -> 
 
 /// What a discard on a worker is: whether it counts as a removal of a
 /// strict mirror, whether the cloud holds a folder under the name
-/// (see [`PlanOutcome::DiscardOnWorker`]), and what it takes.
+/// (see [`PlanOutcome::DiscardOnWorker`]), what it takes, and the file
+/// that the plan judged.
 #[derive(Clone, Copy)]
 struct DiscardKind {
     mirror_delete: bool,
     cloud_folder_waits: bool,
     what: DiscardOf,
+    judged: Option<SizeAndTime>,
 }
 
 /// The files and the folders that a worker removed on this device, one
@@ -12065,7 +12224,7 @@ impl RemovedByWorker {
 fn discard_on_worker(
     trash: Option<&crate::trash::LocalTrash>,
     path: &Path,
-    judged: Option<(u64, Option<SystemTime>)>,
+    judged: Option<SizeAndTime>,
     reason: &str,
     at: SystemTime,
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
@@ -12079,17 +12238,15 @@ fn discard_on_worker(
         return Err(why_a_worker_stopped(rules_are_unknown));
     }
     a_link_took_a_folder_above(local_root, path)?;
+    if judged.is_some() && size_and_time(path) != judged {
+        return Err(another_file_stays(path, path.to_path_buf()));
+    }
+    let takes = judged.map_or(Takes::WhatIsThere, Takes::TheJudged);
     let (done, failed) = match trash {
-        Some(_) if judged.is_some() && file_size_and_time(path) != judged => {
-            return Err(LocalWorkError::ChangedWhileCopied(format!(
-                "{} changed while its removal waited for a worker",
-                path.display()
-            )));
-        }
-        Some(trash) => (
-            trash.discard(path, reason, at, &may_go_on).map(|_| ()),
-            "cannot move to the trash",
-        ),
+        Some(trash) => match trash.discard_only(path, takes, reason, at, &may_go_on) {
+            Ok(Disposition::Kept(at)) => return Err(another_file_stays(path, at)),
+            done => (done.map(|_| ()), "cannot move to the trash"),
+        },
         // No trash: the removal itself, which never enters a disk
         // mounted in the folder.
         None => (fs_ops::remove_on_one_volume(path), "cannot remove"),
@@ -12098,6 +12255,20 @@ fn discard_on_worker(
         LocalWorkError::NotTheAdoptedRoot => why_a_worker_stopped(rules_are_unknown),
         error => error,
     })
+}
+
+/// The answer of a worker for a file at `path` that a program saved after
+/// the look that decided for the removal, and that is `at` this path now.
+fn another_file_stays(path: &Path, at: PathBuf) -> LocalWorkError {
+    let message = format!(
+        "{} changed while its removal waited for a worker",
+        path.display()
+    );
+    if at == path {
+        LocalWorkError::ChangedWhileCopied(message)
+    } else {
+        LocalWorkError::KeptAsACopy { copy: at, message }
+    }
 }
 
 /// Why a worker stopped before a step that moves or removes: the trash
@@ -12345,13 +12516,17 @@ impl OsFileWalk<'_> {
                     goes
                 }
             };
+            let Some(seen) = size_and_time(&file) else {
+                continue;
+            };
+            let takes = Takes::TheJudged(seen);
             let (done, failed) = match self.trash {
-                Some(trash) => (
-                    trash
-                        .discard(&file, self.reason, self.at, &may_go)
-                        .map(|_| ()),
-                    "cannot move to the trash",
-                ),
+                Some(trash) => {
+                    match trash.discard_only(&file, takes, self.reason, self.at, &may_go) {
+                        Ok(Disposition::Kept(at)) => return Err(another_file_stays(&file, at)),
+                        done => (done.map(|_| ()), "cannot move to the trash"),
+                    }
+                }
                 None => {
                     if (self.may_go_on)() {
                         a_link_took_a_folder_above(self.local_root, &file)?;
@@ -12505,10 +12680,15 @@ enum LinkInTheRemoval {
 /// two-way path walks it and removes only synced-and-unchanged files,
 /// preserving (and re-uploading) the rest. One-way pull is a strict
 /// mirror and removes the tree unconditionally.
+///
+/// `judged` is the file at `path` that the caller compared with the sync
+/// index. The removal takes that file only: one that a program saved
+/// since then stays and goes up. A mirror compares nothing and has none.
 fn apply_remote_delete_locally(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
     path: &Path,
+    judged: Option<SizeAndTime>,
     local_hashes: &LocalHashes,
     link: LinkInTheRemoval,
     now: SystemTime,
@@ -12520,15 +12700,21 @@ fn apply_remote_delete_locally(
     if local_root_is_in_doubt(env, state_db) {
         return PlanOutcome::LocalRootSuspect;
     }
+    #[cfg(test)]
+    hooks::run(&hooks::AT_THE_LOOK_OF_A_REMOVAL);
     // The same for the ignore rules: with rules that nobody knows, the
     // path can hold what the user hid.
+    // Its folder can have got a spelling that a rule hides, too. Both go
+    // back to the planner, which waits for the rules or ends the removal.
+    let here = entry_here(env.local_root, path);
     if env
         .path_filter
         .is_some_and(|filter| !filter.may_start(path, PendingIntentKind::ApplyRemoteDelete))
+        || (here.is_ok() && is_spelled_hidden_here(env, path, &[false, true]))
     {
         return PlanOutcome::RulesNotKnown;
     }
-    match entry_here(env.local_root, path) {
+    match here {
         Err(error) if nothing_is_there(&error) => PlanOutcome::Noop("local file already gone"),
         Err(error) => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
@@ -12565,10 +12751,30 @@ fn apply_remote_delete_locally(
                 return PlanOutcome::DiscardOnWorker {
                     cloud_folder_waits: false,
                     what: DiscardOf::Folder,
+                    judged: None,
                 };
             }
-            match discard_local(env, path, now) {
-                Ok(()) => {
+            // With no file at the path when the caller compared it, the one
+            // that is there now came after that look.
+            let came_later = judged.is_none() && env.sync_mode == vapor_shared::SyncMode::TwoWay;
+            let discarded = if came_later {
+                Ok(Discarded::AnotherOneStays(path.to_path_buf()))
+            } else {
+                discard_local(env, path, judged, now)
+            };
+            match discarded {
+                Ok(Discarded::AnotherOneStays(at)) => {
+                    match upload_what_stays(state_db, path, &at, now) {
+                        Ok(()) => PlanOutcome::Noop(
+                            "a program saved the file while Vapor removed it; it stays and goes up",
+                        ),
+                        Err(message) => PlanOutcome::Fail {
+                            failure: RetryFailureKind::Transient,
+                            message,
+                        },
+                    }
+                }
+                Ok(Discarded::Gone) => {
                     let _ = env.tags.remove(path);
                     env.local_echoes.record_delete(path_key(path), now);
                     note_removed_here(env, path, false);
@@ -12583,12 +12789,18 @@ fn apply_remote_delete_locally(
                     PlanOutcome::DiscardOnWorker {
                         cloud_folder_waits: false,
                         what: DiscardOf::File,
+                        judged,
                     }
                 }
-                Err(error) => PlanOutcome::Fail {
-                    failure: RetryFailureKind::Transient,
-                    message: format!("cannot delete local file for remote-delete apply: {error}"),
-                },
+                Err(error) => {
+                    walk_for_what_waits_aside(state_db, path, now);
+                    PlanOutcome::Fail {
+                        failure: RetryFailureKind::Transient,
+                        message: format!(
+                            "cannot delete local file for remote-delete apply: {error}"
+                        ),
+                    }
+                }
             }
         }
     }
@@ -12606,16 +12818,57 @@ fn note_removed_here(env: &mut ExecutionEnv<'_>, path: &Path, is_folder: bool) {
         .push(SyncedFile::removed(path, FileDirection::Down, cause).as_folder(is_folder));
 }
 
+/// What [`discard_local`] did with the file at a path.
+enum Discarded {
+    /// The file is gone, or in the trash.
+    Gone,
+    /// It is not the file that was judged, and it is at this path: its
+    /// own, or the one of a conflict copy.
+    AnotherOneStays(PathBuf),
+}
+
+/// Queues the upload of a file that a program saved while Vapor removed
+/// its older version, and that is `at` this path now. As a conflict copy
+/// it leaves its name to a file that was saved after it, which goes up
+/// too.
+fn upload_what_stays(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    at: &Path,
+    now: SystemTime,
+) -> Result<(), String> {
+    let mut stays = vec![(path.to_path_buf(), PendingIntentKind::Upload, now)];
+    if at != path {
+        stays.push((at.to_path_buf(), PendingIntentKind::Upload, now));
+    }
+    state_db
+        .enqueue_intents_coalesced(&stays, crate::safeguards::IntentSource::Fresh)
+        .map(|_| ())
+        .map_err(|error| format!("cannot queue the upload of {}: {error}", at.display()))
+}
+
 /// Removes a local file or directory the way the configuration asks:
 /// into the trash when there is one, else by unlinking. A `pull-only`
 /// mirror removal and a cloud deletion applied in `two-way` are the
-/// two reasons, and the trash entry records which.
-fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::io::Result<()> {
+/// two reasons, and the trash entry records which. With `judged`, only
+/// that file goes.
+fn discard_local(
+    env: &ExecutionEnv<'_>,
+    path: &Path,
+    judged: Option<SizeAndTime>,
+    now: SystemTime,
+) -> std::io::Result<Discarded> {
     let Some(trash) = env.trash else {
         // A file, unlinked through its folder. A folder never comes
         // here: its removal walks it, on a worker.
-        return fs_ops::remove_on_one_volume(path);
+        if judged.is_some()
+            && size_and_time(path).is_some_and(|now_there| Some(now_there) != judged)
+        {
+            return Ok(Discarded::AnotherOneStays(path.to_path_buf()));
+        }
+        return fs_ops::remove_on_one_volume(path).map(|()| Discarded::Gone);
     };
+    let takes = judged.map_or(Takes::WhatIsThere, Takes::TheJudged);
     let reason = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
         constants::trash::REASON_CLOUD_DELETE
     } else {
@@ -12623,8 +12876,9 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
     };
     // Never a copy here: this is the tick thread, and a copy reads
     // the file. `CrossesDevices` tells the caller to use a worker.
-    match trash.discard_without_copy(path, reason, now)? {
-        crate::trash::Disposition::Managed(id) => crate::logging::info(
+    match trash.discard_without_copy(path, takes, reason, now)? {
+        Disposition::Kept(at) => return Ok(Discarded::AnotherOneStays(at)),
+        Disposition::Managed(id) => crate::logging::info(
             "Moved a file Vapor removed on this device to the trash",
             &[
                 ("path", path.display().to_string()),
@@ -12632,7 +12886,7 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
                 ("reason", reason.to_string()),
             ],
         ),
-        crate::trash::Disposition::System(landed) => crate::logging::info(
+        Disposition::System(landed) => crate::logging::info(
             "Moved a file Vapor removed on this device to the user's trash",
             &[
                 ("path", path.display().to_string()),
@@ -12640,9 +12894,9 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
                 ("reason", reason.to_string()),
             ],
         ),
-        crate::trash::Disposition::Removed => {}
+        Disposition::Removed => {}
     }
-    Ok(())
+    Ok(Discarded::Gone)
 }
 
 /// Two-way guarded recursive delete of a remotely-removed directory.
@@ -12679,6 +12933,7 @@ fn guarded_remove_dir(
         Ok(Left::OsFilesForAWorker) => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: false,
             what: DiscardOf::OsFilesOfAFolder,
+            judged: None,
         },
         Err(message) => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
@@ -12775,8 +13030,13 @@ fn remove_dir_preserving_unsynced(
                     .mark_sync_index_hidden(&child, now)
                     .map_err(|error| format!("cannot mark the row of a hidden file: {error}"))?;
             } else if child_delete_is_safe(state_db, &child, &metadata, local_hashes)? {
-                match discard_local(env, &child, now) {
-                    Ok(()) => {
+                let judged = (metadata.len(), metadata.modified().ok());
+                match discard_local(env, &child, Some(judged), now) {
+                    Ok(Discarded::AnotherOneStays(at)) => {
+                        kept = true;
+                        upload_what_stays(state_db, &child, &at, now)?;
+                    }
+                    Ok(Discarded::Gone) => {
                         let _ = env.tags.remove(&child);
                         env.local_echoes.record_delete(path_key(&child), now);
                         forget_deleted_path(state_db, &child);
@@ -12826,8 +13086,8 @@ fn remove_dir_preserving_unsynced(
     // go with it: something can stay there, and then they stay too.
     if !kept && !need_a_worker {
         for os_file in os_files {
-            match discard_local(env, &os_file, now) {
-                Ok(()) => env.local_echoes.record_delete(path_key(&os_file), now),
+            match discard_local(env, &os_file, None, now) {
+                Ok(_) => env.local_echoes.record_delete(path_key(&os_file), now),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 // The trash is on another volume and takes a copy. The
                 // other files of an OS here go the same way, so none is
@@ -12921,14 +13181,28 @@ fn not_behind_a_link(local_root: Option<&Path>, path: &Path) -> bool {
 /// What the apply of a downloaded payload did.
 #[derive(Debug, PartialEq)]
 enum DownloadApply {
-    /// The payload is at the path now, in the place of this.
-    Applied(Displaced),
-    /// The payload is at the path, and the local file it displaced is
-    /// next to it as a conflict copy.
-    KeptBoth,
+    /// The payload is at the path now.
+    Landed(Landed),
     /// Nothing was applied: the payload is the content last synced, as
     /// this index row has it, and a local file is at the path.
     RemoteUnchanged(crate::state_db::SyncIndexEntry),
+    /// Nothing was applied: a program saved a file at the path before
+    /// each try. The file is there. `kept_both` says that an earlier one
+    /// is next to it as a conflict copy.
+    NameTaken { kept_both: bool },
+}
+
+/// A payload that is at its path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Landed {
+    /// What it took the place of.
+    displaced: Displaced,
+    /// A local file that it displaced is next to it as a conflict copy.
+    kept_both: bool,
+    /// The modification time of the payload, read before it got its
+    /// name. A file that a program saves right after the landing has
+    /// another one, so the index does not call that file synced.
+    modified_at: Option<SystemTime>,
 }
 
 /// The file that a downloaded payload took the place of.
@@ -12984,12 +13258,21 @@ fn what_a_mirror_replaces(
     )
 }
 
+/// The rename of a mirror, which replaces a file at the new name.
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
 /// Moves a fully-downloaded staging payload into place atomically and
 /// tags it with the operation id so the watcher echo correlates.
+/// `rename` says whether the payload may replace a file at its path: a
+/// mirror replaces, and `two-way` never does. Returns the modification
+/// time of the payload.
 fn apply_downloaded_payload(
     env: &mut ExecutionEnv<'_>,
     plan: &TransferPlan,
-) -> std::io::Result<()> {
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<Option<SystemTime>> {
     let staging = plan
         .staging_path
         .as_ref()
@@ -12997,14 +13280,18 @@ fn apply_downloaded_payload(
     // The staged file sits in the folder of the file. A folder that the
     // user renamed took it along, and is never made again here: the old
     // name would stop the move of the renamed folder to the cloud.
-    fs::symlink_metadata(staging)?;
+    let modified_at = fs::symlink_metadata(staging)?.modified().ok();
     if is_empty_folder(&plan.local_path) {
         // The cloud put a file where a folder was, and the folder's
         // files are gone already. An empty folder holds nothing to
         // lose, and one that holds anything stays.
         let _ = fs_ops::remove_empty_folder(&plan.local_path);
     }
-    fs::rename(staging, &plan.local_path)?;
+    #[cfg(test)]
+    hooks::run(&hooks::BEFORE_THE_LANDING);
+    rename(staging, &plan.local_path)?;
+    #[cfg(test)]
+    hooks::run(&hooks::AFTER_THE_LANDING);
     // Tag after the rename: the side-file fallback must name the final
     // path, and the echo cache carries hash + size for the window
     // between rename and tag landing. A payload that came down
@@ -13024,7 +13311,19 @@ fn apply_downloaded_payload(
             ],
         );
     }
-    Ok(())
+    Ok(modified_at)
+}
+
+/// How many times a landing tries to give the payload its name.
+const LANDING_TRIES: usize = 3;
+
+/// A local file that a landing moved out of the way of its payload.
+struct SetAside {
+    /// The name that it has for that time.
+    path: PathBuf,
+    /// The file as it was right after its rename. An edit that came
+    /// before the rename shows in it.
+    seen: Option<SizeAndTime>,
 }
 
 /// Two-way download apply that closes the check-then-act window. The
@@ -13039,6 +13338,10 @@ fn apply_downloaded_payload(
 /// present at apply time changes one of the two, so it is never
 /// silently overwritten.
 ///
+/// The payload replaces nothing. A file that a program saves between the
+/// two renames keeps the name, and it is moved aside too for another try.
+/// After [`LANDING_TRIES`] it has the name, and the download waits.
+///
 /// A payload that is the content last synced displaces nothing: the
 /// cloud object was touched and not changed, so a local file that
 /// differs holds the one change there is, and replacing it with the
@@ -13052,10 +13355,6 @@ fn apply_downloaded_payload_keep_both(
     displaced_hash: Option<&LocalFileHash>,
     now: SystemTime,
 ) -> Result<DownloadApply, String> {
-    // A crash between the two renames below leaves the user's bytes
-    // under this name; the next walk gives them back as a conflict copy.
-    let aside = crate::conflict::aside_path(&plan.local_path, &plan.op_id);
-
     // Read the pre-apply index before renaming; it still keys off the
     // canonical path and describes the bytes we are about to displace.
     let index = state_db
@@ -13072,103 +13371,217 @@ fn apply_downloaded_payload_keep_both(
         return Ok(DownloadApply::RemoteUnchanged(index.clone()));
     }
 
-    // The size and mtime of the file once it is set aside describe the
-    // displaced bytes: an edit that landed before the rename shows in
-    // them. With the index they answer "unchanged since the last sync"
-    // without a hash for the common case.
-    let displaced = match fs::symlink_metadata(&plan.local_path) {
-        Ok(metadata) if metadata.is_file() => match fs::rename(&plan.local_path, &aside) {
-            Ok(()) => Some(match fs::symlink_metadata(&aside) {
-                Ok(aside_metadata) => (aside_metadata.len(), aside_metadata.modified().ok()),
-                // No time to compare: the file counts as diverged.
-                Err(_) => (metadata.len(), None),
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(format!("cannot set aside local file before apply: {error}"));
-            }
-        },
-        // Directory or special node at the path: apply_downloaded_payload's
-        // rename will surface an appropriate error. Nothing to preserve.
-        _ => None,
-    };
-
-    if let Err(error) = apply_downloaded_payload(env, plan) {
-        // Restore the displaced file so a failed apply loses nothing.
-        if displaced.is_some() {
-            let _ = fs::rename(&aside, &plan.local_path);
+    let mut set_aside: Vec<SetAside> = Vec::new();
+    let mut tries = 0;
+    let landed = loop {
+        tries += 1;
+        if let Some(file) = set_the_local_file_aside(plan, tries)? {
+            set_aside.push(file);
         }
-        return Err(format!("local apply of downloaded payload failed: {error}"));
-    }
-
-    let Some((aside_size, aside_modified_at)) = displaced else {
-        return Ok(DownloadApply::Applied(Displaced::Nothing));
+        match apply_downloaded_payload(env, plan, fs_ops::noclobber_rename_in_its_folder) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && tries < LANDING_TRIES => {}
+            done => break done,
+        }
     };
-
-    // The displaced bytes are unchanged when the quick check says they
-    // were not touched since the last sync, or when their content is
-    // the incoming payload or the indexed content. The tick thread
-    // reads no file: the content is the hash the download worker read,
-    // and it counts only for the file that has the size and the time
-    // the worker saw. With no such hash (a large file, a file written
-    // after the worker read it) the file counts as diverged and is kept
-    // as a copy.
-    let quick_unchanged = index
+    let name_is_taken = landed
         .as_ref()
-        .is_some_and(|index| index.matches_local(aside_size, aside_modified_at));
-    let aside_hash =
-        displaced_hash.and_then(|hash| hash.of_file_with(aside_size, aside_modified_at));
-    let same_bytes = aside_hash == Some(incoming_hash);
-    let unchanged = quick_unchanged
-        || same_bytes
-        || aside_hash.is_some_and(|aside_hash| {
-            index
-                .as_ref()
-                .is_some_and(|index| aside_hash == index.content_hash)
-        });
-    if unchanged {
-        let _ = fs::remove_file(&aside);
-        let _ = env.tags.remove(&aside);
-        return Ok(DownloadApply::Applied(if same_bytes {
-            Displaced::SameBytes
-        } else {
-            Displaced::OtherBytes
-        }));
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
+        && fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| metadata.is_file());
+    if landed.is_err() && !name_is_taken {
+        // Give the last file its name back, so a failed apply changes
+        // nothing. When a program took the name, both files stay.
+        if let Some(file) = set_aside.pop()
+            && fs_ops::noclobber_rename_in_its_folder(&file.path, &plan.local_path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
+        {
+            set_aside.push(file);
+        }
     }
 
-    // The displaced bytes diverged from both the last sync and the
-    // incoming payload: keep both.
-    let timestamp_ms = intent
-        .enqueued_at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let conflict_local = crate::conflict::conflict_copy_path(
+    let judge = JudgeOfTheSetAside {
+        index: index.as_ref(),
+        incoming_hash,
+        displaced_hash,
+    };
+    let mut displaced = Displaced::Nothing;
+    let mut kept_both = false;
+    for file in &set_aside {
+        match settle_the_set_aside(env, state_db, intent, plan, file, &judge, now)? {
+            Settled::Dropped(Displaced::SameBytes) if displaced != Displaced::OtherBytes => {
+                displaced = Displaced::SameBytes;
+            }
+            Settled::Dropped(_) => displaced = Displaced::OtherBytes,
+            Settled::KeptAsACopy => {
+                displaced = Displaced::OtherBytes;
+                kept_both = true;
+            }
+        }
+    }
+    match landed {
+        Ok(modified_at) => Ok(DownloadApply::Landed(Landed {
+            displaced,
+            kept_both,
+            modified_at,
+        })),
+        Err(_) if name_is_taken => Ok(DownloadApply::NameTaken { kept_both }),
+        Err(error) => Err(format!("local apply of downloaded payload failed: {error}")),
+    }
+}
+
+/// Moves the file at the path of a download aside, for the `tries`-th
+/// time. `None` with no file there. A crash before the payload lands
+/// leaves the user's bytes under this name; the next walk gives them
+/// back.
+fn set_the_local_file_aside(plan: &TransferPlan, tries: usize) -> Result<Option<SetAside>, String> {
+    // A directory or a special node at the path: the rename of the
+    // payload says so. Nothing to preserve.
+    if !fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(None);
+    }
+    let path = crate::conflict::aside_path(
+        &plan.local_path,
+        &if tries == 1 {
+            plan.op_id.clone()
+        } else {
+            format!("{}-{tries}", plan.op_id)
+        },
+    );
+    match fs::rename(&plan.local_path, &path) {
+        Ok(()) => Ok(Some(SetAside {
+            seen: size_and_time(&path),
+            path,
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot set aside local file before apply: {error}")),
+    }
+}
+
+/// What a file that a landing moved aside is compared with.
+struct JudgeOfTheSetAside<'a> {
+    index: Option<&'a crate::state_db::SyncIndexEntry>,
+    incoming_hash: &'a str,
+    /// The hash of the local file that the download worker read.
+    displaced_hash: Option<&'a LocalFileHash>,
+}
+
+impl JudgeOfTheSetAside<'_> {
+    /// Whether nobody needs the bytes of the file, and which they are.
+    /// `None` for a file that is kept.
+    ///
+    /// The bytes are unchanged when the quick check says they were not
+    /// touched since the last sync, or when their content is the
+    /// incoming payload or the indexed content. The tick thread reads no
+    /// file: the content is the hash the download worker read, and it
+    /// counts only for the file that has the size and the time the worker
+    /// saw. With no such hash (a large file, a file written after the
+    /// worker read it) the file counts as diverged.
+    fn needs_no_copy(&self, file: &SetAside) -> Option<Displaced> {
+        let (size_bytes, modified_at) = file.seen?;
+        let hash = self
+            .displaced_hash
+            .and_then(|hash| hash.of_file_with(size_bytes, modified_at));
+        if hash == Some(self.incoming_hash) {
+            return Some(Displaced::SameBytes);
+        }
+        let index = self.index?;
+        (index.matches_local(size_bytes, modified_at) || hash == Some(index.content_hash.as_str()))
+            .then_some(Displaced::OtherBytes)
+    }
+}
+
+/// What became of a file that a landing moved aside.
+enum Settled {
+    Dropped(Displaced),
+    KeptAsACopy,
+}
+
+/// Ends the time of a file under the name that a landing gave it: it goes
+/// when nobody needs its bytes, and is a conflict copy otherwise.
+fn settle_the_set_aside(
+    env: &mut ExecutionEnv<'_>,
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    plan: &TransferPlan,
+    file: &SetAside,
+    judge: &JudgeOfTheSetAside<'_>,
+    now: SystemTime,
+) -> Result<Settled, String> {
+    if let Some(held) = judge.needs_no_copy(file)
+        && removed_as_it_was(file)
+    {
+        let _ = env.tags.remove(&file.path);
+        return Ok(Settled::Dropped(held));
+    }
+    let copy = crate::conflict::rename_to_a_copy(
+        &file.path,
         &plan.local_path,
         env.device_id,
-        timestamp_ms,
-        |candidate: &Path| candidate.exists(),
-    );
-    if let Err(error) = fs::rename(&aside, &conflict_local) {
-        return Err(format!(
-            "cannot stage conflict copy from displaced file: {error}"
-        ));
-    }
-    let _ = env.tags.relocate_side_file(&aside, &conflict_local);
-    if let Err(error) = state_db.enqueue_intents_coalesced(
-        &[(conflict_local.clone(), PendingIntentKind::Upload, now)],
-        crate::safeguards::IntentSource::Fresh,
-    ) {
-        return Err(format!("cannot enqueue conflict-copy upload: {error}"));
-    }
+        intent.enqueued_at,
+    )
+    .map_err(|error| format!("cannot stage conflict copy from displaced file: {error}"))?;
+    let _ = env.tags.relocate_side_file(&file.path, &copy);
+    state_db
+        .enqueue_intents_coalesced(
+            &[(copy.clone(), PendingIntentKind::Upload, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .map_err(|error| format!("cannot enqueue conflict-copy upload: {error}"))?;
     crate::logging::warning(
         "Kept both versions on download-apply (local edit diverged from the incoming payload)",
         &[
             ("canonical", plan.local_path.display().to_string()),
-            ("conflict_copy", conflict_local.display().to_string()),
+            ("conflict_copy", copy.display().to_string()),
         ],
     );
-    Ok(DownloadApply::KeptBoth)
+    Ok(Settled::KeptAsACopy)
+}
+
+/// Removes a file that a landing moved aside and whose bytes nobody
+/// needs. `false` when it is not the file that was compared: a program
+/// that has a file open writes to it under each name, and that write is
+/// an edit. A write that comes after this look is lost.
+fn removed_as_it_was(file: &SetAside) -> bool {
+    #[cfg(test)]
+    hooks::run(&hooks::BEFORE_AN_ASIDE_GOES);
+    if size_and_time(&file.path) != file.seen {
+        return false;
+    }
+    let _ = fs::remove_file(&file.path);
+    true
+}
+
+/// What a test does at one moment of a step on this device, as a program
+/// that saves a file right then. A hook runs each time its moment comes.
+#[cfg(test)]
+mod hooks {
+    use std::cell::RefCell;
+    use std::thread::LocalKey;
+
+    type Hook = RefCell<Option<Box<dyn FnMut()>>>;
+
+    thread_local! {
+        pub(super) static AT_THE_END_OF_A_TRANSFER: Hook = const { RefCell::new(None) };
+        pub(super) static BEFORE_THE_LANDING: Hook = const { RefCell::new(None) };
+        pub(super) static AFTER_THE_LANDING: Hook = const { RefCell::new(None) };
+        pub(super) static BEFORE_AN_ASIDE_GOES: Hook = const { RefCell::new(None) };
+        pub(super) static BEFORE_A_LOCAL_MOVE: Hook = const { RefCell::new(None) };
+        /// Runs before the comparison of a file that the cloud removed,
+        /// and before each removal here that acts on such an answer.
+        pub(super) static AT_THE_LOOK_OF_A_REMOVAL: Hook = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set(hook: &'static LocalKey<Hook>, act: impl FnMut() + 'static) {
+        hook.with(|hook| *hook.borrow_mut() = Some(Box::new(act)));
+    }
+
+    pub(super) fn run(hook: &'static LocalKey<Hook>) {
+        hook.with(|hook| {
+            if let Some(act) = hook.borrow_mut().as_mut() {
+                act();
+            }
+        });
+    }
 }
 
 /// How long a wait of the planner lasts at its `waits`-th look. The
@@ -24530,10 +24943,15 @@ mod tests {
         )
         .expect("apply");
 
-        assert_eq!(
-            made_copy,
-            DownloadApply::KeptBoth,
-            "the hash describes a file that is gone"
+        assert!(
+            matches!(
+                made_copy,
+                DownloadApply::Landed(Landed {
+                    kept_both: true,
+                    ..
+                })
+            ),
+            "the hash describes a file that is gone: {made_copy:?}"
         );
         assert_eq!(std::fs::read(&local).expect("applied"), b"same bytes");
         let copies = fixture.conflict_copies_of("doc");
@@ -30172,6 +30590,7 @@ mod tests {
                     &mut env,
                     &mut fixture.state_db,
                     &root.join(removed),
+                    None,
                     &LocalHashes::default(),
                     LinkInTheRemoval::Stays,
                     now,
@@ -34661,5 +35080,767 @@ mod tests {
             let left: &[&str] = if link_comes { &["new"] } else { &[] };
             assert_eq!(names_in(&folder), left, "a link: {link_comes}");
         }
+    }
+
+    // A program saves a file in the middle of a step of Vapor. A hook
+    // makes the save at its moment.
+
+    /// Writes `body` as a program that saves a file, with a time of its
+    /// own also on a volume whose times are coarse.
+    fn save(path: &Path, body: &[u8]) {
+        std::fs::write(path, body).expect("the program saves");
+        touch(path, SystemTime::now() + Duration::from_secs(5));
+    }
+
+    /// `act` for the first time that its moment comes, and nothing later.
+    fn one_time(act: impl Fn() + Send + Sync) -> impl Fn() + Send + Sync {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        move || {
+            if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                act();
+            }
+        }
+    }
+
+    /// Writes `body` at `path` and records it as synced.
+    fn seed_synced_file(fixture: &mut Fixture, path: &Path, body: &[u8]) {
+        std::fs::write(path, body).expect("a synced file");
+        fixture
+            .state_db
+            .set_sync_index(
+                path,
+                &hash_hex_of_bytes(body),
+                body.len() as u64,
+                std::fs::metadata(path)
+                    .and_then(|file| file.modified())
+                    .ok(),
+                None,
+                "op-past",
+                timestamp_ms(0),
+            )
+            .expect("seed index");
+    }
+
+    /// The content of each file of the user in `folder`, sorted.
+    fn bodies_in(folder: &Path) -> Vec<String> {
+        let mut bodies: Vec<_> = names_in(folder)
+            .into_iter()
+            .filter(|name| !vapor_providers::filesystem::is_internal_file_name(name))
+            .map(|name| {
+                let body = std::fs::read(folder.join(name)).expect("a file of the user");
+                String::from_utf8(body).expect("text")
+            })
+            .collect();
+        bodies.sort();
+        bodies
+    }
+
+    fn nothing_waits_aside(folder: &Path) -> bool {
+        !names_in(folder)
+            .iter()
+            .any(|name| crate::conflict::set_aside_original_name(name).is_some())
+    }
+
+    #[test]
+    fn a_file_saved_while_a_download_lands_is_a_conflict_copy() {
+        for (a_file_was_there, saved_as) in
+            [(true, "doc.txt"), (false, "doc.txt"), (false, "DOC.txt")]
+        {
+            let case = format!("a file was there: {a_file_was_there}, saved as {saved_as}");
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            if saved_as != "doc.txt" && !crate::name_collision::folds_case_at(&root) {
+                continue;
+            }
+            std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+            let local = root.join("doc.txt");
+            if a_file_was_there {
+                seed_synced_file(&mut fixture, &local, b"synced");
+            }
+            let saved = root.join(saved_as);
+            hooks::set(
+                &hooks::BEFORE_THE_LANDING,
+                one_time(move || save(&saved, b"saved between")),
+            );
+
+            let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(
+                std::fs::read(&local).expect("landed"),
+                b"from the cloud",
+                "{case}"
+            );
+            assert_eq!(
+                bodies_in(&root),
+                ["from the cloud", "saved between"],
+                "{case}"
+            );
+            assert!(nothing_waits_aside(&root), "{case}");
+            let copies = fixture.conflict_copies_of("doc");
+            assert_eq!(copies.len(), 1, "{case}");
+            assert!(
+                queued_kinds(&fixture).contains(&(PendingIntentKind::Upload, copies[0].clone())),
+                "{case}: the copy goes up"
+            );
+        }
+    }
+
+    #[test]
+    fn a_download_waits_while_a_program_saves_the_file_at_each_try() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        let local = root.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let (saved, mut saves) = (local.clone(), 0);
+        hooks::set(&hooks::BEFORE_THE_LANDING, move || {
+            saves += 1;
+            save(&saved, format!("save {saves}").as_bytes());
+        });
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(
+            std::fs::read(&local).expect("the file"),
+            b"save 3",
+            "the last save has the name"
+        );
+        assert_eq!(bodies_in(&root), ["save 1", "save 2", "save 3"]);
+        assert!(nothing_waits_aside(&root));
+        let waiting = fixture
+            .state_db
+            .list_queue_intents(16)
+            .expect("queue")
+            .into_iter()
+            .find(|intent| intent.kind == PendingIntentKind::Download)
+            .expect("the download waits");
+        assert_eq!(waiting.attempt_count, 0, "a wait costs no attempt");
+        assert!(
+            waiting.last_error.as_deref().is_some_and(|reason| {
+                reason.starts_with(constants::engine::SOURCE_CHANGED_WAIT_PREFIX)
+                    && reason.contains("a program saves")
+            }),
+            "{:?}",
+            waiting.last_error
+        );
+
+        // The program is done, and the wait ends by itself.
+        hooks::set(&hooks::BEFORE_THE_LANDING, || {});
+        run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+        assert_eq!(std::fs::read(&local).expect("landed"), b"from the cloud");
+        assert_eq!(
+            bodies_in(&root),
+            ["from the cloud", "save 1", "save 2", "save 3"]
+        );
+    }
+
+    #[test]
+    fn a_landing_that_fails_takes_no_name_from_a_file_saved_since() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        let local = root.join("doc.txt");
+        std::fs::write(&local, b"an edit").expect("a file that never synced");
+        let (folder, saved) = (root.clone(), local.clone());
+        hooks::set(
+            &hooks::BEFORE_THE_LANDING,
+            one_time(move || {
+                // The payload goes, so that the landing fails.
+                for name in names_in(&folder) {
+                    if vapor_providers::filesystem::is_internal_file_name(&name)
+                        && crate::conflict::set_aside_original_name(&name).is_none()
+                    {
+                        std::fs::remove_file(folder.join(name)).expect("the payload goes");
+                    }
+                }
+                save(&saved, b"saved between");
+            }),
+        );
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.retried), (0, 1));
+        assert_eq!(std::fs::read(&local).expect("the file"), b"saved between");
+        assert_eq!(bodies_in(&root), ["an edit", "saved between"]);
+        assert!(nothing_waits_aside(&root));
+    }
+
+    #[test]
+    fn an_edit_written_into_a_file_that_a_landing_set_aside_is_a_conflict_copy() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        seed_synced_file(&mut fixture, &root.join("doc.txt"), b"synced");
+        // The program has the file open since before the landing.
+        let folder = root.clone();
+        hooks::set(
+            &hooks::BEFORE_AN_ASIDE_GOES,
+            one_time(move || {
+                let aside = names_in(&folder)
+                    .into_iter()
+                    .find(|name| crate::conflict::set_aside_original_name(name).is_some())
+                    .expect("the file is aside");
+                save(&folder.join(aside), b"written into the open file");
+            }),
+        );
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(
+            bodies_in(&root),
+            ["from the cloud", "written into the open file"]
+        );
+        assert_eq!(fixture.conflict_copies_of("doc").len(), 1);
+        assert!(nothing_waits_aside(&root));
+    }
+
+    #[test]
+    fn the_conflict_copy_of_a_landing_replaces_no_file_that_takes_its_name() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        std::fs::write(root.join("doc.txt"), b"an edit").expect("a file that never synced");
+        crate::conflict::BEFORE_THE_RENAME_TO_A_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|name: &Path| save(name, b"took the name")));
+        });
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(
+            bodies_in(&root),
+            ["an edit", "from the cloud", "took the name"]
+        );
+    }
+
+    /// A program saves the file right after the payload got its name. The
+    /// index holds the time of the payload, so the saved file, of the
+    /// same size, is an edit and no synced file.
+    #[test]
+    fn a_file_saved_right_after_a_landing_is_an_edit() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        let local = fixture.local_root.join("doc.txt");
+        let saved = local.clone();
+        hooks::set(
+            &hooks::AFTER_THE_LANDING,
+            one_time(move || save(&saved, b"from a program")),
+        );
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local).expect("saved"), b"from a program");
+        assert_the_index_calls_it_an_edit(&fixture, &local);
+        let (size_bytes, modified_at) = size_and_time(&local).expect("a file");
+        assert!(
+            !fixture.local_echoes.matches_write_state(
+                &path_key(&local),
+                size_bytes,
+                modified_at,
+                fixture_now()
+            ),
+            "its event is no echo of the landing"
+        );
+    }
+
+    /// The same for a file that follows a rename in the cloud: a program
+    /// saves it between the look and the rename.
+    #[test]
+    fn a_file_saved_while_it_follows_a_rename_in_the_cloud_is_an_edit() {
+        let mut fixture = Fixture::new();
+        let (source, target) = start_download_of_a_file_renamed_in_the_cloud(&mut fixture);
+        let edit = b"an edit as long as the file";
+        assert_eq!(edit.len(), std::fs::read(&source).expect("body").len());
+        let saved = source.clone();
+        hooks::set(
+            &hooks::BEFORE_A_LOCAL_MOVE,
+            one_time(move || save(&saved, edit)),
+        );
+
+        let report = fixture.run_to_quiescence(12);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(!source.exists(), "the file moved");
+        assert_eq!(std::fs::read(&target).expect("moved"), edit);
+        assert_the_index_calls_it_an_edit(&fixture, &target);
+    }
+
+    fn assert_the_index_calls_it_an_edit(fixture: &Fixture, path: &Path) {
+        let row = fixture
+            .state_db
+            .sync_index(path)
+            .expect("index")
+            .expect("a row");
+        let (size_bytes, modified_at) = size_and_time(path).expect("a file");
+        assert_eq!(row.size_bytes, size_bytes, "only the time tells them apart");
+        assert!(!row.matches_local(size_bytes, modified_at));
+    }
+
+    /// The trash of the user, the trash of Vapor, and no trash.
+    fn each_kind_of_trash(fixture: &Fixture) -> [(&'static str, crate::trash::LocalTrash); 3] {
+        let folder = |name: &str| fixture.local_root.with_file_name(name);
+        let of = |enabled, use_system| {
+            crate::trash::LocalTrash::new(
+                "default",
+                folder("trash"),
+                crate::trash::TrashSettings {
+                    enabled,
+                    use_system,
+                    ..crate::trash::TrashSettings::default()
+                },
+                Arc::new(vapor_platform::InMemoryTrashBin::new(folder("bin"))),
+            )
+            .with_copies_named_after("testdev")
+        };
+        [
+            ("the trash of the user", of(true, true)),
+            ("the trash of Vapor", of(true, false)),
+            ("no trash", of(false, false)),
+        ]
+    }
+
+    fn assert_both_trashes_are_empty(fixture: &Fixture, case: &str) {
+        assert!(names_in_the_trash(fixture).is_empty(), "{case}");
+        let bin = fixture.local_root.with_file_name("bin");
+        assert!(!bin.exists() || names_in(&bin).is_empty(), "{case}");
+    }
+
+    #[test]
+    fn a_file_saved_while_its_removal_takes_it_away_stays_and_goes_up() {
+        for index in 0..3 {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let local = root.join("doc.txt");
+            seed_synced_file(&mut fixture, &local, b"synced");
+            let (case, mut trash) = each_kind_of_trash(&fixture)
+                .into_iter()
+                .nth(index)
+                .expect("a trash");
+            let saved = local.clone();
+            trash.before_move = Some(Arc::new(one_time(move || save(&saved, b"saved between"))));
+            fixture.trash = Some(Arc::new(trash));
+
+            let report = run_one(
+                &mut fixture,
+                "doc.txt",
+                PendingIntentKind::ApplyRemoteDelete,
+            );
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(
+                std::fs::read(&local).expect("the saved file stays"),
+                b"saved between",
+                "{case}"
+            );
+            assert_eq!(bodies_in(&root), ["saved between"], "{case}");
+            assert!(nothing_waits_aside(&root), "{case}");
+            assert_both_trashes_are_empty(&fixture, case);
+            assert_eq!(
+                queued_kinds(&fixture),
+                vec![(PendingIntentKind::Upload, local)],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_saved_two_times_while_its_removal_takes_it_away_stays_with_a_conflict_copy() {
+        for index in 0..3 {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let local = root.join("doc.txt");
+            seed_synced_file(&mut fixture, &local, b"synced");
+            let (case, mut trash) = each_kind_of_trash(&fixture)
+                .into_iter()
+                .nth(index)
+                .expect("a trash");
+            let (first, second) = (local.clone(), local.clone());
+            trash.before_move = Some(Arc::new(one_time(move || save(&first, b"first save"))));
+            trash.after_move = Some(Arc::new(one_time(move || save(&second, b"second save"))));
+            fixture.trash = Some(Arc::new(trash));
+
+            let report = run_one(
+                &mut fixture,
+                "doc.txt",
+                PendingIntentKind::ApplyRemoteDelete,
+            );
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(
+                std::fs::read(&local).expect("the last save"),
+                b"second save",
+                "{case}"
+            );
+            assert_eq!(bodies_in(&root), ["first save", "second save"], "{case}");
+            assert!(nothing_waits_aside(&root), "{case}");
+            assert_both_trashes_are_empty(&fixture, case);
+            let copies = fixture.conflict_copies_of("doc");
+            assert_eq!(copies.len(), 1, "{case}");
+            let queued = queued_kinds(&fixture);
+            for goes_up in [local, copies[0].clone()] {
+                assert!(
+                    queued.contains(&(PendingIntentKind::Upload, goes_up)),
+                    "{case}: {queued:?}"
+                );
+            }
+        }
+    }
+
+    /// A program replaces the file: it is away while the removal looks at
+    /// it, and back when the removal acts. Nobody compared that file.
+    #[test]
+    fn a_file_that_comes_after_the_look_of_a_removal_stays_and_goes_up() {
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        fixture.trash = Some(Arc::new(
+            each_kind_of_trash(&fixture)
+                .into_iter()
+                .nth(1)
+                .expect("the trash of Vapor")
+                .1,
+        ));
+        let (saved, mut before) = (local.clone(), true);
+        hooks::set(&hooks::AT_THE_LOOK_OF_A_REMOVAL, move || {
+            if std::mem::take(&mut before) {
+                std::fs::remove_file(&saved).expect("away for a moment");
+            } else {
+                save(&saved, b"saved between");
+            }
+        });
+
+        let report = run_one(
+            &mut fixture,
+            "doc.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+        assert!(names_in_the_trash(&fixture).is_empty());
+        assert_eq!(
+            queued_kinds(&fixture),
+            vec![(PendingIntentKind::Upload, local)]
+        );
+    }
+
+    #[test]
+    fn a_file_saved_while_the_removal_of_its_folder_takes_it_away_stays_and_goes_up() {
+        let mut fixture = Fixture::new();
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir(&inbox).expect("folder");
+        let local = inbox.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let [_, (_, mut trash), _] = each_kind_of_trash(&fixture);
+        let saved = local.clone();
+        trash.before_move = Some(Arc::new(one_time(move || save(&saved, b"saved between"))));
+        fixture.trash = Some(Arc::new(trash));
+
+        let report = run_one(&mut fixture, "Inbox", PendingIntentKind::ApplyRemoteDelete);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+        assert!(names_in_the_trash(&fixture).is_empty());
+        assert!(
+            queued_kinds(&fixture).contains(&(PendingIntentKind::Upload, local)),
+            "{:?}",
+            queued_kinds(&fixture)
+        );
+    }
+
+    /// The trash is on another volume, so a worker makes the copy. The
+    /// program saves the file after the plan compared it and before the
+    /// worker gets to it.
+    #[test]
+    fn a_file_saved_before_a_worker_gets_to_its_removal_stays() {
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let mut trash = a_trash_on_another_volume(&fixture);
+        // The first move is the try of the plan.
+        let saved = local.clone();
+        trash.before_move = Some(Arc::new(one_time(move || save(&saved, b"saved between"))));
+        fixture.trash = Some(Arc::new(trash));
+
+        let report = run_one(
+            &mut fixture,
+            "doc.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+
+        run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+        assert!(names_in_the_trash(&fixture).is_empty());
+    }
+
+    /// A rule that hides `photos` and not `Photos`. One with no wildcard
+    /// takes the capitals as the volume does, and hides both.
+    const HIDES_THE_LOWER_SPELLING: &str = "[!A-Z]hotos/";
+
+    /// A rule hides a file while its new version downloads, and the user
+    /// edits the file, which does not sync from then on.
+    #[test]
+    fn a_download_does_not_land_on_a_file_that_a_rule_hides_since_it_began() {
+        const RULE: &str = "a rule comes";
+        const READ_LATER: &str = "a rule comes and is read after the transfer";
+        const SPELLING: &str = "the folder gets a spelling that a rule hides";
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            for what in [RULE, READ_LATER, SPELLING] {
+                let case = format!("{what}, {sync_mode:?}");
+                let mut fixture = Fixture::new();
+                fixture.sync_mode = sync_mode;
+                let root = fixture.local_root.clone();
+                if what == SPELLING && !crate::name_collision::folds_case_at(&root) {
+                    continue;
+                }
+                hide(&mut fixture, &[HIDES_THE_LOWER_SPELLING]);
+                let photos = root.join("Photos");
+                let local = photos.join("a.txt");
+                for folder in [&photos, &fixture.cloud_root.join("Photos")] {
+                    std::fs::create_dir(folder).expect("folder");
+                }
+                seed_synced_file(&mut fixture, &local, b"synced");
+                std::fs::write(fixture.cloud_root.join("Photos/a.txt"), b"from the cloud")
+                    .expect("cloud");
+                let filter = fixture.path_filter.clone().expect("rules");
+                hooks::set(
+                    &hooks::AT_THE_END_OF_A_TRANSFER,
+                    one_time({
+                        let (root, filter) = (root.clone(), filter.clone());
+                        move || {
+                            let mut folder = "Photos";
+                            if what == SPELLING {
+                                folder = "photos";
+                                std::fs::rename(root.join("Photos"), root.join(folder))
+                                    .expect("other capitals");
+                            } else {
+                                std::fs::write(root.join(".gitignore"), "a.txt\n").expect("a rule");
+                                filter.request_reload();
+                                if what == RULE {
+                                    assert!(filter.rebuild_if_requested());
+                                }
+                            }
+                            save(
+                                &root.join(folder).join("a.txt"),
+                                b"an edit that does not sync",
+                            );
+                        }
+                    }),
+                );
+                let download = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+                let staging = staging_of(&fixture, &download);
+                start(&mut fixture, download);
+
+                let mut report = fixture.run_to_quiescence(8);
+                if what == READ_LATER {
+                    assert_eq!(
+                        (report.completed, report.failed, report.retried),
+                        (0, 0, 0),
+                        "{case}: the landing waits for the read"
+                    );
+                    assert!(staging.exists(), "{case}: and keeps its payload");
+                    assert!(filter.rebuild_if_requested(), "{case}");
+                    report = fixture.run_to_quiescence(8);
+                }
+
+                assert_eq!(
+                    (report.completed, report.failed, report.retried),
+                    (1, 0, 0),
+                    "{case}: the download ends with no try spent"
+                );
+                assert_eq!(report.mirror_reverts, 0, "{case}");
+                assert_eq!(bodies_in(&photos), ["an edit that does not sync"], "{case}");
+                assert!(!staging.exists(), "{case}: the payload goes");
+                assert!(nothing_waits_aside(&photos), "{case}");
+            }
+        }
+    }
+
+    /// The user gives a folder a spelling that a rule hides while Vapor
+    /// asks the cloud about a removal in it, or while a worker has the
+    /// removal. The file is hidden from then on, so it stays.
+    #[test]
+    fn a_removal_takes_nothing_under_a_spelling_that_a_rule_hides_since_it_began() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            for (removed, on_a_worker) in [
+                ("Photos/a.txt", false),
+                ("Photos", false),
+                ("Photos/a.txt", true),
+            ] {
+                let case = format!("{removed}, on a worker: {on_a_worker}, {sync_mode:?}");
+                let mut fixture = Fixture::new();
+                fixture.sync_mode = sync_mode;
+                let root = fixture.local_root.clone();
+                if !crate::name_collision::folds_case_at(&root) {
+                    // Two spellings are two folders on this volume.
+                    return;
+                }
+                hide(&mut fixture, &[HIDES_THE_LOWER_SPELLING]);
+                std::fs::create_dir(root.join("Photos")).expect("folder");
+                let local = root.join("Photos/a.txt");
+                seed_synced_file(&mut fixture, &local, b"synced");
+                let folder = root.clone();
+                let respell = one_time(move || {
+                    std::fs::rename(folder.join("Photos"), folder.join("photos"))
+                        .expect("other capitals");
+                });
+                let mut trash = if on_a_worker {
+                    a_trash_on_another_volume(&fixture)
+                } else {
+                    let [_, (_, trash), _] = each_kind_of_trash(&fixture);
+                    trash
+                };
+                if on_a_worker {
+                    // The first move is the try of the plan.
+                    trash.before_move = Some(Arc::new(respell));
+                } else {
+                    hooks::set(&hooks::AT_THE_LOOK_OF_A_REMOVAL, respell);
+                }
+                fixture.trash = Some(Arc::new(trash));
+
+                let report = run_one(&mut fixture, removed, PendingIntentKind::ApplyRemoteDelete);
+                assert_eq!(report.failed, 0, "{case}");
+                run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+
+                assert_eq!(
+                    names_in(&root),
+                    ["photos"],
+                    "{case}: the folder has its new capitals"
+                );
+                assert_eq!(
+                    std::fs::read(root.join("photos/a.txt")).expect("it stays"),
+                    b"synced",
+                    "{case}"
+                );
+                assert!(names_in_the_trash(&fixture).is_empty(), "{case}");
+                hooks::set(&hooks::AT_THE_LOOK_OF_A_REMOVAL, || {});
+            }
+        }
+    }
+
+    /// A Mac has no rename on a network share that refuses a taken name.
+    /// What Vapor does in a folder there works all the same.
+    #[test]
+    fn a_landing_and_a_removal_work_in_a_folder_on_a_share() {
+        vapor_platform::fs_ops::a_share::pretend();
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        let local = root.join("doc.txt");
+        std::fs::write(&local, b"an edit").expect("a file that never synced");
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local).expect("landed"), b"from the cloud");
+        assert_eq!(bodies_in(&root), ["an edit", "from the cloud"]);
+        assert!(nothing_waits_aside(&root));
+
+        let removed = root.join("removed.txt");
+        seed_synced_file(&mut fixture, &removed, b"synced");
+        let [_, _, (_, no_trash)] = each_kind_of_trash(&fixture);
+        fixture.trash = Some(Arc::new(no_trash));
+        fixture
+            .state_db
+            .enqueue_intent(
+                &removed,
+                PendingIntentKind::ApplyRemoteDelete,
+                timestamp_ms(0),
+            )
+            .expect("the cloud removed it");
+        run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+        assert!(!removed.exists());
+        assert!(nothing_waits_aside(&root));
+    }
+
+    /// Every ignore file that comes down asks for a read of the ignore
+    /// files, and a landing waits for such a read. The ones of one tick
+    /// land together all the same.
+    #[test]
+    fn ignore_files_of_one_tick_land_together() {
+        let mut fixture = Fixture::new();
+        hide(&mut fixture, &[]);
+        let mut landed = Vec::new();
+        for folder in ["a", "b", "c"] {
+            let object = fixture.cloud_root.join(folder).join(".gitignore");
+            std::fs::create_dir_all(object.parent().expect("folder")).expect("cloud folder");
+            std::fs::create_dir_all(fixture.local_root.join(folder)).expect("local folder");
+            std::fs::write(&object, b"*.log\n").expect("cloud");
+            let local = fixture.local_root.join(folder).join(".gitignore");
+            let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+            start(&mut fixture, intent);
+            landed.push(local);
+        }
+
+        let report = fixture.run_to_quiescence(8);
+
+        assert_eq!((report.completed, report.failed), (3, 0));
+        assert!(landed.iter().all(|file| file.is_file()));
+        let filter = fixture.path_filter.as_ref().expect("rules");
+        assert!(filter.rebuild_pending(), "one read is asked for");
+    }
+
+    /// The path is on neither side, and a rule for folders hides it as the
+    /// disk spells the folder above. The work ends: the planner asks about
+    /// a file, and would start the download again without end.
+    #[test]
+    fn a_mirror_removal_of_nothing_ends_under_a_spelling_that_a_rule_hides() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            return;
+        }
+        hide(&mut fixture, &["[!A-Z]hotos/gone/"]);
+        std::fs::create_dir(fixture.local_root.join("photos")).expect("folder");
+
+        let report = run_one(&mut fixture, "Photos/gone", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed, report.retried), (1, 0, 0));
+    }
+
+    /// An OS can refuse a look into the trash of the user. That says
+    /// nothing of the file, and the removal is over.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_of_the_user_that_shows_nothing_keeps_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let bin = fixture.local_root.with_file_name("bin");
+        let shut = |bin: &Path, mode| {
+            std::fs::set_permissions(bin, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        let [(_, mut trash), _, _] = each_kind_of_trash(&fixture);
+        trash.after_move = Some(Arc::new({
+            let bin = bin.clone();
+            move || shut(&bin, 0o000)
+        }));
+        fixture.trash = Some(Arc::new(trash));
+
+        let report = run_one(
+            &mut fixture,
+            "doc.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        shut(&bin, 0o700);
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(!local.exists());
+        assert_eq!(bodies_in(&bin), ["synced"]);
+        assert!(queued_kinds(&fixture).is_empty());
     }
 }
