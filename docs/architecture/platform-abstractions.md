@@ -472,11 +472,14 @@ that is not known counts as shared, and on Windows every volume does.
 `fs_ops::OpenFolder` holds a folder open for one step: a read, a new
 folder, a rename, or a removal below it. The step acts in the folder that was opened, also
 when another one takes the path in between. Each name is a path below the
-open folder, and a rename is the one of `atomic_noclobber_rename` with
+open folder. A rename is the one of `atomic_noclobber_rename` with
 that folder as its start in place of the working folder. The system looks
 up the folder that gets the file at the rename. A rename into a folder
 that is itself held open loses the file on exFAT when that folder was
-removed; the open folder here holds the source, so nobody can remove it.
+removed; the open folder there holds the source, so nobody can remove it.
+`take_in` is the exception: a plain rename of a path in any folder into the
+open one. Only a volume with no rename that refuses a taken name gets it, a
+network share, so exFAT never does.
 A folder is listed right before its removal: macOS takes one that holds
 nothing but `._` files for an empty one, and removes it with them.
 Windows goes by the path.

@@ -12,7 +12,8 @@ use std::time::SystemTime;
 /// that was opened, or it finds nothing.
 ///
 /// Each name is a path below the folder with no `..` in it. A link on the
-/// way is followed, as in every path.
+/// way is followed, as in every path. Only [`OpenFolder::take_in`] takes something
+/// from another folder.
 ///
 /// A disk with an open folder cannot be ejected, so a caller holds the
 /// folder for one step and no longer. On Windows the folder is reached by

@@ -232,12 +232,16 @@ fn a_look_can_be_old_in(folder: &Path) -> bool {
 #[cfg(any(test, feature = "copy-hook"))]
 pub mod a_share {
     use std::cell::{Cell, RefCell};
+    use std::ffi::OsString;
     use std::io;
     use std::path::{Path, PathBuf};
 
+    /// What another device did, and the name whose question shows it.
+    type Deed = (OsString, Box<dyn FnOnce()>);
+
     thread_local! {
         static PRETENDED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        static UNKNOWN: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+        static AT_A_QUESTION: RefCell<Vec<Deed>> = const { RefCell::new(Vec::new()) };
         static KNOWS_NO_QUESTION: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -255,19 +259,28 @@ pub mod a_share {
     /// there. This one finds it when it asks the server for that name, from
     /// this thread.
     pub fn another_device_saves(path: &Path, body: &[u8]) {
-        UNKNOWN.with_borrow_mut(|files| files.push((path.to_path_buf(), body.to_vec())));
+        let (path, body) = (path.to_path_buf(), body.to_vec());
+        at_the_question_for(&path.clone(), move || {
+            let new = path.with_file_name("saved-on-another-device");
+            std::fs::write(&new, body).expect("the file of the other device");
+            std::fs::rename(&new, &path).expect("its name");
+        });
+    }
+
+    /// Runs `deed` when this thread asks the server for the name of `path`.
+    pub fn at_the_question_for(path: &Path, deed: impl FnOnce() + 'static) {
+        let name = path.file_name().expect("a name").to_os_string();
+        AT_A_QUESTION.with_borrow_mut(|deeds| deeds.push((name, Box::new(deed))));
     }
 
     /// The question to the server for the name `name`.
     pub(super) fn the_server_is_asked_for(name: &Path) {
-        for (path, body) in UNKNOWN.take() {
-            if path.file_name() != name.file_name() {
-                another_device_saves(&path, &body);
-                continue;
+        for (asked, deed) in AT_A_QUESTION.take() {
+            if name.file_name() == Some(asked.as_os_str()) {
+                deed();
+            } else {
+                AT_A_QUESTION.with_borrow_mut(|deeds| deeds.push((asked, deed)));
             }
-            let new = path.with_file_name("saved-on-another-device");
-            std::fs::write(&new, body).expect("the file of the other device");
-            std::fs::rename(&new, &path).expect("its name");
         }
     }
 
@@ -4853,6 +4866,29 @@ mod volume_tests {
             std::fs::read(&to).expect("it stays"),
             b"saved on another device"
         );
+    }
+
+    /// The answer is about the folder that was there at the question.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_share_a_rename_goes_into_the_folder_of_the_question() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [from, folder, away] = ["from.txt", "docs", "away"].map(|name| temp.path().join(name));
+        std::fs::write(&from, b"from").expect("a file");
+        std::fs::create_dir(&folder).expect("a folder");
+        let to = folder.join("to.txt");
+        a_share::pretend();
+        let (there, gone) = (folder.clone(), away.clone());
+        a_share::at_the_question_for(&to, move || {
+            std::fs::rename(&there, gone).expect("the folder leaves");
+            std::fs::create_dir(&there).expect("another folder");
+            std::fs::write(there.join("to.txt"), b"another").expect("another file");
+        });
+
+        noclobber_rename_on_this_device(&from, &to).expect("the name was free");
+
+        assert_eq!(std::fs::read(&to).expect("it stays"), b"another");
+        assert_eq!(std::fs::read(away.join("to.txt")).expect("moved"), b"from");
     }
 
     /// The look opens what has the name, and these cannot be opened.

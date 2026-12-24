@@ -231,8 +231,8 @@ Mac and Google Drive keep both versions in these cases.
 
 The first moment is there too when the local folder is on a share: another
 device writes a file there under a name in the moment in which a file with
-that name comes down, comes back from the trash, or gets the name by an
-answer to a conflict.
+that name comes down or comes back from the trash, or in which a file gets
+that name because it got it in the cloud or by an answer to a conflict.
 
 On an SMB share, a program on another device can get a short error, such
 as "Resource temporarily unavailable", when it opens a file to write. Vapor
