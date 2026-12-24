@@ -145,7 +145,7 @@ fn a_conflict_stays_in_a_small_timeline_through_a_sync_of_many_files() {
 }
 
 /// The rows for a rename of `report.txt` to `to` on this device. The
-/// cloud gets one move, and no byte of the file again.
+/// cloud gets one move, and no upload of the file.
 fn rows_of_a_rename_here(
     sync_mode: SyncMode,
     without_ids: bool,
@@ -156,13 +156,19 @@ fn rows_of_a_rename_here(
     let timeline = start_with_a_timeline(&mut device, 100);
     device.converge();
     let before = device.cloud.traffic();
+    let answer_was_lost = matches!(fault, Some(MoveFault::MadeAndTheAnswerLost));
     device.cloud.book().next_move = fault;
     std::fs::rename(device.local("report.txt"), device.local(to)).expect("rename");
     device.converge();
+    let (uploads, downloads, deletes, moves) = traffic_since(&device, &before);
     assert_eq!(
-        traffic_since(&device, &before),
-        (0, 0, 0, one_move("report.txt", to))
+        (uploads, deletes, moves),
+        (0, 0, one_move("report.txt", to))
     );
+    // The feed named the move whose answer was lost. Only the size and the
+    // time pair the file here with it then, so the two are compared.
+    let compared = usize::from(answer_was_lost && !without_ids);
+    assert!(downloads <= compared, "{downloads} downloads");
     rows(&timeline).into_iter().map(|(text, _)| text).collect()
 }
 
@@ -190,11 +196,14 @@ fn a_rename_whose_answer_was_lost_is_one_row_with_the_old_name_while_the_index_h
             ["renamed report.txt to final.txt in the cloud"],
             "{sync_mode:?}"
         );
-        // The feed of this cloud named the move before the retry, and
-        // the index row went to the new name with it.
+        // The feed of this cloud named the move before the retry. The two
+        // sides are compared and hold the same content: nothing changed.
         assert_eq!(
             rows_of_a_rename_here(sync_mode, false, "final.txt", lost),
-            ["uploaded final.txt"],
+            match sync_mode {
+                SyncMode::PushOnly => vec!["uploaded final.txt"],
+                _ => Vec::new(),
+            },
             "{sync_mode:?}"
         );
     }

@@ -540,6 +540,11 @@ pub(crate) enum ProviderJobKind {
         /// The folder above `to` that the sync index knows: the move
         /// makes no folder in its place when it is gone.
         folder_known: Option<RemotePath>,
+        /// The files here that the pair of the two names rests on, by
+        /// size and time only. The worker compares their content first,
+        /// and with no such file left it makes no move. `None` for a pair
+        /// that rests on more.
+        rests_on: Option<Vec<crate::local_hash::FileOfAPair>>,
     },
     /// `begin_upload` + step loop.
     Upload(UploadRequest),
@@ -1247,15 +1252,24 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             cloud_root_if_missing,
             source,
             folder_known,
+            rests_on,
         } => match (
-            move_unless_made(
-                context.provider.as_ref(),
+            the_files_of_the_pair_are_the_synced_ones(
+                &context,
                 &from,
-                &to,
-                &op_id,
-                &source,
-                folder_known.as_ref(),
-            ),
+                rests_on.as_deref(),
+                &may_hash,
+            )
+            .and_then(|()| {
+                move_unless_made(
+                    context.provider.as_ref(),
+                    &from,
+                    &to,
+                    &op_id,
+                    &source,
+                    folder_known.as_ref(),
+                )
+            }),
             cloud_root_if_missing,
         ) {
             (Ok(MoveDone::Earlier { op_id }), _) => ProviderJobOutcome::MoveMadeEarlier { op_id },
@@ -1509,6 +1523,40 @@ enum MoveDone {
     Earlier { op_id: Option<String> },
     /// The object is at the old name, and the new name is taken.
     NameIsThere(ProviderError),
+}
+
+/// Refuses a move whose pair rests on a file that has the size and the time of
+/// its row and another content. The object at the old name is the one of
+/// another file then, and an upload to the new name would replace it. The same
+/// holds when each file changed since: nothing is left that shows the pair.
+/// The cloud is asked first, so a try with no network reads no file.
+fn the_files_of_the_pair_are_the_synced_ones(
+    context: &JobContext,
+    from: &RemotePath,
+    rests_on: Option<&[crate::local_hash::FileOfAPair]>,
+    may_hash: &dyn Fn() -> bool,
+) -> Result<(), ProviderError> {
+    let Some(files) = rests_on else {
+        return Ok(());
+    };
+    let refused = |why: &str| Err(ProviderError::precondition_failed(why.to_string()));
+    if files.is_empty() {
+        return refused("the files under the new name are not as the index has them");
+    }
+    context.provider.stat(from)?;
+    let algorithm = context.provider.content_hash_algorithm();
+    for file in files {
+        match file.is_the_synced_one(algorithm, may_hash) {
+            None => return Err(ProviderError::transient("hashing is on hold")),
+            Some(true) => {}
+            Some(false) => {
+                return refused(
+                    "a file under the new name has the size and the time of the synced one and another content",
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Moves the object at `from` to `to`. A folder that is not at `from`
@@ -2201,6 +2249,7 @@ mod tests {
         upload_calls: AtomicUsize,
         panic_on_delete: bool,
         delete_gate: Option<DeleteGate>,
+        is_away: bool,
     }
 
     /// A deletion that says when it runs, and that reports its record
@@ -2218,6 +2267,7 @@ mod tests {
                 upload_calls: AtomicUsize::new(0),
                 panic_on_delete: false,
                 delete_gate: None,
+                is_away: false,
             }
         }
 
@@ -2250,7 +2300,10 @@ mod tests {
             Ok(Vec::new())
         }
         fn stat(&self, _path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
-            Ok(None)
+            match self.is_away {
+                true => Err(ProviderError::transient("the cloud did not answer")),
+                false => Ok(None),
+            }
         }
         fn content_hash(&self, _path: &RemotePath) -> Result<String, ProviderError> {
             Ok("hash".to_string())
@@ -2457,6 +2510,35 @@ mod tests {
         }
     }
 
+    /// Each try of a move whose pair rests on files reads them. With the cloud
+    /// away a try reads none, or a large folder is read again and again.
+    #[test]
+    fn a_move_reads_no_file_of_its_pair_while_the_cloud_is_away() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("a.txt");
+        std::fs::write(&path, b"synced").expect("file");
+        let files = [crate::local_hash::FileOfAPair {
+            path,
+            content_hash: vapor_providers::filesystem::hash_hex_of_bytes(b"synced"),
+        }];
+        let from = RemotePath::root().join("a.txt").expect("path");
+        for is_away in [false, true] {
+            let context = context(Arc::new(StubProvider {
+                is_away,
+                ..StubProvider::new()
+            }));
+            let read = std::cell::Cell::new(false);
+            let may_read = || {
+                read.set(true);
+                true
+            };
+            let compared =
+                the_files_of_the_pair_are_the_synced_ones(&context, &from, Some(&files), &may_read);
+            assert_eq!(compared.is_err(), is_away, "{compared:?}");
+            assert_eq!(read.get(), !is_away);
+        }
+    }
+
     /// The worker is the last step before a change in the cloud, and
     /// before a download starts. With the ignore rules of the folder not
     /// known, none of them starts, whatever was asked before.
@@ -2506,6 +2588,7 @@ mod tests {
                 cloud_root_if_missing: None,
                 source: MoveSource::NoId,
                 folder_known: None,
+                rests_on: None,
             },
             ProviderJobKind::Download {
                 request: DownloadRequest {

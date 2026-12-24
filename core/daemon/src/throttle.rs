@@ -42,8 +42,12 @@ pub struct ThrottleCaps {
 /// 16-core desktop drains at 8-wide while a small laptop keeps the
 /// classic 4: the throttle ladder still collapses this whenever the
 /// user is active, and `resourceLimits.concurrentTransfers` caps it
-/// explicitly.
+/// explicitly. A unit test takes the smallest tier, so the order of work in it
+/// is the same on each machine.
 pub fn idle_concurrency() -> usize {
+    if cfg!(test) {
+        return constants::engine::IDLE_CONCURRENCY_MIN;
+    }
     static TIER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *TIER.get_or_init(|| {
         let cores = std::thread::available_parallelism()

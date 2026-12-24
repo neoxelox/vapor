@@ -27,6 +27,8 @@ use vapor_shared::SyncMode;
 mod down;
 #[path = "runtime_same_folder_tests.rs"]
 mod same_folder;
+#[path = "runtime_same_shape_tests.rs"]
+mod same_shape;
 #[path = "runtime_cloud_rename_wait_tests.rs"]
 mod waits;
 
@@ -3669,11 +3671,21 @@ fn a_folder_of_few_files_needs_the_same_share_of_unchanged_files() {
     }
 }
 
+/// A copy that keeps the times of its files (`cp -p`, a duplicate in the
+/// Finder), edited in three files, and then the original is removed. Where the
+/// volume tells folders apart, the copy is another folder: each unchanged file
+/// moves by its content. Elsewhere it is the folder under a new name.
 #[test]
-fn a_copy_that_kept_its_times_with_a_few_edits_moves_as_the_folder_that_is_removed() {
-    // A copy that keeps the times of its files (`cp -p`, a duplicate
-    // in the Finder), edited in three files, and then the original is
-    // removed: the copy is the folder of the index under a new name.
+fn a_copy_that_kept_its_times_takes_the_files_of_the_folder_that_is_removed() {
+    for told in [true, false] {
+        crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(!told);
+        let probe = tempfile::TempDir::new().expect("temp dir");
+        let told = crate::root_identity::what_tells_a_folder_inside(probe.path()).is_some();
+        a_copy_takes_the_place_of_the_original(told);
+    }
+}
+
+fn a_copy_takes_the_place_of_the_original(is_known_as_another_folder: bool) {
     let mut device = device_with_album(SyncMode::TwoWay);
     let before = device.cloud.traffic();
     std::fs::create_dir(device.local("Copy")).expect("copy folder");
@@ -3702,11 +3714,14 @@ fn a_copy_that_kept_its_times_with_a_few_edits_moves_as_the_folder_that_is_remov
     device.start();
     device.converge();
 
-    assert_eq!(
-        traffic_since(&device, &before),
-        (3, 0, 0, one_move("Album", "Copy")),
-        "one move, three uploads, and nothing in the trash of the cloud"
-    );
+    let (uploads, downloads, deletions, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, downloads), (3, 0), "only the edited files go up");
+    if is_known_as_another_folder {
+        assert_eq!(moves.len(), 17, "each unchanged file: {moves:?}");
+        assert_eq!(deletions, 4, "the edited originals and their folder");
+    } else {
+        assert_eq!((deletions, moves), (0, one_move("Album", "Copy")));
+    }
     let files = assert_both_sides_agree(&device);
     assert_eq!(files.len(), 20);
     assert!(files.iter().all(|(file, _)| file.starts_with("Copy/")));
@@ -11669,6 +11684,8 @@ enum TheCloud {
     HasAnotherOne,
     /// It moved the folder away, and a file has the name now.
     HasAFile,
+    /// It removed each file, and the folder stays.
+    RemovedEachFile,
 }
 
 /// The cloud has something else at `in`, or nothing, and the user put a copy
@@ -11693,6 +11710,7 @@ fn a_copy_from_a_backup_stays_whatever_the_cloud_has_at_its_place() {
         TheCloud::RemovedIt,
         TheCloud::HasAnotherOne,
         TheCloud::HasAFile,
+        TheCloud::RemovedEachFile,
     ] {
         for acts in [
             Acts::AtTheSameTime,
@@ -11716,6 +11734,13 @@ fn a_copy_from_a_backup_stays_whatever_the_cloud_has_at_its_place() {
                 TheCloud::HasAFile => {
                     device.cloud.rename("in", "third/in");
                     device.cloud.create("in", b"a file of another device");
+                }
+                TheCloud::RemovedEachFile => {
+                    // The time of the poll that names them.
+                    let seen_at = timestamp_ms(device.now_ms + 1_000);
+                    for path in &paths {
+                        device.cloud.remove_seen_at(path, seen_at);
+                    }
                 }
             }
             if acts == Acts::WhileVaporIsStoppedWithNoFeed {
@@ -11756,6 +11781,104 @@ fn a_copy_from_a_backup_stays_whatever_the_cloud_has_at_its_place() {
             }
         }
     }
+}
+
+/// What happens after the first files of a copy went up, while the others wait.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterTheFirstUpload {
+    /// The cloud is away for hours, and the daemon starts again in that time.
+    Restarts,
+    /// Another device moves the folder.
+    TheCloudMovesIt,
+    /// Another device moves it to a place where this device has a folder.
+    TheCloudMovesItToATakenPlace,
+}
+
+/// Another device removed each file of a folder, and the user put a copy of it
+/// from a backup at its place. Whatever comes after the first files went up,
+/// the files that wait stay, and go up in the end.
+#[test]
+fn a_copy_from_a_backup_stays_whatever_comes_after_its_first_upload() {
+    for then in [
+        AfterTheFirstUpload::Restarts,
+        AfterTheFirstUpload::TheCloudMovesIt,
+        AfterTheFirstUpload::TheCloudMovesItToATakenPlace,
+    ] {
+        a_copy_that_waits_after_its_first_upload(then);
+    }
+}
+
+fn a_copy_that_waits_after_its_first_upload(then: AfterTheFirstUpload) {
+    let names: Vec<String> = (0..40).map(|n| format!("{n:02}.txt")).collect();
+    let paths: Vec<String> = names.iter().map(|name| format!("in/{name}")).collect();
+    let mut files: Vec<(&str, &[u8])> = paths
+        .iter()
+        .map(|path| (path.as_str(), path.as_bytes()))
+        .collect();
+    files.push(("third/t.txt", b"a folder that stays"));
+    let mut device = Device::synced(SyncMode::TwoWay, &files);
+    let folder = device.local("in");
+    if crate::root_identity::what_tells_a_folder_inside(&folder).is_none() {
+        return;
+    }
+    device.start();
+    device.converge();
+    let seen_at = timestamp_ms(device.now_ms + 1_000);
+    for path in &paths {
+        device.cloud.remove_seen_at(path, seen_at);
+    }
+    let copy = device.temp.path().join("copy");
+    let all: Vec<&str> = names.iter().map(String::as_str).collect();
+    copy_with_times(&folder, &copy, &all);
+    std::fs::remove_dir_all(&folder).expect("removal");
+    std::fs::rename(&copy, &folder).expect("the copy comes back");
+    let in_the_cloud = |device: &Device| files_under(&device.cloud.root.join("in")).len();
+    for _ in 0..200 {
+        device.tick(250);
+        if in_the_cloud(&device) > 0 {
+            break;
+        }
+    }
+    let went_up = in_the_cloud(&device);
+    assert!(
+        (1..40).contains(&went_up),
+        "{then:?}: {went_up} files went up"
+    );
+
+    match then {
+        AfterTheFirstUpload::Restarts => {
+            device.cloud.book().away = true;
+            for _ in 0..3 {
+                for _ in 0..60 {
+                    device.tick(60_000);
+                }
+                device.stop();
+                device.start();
+            }
+            device.cloud.book().away = false;
+        }
+        AfterTheFirstUpload::TheCloudMovesIt => device.cloud.rename("in", "third/in"),
+        AfterTheFirstUpload::TheCloudMovesItToATakenPlace => {
+            std::fs::create_dir(device.local("third/in")).expect("folder");
+            std::fs::write(device.local("third/in/own.txt"), b"of this device").expect("file");
+            device.cloud.rename("in", "third/in");
+        }
+    }
+    device.converge_in_steps_of(1_000);
+    device.scan();
+    device.converge();
+
+    let here = names_and_bodies(&device.watch_root);
+    for (_, body) in &files {
+        let stays = here.iter().any(|(_, there)| there == body);
+        assert!(
+            stays,
+            "{then:?}: {:?} is gone",
+            String::from_utf8_lossy(body)
+        );
+    }
+    assert_eq!(here, names_and_bodies(&device.cloud.root), "{then:?}");
+    assert!(device.trash_is_empty(), "{then:?}");
 }
 
 /// The cloud is owed the move of `in` and does not answer. The user puts the

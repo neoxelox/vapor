@@ -286,10 +286,12 @@ a file, nothing), with and without a move that the cloud is owed, by the feed
 and by a scan, and in both mirrors. One check holds for all 406: no content
 that somebody wrote is lost, the work ends or asks, and both sides are equal.
 Tier 1 runs 143 of them, the same ones each time, with each of the 56 pairs of
-states in `two-way`. `scripts/perf.sh` runs all, and once more as on a volume
-that does not tell two folders at one path apart (exFAT, a share, and Windows
-today). A copy counts as the old folder there, so for a copy that run asks for
-less: each content is on a side or in a trash.
+states in `two-way`. `scripts/perf.sh` runs all in three forms: as it is, with a
+cloud that gives no ids (a folder on a disk), and as on a volume that does not
+tell two folders at one path apart (exFAT, a share, and Windows today). A copy
+counts as the old folder in the last form, so for a copy it asks for less: each
+content is on a side or in a trash. The form without ids names its known gaps
+(`is_a_known_gap_without_ids`), 24 of the 406.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 

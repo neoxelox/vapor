@@ -135,7 +135,7 @@ fn what_is_wrong(
         .map(|(path, (_, body))| (path.as_str(), body.as_slice()))
         .collect();
     files.push(("third/t.txt", b"a folder that stays"));
-    let mut device = Device::synced(mode, &files);
+    let mut device = Device::synced_on(mode, &files, WITHOUT_IDS.get());
     // As Google Drive.
     device.cloud.book().lists_hashes = true;
     device.start();
@@ -242,7 +242,14 @@ fn what_is_wrong(
     let sides = on_the_sides(&device);
     if !asks {
         if sides.0 != sides.1 {
-            wrong.push("the sides differ".to_string());
+            let only = |one: &[(String, Vec<u8>)], other: &[(String, Vec<u8>)]| -> Vec<String> {
+                let only = one.iter().filter(|file| !other.contains(file));
+                only.map(|(name, _)| name.clone()).collect()
+            };
+            let (here, there) = (only(&sides.0, &sides.1), only(&sides.1, &sides.0));
+            wrong.push(format!(
+                "the sides differ, only here {here:?}, only in the cloud {there:?}"
+            ));
         }
         let now = timestamp_ms(device.now_ms);
         let scan = (
@@ -409,6 +416,27 @@ impl Part {
     }
 }
 
+/// Known gaps of a cloud without ids: nothing there says that the cloud folder
+/// at a path is another one than before. A copy at its place counts as the old
+/// folder, a folder that the user moved takes the new cloud folder along, and a
+/// file whose move is owed is seen with the next scan only.
+fn is_a_known_gap_without_ids(there: There, here: Here, old_one: OldOne, learns: Learns) -> bool {
+    let is_a_copy = matches!(here, Here::Copy | Here::LargeCopy);
+    let moved_and_nothing_new = here == Here::Nothing && old_one == OldOne::Mine;
+    match there {
+        There::AsBefore => {
+            learns == Learns::ScanWithAFileOwed
+                && matches!(here, Here::New | Here::NewWithAnOldName)
+        }
+        There::RemovedWithANewOne => moved_and_nothing_new || (is_a_copy && learns != Learns::Feed),
+        There::MovedAwayWithANewOne => {
+            (moved_and_nothing_new && learns == Learns::ScanWithAFileOwed)
+                || (is_a_copy && learns != Learns::Feed)
+        }
+        _ => false,
+    }
+}
+
 /// Where the volume does not tell two folders at one path apart, the files say
 /// which folder it is. A copy counts as the old folder then, and a new file with
 /// an old name counts as the old one when the cloud moves single files. The
@@ -434,6 +462,9 @@ fn all_against(there: There, part: Part) {
                 let in_place = matches!(here, Here::AsBefore | Here::CopyBelow);
                 if (in_place && old_one == OldOne::Mine) || !part.has(there, here, old_one, learns)
                 {
+                    continue;
+                }
+                if WITHOUT_IDS.get() && is_a_known_gap_without_ids(there, here, old_one, learns) {
                     continue;
                 }
                 let mode = SyncMode::TwoWay;
@@ -503,9 +534,15 @@ fn a_push_only_mirror_ends_as_this_device_whatever_is_at_the_folder() {
     all_in_a_mirror(SyncMode::PushOnly, Part::AThird);
 }
 
-fn the_whole_table(nothing_tells_folders_apart: bool) {
+thread_local! {
+    /// The cloud of this thread gives no ids, as a folder on a disk.
+    static WITHOUT_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn the_whole_table(nothing_tells_folders_apart: bool, without_ids: bool) {
     let switch = move || {
         crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(nothing_tells_folders_apart);
+        WITHOUT_IDS.set(without_ids);
     };
     std::thread::scope(|scope| {
         for there in ALL_THERE {
@@ -526,13 +563,19 @@ fn the_whole_table(nothing_tells_folders_apart: bool) {
 #[test]
 #[ignore = "406 combinations: the release gate runs them (scripts/perf.sh)"]
 fn the_whole_table_of_both_sides_at_one_folder() {
-    the_whole_table(false);
+    the_whole_table(false, false);
 }
 
 #[test]
 #[ignore = "the release gate runs it (scripts/perf.sh)"]
 fn the_whole_table_where_only_the_files_tell_folders_apart() {
-    the_whole_table(true);
+    the_whole_table(true, false);
+}
+
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_with_a_cloud_that_gives_no_ids() {
+    the_whole_table(false, true);
 }
 
 /// Ticks in which the cloud does not make the move that it is owed.
