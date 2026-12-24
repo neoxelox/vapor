@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -118,6 +118,21 @@ pub(super) fn id_of(file: &mut fs::File) -> Option<String> {
         return None;
     }
     id_in(&start_of(file).ok()?)
+}
+
+/// `file` to read it from its start. The error is `NotFound` for a claim:
+/// no object is under the name yet.
+pub(super) fn no_claim(mut file: fs::File) -> io::Result<fs::File> {
+    if id_of(&mut file).is_some() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+/// Whether a claim is at `path`.
+pub(super) fn is_at(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| id_at(path, &metadata).is_some())
 }
 
 /// What is at `path`, with no link followed. A claim is nothing: the error
@@ -232,7 +247,7 @@ pub(super) fn rename(root: &TakenRoot, open: &OpenRoot, from: &Path, to: &Path) 
     renamed
 }
 
-fn busy() -> io::Error {
+pub(super) fn busy() -> io::Error {
     io::Error::new(
         io::ErrorKind::ResourceBusy,
         "another device puts a file under this name at this moment",

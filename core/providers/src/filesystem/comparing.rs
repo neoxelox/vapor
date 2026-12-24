@@ -37,7 +37,9 @@ use vapor_shared::constants;
 
 use super::cloud_trash::restored_name;
 use super::taken_root::{OpenRoot, TakenRoot};
-use super::{cloud_trash_root, no_place_in_trash, place_in_trash, remove_empty_trash_folders};
+use super::{
+    claim, cloud_trash_root, no_place_in_trash, place_in_trash, remove_empty_trash_folders,
+};
 
 /// The folder of one install and one profile in the comparing area of
 /// a cloud folder, and the entries that this provider makes there.
@@ -313,14 +315,18 @@ pub(super) fn put_back_into(
             continue;
         }
         let target = to.join(&name);
-        if fs::symlink_metadata(&target).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
+        if claim::metadata_at(&target).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
             match rename_to_a_free_name(cloud, &source, &target) {
                 Ok(()) => {
                     moved.push(target);
                     continue;
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                // Taken, or claimed by another device at this moment.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }

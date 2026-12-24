@@ -270,7 +270,18 @@ impl OpenRoot {
     /// ([`claim`]). A folder needs none: a rename of a folder replaces no
     /// file and no folder that holds something.
     pub(super) fn rename_to_a_free_name(&self, from: &Path, to: &Path) -> io::Result<()> {
-        match self.rename_exclusively(from, to) {
+        let mut moved = self.rename_exclusively(from, to);
+        if matches!(&moved, Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
+            && claim::is_at(to)
+        {
+            // The name is free once a claim is gone whose try is over.
+            claim::take_out_when_over(&self.taken, to);
+            if claim::is_at(to) {
+                return Err(claim::busy());
+            }
+            moved = self.rename_exclusively(from, to);
+        }
+        match moved {
             Err(error) if fs_ops::volume_has_no_noclobber_rename(&error) => {}
             moved => return moved,
         }
@@ -1013,6 +1024,90 @@ mod tests {
                 assert_eq!(there, "from this device");
             }
         }
+    }
+
+    /// A device stopped a day ago and left its claim. The name is free for
+    /// each step that wants it, and the claim is no version of the file.
+    #[test]
+    fn a_name_with_the_claim_of_a_device_that_stopped_is_taken() {
+        type Step = fn(&Cloud) -> Result<(), ProviderError>;
+        let steps: [(&str, &str, &str, Step); 3] = [
+            ("an upload", "empty/x", "from this device", |cloud| {
+                cloud.upload("empty/x", RemotePrecondition::Absent)
+            }),
+            ("a move", "empty/x", "adopted a.txt", |cloud| {
+                let (from, to) = (remote("a.txt"), remote("empty/x"));
+                cloud.provider.move_object(&from, &to, "op", None)
+            }),
+            (
+                "a move of a folder",
+                "empty/x/b.txt",
+                "adopted sub/b.txt",
+                |cloud| {
+                    let (from, to) = (remote("sub"), remote("empty/x"));
+                    cloud.provider.move_object(&from, &to, "op", None)
+                },
+            ),
+        ];
+        for on_a_share in [false, true] {
+            for (what, file, text, step) in steps {
+                let what = format!("{what}, on a share: {on_a_share}");
+                let cloud = cloud_with(native(), true);
+                let claimed = cloud.root.join("empty/x");
+                fs::write(&claimed, claim::of_another_device()).expect("claim");
+                let error = cloud
+                    .provider
+                    .content_hash(&remote("empty/x"))
+                    .expect_err("a claim has no content");
+                assert_eq!(error.kind, ProviderErrorKind::NotFound, "{what}");
+                ON_A_SHARE.set(on_a_share);
+                let error = step(&cloud).expect_err("the other device is there");
+                assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{what}");
+                let day_old = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+                fs::File::options()
+                    .append(true)
+                    .open(&claimed)
+                    .and_then(|claim| claim.set_modified(day_old))
+                    .expect("the time of the server");
+                // A disk of this device has the rename that refuses a taken
+                // name, so no claim is made there.
+                if !on_a_share {
+                    claim::BEFORE_THE_LOOK.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(|| panic!("a claim on a disk")));
+                    });
+                }
+                let answer = step(&cloud);
+                claim::BEFORE_THE_LOOK.with(|hook| hook.borrow_mut().take());
+                ON_A_SHARE.set(false);
+                answer.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                let there = fs::read_to_string(cloud.root.join(file)).expect("file");
+                assert_eq!(there, text, "{what}");
+            }
+        }
+    }
+
+    /// A stop left a file in the comparing area, and another device claims
+    /// its name when this one comes back. The file does not wait there.
+    #[test]
+    fn a_file_whose_name_is_claimed_comes_back_next_to_it() {
+        let cloud = cloud_with(native(), true);
+        let (root, area) = (&cloud.root, cloud.root.with_file_name("area"));
+        fs::create_dir(&area).expect("area");
+        fs::write(area.join("notes.txt"), "of the user").expect("file");
+        let claim = claim::of_another_device();
+        fs::write(root.join("notes.txt"), &claim).expect("claim");
+        // On one volume, below the root, as the area of the trash is.
+        let entry = root.join("entry");
+        fs::rename(&area, &entry).expect("move");
+        let taken = cloud.provider.taken_root(root);
+        let mut moved = Vec::new();
+        super::super::comparing::put_back_into(&taken, &entry, root, "2026-12-24", &mut moved)
+            .expect("the file is back");
+        assert_eq!(moved.len(), 1);
+        let back = fs::read_to_string(&moved[0]).expect("file");
+        assert_eq!(back, "of the user");
+        let there = fs::read_to_string(root.join("notes.txt")).expect("claim");
+        assert_eq!(there, claim);
     }
 
     /// The claim of another device is under the name: nothing is there yet.

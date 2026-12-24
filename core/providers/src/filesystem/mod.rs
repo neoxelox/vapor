@@ -53,7 +53,7 @@ pub use feed::ManualFeedHandle;
 
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -1854,14 +1854,7 @@ impl FilesystemProvider {
         } else {
             taken.open().and_then(|open| open.open_file(&resolved))
         };
-        let opened = opened.and_then(|mut source| {
-            if claim::id_of(&mut source).is_some() {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            source.rewind()?;
-            Ok(source)
-        });
-        let source = match opened {
+        let source = match opened.and_then(claim::no_claim) {
             Ok(source) => source,
             Err(error) if nothing_is_there(&error) => {
                 self.still_in_scope(&request.remote_path, &root)?;
@@ -2375,6 +2368,7 @@ impl Provider for FilesystemProvider {
                         .at(&root)
                         .open()
                         .and_then(|open| open.open_file(&resolved))
+                        .and_then(claim::no_claim)
                         .and_then(|file| hash_hex_of_open_file(file, HashAlgorithm::Sha256))
                 };
                 match hashed {

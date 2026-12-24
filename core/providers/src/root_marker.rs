@@ -7,6 +7,7 @@
 //! the same marker; Drive-style backends use their folder id instead.
 //! Design: `docs/architecture/data-flow.md` §Root identity.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -154,10 +155,10 @@ pub fn adopt_with_id(
     }
 }
 
-/// A marker file that holds no marker, as a look at it found it: its folder,
-/// its bytes, and when they were seen first.
-type Unfinished = Mutex<Option<(PathBuf, Vec<u8>, Instant)>>;
-static UNFINISHED: Unfinished = Mutex::new(None);
+/// The marker files that hold no marker, by their folder: the bytes that a
+/// look found, and when they were seen first.
+type Unfinished = Mutex<BTreeMap<PathBuf, (Vec<u8>, Instant)>>;
+static UNFINISHED: Unfinished = Mutex::new(BTreeMap::new());
 
 /// How long a marker file may hold no marker before the device that made it
 /// counts as stopped.
@@ -204,11 +205,11 @@ fn adopt_on_a_share(
         let mut unfinished = unfinished
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &*unfinished {
-            Some((folder, content, since)) if folder == root && *content == bytes => *since,
+        match unfinished.get(root) {
+            Some((content, since)) if *content == bytes => *since,
             _ => {
                 let now = Instant::now();
-                *unfinished = Some((root.to_path_buf(), bytes, now));
+                unfinished.insert(root.to_path_buf(), (bytes, now));
                 now
             }
         }
@@ -282,7 +283,12 @@ mod tests {
         std::fs::write(marker_path(root), "").expect("no marker yet");
         let error = adopt("two").expect_err("another device writes it");
         assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
-        if let Some((_, _, since)) = &mut *unfinished.lock().expect("look") {
+        // Another folder with the same fault does not start the minute again.
+        let second = tempfile::TempDir::new().expect("temp");
+        std::fs::write(marker_path(second.path()), "").expect("no marker yet");
+        let marker = marker_with_id("three".to_string(), "three", SystemTime::UNIX_EPOCH);
+        adopt_on_a_share(second.path(), marker, &unfinished).expect_err("a wait of its own");
+        for (_, since) in unfinished.lock().expect("look").values_mut() {
             *since = since.checked_sub(LONGEST_WRITE).expect("a minute ago");
         }
         assert_eq!(adopt("two").expect("the device has stopped"), "two");
