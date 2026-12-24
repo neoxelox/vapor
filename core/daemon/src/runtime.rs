@@ -11217,7 +11217,10 @@ impl DaemonRuntime {
                         intent.kind,
                         intent.available_at,
                     );
-                    match self.app.try_start_reconcile(&mut self.scheduler, now) {
+                    match self
+                        .app
+                        .try_start_reconcile(&mut self.scheduler, &intent.path, now)
+                    {
                         Ok(Some(root)) => {
                             self.running_reconcile_intent_id = Some(intent.id);
                             self.reconcile_wait_reason = None;
@@ -31665,6 +31668,117 @@ mod tests {
                 .is_some(),
             "the feed has a cursor again"
         );
+    }
+
+    /// Two synced folders, `a` and `b`, and nothing to do.
+    fn two_folders_at_rest() -> (BidirectionalFixture, [PathBuf; 2]) {
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        let folders = ["a", "b"].map(|name| fixture.watch_root.join(name));
+        for folder in &folders {
+            std::fs::create_dir(folder).expect("folder");
+            std::fs::write(folder.join("file.txt"), b"synced").expect("file");
+        }
+        fixture.converge(20);
+        (fixture, folders)
+    }
+
+    /// A tick, and the folder whose scan began in it. The scan under way must
+    /// be the one of the queue row that its end completes.
+    fn tick_with_scans(fixture: &mut BidirectionalFixture, step_ms: u64) -> Option<PathBuf> {
+        let report = fixture.tick(step_ms);
+        let runtime = &fixture.runtime;
+        let row = runtime.running_reconcile_intent_id.map(|id| {
+            let record = runtime.state_db().intent_record(id).expect("queue");
+            record.expect("the row of the scan under way").path
+        });
+        assert_eq!(runtime.app().running_reconcile_root(), row);
+        report.started_reconcile_root
+    }
+
+    fn scans_are_over(fixture: &BidirectionalFixture) -> bool {
+        fixture.runtime.running_reconcile_intent_id.is_none()
+            && fixture.runtime.scheduler.pending_count() == 0
+            && fixture.runtime.state_db().queue_depth().expect("depth") == 0
+    }
+
+    /// The scan of `a` is under way when a change of the folder asks for it
+    /// again, and rows for both folders come into the queue, the one of `b`
+    /// first.
+    #[test]
+    fn two_scans_that_are_due_at_once_both_run_and_end() {
+        let (mut fixture, [a, b]) = two_folders_at_rest();
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let now = timestamp_ms(fixture.now_ms);
+        let ask = |fixture: &mut BidirectionalFixture, folders: &[&PathBuf]| {
+            let rows: Vec<_> = folders
+                .iter()
+                .map(|folder| (folder.to_path_buf(), scan, now))
+                .collect();
+            let state_db = &mut fixture.runtime.state_db;
+            state_db
+                .enqueue_intents_coalesced(&rows, crate::safeguards::IntentSource::Fresh)
+                .expect("rows");
+        };
+        ask(&mut fixture, &[&a]);
+        assert_eq!(tick_with_scans(&mut fixture, 1), Some(a.clone()));
+        fixture.runtime.scheduler.upsert_intent(&a, scan, now);
+        ask(&mut fixture, &[&b, &a]);
+
+        let mut began = Vec::new();
+        for _ in 0..12 {
+            began.extend(tick_with_scans(&mut fixture, 6_000));
+        }
+        assert_eq!(began, [b, a], "each folder is scanned one more time");
+        assert!(scans_are_over(&fixture));
+    }
+
+    /// Two times in a row, any of these ask for a scan: a row for `a`, a row
+    /// for `b`, and a change that the scheduler holds for `a` or for `b`. The
+    /// first scan can be under way at the second time.
+    #[test]
+    fn every_folder_that_asks_gets_its_scan_in_every_order() {
+        let (mut fixture, folders) = two_folders_at_rest();
+        let scan = PendingIntentKind::ReconcileSubtree;
+        for step_ms in [1, 6_000] {
+            for order in 0..(1 << 8) {
+                let mut waiting = std::collections::BTreeSet::new();
+                for requests in [order & 0xf, order >> 4] {
+                    let now = timestamp_ms(fixture.now_ms);
+                    for (bit, folder) in folders.iter().chain(&folders).enumerate() {
+                        if requests & (1 << bit) == 0 {
+                            continue;
+                        }
+                        if bit < folders.len() {
+                            let state_db = &mut fixture.runtime.state_db;
+                            state_db
+                                .enqueue_intents_coalesced(
+                                    &[(folder.clone(), scan, now)],
+                                    crate::safeguards::IntentSource::Fresh,
+                                )
+                                .expect("row");
+                        } else {
+                            fixture.runtime.scheduler.upsert_intent(folder, scan, now);
+                        }
+                        waiting.insert(folder.clone());
+                    }
+                    if let Some(began) = tick_with_scans(&mut fixture, step_ms) {
+                        waiting.remove(&began);
+                    }
+                }
+                for _ in 0..12 {
+                    if scans_are_over(&fixture) {
+                        break;
+                    }
+                    if let Some(began) = tick_with_scans(&mut fixture, 6_000) {
+                        waiting.remove(&began);
+                    }
+                }
+                assert!(
+                    scans_are_over(&fixture) && waiting.is_empty(),
+                    "order {order:#010b} in steps of {step_ms} ms: no scan of {waiting:?}"
+                );
+            }
+        }
     }
 
     #[test]

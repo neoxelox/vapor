@@ -109,9 +109,14 @@ impl ReconcileController {
         ready.len()
     }
 
-    pub fn try_start_next(
+    /// Starts the scan of `root`, which waits in `scheduler`. The caller
+    /// has the queue row of this folder in its hands, and completes that
+    /// row when the scan ends: another scan that waits longer must not
+    /// start in its place. `None` when a scan runs, or none may start.
+    pub fn try_start(
         &mut self,
         scheduler: &mut KeyedSupersedingScheduler,
+        root: &Path,
         workgate: &mut ThrottleWorkgate,
         throttle_state: ThrottleState,
         now: SystemTime,
@@ -120,7 +125,7 @@ impl ReconcileController {
             return Ok(None);
         }
 
-        let Some(claimed) = scheduler.claim_next_reconcile() else {
+        let Some(claimed) = scheduler.claim_reconcile(root) else {
             return Ok(None);
         };
 
@@ -265,7 +270,7 @@ mod tests {
             ),
             0
         );
-        assert!(scheduler.claim_next_reconcile().is_none());
+        assert!(scheduler.claim_reconcile(&subtree_root).is_none());
 
         // A device on battery releases the folder when its deferral
         // ends; it does not wait for an idle moment.
@@ -278,7 +283,9 @@ mod tests {
             ),
             1
         );
-        let claimed = scheduler.claim_next_reconcile().expect("reconcile intent");
+        let claimed = scheduler
+            .claim_reconcile(&subtree_root)
+            .expect("reconcile intent");
         assert_eq!(claimed.path, subtree_root);
     }
 
@@ -300,8 +307,9 @@ mod tests {
 
         assert_eq!(
             controller
-                .try_start_next(
+                .try_start(
                     &mut scheduler,
+                    &root,
                     &mut workgate,
                     ThrottleState::Suspended,
                     timestamp(1)
@@ -312,8 +320,9 @@ mod tests {
         );
         assert_eq!(
             controller
-                .try_start_next(
+                .try_start(
                     &mut scheduler,
+                    &root,
                     &mut workgate,
                     ThrottleState::Throttled,
                     timestamp(1)
@@ -346,8 +355,9 @@ mod tests {
         assert_eq!(pause.reason, ReconcilePauseReason::ThrottleSuspended);
         assert_eq!(
             controller
-                .try_start_next(
+                .try_start(
                     &mut scheduler,
+                    &root,
                     &mut workgate,
                     ThrottleState::Light,
                     timestamp(4)
@@ -373,8 +383,9 @@ mod tests {
 
         assert_eq!(
             controller
-                .try_start_next(
+                .try_start(
                     &mut scheduler,
+                    &root,
                     &mut workgate,
                     ThrottleState::Idle,
                     timestamp(1),
@@ -416,8 +427,9 @@ mod tests {
         let mut controller = ReconcileController::with_slice_budget(Duration::from_secs(10));
 
         controller
-            .try_start_next(
+            .try_start(
                 &mut scheduler,
+                &root,
                 &mut workgate,
                 ThrottleState::Idle,
                 timestamp(1),
@@ -468,8 +480,9 @@ mod tests {
             ReconcileController::with_slice_budget_and_clock(Duration::from_secs(1), clock.clone());
 
         controller
-            .try_start_next(
+            .try_start(
                 &mut scheduler,
+                &root,
                 &mut workgate,
                 ThrottleState::Idle,
                 timestamp(1_000),
@@ -535,8 +548,9 @@ mod tests {
         assert_eq!(maps.pending_event_count(), 1);
 
         controller
-            .try_start_next(
+            .try_start(
                 &mut scheduler,
+                &subtree_root,
                 &mut workgate,
                 ThrottleState::Idle,
                 timestamp(33),

@@ -9549,3 +9549,38 @@ fn a_file_that_left_under_a_rule_loses_its_cloud_object_to_no_other_file() {
         );
     }
 }
+
+/// The user moves a folder, and another device moves it back in the cloud.
+/// The user moves it back too, before this device reads that, and removes a
+/// file in it. The scan that follows the first move is under way when the
+/// feed names the folder at both of its places.
+#[test]
+fn a_folder_that_both_sides_moved_back_leaves_no_scan_without_an_end() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[
+            ("in/a.txt", b"first"),
+            ("in/x.raw", b"second"),
+            ("pics/p.txt", b"third"),
+        ],
+    );
+    device.start();
+    device.tick(1);
+    let (first, second) = (device.local("in"), device.local("pics/in"));
+    std::fs::rename(&first, &second).expect("the user moves the folder");
+    device.tick(1);
+    device.tick(1);
+    assert!(device.cloud.root.join("pics/in").is_dir());
+
+    device.cloud.rename("pics/in", "in");
+    std::fs::rename(&second, &first).expect("the user moves it back");
+    device.deliver_local_tree_changes();
+    std::fs::remove_file(first.join("x.raw")).expect("the user removes a file");
+    device.tick(1);
+    assert_eq!(
+        device.runtime().app().running_reconcile_root(),
+        Some(second),
+        "the scan is under way"
+    );
+    device.converge();
+}

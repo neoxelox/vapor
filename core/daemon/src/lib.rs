@@ -511,17 +511,20 @@ impl DaemonApp {
         )
     }
 
+    /// Starts the scan of `root` ([`ReconcileController::try_start`]).
     pub fn try_start_reconcile(
         &mut self,
         scheduler: &mut KeyedSupersedingScheduler,
+        root: &std::path::Path,
         now: SystemTime,
     ) -> Result<Option<std::path::PathBuf>, WorkPermitDenied> {
         let workgate = self.workgate.clone();
         let mut workgate = workgate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.reconcile_controller.try_start_next(
+        self.reconcile_controller.try_start(
             scheduler,
+            root,
             &mut workgate,
             self.snapshot.throttle_state,
             now,
@@ -1262,7 +1265,7 @@ mod tests {
             0
         );
         assert!(
-            app.try_start_reconcile(&mut scheduler, timestamp(32))
+            app.try_start_reconcile(&mut scheduler, &subtree_root, timestamp(32))
                 .expect("reconcile start should not fail")
                 .is_none()
         );
@@ -1273,7 +1276,7 @@ mod tests {
             1
         );
         assert_eq!(
-            app.try_start_reconcile(&mut scheduler, timestamp(32))
+            app.try_start_reconcile(&mut scheduler, &subtree_root, timestamp(32))
                 .expect("reconcile start should succeed"),
             Some(subtree_root.clone())
         );
@@ -1292,7 +1295,7 @@ mod tests {
 
         app.set_throttle_state(ThrottleState::Idle, "idle drain");
         app.release_ready_deferred_reconciles(&mut maps, &mut scheduler, timestamp(32));
-        app.try_start_reconcile(&mut scheduler, timestamp(32))
+        app.try_start_reconcile(&mut scheduler, &subtree_root, timestamp(32))
             .expect("start reconcile");
         app.set_throttle_state(ThrottleState::Light, "load spike");
         assert!(
