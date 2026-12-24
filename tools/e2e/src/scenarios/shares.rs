@@ -265,7 +265,11 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
     drop(kept_open);
 
     // Both devices save one file before either hears of the other.
-    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    for pair in &pairs {
+        for local in [&pair.first, &pair.second] {
+            two_versions_meet_at(ctx, &local.join("both.txt"));
+        }
+    }
     for pair in &pairs {
         write_file(&pair.first.join("both.txt"), "the edit of the first\n")?;
         write_file(&pair.second.join("both.txt"), "an edit of the second\n")?;
@@ -417,6 +421,19 @@ fn a_look_asks_the_server(share: &Share) -> Result<(), Failure> {
         2 * ROUNDS
     );
     Ok(fs::remove_dir_all(&there)?)
+}
+
+/// Lets the log say that `file` has two versions. The upload of this device
+/// finds the one of the other device, or a round of looks brings it down before
+/// the upload is tried again. Both ways keep both versions, each with a line of
+/// its own.
+fn two_versions_meet_at(ctx: &mut Ctx, file: &Path) {
+    for line in [
+        "Resolved concurrent divergence by keeping both versions.",
+        "Kept both versions on download-apply (local edit diverged from the incoming payload).",
+    ] {
+        ctx.allow_warning(&format!("{line} canonical={}", file.display()));
+    }
 }
 
 fn share_claims(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -671,7 +688,15 @@ fn share_claims(ctx: &mut Ctx) -> Result<(), Failure> {
         }
         Ok(())
     })?;
-    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    for p in &profiles {
+        two_versions_meet_at(ctx, &p.here("claimed.txt"));
+        for n in 0..RACES {
+            two_versions_meet_at(ctx, &p.here(&format!("race-{n}.txt")));
+        }
+        for n in 0..SAVES {
+            two_versions_meet_at(ctx, &p.here(&kept(n)));
+        }
+    }
     settle(ctx)?;
 
     // While the upload of a save of this device is on its way, another device
