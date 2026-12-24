@@ -12287,28 +12287,42 @@ impl OsFileWalk<'_> {
             return Err(LocalWorkError::HoldsAFileOfTheUser(what));
         }
         for file in os_files {
-            // The files of the folders below went first, and that took
-            // time: another file can have the name now.
-            if !written_by_an_os(&file)? {
-                continue;
-            }
+            // The files of the folders below went first, and a discard looks
+            // at more than this file: another one can have the name now. So
+            // the last question before the file goes is what is in it.
+            let judged = std::cell::RefCell::new(Ok(true));
+            let may_go = || {
+                (self.may_go_on)() && {
+                    let now = written_by_an_os(&file);
+                    let goes = matches!(now, Ok(true));
+                    *judged.borrow_mut() = now;
+                    goes
+                }
+            };
             let (done, failed) = match self.trash {
                 Some(trash) => (
                     trash
-                        .discard(&file, self.reason, self.at, self.may_go_on)
+                        .discard(&file, self.reason, self.at, &may_go)
                         .map(|_| ()),
                     "cannot move to the trash",
                 ),
-                None => (
+                None => {
                     if (self.may_go_on)() {
                         a_link_took_a_folder_above(self.local_root, &file)?;
-                        fs_ops::remove_on_one_volume(&file)
-                    } else {
-                        Err(crate::root_identity::not_the_adopted_root())
-                    },
-                    "cannot remove",
-                ),
+                    }
+                    (
+                        if may_go() {
+                            fs_ops::remove_on_one_volume(&file)
+                        } else {
+                            Err(crate::root_identity::not_the_adopted_root())
+                        },
+                        "cannot remove",
+                    )
+                }
             };
+            if !judged.into_inner()? {
+                continue;
+            }
             discard_outcome(done, failed, &file)?;
             self.removed.add(&file);
         }
@@ -19623,18 +19637,37 @@ mod tests {
 
     /// While the files of the OS go to the trash, the user saves a file with
     /// the name of an AppleDouble file: a new one, or in the place of one
-    /// that macOS wrote and that the worker read before. It stays, although
-    /// macOS removes a folder that holds only such files.
+    /// that macOS wrote and that the worker read before, also at the last
+    /// step before that one goes. It stays, although macOS removes a folder
+    /// that holds only such files.
     #[test]
     fn a_file_of_the_user_that_comes_during_the_removal_of_the_files_of_the_os_stays() {
-        for name in ["._late.txt", "._plan.txt"] {
+        for (name, at_the_last_step, trash_is_on) in [
+            ("._late.txt", false, true),
+            ("._plan.txt", false, true),
+            ("._plan.txt", true, true),
+            ("._plan.txt", true, false),
+        ] {
+            let what = format!("{name}, last step {at_the_last_step}, trash {trash_is_on}");
             let mut fixture = Fixture::new();
             let inbox = an_inbox_with_files_of_the_os(&mut fixture, true);
             std::fs::write(inbox.join("._plan.txt"), OF_MACOS).expect("next to a file");
+            if at_the_last_step {
+                // The first file to go is the one that the user replaces.
+                std::fs::remove_dir_all(inbox.join("views")).expect("no other folder");
+                std::fs::remove_file(inbox.join(".DS_Store")).expect("no other file");
+            }
             let saved = inbox.join(name);
-            let mut trash = a_trash_on_another_volume(&fixture);
-            trash.rename_crosses_devices = false;
-            // The file in `views` goes first.
+            let mut trash = crate::trash::LocalTrash::new(
+                "default",
+                fixture.local_root.with_file_name("trash"),
+                crate::trash::TrashSettings {
+                    enabled: trash_is_on,
+                    ..Default::default()
+                },
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            );
+            // Without the last step, the file in `views` goes first.
             trash.before_move = Some(Arc::new({
                 let saved = saved.clone();
                 let done = std::sync::atomic::AtomicBool::new(false);
@@ -19656,8 +19689,11 @@ mod tests {
 
             run_the_queue_to_its_end(&mut fixture);
 
-            assert_eq!(std::fs::read(&saved).expect("stays"), b"mine", "{name}");
-            assert!(!names_in_the_trash(&fixture).contains(&name.to_string()));
+            assert_eq!(std::fs::read(&saved).expect("stays"), b"mine", "{what}");
+            assert!(
+                !names_in_the_trash(&fixture).contains(&name.to_string()),
+                "{what}"
+            );
         }
     }
 
@@ -19677,6 +19713,20 @@ mod tests {
         ] {
             let what = format!("{read:?}");
             assert_eq!(is_apple_double_content(read).ok(), answer, "{what}");
+        }
+
+        let folder = tempfile::TempDir::new().expect("temp");
+        let gone = written_by_an_os(&folder.path().join("._gone.txt"));
+        assert!(matches!(gone, Ok(false)), "{gone:?}");
+        let file = folder.path().join("a.txt");
+        std::fs::write(&file, b"a file").expect("file");
+        #[cfg(unix)]
+        {
+            let unknown = written_by_an_os(&file.join("._under_a_file.txt"));
+            assert!(
+                matches!(unknown, Err(LocalWorkError::Failed(_))),
+                "{unknown:?}"
+            );
         }
     }
 

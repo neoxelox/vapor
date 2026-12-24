@@ -1682,12 +1682,12 @@ pub fn is_on_another_volume(error: &io::Error) -> bool {
 /// Removes the folder at `path` when nothing is in it. One that holds
 /// anything stays, and the error is [`io::ErrorKind::DirectoryNotEmpty`].
 ///
-/// `remove_dir` alone does not do that on macOS, on any volume. It takes
-/// each file with a name `._*` for a leftover of its own, whatever is in
-/// it, and removes a folder that holds nothing else, with those files. So
-/// the folder is listed right before. A file with such a name that comes
-/// in between the two calls is still lost: no call of macOS closes that
-/// gap.
+/// `remove_dir` alone does not do that on macOS, on any volume. It takes a
+/// file or a link with a name `._*` for a leftover of its own, whatever is
+/// in it, and removes a folder that holds nothing else, with those entries.
+/// So the folder is listed right before. An entry with such a name that
+/// comes in between the two calls can still be lost: no call of macOS
+/// closes that gap.
 pub fn remove_empty_folder(path: &Path) -> io::Result<()> {
     if cfg!(target_os = "macos")
         && let Some(entry) = std::fs::read_dir(path)?.next()

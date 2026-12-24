@@ -871,7 +871,8 @@ the list is `OS_FOLDER_FILES` in `core/shared/src/constants.rs`) is asked
 about like an empty one. So is one with the `._<name>` files of macOS
 (AppleDouble), while a rule hides them: a user who took the default rule
 `._*` out can own files with such names, and those stay. A worker reads
-the first four bytes of a `._` file, and again right before it goes.
+the first four bytes of a `._` file, and again as the last step before it
+goes, with the trash on or off.
 Without the mark of AppleDouble (`00 05 16 07`), or when Vapor may not
 read it, the file is one of the user: it stays with its folder, and the
 removal is over. Any other error is tried again. macOS removes a folder
@@ -885,14 +886,15 @@ Where the way of those files to the trash is a copy (the volume of the
 folder refuses a trash folder), or where one of them is a `._` file that
 has to be read, one job of a worker takes them: each
 file of an OS in the folder and in the folders under it that hold
-nothing else, each by a copy of its own, and then each folder once it
-is empty. The job reads each entry without following a link. A file or
+nothing else, each by a move or a copy of its own, and then each folder
+once it is empty. The job reads each entry without following a link. A file or
 a link of any other kind in a folder, also one that came after the
 plan read the folder, stops the job before anything more moves, and
 so does a folder that is not empty at its removal. The removal then
 waits with no attempt spent and is planned again, and what came stays.
-A file that this user may not read cannot be copied: the removal fails
-and is tried again, as for a synced file whose discard is a copy.
+Another file than a `._` one that this user may not read cannot be
+copied: the removal fails and is tried again, as for a synced file whose
+discard is a copy.
 Each file and each folder that the job removed is recorded as a
 removal of Vapor, also while the job runs and when it stops, and before
 the events of the watcher are judged: the report of it is no deletion of
