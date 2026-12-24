@@ -957,6 +957,7 @@ impl EventPathFilter {
             return is_internal_artifact(path);
         };
         is_internal(&AskedPath::new(&normalized, self.fold))
+            || waits_for_a_name(&normalized)
             || self.deciding_rule(&normalized, is_folder).is_some()
     }
 
@@ -1018,11 +1019,15 @@ impl EventPathFilter {
 
     /// The rule, as it was written, that keeps `path` out of sync:
     /// `build/`, `*.log`. `None` for a path that syncs, and for one of
-    /// Vapor's own files, which no rule decides and no user misses.
+    /// Vapor's own files, which no rule decides and no user misses. A file
+    /// that waits for a name gives a rule that no user wrote.
     pub fn ignored_by_rule(&self, path: &Path, is_folder: bool) -> Option<&str> {
         let normalized = self.below_the_root(path)?;
         if is_internal(&AskedPath::new(&normalized, self.fold)) {
             return None;
+        }
+        if waits_for_a_name(&normalized) {
+            return Some(constants::conflict::UNKNOWN_ORIGINAL_RULE);
         }
         self.deciding_rule(&normalized, &|| is_folder)
             .map(|index| self.rules[index].pattern.as_str())
@@ -1055,6 +1060,24 @@ impl EventPathFilter {
     }
 }
 
+/// Whether `path` is a recovered file with an unknown name, or in such a
+/// folder. A rule can hide the file that it was, and an upload of a hidden
+/// file cannot be undone. So it stays on this device until the user gives it
+/// a name. No rule changes that.
+///
+/// The name is not read as the one of a copy: the user names the device, and
+/// that name can look like a time and an extension. A recovered file has no
+/// extension, and its name ends with a number.
+fn waits_for_a_name(path: &str) -> bool {
+    let is_unknown = |name: &str| {
+        name.strip_prefix(constants::conflict::UNKNOWN_ORIGINAL)
+            .and_then(|rest| rest.strip_prefix(constants::conflict::COPY_MARKER))
+            .and_then(|rest| rest.rsplit('-').next())
+            .is_some_and(|last| !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    path.contains(constants::conflict::UNKNOWN_ORIGINAL) && path.split('/').any(is_unknown)
+}
+
 /// `path` with the names of originals in place of the names of conflict
 /// copies in it, in each combination: `a~C/b~C.txt` gives `a~C/b.txt`,
 /// `a/b~C.txt`, and `a/b.txt`, where `~C` is the part that marks a copy.
@@ -1071,12 +1094,20 @@ fn with_the_names_of_originals(path: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut found = vec![String::new()];
+    let mut originals = Vec::new();
     for name in path.split('/') {
         let mut forms = vec![name.to_string()];
-        // A copy of a copy has two originals.
-        while let Some(copy) = crate::conflict::parse_conflict_copy_name(&forms[forms.len() - 1]) {
-            forms.push(copy.canonical_file_name);
+        // A copy of a copy has two originals, and one name can be read as
+        // the copy of two files.
+        let mut asked = 0;
+        while let Some(form) = forms.get(asked) {
+            let more: Vec<String> = crate::conflict::readings_of_a_copy_name(form)
+                .map(|copy| copy.canonical_file_name)
+                .collect();
+            forms.extend(more);
+            asked += 1;
         }
+        originals.extend(forms.last().cloned());
         found = (found.iter())
             .flat_map(|above| {
                 forms.iter().map(move |form| match above.is_empty() {
@@ -1087,8 +1118,11 @@ fn with_the_names_of_originals(path: &str) -> Vec<String> {
             .take(MOST_COMBINATIONS)
             .collect();
     }
-    // The first one is the path as it is written.
-    found.split_off(1)
+    // The first one is the path as it is written. The one with no copy in it
+    // is there also when the list is cut.
+    let mut found = found.split_off(1);
+    found.push(originals.join("/"));
+    found
 }
 
 /// Whether `spelled` is the path of `folder`, a folder of this device
@@ -1381,7 +1415,7 @@ impl FoundIgnoreFiles {
             return true;
         };
         let normalized = normalize_relative_path(relative_path);
-        if is_internal(&AskedPath::new(&normalized, first.fold)) {
+        if is_internal(&AskedPath::new(&normalized, first.fold)) || waits_for_a_name(&normalized) {
             return false;
         }
         let folders_above = || {
@@ -3108,6 +3142,62 @@ mod tests {
         assert!(!filter.should_ignore(&watch_root.join("cache/kept/note.txt")));
     }
 
+    #[test]
+    fn a_deep_path_of_copies_is_asked_about_as_its_original() {
+        let copy = "in~conflict-mac-mini-2-1766000000000/".repeat(12);
+        let path = format!("{copy}secret~conflict-mac-1766000000000.txt");
+
+        let asked = with_the_names_of_originals(&path);
+
+        assert!(asked.len() < 2_000, "{}", asked.len());
+        let original = format!("{}secret.txt", "in/".repeat(12));
+        assert!(asked.contains(&original));
+    }
+
+    #[test]
+    fn a_recovered_file_with_no_name_stays_here_whatever_the_rules_say() {
+        const COPY: &str = "recovered-file~conflict-mac-mini-2-1766000000000";
+        let (_guard, root) = create_test_directory();
+        fs::write(root.join(".vaporignore"), "!*\n!recovered-file*\n").expect("rules");
+        let options = EventPathFilterOptions::default();
+        let filter = EventPathFilter::for_watch_root(&root, &options);
+        let mut walk = RulesOnTheWay::new(&root, &options);
+        let entered = walk.enter(&root, Entered::default()).expect("known rules");
+        for (path, waits) in [
+            (COPY.to_string(), true),
+            (format!("{COPY}-2"), true),
+            (format!("docs/{COPY}/in.txt"), true),
+            (format!("{COPY}~conflict-mac-1766000000001"), true),
+            // The name of the device looks like a time and an extension.
+            (
+                "recovered-file~conflict-nas-001132123456.local-1766000000000".into(),
+                true,
+            ),
+            // The clock of the device was not set.
+            ("recovered-file~conflict-mac-86400000".into(), true),
+            // The user gave it a name, or has a file of that name.
+            ("plan.txt".into(), false),
+            ("recovered-file".into(), false),
+            (
+                "recovered-file~conflict-mac-1766000000000.mp4".into(),
+                false,
+            ),
+            (
+                "recovered-file.txt~conflict-mac-1766000000000".into(),
+                false,
+            ),
+        ] {
+            let path = root.join(path);
+            let case = path.display();
+            assert_eq!(filter.should_ignore_kind(&path, false), waits, "{case}");
+            let rule = waits.then_some(constants::conflict::UNKNOWN_ORIGINAL_RULE);
+            assert_eq!(filter.ignored_by_rule(&path, false), rule, "{case}");
+            if path.parent() == Some(&root) {
+                assert_eq!(walk.let_sync(&path, false, entered), !waits, "{case}");
+            }
+        }
+    }
+
     /// A copy holds what its original held, so it is hidden with it.
     #[test]
     fn a_rule_that_hides_a_file_hides_its_conflict_copies() {
@@ -3145,6 +3235,18 @@ mod tests {
             (
                 ".env",
                 ".env~conflict-studio.local-1766000000000".into(),
+                true,
+            ),
+            // The id of the device holds what looks like a time.
+            (
+                ".env",
+                ".env~conflict-nas-202412241200.local-1766000000000".into(),
+                true,
+            ),
+            // An extension that looks like a time.
+            (
+                "dump.sql-202412241200",
+                "dump~conflict-mac-1766000000000.sql-202412241200".into(),
                 true,
             ),
             // The user gave these names.

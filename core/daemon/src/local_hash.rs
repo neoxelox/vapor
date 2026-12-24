@@ -234,8 +234,10 @@ impl SetAsideVerdict {
 
 /// The path a set-aside file gives its bytes back to.
 pub(crate) fn set_aside_original_path(file: &SetAsideFile) -> PathBuf {
-    file.aside
-        .with_file_name(file.original_name.as_deref().unwrap_or("recovered-file"))
+    file.aside.with_file_name(
+        (file.original_name.as_deref())
+            .unwrap_or(vapor_shared::constants::conflict::UNKNOWN_ORIGINAL),
+    )
 }
 
 /// Compares each set-aside file with the file at its original name.

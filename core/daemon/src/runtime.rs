@@ -32121,6 +32121,40 @@ mod tests {
         assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
     }
 
+    /// The name was too long for the temporary one, and the user hid the file
+    /// while Vapor was down.
+    #[test]
+    fn a_recovered_file_with_no_name_goes_up_when_the_user_gives_it_one() {
+        let fixture = OfflineFixture::new();
+        let (here, cloud) = (&fixture.watch_root, &fixture.cloud_root);
+        let long = here.join(format!("{}.txt", "a-long-name-".repeat(18)));
+        std::fs::write(here.join(".vaporignore"), "a-long-name-*\n").expect("rule");
+        let aside = crate::conflict::aside_path(&long, "a-crash-in-a-landing-1");
+        std::fs::write(&aside, b"private").expect("the file of the user");
+        let run = || {
+            let (mut runtime, clock) = fixture.start();
+            tick_for_a_minute(&mut runtime, &clock);
+        };
+        let recovered = |side: &Path| {
+            names_in(side)
+                .into_iter()
+                .find(|name| name.starts_with("recovered-file"))
+        };
+
+        run();
+        let name = recovered(here).expect("it is back");
+        assert_eq!(recovered(cloud), None);
+        run();
+        assert_eq!(recovered(cloud), None, "a scan finds it too");
+
+        std::fs::rename(here.join(name), here.join("plan.txt")).expect("the user names it");
+        run();
+        assert_eq!(
+            std::fs::read(cloud.join("plan.txt")).expect("up"),
+            b"private"
+        );
+    }
+
     /// One copy is on both sides already when the rule for its file comes,
     /// and one is made on this device after that.
     #[test]

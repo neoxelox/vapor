@@ -227,35 +227,37 @@ const TIMESTAMP_MIN_DIGITS: usize = 12;
 /// so user files that merely contain the marker text do not
 /// false-positive.
 pub fn parse_conflict_copy_name(file_name: &str) -> Option<ConflictCopyName> {
+    readings_of_a_copy_name(file_name).next()
+}
+
+/// Each way to read `file_name` as the one of a copy, the most likely one
+/// first. There can be two: `.env~conflict-nas-202412241200.local-1766000000000`
+/// is a copy of `.env` from the device `nas-202412241200.local`, or one of
+/// `.env.local-1766000000000` from the device `nas`.
+pub fn readings_of_a_copy_name(file_name: &str) -> impl Iterator<Item = ConflictCopyName> {
     // The last marker: a copy of a copy carries two, and the original
     // of the second copy is the first copy, marker and all.
-    let marker_index = file_name.rfind(CONFLICT_MARKER)?;
-    let stem = &file_name[..marker_index];
-    if stem.is_empty() {
-        return None;
-    }
-    let rest = &file_name[marker_index + CONFLICT_MARKER.len()..];
+    let (stem, rest) = file_name
+        .rsplit_once(CONFLICT_MARKER)
+        .filter(|(stem, _)| !stem.is_empty())
+        .unwrap_or_default();
     // The generator splits the original name at its last dot, so the
     // copy's extension is whatever follows the last dot after the marker.
     // A name with no extension has none, and a device id that a person set
     // can hold a dot: `.env~conflict-studio.local-1766000000000`.
-    let (meta, extension) = match rest.rfind('.') {
-        Some(index) => rest.split_at(index),
-        None => (rest, ""),
-    };
-    let (device_id, timestamp_ms, sequence, extension) = parse_conflict_copy_meta(meta)
-        .map(|(device_id, at, sequence)| (device_id, at, sequence, extension))
-        .or_else(|| {
-            parse_conflict_copy_meta(rest)
-                .map(|(device_id, at, sequence)| (device_id, at, sequence, ""))
-        })?;
-
-    Some(ConflictCopyName {
-        canonical_file_name: format!("{stem}{extension}"),
-        device_id,
-        timestamp_ms,
-        sequence,
-    })
+    let with_an_extension = rest.rfind('.').map(|index| rest.split_at(index));
+    with_an_extension
+        .into_iter()
+        .chain([(rest, "")])
+        .filter_map(move |(meta, extension)| {
+            let (device_id, timestamp_ms, sequence) = parse_conflict_copy_meta(meta)?;
+            Some(ConflictCopyName {
+                canonical_file_name: format!("{stem}{extension}"),
+                device_id,
+                timestamp_ms,
+                sequence,
+            })
+        })
 }
 
 /// The device id, the time, and the sequence of
