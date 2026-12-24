@@ -24156,20 +24156,6 @@ mod tests {
             sync_mode: vapor_shared::SyncMode::TwoWay,
         };
         use crate::clock::Clock as _;
-        let drive = |runtime: &mut DaemonRuntime, clock: &Arc<crate::clock::ManualClock>| {
-            for _ in 0..400 {
-                clock.advance(Duration::from_millis(250));
-                clock.advance_system(Duration::from_millis(250));
-                runtime
-                    .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
-                    .expect("tick");
-                if runtime.state_db().queue_depth().expect("depth") == 0
-                    && runtime.state_db().leased_depth().expect("leased") == 0
-                {
-                    break;
-                }
-            }
-        };
 
         // First run: upload the file so the sync index records its
         // size and mtime.
@@ -24189,7 +24175,7 @@ mod tests {
                 false,
             )
             .expect("first runtime");
-            drive(&mut runtime, &clock);
+            tick_until_idle(&mut runtime, &clock);
             assert_eq!(
                 std::fs::read(cloud_root.join("notes.txt")).expect("uploaded"),
                 b"version-A"
@@ -24241,12 +24227,48 @@ mod tests {
         runtime
             .enqueue_startup_reconstruction_reconcile(clock.now_system())
             .expect("queue startup reconcile");
-        drive(&mut runtime, &clock);
+        tick_until_idle(&mut runtime, &clock);
         assert_eq!(
             std::fs::read(cloud_root.join("notes.txt")).expect("cloud copy"),
             b"version-B",
             "the offline same-size edit must reach the cloud"
         );
+    }
+
+    /// Ticks in steps of 250 ms until the queue is empty, 400 times at the
+    /// most. The provider here has a real watcher on the cloud folder. A
+    /// late event of it makes a download wait for the file to stay the
+    /// same, and that window goes by the system clock: each pass with such
+    /// a wait also takes 5 ms of real time and starts the count again, for
+    /// 60 seconds at the most.
+    fn tick_until_idle(runtime: &mut DaemonRuntime, clock: &crate::clock::ManualClock) {
+        use crate::clock::Clock as _;
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut passes = 400;
+        while passes > 0 {
+            passes -= 1;
+            clock.advance(Duration::from_millis(250));
+            clock.advance_system(Duration::from_millis(250));
+            runtime
+                .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
+                .expect("tick");
+            let state_db = runtime.state_db();
+            if state_db.queue_depth().expect("depth") == 0
+                && state_db.leased_depth().expect("leased") == 0
+            {
+                break;
+            }
+            let queued = state_db.list_queue_intents(1_000).expect("queue");
+            let waits_for_a_file = queued.iter().any(|intent| {
+                intent.last_error.as_deref().is_some_and(|reason| {
+                    reason.starts_with(constants::engine::SOURCE_CHANGED_WAIT_PREFIX)
+                })
+            });
+            if waits_for_a_file && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+                passes = 400;
+            }
+        }
     }
 
     /// Two daemon runs over one state DB with a gap between them where
@@ -24385,18 +24407,7 @@ mod tests {
             runtime
                 .enqueue_startup_reconstruction_reconcile(clock.now_system())
                 .expect("queue startup reconcile");
-            for _ in 0..400 {
-                clock.advance(Duration::from_millis(250));
-                clock.advance_system(Duration::from_millis(250));
-                runtime
-                    .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
-                    .expect("tick");
-                if runtime.state_db().queue_depth().expect("depth") == 0
-                    && runtime.state_db().leased_depth().expect("leased") == 0
-                {
-                    break;
-                }
-            }
+            tick_until_idle(&mut runtime, &clock);
             runtime
         }
 
@@ -26143,20 +26154,6 @@ mod tests {
             sync_mode: vapor_shared::SyncMode::TwoWay,
         };
         use crate::clock::Clock as _;
-        let drive = |runtime: &mut DaemonRuntime, clock: &Arc<crate::clock::ManualClock>| {
-            for _ in 0..400 {
-                clock.advance(Duration::from_millis(250));
-                clock.advance_system(Duration::from_millis(250));
-                runtime
-                    .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
-                    .expect("tick");
-                if runtime.state_db().queue_depth().expect("depth") == 0
-                    && runtime.state_db().leased_depth().expect("leased") == 0
-                {
-                    break;
-                }
-            }
-        };
         {
             let mut state_db = DurableStateDb::open(&database_path).expect("open state db");
             state_db
@@ -26173,7 +26170,7 @@ mod tests {
                 false,
             )
             .expect("first runtime");
-            drive(&mut runtime, &clock);
+            tick_until_idle(&mut runtime, &clock);
             let index = runtime
                 .state_db()
                 .sync_index(&local_file)
@@ -26217,7 +26214,7 @@ mod tests {
         runtime
             .enqueue_startup_reconstruction_reconcile(clock.now_system())
             .expect("queue startup reconcile");
-        drive(&mut runtime, &clock);
+        tick_until_idle(&mut runtime, &clock);
         assert_eq!(
             std::fs::read(&local_file).expect("local copy"),
             b"version-C",
