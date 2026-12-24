@@ -3427,6 +3427,11 @@ impl StagedExecutor {
                                 return Ok(None);
                             }
                             env.kept_folders.keep(&plan.local_path, now);
+                            let id = plan
+                                .delete_only
+                                .as_ref()
+                                .and_then(|seen| seen.id.as_deref());
+                            the_user_removed_the_folder_with(state_db, &plan.local_path, id, now);
                             if let Err(error) =
                                 make_kept_folder_again(env.local_root, &plan.local_path)
                             {
@@ -8340,9 +8345,13 @@ fn continue_plan_directory_delete(
             reason: "what is hidden changed while the folder was listed",
         };
     }
-    let again = env
-        .kept_folders
-        .removed_again(&plan.local_path, intent.enqueued_at);
+    // What the user answered decides about the whole folder.
+    let again = (!intent.approved)
+        .then(|| {
+            env.kept_folders
+                .removed_again(&plan.local_path, intent.enqueued_at)
+        })
+        .flatten();
     if subtree.is_empty() && !holds_hidden {
         if local_folder_present {
             return PlanOutcome::Noop("the folder is on this device again; nothing to delete");
@@ -8507,7 +8516,7 @@ fn continue_plan_directory_delete(
         }
         if let Some(again) = &again {
             if is_folder {
-                env.kept_folders.goes_on(&local, again, now);
+                env.kept_folders.goes_on(&local, again.clone(), now);
             } else if matches!(state_db.sync_index(&local), Ok(Some(_))) {
                 held_a_synced_file.extend(local.ancestors().skip(1).map(Path::to_path_buf));
             }
@@ -8529,6 +8538,19 @@ fn continue_plan_directory_delete(
                 failure: RetryFailureKind::Transient,
                 message: format!("cannot clear the index under a kept folder: {error}"),
             };
+        }
+        if again.is_none() {
+            let id = plan
+                .delete_only
+                .as_ref()
+                .and_then(|seen| seen.id.as_deref());
+            the_user_removed_the_folder_with(state_db, &plan.local_path, id, now);
+        }
+        if state_db
+            .deletions_queued_at(&plan.local_path)
+            .is_ok_and(|queued| queued.len() <= 1)
+        {
+            env.kept_folders.is_over(&plan.local_path);
         }
         // The index vouches for each file, and what is left are folders that
         // this removal cannot take out of the cloud. The file here cannot
@@ -8553,7 +8575,8 @@ fn continue_plan_directory_delete(
     }
     if !local_folder_present {
         if let Some(again) = &again {
-            env.kept_folders.goes_on(&plan.local_path, again, now);
+            env.kept_folders
+                .goes_on(&plan.local_path, again.clone(), now);
         }
         batch.push((plan.local_path.clone(), PendingIntentKind::Delete, now));
     }
@@ -12005,6 +12028,32 @@ fn reconcile_local_directory_left_behind(
                 ("path", local_path.display().to_string()),
                 ("error", error.to_string()),
             ],
+        );
+    }
+}
+
+/// The removal by the user met the cloud folder `local_path` with the id
+/// `id`, and that folder stays. The index can hold the id of one that was
+/// there before, where another device made the folder again. A later removal
+/// compares the two, so the index takes the id that the user removed.
+fn the_user_removed_the_folder_with(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    id: Option<&str>,
+    now: SystemTime,
+) {
+    let noted = state_db
+        .synced_folder_id(local_path)
+        .and_then(|known| match (known, id) {
+            (Some(known), Some(id)) if known != id => {
+                state_db.record_synced_folder(local_path, id, now)
+            }
+            _ => Ok(()),
+        });
+    if let Err(error) = noted {
+        crate::logging::warning(
+            "Could not record the id of a cloud folder that stays",
+            &[("error", error.to_string())],
         );
     }
 }

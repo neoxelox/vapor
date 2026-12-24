@@ -6596,7 +6596,13 @@ fn a_folder_replaced_by_a_file_in_a_cloud(
     folders: &[&str],
     without_ids: bool,
 ) -> (Device, Arc<crate::timeline::TimelineBuffer>) {
-    let mut device = Device::synced_on(SyncMode::TwoWay, TOP_TREE, without_ids);
+    let in_each: Vec<String> = folders
+        .iter()
+        .map(|folder| format!("{folder}/x.txt"))
+        .collect();
+    let mut tree = TOP_TREE.to_vec();
+    tree.extend(in_each.iter().map(|file| (file.as_str(), &b"x"[..])));
+    let mut device = Device::synced_on(SyncMode::TwoWay, &tree, without_ids);
     device.start();
     let timeline = crate::timeline::TimelineBuffer::new(64);
     device.running().runtime.attach_timeline(timeline.clone());
@@ -7091,6 +7097,116 @@ fn an_answer_makes_no_waiting_removal_of_the_user_take_less() {
     answer(&mut device, question, "remove");
     device.converge();
     assert_the_file_took_the_place_of_top(&device, "a waiting removal");
+}
+
+/// Two answers come in one moment, in a cloud with no ids. The second removal
+/// joins the first one, which waits, and takes the folders above both.
+#[cfg(unix)]
+#[test]
+fn two_answers_in_one_moment_take_the_folders_above_both() {
+    let two = ["Top/a/f0", "Top/b/f1"];
+    let (mut device, _) = a_folder_replaced_by_a_file_in_a_cloud(&two, true);
+    for folder in two {
+        let question = asked_about(&device, folder).id;
+        answer(&mut device, question, "remove");
+    }
+    device.converge();
+    assert_the_file_took_the_place_of_top(&device, "two answers");
+}
+
+/// A `remove` answer leaves an empty folder that another device made, and
+/// asks what `Top` is. Then the clock goes back. When the user keeps the file
+/// here, everything in the cloud folder goes, also that folder.
+#[cfg(unix)]
+#[test]
+fn an_answer_that_keeps_the_file_here_takes_the_whole_folder() {
+    let (mut device, _) =
+        a_folder_replaced_by_a_file_while_these_hold_a_file_that_does_not_sync(&["Top/f0"]);
+    std::fs::create_dir(device.cloud.root.join("Top/New")).expect("cloud folder");
+    let question = asked_about(&device, "Top/f0").id;
+    answer(&mut device, question, "remove");
+    device.converge();
+    let about_top = assert_asks_what_top_is(&device, "a new folder");
+    let top = device.local("Top");
+    let mark = device
+        .runtime()
+        .kept_folders
+        .removed_again(&top, SystemTime::UNIX_EPOCH);
+    assert!(mark.is_none(), "the mark ends with its removal: {mark:?}");
+
+    device.now_ms -= 60_000;
+    answer(
+        &mut device,
+        about_top,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    device.converge();
+    assert_the_file_took_the_place_of_top(&device, "the file here stays");
+}
+
+/// The user keeps the file here while a removal that Vapor queued again still
+/// waits. The answer joins it, and takes the whole folder.
+#[cfg(unix)]
+#[test]
+fn an_answer_that_joins_a_removal_that_vapor_queued_again_takes_the_whole_folder() {
+    let (mut device, _) =
+        a_folder_replaced_by_a_file_while_these_hold_a_file_that_does_not_sync(&["Top/f0"]);
+    std::fs::create_dir(device.cloud.root.join("Top/New")).expect("cloud folder");
+    let question = asked_about(&device, "Top/f0").id;
+    answer(&mut device, question, "remove");
+    device.converge();
+    let about_top = assert_asks_what_top_is(&device, "a new folder");
+
+    let (top, now) = (device.local("Top"), timestamp_ms(device.now_ms));
+    let runtime = &mut device.running().runtime;
+    runtime
+        .remove_from_the_cloud_again(
+            vec![top.clone()],
+            crate::safeguards::IntentSource::Fresh,
+            now,
+        )
+        .expect("queued again");
+    let state_db = runtime.state_db_mut();
+    let removal = state_db.lease_next_ready(now).expect("lease");
+    let removal = removal.expect("the one intent in the queue");
+    state_db
+        .defer_leased(removal.id, now + Duration::from_secs(60), "it waits")
+        .expect("wait");
+    answer(
+        &mut device,
+        about_top,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    device.converge();
+    assert_the_file_took_the_place_of_top(&device, "the file here stays");
+}
+
+/// The index holds the id of a folder that was there before: another device
+/// made `Top` again, and no scan saw it yet. The user removes `Top`, which
+/// the cloud keeps, and then answers `remove`. The folder is the one that the
+/// user removed, and it goes.
+#[cfg(unix)]
+#[test]
+fn a_remove_answer_takes_a_folder_whose_id_the_index_did_not_know() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    std::fs::write(odd_in(&device, "Top"), b"cloud only").expect("a file that does not sync");
+    let (top, now) = (device.local("Top"), timestamp_ms(device.now_ms));
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .record_synced_folder(&top, "the folder before", now)
+        .expect("an old id");
+    remove_top(&mut device);
+    let question = asked_about(&device, "Top").id;
+    answer(&mut device, question, "remove");
+    device.converge();
+
+    assert_eq!(folders_under(&device.cloud.root), Vec::<String>::new());
+    assert_eq!(files_under(&device.watch_root), vec!["next.txt"]);
+    assert!(open_questions(&device).is_empty());
 }
 
 /// The user saves the file here while the folder of its name is in question.

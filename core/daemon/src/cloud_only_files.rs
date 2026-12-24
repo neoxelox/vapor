@@ -484,6 +484,11 @@ pub struct RemovedAgain {
 }
 
 impl RemovedAgain {
+    fn with(mut self, folders: &[PathBuf]) -> Self {
+        self.folders.extend(folders.iter().cloned());
+        self
+    }
+
     /// Whether the user removed the cloud folder that is at `local` with the
     /// id `id`. The index knows the id of a folder that this device synced,
     /// where the provider has ids: another device can have made the folder
@@ -517,18 +522,40 @@ impl KeptFolders {
         }
     }
 
-    /// Vapor queues the removal of `folder` again now, for `folders`. The
-    /// later time counts when the clock went back since the last time: the
-    /// two can be one in the queue, and such a removal takes less.
-    pub fn remove_again(&mut self, folder: &Path, folders: &BTreeSet<PathBuf>, now: SystemTime) {
-        let again = self.removed_again.entry(folder.to_path_buf()).or_default();
-        again.queued_at = again.queued_at.max(Some(now));
-        again.folders.extend(folders.iter().cloned());
+    /// Vapor queues the removal of `folder` again now, for `folders`.
+    /// `in_the_queue` holds the times of its deletions that are there
+    /// already. The new one joins them. One of the user stays one of the user
+    /// and takes all that it finds. One that Vapor queued again is for
+    /// `folders` too, and keeps the later time when the clock went back.
+    pub fn remove_again(
+        &mut self,
+        folder: &Path,
+        folders: &[PathBuf],
+        in_the_queue: &[SystemTime],
+        now: SystemTime,
+    ) {
+        let joined = match in_the_queue.first() {
+            None => RemovedAgain::default(),
+            Some(oldest) => match self.removed_again(folder, *oldest) {
+                Some(again) => again,
+                None => return,
+            },
+        };
+        self.goes_on(folder, joined.with(folders), now);
     }
 
-    /// The removal `again` queues the one of `folder` next.
-    pub fn goes_on(&mut self, folder: &Path, again: &RemovedAgain, now: SystemTime) {
-        self.remove_again(folder, &again.folders, now);
+    /// The removal `again` queues the one of `folder` next. That one takes
+    /// `folder` itself too.
+    pub fn goes_on(&mut self, folder: &Path, again: RemovedAgain, now: SystemTime) {
+        let mut again = again.with(&[folder.to_path_buf()]);
+        again.queued_at = again.queued_at.max(Some(now));
+        self.removed_again.insert(folder.to_path_buf(), again);
+    }
+
+    /// The removal of `folder` that Vapor queued again ended, and the folder
+    /// stays in the cloud. A later removal is another one.
+    pub fn is_over(&mut self, folder: &Path) {
+        self.removed_again.remove(folder);
     }
 
     /// The removal of `folder` that was queued at `queued_at`, when Vapor
@@ -635,9 +662,9 @@ mod tests {
         let folder = Path::new("/home/ana/Plans");
         let mut folders = KeptFolders::default();
         folders.keep(folder, at(5_000));
-        let of = BTreeSet::from([folder.join("f0")]);
-        folders.remove_again(folder, &of, at(5_000));
-        folders.remove_again(folder, &of, at(100));
+        let of = [folder.join("f0")];
+        folders.remove_again(folder, &of, &[], at(5_000));
+        folders.remove_again(folder, &of, &[at(5_000)], at(100));
         assert!(!folders.is_kept_since(folder, at(100), at(101)));
         assert!(folders.removed_again(folder, at(5_000)).is_some());
 
@@ -647,6 +674,42 @@ mod tests {
         assert!(folders.is_kept_since(folder, at(5_002), at(5_003)));
         assert!(!folders.is_kept_since(folder, at(5_004), at(5_005)));
         assert!(folders.removed_again(folder, at(5_001)).is_none());
+    }
+
+    #[test]
+    fn a_removal_that_vapor_queues_again_is_for_its_own_folders_and_ends() {
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let state_db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("state db");
+        let top = Path::new("/home/ana/Top");
+        let takes = |folders: &KeptFolders, name: &str| {
+            let again = folders.removed_again(top, at(10)).expect("queued again");
+            again.is_of(&state_db, &top.join(name), None)
+        };
+        let mut folders = KeptFolders::default();
+        folders.remove_again(top, &[top.join("a/f0")], &[], at(10));
+        assert!(takes(&folders, "") && takes(&folders, "a") && takes(&folders, "a/f0"));
+        assert!(!takes(&folders, "b") && !takes(&folders, "a/f0/new"));
+
+        // A second answer joins the removal that waits.
+        folders.remove_again(top, &[top.join("b/f1")], &[at(10)], at(11));
+        assert!(takes(&folders, "a") && takes(&folders, "b"));
+
+        // It is over, and the next one is for its own folders.
+        folders.remove_again(top, &[top.join("c")], &[], at(12));
+        assert!(takes(&folders, "c") && !takes(&folders, "b"));
+        folders.is_over(top);
+        assert!(folders.removed_again(top, at(10)).is_none());
+
+        // A folder that goes for a synced file in it goes on its own too.
+        let (file_in_it, again) = (top.join("g"), RemovedAgain::default());
+        folders.goes_on(&file_in_it, again, at(12));
+        let again = folders.removed_again(&file_in_it, at(12));
+        assert!(again.is_some_and(|again| again.is_of(&state_db, &file_in_it, None)));
+
+        // The removal by the user that waits stays one of the user.
+        folders.remove_again(top, &[top.join("c")], &[at(13)], at(14));
+        assert!(folders.removed_again(top, at(13)).is_none());
     }
 
     #[test]
