@@ -236,6 +236,19 @@ pub fn scenarios() -> Vec<Scenario> {
             run: local_case_rename,
         },
         Scenario {
+            id: "S279",
+            name: "removed-folder-comes-back-in-other-capitals",
+            proves: "a synced folder that is removed on this device, and that comes back at once with other capitals and one new file, ends in the cloud with the new capitals and that file only: the files that were removed leave the cloud with no scan of everything",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::Unix,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: removed_folder_comes_back_in_other_capitals,
+        },
+        Scenario {
             id: "S57",
             name: "cloud-case-rename",
             proves: "renaming a synced file in the cloud so that only the case of its name changes renames the local file to the new spelling (same inode), with no conflict copy, no deletion, and nothing in the trash",
@@ -1141,6 +1154,35 @@ fn local_case_rename(ctx: &mut Ctx) -> Result<(), Failure> {
         "payload intact"
     );
     ensure_nothing_but_a_rename(ctx)
+}
+
+fn removed_folder_comes_back_in_other_capitals(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    for name in ["a.txt", "b.txt"] {
+        write_file(&home.local.join("Docs").join(name), "removed later\n")?;
+    }
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Docs/b.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    fs::remove_dir_all(home.local.join("Docs"))?;
+    write_file(&home.local.join("docs/new.txt"), "new\n")?;
+
+    let cloud = home.cloud.clone();
+    ctx.wait_until(
+        Duration::from_secs(60),
+        "the cloud holds docs with the new file only",
+        || stored_names(&cloud) == ["docs"] && stored_names(&cloud.join("docs")) == ["new.txt"],
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        stored_names(&home.local.join("docs")) == ["new.txt"],
+        "nothing came back to this device: {:?}",
+        stored_names(&home.local.join("docs"))
+    );
+    Ok(())
 }
 
 fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {

@@ -545,6 +545,21 @@ impl ReconcileWalker {
         let copy = crate::conflict::conflict_copy_path(wanted, &self.device_id, millis, |path| {
             path.exists() || crate::name_collision::colliding_local_path(path).is_some()
         });
+        // The local file that holds the name was seen in this slice. In a
+        // root that is another folder now, it is no file of the profile. A
+        // program can also have written the marker again, and no worker read
+        // it yet. The name is left out, and its folder is walked once more.
+        if !crate::root_identity::local_root_is_adopted(state_db, &self.scope_root) {
+            let later = std::time::Duration::from_secs(
+                vapor_shared::constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS,
+            );
+            let folder = wanted.parent().unwrap_or(&self.scope_root).to_path_buf();
+            state_db.enqueue_intents_coalesced(
+                &[(folder, PendingIntentKind::ReconcileSubtree, now + later)],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )?;
+            return Ok(());
+        }
         state_db.record_name_alias(
             remote.path.as_str(),
             &copy,
@@ -4612,6 +4627,8 @@ mod tests {
         );
     }
 
+    /// A file of another folder says nothing about the cloud file of that
+    /// name, so no conflict copy is queued. The folder is walked again.
     #[test]
     fn an_entry_of_a_root_that_is_another_folder_keeps_its_spelling() {
         let mut fixture = Fixture::new();
@@ -4631,6 +4648,12 @@ mod tests {
             names_in(&fixture.local_root),
             ["notes.txt"],
             "the walk gave a file of another folder the spelling of the cloud"
+        );
+        let queued = |kind| fixture.state_db.queued_paths_of_kind(kind).expect("queue");
+        assert_eq!(queued(PendingIntentKind::Download), Vec::<PathBuf>::new());
+        assert_eq!(
+            queued(PendingIntentKind::ReconcileSubtree),
+            [fixture.local_root.clone()]
         );
     }
 

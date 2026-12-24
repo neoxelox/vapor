@@ -1254,11 +1254,11 @@ pub struct DaemonRuntime {
     /// The names that cannot be synced which the whole-scope walk
     /// under way has met so far, over all of its slices.
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
-    /// The size and the time of the marker file when a slice of the walk
-    /// in memory ended in a local root that nothing vouched for (`None`
-    /// inside: no marker file). What the slice found stays with the walk
-    /// until a worker read the root.
-    walk_in_doubt: Option<Option<(u64, u128)>>,
+    /// What told the folder at the local root from another one when a
+    /// slice of the walk in memory ended in a root that nothing vouched
+    /// for (`None` inside: nothing did). What the slice found stays with
+    /// the walk until a worker read the marker of the root.
+    walk_in_doubt: Option<Option<String>>,
     /// The names here that the cloud folder refused as taken, until a
     /// walk of each one says whether the user is asked. In memory: after
     /// a start the scan sends the files again, and the cloud folder
@@ -1278,8 +1278,8 @@ pub struct DaemonRuntime {
     local_root_rules_unknown: Option<String>,
     /// Why the local root is in doubt: the last look could not read its
     /// marker, the system did not show the folder, or no watcher could
-    /// start on it. The guards hold every lease on the root, and status
-    /// says why, until a look finds the adopted folder.
+    /// start on it. The profile waits, and status says why, until a look
+    /// finds the adopted folder.
     local_root_in_doubt: Option<String>,
     /// Why the profile cannot tell its local root from another folder.
     /// No work is leased until the folder takes its marker.
@@ -1813,9 +1813,7 @@ impl DaemonRuntime {
             && snapshot.throttle_state != vapor_shared::ThrottleState::Suspended
             && self.cloud_root_ready
             && self.root_holds.any().is_none()
-            && !self.first_local_check_pending
-            && self.local_root_elsewhere.is_none()
-            && self.local_root_unknown.is_none()
+            && !self.waits_for_the_local_root()
             && self.local_root_rules_unknown.is_none()
             && self.neighbour_wait.is_none()
             && self.one_way_hold.is_none()
@@ -2192,7 +2190,29 @@ impl DaemonRuntime {
             // comparison work per tick, then answers to the controller's
             // slice/throttle checkpoint. The walker survives pauses so a
             // large tree converges across slices instead of restarting.
-            match self.process_reconcile_walk(now) {
+            let walked = self.process_reconcile_walk(now);
+            // The walk renamed these on this device, for a name or a place
+            // that the cloud changed. The watcher reports each one as the
+            // old path leaving and the new one coming, also when the rest
+            // of the slice does not count.
+            let renamed = self
+                .reconcile_walker
+                .as_mut()
+                .map(|walker| walker.take_renamed())
+                .unwrap_or_default();
+            for (old_path, new_path, is_folder) in renamed {
+                self.spelling_waits.renamed(&new_path);
+                self.folder_waits.left(&old_path);
+                self.local_echoes.record_rename(&old_path, &new_path, now);
+                report.moves += 1;
+                self.synced_files.push(SyncedFile::moved(
+                    &old_path,
+                    &new_path,
+                    FileDirection::Down,
+                    is_folder,
+                ));
+            }
+            match walked {
                 Err(walk_error) => {
                     use crate::reconcile_walk::WalkError;
                     let mut reason = "reconcile comparison walk failed; will retry";
@@ -2381,22 +2401,6 @@ impl DaemonRuntime {
                         // of its entries that wait for no walk any more.
                         for verdict in walker.take_spelling_verdicts() {
                             self.spelling_waits.take(verdict, now);
-                        }
-                        // The walk renamed these on this device, for a
-                        // name or a place that the cloud changed. The
-                        // watcher reports each one as the old path
-                        // leaving and the new one coming.
-                        for (old_path, new_path, is_folder) in walker.take_renamed() {
-                            self.spelling_waits.renamed(&new_path);
-                            self.folder_waits.left(&old_path);
-                            self.local_echoes.record_rename(&old_path, &new_path, now);
-                            report.moves += 1;
-                            self.synced_files.push(SyncedFile::moved(
-                                &old_path,
-                                &new_path,
-                                FileDirection::Down,
-                                is_folder,
-                            ));
                         }
                         let waiting = walker.take_renames_to_wait_for();
                         self.wait_for_the_renames_of_a_walk(waiting, now)?;
@@ -4938,13 +4942,15 @@ impl DaemonRuntime {
 
     /// Whether the profile waits for the local folder that it adopted:
     /// none or another one is at the path, no check looked since the
-    /// start, the path leads elsewhere, or nothing tells the folder that
-    /// is there from another one.
+    /// start, the last one could not read the folder or its marker, the
+    /// path leads elsewhere, or nothing tells the folder that is there
+    /// from another one.
     fn waits_for_the_local_root(&self) -> bool {
         self.root_holds
             .of(crate::root_identity::RootSide::Local)
             .is_some()
             || self.first_local_check_pending
+            || self.local_root_in_doubt.is_some()
             || self.local_root_elsewhere.is_some()
             || self.local_root_unknown.is_some()
     }
@@ -7188,8 +7194,8 @@ impl DaemonRuntime {
                 self.hold_for_replaced_root(RootSide::Local, found, now)?;
             }
             // A folder or a marker that cannot be read says nothing
-            // about which folder this is. The guards hold every lease on
-            // the root until a read works, and status says why.
+            // about which folder this is. The profile waits until a read
+            // works, and status says why.
             RootStatus::Unreachable(reason) => {
                 // A profile that adopted no folder yet has nothing that
                 // the guards could compare. Only a look that reads the
@@ -11432,20 +11438,20 @@ impl DaemonRuntime {
             .as_ref()
             .map(|walker| walker.subtree_root() != running_root.as_path())
             .unwrap_or(true);
-        if !needs_new_walker && let Some(marker) = self.walk_in_doubt {
+        if !needs_new_walker && let Some(folder) = &self.walk_in_doubt {
             if !crate::root_identity::local_root_is_adopted(&self.state_db, &scope_root) {
                 // The look that says what the slice read is on its way.
                 return Ok(false);
             }
-            if marker.is_none() || marker != crate::root_identity::marker_stamp(&scope_root) {
+            if folder.is_none() || *folder != folder_at(&scope_root) {
                 // Another folder was at the path, and the adopted one is
                 // back before a check saw that.
                 return Err(crate::reconcile_walk::WalkError::RootInDoubt);
             }
-            // A worker read the marker file of that moment, and it is the
-            // one of the profile: a program only wrote it again. The walk
-            // goes on from its place, or a scan would start from nothing
-            // each time.
+            // The slice ended in the folder that a worker found to be the
+            // one of the profile: a program only wrote its marker again.
+            // The walk goes on from its place, or a scan would start from
+            // nothing each time.
             self.walk_in_doubt = None;
         }
         if needs_new_walker {
@@ -11559,7 +11565,7 @@ impl DaemonRuntime {
         // the root now, and the slice counts when it was the adopted one.
         if done.is_ok() && !crate::root_identity::local_root_is_adopted(&self.state_db, &scope_root)
         {
-            self.walk_in_doubt = Some(crate::root_identity::marker_stamp(&scope_root));
+            self.walk_in_doubt = Some(folder_at(&scope_root));
             self.last_root_check_inst = None;
             return Ok(false);
         }
@@ -12024,6 +12030,16 @@ impl DaemonRuntime {
         }
         Ok(())
     }
+}
+
+/// What tells the folder that is at `root` now from another one, if
+/// anything does. On a volume that gives nothing it is the state of the
+/// marker file, which another write of the marker changes.
+fn folder_at(root: &Path) -> Option<String> {
+    crate::root_identity::what_tells_the_folder(root)
+        .ok()
+        .flatten()
+        .or_else(|| crate::root_identity::marker_stamp(root).map(|stamp| format!("{stamp:?}")))
 }
 
 /// A walk of `folder` is due. When the folder left this device while its
@@ -14238,7 +14254,12 @@ mod tests {
     struct ListingHold {
         held: Mutex<bool>,
         released: Condvar,
+        /// Runs one time before a listing, after as many other listings
+        /// as the number says.
+        first: Mutex<Option<(usize, WorkBeforeAListing)>>,
     }
+
+    type WorkBeforeAListing = Box<dyn FnOnce() + Send>;
 
     impl ListingHold {
         fn set(&self, held: bool) {
@@ -14247,6 +14268,17 @@ mod tests {
         }
 
         fn wait(&self) {
+            let mut first = self.first.lock().expect("hold");
+            match first.as_mut() {
+                Some((0, _)) => {
+                    if let Some((_, work)) = first.take() {
+                        work();
+                    }
+                }
+                Some((listings, _)) => *listings -= 1,
+                None => {}
+            }
+            drop(first);
             let mut held = self.held.lock().expect("hold");
             while *held {
                 held = self.released.wait(held).expect("hold");
@@ -23781,6 +23813,113 @@ mod tests {
         });
     }
 
+    /// The cloud has a new file, and another folder at the path of the
+    /// local root holds its name in other capitals for one slice of a walk.
+    /// That file is none of the profile, so the new one comes down under
+    /// its own name, and not as a conflict copy.
+    #[test]
+    fn a_file_of_another_folder_makes_no_conflict_copy() {
+        let (mut fixture, hold) = BidirectionalFixture::new_with_listing_hold();
+        if !crate::name_collision::folds_case_at(&fixture.watch_root) {
+            return;
+        }
+        fixture.tick(6_000);
+        std::fs::write(fixture.cloud_root.join("Report.txt"), b"in the cloud").expect("cloud");
+        fixture.runtime.enable_transfer_workers(None);
+        hold.set(true);
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("schedule a scan");
+        crate::test_wait::until("the first listing is asked for", || {
+            fixture.tick(1);
+            fixture
+                .runtime
+                .reconcile_walker
+                .as_ref()
+                .is_some_and(|walker| walker.waits_for_a_listing())
+        });
+        let away = local_root_leaves(&mut fixture);
+        crate::root_identity::another_folder_at(&fixture.watch_root);
+        std::fs::write(
+            fixture.watch_root.join("report.txt"),
+            b"of the other folder",
+        )
+        .expect("a file of the other folder");
+        hold.set(false);
+        the_listing_lands(&mut fixture);
+        crate::test_wait::until("the slice that read the other folder", || {
+            fixture.tick(1);
+            fixture.runtime.walk_in_doubt.is_some()
+        });
+        local_root_returns(&fixture, &away);
+        let here = fixture.watch_root.join("Report.txt");
+        crate::test_wait::until("the new file", || {
+            fixture.tick(1_000);
+            here.exists() && fixture.runtime.state_db().queue_depth().expect("depth") == 0
+        });
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        let of_the_cloud = [("Report.txt".to_string(), "in the cloud".to_string())];
+        assert_eq!(files_of_the_user(&fixture.watch_root), of_the_cloud.into());
+    }
+
+    /// A walk gives a file on this device the capitals of the cloud, and
+    /// another folder takes the path before the slice ends. What the slice
+    /// saw does not count, and the walk starts again. The rename was made
+    /// all the same, so it is in the report of the tick.
+    #[test]
+    fn a_rename_counts_when_the_rest_of_its_slice_does_not() {
+        let (mut fixture, hold) = BidirectionalFixture::new_with_listing_hold();
+        if !crate::name_collision::folds_case_at(&fixture.watch_root) {
+            return;
+        }
+        fixture.tick(6_000);
+        std::fs::create_dir(fixture.watch_root.join("sub")).expect("folder");
+        fixture.write_local("notes.txt", b"synced");
+        fixture.write_local("sub/kept.txt", b"synced");
+        fixture.converge(12);
+        std::fs::rename(
+            fixture.cloud_root.join("notes.txt"),
+            fixture.cloud_root.join("NOTES.txt"),
+        )
+        .expect("other capitals in the cloud");
+        fixture.root_check_just_ran();
+        let away = fixture._temp.path().join("away");
+        let (root, gone) = (fixture.watch_root.clone(), away.clone());
+        *hold.first.lock().expect("hold") = Some((
+            1,
+            Box::new(move || {
+                std::fs::rename(&root, &gone).expect("the local folder leaves");
+                std::fs::create_dir(&root).expect("another folder");
+            }),
+        ));
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("schedule a scan");
+        let mut moves = 0;
+        crate::test_wait::until("the slice that lost the folder", || {
+            moves += fixture.tick(1).moves;
+            away.exists()
+        });
+        assert!(fixture.runtime.walk_in_doubt.is_some());
+        local_root_returns(&fixture, &away);
+        crate::test_wait::until("the end of the scan", || {
+            moves += fixture.tick(1_000).moves;
+            fixture.runtime.reconcile_walker.is_none()
+                && fixture.runtime.running_reconcile_intent_id.is_none()
+                && fixture.runtime.state_db().queue_depth().expect("depth") == 0
+        });
+        assert_eq!(moves, 1);
+        let names: Vec<String> = files_of_the_user(&fixture.watch_root)
+            .into_keys()
+            .map(|name| name.replace('\\', "/"))
+            .collect();
+        assert_eq!(names, ["NOTES.txt", "sub/kept.txt"]);
+    }
+
     /// A program writes the marker file of the adopted folder again, with
     /// the same content, while a scan runs. No worker read that file yet,
     /// so the slice is in doubt. The scan keeps its place all the same:
@@ -23818,6 +23957,8 @@ mod tests {
             fixture.runtime.walk_in_doubt.is_some()
         });
         assert_eq!(path_questions(&fixture), Vec::new(), "nothing counts yet");
+        // And one more time, before a worker read what the first wrote.
+        touch_marker(&fixture.watch_root);
         crate::test_wait::until("the end of the scan", || {
             fixture.tick(100);
             fixture.runtime.reconcile_walker.is_none()
@@ -38585,41 +38726,118 @@ mod tests {
         assert!(!fixture.runtime.cloud_root_ready);
     }
 
-    /// The marker of the cloud folder cannot be read. That says nothing
-    /// about another folder: nobody is asked, nothing syncs, the status is
-    /// an error, and the work goes on when the marker can be read.
+    /// The marker of one of the two folders cannot be read. That says
+    /// nothing about another folder: nobody is asked, nothing syncs, the
+    /// status is an error, and the work goes on when the marker can be read.
     #[cfg(unix)]
     #[test]
-    fn work_waits_with_no_try_spent_while_the_marker_of_the_cloud_root_cannot_be_read() {
+    fn work_waits_with_no_try_spent_while_the_marker_of_a_root_cannot_be_read() {
         use std::os::unix::fs::PermissionsExt;
-        let (mut fixture, _) = a_synced_profile(vapor_shared::SyncMode::TwoWay, &["synced.txt"]);
-        let marker = vapor_providers::root_marker::marker_path(&fixture.cloud_root);
-        let mode = |mode| {
-            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(mode)).expect("mode");
-        };
-        mode(0o000);
-        if std::fs::read(&marker).is_ok() {
-            // No permission stops this user.
-            return;
-        }
-        std::fs::write(fixture.watch_root.join("new.txt"), b"a new file").expect("new file");
-        for _ in 0..180 {
-            fixture.tick(1_000);
-        }
-        assert!(!fixture.cloud_root.join("new.txt").exists());
-        assert_no_try_was_spent(&fixture, "an unreadable marker");
-        let status = fixture.runtime.app.snapshot();
-        assert_eq!(status.run_state, vapor_shared::RunState::Error);
-        assert!(
-            status.reason.contains("cannot read the root marker"),
-            "the status says why: {}",
-            status.reason
-        );
-        let open = fixture.runtime.state_db().decisions(false).expect("read");
-        assert!(open.is_empty(), "nobody is asked: {open:?}");
+        for of_the_cloud in [true, false] {
+            let case = format!("the marker of the cloud root: {of_the_cloud}");
+            let (mut fixture, _) =
+                a_synced_profile(vapor_shared::SyncMode::TwoWay, &["synced.txt"]);
+            let marker = vapor_providers::root_marker::marker_path(if of_the_cloud {
+                &fixture.cloud_root
+            } else {
+                &fixture.watch_root
+            });
+            let mode = |mode| {
+                std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(mode))
+                    .expect("mode");
+            };
+            mode(0o000);
+            if std::fs::read(&marker).is_ok() {
+                // No permission stops this user.
+                return;
+            }
+            if !of_the_cloud {
+                // The next check of the root is the first to read it.
+                fixture.runtime.last_root_check_inst = None;
+                fixture.tick(1_000);
+            }
+            std::fs::write(fixture.watch_root.join("new.txt"), b"a new file").expect("new file");
+            for _ in 0..180 {
+                fixture.tick(1_000);
+            }
+            assert!(!fixture.cloud_root.join("new.txt").exists(), "{case}");
+            assert_no_try_was_spent(&fixture, &case);
+            let status = fixture.runtime.app.snapshot();
+            assert_eq!(status.run_state, vapor_shared::RunState::Error, "{case}");
+            let why = if of_the_cloud {
+                "cannot read the root marker"
+            } else {
+                "permission denied"
+            };
+            assert!(
+                status.reason.contains(why),
+                "{case}: the status says why: {}",
+                status.reason
+            );
+            let open = fixture.runtime.state_db().decisions(false).expect("read");
+            assert!(open.is_empty(), "{case}: nobody is asked: {open:?}");
+            assert!(!fixture.runtime.deferred_scans_can_be_released(), "{case}");
 
-        mode(0o644);
-        let sent = fixture.cloud_root.join("new.txt");
-        assert!(fixture.tick_until(6_000, |_| sent.exists()));
+            mode(0o644);
+            let sent = fixture.cloud_root.join("new.txt");
+            assert!(fixture.tick_until(6_000, |_| sent.exists()), "{case}");
+        }
+    }
+
+    /// The user removes a synced folder, and makes one with other capitals
+    /// a moment later. On a volume that folds case the cloud folder gets the
+    /// new name, and the files that the user removed leave the cloud with no
+    /// scan of everything.
+    #[test]
+    fn files_removed_with_a_folder_leave_the_cloud_when_another_spelling_of_it_comes() {
+        // `package.json` has a shorter quiet window than its folder, so its
+        // upload can carry the move before a deletion is in the queue.
+        for (new_file, seconds_between) in [
+            (None, 0),
+            (None, 2),
+            (Some("new.txt"), 0),
+            (Some("new.txt"), 1),
+            (Some("new.txt"), 2),
+            (Some("package.json"), 0),
+        ] {
+            let case = format!("new file: {new_file:?}, after {seconds_between} s");
+            let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+            if !crate::name_collision::folds_case_at(&fixture.watch_root) {
+                return;
+            }
+            let run = |fixture: &mut BidirectionalFixture, seconds: u64| {
+                for _ in 0..seconds {
+                    let now = timestamp_ms(fixture.now_ms + 1_000);
+                    fixture.feed.set_poll_time(now);
+                    fixture.tick(1_000);
+                }
+            };
+            run(&mut fixture, 6);
+            let old = fixture.watch_root.join("Docs");
+            std::fs::create_dir(&old).expect("folder");
+            for name in ["a.txt", "b.txt"] {
+                std::fs::write(old.join(name), name).expect("file");
+            }
+            run(&mut fixture, 60);
+            let synced = files_of_the_user(&fixture.cloud_root);
+            assert_eq!(synced.len(), 2, "{case}: {synced:?}");
+
+            std::fs::remove_dir_all(&old).expect("the user removes the folder");
+            run(&mut fixture, seconds_between);
+            let new = fixture.watch_root.join("docs");
+            std::fs::create_dir(&new).expect("another folder");
+            if let Some(name) = new_file {
+                std::fs::write(new.join(name), "new").expect("file");
+            }
+            run(&mut fixture, 60);
+
+            let here = files_of_the_user(&fixture.watch_root);
+            assert_eq!(
+                here.len(),
+                usize::from(new_file.is_some()),
+                "{case}: {here:?}"
+            );
+            assert_eq!(files_of_the_user(&fixture.cloud_root), here, "{case}");
+        }
     }
 }

@@ -1168,11 +1168,17 @@ entry, and the index rows follow it to the new spelling. The index
 keeps the folders that its rows are in, with their names folded, so
 the look for another spelling of a folder costs two seeks however many
 rows the folder holds. Other intents
-under the same entry wait for that move. When the cloud has nothing
+under the same entry wait for that move. A deletion under the old
+spelling is one of them when the user removes `Docs` and makes `docs` a
+moment later. After the move it finds no row. So each such move of a
+folder asks for the walk of the folder, and the walk removes from the
+cloud what the user removed. When the cloud has nothing
 under the old name, or already has the new one, the rows of the old
 spelling are dropped and the walk of the folder settles the names; with
 no row, every file of the folder is compared as a file that never
-synced, which keeps the data of both sides. "Nothing under the old
+synced, which keeps the data of both sides. Only the rows of a move that
+the cloud is owed from another folder stay: they go to the new spelling,
+and that move is next. "Nothing under the old
 name" counts only as the word of the adopted cloud root: the worker
 reads the identity of the root after the move, and when the root is
 away, swapped, or cannot be read, the rows stay and the rename waits
@@ -1332,7 +1338,9 @@ from the refusal alone.
   does not wait for an upload that waits for it, and an upload that waits
   with no deletion in the queue asks for a walk. When a hidden file keeps
   the old cloud folder, the rows of the files that neither side has go, so
-  the wait ends with a question. Other capitals of a folder go to the
+  the wait ends with a question. When another device moved a folder out of
+  it in that moment, and the feed did not say so yet, the files of that
+  folder are at both places afterwards. Other capitals of a folder go to the
   cloud before a move into it that the cloud is owed. One limit: a folder in
   which a rule hides every file, and that gets other capitals here as a
   synced file moves in, keeps the capitals of the cloud.
@@ -3452,19 +3460,24 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   first contact, because its mark tells it from another card.
 - **The questions about paths.** What is at a path says something about
   the profile only in the folder that the profile adopted. While the
-  local root is missing, replaced, unknown, or not looked at yet after a
-  start, the open questions stay as they are, and the list shows them.
+  local root is missing, replaced, unknown, not readable, or not looked at
+  yet after a start, the open questions stay as they are, and the list shows them.
   An answer waits for the root, and an answer to a `conflict`, which the
   command applies itself, is refused with the reason. A root can also be
   swapped between two checks. So the daemon looks at the root again
   after it read the versions of a conflict, after each slice of a walk,
-  before the plan of an intent goes on with an answer of the cloud, and
+  before a walk gives a cloud file a conflict name because a file here
+  holds its name in other capitals, before the plan of an intent goes on with an answer of the cloud, and
   before an intent asks what a name is. When the folder is not the
   adopted one, the read counts for nothing: the question stays, the walk
   starts again later, and the intent waits. A slice that ends while the
   marker file is one that no worker read yet stays with its walk until a
-  worker read it. When it is the marker of the profile, which a program
-  only wrote again, the slice counts and the walk goes on from its place.
+  worker read it. When it is the marker of the profile, and the folder is
+  the one that the slice ended in, a program only wrote the marker again,
+  one time or more. The slice counts then, and the walk goes on from its
+  place. On a volume that gives a folder no creation time and no mark,
+  the state of the marker file tells the folder, and a second write of it
+  starts the walk again.
   When the root is back, one look at the conflicts and the scan of the
   return bring the questions into line with the disk.
   An answer of the cloud is of the adopted cloud folder, or it is no
@@ -3621,7 +3634,8 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   say which folder is there does not end that wait for a profile that
   adopted no folder yet: the guards have nothing to compare. A marker that cannot be
   read (a folder the OS has not let Vapor into) counts as a root that
-  cannot be reached, not as a replaced one. A root that is held for
+  cannot be reached, not as a replaced one: the profile waits, nobody is
+  asked, and the status names the cause until a look reads the marker. A root that is held for
   either question is checked again at the same pace. An event that the
   watcher gives for the local root itself, of any kind, starts a check
   of the root at once and is never a transfer: a root that went away
