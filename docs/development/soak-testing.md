@@ -266,8 +266,9 @@ the highest of the second quarter; in the first one the daemon fills its
 caches. The last may be 10% and 4 MiB higher, which leaves room for a
 larger burst. More is a `memory-growth` violation, which fails the run
 at its end and freezes nothing. A run of less than 40 minutes is not
-judged, and neither is one in which a fault killed the daemon: a new
-process starts with fresh memory. So the `pull-only-bulk` cell judges it
+judged, and neither is one in which the daemon ended: a new process
+starts with fresh memory. A daemon that ends with no fault behind it is a
+`daemon-ended` violation. So the `pull-only-bulk` cell judges it
 for a release. The report always holds an answer (`slo.memory`):
 `settled` or `grew` with both figures, or `not-judged` with the reason.
 Each phase holds its highest memory, and the memory and the threads at
@@ -293,7 +294,7 @@ before you call it a leak:
    ```
 
    At the end of that file, `system` less the free bytes (`fast` and
-   `rest`) is what the daemon uses.
+   `rest`), plus the blocks of `mmap`, is what the daemon uses.
 3. What the daemon uses grows while the number of files stays the same:
    that is a leak, and a finding as any other. Only the free bytes grow:
    the allocator holds them. On Linux many arenas do that, and the daemon

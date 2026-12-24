@@ -621,10 +621,12 @@ pub(super) enum NextSweep {
 
 /// The object that `entry` of the comparing area holds, by its path in the
 /// cloud folder: the way down to the first folder that holds not just one.
+/// A link is an object, and nothing behind it is looked at.
 fn object_in(entry: &Path) -> PathBuf {
+    let is_a_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|there| there.is_dir());
     let mut at = entry.to_path_buf();
-    while let Ok(children) = fs::read_dir(&at) {
-        let mut children = children.flatten();
+    while is_a_folder(&at) {
+        let mut children = fs::read_dir(&at).into_iter().flatten().flatten();
         let (Some(only), None) = (children.next(), children.next()) else {
             break;
         };
@@ -796,6 +798,10 @@ enum TrashSays {
     Unknown(String),
 }
 
+/// How far a clock may go back between the note of a deletion and the name
+/// of its folder in the trash.
+const A_CLOCK_THAT_WENT_BACK_MS: u64 = 60 * 60 * 1_000;
+
 impl TrashSays {
     /// Looks where the trash of the cloud folder `root` can hold the object
     /// of `record`: at the path `relative` in each day since the deletion
@@ -822,13 +828,16 @@ impl TrashSays {
                 continue;
             }
             let day = trash.join(day);
-            // A folder from before the deletion holds another one. On a
-            // share each deletion has a folder of its own, so they are many.
+            // A folder from long before the deletion holds another one. On
+            // a share each deletion has a folder of its own, so they are
+            // many. A clock can go back a little in between.
             let own_folders = unread.entries(&day).into_iter().filter(|entry| {
                 let name = entry.file_name();
                 name.to_str()
                     .and_then(cloud_trash::own_folder_ms)
-                    .is_some_and(|made_at| made_at >= record.noted_at_ms())
+                    .is_some_and(|made_at| {
+                        made_at.saturating_add(A_CLOCK_THAT_WENT_BACK_MS) >= record.noted_at_ms()
+                    })
             });
             let own_folders: Vec<_> = own_folders.map(|entry| entry.path()).collect();
             for folder in std::iter::once(day).chain(own_folders) {
@@ -1801,6 +1810,21 @@ mod tests {
         assert!(warned[0].starts_with("Could not check"), "{warned:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_object_of_an_entry_is_never_behind_a_link() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("mine.txt"), b"mine").expect("a file of the user");
+        let entry = temp.path().join("entry");
+        fs::create_dir_all(entry.join("docs")).expect("entry");
+        std::os::unix::fs::symlink(&outside, entry.join("docs/link")).expect("link");
+        assert_eq!(object_in(&entry), Path::new("docs/link"));
+        fs::write(entry.join("docs/b.txt"), b"b").expect("a second one");
+        assert_eq!(object_in(&entry), Path::new("docs"));
+    }
+
     /// The last look is the one time that a person hears of the file.
     #[cfg(unix)]
     #[test]
@@ -1880,10 +1904,11 @@ mod tests {
             TrashSays::Ended
         );
 
-        // A folder of its own from before the deletion holds another one,
-        // and is not asked.
+        // A folder of its own from long before the deletion holds another
+        // one, and is not asked.
+        let noted = 5_000 + A_CLOCK_THAT_WENT_BACK_MS;
         let record: DiskDeletion =
-            serde_json::from_str(&records_of_each_kind(&cloud.root, 5_000)[0]).expect("a record");
+            serde_json::from_str(&records_of_each_kind(&cloud.root, noted)[0]).expect("a record");
         let trash = super::super::cloud_trash_root(&cloud.root);
         for own in ["~4999-0", "~5000-0"] {
             fs::create_dir_all(trash.join(days[1]).join(own)).expect("a folder of its own");

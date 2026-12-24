@@ -97,7 +97,7 @@ in its pull request and in the documents under `docs/`.
 - A folder renamed after a few edits in it is still one move in the cloud, and the edits go up after it. A file renamed or moved while its transfer waits behind large files keeps its cloud object: Vapor waits up to 5 minutes, not 9 seconds, before it removes the old name.
 - `vapor config set` refuses a limit outside its range, as `vapor profiles set` does. New `userActivity` says who is at a device with no keyboard signal, such as a server. Breaking: a first profile that moves into `profiles` takes the top-level `provider` and `syncMode` with it.
 - `vapor config set autoLaunch false` and `vapor init --auto-launch off` now stop Vapor from starting at login, and `true` starts it, as the switch in the app does. A command run with another `VAPOR_DIR` or `HOME` never changes the service of the real install.
-- On Linux the daemon gives memory back that it does not use: after 40 minutes of work with many small files it holds about half of what it held before.
+- On Linux the daemon holds less memory: about half as much after 40 minutes of work with many small files.
 
 ### Fixed
 

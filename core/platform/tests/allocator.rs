@@ -27,6 +27,7 @@ fn many_threads_share_two_arenas_unless_the_environment_says_another_number() {
             .expect("a number")
     };
     assert_eq!(arenas_with(None), 2);
+    assert_eq!(arenas_with(Some("")), 2);
     assert_eq!(arenas_with(Some("5")), 5);
 }
 

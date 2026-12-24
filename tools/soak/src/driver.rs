@@ -236,6 +236,8 @@ pub struct Driver {
     /// Where the throttle walk holds the inputs now.
     throttle_station: Option<Station>,
     crashes: u32,
+    /// How often the daemon was gone and no fault had ended it.
+    ended_by_itself: u32,
     /// The `config-reload` faults whose two changes the daemon applied.
     config_reloads_applied: u64,
     phase_index: usize,
@@ -474,6 +476,7 @@ impl Driver {
             cycles_done: 0,
             throttle_station: None,
             crashes: 0,
+            ended_by_itself: 0,
             config_reloads_applied: 0,
             phase_index: 0,
             phase_name: "provision".to_string(),
@@ -1028,9 +1031,9 @@ impl Driver {
         {
             self.violations.push(violation);
         }
-        self.memory = self
-            .health
-            .memory_verdict(self.started.elapsed(), self.crashes);
+        self.memory =
+            self.health
+                .memory_verdict(self.started.elapsed(), self.crashes, self.ended_by_itself);
         self.note(format!("memory: {}", self.memory));
         if matches!(self.memory, MemoryVerdict::Grew(_)) {
             self.violations.push(Violation {
@@ -2101,12 +2104,22 @@ impl Driver {
         }
     }
 
-    /// Restarts a dead daemon, fails on a question the workload cannot
+    /// Restarts a daemon that ended, which is a violation: each fault that
+    /// ends it starts it again. Fails on a question the workload cannot
     /// have caused, and waits for the daemon to be running, so the run
     /// never hangs on a state the workload itself caused.
     fn ensure_daemon_working(&mut self, deadline: Instant) -> Result<(), Failure> {
         if self.daemon_pid().is_none() {
-            self.note("daemon is not running; restarting it");
+            self.note("daemon-ended: the daemon ended by itself; restarting it");
+            self.ended_by_itself += 1;
+            self.violations.push(Violation {
+                kind: "daemon-ended".to_string(),
+                path: String::new(),
+                detail: format!(
+                    "no fault had ended the daemon in phase {} ({})",
+                    self.phase_index, self.phase_name
+                ),
+            });
             self.start_daemon()?;
         }
         self.refuse_unexpected_decisions()?;

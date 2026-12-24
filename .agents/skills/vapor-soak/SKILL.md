@@ -98,8 +98,9 @@ order and quote what you find:
    the doc pointer that proves it). Hand off to the `vapor-debug`
    skill for the product side.
 
-A `memory-growth` violation comes at the end of a run and freezes
-nothing: the daemon is stopped. `docs/development/soak-testing.md`
+A `daemon-ended` violation (the daemon ended and no fault had done it)
+and a `memory-growth` violation freeze nothing: the run goes on to its
+end and fails there. `docs/development/soak-testing.md`
 ("Health and SLOs") says how to tell a leak from memory that the
 allocator holds.
 

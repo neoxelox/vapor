@@ -10,11 +10,12 @@ const ARENAS: libc::c_int = 2;
 /// the memory that it used.
 ///
 /// Call it before the process starts a thread: an arena that is there
-/// stays. A person who set `MALLOC_ARENA_MAX` decided already, and the
-/// allocator read it at the start. The other hosts have no such arenas.
+/// stays. A person who set the number in the environment decided already,
+/// and the allocator read it at the start. The other hosts have no such
+/// arenas.
 pub fn share_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+    if !the_environment_says_a_number() {
         // SAFETY: `mallopt` takes two integers and touches no memory of the
         // caller. A value that it does not take changes nothing.
         #[allow(unsafe_code)]
@@ -22,4 +23,15 @@ pub fn share_arenas() {
             libc::mallopt(libc::M_ARENA_MAX, ARENAS);
         }
     }
+}
+
+/// Whether one of the two variables that glibc reads names the arenas. An
+/// empty one names nothing.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn the_environment_says_a_number() -> bool {
+    let value = |name| std::env::var_os(name).unwrap_or_default();
+    !value("MALLOC_ARENA_MAX").is_empty()
+        || value("GLIBC_TUNABLES")
+            .to_string_lossy()
+            .contains("glibc.malloc.arena_max")
 }

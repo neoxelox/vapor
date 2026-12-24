@@ -76,7 +76,7 @@ impl MemoryVerdict {
 /// Before the end of a run, and in a report from before this field.
 impl Default for MemoryVerdict {
     fn default() -> Self {
-        Self::not_judged("the run did not come to its end")
+        Self::not_judged("the run did not come to its end, or its report is older than this check")
     }
 }
 
@@ -231,10 +231,15 @@ impl HealthMonitor {
     }
 
     /// How the memory went over a run of length `run`, in which faults
-    /// killed the daemon `crashes` times.
-    pub fn memory_verdict(&self, run: Duration, crashes: u32) -> MemoryVerdict {
-        // A crash starts a new process with fresh memory, and many short
+    /// killed the daemon `crashes` times, and it ended `by_itself` as often.
+    pub fn memory_verdict(&self, run: Duration, crashes: u32, by_itself: u32) -> MemoryVerdict {
+        // Each end starts a new process with fresh memory, and many short
         // ones say nothing about a daemon that runs for long.
+        if by_itself > 0 {
+            return MemoryVerdict::not_judged(format!(
+                "the daemon ended by itself ({by_itself} time(s))"
+            ));
+        }
         if crashes > 0 {
             return MemoryVerdict::not_judged(format!(
                 "a fault ended the daemon ({crashes} time(s))"
@@ -459,10 +464,9 @@ mod tests {
                     open_files: None,
                 })
                 .collect();
-            health.memory_verdict(Duration::from_secs(minutes * 60), crashes)
+            health.memory_verdict(Duration::from_secs(minutes * 60), crashes, 0)
         };
-        let is_settled =
-            |mib_at| matches!(verdict(HOUR, 0, mib_at), MemoryVerdict::Settled(_));
+        let is_settled = |mib_at| matches!(verdict(HOUR, 0, mib_at), MemoryVerdict::Settled(_));
         // The caches fill in the first quarter.
         assert!(is_settled(|at| 20 + at.min(14)));
         // A burst in the second half that is over, and a small one at the end.
@@ -483,6 +487,12 @@ mod tests {
         assert_eq!(
             verdict(HOUR, 3, |_| 34).to_string(),
             "not judged, a fault ended the daemon (3 time(s))"
+        );
+        assert_eq!(
+            HealthMonitor::new()
+                .memory_verdict(Duration::from_secs(3_600), 3, 1)
+                .to_string(),
+            "not judged, the daemon ended by itself (1 time(s))"
         );
         assert_eq!(
             verdict(30, 0, |_| 34).to_string(),
