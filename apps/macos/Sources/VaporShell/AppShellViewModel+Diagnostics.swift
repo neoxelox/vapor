@@ -204,10 +204,12 @@ extension AppShellViewModel {
       return .none
     }
     let held = list.files.filter(\.waitsForItsRules)
+    // A list that is cut can leave out the folder that waits.
+    let isCounted = held.isEmpty && !hasUnreadRules
     return .files(
       held: held, waiting: list.files.filter { !$0.hasFailed && !$0.waitsForItsRules },
       stopped: list.files.filter(\.hasFailed),
-      count: held.isEmpty ? list.blocked + list.failed : nil, isCut: list.isTruncated,
+      count: isCounted ? list.blocked + list.failed : nil, isCut: list.isTruncated,
       unread: list.unread)
   }
 

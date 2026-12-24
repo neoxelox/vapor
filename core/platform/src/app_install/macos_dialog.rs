@@ -48,7 +48,7 @@ pub(super) fn helper(text: &str) -> Result<Helper, AppInstallError> {
     authorization.ask()?;
     let stream = authorization.run_helper(start, text)?;
     // The rights go when this function ends: the helper runs by then.
-    Helper::started(stream, None).map_err(|error| AppInstallError::NoDialog(error.to_string()))
+    Helper::that_runs(stream).map_err(|error| AppInstallError::NoDialog(error.to_string()))
 }
 
 /// The function that starts a program as root, when this macOS has it.

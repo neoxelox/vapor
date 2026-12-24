@@ -35,8 +35,14 @@ struct IgnoredSection: View {
             identifier: AccessibilityID.Diagnostics.ignoredNone)
         }
         ForEach(unread.prefix(Self.shownRows)) { UnreadRulesEntry(viewModel: viewModel, row: $0) }
+        if unread.count > Self.shownRows {
+          DiagnosticsNote(
+            text: viewModel.localized(
+              "diagnostics_ignored_unread_more_format", Int64(Self.shownRows)),
+            identifier: AccessibilityID.Diagnostics.unreadRulesMore)
+        }
         list(rows)
-        if max(rows.count, unread.count) > Self.shownRows {
+        if rows.count > Self.shownRows {
           DiagnosticsNote(
             text: viewModel.localized("diagnostics_ignored_more_format", Int64(Self.shownRows)),
             identifier: AccessibilityID.Diagnostics.ignoredMore)

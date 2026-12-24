@@ -1211,7 +1211,7 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert!(login.status.success(), "{}", stderr(&login));
     let said = format!("{}{}", stdout(&login), stderr(&login));
     assert!(
-        said.contains(&format!("Signed profile {FIRST} in to gdrive.")),
+        said.contains(&format!("Signed profile {FIRST} in to Google Drive.")),
         "{said}"
     );
     let files = kept_files();

@@ -249,7 +249,7 @@ impl InitReport {
                     .cloud_root
                     .as_deref()
                     .unwrap_or("(cloud root not set)"),
-                profile.provider,
+                constants::provider::display_name(&profile.provider),
                 profile.sync_mode,
             ));
         }
@@ -598,7 +598,7 @@ fn first_sign_in(
         Ok(()) => sign_in(names::STATE_DONE, None),
         Err(refusal) => sign_in(
             names::STATE_FAILED,
-            Some(format!("{}: {}", account.provider, refusal.message)),
+            Some(format!("{provider}: {}", refusal.message)),
         ),
     })
 }
@@ -878,7 +878,8 @@ fn sign_in_step(
             return Ok(sign_in(
                 names::STATE_FAILED,
                 Some(format!(
-                    "{provider}: this host keeps no sign-in ({problem})"
+                    "{}: this host keeps no sign-in ({problem})",
+                    constants::provider::display_name(provider)
                 )),
             ));
         }
@@ -891,7 +892,11 @@ fn sign_in_step(
             Err(refusal) => {
                 return Ok(sign_in(
                     names::STATE_FAILED,
-                    Some(format!("{provider}: {}", refusal.message)),
+                    Some(format!(
+                        "{}: {}",
+                        constants::provider::display_name(provider),
+                        refusal.message
+                    )),
                 ));
             }
         }
@@ -1586,7 +1591,7 @@ mod tests {
             report.steps[0].detail.as_deref(),
             Some(
                 format!(
-                    "gdrive: the sign-in of profile '{FIRST}' cannot be stored now: the login keychain is locked"
+                    "Google Drive: the sign-in of profile '{FIRST}' cannot be stored now: the login keychain is locked"
                 )
                 .as_str()
             ),

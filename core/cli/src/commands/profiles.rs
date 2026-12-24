@@ -248,7 +248,7 @@ impl ProfilesListReport {
                     .cloud_root
                     .as_deref()
                     .unwrap_or("(cloud root not set)"),
-                profile.provider,
+                constants::provider::display_name(&profile.provider),
                 profile.sync_mode,
                 if profile.enabled { "" } else { ", disabled" },
             ));
@@ -476,7 +476,7 @@ impl AddOutcome {
             profile.id,
             profile.local_root.as_deref().unwrap_or_default(),
             profile.cloud_root.as_deref().unwrap_or_default(),
-            profile.provider,
+            constants::provider::display_name(&profile.provider),
             profile.sync_mode,
         );
         out.push_str("A running daemon starts it within a few seconds.\n");
@@ -1713,8 +1713,9 @@ pub fn change(
             // another.
             return Err(ProfilesError::Invalid(format!(
                 "the cloud folder of profile {profile_id} is a folder of {}; give the one of \
-                 {provider} with it: --provider {provider} --cloud <path>",
-                current.provider_kind.trim()
+                 {} with it: --provider {provider} --cloud <path>",
+                constants::provider::display_name(current.provider_kind.trim()),
+                constants::provider::display_name(provider)
             )));
         }
         let already = match change {

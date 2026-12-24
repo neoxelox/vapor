@@ -3718,9 +3718,9 @@ impl GoogleDriveProvider {
 
     /// The listing of `directory`, and whether it came to its end.
     /// `each_page` gets the entries of each page as it comes, and stops the
-    /// listing with `false`. One that stopped before its end is empty, and
-    /// binds no name to an object: a page after it can hold the object that
-    /// every lookup finds.
+    /// listing with `false`. One that stopped before its end is empty, binds
+    /// no name to an object, and reports no second file of a name: a page
+    /// after it can hold the object that every lookup finds.
     fn children_of(
         &self,
         directory: &RemotePath,
@@ -3776,6 +3776,9 @@ impl GoogleDriveProvider {
         // One entry for each name: the object that every lookup of that
         // path finds ([`names_the_path_first`]).
         let mut by_name: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
+        // The files that lost their name. Only the end of the listing says
+        // which object has it.
+        let mut left_out = Vec::new();
         let mut page_token: Option<String> = None;
         let now = SystemTime::now();
         loop {
@@ -3830,7 +3833,7 @@ impl GoogleDriveProvider {
                         // takes it out: nothing to ask about yet.
                         let young = twins::is_a_young_pair(&kept, &left, now);
                         if !young {
-                            self.report_duplicate(path.as_str(), &kept, &left);
+                            left_out.push(left);
                         }
                         // The file that lost the name stays in the
                         // cloud only. The user is asked about it, one
@@ -3857,6 +3860,11 @@ impl GoogleDriveProvider {
                 Some(_) if !goes_on => return Ok(Default::default()),
                 Some(token) => page_token = Some(token),
                 None => break,
+            }
+        }
+        for left in &left_out {
+            if let Some((path, kept)) = by_name.get(&left.name) {
+                self.report_duplicate(path.as_str(), kept, left);
             }
         }
         // What a listing reads in a folder that joins is not where its

@@ -12993,6 +12993,45 @@ fn an_account_keeps_the_contract_of_pages() {
     assert_eq!(transport.recorded_requests().len() - before, 8);
 }
 
+/// Three files have one name, and the one that syncs, which was made first,
+/// is on the second page. A listing that stops before that page does not
+/// know it, and leaves the report to one that reads everything.
+#[test]
+fn a_listing_that_stops_early_reports_no_second_file_of_a_name() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let x = |id: &str, day: u32| {
+        let made = format!("2026-12-0{day}T12:00:00.000Z");
+        made_at(&a_file(id, "x.txt", "root-folder"), &made)
+    };
+    let first_page = format!(
+        r#"{{"files":[{},{}],"nextPageToken":"page-2"}}"#,
+        x("second-id", 2),
+        x("third-id", 3)
+    );
+    crate::logging::seen::take_warnings();
+
+    transport.push_response(200, first_page.clone());
+    let ended = provider.enumerate_pages(&RemotePath::root(), &mut |_| false);
+    assert_eq!(ended, Ok(false));
+    assert_eq!(crate::logging::seen::take_warnings(), Vec::<String>::new());
+
+    transport.push_response(200, first_page);
+    transport.push_response(200, listed(&[x("first-id", 1)]));
+    let entries = provider.enumerate(&RemotePath::root()).expect("list");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id.as_deref(), Some("first-id"));
+    let warnings = crate::logging::seen::take_warnings();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for left in ["second-id", "third-id"] {
+        let names_both = format!("synced_file_id=first-id left_file_id={left}");
+        assert!(
+            warnings.iter().any(|line| line.ends_with(&names_both)),
+            "{left}: {warnings:?}"
+        );
+    }
+}
+
 /// An entry of a listing, made by Drive at `made`.
 fn made_at(entry: &str, made: &str) -> String {
     let open = entry.strip_suffix('}').expect("an object");

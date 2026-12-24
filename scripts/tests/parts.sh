@@ -401,6 +401,23 @@ case_a_commit_of_documents_takes_no_lane() {
   [[ "$(cat log)" == "lane build" ]] || fail "an empty commit runs $(cat log)"
 }
 
+# The worktrees of a clone share the hook, so it also runs on a branch
+# whose scripts are older.
+case_the_hook_works_with_older_scripts() {
+  prepare older
+  sed -i.bak -e 's/ | --branch//' -e '/--branch/d' scripts/lint.sh scripts/test.sh
+  rm scripts/*.bak
+  ! grep -e --branch scripts/lint.sh scripts/test.sh || fail "the scripts still know --branch"
+  git commit --quiet -am older
+  git update-ref refs/remotes/origin/main HEAD
+  echo second >core/daemon/src/lib.rs
+  git commit --quiet -am second
+  install_the_hook
+  : >log
+  git commit --quiet --amend -m reworded >commit.out 2>&1 || fail "$(cat commit.out)"
+  grep -qx 'rust/test run vapor-daemon' log || fail "an amend runs $(cat log)"
+}
+
 # A script that runs three parts side by side.
 prepare_chains() {
   here="$TEST_ROOT/$1"
@@ -461,14 +478,15 @@ ends_soon() {
   fail "the script does not end after the signal"
 }
 
-# The signal comes when a part runs and is not in the list yet.
+# The signal comes when a part runs and is not in the list yet. The part
+# after it does not start: it would have a second to say that it did.
 case_a_signal_reaches_a_part_that_just_started() {
   local script status=0
   prepare_chains starting true true
   sed -e "s|^    VAPOR_CHAINS_GROUPS+=.*|    : >'$here/between'; sleep 1\n&|" "$ROOT_DIR/scripts/chains.sh" >"$here/slow.sh"
   grep -q "between" "$here/slow.sh" || fail "the moment is not there"
   sed -i.bak "s|^source .*|source '$here/slow.sh'|; /^vapor_side_by_side/,\$d" "$here/chains.sh"
-  printf 'long_a() { sleep 300; }\nlong_b() { sleep 300; }\nvapor_side_by_side long a b\n' >>"$here/chains.sh"
+  printf 'long_a() { sleep 300; }\nlong_b() { : >"%s/second"; sleep 300; }\nvapor_side_by_side long a b\n' "$here" >>"$here/chains.sh"
   "$BASH" "$here/chains.sh" >"$here/out" 2>&1 &
   script=$!
   for ((i = 0; i < 1200; i++)); do [[ ! -e "$here/between" ]] || break; sleep 0.05; done
@@ -476,6 +494,7 @@ case_a_signal_reaches_a_part_that_just_started() {
   ends_soon "$script"
   wait "$script" || status=$?
   [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
+  [[ ! -e "$here/second" ]] || fail "a part starts after the signal"
 }
 
 # A shell that was just forked can lose a signal. This part does nothing
@@ -536,6 +555,7 @@ cases=(
   case_the_runner_starts_the_programs_of_the_named_crates
   case_a_commit_with_a_broken_test_is_refused
   case_a_commit_of_documents_takes_no_lane
+  case_the_hook_works_with_older_scripts
   case_the_parts_run_side_by_side
   case_with_few_cores_the_parts_run_in_order
   case_a_signal_reaches_a_part_that_just_started

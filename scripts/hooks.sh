@@ -64,8 +64,8 @@ set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 
 # Every worktree of the clone runs this hook. A branch from before
-# parts.sh checks the whole repository, and one from before heavy.sh has
-# no lock to take.
+# parts.sh checks the whole repository, one whose lint.sh has no --branch
+# gets --changed, and one from before heavy.sh has no lock to take.
 changed=()
 takes_a_lane=true
 if [[ -f "$REPO_ROOT/scripts/parts.sh" ]]; then
@@ -75,7 +75,7 @@ if [[ -f "$REPO_ROOT/scripts/parts.sh" ]]; then
   if git diff --cached --quiet; then
     # An amend after a rebase: what is in the checkout is not in the
     # commit, and the branch says what to check.
-    changed=(--branch)
+    ! grep -q -e --branch "$REPO_ROOT/scripts/lint.sh" || changed=(--branch)
   elif [[ "$(vapor_changed_parts --changed)" == docs ]]; then
     # It compiles nothing, so it waits for nobody.
     takes_a_lane=false

@@ -551,19 +551,29 @@ mod tests {
 
     #[test]
     fn a_folder_that_is_slow_holds_up_no_other_one() {
-        // The first folder answers only after the second one did, which
-        // is a copy of it with the same marker.
+        // The second folder is a copy of the first one with the same
+        // marker. It is found once files move in the first one, which
+        // ends only after the second one did.
+        let (first_moves, first_moved) = mpsc::channel::<()>();
         let (second_is_over, waits) = mpsc::channel::<()>();
+        let (first_moves, first_moved) = (Mutex::new(first_moves), Mutex::new(first_moved));
         let (second_is_over, waits) = (Mutex::new(second_is_over), Mutex::new(waits));
         let looks = look_with(
             &[folder("first", "id"), folder("second", "id")],
             LONG,
-            |folder| Ok((PathBuf::from(&folder.cloud_root), folder.cloud_root.clone())),
+            move |folder| {
+                if folder.cloud_root == "second" {
+                    lock(&first_moved).recv().expect("the first one");
+                }
+                let place = PathBuf::from(&folder.cloud_root);
+                Ok((place, folder.cloud_root.clone()))
+            },
             move |name| {
                 if name == "first" {
-                    waits.lock().expect("lock").recv().expect("the second one");
+                    lock(&first_moves).send(()).expect("sent");
+                    lock(&waits).recv().expect("the second one");
                 } else {
-                    second_is_over.lock().expect("lock").send(()).expect("sent");
+                    lock(&second_is_over).send(()).expect("sent");
                 }
                 Ok(true)
             },

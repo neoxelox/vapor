@@ -123,7 +123,8 @@ impl Display for AuthError {
             ),
             Self::NoSignIn { profile, provider } => write!(
                 f,
-                "the {provider} provider needs no sign-in, also not for profile '{profile}'"
+                "the {} provider needs no sign-in, also not for profile '{profile}'",
+                constants::provider::display_name(provider)
             ),
             Self::OtherProvider {
                 profile,
@@ -131,9 +132,11 @@ impl Display for AuthError {
                 requested,
             } => write!(
                 f,
-                "profile '{profile}' uses the {provider} provider, not {requested}; to sign in \
+                "profile '{profile}' uses the {} provider, not {}; to sign in \
                  for a new profile, give the id that it will have: --profile <new id>; to change \
-                 the provider of this profile, give its id: --profile {profile}"
+                 the provider of this profile, give its id: --profile {profile}",
+                constants::provider::display_name(provider),
+                constants::provider::display_name(requested)
             ),
             Self::Invalid(reason) => write!(f, "{reason}"),
             Self::CannotStoreNow { profile, reason } => write!(
@@ -625,8 +628,9 @@ pub fn require_switch_sign_in(
     Err(Refusal {
         code: constants::folders::REFUSAL_SIGN_IN_REQUIRED,
         message: format!(
-            "profile '{profile_id}' has no sign-in to {provider} yet; sign in first: vapor auth \
-             login --profile {profile_id} --provider {provider}"
+            "profile '{profile_id}' has no sign-in to {} yet; sign in first: vapor auth \
+             login --profile {profile_id} --provider {provider}",
+            constants::provider::display_name(provider)
         ),
     })
 }
@@ -838,12 +842,13 @@ fn switch_command(account: &Account) -> String {
 pub fn render_login(config: &VaporConfig, account: &Account) -> String {
     let said = format!(
         "Signed profile {} in to {}.",
-        account.profile_id, account.provider
+        account.profile_id,
+        constants::provider::display_name(&account.provider)
     );
     match select_profile(config, Some(&account.profile_id)) {
         Ok(profile) if profile.provider_kind.trim() != account.provider => format!(
             "{said} It still syncs with {}; change that with: {}",
-            profile.provider_kind.trim(),
+            constants::provider::display_name(profile.provider_kind.trim()),
             switch_command(account)
         ),
         _ => said,
@@ -853,7 +858,7 @@ pub fn render_login(config: &VaporConfig, account: &Account) -> String {
 /// What `vapor auth logout` says: about the sign-in to `provider`, or
 /// about every one of the profile.
 pub fn render_logout(profile_id: &str, provider: Option<&str>, removed: bool) -> String {
-    match (removed, provider) {
+    match (removed, provider.map(constants::provider::display_name)) {
         (true, None) => format!("Signed profile {profile_id} out."),
         (true, Some(provider)) => format!("Signed profile {profile_id} out of {provider}."),
         (false, None) => format!("Profile {profile_id} was not signed in."),
@@ -867,15 +872,16 @@ pub fn render_status(report: &AuthStatusReport) -> String {
     if report.profiles.is_empty() && report.pending.is_empty() {
         return "No sync profile yet, and no sign-in. Set Vapor up with: vapor init".to_string();
     }
-    let profiles = report
-        .profiles
-        .iter()
-        .map(|entry| format!("{} ({}): {}", entry.profile_id, entry.provider, entry.state));
+    let name = constants::provider::display_name;
+    let profiles = report.profiles.iter().map(|entry| {
+        let provider = name(&entry.provider);
+        format!("{} ({provider}): {}", entry.profile_id, entry.state)
+    });
     let pending = report.pending.iter().map(|account| {
         format!(
             "{} ({}): {}, for a profile that does not exist yet",
             account.profile_id,
-            account.provider,
+            name(&account.provider),
             constants::auth::STATE_SIGNED_IN
         )
     });
@@ -883,7 +889,7 @@ pub fn render_status(report: &AuthStatusReport) -> String {
         format!(
             "{} ({}): {}, for the change of the provider: {}",
             account.profile_id,
-            account.provider,
+            name(&account.provider),
             constants::auth::STATE_SIGNED_IN,
             switch_command(account)
         )
@@ -1857,7 +1863,7 @@ pub(super) mod tests {
         let config = config_with(&[("work", "filesystem")]);
         let said = render_login(&config, &account("work", "gdrive"));
         for part in [
-            "still syncs with filesystem",
+            "still syncs with Filesystem",
             "vapor profiles set work --provider gdrive --cloud <folder>",
         ] {
             assert!(said.contains(part), "{said}");
@@ -1865,12 +1871,12 @@ pub(super) mod tests {
         for config in [config_with(&[("work", "gdrive")]), VaporConfig::default()] {
             assert_eq!(
                 render_login(&config, &account("work", "gdrive")),
-                "Signed profile work in to gdrive."
+                "Signed profile work in to Google Drive."
             );
         }
         assert_eq!(
             render_logout("work", Some("gdrive"), false),
-            "Profile work was not signed in to gdrive."
+            "Profile work was not signed in to Google Drive."
         );
     }
 

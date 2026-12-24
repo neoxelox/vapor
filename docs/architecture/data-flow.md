@@ -668,9 +668,12 @@ files, the trash of that volume gives no room for 24 hours
 (`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
 room came back, and that another download used first, starts no such
 pause: what the downloads wrote meanwhile counts as room that came, and
-their claims do not count. A take that could remove nothing says that
-instead of days and bytes. The trash of the OS (`trash.useSystem`) is
-never touched.
+their claims do not count. One gap is left under such a snapshot: a
+step of up to 8 MiB of another download that ends during the take can
+look like room that came, when the take was for less than about two
+times that step. Then no pause starts, and a later look can take one
+more day. A take that could remove nothing says that instead of days and
+bytes. The trash of the OS (`trash.useSystem`) is never touched.
 
 ## Room in a cloud folder on a disk
 
@@ -2481,7 +2484,7 @@ A note ends in one of three ways:
 
 Each folder gets its look on a thread of its own, and all of them get 5 seconds together, so a disk that hangs holds up no other folder. A disk that does not answer in that time, or that refuses the move, gets its next look at the next start of the profile. A folder that another one replaced at the same path is not noted, because Vapor does not know where it went. The same holds for a link at the path that leads to another folder now.
 
-The removal of a profile looks into the folder that the profile has and into each noted one. It starts after the last look of the profile ended, or after the 5 seconds of a look whose disk hangs or is slow. A slow one can still go on then. No file is lost, because each move is one rename with no replace, but the log can say that a file stays there that did go back. The user can have moved the adopted folder with no run of the profile since, so the removal looks at the path in the configuration too. Two paths can lead to one folder, and the looks that start together never move files in it at the same time. A copy of the folder carries the same marker. When the user removes a profile that names the copy, and the disk of the adopted folder is unplugged or its marker is damaged, no line says that a file can wait there.
+The removal of a profile looks into the folder that the profile has and into each noted one. It starts after the last look of the profile ended, or after the 5 seconds of a look whose disk hangs or is slow. A slow one can still go on then. No file is lost, because no move replaces one, but the log can say that a file stays there that did go back. The user can have moved the adopted folder with no run of the profile since, so the removal looks at the path in the configuration too. Two paths can lead to one folder, and the looks that start together take turns there. Two mount points of one volume are the exception: the system gives the folder two resolved paths, so two looks can overlap in it, with the same line in the log. On a Linux volume with no rename that refuses a taken name, the file can then get a second name next to its own. A copy of the folder carries the same marker. When the user removes a profile that names the copy, and the disk of the adopted folder is unplugged or its marker is damaged, no line says that a file can wait there.
 
 **Putting back is the safe side.** The poll cannot tell why a version is in the trash. An earlier put-back of this device can have landed with its answer lost, and another device can then have deleted that version on purpose. The poll puts it back all the same, because keeping data wins over a deletion (`AGENTS.md` §4). The other device then deletes the file one more time.
 

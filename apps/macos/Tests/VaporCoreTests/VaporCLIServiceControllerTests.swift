@@ -1025,7 +1025,7 @@ func daemonStatusDecodesWhatDoesNotSyncAndWhy() throws {
 @Test
 func signInLeavesTheEndOfTheWaitToTheCLI() throws {
   let runner = ScriptedCLIRunner(
-    standardOutput: "Signed profile work in to gdrive.")
+    standardOutput: "Signed profile work in to Google Drive.")
   let controller = VaporCLIServiceController(runner: runner)
 
   try controller.signIn(profile: "work", cancellation: VaporCLICancellation())

@@ -372,7 +372,7 @@ private struct ProfileDetail: View {
   }
 
   private func cloudFolderSheet(_ browser: CloudBrowserModel) -> some View {
-    let providerName = provider?.name ?? profile.providerKind
+    let providerName = VaporConstants.Provider.displayName(forKind: profile.providerKind)
     return VStack(alignment: .leading, spacing: 12) {
       Text(viewModel.localized("profiles_settings_cloud_folders_title_format", profile.name))
         .font(.headline)

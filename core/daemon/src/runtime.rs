@@ -31033,7 +31033,7 @@ mod tests {
             volume,
             other,
             trash,
-        } = a_download_that_waits_for_the_trash();
+        } = a_download_that_waits_for_the_trash("new.bin");
 
         // The other download ends. The next look at the room starts this
         // one, and the oldest day goes.
@@ -31074,7 +31074,7 @@ mod tests {
             volume,
             other: _other,
             trash,
-        } = a_download_that_waits_for_the_trash();
+        } = a_download_that_waits_for_the_trash("new.bin");
         volume
             .others
             .store(45_000, std::sync::atomic::Ordering::SeqCst);
@@ -31109,7 +31109,7 @@ mod tests {
             volume,
             other: _other,
             trash: _trash,
-        } = a_download_that_waits_for_the_trash();
+        } = a_download_that_waits_for_the_trash("new.bin");
         emit_cloud_file(&fixture, "huge.bin", 60_000);
         assert!(
             fixture.tick_until(1_000, |fixture| {
@@ -31144,6 +31144,17 @@ mod tests {
         assert_eq!(times_the_user_was_told(&timeline), 2);
     }
 
+    /// The name of the file goes out of the reason, and the kind of the
+    /// wait stays in it.
+    #[test]
+    fn a_wait_for_the_trash_of_a_file_whose_name_reads_as_a_secret_is_no_error() {
+        let wait = a_download_that_waits_for_the_trash("bearer draft.bin");
+        let reason = &wait.fixture.runtime.app().snapshot().reason;
+        assert!(!reason.contains("draft"), "{reason}");
+        assert!(reason.contains(" needs "), "{reason}");
+        assert_eq!(times_the_user_was_told(&wait.timeline), 0);
+    }
+
     fn times_the_user_was_told(timeline: &crate::timeline::TimelineBuffer) -> usize {
         timeline
             .snapshot(None)
@@ -31152,8 +31163,8 @@ mod tests {
             .count()
     }
 
-    /// A profile with a download, `new.bin`, that waits for the download
-    /// of another profile to end and then for the trash.
+    /// A profile with a download that waits for the download of another
+    /// profile to end and then for the trash.
     struct WaitForTheTrash {
         fixture: BidirectionalFixture,
         timeline: Arc<crate::timeline::TimelineBuffer>,
@@ -31162,7 +31173,7 @@ mod tests {
         trash: crate::trash::LocalTrash,
     }
 
-    fn a_download_that_waits_for_the_trash() -> WaitForTheTrash {
+    fn a_download_that_waits_for_the_trash(name: &str) -> WaitForTheTrash {
         let mut fixture = BidirectionalFixture::new();
         let timeline = crate::timeline::TimelineBuffer::new(64);
         fixture.runtime.attach_timeline(timeline.clone());
@@ -31204,10 +31215,10 @@ mod tests {
         let other = room
             .claim(&fixture.watch_root.join("other.bin"), Some(8_000))
             .expect("fits");
-        emit_cloud_file(&fixture, "new.bin", 30_000);
+        emit_cloud_file(&fixture, name, 30_000);
         fixture.converge(4);
 
-        assert_eq!(landed_size(&fixture, "new.bin"), None);
+        assert_eq!(landed_size(&fixture, name), None);
         assert_eq!(trash().list().len(), 2, "no day went");
         let snapshot = fixture.runtime.app().snapshot();
         assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");

@@ -1093,9 +1093,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
 fn status_if_it_answers() -> Option<vapor_ipc::StatusResponse> {
     match ipc_cmd::status() {
         Ok(status) => Some(status),
-        Err(ipc_cmd::IpcCliError::DaemonNotRunning) => None,
         Err(error) => {
-            eprintln!("vapor: warning: {error}");
+            if !error.is_no_daemon() {
+                eprintln!("vapor: warning: {error}");
+            }
             None
         }
     }

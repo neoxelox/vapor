@@ -296,8 +296,9 @@ runners. What remains before Linux ships a surface:
       script needs a JavaScript engine to run it, which Linux does not
       ship: which one, and its size, is a question for the owner when
       the task starts.
-- The `vapor service` round-trip against a real `systemctl --user`
-  session (`cli.md` L2-6) and the rest of the Linux soak (TR-10).
+- The e2e scenario of the `vapor service` round-trip against a real
+  `systemctl --user` session (`cli.md` L2-6) and the rest of the Linux
+  soak (TR-10).
 
 ## Tests and tools
 
@@ -872,3 +873,45 @@ is not counted as open work (`README.md`).
       stays in the file. It has the effect of no key, so nothing
       behaves in another way. The fix is a store call that removes the
       key. Found in the review of the setup of the Mac app, 2026-12-14.
+- [ ] P-101 Close three gaps of the Linux service
+      (`core/platform/src/service/linux.rs`), which no surface ships
+      yet. `vapor service status` says that the service runs while
+      systemd waits to start it again after an end, which is up to 5
+      seconds. A line break in a path or in a value breaks the unit
+      file. No case of the contract has a path with a `%` or a `$` in
+      it. Done when the status names the wait, the unit file refuses or
+      escapes a line break, and the contract has both paths. Added
+      2026-12-23.
+- [ ] P-102 Run the e2e scenarios with a plain disk on Linux too. S96
+      and others ask for a macOS disk image (`Need::DiskImage`), and a
+      loop device (`Need::Disk`) is enough where the scenario does not
+      test a filesystem that only macOS makes. Done when each scenario
+      with a disk runs in the Ubuntu job or says why it cannot. Added
+      2026-12-23.
+- [ ] P-103 Cut the work for a disk that leaves or comes back inside a
+      sync folder into slices. The first scan that sees it marks all the
+      index rows under the disk in one statement. With more than 100 000
+      rows that took 0.4 to 0.8 seconds of one tick, measured in one run
+      of the change that built it. Done when the marks are made in
+      slices, as the other scans work, and a test counts the rows of one
+      tick. Added 2026-12-23.
+- [ ] P-106 Look into the folder at a `reattach`. When the user attaches
+      another folder to a mirror, and nothing in it syncs, the question
+      about the mirror does not say so. The first yes only gives it that
+      text, so the user answers two times. The idea: the worker that
+      adopts the folder for the answer looks into it, as at a first
+      contact, and the question gives the reason at once. The answers for
+      the cloud root and for the local root carry no look today
+      (`CloudRootOutcome::Answered`, `LocalRootTask::Reattach`). Found
+      while the yes to a mirror got its table
+      (`docs/architecture/sync-modes.md` §Safety), 2026-12-23.
+- [ ] P-107 End a secret program with the look that started it. A look
+      into the cloud from a command runs `vapord cloud` and stops it after
+      10 or 60 seconds. A program that `VAPOR_SECRETS_COMMAND` names, and
+      that waits for a person, stays until the person answers or closes
+      it; nobody reads its answer then. A fix must keep that a program
+      which asks on the terminal still gets its answer: the time limit of
+      the daemon (`limit_secret_commands`) puts the program into a process
+      group of its own, and a terminal stops a program in the background
+      that reads from it. Its 30 seconds are also longer than the shorter
+      look. This is from reading the code, not from a test, 2026-12-24.
