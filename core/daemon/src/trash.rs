@@ -5864,6 +5864,31 @@ mod tests {
         assert!(trash.list().is_empty());
     }
 
+    /// Another device saves a file on the share under the name that an item
+    /// had, and this device still remembers that the name is free.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_restore_on_a_share_replaces_no_file_that_another_device_just_saved() {
+        fs_ops::a_share::pretend();
+        let temp = TempDir::new().expect("temp");
+        let trash = managed(&temp);
+        let file = temp.path().join("plan.md");
+        fs::write(&file, b"plan").expect("a file");
+        let judged = Takes::TheJudged(size_and_time(&file).expect("a look"));
+        let Ok(Disposition::Managed(id)) =
+            trash.discard_only(&file, judged, "test", at(100), &|| true)
+        else {
+            panic!("the trash takes it");
+        };
+        fs_ops::a_share::another_device_saves(&file, b"saved on the share");
+
+        let beside = trash.restore(&id).expect("a restore");
+
+        assert_ne!(beside, file);
+        assert_eq!(fs::read(beside).expect("restored"), b"plan");
+        assert_eq!(fs::read(&file).expect("it stays"), b"saved on the share");
+    }
+
     /// Programs that have the files whose names end with `name` open.
     fn an_editor_has(name: &'static str) -> Arc<dyn OpenFiles> {
         Arc::new(vapor_platform::InMemoryOpenFiles::answering(move |path| {

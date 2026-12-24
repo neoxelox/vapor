@@ -143,18 +143,50 @@ pub fn volume_has_no_noclobber_rename(_error: &io::Error) -> bool {
 
 /// [`atomic_noclobber_rename`] for a file or a folder of the local side. A
 /// network share of a Mac has no such call and answers with an error for each
-/// name that is free. There a look at the name and a plain rename take its
-/// place. What another device saves under the name between the two is
-/// replaced, and so is a file that the look does not show: a Mac remembers
-/// for up to a minute what a folder of a share holds.
+/// name that is free. There a question to the server and a plain rename take
+/// its place. What another device saves under the name between the two is
+/// replaced: they are one round trip apart.
 pub fn noclobber_rename_on_this_device(from: &Path, to: &Path) -> io::Result<()> {
     match atomic_noclobber_rename(from, to) {
-        Err(error) if volume_has_no_noclobber_rename(&error) => match to.symlink_metadata() {
-            Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
-            Err(error) => Err(error),
-        },
+        Err(error) if volume_has_no_noclobber_rename(&error) => rename_when_free_now(from, to),
         done => done,
+    }
+}
+
+/// Asks the server for the name `to`, and renames when it is free. Both go
+/// through one open folder: another device can put a new folder at the path
+/// between the two, and the answer says nothing of that one.
+fn rename_when_free_now(from: &Path, to: &Path) -> io::Result<()> {
+    let name = Path::new(to.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let folder = OpenFolder::open(folder_of(to))?;
+    if !is_free_now(&folder, name)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    folder.take_in(from, name)
+}
+
+/// Whether nothing has the name `name` in `folder` at this moment. The
+/// system can remember for up to a minute that a name on a share is free, so
+/// this asks the server ([`OpenFolder::look_at`]).
+fn is_free_now(folder: &OpenFolder, name: &Path) -> io::Result<bool> {
+    match folder.look_at(name, &mut Asked::default()) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => {
+            // SMB and NFS know each call of the question. Another volume that
+            // does not says only what it says to a plain look.
+            let knows_no_question = volume_has_no_noclobber_rename(&error)
+                || matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                );
+            match folder.holds(name) {
+                // A link, or a file that this user may not read.
+                Ok(true) => Ok(false),
+                Ok(false) if knows_no_question => Ok(true),
+                _ => Err(error),
+            }
+        }
     }
 }
 
@@ -167,10 +199,25 @@ pub fn rename_to_a_name_of_vapor(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether a look at a name in `folder` can miss a file that another device
-/// saved up to a minute ago: a network share of a Mac. `true` when nobody can
-/// say.
-pub fn a_look_can_be_old_in(folder: &Path) -> bool {
+/// The file that has the name `path` at this moment. On a network share of a
+/// Mac the system can still know the file that another one replaced, so this
+/// asks the server there, and it is an error when another device has the file
+/// open to write ([`OpenFolder::look_at_file`]).
+pub fn node_now_at(path: &Path) -> io::Result<Option<NodeId>> {
+    let metadata = if a_look_can_be_old_in(folder_of(path)) {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let folder = OpenFolder::open(folder_of(path))?;
+        folder.look_at_file(Path::new(name))?.1
+    } else {
+        path.symlink_metadata()?
+    };
+    Ok(node_of_metadata(&metadata))
+}
+
+/// Whether what the system knows of `folder` can be up to a minute old,
+/// because another device can change it: a network share of a Mac. `true`
+/// when nobody can say.
+fn a_look_can_be_old_in(folder: &Path) -> bool {
     #[cfg(any(test, feature = "copy-hook"))]
     if a_share::is_pretended(folder) {
         return true;
@@ -184,11 +231,14 @@ pub fn a_look_can_be_old_in(folder: &Path) -> bool {
 /// the change time of an entry means.
 #[cfg(any(test, feature = "copy-hook"))]
 pub mod a_share {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::io;
     use std::path::{Path, PathBuf};
 
     thread_local! {
         static PRETENDED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static UNKNOWN: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+        static KNOWS_NO_QUESTION: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Each folder is on a share from now on, on this thread.
@@ -199,6 +249,40 @@ pub mod a_share {
     /// Only `folder` is on one. The cloud folder of a test is on a disk.
     pub fn pretend_under(folder: &Path) {
         PRETENDED.set(Some(folder.to_path_buf()));
+    }
+
+    /// Another device saves a new file as `path`, also over one that is
+    /// there. This one finds it when it asks the server for that name, from
+    /// this thread.
+    pub fn another_device_saves(path: &Path, body: &[u8]) {
+        UNKNOWN.with_borrow_mut(|files| files.push((path.to_path_buf(), body.to_vec())));
+    }
+
+    /// The question to the server for the name `name`.
+    pub(super) fn the_server_is_asked_for(name: &Path) {
+        for (path, body) in UNKNOWN.take() {
+            if path.file_name() != name.file_name() {
+                another_device_saves(&path, &body);
+                continue;
+            }
+            let new = path.with_file_name("saved-on-another-device");
+            std::fs::write(&new, body).expect("the file of the other device");
+            std::fs::rename(&new, &path).expect("its name");
+        }
+    }
+
+    /// The volume does not know a call of the question from now on, on this
+    /// thread.
+    pub fn knows_no_question() {
+        KNOWS_NO_QUESTION.set(true);
+    }
+
+    /// The question to the server for a folder.
+    pub(super) fn a_folder_is_asked_for() -> io::Result<()> {
+        match KNOWS_NO_QUESTION.get() {
+            true => Err(io::ErrorKind::Unsupported.into()),
+            false => Ok(()),
+        }
     }
 
     pub(super) fn is_pretended(path: &Path) -> bool {
@@ -4385,6 +4469,66 @@ mod volume_tests {
         assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&to).expect("it stays"), b"to");
 
+        std::fs::remove_file(&to).expect("the name is free");
+        noclobber_rename_on_this_device(&from, &to).expect("a free name");
+        assert_eq!(std::fs::read(&to).expect("renamed"), b"from");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_share_a_rename_replaces_no_file_that_the_system_does_not_know_of() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [from, to] = ["from.txt", "to.txt"].map(|name| temp.path().join(name));
+        std::fs::write(&from, b"from").expect("a file");
+        a_share::pretend();
+        a_share::another_device_saves(&to, b"saved on another device");
+
+        let taken = noclobber_rename_on_this_device(&from, &to).expect_err("a taken name");
+
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&from).expect("it stays"), b"from");
+        assert_eq!(
+            std::fs::read(&to).expect("it stays"),
+            b"saved on another device"
+        );
+    }
+
+    /// The look opens what has the name, and these cannot be opened.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_share_a_link_and_a_file_that_nobody_may_read_have_their_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [link, closed, free] = ["link", "closed", "free"].map(|name| temp.path().join(name));
+        std::os::unix::fs::symlink("nowhere", &link).expect("a link");
+        std::fs::write(&closed, b"closed").expect("a file");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("closed");
+
+        let folder = OpenFolder::open(temp.path()).expect("the folder");
+        for (path, is_free) in [(&link, false), (&closed, false), (&free, true)] {
+            let name = Path::new(path.file_name().expect("a name"));
+            assert_eq!(
+                is_free_now(&folder, name).expect("an answer"),
+                is_free,
+                "{name:?}"
+            );
+        }
+    }
+
+    /// A volume that another program serves can refuse a call of the question.
+    /// Nothing would come down there, and each file would be tried again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_that_knows_no_question_gets_a_plain_look() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let [from, to] = ["from.txt", "to.txt"].map(|name| temp.path().join(name));
+        std::fs::write(&from, b"from").expect("a file");
+        std::fs::write(&to, b"to").expect("a file");
+        a_share::pretend();
+        a_share::knows_no_question();
+
+        let folder = OpenFolder::open(temp.path()).expect("the folder");
+        assert!(!is_free_now(&folder, Path::new("to.txt")).expect("an answer"));
         std::fs::remove_file(&to).expect("the name is free");
         noclobber_rename_on_this_device(&from, &to).expect("a free name");
         assert_eq!(std::fs::read(&to).expect("renamed"), b"from");

@@ -8,8 +8,8 @@ use std::time::Duration;
 use crate::cli::Cli;
 use crate::host::Need;
 use crate::scenario::{
-    CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copy_exists, read_string,
-    write_file,
+    CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copies, conflict_copy_exists,
+    read_string, write_file,
 };
 use crate::scenarios::disks::trash_entry_of;
 use crate::share::{Protocol, Share, Turn};
@@ -20,7 +20,7 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "S283",
         name: "a-local-folder-on-a-share",
-        proves: "with the local folder on a network share, over SMB and over NFS, and the trash on: a file that the cloud removed goes to the trash of the share, and vapor trash restore brings it back to its name and to the cloud; a new version from the cloud lands and leaves no conflict copy; a file and a folder that get another name in the cloud get it on the share; and an answer to a conflict puts the chosen version under the name on both sides",
+        proves: "with the local folder on a network share, over SMB and over NFS, and the trash on: a file that the cloud removed goes to the trash of the share, and vapor trash restore brings it back to its name and to the cloud; a new version from the cloud lands and leaves no conflict copy; a file and a folder that get another name in the cloud get it on the share; an answer to a conflict puts the chosen version under the name on both sides; and a file that another device saves on the share under the name of a file that comes down at the same moment stays, 10 times, and so does the one that came down",
         needs: &[Need::NativeWatcher, Need::Filesystem, Need::Share],
         expect: Expect::Pass,
         run: a_local_folder_on_a_share,
@@ -149,6 +149,8 @@ fn a_local_folder_on_a_share(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Kept both versions");
     in_each(&|p| answer_a_conflict(ctx, &cli, p))?;
     settle(ctx)?;
+    in_each(&|p| two_files_take_one_name(p))?;
+    settle(ctx)?;
     in_each(&|p| {
         let blocked = cli.json(&["blocked", "--profile", &p.id, "--json"])?;
         ensure!(
@@ -219,6 +221,33 @@ fn answer_a_conflict(ctx: &Ctx, cli: &Cli, p: &OnAShare) -> Result<(), Failure> 
     p.both_have("clash.txt", &chosen)?;
     ctx.wait_absent(&p.there(&copy), CONVERGE_TIMEOUT)?;
     ctx.wait_absent(&p.cloud(&copy), CONVERGE_TIMEOUT)
+}
+
+/// Another device saves files on the share while this one remembers that
+/// their names are free, and files with these names come down.
+fn two_files_take_one_name(p: &OnAShare) -> Result<(), Failure> {
+    const HERE: &str = "saved on the share\n";
+    const FROM_THE_CLOUD: &str = "saved in the cloud\n";
+    let names: Vec<String> = (1..=10).map(|n| format!("both-{n}")).collect();
+    for name in &names {
+        let file = format!("{name}.txt");
+        ensure!(!p.here(&file).exists(), "{file} is there already");
+        write_file(&p.there(&file), HERE)?;
+        write_file(&p.cloud(&file), FROM_THE_CLOUD)?;
+    }
+    for name in &names {
+        wait_for(&format!("both files of {name} on both sides"), || {
+            [p.there(""), p.cloud.clone()].iter().all(|side| {
+                let mut found: Vec<String> = conflict_copies(side, name)
+                    .chain([side.join(format!("{name}.txt"))])
+                    .filter_map(|path| read_string(&path).ok())
+                    .collect();
+                found.sort();
+                found == [FROM_THE_CLOUD, HERE]
+            })
+        })?;
+    }
+    Ok(())
 }
 
 fn wait_for(what: &str, is_so: impl Fn() -> bool) -> Result<(), Failure> {

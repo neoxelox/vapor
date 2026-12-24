@@ -37801,6 +37801,29 @@ mod tests {
         assert!(nothing_waits_aside(&root));
     }
 
+    /// Another device saves a file on the share under the name of one that
+    /// comes down, and this device still remembers that the name is free.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_landing_on_a_share_replaces_no_file_that_another_device_just_saved() {
+        use vapor_platform::fs_ops::a_share;
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        a_share::pretend_under(&root);
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"from the cloud").expect("cloud");
+        a_share::another_device_saves(&root.join("doc.txt"), b"saved on the share");
+
+        let report = run_one(&mut fixture, "doc.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(
+            std::fs::read(root.join("doc.txt")).expect("landed"),
+            b"from the cloud"
+        );
+        assert_eq!(bodies_in(&root), ["from the cloud", "saved on the share"]);
+        assert!(nothing_waits_aside(&root));
+    }
+
     /// Every ignore file that comes down asks for a read of the ignore
     /// files, and a landing waits for such a read. The ones of one tick
     /// land together all the same.

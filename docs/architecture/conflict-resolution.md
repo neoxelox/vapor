@@ -221,11 +221,9 @@ copies from the cloud and from the other devices. The command:
    there are then. A program can save a new file over the kept version
    before the undo. That file stays under the name, and the replaced
    version waits aside until the walk of its folder makes it a conflict
-   copy: neither gets the name of the kept version. On a network share
-   nothing is undone after the trash refused a version, because another
-   device can have taken the name that was free meanwhile. The chosen
-   version keeps the name and goes up, the replaced one becomes a conflict
-   copy the same way, and the question opens again.
+   copy: neither gets the name of the kept version. It is the same when
+   another file has the name of the kept version by then. On a network share
+   the undo asks the server for both.
 
 An answer still recorded but not applied a minute later
 (`constants::conflict::ANSWER_GRACE_SECONDS`) belongs to a command that

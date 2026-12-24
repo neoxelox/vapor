@@ -2615,7 +2615,7 @@ The question starts at the top of the share, above the cloud folder, and goes do
 - The start of a hash. Without it, the content of the old file would count as the one of the new file, and the new one would never come down.
 - The start of a download that opened another version than the rounds hold for the file. The version that they hold needs no look: a download notes the size and the time of what it read, so what the server has besides is news to the next round.
 
-**What other devices feel of it: a short error in a program that opens the file.** The look holds the file for about one millisecond (1.3 at most, on a share with no network between), and for as long as three answers of the server take on a slow network. In that time another device can read the file and rename it. A program there that opens it to write gets an error at once: "Resource temporarily unavailable" on a Mac, and on Windows most likely that another process uses the file (not measured). The next try works. It can happen only at these moments, only on SMB, and only for the one file: right before Vapor replaces it with a save of this device, at the start of a hash, and at the start of a download whose version the rounds do not hold. A round of looks never takes the lock.
+**What other devices feel of it: a short error in a program that opens the file.** The look holds the file for about one millisecond (1.3 at most, on a share with no network between), and for as long as three answers of the server take on a slow network. In that time another device can read the file and rename it. A program there that opens it to write gets an error at once: "Resource temporarily unavailable" on a Mac, and on Windows most likely that another process uses the file (not measured). The next try works. It can happen only at these moments, only on SMB, and only for the one file: right before Vapor replaces it with a save of this device, at the start of a hash, at the start of a download whose version the rounds do not hold, and, with the local folder on a share, for the version that an answer to a conflict chose. A round of looks never takes the lock.
 
 **When another device has the file open to write,** the look is refused. An upload over the file waits with that reason, spends no try, and goes on when the file is closed. A read does not wait, because an office program keeps a document open all day. The listing of the folder says which version the server has then, with no open and no lock: right 30 of 30 times for an edit and for another file at the name. When the read has another version, it waits until the system closes the old file.
 
@@ -2698,14 +2698,23 @@ This has limits:
   replaces the file at its name, and a mirror removal takes what it
   finds there. An overwrite has no undo.
 - On a network share a Mac has no rename that refuses a taken name. When
-  the folder on this device is on one, Vapor looks at the name and then
-  renames. What the Mac knows of a folder there can be a minute old, so the
-  look can miss a file that another device saved in the last minute under a
-  name that was free before. A download, a restore from the trash, a
-  rename that follows one in the cloud, or a file that gets its own name
-  back then replaces that file, and no trash has it. An answer to a conflict takes only a name that it freed
-  itself right before. A cloud folder on a share has another way (§A new
-  name on a network share).
+  the folder on this device is on one, Vapor asks the server whether the
+  name is free, and then renames. The question is the one of §What another
+  device changes on a network share, for the folder of the name only. The
+  rename goes into that same open folder, so a new folder at the path
+  changes nothing. A volume that refuses the question, which SMB and NFS do
+  not, gets a plain look. What another device saves under the name
+  between the two is replaced, and no trash has it. They are one round trip
+  to the server apart. With no network between, 200 renames on each share
+  ended 1.3 ms after the answer on SMB in the median (2.4 ms at most), and
+  0.4 ms on NFS (3.7 ms at most). A plain look asks the memory of the Mac,
+  which is up to a minute old. The owner accepted the gap. The question
+  itself took 43 ms on SMB (93 ms at most) and 0.3 ms on NFS (13 ms at
+  most). This holds for a download, a restore from the trash, a rename that
+  follows one in the cloud, a file that gets its own name back, and an
+  answer to a conflict. No empty file claims the name here, as one does in a
+  cloud folder on a share (§A new name on a network share): a claim leaves
+  the same gap, and one that stayed would go up as an edit of the user.
 - A folder that a Mac removes when it is empty takes a file with it that
   came in that instant, when the name of the file starts with `._`. No
   call of macOS prevents it.
