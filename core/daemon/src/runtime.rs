@@ -1110,8 +1110,9 @@ enum LocalSide {
     Moves,
     /// Gone, or in the trash.
     Gone,
-    /// It stays: something in it changed too late for the answer.
-    Changed,
+    /// It stays: something in it changed too late for the answer, or for
+    /// this reason, a part of a sentence.
+    Stays(Option<String>),
     /// Under the name of a conflict copy: its disk does not say what
     /// changed after the answer. The name is free.
     ACopy(PathBuf),
@@ -1631,6 +1632,8 @@ pub struct DaemonRuntime {
     /// The trash purge in flight, if any.
     trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
     left_cloud_folders: crate::left_cloud_folders::LeftCloudFolders,
+    /// The old files that wait until no program has them open.
+    files_aside: crate::files_aside::Passes,
     /// Staging folders that a walk found stale (a restore from a trash
     /// on another volume that stopped part way), and their removal in
     /// flight: the removal of a folder walks it, so it runs on a worker.
@@ -2121,6 +2124,12 @@ impl DaemonRuntime {
             report.mirror_reverts += report.remote_poll.mirror_reverts;
             report.mirror_deletes += report.remote_poll.mirror_deletes;
             report.moves += report.remote_poll.renamed_on_device;
+            for renamed in &report.remote_poll.renames {
+                if let Some(old_path) = &renamed.old_path {
+                    self.files_aside
+                        .folder_moved(&mut self.state_db, old_path, &renamed.path)?;
+                }
+            }
             self.synced_files.append(&mut report.remote_poll.renames);
             if report.remote_poll.observed_changes > 0 {
                 // The cloud is busy: the next change is likely near.
@@ -2193,6 +2202,7 @@ impl DaemonRuntime {
                 local_echoes: &mut self.local_echoes,
                 remote_echoes: &mut self.remote_echoes,
                 trash: self.trash.as_ref(),
+                files_aside: self.files_aside.files(),
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
@@ -2234,6 +2244,8 @@ impl DaemonRuntime {
                 self.spelling_waits.renamed(&new_path);
                 self.folder_waits.left(&old_path);
                 self.local_echoes.record_rename(&old_path, &new_path, now);
+                self.files_aside
+                    .folder_moved(&mut self.state_db, &old_path, &new_path)?;
                 report.moves += 1;
                 self.synced_files.push(SyncedFile::moved(
                     &old_path,
@@ -2430,6 +2442,12 @@ impl DaemonRuntime {
                         // of its entries that wait for no walk any more.
                         for verdict in walker.take_spelling_verdicts() {
                             self.spelling_waits.take(verdict, now);
+                        }
+                        for aside in walker.take_moved_old_files() {
+                            self.files_aside.found_at(&mut self.state_db, aside)?;
+                        }
+                        for file in walker.take_old_files() {
+                            self.files_aside.files().add(file);
                         }
                         let waiting = walker.take_renames_to_wait_for();
                         self.wait_for_the_renames_of_a_walk(waiting, now)?;
@@ -2666,6 +2684,7 @@ impl DaemonRuntime {
                 local_echoes: &mut self.local_echoes,
                 remote_echoes: &mut self.remote_echoes,
                 trash: self.trash.as_ref(),
+                files_aside: self.files_aside.files(),
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
@@ -2703,6 +2722,11 @@ impl DaemonRuntime {
         if !started_intent_ids.is_empty() {
             self.take_executor_report(admission_report, &mut report, now)?;
         }
+        self.with_files_aside(now, crate::files_aside::Passes::tick)?;
+        let kept_both = self.files_aside.take_kept_both();
+        report.conflicts += kept_both.len();
+        self.conflict_count += kept_both.len() as u64;
+        report.conflict_paths.extend(kept_both);
 
         report.staged_executor = self.staged_executor.snapshot();
         self.emit_timeline_events(&report, now);
@@ -2710,6 +2734,65 @@ impl DaemonRuntime {
         self.publish_status();
 
         Ok(report)
+    }
+
+    /// Runs `step` over the old files that wait until no program has them
+    /// open. They are leftovers of work that is done, so a paused profile
+    /// ends them too. While the device has no room for work, and while the
+    /// profile waits for its local folder, they stay as they are.
+    fn with_files_aside(
+        &mut self,
+        now: SystemTime,
+        step: impl FnOnce(
+            &mut crate::files_aside::Passes,
+            &mut DurableStateDb,
+            &crate::files_aside::Profile<'_>,
+        ) -> Result<(), StateDbError>,
+    ) -> Result<(), StateDbError> {
+        let may_start = !self.waits_for_the_local_root()
+            && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended;
+        step(
+            &mut self.files_aside,
+            &mut self.state_db,
+            &crate::files_aside::Profile {
+                trash: self.trash.as_ref(),
+                tags: &self.tags,
+                device_id: &self.device_id,
+                local_root: self.sync_scope.local_root.as_deref(),
+                sync_mode: self.sync_scope.sync_mode,
+                path_filter: self.path_filter.as_deref(),
+                mode: &self.provider_call_mode,
+                may_start,
+                now,
+                clock: self.clock.now(),
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn files_aside(&mut self) -> &mut crate::files_aside::Passes {
+        &mut self.files_aside
+    }
+
+    /// The last pass over the old files of a runtime that ends, until
+    /// `deadline` or for [`constants::files_aside::STOP_WAITS_SECONDS`]. It
+    /// waits for a worker, so it never runs on the tick thread of a daemon
+    /// that goes on.
+    pub(crate) fn end_the_old_files(&mut self, deadline: Option<Instant>) {
+        let now = self.clock.now_system();
+        let own = Instant::now() + Duration::from_secs(constants::files_aside::STOP_WAITS_SECONDS);
+        let deadline = deadline.map_or(own, |deadline| deadline.min(own));
+        if let Err(error) = self.with_files_aside(now, |passes, state_db, profile| {
+            passes.finish(state_db, profile, deadline)
+        }) {
+            logging::warning(
+                "Could not end the old files that wait at the end of a profile; its next start goes on with them",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("error", error.to_string()),
+                ],
+            );
+        }
     }
 
     fn publish_status(&self) {
@@ -3854,6 +3937,8 @@ impl DaemonRuntime {
             CloudRootOutcome::Answered { .. } => false,
         };
 
+        let files_aside =
+            crate::files_aside::Passes::start(&mut state_db, sync_scope.local_root.as_deref())?;
         let tick_waker = Arc::new(TickWaker::default());
         let recorder = sync_scope
             .local_root
@@ -4100,6 +4185,7 @@ impl DaemonRuntime {
             last_cloud_trash_purge_inst: None,
             trash_purge: None,
             left_cloud_folders: Default::default(),
+            files_aside,
             stale_temp_folders: Vec::new(),
             stale_temp_reap: None,
             last_conflict_sync_inst: None,
@@ -4223,7 +4309,9 @@ impl DaemonRuntime {
     /// Attaches the profile's trash. Every local removal the engine
     /// performs from then on goes through it.
     pub fn attach_trash(&mut self, trash: crate::trash::LocalTrash) {
-        self.trash = Some(Arc::new(trash));
+        self.trash = Some(Arc::new(
+            trash.with_waiting_files(Arc::clone(self.files_aside.files())),
+        ));
         self.tell_the_provider_the_retention();
     }
 
@@ -8735,7 +8823,13 @@ impl DaemonRuntime {
         }
         let now = self.clock.now_system();
         let provider = self.app.provider().name();
-        crate::follow_ups::store(&mut self.state_db, provider, workers.take_records(), now)?;
+        let stored =
+            crate::follow_ups::store(&mut self.state_db, provider, workers.take_records(), now);
+        // After the records, which no later start can make again. A removal
+        // by a copy that still runs on a worker can leave an old file after
+        // this pass: with no record, the next scan finds it.
+        self.end_the_old_files(Some(deadline));
+        stored?;
         Ok(())
     }
 
@@ -9253,9 +9347,11 @@ impl DaemonRuntime {
                 self.cloud_only_removals
                     .insert(decision.id, CloudOnlyRemoval::FolderNext { removed });
                 return match moved? {
-                    LocalSide::Changed => Err(format!(
-                        "{} stays: something in it changed while Vapor removed it",
-                        path.display()
+                    LocalSide::Stays(why) => Err(format!(
+                        "{} stays: {}",
+                        path.display(),
+                        why.as_deref()
+                            .unwrap_or("something in it changed while Vapor removed it")
                     )),
                     _ => Ok(None),
                 };
@@ -10224,17 +10320,25 @@ impl DaemonRuntime {
                             copy.display()
                         );
                     }
-                    LocalSide::Changed => {
-                        let is_a_folder = path.is_dir();
-                        return self
-                            .ask_again(
+                    LocalSide::Stays(why) => {
+                        let asking = Asking::about_a_clash(&path, path.is_dir(), &[]);
+                        return match why {
+                            None => self.ask_again(
                                 decision.id,
                                 &path,
                                 "the side on this device",
-                                &Asking::about_a_clash(&path, is_a_folder, &[]),
+                                &asking,
                                 now,
-                            )
-                            .map(Some);
+                            ),
+                            Some(why) => self.ask_again_because(
+                                decision.id,
+                                &path,
+                                &why,
+                                &asking.after(&why),
+                                now,
+                            ),
+                        }
+                        .map(Some);
                     }
                 }
                 self.local_echoes
@@ -10511,13 +10615,7 @@ impl DaemonRuntime {
         asking: &crate::type_mismatch::Asking,
         now: SystemTime,
     ) -> Result<String, String> {
-        let id = self
-            .state_db
-            .in_one_write(|db| {
-                db.mark_decision_applied(answered, now)?;
-                asking.open(db, path, now)
-            })
-            .map_err(|error| error.to_string())?;
+        let id = self.open_in_its_place(answered, path, asking, now)?;
         logging::warning(
             "A name is not what the question showed; nothing moved, and the user is asked again",
             &[
@@ -10527,10 +10625,54 @@ impl DaemonRuntime {
                 ("decision_id", id.to_string()),
             ],
         );
-        self.announce_decisions(&[id], now);
         Ok(format!(
             "nothing moved: {what} is not what the question showed, and decision {id} asks again"
         ))
+    }
+
+    /// The side on this device of `path` stays for the reason `why`, which
+    /// the user can change: the question opens again and names it.
+    fn ask_again_because(
+        &mut self,
+        answered: i64,
+        path: &Path,
+        why: &str,
+        asking: &crate::type_mismatch::Asking,
+        now: SystemTime,
+    ) -> Result<String, String> {
+        let id = self.open_in_its_place(answered, path, asking, now)?;
+        logging::warning(
+            "The side of a name on this device could not be removed; the user is asked again",
+            &[
+                ("path", path.display().to_string()),
+                ("reason", why.to_string()),
+                ("answered_decision_id", answered.to_string()),
+                ("decision_id", id.to_string()),
+            ],
+        );
+        Ok(format!(
+            "the side on this device stays: {why}; decision {id} asks again"
+        ))
+    }
+
+    /// Closes the question `answered` about `path` and opens `asking` in its
+    /// place, in one write.
+    fn open_in_its_place(
+        &mut self,
+        answered: i64,
+        path: &Path,
+        asking: &crate::type_mismatch::Asking,
+        now: SystemTime,
+    ) -> Result<i64, String> {
+        let id = self
+            .state_db
+            .in_one_write(|db| {
+                db.mark_decision_applied(answered, now)?;
+                asking.open(db, path, now)
+            })
+            .map_err(|error| error.to_string())?;
+        self.announce_decisions(&[id], now);
+        Ok(id)
     }
 
     /// Moves the local side of a `prefer-cloud` answer to the trash. The
@@ -10614,7 +10756,7 @@ impl DaemonRuntime {
             }
         };
         match moved {
-            Ok(crate::trash::Disposition::Kept(at)) => {
+            Ok(crate::trash::Disposition::Kept { at, why }) => {
                 // This one is a conflict copy now.
                 if at != path {
                     self.state_db
@@ -10627,7 +10769,7 @@ impl DaemonRuntime {
                         return Ok(LocalSide::ACopy(at));
                     }
                 }
-                Ok(LocalSide::Changed)
+                Ok(LocalSide::Stays(why))
             }
             Ok(_) => Ok(LocalSide::Gone),
             // A try before this one moved it.
@@ -26813,6 +26955,152 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// An answer never takes a folder from a program that works in it. The
+    /// user reads what to close.
+    #[test]
+    fn prefer_cloud_with_no_trash_names_the_program_that_has_a_file_open() {
+        let fixture = OfflineFixture::new();
+        let local = mismatched_pair(&fixture, true);
+        let question = open_mismatch(&fixture.run(&[]));
+        let (mut runtime, clock) = fixture.start();
+        let an_editor = |answer: vapor_platform::Hold| {
+            trash_that_is_off(fixture.temp.path()).with_programs(Arc::new(
+                vapor_platform::InMemoryOpenFiles::answering(move |_| answer.clone()),
+            ))
+        };
+        runtime.attach_trash(an_editor(vapor_platform::Hold::Program(Some(
+            "Preview".to_string(),
+        ))));
+        runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "prefer-cloud", after_this_test())
+            .expect("answer");
+
+        tick_for_a_minute(&mut runtime, &clock);
+
+        assert_eq!(
+            body_of_the_local_side(&local, true),
+            b"inside the local folder"
+        );
+        let again = open_mismatch(&runtime);
+        assert_ne!(again.id, question.id, "asked again");
+        let inner = Path::new("notes").join("inner.txt");
+        assert!(
+            again.question.starts_with(&format!(
+                "Vapor could not remove the side on this device: Preview has {} open. ",
+                inner.display()
+            )),
+            "{}",
+            again.question
+        );
+        assert!(!crate::type_mismatch::shows_a_file(
+            &local,
+            &format!(
+                "{}{}",
+                "Vapor could not remove it. ",
+                crate::type_mismatch::question(&local, false, &[])
+            )
+        ));
+
+        // The program closed the file, and the same answer goes through.
+        runtime.attach_trash(an_editor(vapor_platform::Hold::Nobody));
+        runtime
+            .state_db_mut()
+            .resolve_decision(again.id, "prefer-cloud", after_this_test())
+            .expect("answer");
+        tick_for_a_minute(&mut runtime, &clock);
+        assert_eq!(std::fs::read(&local).expect("it came"), b"the cloud file");
+    }
+
+    /// `vapor decisions resolve` stopped after it set the replaced version
+    /// aside, and before the kept copy got the name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_in_an_answer_to_a_conflict_on_a_share_loses_no_version() {
+        use crate::clock::Clock as _;
+        const COPY: &str = "doc~conflict-other-mac-1766000000000.txt";
+        let fixture = OfflineFixture::new();
+        vapor_platform::fs_ops::a_share::pretend_under(&fixture.watch_root);
+        let folders = [&fixture.watch_root, &fixture.cloud_root];
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"mine").expect("cloud");
+        std::fs::write(fixture.cloud_root.join(COPY), b"theirs").expect("cloud");
+        let (mut runtime, clock) = fixture.start();
+        tick_for_a_minute(&mut runtime, &clock);
+        let local = fixture.watch_root.join("doc.txt");
+        std::fs::rename(&local, crate::conflict::aside_path(&local, "keep-1-1"))
+            .expect("the first of the two renames");
+        runtime
+            .state_db_mut()
+            .enqueue_intents_coalesced(
+                &[(
+                    fixture.watch_root.clone(),
+                    PendingIntentKind::ReconcileSubtree,
+                    clock.now_system(),
+                )],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("the walk after an answer that stopped");
+
+        tick_for_a_minute(&mut runtime, &clock);
+
+        for folder in folders {
+            assert_eq!(
+                std::fs::read(folder.join("doc.txt")).expect("mine"),
+                b"mine"
+            );
+            assert_eq!(std::fs::read(folder.join(COPY)).expect("theirs"), b"theirs");
+        }
+        assert!(!crate::conflict::waits_aside(&local));
+    }
+
+    /// The last pass runs when the profile ends, and a paused profile has
+    /// passes too.
+    #[test]
+    fn an_old_file_goes_in_a_pause_and_at_the_stop() {
+        use crate::clock::Clock as _;
+        for (at_the_stop, seconds_left) in [(false, 0), (true, 60), (true, 0)] {
+            let fixture = OfflineFixture::new();
+            let local = fixture.watch_root.join("doc.txt");
+            std::fs::write(&local, b"new").expect("the file");
+            let (mut runtime, clock) = fixture.start();
+            let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+            runtime.attach_control(control.clone());
+            control.request_pause();
+            let aside = crate::conflict::aside_path(&local, "waits-in-a-pause-1");
+            std::fs::write(&aside, b"old").expect("the old version");
+            let file = crate::files_aside::FileAside::at(&aside, &local, "replaced")
+                .expect("a look")
+                .expect("a file");
+            runtime.files_aside.files().add(file);
+
+            if at_the_stop {
+                runtime
+                    .flush_and_stop_deletions(clock.now_system())
+                    .expect("a flush");
+                runtime
+                    .end_compared_deletions(Instant::now() + Duration::from_secs(seconds_left))
+                    .expect("a stop");
+            } else {
+                tick_for_a_minute(&mut runtime, &clock);
+            }
+
+            // A stop has a time in which it has to end. The next start goes
+            // on with the file then.
+            let no_time = at_the_stop && seconds_left == 0;
+            assert_eq!(
+                aside.exists(),
+                no_time,
+                "at the stop: {at_the_stop}, {seconds_left} s left"
+            );
+            let records = runtime
+                .state_db()
+                .count_states_with_prefix(constants::state::FILE_ASIDE_KEY_PREFIX)
+                .expect("the records");
+            assert_eq!(records, usize::from(no_time));
+            assert!(local.exists());
         }
     }
 

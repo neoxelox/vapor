@@ -234,13 +234,24 @@ pub mod state {
     /// path, since a key is short. The value holds the path itself, so
     /// two paths with one hash read as no record.
     pub fn upload_record_key(local_path: &str) -> String {
-        // FNV-1a: stable across builds, with no dependency.
-        let hash = local_path
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-            });
-        format!("{UPLOAD_RECORD_KEY_PREFIX}{hash:016x}")
+        format!("{UPLOAD_RECORD_KEY_PREFIX}{:016x}", hash_of(local_path))
+    }
+
+    /// The old files that wait for the question whether a program still has
+    /// them open, one entry for each.
+    pub const FILE_ASIDE_KEY_PREFIX: &str = "files_aside.";
+
+    /// The key of the record of the file at `aside`: a hash of the path,
+    /// since a key is short. Vapor gives each such file a name of its own.
+    pub fn file_aside_key(aside: &str) -> String {
+        format!("{FILE_ASIDE_KEY_PREFIX}{:016x}", hash_of(aside))
+    }
+
+    /// FNV-1a: stable across builds, with no dependency.
+    fn hash_of(path: &str) -> u64 {
+        path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
     }
 
     /// The value of an upload record: the local path on the first line,
@@ -737,6 +748,38 @@ pub mod idle_boost {
     pub const MIN_RAMP_SECONDS: u64 = 1;
 }
 
+/// The old files that wait for the question whether a program still has them
+/// open.
+pub mod files_aside {
+    /// The least time between two questions. Each one looks at every process
+    /// of the user, which takes about 0.1 s of CPU.
+    pub const PASS_INTERVAL_SECONDS: u64 = 3;
+    /// A host with many processes takes longer for a question. The next one
+    /// then waits this many times as long as the last one took, so that the
+    /// questions stay below 2% of one core.
+    pub const PASS_INTERVAL_OF_ITS_TIME: u32 = 50;
+    /// How many files of a folder go into one question, so that a folder of
+    /// any size takes little memory.
+    pub const MOST_FILES_OF_A_QUESTION: usize = 10_000;
+    /// The same for the files that wait. Each question is followed by the end
+    /// of its files, so none of them stays long without a new one.
+    pub const MOST_FILES_OF_A_PASS: usize = 1_000;
+    /// After this many passes that could not end one file, the log says it.
+    pub const PASSES_BEFORE_A_WARNING: u32 = 5;
+    /// What the name of a conflict copy says in place of the device, when
+    /// the profile of the file is gone.
+    pub const COPY_OF_A_REMOVED_PROFILE: &str = "replaced";
+    /// How long a file is looked for whose folder is not at its path any
+    /// more. A scan finds it when the folder has another name.
+    pub const MISSING_SECONDS: u64 = 600;
+    /// How long the starts look for a file that waited in a folder which the
+    /// profile had before, from the first one that does not find it. Its
+    /// disk can be away.
+    pub const MISSING_ELSEWHERE_SECONDS: u64 = 30 * 24 * 60 * 60;
+    /// How long the stop of a profile waits for a question that runs.
+    pub const STOP_WAITS_SECONDS: u64 = 2;
+}
+
 pub mod trash {
     /// Keys of the `trash` config group. Every file Vapor itself
     /// removes on this device (a delete that arrived from the cloud,
@@ -768,6 +811,9 @@ pub mod trash {
     pub const REASON_MIRROR_DELETE: &str = "mirror-delete";
     /// A version of a conflicted file the user did not keep.
     pub const REASON_CONFLICT: &str = "conflict";
+    /// The version of a file that a newer one from the cloud took the place
+    /// of, while a program could still write into it.
+    pub const REASON_REPLACED: &str = "replaced";
     /// Why `vapor trash empty` or `vapor trash restore` refused, as the
     /// `code` of its JSON names it.
     pub const REFUSED_CHANGED: &str = "trash-changed";

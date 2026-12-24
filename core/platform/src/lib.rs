@@ -30,6 +30,7 @@ pub mod fs_watch;
 pub mod idle;
 pub mod metrics;
 pub mod mounts;
+pub mod open_files;
 pub mod process;
 pub mod proxy;
 pub mod secrets;
@@ -55,6 +56,7 @@ pub use metrics::{
     StaticPlatformMetricsSampler, ThrottleInputs,
 };
 pub use mounts::{InMemoryMountTable, MountTable, NameRule, NativeMountTable};
+pub use open_files::{Hold, InMemoryOpenFiles, NativeOpenFiles, OpenFiles};
 pub use process::{NativeProcessSupervisor, NoopProcessSupervisor, ProcessSupervisor};
 pub use proxy::{
     FixedProxySettings, HttpsProxy, NativeProxySettings, ProxyScript, ProxySettings, ScriptAnswer,

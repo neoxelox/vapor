@@ -425,6 +425,9 @@ public enum VaporConstants {
     public static let reasonMirrorDelete = "mirror-delete"
     /// A version of a conflicted file that the user did not keep.
     public static let reasonConflict = "conflict"
+    /// An old version that a program could still write into when a newer
+    /// one came from the cloud.
+    public static let reasonReplaced = "replaced"
     /// Why `vapor trash empty` or `vapor trash restore` refused, as the
     /// `code` of its JSON names it.
     public static let refusedChanged = "trash-changed"

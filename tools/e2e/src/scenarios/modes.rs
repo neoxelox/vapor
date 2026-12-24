@@ -396,6 +396,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: trash_keeps_cloud_deletions,
         },
         Scenario {
+            id: "S280",
+            name: "a-program-keeps-the-old-version-open",
+            proves: "a program that has a file open while a new version comes from the cloud, and writes into it after that, loses nothing: the old version with that write is in the trash with the reason replaced, or a conflict copy on both sides when the trash is off; the old version of a file that nobody has open goes to neither, and no temporary name stays in the folder",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_program_keeps_the_old_version_open,
+        },
+        Scenario {
             id: "S221",
             name: "a-mirror-and-the-trash",
             proves: "in push-only, vapor trash list says that an item of the cloud folder goes back to the local folder, and vapor trash restore puts it there: the mirror sends it, and it stays in both folders; in pull-only, the list gives no path and the code trash-pull-only for each item, a restore of an item of either place and an empty of the cloud folder refuse with that code and change nothing, and a plain empty removes what is on this device only and names the place that it passed over",
@@ -4131,6 +4139,101 @@ fn trash_keeps_cloud_deletions(ctx: &mut Ctx) -> Result<(), Failure> {
         "a restored entry must leave the trash: {after}"
     );
     Ok(())
+}
+
+/// This process is the program: the daemon asks the system for the files of
+/// each process of the user.
+fn a_program_keeps_the_old_version_open(ctx: &mut Ctx) -> Result<(), Failure> {
+    use std::io::Write as _;
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let names = ["open.txt", "closed.txt"];
+    let mark = ctx.mark();
+    for name in names {
+        write_file(&home.local.join(name), "version one\n")?;
+    }
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    for name in names {
+        ctx.wait_exists(&home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let cli = ctx.cli();
+    let local = home.local.join("open.txt");
+    let open_to_write = || fs::File::options().append(true).open(&local);
+    let nothing_waits = || {
+        fs::read_dir(&home.local).is_ok_and(|entries| {
+            entries.flatten().all(|entry| {
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(vapor_shared::constants::provider::TEMP_FILE_PREFIX)
+            })
+        })
+    };
+    let a_new_version_lands = |ctx: &Ctx, name: &str, body: &str| -> Result<(), Failure> {
+        write_file(&home.cloud.join(name), body)?;
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            Duration::from_secs(90),
+        )?;
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            "the end of the old version",
+            nothing_waits,
+        )
+    };
+
+    let mut program = open_to_write()?;
+    a_new_version_lands(ctx, "open.txt", "version two\n")?;
+    a_new_version_lands(ctx, "closed.txt", "version two\n")?;
+    program.write_all(b"written after the landing\n")?;
+    drop(program);
+    let listed = cli.json(&["trash", "list", "--json"])?;
+    let entries = listed["entries"].as_array().cloned().unwrap_or_default();
+    ensure!(
+        entries.len() == 1
+            && entries[0]["reason"] == "replaced"
+            && entries[0]["originalPath"].as_str() == local.to_str(),
+        "only the version that was open is in the trash: {listed}"
+    );
+    let id = entries[0]["id"].as_str().unwrap_or_default();
+    let kept = home
+        .dir
+        .join("trash")
+        .join(DEFAULT_PROFILE_ID)
+        .join(id)
+        .join("open.txt");
+    ensure!(
+        read_string(&kept)? == "version one\nwritten after the landing\n",
+        "the write of the program is lost"
+    );
+    ensure!(
+        read_string(&local)? == "version two\n",
+        "the new version has the name"
+    );
+
+    ctx.allow_warning("Kept both versions of a file that a program saved, or has open");
+    cli.config_set("trash.enabled", "false")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the trash to be off", || {
+        cli.config_get("trash.enabled")
+            .is_ok_and(|value| value.trim() == "false")
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let mut program = open_to_write()?;
+    a_new_version_lands(ctx, "open.txt", "version three\n")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "a conflict copy", || {
+        conflict_copy_exists(&home.local, "open")
+    })?;
+    program.write_all(b"written with no trash\n")?;
+    drop(program);
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the write of the program in the cloud",
+        || tree_contains_content(&home.cloud, b"version two\nwritten with no trash\n"),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)
 }
 
 fn trash_on_the_sync_root_volume(ctx: &mut Ctx) -> Result<(), Failure> {

@@ -16,7 +16,7 @@ use crate::scenario::{
     write_file,
 };
 use crate::scenarios::disks::trash_entry_of;
-use crate::share::{Protocol, Share};
+use crate::share::{Protocol, Share, Turn};
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -65,12 +65,14 @@ fn claim_of(device: &str) -> String {
 }
 
 fn share_claims(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Dropped after the shares, also when a step fails.
+    let turn = Turn::take();
     let mut profiles = Vec::new();
     for (id, protocol) in [("smb", Protocol::Smb), ("nfs", Protocol::Nfs)] {
         profiles.push(OnAShare {
             id: id.to_string(),
             local: ctx.sandbox.root.join(format!("local-{id}")),
-            share: Share::create(&ctx.sandbox.root, protocol)?,
+            share: Share::create(&turn, &ctx.sandbox.root, protocol)?,
         });
     }
     let entries: Vec<serde_json::Value> = profiles
@@ -382,6 +384,7 @@ fn share_claims(ctx: &mut Ctx) -> Result<(), Failure> {
     for p in profiles {
         ctx.keep_alive(Box::new(p.share));
     }
+    ctx.keep_alive(Box::new(turn));
     Ok(())
 }
 

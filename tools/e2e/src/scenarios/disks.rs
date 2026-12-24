@@ -176,7 +176,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S271",
             name: "sync-root-on-a-card",
-            proves: "with the cloud folder on an exFAT and on a FAT32 card, and with the local folder on each, all in one daemon: a new, a changed, a renamed, and a removed file, and a folder renamed on either side, reach the other side; a restore puts a removed file back from the trash of either side; an edit on both sides keeps both versions; no file is blocked. The `._` files that macOS writes on a card are not compared",
+            proves: "with the cloud folder on an exFAT and on a FAT32 card, and with the local folder on each, all in one daemon: a new, a changed, a renamed, and a removed file, and a folder renamed on either side, reach the other side; a restore puts a removed file back from the trash of either side; the version that a new one from the cloud replaced is in the trash of the card; an edit on both sides keeps both versions; no file is blocked. The `._` files that macOS writes on a card are not compared",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: sync_root_on_a_card,
@@ -991,6 +991,45 @@ fn sync_root_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     in_each(&|p| ctx.settle_profile(&p.id, CONVERGE_TIMEOUT))?;
 
+    // A card keeps no change time of a file, so nothing says for sure that
+    // no program wrote into an old version. It goes to the trash of the card.
+    in_each(&|p| {
+        write_file(
+            &p.cloud.join("renamed.txt"),
+            "three, from the cloud folder\n",
+        )
+    })?;
+    in_each(&|p| {
+        ctx.wait_same_content(
+            &p.local.join("renamed.txt"),
+            &p.cloud.join("renamed.txt"),
+            CONVERGE_TIMEOUT,
+        )?;
+        ctx.settle_profile(&p.id, CONVERGE_TIMEOUT)?;
+        let entry = || trash_entry_of(&cli, &p.id, "device", "renamed.txt");
+        if !p.id.starts_with("local-on-") {
+            ensure!(entry().is_none(), "nobody had the old version open");
+            return Ok(());
+        }
+        ctx.wait_until(CONVERGE_TIMEOUT, "the old version in the trash", || {
+            entry().is_some()
+        })?;
+        let entry = entry().ok_or_else(|| Failure::new("the old version left the trash"))?;
+        let payload = p
+            .local
+            .parent()
+            .and_then(|card| ctx.primary.volume_trash(card))
+            .ok_or_else(|| Failure::new("the card has no trash"))?
+            .join(&p.id)
+            .join(entry)
+            .join("renamed.txt");
+        ensure!(
+            read_string(&payload)? == "two, and longer\n",
+            "the trash of the card holds another version"
+        );
+        Ok(())
+    })?;
+
     // An edit on both sides while no daemon runs.
     ctx.stop_daemon(first)?;
     in_each(&|p| {
@@ -1173,6 +1212,8 @@ fn held_local_root_ejected(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("A one-way mode needs the user's confirmation");
     ctx.allow_warning("Nothing tells the local root from another folder");
     ctx.allow_warning("Sync root is missing");
+    // The folder of the mount point is there a moment before the disk.
+    ctx.allow_warning("Sync root replaced");
     ctx.configure_scope(&home)?;
     let cli = ctx.cli();
     cli.config_set(

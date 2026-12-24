@@ -495,10 +495,20 @@ it fit, and the timeline says so. `useSystem: true` tries the system trash
 first (the Finder's Trash on macOS, the freedesktop trash on Linux) and
 keeps the managed trash as the fallback. The version that your answer
 to a conflict replaces goes to the managed trash all the same, which
-keeps the name that version had. `enabled: false` deletes for good.
+keeps the name that version had. So does an old version of a file that a
+program has open when a new one comes from the cloud, and what the program
+writes into it later is in the trash too. Vapor sees the programs of your
+own user: what a program of another user writes into such a file is lost.
+On a disk with Mac OS Extended, exFAT, or FAT32, and on a network share,
+each old version goes to the trash, because nothing there says for sure
+that no program wrote into it. Some of these disks refuse a folder for the
+trash. There an old version that did not change goes for good.
+`enabled: false` deletes for good. An old version that a program has open
+is a conflict copy then.
 Nothing brings such a file back, so an answer that removes a file or a
 folder here takes only what did not change after you answered, and Vapor
-asks again when something did. On a Mac only a disk with APFS says that for
+asks again when something did, or when a program has a file in the folder
+open. The question names that program. On a Mac only a disk with APFS says that for
 sure. On a card with exFAT or FAT32, on a disk with Mac OS Extended, and on
 a network share it does not. There the file or the folder gets the name
 of a conflict copy instead, and you remove it yourself.

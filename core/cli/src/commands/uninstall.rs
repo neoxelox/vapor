@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use vapor_daemon::files_aside::end_what_a_stop_left;
 use vapor_daemon::profiles::{cloud_folders_on_a_disk, resolve_profiles};
 use vapor_daemon::singleton::{SingletonLock, SingletonLockError};
 use vapor_lifecycle::JobOwner;
@@ -572,6 +573,7 @@ fn remove_what(
         Err(reason) => return Err(report.fail(words::STEP_TRASH, reason)),
     }
 
+    found.end_the_old_files(target);
     let left = found
         .remove_directory(target, lock)
         .map_err(|reason| report.fail(words::STEP_DIRECTORY, reason))?;
@@ -1133,6 +1135,22 @@ impl Found {
             }
         }
         Ok(())
+    }
+
+    /// Ends the old files that a daemon left in the local folders when it
+    /// stopped in the middle of its work: only the state that goes now names
+    /// them. One that cannot end stays under its temporary name.
+    fn end_the_old_files(&self, target: &Target) {
+        if !self.of_vapor {
+            return;
+        }
+        for profile in resolve_profiles(&self.config.config) {
+            let _ = end_what_a_stop_left(
+                &target.state_directory(),
+                &profile.id,
+                std::time::SystemTime::now(),
+            );
+        }
     }
 
     /// Removes what Vapor made in the runtime directory, and the

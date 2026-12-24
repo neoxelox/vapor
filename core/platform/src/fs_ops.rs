@@ -109,7 +109,7 @@ fn rename_within(from: &Path, to: &Path, longest_wait: std::time::Duration) -> i
     // that claims the new name could make a folder inside the old one.
     goes_not_into_itself(from, to)?;
     #[cfg(all(target_os = "macos", any(test, feature = "copy-hook")))]
-    if a_share::is_pretended() && to.symlink_metadata().is_err() {
+    if a_share::is_pretended(to) && to.symlink_metadata().is_err() {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
     atomic_noclobber_rename_impl(from, to, longest_wait)
@@ -141,23 +141,42 @@ pub fn volume_has_no_noclobber_rename(_error: &io::Error) -> bool {
     false
 }
 
-/// [`atomic_noclobber_rename`] for a new name in the folder of the entry
-/// itself, on this device. A network share of a Mac has no such call and
-/// answers with an error for each name that is free. There a look at the
-/// name and a plain rename take its place, so a file that a program saves
-/// under the name in that instant is replaced. The entry never waits
-/// under a name of Vapor for a call that no try can make.
-pub fn noclobber_rename_in_its_folder(from: &Path, to: &Path) -> io::Result<()> {
+/// [`atomic_noclobber_rename`] for a file or a folder of the local side. A
+/// network share of a Mac has no such call and answers with an error for each
+/// name that is free. There a look at the name and a plain rename take its
+/// place. What another device saves under the name between the two is
+/// replaced, and so is a file that the look does not show: a Mac remembers
+/// for up to a minute what a folder of a share holds.
+pub fn noclobber_rename_on_this_device(from: &Path, to: &Path) -> io::Result<()> {
     match atomic_noclobber_rename(from, to) {
-        Err(error) if volume_has_no_noclobber_rename(&error) => {
-            match std::fs::symlink_metadata(to) {
-                Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
-                Err(error) => Err(error),
-            }
-        }
+        Err(error) if volume_has_no_noclobber_rename(&error) => match to.symlink_metadata() {
+            Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
+            Err(error) => Err(error),
+        },
         done => done,
     }
+}
+
+/// [`noclobber_rename_on_this_device`] for a temporary name of Vapor, which
+/// nobody else takes.
+pub fn rename_to_a_name_of_vapor(from: &Path, to: &Path) -> io::Result<()> {
+    match atomic_noclobber_rename(from, to) {
+        Err(error) if volume_has_no_noclobber_rename(&error) => std::fs::rename(from, to),
+        done => done,
+    }
+}
+
+/// Whether a look at a name in `folder` can miss a file that another device
+/// saved up to a minute ago: a network share of a Mac. `true` when nobody can
+/// say.
+pub fn a_look_can_be_old_in(folder: &Path) -> bool {
+    #[cfg(any(test, feature = "copy-hook"))]
+    if a_share::is_pretended(folder) {
+        return true;
+    }
+    cfg!(target_os = "macos")
+        && std::fs::File::open(folder).map_or(true, |folder| is_on_a_shared_volume(&folder))
 }
 
 /// Makes the folders of a test behave as ones on a network share: a Mac
@@ -165,19 +184,25 @@ pub fn noclobber_rename_in_its_folder(from: &Path, to: &Path) -> io::Result<()> 
 /// the change time of an entry means.
 #[cfg(any(test, feature = "copy-hook"))]
 pub mod a_share {
-    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
 
     thread_local! {
-        static PRETENDED: Cell<bool> = const { Cell::new(false) };
+        static PRETENDED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
-    /// From now on, on this thread.
+    /// Each folder is on a share from now on, on this thread.
     pub fn pretend() {
-        PRETENDED.set(true);
+        pretend_under(Path::new(""));
     }
 
-    pub(super) fn is_pretended() -> bool {
-        PRETENDED.get()
+    /// Only `folder` is on one. The cloud folder of a test is on a disk.
+    pub fn pretend_under(folder: &Path) {
+        PRETENDED.set(Some(folder.to_path_buf()));
+    }
+
+    pub(super) fn is_pretended(path: &Path) -> bool {
+        PRETENDED.with_borrow(|under| under.as_ref().is_some_and(|under| path.starts_with(under)))
     }
 }
 
@@ -191,6 +216,10 @@ pub mod a_share {
 /// volume has no such exchange; the caller then decides what a plain
 /// rename costs.
 pub fn atomic_swap(a: &Path, b: &Path) -> io::Result<()> {
+    #[cfg(all(target_os = "macos", any(test, feature = "copy-hook")))]
+    if a_share::is_pretended(b) {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
     atomic_swap_impl(a, b)
 }
 
@@ -1929,14 +1958,16 @@ fn copy_with_room(
 /// Removes what [`copy_on_volume`] copied from `path`, on `volume` only,
 /// as [`remove_on_volume`] does, and nothing else. A file, a link, or a
 /// special file goes while it is as the copy read it: the same node,
-/// size, modification time, and change time (on Windows, where a file
-/// has no node and no change time to read, the same size, time of the
-/// last write, time of creation, and attributes). A folder goes while
-/// it is the folder that the copy read, once it is empty. What stays is
-/// new, changed since the copy read it, or more than the record held.
-/// The check of an entry and its removal are two calls: a file that
-/// takes the name between the two goes with it. A walk of the tree: run
-/// it on a worker.
+/// size, modification time, and change time. The change time does not
+/// count for a file with several names, because the removal of one sets
+/// it. On Windows, where a file has no node and no change time to read,
+/// it is the same size, time of the last write, time of creation, and
+/// attributes. A folder goes while it is the folder that the copy read,
+/// once it is empty. What stays is new, changed since the copy read it,
+/// or more than the record held. The check of an entry and its removal
+/// are two calls: a file that takes the name between the two goes with
+/// it. The error for an entry that cannot be removed names it. A walk of
+/// the tree: run it on a worker.
 pub fn remove_as_copied(
     path: &Path,
     volume: &VolumeId,
@@ -1945,6 +1976,23 @@ pub fn remove_as_copied(
     let mut tally = Tally::default();
     remove_as_copied_impl(path, volume, record, &mut tally)?;
     Ok(tally.removal())
+}
+
+/// Whether the file at `path` is as the copy that made `record` of it read
+/// it. For a copy of one file; a folder is never.
+pub fn is_as_copied(path: &Path, record: &CopyRecord) -> io::Result<bool> {
+    is_as_copied_impl(path, record)
+}
+
+/// `error` of the removal of the entry at `shown`, with its path.
+fn cannot_remove(shown: &Path, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!("cannot remove {}: {error}", shown.display()),
+    )
 }
 
 /// Reads the state of the item at `path`, on `volume` only, and of
@@ -2181,6 +2229,16 @@ fn copy_on_volume_impl(
 fn look_at_the_tree_impl(path: &Path, volume: &VolumeId, look: &mut TreeLook) -> io::Result<()> {
     let VolumeIdInner::Device(device) = volume.0;
     one_volume::look_on_device(path, device as libc::dev_t, look)
+}
+
+#[cfg(unix)]
+fn is_as_copied_impl(path: &Path, record: &CopyRecord) -> io::Result<bool> {
+    one_volume::is_as_copied(path, record)
+}
+
+#[cfg(windows)]
+fn is_as_copied_impl(path: &Path, record: &CopyRecord) -> io::Result<bool> {
+    by_path::is_as_copied(path, record)
 }
 
 #[cfg(unix)]
@@ -2494,10 +2552,11 @@ mod by_path {
             if kind.is_symlink_dir() {
                 // A link to a folder, or a junction, is removed as a
                 // folder.
-                std::fs::remove_dir(path)?;
+                std::fs::remove_dir(path)
             } else {
-                std::fs::remove_file(path)?;
+                std::fs::remove_file(path)
             }
+            .map_err(|error| super::cannot_remove(path, error))?;
             tally.took = true;
             return Ok(());
         }
@@ -2519,9 +2578,14 @@ mod by_path {
         match std::fs::remove_dir(path) {
             Ok(()) => tally.took = true,
             Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => tally.left = true,
-            Err(error) => return Err(error),
+            Err(error) => return Err(super::cannot_remove(path, error)),
         }
         Ok(())
+    }
+
+    pub(super) fn is_as_copied(path: &Path, record: &super::CopyRecord) -> io::Result<bool> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        Ok(!metadata.is_dir() && record.holds(&Seen::of(&[], &metadata)))
     }
 
     /// The state of an entry as a copy reads it, at its place in the
@@ -2630,16 +2694,28 @@ fn may_make_an_entry_impl(folder: &Path) -> io::Result<()> {
 /// A path that does not exist yet is judged by its nearest existing
 /// ancestor, which is the volume it would be created on.
 pub fn volume_of(path: &Path) -> io::Result<VolumeId> {
-    let existing = path
-        .ancestors()
-        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no ancestor of {} exists", path.display()),
-            )
-        })?;
-    volume_of_existing(existing)
+    volume_of_existing(nearest_existing(path)?)
+}
+
+/// `path`, or the nearest folder above it that exists. A look that fails
+/// says nothing about what is there: with a share that does not answer for
+/// a moment, the folder above it is on another volume.
+fn nearest_existing(path: &Path) -> io::Result<&Path> {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => return Ok(ancestor),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no ancestor of {} exists", path.display()),
+    ))
 }
 
 /// Whether `a` and `b` are on the same volume, so a rename between them
@@ -2651,12 +2727,8 @@ pub fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
 /// The top of the volume `path` lives on: the mount point on Unix, the
 /// drive or share root on Windows.
 pub fn volume_root_of(path: &Path) -> io::Result<PathBuf> {
-    let volume = volume_of(path)?;
-    let mut current = path
-        .ancestors()
-        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
-        .map(Path::to_path_buf)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "path has no existing ancestor"))?;
+    let mut current = nearest_existing(path)?.to_path_buf();
+    let volume = volume_of_existing(&current)?;
     loop {
         let Some(parent) = current.parent() else {
             return Ok(current);
@@ -2694,7 +2766,7 @@ fn volume_in_metadata(_metadata: &std::fs::Metadata) -> Option<VolumeId> {
 /// nobody can say.
 pub fn volume_keeps_change_times(path: &Path) -> bool {
     #[cfg(any(test, feature = "copy-hook"))]
-    if a_share::is_pretended() {
+    if a_share::is_pretended(path) {
         return false;
     }
     volume_keeps_change_times_impl(path)
@@ -3435,6 +3507,32 @@ mod volume_tests {
         assert_eq!(volume_root_of(&root).expect("idempotent"), root);
     }
 
+    /// A share that does not answer for a moment is not on the volume of the
+    /// folder above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_fails_names_no_volume() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::TempDir::new().expect("temp");
+        let closed = temp.path().join("closed");
+        std::fs::create_dir_all(closed.join("in")).expect("folders");
+        let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+        mode(0o000).expect("close");
+        let is_refused = closed.join("in").symlink_metadata().is_err();
+
+        let looks = [
+            volume_of(&closed.join("in")).map(drop),
+            volume_root_of(&closed.join("in")).map(drop),
+        ];
+
+        mode(0o700).expect("open");
+        // A user that permissions do not stop sees the folder.
+        for look in looks {
+            assert_eq!(look.is_err(), is_refused, "{look:?}");
+        }
+        assert!(volume_of(&closed.join("not/there/yet")).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_keeps_its_node_under_another_name_and_a_second_folder_has_its_own() {
@@ -4134,12 +4232,12 @@ mod volume_tests {
         std::fs::write(&to, b"to").expect("a file");
         a_share::pretend();
 
-        let taken = noclobber_rename_in_its_folder(&from, &to).expect_err("a taken name");
+        let taken = noclobber_rename_on_this_device(&from, &to).expect_err("a taken name");
         assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&to).expect("it stays"), b"to");
 
         std::fs::remove_file(&to).expect("the name is free");
-        noclobber_rename_in_its_folder(&from, &to).expect("a free name");
+        noclobber_rename_on_this_device(&from, &to).expect("a free name");
         assert_eq!(std::fs::read(&to).expect("renamed"), b"from");
     }
 

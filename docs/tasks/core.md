@@ -144,6 +144,14 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       is mounted at: Windows metadata carries no volume either
       (`fs_ops::volume_of_metadata`), so the two checks of the volume
       boundary are both off there.
+- [ ] C6-17 `core/platform/open_files` on Windows: the Restart Manager
+      (`RmRegisterResources`, `RmGetList`) says which program has a file
+      open. Until then nobody can be asked there, so an old version that a
+      new one from the cloud replaced goes to the trash each time, and with
+      the trash off a look at its size and its times is all there is. What
+      a program writes into it after that look is lost.
+      - Done when: the contract test of the trait runs against the native
+        implementation, and a file that is mapped to write counts.
 - [ ] PL-14 The NTFS file id of a folder on Windows, into
       `fs_ops::node_of_metadata`. It reports none today, so the
       `filesystem` provider pairs no folder that gets another name in

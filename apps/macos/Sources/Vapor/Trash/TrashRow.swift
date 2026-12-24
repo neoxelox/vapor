@@ -75,6 +75,7 @@ struct TrashRow: View {
     case VaporConstants.Trash.reasonCloudDelete: viewModel.localized("trash_reason_cloud_delete")
     case VaporConstants.Trash.reasonMirrorDelete: viewModel.localized("trash_reason_mirror_delete")
     case VaporConstants.Trash.reasonConflict: viewModel.localized("trash_reason_conflict")
+    case VaporConstants.Trash.reasonReplaced: viewModel.localized("trash_reason_replaced")
     case let other: other
     }
   }

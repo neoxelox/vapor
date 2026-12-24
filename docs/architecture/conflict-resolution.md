@@ -203,11 +203,21 @@ copies from the cloud and from the other devices. The command:
    into it after the second list. So the command compares the size and
    the time of each version again after its move to the trash. A version
    that changed gets its name back, and the answer stops as at a step
-   that fails;
+   that fails. With the trash off, or on another volume, the command also
+   asks the system which program has the version open, and the answer
+   stops with that reason (`data-flow.md` §A file that a program has
+   open);
 4. records the answer as applied. When a step fails, nothing is lost:
    the step before it is undone where it can be, every removed version
    is in the trash, and the question opens again with the versions
-   there are then.
+   there are then. A program can save a new file over the kept version
+   before the undo. That file stays under the name, and the replaced
+   version waits aside until the walk of its folder makes it a conflict
+   copy: neither gets the name of the kept version. On a network share
+   nothing is undone after the trash refused a version, because another
+   device can have taken the name that was free meanwhile. The chosen
+   version keeps the name and goes up, the replaced one becomes a conflict
+   copy the same way, and the question opens again.
 
 An answer still recorded but not applied a minute later
 (`constants::conflict::ANSWER_GRACE_SECONDS`) belongs to a command that

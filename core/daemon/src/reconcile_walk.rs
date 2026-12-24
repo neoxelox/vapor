@@ -280,6 +280,12 @@ pub struct ReconcileWalker {
     /// walk lists with no error moves to `set_aside_dirs_listed`.
     set_aside_before: std::collections::BTreeSet<PathBuf>,
     set_aside_dirs_listed: Vec<PathBuf>,
+    /// The files that a stop left under a temp name and whose bytes are at
+    /// their name too, until the runtime takes them.
+    old_files: Vec<crate::files_aside::FileAside>,
+    /// The old files that wait and are at another path than the one that
+    /// they wait under, until the runtime takes them.
+    moved_old_files: Vec<PathBuf>,
     /// Folders this walk left out because of a disk: they are on
     /// another volume than the local root (a disk mounted inside it),
     /// or the provider leaves their place in the cloud out (a disk
@@ -394,6 +400,8 @@ impl ReconcileWalker {
             renames_to_wait_for: Vec::new(),
             set_aside_before: std::collections::BTreeSet::new(),
             set_aside_dirs_listed: Vec::new(),
+            old_files: Vec::new(),
+            moved_old_files: Vec::new(),
             other_volume_dirs: Vec::new(),
             volumes: crate::volumes::VolumeBoundary::new(scope_root),
             pending_dirs: VecDeque::from([subtree_root.to_path_buf()]),
@@ -745,6 +753,16 @@ impl ReconcileWalker {
         std::mem::take(&mut self.found_in_the_cloud)
     }
 
+    /// The old files that wait and whose folder got another name.
+    pub(crate) fn take_moved_old_files(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.moved_old_files)
+    }
+
+    /// The old files that go when no program has them open.
+    pub(crate) fn take_old_files(&mut self) -> Vec<crate::files_aside::FileAside> {
+        std::mem::take(&mut self.old_files)
+    }
+
     /// The cloud folders that earlier walks set aside and this walk
     /// listed with no error so far.
     pub fn take_set_aside_dirs_listed(&mut self) -> Vec<PathBuf> {
@@ -770,7 +788,8 @@ impl ReconcileWalker {
     /// So does every such file of a `pull-only` profile: a copy is
     /// local-only content, which the mirror moves to the trash, where
     /// it can be restored. Bytes that equal the file now at the original
-    /// name are dropped instead; `verdict` is that comparison, made off
+    /// name are dropped instead, when no program has them open
+    /// ([`crate::files_aside`]); `verdict` is that comparison, made off
     /// the tick thread.
     fn recover_set_aside_file(
         &mut self,
@@ -798,7 +817,7 @@ impl ReconcileWalker {
         }
         // A worker of this process has it in hand and gives it its name
         // back itself when it stays.
-        if crate::trash::is_in_removal(aside) {
+        if crate::trash::is_in_removal(aside) || crate::files_aside::waits(aside) {
             return Ok(());
         }
         let Ok(metadata) = crate::executor::entry_here(Some(&self.scope_root), aside) else {
@@ -808,14 +827,21 @@ impl ReconcileWalker {
             return Ok(());
         }
         let original = crate::local_hash::set_aside_original_path(&verdict.file);
+        // This look comes before the comparison, so a change after it shows
+        // in the next look.
+        let file = crate::files_aside::FileAside::at(
+            aside,
+            &original,
+            vapor_shared::constants::trash::REASON_REPLACED,
+        );
         if verdict.still_same_as(&original) {
-            let _ = fs::remove_file(aside);
+            self.old_files.extend(file.ok().flatten());
             return Ok(());
         }
         // An answer that removed it when Vapor stopped does not go on.
         reopen_the_answer_about(state_db, &original, now)?;
         if verdict.file.original_name.is_some() && sync_mode != SyncMode::PullOnly {
-            match vapor_platform::fs_ops::noclobber_rename_in_its_folder(aside, &original) {
+            match vapor_platform::fs_ops::noclobber_rename_on_this_device(aside, &original) {
                 Ok(()) => {
                     state_db.enqueue_intents_coalesced(
                         &[(original.clone(), PendingIntentKind::Upload, now)],
@@ -2344,6 +2370,14 @@ impl ReconcileWalker {
                     }
                     if vapor_providers::filesystem::is_internal_file_name(&name) {
                         if let Some(original) = crate::conflict::set_aside_original_name(&name) {
+                            // An old file that nobody needs. It holds no
+                            // name: what is at its name counts.
+                            if let Some(known) = crate::files_aside::waits_at(&entry.path()) {
+                                if known != entry.path() {
+                                    self.moved_old_files.push(entry.path());
+                                }
+                                continue;
+                            }
                             // Vapor sets aside files and folders. A link
                             // under such a name never goes back, so it
                             // holds no name from the comparison.
@@ -3694,6 +3728,8 @@ mod tests {
         /// The mounts that the provider reads: a test mounts a disk
         /// inside the cloud folder here.
         cloud_mounts: Arc<vapor_platform::InMemoryMountTable>,
+        /// The files that the walks gave to the passes over old files.
+        old_files: Vec<PathBuf>,
     }
 
     impl Fixture {
@@ -3728,6 +3764,7 @@ mod tests {
                 state_db,
                 other_volume: Vec::new(),
                 cloud_mounts,
+                old_files: Vec::new(),
             }
         }
 
@@ -3803,6 +3840,12 @@ mod tests {
                     break;
                 }
             }
+            self.old_files.extend(
+                walker
+                    .take_old_files()
+                    .iter()
+                    .map(|file| file.aside().into()),
+            );
             walker.stats()
         }
 
@@ -4628,6 +4671,44 @@ mod tests {
         assert!(original.is_file(), "the worker is gone, and the walk helps");
     }
 
+    /// The profile was paused, or its disk away, for longer than the time
+    /// after which a scan removes old staging files.
+    #[test]
+    fn a_walk_leaves_an_old_file_alone_however_long_it_waits_for_its_end() {
+        let mut fixture = Fixture::new();
+        let original = seed_synced_on_both_sides(&mut fixture, "plan.md", b"synced");
+        let aside = crate::conflict::aside_path(&original, "waits-in-a-walk-1");
+        std::fs::write(&aside, b"the version before").expect("the old file");
+        std::fs::File::options()
+            .write(true)
+            .open(&aside)
+            .and_then(|file| {
+                file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            })
+            .expect("a file from long ago");
+        let waiting = crate::files_aside::WaitingFiles::default();
+        waiting.add(
+            crate::files_aside::FileAside::at(&aside, &original, "replaced")
+                .expect("a look")
+                .expect("a file"),
+        );
+
+        fixture.run_walk(SyncMode::TwoWay);
+
+        assert!(aside.is_file(), "no scan ends it");
+        assert_eq!(names_in(&fixture.local_root).len(), 2, "and none shows it");
+        assert_eq!(fixture.queued_kinds(), vec![]);
+
+        // The user removes the file meanwhile: the old one holds no name.
+        std::fs::remove_file(&original).expect("a removal");
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(original.clone(), PendingIntentKind::Delete)]
+        );
+        assert!(aside.is_file());
+    }
+
     #[test]
     fn a_file_that_comes_back_as_a_conflict_copy_replaces_none_that_takes_its_name() {
         let mut fixture = Fixture::new();
@@ -4683,7 +4764,11 @@ mod tests {
         fixture.run_walk(SyncMode::TwoWay);
 
         assert!(!aside.exists(), "the temp name is gone");
-        assert!(!identical_aside.exists(), "identical bytes are dropped");
+        assert_eq!(
+            fixture.old_files,
+            [identical_aside],
+            "identical bytes go when no program has them open"
+        );
         let copy = std::fs::read_dir(&fixture.local_root)
             .expect("list")
             .flatten()
@@ -4824,7 +4909,15 @@ mod tests {
                 .expect("walk step")
         });
 
-        assert!(!identical_aside.exists(), "identical bytes are dropped");
+        let old_files = walker.take_old_files();
+        assert_eq!(
+            old_files
+                .iter()
+                .map(|file| file.aside())
+                .collect::<Vec<_>>(),
+            [identical_aside],
+            "identical bytes go when no program has them open"
+        );
         assert!(!edit_aside.exists(), "the edit left the temp name");
         assert!(
             std::fs::read_dir(&fixture.local_root)

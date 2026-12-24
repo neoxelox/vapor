@@ -36,7 +36,10 @@ use sha2::{Digest, Sha256};
 use vapor_platform::TrashBin;
 use vapor_platform::fs_ops::{self, FirstFailure};
 use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
+use vapor_platform::{Hold as HeldBy, OpenFiles};
 use vapor_shared::constants;
+
+use crate::files_aside::{FileAside, WaitingFiles};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrashSettings {
@@ -77,10 +80,11 @@ pub enum Disposition {
     System(PathBuf),
     /// Unlinked: the trash is disabled.
     Removed,
-    /// Nowhere: it is not the item that the caller judged ([`Takes`]),
-    /// and it is at this path. That is its own path, or the one of a
-    /// conflict copy when another file took its name in the meantime.
-    Kept(PathBuf),
+    /// Nowhere: it stays `at` this path. That is its own path, or the one
+    /// of a conflict copy when another file took its name in the meantime.
+    /// `why` is a part of a sentence that a user reads. With none, it is not
+    /// the item that the caller judged ([`Takes`]).
+    Kept { at: PathBuf, why: Option<String> },
 }
 
 /// The size and the modification time of a file, which tell whether it is
@@ -151,7 +155,7 @@ pub struct LocalTrash {
     device_id: String,
     /// Tests stand in a second location without a second volume.
     #[cfg(test)]
-    pinned_volume: Option<PathBuf>,
+    pub(crate) pinned_volume: Option<PathBuf>,
     /// Tests stand in a trash on another volume: the rename of an item
     /// into an entry answers `CrossesDevices`, as the OS does there.
     #[cfg(test)]
@@ -174,6 +178,11 @@ pub struct LocalTrash {
     pub(crate) volume_with_no_mount_point: Arc<std::sync::Mutex<Option<PathBuf>>>,
     settings: TrashSettings,
     system: Arc<dyn TrashBin>,
+    /// Who can say which program has a file open.
+    programs: Arc<dyn OpenFiles>,
+    /// Where a file that goes for good waits for the pass of the daemon
+    /// that asks about all of them. With none, the trash asks itself.
+    waiting: Option<Arc<WaitingFiles>>,
     /// The mounts of the host: where a disk is, with no folder read.
     mounts: Arc<dyn MountTable>,
     sequence: AtomicU64,
@@ -226,9 +235,24 @@ impl LocalTrash {
             volume_with_no_mount_point: Arc::default(),
             settings,
             system,
+            programs: crate::files_aside::programs_of_this_device(),
+            waiting: None,
             mounts: Arc::new(NativeMountTable::for_current_host()),
             sequence: AtomicU64::new(0),
         }
+    }
+
+    /// Hands the files that go for good to the passes of the daemon.
+    pub fn with_waiting_files(mut self, waiting: Arc<WaitingFiles>) -> Self {
+        self.waiting = Some(waiting);
+        self
+    }
+
+    /// Other programs than the ones of the host.
+    #[cfg(test)]
+    pub(crate) fn with_programs(mut self, programs: Arc<dyn OpenFiles>) -> Self {
+        self.programs = programs;
+        self
     }
 
     /// Another list of mounts than the one of the host.
@@ -343,7 +367,7 @@ impl LocalTrash {
                         ("error", error.to_string()),
                     ];
                     let message = "The sync root's volume refused a trash directory; the item is copied to the runtime directory's trash instead";
-                    if first_refusal_on_the_volume_of(&volume) {
+                    if first_refusal_on_the_volume_of(&volume, "copies") {
                         crate::logging::warning(message, &fields);
                     } else {
                         crate::logging::debug(message, &fields);
@@ -388,6 +412,8 @@ impl LocalTrash {
             volume_with_no_mount_point: self.volume_with_no_mount_point.clone(),
             settings,
             system: self.system.clone(),
+            programs: self.programs.clone(),
+            waiting: self.waiting.clone(),
             mounts: self.mounts.clone(),
             sequence: AtomicU64::new(self.sequence.load(std::sync::atomic::Ordering::Relaxed)),
         }
@@ -435,6 +461,7 @@ impl LocalTrash {
             Takes::WhatIsThere,
             reason,
             now,
+            None,
             true,
             root_is_there,
         )
@@ -450,7 +477,7 @@ impl LocalTrash {
         now: SystemTime,
         root_is_there: &dyn Fn() -> bool,
     ) -> io::Result<Disposition> {
-        self.discard_as(path, path, takes, reason, now, true, root_is_there)
+        self.discard_as(path, path, takes, reason, now, None, true, root_is_there)
     }
 
     /// [`Self::discard_only`] for an item that stands at `path` for a moment
@@ -469,7 +496,16 @@ impl LocalTrash {
         now: SystemTime,
         root_is_there: &dyn Fn() -> bool,
     ) -> io::Result<Disposition> {
-        self.discard_as(path, recorded, takes, reason, now, true, root_is_there)
+        self.discard_as(
+            path,
+            recorded,
+            takes,
+            reason,
+            now,
+            None,
+            true,
+            root_is_there,
+        )
     }
 
     /// [`Self::discard_only`] for the tick thread, which reads no file
@@ -486,9 +522,100 @@ impl LocalTrash {
         reason: &str,
         now: SystemTime,
     ) -> io::Result<Disposition> {
-        self.discard_as(path, path, takes, reason, now, false, &|| true)
+        self.discard_as(path, path, takes, reason, now, None, false, &|| true)
     }
 
+    /// Takes the file at `aside`, which was at `recorded`, by a rename
+    /// alone, and returns the id of its entry: a program that has it open
+    /// writes on into the entry. After a copy it would write into the file
+    /// that goes. `None` when no rename takes it, for a cause that stays: the
+    /// volume refuses a folder for the trash, or that folder is on another
+    /// file system of the same share. An error is a cause that can pass, such
+    /// as a full disk. The file stays then.
+    pub(crate) fn take_by_a_rename(
+        &self,
+        aside: &Path,
+        recorded: &Path,
+        reason: &str,
+        now: SystemTime,
+        root_is_there: &dyn Fn() -> bool,
+    ) -> io::Result<Option<String>> {
+        // The next step can make a folder on the volume that is there now.
+        if !root_is_there() {
+            return Err(crate::root_identity::not_the_adopted_root());
+        }
+        let on_the_volume = self.folder_on_the_volume()?;
+        let is_on_the_volume = on_the_volume.is_some();
+        let place = match on_the_volume {
+            Some(volume) => match vapor_shared::runtime_paths::ensure_private_directory(&volume) {
+                Ok(()) => volume,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::ReadOnlyFilesystem
+                            | io::ErrorKind::Unsupported
+                            | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    if first_refusal_on_the_volume_of(&volume, "old versions") {
+                        crate::logging::warning(
+                            "The sync root's volume refused a trash directory; an old version of a file goes for good there when nothing shows a change",
+                            &[
+                                ("volume_trash", volume.display().to_string()),
+                                ("error", error.to_string()),
+                            ],
+                        );
+                    }
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            },
+            None => self.root.clone(),
+        };
+        // Into that folder and into no other one: the rename into another
+        // volume would say nothing about this one.
+        match self.discard_as(
+            aside,
+            recorded,
+            Takes::WhatIsThere,
+            reason,
+            now,
+            Some(&place),
+            false,
+            root_is_there,
+        ) {
+            Ok(Disposition::Managed(entry)) => Ok(Some(entry)),
+            Ok(other) => Err(io::Error::other(format!(
+                "the trash did not take it: {other:?}"
+            ))),
+            // From the folder of the volume itself. A rename into the runtime
+            // directory crosses volumes only when the look at the volume was
+            // wrong, or while this install has no name for the folder.
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices && is_on_the_volume => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The folder of this trash on the volume of the local folder. `None` on
+    /// the volume of the runtime directory, and with no name for the folder.
+    fn folder_on_the_volume(&self) -> io::Result<Option<PathBuf>> {
+        #[cfg(test)]
+        if let Some(pinned) = &self.pinned_volume {
+            return Ok(Some(pinned.clone()));
+        }
+        let (Some(root), Some(scope)) = (self.sync_root.as_deref(), self.volume_scope.as_deref())
+        else {
+            return Ok(None);
+        };
+        Ok(volume_trash_folder(root, &self.root, scope)?
+            .map(|folder| folder.join(&self.profile_id)))
+    }
+
+    /// `place`: the one location that the entry can be in. With none, the
+    /// volume of the item says it ([`Self::location_for`]).
     #[allow(clippy::too_many_arguments)]
     fn discard_as(
         &self,
@@ -497,6 +624,7 @@ impl LocalTrash {
         takes: Takes,
         reason: &str,
         now: SystemTime,
+        place: Option<&Path>,
         on_worker: bool,
         root_is_there: &dyn Fn() -> bool,
     ) -> io::Result<Disposition> {
@@ -535,7 +663,20 @@ impl LocalTrash {
                 fs_ops::remove_on_volume(path, &volume)?;
                 return Ok(Disposition::Removed);
             }
-            return self.remove_when_still_it(path, takes, &volume, now, &still_at_its_path);
+            if matches!(takes, Takes::UnchangedSince(_)) && !on_worker {
+                return Err(io::Error::new(
+                    io::ErrorKind::CrossesDevices,
+                    "the question who has an item open runs on a worker",
+                ));
+            }
+            return self.remove_when_still_it(
+                path,
+                takes,
+                reason,
+                &volume,
+                now,
+                &still_at_its_path,
+            );
         }
         let size_bytes = if metadata.is_dir() {
             tree_size(path)
@@ -556,7 +697,7 @@ impl LocalTrash {
                         now,
                     ) {
                         AfterTheMove::Clear => Ok(Disposition::System(landed)),
-                        AfterTheMove::Kept(at) => Ok(Disposition::Kept(at)),
+                        AfterTheMove::Kept(at) => Ok(Disposition::Kept { at, why: None }),
                         AfterTheMove::PutBack => Err(fs_ops::on_another_volume(path)),
                         // The trash of the user guards no disk: the
                         // item moves on to an entry of this trash,
@@ -564,7 +705,7 @@ impl LocalTrash {
                         AfterTheMove::StaysWithTheDisk => Ok(self.take_from_the_user_trash(
                             path,
                             self.new_entry(
-                                path,
+                                &self.location_for(path),
                                 recorded,
                                 metadata.is_dir(),
                                 size_bytes,
@@ -584,10 +725,15 @@ impl LocalTrash {
                 ),
             }
         }
+        let place = place.map_or_else(|| self.location_for(path), Path::to_path_buf);
         let (id, entry_dir, destination, _filling) =
-            self.new_entry(path, recorded, metadata.is_dir(), size_bytes, reason, now)?;
+            self.new_entry(&place, recorded, metadata.is_dir(), size_bytes, reason, now)?;
         self.run_before_move();
-        let renamed = still_at_its_path().and_then(|()| self.rename(path, &destination));
+        let renamed = still_at_its_path().and_then(|()| {
+            // The entry was made for this item, so nobody else takes its
+            // name there.
+            self.move_by(fs_ops::rename_to_a_name_of_vapor, path, &destination)
+        });
         let moved = match renamed {
             Ok(()) => {
                 match self.look_after_the_move(
@@ -601,7 +747,7 @@ impl LocalTrash {
                     AfterTheMove::Clear | AfterTheMove::StaysWithTheDisk => Ok(()),
                     AfterTheMove::Kept(at) => {
                         let _ = remove_entry_dir(&entry_dir);
-                        return Ok(Disposition::Kept(at));
+                        return Ok(Disposition::Kept { at, why: None });
                     }
                     AfterTheMove::PutBack => {
                         Err(MoveError::NothingMoved(fs_ops::on_another_volume(path)))
@@ -615,12 +761,18 @@ impl LocalTrash {
                     &volume,
                     folder.as_deref(),
                     takes,
+                    reason,
+                    now,
                     &still_at_its_path,
                 ),
             Err(error) => Err(MoveError::NothingMoved(error)),
         };
         match moved {
             Ok(()) => Ok(Disposition::Managed(id)),
+            Err(MoveError::Kept { at, why }) => {
+                let _ = remove_entry_dir(&entry_dir);
+                Ok(Disposition::Kept { at, why })
+            }
             Err(MoveError::NothingMoved(error)) => {
                 // The item is whole at its path: the entry describes
                 // nothing.
@@ -660,7 +812,7 @@ impl LocalTrash {
         }
     }
 
-    /// A new entry for the item at `path`, with its metadata in it.
+    /// A new entry in `location` for an item, with its metadata in it.
     /// Returns its id, its directory, where the item goes, and the mark
     /// that the entry is filled until the discard returns. The
     /// metadata goes in first: an entry cut off after this step is
@@ -668,7 +820,7 @@ impl LocalTrash {
     /// order would leave an item that nothing names.
     fn new_entry(
         &self,
-        path: &Path,
+        location: &Path,
         recorded: &Path,
         is_dir: bool,
         size_bytes: u64,
@@ -679,7 +831,7 @@ impl LocalTrash {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "item".to_string());
-        let (id, entry_dir, filling) = self.new_entry_dir(&self.location_for(path), now)?;
+        let (id, entry_dir, filling) = self.new_entry_dir(location, now)?;
         let entry = TrashEntry {
             id: id.clone(),
             profile_id: self.profile_id.clone(),
@@ -708,7 +860,7 @@ impl LocalTrash {
         landed: PathBuf,
     ) -> Disposition {
         let taken = entry.and_then(|(id, entry_dir, destination, _filling)| {
-            fs_ops::atomic_noclobber_rename(&landed, &destination)
+            fs_ops::rename_to_a_name_of_vapor(&landed, &destination)
                 .map(|()| id)
                 .inspect_err(|_| {
                     let _ = remove_entry_dir(&entry_dir);
@@ -845,7 +997,8 @@ impl LocalTrash {
     /// with it. Either way the item is put back. When another item took
     /// the old path meanwhile, the item stays in the trash with the
     /// disk, which no removal of the trash enters. A file that is not the
-    /// one that was judged goes back too ([`Self::put_back`]).
+    /// one that was judged goes back too
+    /// ([`crate::conflict::give_its_name_back`]).
     fn look_after_the_move(
         &self,
         path: &Path,
@@ -872,15 +1025,12 @@ impl LocalTrash {
                 self.holds_a_disk_now(&landed_folder)
             };
         if !held {
-            // An OS can refuse a look into the trash of the user, which
-            // says nothing of the file.
-            let is_another = |judged: SizeAndTime| {
-                landed.symlink_metadata().is_ok() && size_and_time(landed) != Some(judged)
-            };
-            if !matches!(takes, Takes::TheJudged(judged) if is_another(judged)) {
+            let found = landed.symlink_metadata();
+            if !matches!(takes, Takes::TheJudged(judged) if is_another_file(&found, judged)) {
                 return AfterTheMove::Clear;
             }
-            return match self.put_back(landed, path, now) {
+            let back = crate::conflict::give_its_name_back(landed, path, &self.device_id, now);
+            return match back {
                 Ok(at) => AfterTheMove::Kept(at),
                 Err(error) => {
                     crate::logging::warning(
@@ -895,7 +1045,7 @@ impl LocalTrash {
                 }
             };
         }
-        match fs_ops::atomic_noclobber_rename(landed, path) {
+        match fs_ops::noclobber_rename_on_this_device(landed, path) {
             Ok(()) => AfterTheMove::PutBack,
             Err(error) => {
                 crate::logging::warning(
@@ -911,34 +1061,20 @@ impl LocalTrash {
         }
     }
 
-    /// Puts the file at `aside` back at `path`, or gives it the name of a
-    /// conflict copy when another file has its name by now. Returns where
-    /// it is.
-    fn put_back(&self, aside: &Path, path: &Path, now: SystemTime) -> io::Result<PathBuf> {
-        match fs_ops::noclobber_rename_in_its_folder(aside, path) {
-            Ok(()) => return Ok(path.to_path_buf()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        let copy = crate::conflict::rename_to_a_copy(aside, path, &self.device_id, now)?;
-        crate::logging::warning(
-            "Kept both versions of a file that a program saved two times while Vapor removed it",
-            &[
-                ("canonical", path.display().to_string()),
-                ("conflict_copy", copy.display().to_string()),
-            ],
-        );
-        Ok(copy)
-    }
-
     /// Removes the item at `path` for good when it is what `takes` names. A
     /// removal goes by path and takes whatever is there. So the item gets
     /// a name of Vapor in its folder first, where no program saves into
-    /// it by its path, and is looked at under that name. The removal takes
-    /// what that look read and nothing else: a program that works in a
-    /// folder can save into it under each name. An item that is another one
-    /// goes back ([`Self::put_back`]), and so does one that cannot be
-    /// removed, or what stays of it.
+    /// it by its path. A program that has a file of it open writes on into
+    /// it under each name. So the system says who has one open, and then the
+    /// item is looked at: a program that closed the file before the question
+    /// shows in the look. The removal takes what that look read and nothing
+    /// else. An item that is another one goes back
+    /// ([`crate::conflict::give_its_name_back`]), and so does one that a
+    /// program has open, one that cannot be removed, or what stays of it.
+    ///
+    /// A file that was judged has no question of its own in the daemon: it
+    /// waits aside for the pass that asks about all of them
+    /// ([`crate::files_aside`]).
     ///
     /// After a stop in between, the next walk gives the item its name back
     /// ([`crate::conflict::aside_path`]). Until then no scan and no event
@@ -947,6 +1083,7 @@ impl LocalTrash {
         &self,
         path: &Path,
         takes: Takes,
+        reason: &str,
         volume: &fs_ops::VolumeId,
         now: SystemTime,
         still_at_its_path: &dyn Fn() -> io::Result<()>,
@@ -958,73 +1095,113 @@ impl LocalTrash {
             if !fs_ops::volume_keeps_change_times(path) {
                 // Nobody can say what changed after that time.
                 still_at_its_path()?;
-                let copy = crate::conflict::rename_to_a_copy(path, path, &self.device_id, now)?;
-                return Ok(Disposition::Kept(copy));
+                let at = crate::conflict::rename_to_a_copy(path, path, &self.device_id, now)?;
+                return Ok(Disposition::Kept { at, why: None });
             }
             if fs_ops::change_time(&before).is_none_or(|changed| changed > time) {
-                return Ok(Disposition::Kept(path.to_path_buf()));
+                return Ok(Disposition::Kept {
+                    at: path.to_path_buf(),
+                    why: None,
+                });
             }
         }
-        let aside = crate::conflict::aside_path(
+        let aside = Self::name_aside(path);
+        let _in_work = InRemoval::of(&aside);
+        self.run_before_move();
+        still_at_its_path()?;
+        fs_ops::rename_to_a_name_of_vapor(path, &aside)?;
+        self.run_after_move();
+        let stopped = match self.remove_the_same(&aside, path, &before, takes, reason, volume) {
+            Ok(Fate::Gone) => return Ok(Disposition::Removed),
+            Ok(Fate::Stays(why)) => Ok(why),
+            // The user answered for this item. A new try would find that this
+            // one changed it, and ask with no reason.
+            Err(error)
+                if matches!(takes, Takes::UnchangedSince(_))
+                    && error.kind() != io::ErrorKind::NotFound
+                    && !fs_ops::is_on_another_volume(&error) =>
+            {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let error = error.to_string().replace(&*aside.to_string_lossy(), &name);
+                Ok(Some(format!("Vapor {error}")))
+            }
+            Err(error) => Err(error),
+        };
+        let at = self.back_from(&aside, path, now)?;
+        match stopped {
+            Ok(why) => Ok(Disposition::Kept { at, why }),
+            // For a caller this kind says that the item itself is gone.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::other(
+                format!("cannot read what is in it: {error}"),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A name of Vapor for the item at `path`, in its folder.
+    fn name_aside(path: &Path) -> PathBuf {
+        // One count for all profiles: a file that waits is known by its name.
+        static REMOVALS: AtomicU64 = AtomicU64::new(0);
+        crate::conflict::aside_path(
             path,
             &format!(
                 "removal-{}-{}",
                 std::process::id(),
-                self.sequence.fetch_add(1, Ordering::Relaxed)
+                REMOVALS.fetch_add(1, Ordering::Relaxed)
             ),
-        );
-        let _in_work = InRemoval::of(&aside);
-        self.run_before_move();
-        still_at_its_path()?;
-        fs_ops::noclobber_rename_in_its_folder(path, &aside)?;
-        #[cfg(test)]
-        if let Some(hook) = &self.after_move {
-            hook();
-        }
-        let stopped = match self.remove_the_same(&aside, &before, takes, volume) {
-            Ok(true) => return Ok(Disposition::Removed),
-            Ok(false) => None,
-            Err(error) => Some(error),
-        };
-        let at = self.put_back(&aside, path, now).map_err(|error| {
+        )
+    }
+
+    fn back_from(&self, aside: &Path, path: &Path, now: SystemTime) -> io::Result<PathBuf> {
+        crate::conflict::give_its_name_back(aside, path, &self.device_id, now).map_err(|error| {
             io::Error::other(format!(
                 "cannot give {} its name back: {error}; it is under the name {} until the next scan",
                 path.display(),
                 aside.display()
             ))
-        })?;
-        match stopped {
-            None => Ok(Disposition::Kept(at)),
-            // For a caller this kind says that the item itself is gone.
-            Some(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::other(
-                format!("cannot read what is in it: {error}"),
-            )),
-            Some(error) => Err(error),
-        }
+        })
     }
 
-    /// Removes the item at `aside` when it is the one that `before` was read
-    /// from and `takes` names it. `false` when it is not, or when something
-    /// in it came or changed since the look.
+    /// Removes the item at `aside`, which was at `path`, when it is the one
+    /// that `before` was read from, `takes` names it, and no program can
+    /// write into it any more.
     fn remove_the_same(
         &self,
         aside: &Path,
+        path: &Path,
         before: &fs::Metadata,
         takes: Takes,
+        reason: &str,
         volume: &fs_ops::VolumeId,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Fate> {
         let there = fs::symlink_metadata(aside)?;
         // exFAT and FAT32 make the number of an item up, and can give it
         // another one with its new name.
         if fs_ops::volume_keeps_change_times(aside)
             && fs_ops::node_of_metadata(&there) != fs_ops::node_of_metadata(before)
         {
-            return Ok(false);
+            return Ok(Fate::Stays(None));
+        }
+        let file = FileAside::at(aside, path, reason)?;
+        if let Takes::TheJudged(judged) = takes {
+            match &file {
+                Some(file) if file.size_and_time() == judged => {}
+                _ => return Ok(Fate::Stays(None)),
+            }
+            if let (Some(waiting), Some(file)) = (&self.waiting, &file) {
+                waiting.add(file.clone());
+                return Ok(Fate::Gone);
+            }
+        }
+        if takes != Takes::OnlyFilesOfAnOs
+            && let Some(why) = self.who_can_write_into(aside, path)?
+        {
+            return Ok(Fate::Stays(Some(why)));
         }
         let look = fs_ops::look_at_the_tree(aside, volume)?;
         let is_the_same = match takes {
             Takes::WhatIsThere => true,
-            Takes::TheJudged(judged) => size_and_time(aside) == Some(judged),
+            Takes::TheJudged(_) => file.is_some_and(|file| file.is_as_it_was()),
             Takes::UnchangedSince(time) => {
                 let as_before = there.is_dir()
                     || (there.len(), there.modified().ok())
@@ -1034,14 +1211,103 @@ impl LocalTrash {
             Takes::OnlyFilesOfAnOs => crate::executor::holds_nothing_of_the_user(aside, None),
         };
         if !is_the_same {
-            return Ok(false);
+            return Ok(Fate::Stays(None));
         }
         #[cfg(test)]
         if let Some(hook) = &self.after_look {
             hook();
         }
-        let removal = fs_ops::remove_as_copied(aside, volume, &look.record)?;
-        Ok(matches!(removal, fs_ops::Removal::All))
+        // The look at a folder takes its time, and a program that works in
+        // the folder opens files by a relative path.
+        if there.is_dir()
+            && takes != Takes::OnlyFilesOfAnOs
+            && let Some(why) = self.who_can_write_into(aside, path)?
+        {
+            return Ok(Fate::Stays(Some(why)));
+        }
+        match fs_ops::remove_as_copied(aside, volume, &look.record)? {
+            fs_ops::Removal::All => Ok(Fate::Gone),
+            _ => Ok(Fate::Stays(None)),
+        }
+    }
+
+    /// Asks which program can still write into the item at `aside`, or into
+    /// a file of the folder there. Returns a part of a sentence that names
+    /// the first one, with the name that the item had at `path`. A walk of
+    /// the folder: run it on a worker.
+    fn who_can_write_into(&self, aside: &Path, path: &Path) -> io::Result<Option<String>> {
+        let mut folders = Vec::new();
+        let mut files = Vec::new();
+        let item = fs::symlink_metadata(aside)?;
+        if item.is_dir() {
+            folders.push(aside.to_path_buf());
+        } else if item.is_file() {
+            files.push(aside.to_path_buf());
+        }
+        loop {
+            // One question costs the same for all files that fit in it.
+            while files.len() < constants::files_aside::MOST_FILES_OF_A_QUESTION
+                && let Some(folder) = folders.pop()
+            {
+                let entries = match fs::read_dir(&folder) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!("cannot read {}: {error}", folder.display()),
+                        ));
+                    }
+                };
+                for entry in entries {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() {
+                        folders.push(entry.path());
+                    } else if kind.is_file() {
+                        files.push(entry.path());
+                    }
+                }
+            }
+            if files.is_empty() {
+                return Ok(None);
+            }
+            let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+            let holds = self.programs.holds(&paths);
+            for (file, hold) in files.iter().zip(holds) {
+                let mut shown = PathBuf::from(path.file_name().unwrap_or_default());
+                if let Ok(below) = file.strip_prefix(aside)
+                    && !below.as_os_str().is_empty()
+                {
+                    shown.push(below);
+                }
+                let shown = shown.display();
+                match hold {
+                    HeldBy::Program(Some(program)) => {
+                        return Ok(Some(format!("{program} has {shown} open")));
+                    }
+                    HeldBy::Program(None) => {
+                        return Ok(Some(format!("a program has {shown} open")));
+                    }
+                    HeldBy::Unknown if file.symlink_metadata().is_ok() => {
+                        return Ok(Some(format!(
+                            "this device did not say whether a program has {shown} open"
+                        )));
+                    }
+                    // Nobody has it, it is gone, or no question gets an
+                    // answer there: the look that follows decides.
+                    HeldBy::Unknown | HeldBy::Nobody | HeldBy::CannotAsk => {}
+                }
+            }
+            files.clear();
+        }
+    }
+
+    fn run_after_move(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.after_move {
+            hook();
+        }
     }
 
     fn run_before_move(&self) {
@@ -1054,7 +1320,11 @@ impl LocalTrash {
     /// Moves `path` to `destination` on another volume: a copy, a look
     /// at the mounts and at the sync root, then the removal of what the
     /// copy read. What stays at the path makes the move fail with
-    /// [`StaysAtItsPath`].
+    /// [`StaysAtItsPath`]. A program can have the item open, and a write
+    /// after the copy is not in the entry. So the item goes as
+    /// [`Self::remove_when_still_it`] takes one, but for a mirror, whose
+    /// other side decides.
+    #[allow(clippy::too_many_arguments)]
     fn copy_then_remove(
         &self,
         path: &Path,
@@ -1062,6 +1332,8 @@ impl LocalTrash {
         volume: &fs_ops::VolumeId,
         folder: Option<&Path>,
         takes: Takes,
+        reason: &str,
+        now: SystemTime,
         still_at_its_path: &dyn Fn() -> io::Result<()>,
     ) -> Result<(), MoveError> {
         // The item gets its name in the entry only when it is whole, so
@@ -1074,7 +1346,7 @@ impl LocalTrash {
             }
             fs_ops::copy_on_volume(from, to, volume)
         };
-        let (removal, record) = copy_then_remove(path, &filling, volume, copy, |record| {
+        let stays = |record: &fs_ops::CopyRecord| {
             // A disk mounted in the folder while it was copied: the
             // copy did not read it, and the removal would stop at it.
             // The copy goes, and the folder stays whole.
@@ -1093,14 +1365,22 @@ impl LocalTrash {
             destination
                 .parent()
                 .map_or(Ok(()), |entry| set_entry_size(entry, record.copied_bytes()))
-                .and_then(|()| fs_ops::atomic_noclobber_rename(&filling, destination))
+                .and_then(|()| fs_ops::rename_to_a_name_of_vapor(&filling, destination))
                 // The copy took time, and the removal goes by path: in
                 // another root, or through a link, it would take an item
                 // that is no part of the sync. So this look is the last
                 // step before it.
                 .and_then(|()| still_at_its_path())
                 .err()
-        })?;
+        };
+        let remove = |record: &fs_ops::CopyRecord| {
+            if takes == Takes::WhatIsThere {
+                fs_ops::remove_as_copied(path, volume, record).map_err(MoveError::CopiedNotRemoved)
+            } else {
+                self.remove_the_copied(path, record, reason, volume, now)
+            }
+        };
+        let (removal, record) = copy_then_remove(path, &filling, volume, copy, stays, remove)?;
         let kept_an_entry = record.kept_an_entry().is_some();
         match removal {
             fs_ops::Removal::All => Ok(()),
@@ -1126,10 +1406,83 @@ impl LocalTrash {
         }
     }
 
-    /// A rename that never replaces: a name that is taken fails with
-    /// [`io::ErrorKind::AlreadyExists`], also when another writer took
-    /// it a moment before.
-    fn rename(&self, path: &Path, destination: &Path) -> io::Result<()> {
+    /// Removes the item at `path` after the copy that made `record`, when no
+    /// program can write into it any more. What stays has its name again.
+    fn remove_the_copied(
+        &self,
+        path: &Path,
+        record: &fs_ops::CopyRecord,
+        reason: &str,
+        volume: &fs_ops::VolumeId,
+        now: SystemTime,
+    ) -> Result<fs_ops::Removal, MoveError> {
+        let nothing_moved = MoveError::NothingMoved;
+        let before = fs::symlink_metadata(path).map_err(nothing_moved)?;
+        // The rename sets the change time of a file, so the comparison with
+        // the copy comes before it.
+        if !before.is_dir() && !fs_ops::is_as_copied(path, record).map_err(nothing_moved)? {
+            return Ok(fs_ops::Removal::Nothing);
+        }
+        let aside = Self::name_aside(path);
+        let _in_work = InRemoval::of(&aside);
+        fs_ops::rename_to_a_name_of_vapor(path, &aside).map_err(nothing_moved)?;
+        self.run_after_move();
+        let taken = self.remove_the_copied_aside(&aside, path, &before, record, reason, volume);
+        if matches!(taken, Ok(Ok(fs_ops::Removal::All))) {
+            return Ok(fs_ops::Removal::All);
+        }
+        let at = self
+            .back_from(&aside, path, now)
+            .map_err(MoveError::CopiedNotRemoved)?;
+        match taken.map_err(MoveError::CopiedNotRemoved)? {
+            Err(why) => Err(MoveError::Kept { at, why: Some(why) }),
+            // The caller knows the item by its old path only.
+            Ok(fs_ops::Removal::Nothing) if at != path => Err(MoveError::Kept { at, why: None }),
+            Ok(removal) => Ok(removal),
+        }
+    }
+
+    /// The part of [`Self::remove_the_copied`] that works on the item under
+    /// the name `aside`. The inner error says who has it open.
+    fn remove_the_copied_aside(
+        &self,
+        aside: &Path,
+        path: &Path,
+        before: &fs::Metadata,
+        record: &fs_ops::CopyRecord,
+        reason: &str,
+        volume: &fs_ops::VolumeId,
+    ) -> io::Result<Result<fs_ops::Removal, String>> {
+        let Some(file) = FileAside::at(aside, path, reason)? else {
+            return Ok(match self.who_can_write_into(aside, path)? {
+                Some(why) => Err(why),
+                None => Ok(fs_ops::remove_as_copied(aside, volume, record)?),
+            });
+        };
+        if file.size_and_time() != (before.len(), before.modified().ok()) {
+            return Ok(Ok(fs_ops::Removal::Nothing));
+        }
+        if let Some(waiting) = &self.waiting {
+            waiting.add(file.with_a_copy_in_the_trash());
+            return Ok(Ok(fs_ops::Removal::All));
+        }
+        if let Some(why) = self.who_can_write_into(aside, path)? {
+            return Ok(Err(why));
+        }
+        if !file.is_as_it_was() {
+            return Ok(Ok(fs_ops::Removal::Nothing));
+        }
+        fs::remove_file(aside)?;
+        Ok(Ok(fs_ops::Removal::All))
+    }
+
+    /// The move of an item into an entry, or out of one, by `rename`.
+    fn move_by(
+        &self,
+        rename: fn(&Path, &Path) -> io::Result<()>,
+        from: &Path,
+        to: &Path,
+    ) -> io::Result<()> {
         #[cfg(test)]
         if self.rename_crosses_devices {
             return Err(io::Error::new(
@@ -1137,7 +1490,7 @@ impl LocalTrash {
                 "the trash is on another volume",
             ));
         }
-        fs_ops::atomic_noclobber_rename(path, destination)
+        rename(from, to)
     }
 
     /// Makes the directory of a new entry in `location` and returns its
@@ -1261,8 +1614,11 @@ impl LocalTrash {
         // Both names are in one folder. It can be a link since it was
         // made.
         let still_in_the_root = || self.refuse_a_link_above(&original);
-        let renamed = still_in_the_root()
-            .and_then(|()| to_a_free_name(&payload, &names, |from, to| self.rename(from, to)));
+        let renamed = still_in_the_root().and_then(|()| {
+            to_a_free_name(&payload, &names, |from, to| {
+                self.move_by(fs_ops::noclobber_rename_on_this_device, from, to)
+            })
+        });
         let target = match renamed {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
@@ -1768,8 +2124,29 @@ pub fn mark_of(mut keys: Vec<Vec<u8>>) -> String {
         .collect()
 }
 
+/// Whether a look at an item in the trash found another file than the one
+/// that was `judged`. An OS can refuse a look into the trash of the user,
+/// which says nothing of the file.
+fn is_another_file(found: &io::Result<fs::Metadata>, judged: SizeAndTime) -> bool {
+    found
+        .as_ref()
+        .is_ok_and(|found| !found.is_file() || (found.len(), found.modified().ok()) != judged)
+}
+
+/// How a removal of an item that is aside ended.
+enum Fate {
+    /// Nothing is at its path any more, or it waits for the question of the
+    /// daemon.
+    Gone,
+    /// It is not the item that was judged, or it stays for this reason.
+    Stays(Option<String>),
+}
+
 /// How a move into the trash failed.
+#[derive(Debug)]
 enum MoveError {
+    /// The whole item is at this path ([`Disposition::Kept`]).
+    Kept { at: PathBuf, why: Option<String> },
     /// The item is whole at its original path.
     NothingMoved(io::Error),
     /// The entry holds a complete copy, and the original could not be
@@ -1863,12 +2240,11 @@ fn write_entry(entry_dir: &Path, entry: &TrashEntry) -> io::Result<()> {
 }
 
 /// Whether the trash folder of a volume that refused a location,
-/// `location` in it, is the first of its volume to refuse in this run:
-/// the WARNING says it one time for each volume, and later discards
-/// there say it at DEBUG.
-fn first_refusal_on_the_volume_of(location: &Path) -> bool {
-    static REFUSED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>> =
-        std::sync::OnceLock::new();
+/// `location` in it, is the first of its volume to refuse in this run
+/// for `what`: the WARNING says it one time for each volume.
+fn first_refusal_on_the_volume_of(location: &Path, what: &'static str) -> bool {
+    type Refused = std::collections::BTreeSet<(PathBuf, &'static str)>;
+    static REFUSED: std::sync::OnceLock<std::sync::Mutex<Refused>> = std::sync::OnceLock::new();
     // `<volume root>/.vapor/volume-trash`, above the install and the
     // profile.
     let volume = location.ancestors().nth(2).unwrap_or(location);
@@ -1876,7 +2252,7 @@ fn first_refusal_on_the_volume_of(location: &Path) -> bool {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(volume.to_path_buf())
+        .insert((volume.to_path_buf(), what))
 }
 
 /// Why a discard left its item at its path, when that is the reason it
@@ -1903,6 +2279,7 @@ fn copy_then_remove(
     volume: &fs_ops::VolumeId,
     copy: impl FnOnce(&Path, &Path, &fs_ops::VolumeId) -> io::Result<fs_ops::CopyRecord>,
     stays: impl FnOnce(&fs_ops::CopyRecord) -> Option<io::Error>,
+    remove: impl FnOnce(&fs_ops::CopyRecord) -> Result<fs_ops::Removal, MoveError>,
 ) -> Result<(fs_ops::Removal, fs_ops::CopyRecord), MoveError> {
     let record = copy(path, destination, volume).map_err(MoveError::NothingMoved)?;
     if let Some(why) = record.kept_an_entry() {
@@ -1925,9 +2302,7 @@ fn copy_then_remove(
     if let Some(reason) = stays(&record) {
         return Err(MoveError::NothingMoved(reason));
     }
-    fs_ops::remove_as_copied(path, volume, &record)
-        .map(|removal| (removal, record))
-        .map_err(MoveError::CopiedNotRemoved)
+    remove(&record).map(|removal| (removal, record))
 }
 
 /// Copies the item `payload` of the entry `id` from a trash on another
@@ -1988,7 +2363,7 @@ fn copy_back(
         }
         fs_ops::make_tree_durable(&staging)?;
         still_in_the_root()?;
-        let name = to_a_free_name(&staging, names, fs_ops::atomic_noclobber_rename)?;
+        let name = to_a_free_name(&staging, names, fs_ops::noclobber_rename_on_this_device)?;
         fs_ops::make_name_durable(&name).map_err(|error| {
             io::Error::other(format!(
                 "trash entry {id} is back at {}, but its name is not durable ({error}); \
@@ -2485,7 +2860,7 @@ fn rename_to_a_claim(from: &Path, claimed: &Path) -> io::Result<()> {
     if let Some(kind) = CLAIM_FAILS.with(std::cell::Cell::get) {
         return Err(io::Error::from(kind));
     }
-    fs_ops::atomic_noclobber_rename(from, claimed)
+    fs_ops::rename_to_a_name_of_vapor(from, claimed)
 }
 
 /// Removes the entry folder `claimed`, which a removal claimed from
@@ -2511,7 +2886,7 @@ fn remove_claimed(claimed: &Path, entry_dir: &Path) -> io::Result<()> {
                     kept,
                     &[("trash_entry", entry.id), ("error", error.to_string())],
                 );
-                let _ = fs_ops::atomic_noclobber_rename(claimed, entry_dir);
+                let _ = fs_ops::rename_to_a_name_of_vapor(claimed, entry_dir);
                 return Err(error);
             }
             _ => {}
@@ -4289,6 +4664,7 @@ mod tests {
                         Takes::WhatIsThere,
                         "cloud-delete",
                         at(100),
+                        None,
                         on_worker,
                         &|| true,
                     )
@@ -5027,6 +5403,10 @@ mod tests {
             &volume,
             fs_ops::copy_on_volume,
             |_| None,
+            |record| {
+                fs_ops::remove_as_copied(&folder, &volume, record)
+                    .map_err(MoveError::CopiedNotRemoved)
+            },
         );
         fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o755)).ok();
         if moved.is_ok() {
@@ -5407,6 +5787,13 @@ mod tests {
         (trash, root, mounts)
     }
 
+    fn stays_with_no_reason(path: &Path) -> Disposition {
+        Disposition::Kept {
+            at: path.to_path_buf(),
+            why: None,
+        }
+    }
+
     /// A trash that is off, and a folder with a file in a folder in it.
     fn no_trash_and_a_folder(temp: &TempDir) -> (LocalTrash, PathBuf) {
         let folder = temp.path().join("notes");
@@ -5425,6 +5812,393 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_look_into_the_trash_that_is_refused_says_nothing_of_the_file() {
+        let temp = TempDir::new().expect("temp");
+        let file = temp.path().join("plan.md");
+        fs::write(&file, b"plan").expect("a file");
+        let judged = size_and_time(&file).expect("a look");
+        let refused = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+
+        assert!(!is_another_file(&refused, judged));
+        assert!(!is_another_file(&fs::symlink_metadata(&file), judged));
+        fs::write(&file, b"another plan").expect("a file");
+        assert!(is_another_file(&fs::symlink_metadata(&file), judged));
+        assert!(is_another_file(&fs::symlink_metadata(temp.path()), judged));
+    }
+
+    /// The trash of a folder on a share is on the share too. A Mac has no
+    /// rename there that refuses a taken name.
+    #[test]
+    fn the_trash_works_on_a_share() {
+        fs_ops::a_share::pretend();
+        let temp = TempDir::new().expect("temp");
+        let trash = managed(&temp);
+        let file = temp.path().join("plan.md");
+        fs::write(&file, b"plan").expect("a file");
+        let discard = |body: &[u8]| {
+            fs::write(&file, body).expect("a file");
+            let judged = Takes::TheJudged(size_and_time(&file).expect("a look"));
+            match trash.discard_only(&file, judged, "test", at(100), &|| true) {
+                Ok(Disposition::Managed(id)) => id,
+                done => panic!("{done:?}"),
+            }
+        };
+
+        let first = discard(b"plan");
+        assert!(!file.exists());
+        assert_eq!(trash.restore(&first).expect("a restore"), file);
+        assert_eq!(fs::read(&file).expect("restored"), b"plan");
+
+        // A file that has the name stays, and an entry goes for good.
+        let second = discard(b"another plan");
+        fs::write(&file, b"saved since").expect("a file");
+        let beside = trash.restore(&second).expect("a restore");
+        assert_ne!(beside, file);
+        assert_eq!(fs::read(&file).expect("it stays"), b"saved since");
+        assert_eq!(fs::read(beside).expect("restored"), b"another plan");
+        discard(b"a last plan");
+        assert_eq!(trash.empty(&trash.list()), 1);
+        assert!(trash.list().is_empty());
+    }
+
+    /// Programs that have the files whose names end with `name` open.
+    fn an_editor_has(name: &'static str) -> Arc<dyn OpenFiles> {
+        Arc::new(vapor_platform::InMemoryOpenFiles::answering(move |path| {
+            if path.to_string_lossy().ends_with(name) {
+                HeldBy::Program(Some("an editor".to_string()))
+            } else {
+                HeldBy::Nobody
+            }
+        }))
+    }
+
+    fn in_a_minute() -> Takes {
+        Takes::UnchangedSince(SystemTime::now() + Duration::from_secs(60))
+    }
+
+    #[test]
+    fn a_folder_comes_back_whole_when_a_program_has_a_file_in_it_open() {
+        for the_trash_is_on_another_volume in [false, true] {
+            let case = format!("a copy: {the_trash_is_on_another_volume}");
+            let temp = TempDir::new().expect("temp");
+            let (trash, folder) = no_trash_and_a_folder(&temp);
+            let mut trash = trash.with_programs(an_editor_has("inner.txt"));
+            trash.settings.enabled = the_trash_is_on_another_volume;
+            trash.rename_crosses_devices = the_trash_is_on_another_volume;
+
+            let done = trash
+                .discard_only(&folder, in_a_minute(), "test", at(100), &|| true)
+                .expect("a discard");
+
+            if cfg!(windows) && !the_trash_is_on_another_volume {
+                // It gives no change time, and has no app yet.
+                return;
+            }
+            let Disposition::Kept { at, why } = done else {
+                panic!("{case}: {done:?}");
+            };
+            assert_eq!(at, folder, "{case}");
+            let inner = Path::new("notes").join("sub").join("inner.txt");
+            assert_eq!(
+                why,
+                Some(format!("an editor has {} open", inner.display())),
+                "{case}"
+            );
+            assert_eq!(
+                fs::read(folder.join("sub/inner.txt")).expect("whole"),
+                b"inner"
+            );
+            assert_eq!(names_in_folder(temp.path()).len(), 1 + trash_folders(&temp));
+            assert!(trash.list().is_empty(), "{case}: the entry goes");
+        }
+    }
+
+    fn trash_folders(temp: &TempDir) -> usize {
+        usize::from(temp.path().join("trash").exists())
+    }
+
+    /// The command line has no pass to wait for: it asks itself.
+    #[test]
+    fn with_no_pass_a_judged_file_that_a_program_has_open_stays() {
+        for the_trash_is_on_another_volume in [false, true] {
+            let case = format!("a copy: {the_trash_is_on_another_volume}");
+            let temp = TempDir::new().expect("temp");
+            let mut trash = managed(&temp).with_programs(an_editor_has("plan.md"));
+            trash.settings.enabled = the_trash_is_on_another_volume;
+            trash.rename_crosses_devices = the_trash_is_on_another_volume;
+            let file = temp.path().join("plan.md");
+            fs::write(&file, b"plan").expect("a file");
+            let judged = Takes::TheJudged(size_and_time(&file).expect("a look"));
+            let discard = |trash: &LocalTrash| {
+                trash
+                    .discard_only(&file, judged, "test", at(100), &|| true)
+                    .expect("a discard")
+            };
+
+            assert_eq!(
+                discard(&trash),
+                Disposition::Kept {
+                    at: file.clone(),
+                    why: Some("an editor has plan.md open".to_string()),
+                },
+                "{case}"
+            );
+            assert!(trash.list().is_empty(), "{case}");
+
+            let trash = trash.with_programs(an_editor_has("another.md"));
+            let done = discard(&trash);
+            assert!(!file.exists(), "{case}");
+            if the_trash_is_on_another_volume {
+                assert!(matches!(done, Disposition::Managed(_)), "{case}");
+            } else {
+                assert_eq!(done, Disposition::Removed, "{case}");
+            }
+            assert_eq!(names_in_folder(temp.path()).len(), trash_folders(&temp));
+        }
+    }
+
+    /// In the daemon a file waits for the pass that asks about all of them.
+    #[test]
+    fn a_judged_file_waits_aside_after_its_removal_and_after_a_copy() {
+        for the_trash_is_on_another_volume in [false, true] {
+            let case = format!("a copy: {the_trash_is_on_another_volume}");
+            let temp = TempDir::new().expect("temp");
+            let waiting = Arc::new(WaitingFiles::default());
+            let mut trash = managed(&temp)
+                .with_programs(an_editor_has("plan.md"))
+                .with_waiting_files(waiting.clone());
+            trash.settings.enabled = the_trash_is_on_another_volume;
+            trash.rename_crosses_devices = the_trash_is_on_another_volume;
+            let file = temp.path().join("plan.md");
+            fs::write(&file, b"plan").expect("a file");
+            let judged = Takes::TheJudged(size_and_time(&file).expect("a look"));
+
+            trash
+                .discard_only(&file, judged, "test", at(100), &|| true)
+                .expect("a discard");
+
+            assert!(!file.exists(), "{case}");
+            assert!(!waiting.is_empty(), "{case}");
+            let aside = names_in_folder(temp.path())
+                .into_iter()
+                .find(|name| {
+                    crate::conflict::set_aside_original_name(name) == Some(Some("plan.md"))
+                })
+                .expect("the file is aside");
+            assert!(
+                crate::files_aside::waits(&temp.path().join(aside)),
+                "{case}"
+            );
+            assert!(
+                !crate::conflict::waits_aside(&file),
+                "{case}: nobody needs it"
+            );
+            assert_eq!(
+                trash.list().len(),
+                usize::from(the_trash_is_on_another_volume),
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_that_meets_an_entry_it_cannot_remove_names_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = TempDir::new().expect("temp");
+        let (trash, folder) = no_trash_and_a_folder(&temp);
+        let locked = folder.join("sub");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).expect("lock");
+
+        let done = trash.discard_only(&folder, in_a_minute(), "test", at(100), &|| true);
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).ok();
+        let done = done.expect("a discard");
+        if done == Disposition::Removed {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        let Disposition::Kept { at, why: Some(why) } = done else {
+            panic!("{done:?}");
+        };
+        assert_eq!(at, folder);
+        assert!(
+            why.starts_with("Vapor cannot remove notes/sub/inner.txt: "),
+            "{why}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_that_meets_a_folder_it_cannot_read_names_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = TempDir::new().expect("temp");
+        let (trash, folder) = no_trash_and_a_folder(&temp);
+        let closed = folder.join("sub");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("close");
+
+        let done = trash.discard_only(&folder, in_a_minute(), "test", at(100), &|| true);
+
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).ok();
+        let done = done.expect("a discard");
+        if done == Disposition::Removed {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        let Disposition::Kept { at, why: Some(why) } = done else {
+            panic!("{done:?}");
+        };
+        assert_eq!(at, folder);
+        assert!(why.starts_with("Vapor cannot read notes/sub: "), "{why}");
+    }
+
+    /// A program works in the folder. It opens a file by a relative path
+    /// after the question, and writes later.
+    #[test]
+    fn a_program_that_opens_a_file_during_the_look_keeps_its_folder() {
+        use std::sync::atomic::AtomicBool;
+        let temp = TempDir::new().expect("temp");
+        let (trash, folder) = no_trash_and_a_folder(&temp);
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut trash =
+            trash.with_programs(Arc::new(vapor_platform::InMemoryOpenFiles::answering({
+                let opened = opened.clone();
+                move |_| {
+                    if opened.load(Ordering::Relaxed) {
+                        HeldBy::Program(Some("an editor".to_string()))
+                    } else {
+                        HeldBy::Nobody
+                    }
+                }
+            })));
+        trash.after_look = Some(Arc::new(move || opened.store(true, Ordering::Relaxed)));
+
+        let done = trash.discard_only(&folder, in_a_minute(), "test", at(100), &|| true);
+
+        if cfg!(windows) {
+            // It gives no change time, and has no app yet.
+            return;
+        }
+        assert!(
+            matches!(
+                done.expect("a discard"),
+                Disposition::Kept { why: Some(why), .. } if why.starts_with("an editor has ")
+            ),
+            "the folder stays"
+        );
+        assert!(folder.join("sub/inner.txt").exists());
+    }
+
+    /// A card keeps no change times, so each old version goes to its trash.
+    #[test]
+    fn an_old_version_goes_to_the_trash_of_its_own_volume_by_a_rename() {
+        let temp = TempDir::new().expect("temp");
+        let volume = temp.path().join("card");
+        let root = volume.join("synced");
+        fs::create_dir_all(&root).expect("a card");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.pinned_volume = Some(volume.join(".vapor/volume-trash/0123456789abcdef/default"));
+        let aside = crate::conflict::aside_path(&root.join("notes.txt"), "on-a-card-1");
+        fs::write(&aside, b"old").expect("an old version");
+        let file = fs::symlink_metadata(&aside).expect("a look");
+
+        let done = trash
+            .take_by_a_rename(
+                &aside,
+                &root.join("notes.txt"),
+                "replaced",
+                at(100),
+                &|| true,
+            )
+            .expect("a move");
+
+        let id = done.expect("the volume has a place");
+        let entry = trash.entry_dir(&id).expect("an entry");
+        assert!(entry.starts_with(&volume), "{}", entry.display());
+        let payload = fs::symlink_metadata(entry.join("notes.txt")).expect("the old version");
+        assert_eq!(
+            fs_ops::node_of_metadata(&payload),
+            fs_ops::node_of_metadata(&file)
+        );
+        assert_eq!(names_in_folder(&root), Vec::<String>::new());
+    }
+
+    /// The share fails between the two steps. The runtime directory is on
+    /// another volume, and a rename to it says nothing about the share.
+    #[test]
+    fn an_old_version_goes_to_the_trash_of_its_volume_or_to_none() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("share/synced");
+        fs::create_dir_all(&root).expect("a share");
+        let place = temp.path().join("share/the-trash");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.pinned_volume = Some(place.clone());
+        trash.rename_crosses_devices = true;
+        let aside = crate::conflict::aside_path(&root.join("notes.txt"), "on-a-share-1");
+        fs::write(&aside, b"old").expect("an old version");
+        let looks = std::cell::Cell::new(0);
+
+        let done = trash.take_by_a_rename(
+            &aside,
+            &root.join("notes.txt"),
+            "replaced",
+            at(100),
+            &|| {
+                looks.set(looks.get() + 1);
+                if looks.get() == 2 {
+                    fs::remove_dir(&place).expect("the place of the first step");
+                    fs::write(&place, b"in its place").expect("a refusal");
+                }
+                true
+            },
+        );
+
+        assert!(done.is_err(), "{done:?}");
+        assert!(aside.exists());
+    }
+
+    /// Another disk is at the path: it gets no trash folder.
+    #[test]
+    fn an_old_version_makes_no_trash_folder_on_another_disk() {
+        let temp = TempDir::new().expect("temp");
+        let volume = temp.path().join("another-card");
+        let root = volume.join("synced");
+        fs::create_dir_all(&root).expect("a card");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.pinned_volume = Some(volume.join(".vapor/volume-trash/0123456789abcdef/default"));
+        let aside = crate::conflict::aside_path(&root.join("notes.txt"), "on-another-card-1");
+        fs::write(&aside, b"old").expect("an old version");
+
+        let done = trash.take_by_a_rename(
+            &aside,
+            &root.join("notes.txt"),
+            "replaced",
+            at(100),
+            &|| false,
+        );
+
+        assert!(done.is_err(), "{done:?}");
+        assert!(aside.exists() && !volume.join(".vapor").exists());
+    }
+
+    /// The removal of one name of a file sets the change time of the file
+    /// under its other names.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_goes_with_a_file_that_has_several_names_in_it() {
+        let temp = TempDir::new().expect("temp");
+        let (trash, folder) = no_trash_and_a_folder(&temp);
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            fs::hard_link(folder.join("sub/inner.txt"), folder.join(name)).expect("a name");
+        }
+
+        let done = trash.discard_only(&folder, in_a_minute(), "test", at(100), &|| true);
+
+        assert_eq!(done.expect("a discard"), Disposition::Removed);
+        assert!(!folder.exists());
     }
 
     #[test]
@@ -5466,7 +6240,7 @@ mod tests {
                 let changed = fs_ops::change_time(&fs::symlink_metadata(&inner).expect("a look"));
                 changed.is_some_and(|changed| changed > answered_at)
             });
-            let Disposition::Kept(stays) = trash
+            let Disposition::Kept { at: stays, .. } = trash
                 .discard_only(
                     &folder,
                     Takes::UnchangedSince(answered_at),
@@ -5529,7 +6303,7 @@ mod tests {
             // It gives no change time, and has no app yet.
             return;
         }
-        assert_eq!(done.expect("a look"), Disposition::Kept(folder.clone()));
+        assert_eq!(done.expect("a look"), stays_with_no_reason(&folder));
         assert_eq!(fs::read(folder.join("mine.txt")).expect("whole"), b"mine");
     }
 
@@ -5558,7 +6332,7 @@ mod tests {
             )
             .expect("a removal");
 
-        assert_eq!(done, Disposition::Kept(folder.clone()));
+        assert_eq!(done, stays_with_no_reason(&folder));
         assert_eq!(names_in_folder(&folder.join("sub")), ["new.txt"]);
     }
 
@@ -5578,7 +6352,7 @@ mod tests {
             &|| true,
         );
 
-        let Ok(Disposition::Kept(copy)) = done else {
+        let Ok(Disposition::Kept { at: copy, .. }) = done else {
             panic!("{done:?}");
         };
         assert!(!folder.exists());

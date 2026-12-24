@@ -69,12 +69,15 @@ const HOME: Folders = Folders {
     cloud: "VaporTest/home-cloud",
 };
 
+/// The reason of an old version that a program had open.
+const REPLACED: &str = "replaced";
+
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
             id: "V84",
             name: "trash-restore",
-            proves: "a file that sync removes on this Mac shows in the Trash pane with its old path and its reason; Restore puts it back, and puts it next to its old path, and says so, when that path is taken",
+            proves: "a file that sync removes on this Mac shows in the Trash pane with its old path and its reason; Restore puts it back, and puts it next to its old path, and says so, when that path is taken; the old version of a file that a program has open when a new one comes from the cloud is a row with its own reason",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_restore,
         },
@@ -224,8 +227,10 @@ fn wait_row(ctx: &Ctx, item: &Value) -> Result<(), Failure> {
     } else {
         "trash_place_cloud"
     })?];
-    if !text(item, "reason").is_empty() {
-        parts.push(ctx.copy.get("trash_reason_cloud_delete")?);
+    match text(item, "reason") {
+        "" => {}
+        REPLACED => parts.push(ctx.copy.get("trash_reason_replaced")?),
+        _ => parts.push(ctx.copy.get("trash_reason_cloud_delete")?),
     }
     for part in parts {
         ensure!(
@@ -361,7 +366,37 @@ fn trash_restore(ctx: &mut Ctx) -> Result<(), Failure> {
             "{path} does not hold \"{expected}\""
         );
     }
-    Ok(())
+    replace_a_file_that_is_open(ctx)
+}
+
+/// A program of the guest has a synced file open to write while the cloud
+/// folder gets a new version of it.
+fn replace_a_file_that_is_open(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILE: &str = "open-plan.txt";
+    sync_file(ctx, &DEFAULT, FILE, "first plan")?;
+    let program = ctx.guest.sh_ok(&format!(
+        "nohup sh -c 'exec 3>>\"$HOME/{LOCAL_ROOT}/{FILE}\"; exec sleep 600' \
+         > /dev/null 2>&1 < /dev/null & echo $!"
+    ))?;
+    let program = program.trim();
+    ctx.guest
+        .sh_ok(&format!("echo 'second plan' > ~/{CLOUD_ROOT}/{FILE}"))?;
+    let item = wait_for(
+        SYNC_TIMEOUT,
+        "the version that was open to be in the trash",
+        || {
+            items(ctx, &DEFAULT).ok()?.into_iter().find(|item| {
+                item["reason"] == REPLACED && text(item, "originalPath").ends_with(FILE)
+            })
+        },
+    )?;
+    wait_row(ctx, &item)?;
+    ctx.shot("an-old-version-that-was-open")?;
+    ensure!(
+        content(ctx, &format!("~/{LOCAL_ROOT}/{FILE}")).as_deref() == Some("second plan"),
+        "the new version does not have the name"
+    );
+    ctx.guest.sh_ok(&format!("kill {program}")).map(drop)
 }
 
 /// How many of the files of [`trash_empty`] are in a trash folder.
