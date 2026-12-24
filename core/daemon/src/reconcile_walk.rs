@@ -193,10 +193,11 @@ pub struct ReconcileWalker {
     /// Links and special files here that have the name of a cloud entry
     /// in `two-way`, each with whether that entry is a folder.
     links_in_the_way: Vec<(PathBuf, bool)>,
-    /// The open `type-mismatch` questions, by id, whose name this walk
-    /// found no longer a file against a folder; the runtime withdraws
-    /// them.
-    type_mismatches_gone: Vec<i64>,
+    /// The open questions, by id, that this walk found to be about nothing
+    /// more: a `type-mismatch` whose name is no longer a file against a
+    /// folder, and a `cloud-only-files` whose folder left the cloud. The
+    /// runtime withdraws them.
+    questions_gone: Vec<i64>,
     /// Local names this walk could not carry to the other side; the
     /// runtime asks about each once.
     unsyncable_names: Vec<crate::unsyncable::UnsyncableName>,
@@ -362,7 +363,7 @@ impl ReconcileWalker {
             pending_set_aside: None,
             type_mismatches: Vec::new(),
             links_in_the_way: Vec::new(),
-            type_mismatches_gone: Vec::new(),
+            questions_gone: Vec::new(),
             unsyncable_names: Vec::new(),
             names_taken: BTreeMap::new(),
             name_verdicts: Vec::new(),
@@ -595,10 +596,9 @@ impl ReconcileWalker {
         std::mem::take(&mut self.links_in_the_way)
     }
 
-    /// Drains the ids of the open `type-mismatch` questions whose name
-    /// is no longer a file against a folder.
-    pub fn take_type_mismatches_gone(&mut self) -> Vec<i64> {
-        std::mem::take(&mut self.type_mismatches_gone)
+    /// Drains the ids of the open questions that are about nothing more.
+    pub fn take_questions_gone(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.questions_gone)
     }
 
     pub fn take_name_verdicts(&mut self) -> Vec<(PathBuf, crate::unsyncable::NameVerdict)> {
@@ -2627,11 +2627,23 @@ impl ReconcileWalker {
         // question asked after the cloud listing was read: the listing
         // can be older than what the question is about. A file here whose
         // name a hidden cloud folder has gets a question of its own.
-        for (id, path) in state_db.open_decisions_under(
+        // By the same rules, a question about files that do not sync ends
+        // when the cloud holds no folder at the name.
+        let a_clash = state_db.open_decisions_under(
             crate::type_mismatch::DECISION_KIND,
             directory,
             listed_at,
-        )? {
+        )?;
+        let cloud_only = state_db.open_decisions_under(
+            crate::cloud_only_files::DECISION_KIND,
+            directory,
+            listed_at,
+        )?;
+        for ((id, path), is_a_clash) in a_clash
+            .into_iter()
+            .map(|question| (question, true))
+            .chain(cloud_only.into_iter().map(|question| (question, false)))
+        {
             let Some(name) = path
                 .strip_prefix(directory)
                 .ok()
@@ -2642,7 +2654,8 @@ impl ReconcileWalker {
             };
             let wanted = as_this_folder_reads(name);
             let is_wanted = |other: &String| as_this_folder_reads(other) == wanted;
-            let has_a_question_of_its_own = hidden_cloud_folders.iter().any(is_wanted)
+            let has_a_question_of_its_own = is_a_clash
+                && hidden_cloud_folders.iter().any(is_wanted)
                 && sides.get(&wanted).is_some_and(|found| found.file_here);
             if self.outside_the_pass(directory, name)
                 || (hidden.iter().any(is_wanted) && !has_a_question_of_its_own)
@@ -2656,7 +2669,9 @@ impl ReconcileWalker {
                 continue;
             }
             let can_hold = sides.get(&wanted).is_some_and(|found| {
-                if path.parent() == Some(directory) {
+                if !is_a_clash {
+                    found.folder_there
+                } else if path.parent() == Some(directory) {
                     found.file_here && found.folder_there
                         || found.folder_here && found.file_there
                         || found.link_here && (found.file_there || found.folder_there)
@@ -2664,8 +2679,8 @@ impl ReconcileWalker {
                     found.folder_here && found.folder_there
                 }
             });
-            if !can_hold && !self.type_mismatches_gone.contains(&id) {
-                self.type_mismatches_gone.push(id);
+            if !can_hold && !self.questions_gone.contains(&id) {
+                self.questions_gone.push(id);
             }
         }
         for (path, here) in refused_here {
@@ -7716,7 +7731,7 @@ mod tests {
             put(&fixture.cloud_root.join("Top"), there);
             let id = ask(&mut fixture, &name);
             let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
-            let gone = walker.take_type_mismatches_gone();
+            let gone = walker.take_questions_gone();
             assert_eq!(gone.is_empty(), holds, "{case}: {gone:?}");
             if !holds {
                 assert_eq!(gone, vec![id], "{case}");
@@ -7738,11 +7753,7 @@ mod tests {
             ),
         );
         let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, Some(filter));
-        assert_eq!(
-            walker.take_type_mismatches_gone(),
-            Vec::<i64>::new(),
-            "ignored"
-        );
+        assert_eq!(walker.take_questions_gone(), Vec::<i64>::new(), "ignored");
 
         // Not so for a file here whose name a hidden cloud folder has: the
         // walk tells that the file cannot go up.
@@ -7759,7 +7770,7 @@ mod tests {
         );
         let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, Some(filter));
         assert_eq!(
-            walker.take_type_mismatches_gone(),
+            walker.take_questions_gone(),
             vec![id],
             "a hidden cloud folder"
         );
@@ -7771,11 +7782,7 @@ mod tests {
         fixture.mount_disk_in_the_cloud("Top");
         ask(&mut fixture, &name);
         let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
-        assert_eq!(
-            walker.take_type_mismatches_gone(),
-            Vec::<i64>::new(),
-            "a disk"
-        );
+        assert_eq!(walker.take_questions_gone(), Vec::<i64>::new(), "a disk");
     }
 
     /// A time before the walks of these tests read their listings.
@@ -7821,7 +7828,7 @@ mod tests {
             1,
             "the second look ran"
         );
-        assert_eq!(walker.take_type_mismatches_gone(), Vec::<i64>::new());
+        assert_eq!(walker.take_questions_gone(), Vec::<i64>::new());
     }
 
     /// The cloud renamed the synced `Photos` to `Pictures`, and this
@@ -7891,7 +7898,7 @@ mod tests {
         std::fs::write(fixture.cloud_root.join("Top/new.txt"), b"n").expect("cloud file");
         ask_about(&mut fixture, &root.join("Top"), before_the_walk());
         let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
-        assert_eq!(walker.take_type_mismatches_gone(), Vec::<i64>::new());
+        assert_eq!(walker.take_questions_gone(), Vec::<i64>::new());
     }
 
     /// A link to a folder: a symbolic link, and on Windows a junction,
@@ -7982,7 +7989,7 @@ mod tests {
             let name = fixture.local_root.join("Top");
             let id = ask_about(&mut fixture, &name, asked);
             let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
-            let gone = walker.take_type_mismatches_gone();
+            let gone = walker.take_questions_gone();
             assert_eq!(gone, if goes { vec![id] } else { vec![] }, "goes: {goes}");
         }
     }
@@ -8023,7 +8030,7 @@ mod tests {
             let name = fixture.local_root.join("A/Top");
             let id = ask_about(&mut fixture, &name, before_the_walk());
             let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
-            let gone = walker.take_type_mismatches_gone();
+            let gone = walker.take_questions_gone();
             assert_eq!(gone, if holds { vec![] } else { vec![id] }, "{case}");
         }
     }

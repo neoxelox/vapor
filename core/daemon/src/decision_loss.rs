@@ -331,9 +331,11 @@ mod tests {
             let objects: Vec<_> = folders.iter().map(|folder| object(*folder)).collect();
             for here in [
                 Here::TheFolder,
+                Here::Nothing,
                 Here::YourFile,
                 Here::UnderYourFile,
                 Here::SomethingElse,
+                Here::UnderSomethingElse,
             ] {
                 offered.push((
                     KIND_CLOUD_ONLY_FILES,

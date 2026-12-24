@@ -17,14 +17,16 @@
 //! folder asks again.
 //! Design: `docs/architecture/data-flow.md` §Decisions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use vapor_providers::{RemotePath, UnlistedObject};
 
 use crate::event_intents::PendingIntentKind;
-use crate::state_db::{DecisionOption, DecisionScope, DurableStateDb, StateDbError};
+use crate::state_db::{
+    DecisionOption, DecisionRecord, DecisionScope, DurableStateDb, StateDbError,
+};
 
 pub use vapor_shared::constants::decision::{
     KIND_CLOUD_ONLY_FILES as DECISION_KIND, OPTION_KEEP, OPTION_REMOVE,
@@ -53,26 +55,38 @@ pub enum Asking {
     /// deletion found. An answer covers only what the user saw, so that
     /// question is withdrawn, and this one names every object.
     Replaced { withdrawn: i64 },
-    /// The open question names every object already, and stays.
-    Open,
+    /// The question names every object already, and stays. `rewritten`:
+    /// its text says now what has the name of the folder here.
+    Open { rewritten: bool },
 }
 
 /// Asks about the cloud folder `remote_path`, which a deletion of
 /// `local_path` kept for `objects`. A folder with an open question that
-/// names every object keeps that question. When the deletion found an
+/// names every object keeps that question, with a text that fits `here`.
+/// When the deletion found an
 /// object that the open question does not name, a new question names
 /// them all, and the open one is withdrawn in the same write: an answer
-/// to it fails and says that the question changed. The deletion asks
+/// to it fails and says that the question changed. An answer that is
+/// still to act decides, and nothing asks next to it. The deletion asks
 /// before it completes, so a stop between the two leaves the question.
 pub fn ask(
     state_db: &mut DurableStateDb,
     local_path: &Path,
     remote_path: &RemotePath,
     objects: &[UnlistedObject],
+    here: Here,
     now: SystemTime,
 ) -> Result<Asked, StateDbError> {
     let Some(open) = state_db.open_decision(DECISION_KIND, Some(local_path))? else {
-        let decision_id = create(state_db, local_path, remote_path, objects, now)?;
+        if let Some(answered) = state_db.open_decision_question(DECISION_KIND, local_path)? {
+            return Ok(Asked {
+                local_path: local_path.to_path_buf(),
+                decision_id: answered.id,
+                asking: Asking::Open { rewritten: false },
+                objects: objects.len(),
+            });
+        }
+        let decision_id = create(state_db, local_path, remote_path, objects, here, now)?;
         return Ok(Asked {
             local_path: local_path.to_path_buf(),
             decision_id,
@@ -86,16 +100,25 @@ pub fn ask(
     let named = known.len();
     let objects = merged(known, objects);
     if objects.len() == named {
+        let question = question(local_path, &objects, here);
+        let rewritten = question != open.question
+            && state_db.update_open_decision(
+                open.id,
+                &question,
+                &options(&objects, here),
+                &open.evidence,
+                now,
+            )?;
         return Ok(Asked {
             local_path: local_path.to_path_buf(),
             decision_id: open.id,
-            asking: Asking::Open,
+            asking: Asking::Open { rewritten },
             objects: named,
         });
     }
     let decision_id = state_db.in_one_write(|state_db| {
         state_db.withdraw_decision(open.id, now)?;
-        create(state_db, local_path, remote_path, &objects, now)
+        create(state_db, local_path, remote_path, &objects, here, now)
     })?;
     Ok(Asked {
         local_path: local_path.to_path_buf(),
@@ -112,9 +135,9 @@ pub fn create(
     local_path: &Path,
     remote_path: &RemotePath,
     objects: &[UnlistedObject],
+    here: Here,
     now: SystemTime,
 ) -> Result<i64, StateDbError> {
-    let here = Here::at(local_path);
     state_db.create_decision(
         DECISION_KIND,
         DecisionScope::Path,
@@ -130,28 +153,38 @@ pub fn create(
 /// is asked. The question says what each answer does to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Here {
-    /// Nothing, or the folder, which is back here empty.
+    /// The folder, which is back here empty.
     TheFolder,
+    /// Nothing: the volume did not take the folder back.
+    Nothing,
     /// A file of the user took the name of the folder.
     YourFile,
     /// A file of the user took the name of a folder above it.
     UnderYourFile,
     /// A link or a special file took the name of the folder.
     SomethingElse,
+    /// A link or a special file took the name of a folder above it.
+    UnderSomethingElse,
 }
 
 impl Here {
-    /// What holds `local_path` now.
-    pub fn at(local_path: &Path) -> Self {
-        let entry = |path: &Path| std::fs::symlink_metadata(path).ok();
-        match entry(local_path) {
-            Some(metadata) if metadata.is_file() => Self::YourFile,
-            Some(metadata) if !metadata.is_dir() => Self::SomethingElse,
-            Some(_) => Self::TheFolder,
-            None => match local_path.ancestors().skip(1).find_map(entry) {
-                Some(above) if above.is_file() => Self::UnderYourFile,
-                _ => Self::TheFolder,
+    /// What holds `local_path`, below `local_root`, now. The name nearest to
+    /// the root counts: what is behind a link is no part of the sync.
+    pub fn at(local_root: Option<&Path>, local_path: &Path) -> Self {
+        let no_folder = local_root.and_then(|root| {
+            vapor_shared::paths::first_that_is_no_folder(root, local_path)
+                .ok()
+                .flatten()
+        });
+        match no_folder {
+            Some((name, metadata)) => match (metadata.is_file(), name == local_path) {
+                (true, true) => Self::YourFile,
+                (true, false) => Self::UnderYourFile,
+                (false, true) => Self::SomethingElse,
+                (false, false) => Self::UnderSomethingElse,
             },
+            None if local_path.is_dir() => Self::TheFolder,
+            None => Self::Nothing,
         }
     }
 }
@@ -192,12 +225,20 @@ pub fn question(local_path: &Path, objects: &[UnlistedObject], here: Here) -> St
     };
     let what = counted(objects.len() - folders, folders);
     let path = local_path.display();
+    let back = match here {
+        Here::TheFolder => ", and the folder is back on this device, empty",
+        _ => "",
+    };
+    let (its_name, that_name) = match here {
+        Here::UnderSomethingElse => ("the name of a folder above it", "that name"),
+        _ => ("its name", "its name"),
+    };
     match here {
-        Here::TheFolder => format!(
+        Here::TheFolder | Here::Nothing => format!(
             "You removed the folder {path} on this device. In the cloud it holds {what} that Vapor \
-             does not sync: {names}. {they_stay} in the cloud with the folder, and the folder is \
-             back on this device, empty. Choose remove to remove {them} from the cloud and to \
-             remove the folder, or keep to keep {them}.{with_all}"
+             does not sync: {names}. {they_stay} in the cloud with the folder{back}. Choose remove \
+             to remove {them} from the cloud and to remove the folder, or keep to keep \
+             {them}.{with_all}"
         ),
         Here::YourFile => format!(
             "You replaced the folder {path} with a file on this device. In the cloud the folder \
@@ -216,12 +257,13 @@ pub fn question(local_path: &Path, objects: &[UnlistedObject], here: Here) -> St
              {them} and the folder in the cloud. Vapor then asks whether your file or the folder \
              in its place stays.{with_all}"
         ),
-        Here::SomethingElse => format!(
-            "You removed the folder {path} on this device, and a link or a special file has its \
-             name there now. In the cloud the folder holds {what} that Vapor does not sync: \
+        Here::SomethingElse | Here::UnderSomethingElse => format!(
+            "You removed the folder {path} on this device, and a link or a special file has \
+             {its_name} there now. In the cloud the folder holds {what} that Vapor does not sync: \
              {names}. {they_stay} in the cloud with the folder, and the link or special file stays \
              on this device. Choose remove to remove {them} from the cloud. The folder stays in \
-             the cloud while its name is taken on this device. Choose keep to keep {them}.{with_all}"
+             the cloud while {that_name} is taken on this device. Choose keep to keep \
+             {them}.{with_all}"
         ),
     }
 }
@@ -263,7 +305,9 @@ pub fn options(objects: &[UnlistedObject], here: Here) -> [DecisionOption; 2] {
         DecisionOption {
             key: OPTION_REMOVE.to_string(),
             label: match here {
-                Here::SomethingElse => format!("Remove {what} from the Cloud"),
+                Here::SomethingElse | Here::UnderSomethingElse => {
+                    format!("Remove {what} from the Cloud")
+                }
                 _ => format!("Remove {what} from the Cloud, and Remove the Folder"),
             },
         },
@@ -299,49 +343,157 @@ pub fn evidence(folder: &RemotePath, objects: &[UnlistedObject]) -> serde_json::
     })
 }
 
-/// The folders at and under `folder` whose question waits for an answer, or
-/// has one that is not applied yet. The cloud keeps each of them.
-pub fn waiting_at_or_under(
-    state_db: &DurableStateDb,
-    folder: &Path,
-) -> Result<BTreeSet<PathBuf>, StateDbError> {
-    Ok(state_db
-        .decisions_at_or_under(DECISION_KIND, folder)?
-        .into_iter()
-        .filter(|decision| decision.applied_at.is_none())
-        .filter_map(|decision| decision.path)
-        .collect())
+/// What the questions about a folder, and about the folders in it, say to
+/// another question at its path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// An answer is not applied yet, or the deletions that a `remove`
+    /// answer queued have not ended: until then the cloud folder can still
+    /// be there.
+    Answered,
+    /// The questions about these folders wait for their answer.
+    Asked(Vec<PathBuf>),
+    /// None is open. The time when the last answer was applied, if there
+    /// was one.
+    Over { last_answer: Option<SystemTime> },
 }
 
-/// Whether a question about the folder `local_path`, or about a folder in it,
-/// decides whether the cloud folder stays: it waits for an answer, or its
-/// answer is not applied yet. A `remove` answer holds until the deletions that
-/// it queued ended: until then the cloud folder can still be there.
-pub fn is_in_question(state_db: &DurableStateDb, local_path: &Path) -> Result<bool, StateDbError> {
-    let mut newest = BTreeMap::new();
-    for decision in state_db.decisions_at_or_under(DECISION_KIND, local_path)? {
-        if decision.applied_at.is_none() {
-            return Ok(true);
-        }
-        if let Some(path) = decision.path.clone() {
-            let known = newest.entry(path).or_insert_with(|| decision.clone());
-            if known.id < decision.id {
-                *known = decision;
-            }
-        }
-    }
+/// Where the questions about `local_path`, and about the folders in it,
+/// stand.
+pub fn standing(state_db: &DurableStateDb, local_path: &Path) -> Result<Standing, StateDbError> {
+    let questions = state_db.decisions_at_or_under(DECISION_KIND, local_path)?;
     let deletion_is_queued = |path: &Path| -> Result<bool, StateDbError> {
         let kinds = state_db.queued_kinds_at(path)?;
         Ok(kinds.contains(&PendingIntentKind::Delete))
     };
-    for (path, decision) in newest {
-        if decision.choice.as_deref() == Some(OPTION_REMOVE)
-            && (deletion_is_queued(&path)? || deletion_is_queued(local_path)?)
+    if questions.iter().any(DecisionRecord::waits_to_be_applied) {
+        return Ok(Standing::Answered);
+    }
+    for (path, choice) in last_answers(&questions) {
+        if choice == OPTION_REMOVE && (deletion_is_queued(path)? || deletion_is_queued(local_path)?)
         {
-            return Ok(true);
+            return Ok(Standing::Answered);
         }
     }
-    Ok(false)
+    let asked: Vec<PathBuf> = questions
+        .iter()
+        .filter(|question| question.is_open())
+        .filter_map(|question| question.path.clone())
+        .collect();
+    if !asked.is_empty() {
+        return Ok(Standing::Asked(asked));
+    }
+    Ok(Standing::Over {
+        last_answer: questions
+            .iter()
+            .filter(|question| {
+                matches!(
+                    question.choice.as_deref(),
+                    Some(OPTION_REMOVE | OPTION_KEEP)
+                )
+            })
+            .filter_map(|question| question.applied_at)
+            .max(),
+    })
+}
+
+/// The folders at and under `folder` that the user keeps in the cloud: the
+/// last question about each one ended with `keep`.
+pub fn kept_by_an_answer(
+    state_db: &DurableStateDb,
+    folder: &Path,
+) -> Result<Vec<PathBuf>, StateDbError> {
+    let questions = state_db.decisions_at_or_under(DECISION_KIND, folder)?;
+    Ok(last_answers(&questions)
+        .into_iter()
+        .filter(|(_, choice)| *choice == OPTION_KEEP)
+        .map(|(path, _)| path.to_path_buf())
+        .collect())
+}
+
+/// How the last question about each folder ended, for the folders whose
+/// last question is over.
+fn last_answers(questions: &[DecisionRecord]) -> BTreeMap<&Path, &str> {
+    let mut last: BTreeMap<&Path, &DecisionRecord> = BTreeMap::new();
+    for question in questions {
+        if let Some(path) = question.path.as_deref() {
+            let known = last.entry(path).or_insert(question);
+            if known.id < question.id {
+                *known = question;
+            }
+        }
+    }
+    last.into_iter()
+        .filter_map(|(path, question)| Some((path, question.choice.as_deref()?)))
+        .collect()
+}
+
+/// The cloud holds no folder at `local_path` any more. Withdraws each open
+/// question about it and about the folders that were in it, and returns how
+/// many that were.
+pub fn withdraw_questions_about_a_gone_folder(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    now: SystemTime,
+) -> Result<usize, StateDbError> {
+    let at_it = state_db.open_decision_question(DECISION_KIND, local_path)?;
+    let asked_by_now = now + Duration::from_millis(1);
+    let under_it = state_db.open_decisions_under(DECISION_KIND, local_path, asked_by_now)?;
+    let gone: Vec<i64> = at_it
+        .filter(|question| !question.answered)
+        .map(|question| question.id)
+        .into_iter()
+        .chain(under_it.into_iter().map(|(id, _)| id))
+        .collect();
+    for id in &gone {
+        state_db.withdraw_decision(*id, now)?;
+        crate::logging::info(
+            "Withdrew a question about files that do not sync: their folder left the cloud",
+            &[("decision_id", id.to_string())],
+        );
+    }
+    Ok(gone.len())
+}
+
+/// When the cloud last kept each folder for files that no listing shows, or
+/// when a removal met a folder that the user keeps with such an answer.
+///
+/// A removal asks the cloud about such a folder one time. It leaves alone
+/// what was kept since it was queued: to ask again finds the same files, and
+/// without end when the folder cannot come back here.
+///
+/// In memory only: after a restart, a removal that was in the queue asks one
+/// time more. It holds no folder that no question was about.
+#[derive(Debug, Default)]
+pub struct KeptFolders(HashMap<PathBuf, SystemTime>);
+
+impl KeptFolders {
+    pub fn keep(&mut self, folder: &Path, now: SystemTime) {
+        self.0.insert(folder.to_path_buf(), now);
+    }
+
+    /// Whether `folder` was kept since the removal that was queued at
+    /// `removal_queued_at`. The mark then takes the time `now`, so it holds
+    /// for the deletions that this removal queues next.
+    pub fn is_kept_since(
+        &mut self,
+        folder: &Path,
+        removal_queued_at: SystemTime,
+        now: SystemTime,
+    ) -> bool {
+        match self.0.get_mut(folder) {
+            Some(kept_at) if *kept_at >= removal_queued_at => {
+                *kept_at = now.max(*kept_at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The cloud does not hold `folder` any more.
+    pub fn left(&mut self, folder: &Path) {
+        self.0.remove(folder);
+    }
 }
 
 /// Reads back what [`evidence`] wrote. `None` for evidence that does
@@ -518,15 +670,19 @@ mod tests {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let file = temp.path().join("Plans");
         std::fs::write(&file, b"a file now").expect("file");
-        assert_eq!(Here::at(&file), Here::YourFile);
-        assert_eq!(Here::at(temp.path()), Here::TheFolder);
-        assert_eq!(Here::at(&temp.path().join("gone")), Here::TheFolder);
-        assert_eq!(Here::at(&file.join("a/b")), Here::UnderYourFile);
+        std::fs::create_dir(temp.path().join("Back")).expect("folder");
+        let at = |name: &str| Here::at(Some(temp.path()), &temp.path().join(name));
+        assert_eq!(at("Plans"), Here::YourFile);
+        assert_eq!(at("Back"), Here::TheFolder);
+        assert_eq!(at("gone"), Here::Nothing);
+        assert_eq!(at("gone/a"), Here::Nothing);
+        assert_eq!(at("Plans/a/b"), Here::UnderYourFile);
         #[cfg(unix)]
         {
-            let link = temp.path().join("Linked");
-            std::os::unix::fs::symlink(temp.path(), &link).expect("link");
-            assert_eq!(Here::at(&link), Here::SomethingElse);
+            // `Linked/Back` is a folder behind the link.
+            std::os::unix::fs::symlink(temp.path(), temp.path().join("Linked")).expect("link");
+            assert_eq!(at("Linked"), Here::SomethingElse);
+            assert_eq!(at("Linked/Back"), Here::UnderSomethingElse);
         }
 
         let path = Path::new("/home/ana/Plans");
@@ -571,11 +727,26 @@ mod tests {
             taken.contains("The folder stays in the cloud while its name is taken on this device."),
             "{taken}"
         );
+        let nothing = question(path, &objects, Here::Nothing);
+        assert!(!nothing.contains("back on this device"), "{nothing}");
+        assert!(
+            nothing.contains("It stays in the cloud with the folder. Choose remove to remove it"),
+            "{nothing}"
+        );
+
+        let linked = question(path, &objects, Here::UnderSomethingElse);
+        assert!(
+            linked.contains("a link or a special file has the name of a folder above it there now")
+                && linked.contains("while that name is taken on this device"),
+            "{linked}"
+        );
         for here in [
             Here::TheFolder,
+            Here::Nothing,
             Here::YourFile,
             Here::UnderYourFile,
             Here::SomethingElse,
+            Here::UnderSomethingElse,
         ] {
             let text = question(path, &objects, here);
             assert!(
@@ -585,8 +756,10 @@ mod tests {
         }
         assert!(!taken.contains("back on this device"), "{taken}");
         assert!(!taken.contains("takes its place"), "{taken}");
-        let [remove, keep] = options(&objects, Here::SomethingElse);
-        assert_eq!(remove.label, "Remove This File from the Cloud");
-        assert_eq!(keep.label, "Keep the Folder and This File in the Cloud");
+        for here in [Here::SomethingElse, Here::UnderSomethingElse] {
+            let [remove, keep] = options(&objects, here);
+            assert_eq!(remove.label, "Remove This File from the Cloud");
+            assert_eq!(keep.label, "Keep the Folder and This File in the Cloud");
+        }
     }
 }

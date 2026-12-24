@@ -254,7 +254,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S282",
             name: "drive-cloud-only-files-under-a-file",
-            proves: "with Google Drive, a file takes the name of a synced folder here, and a folder in it holds a Google Docs file in the cloud: one question names the document, the daemon comes to rest while it waits, remove takes the document and the folders out of the cloud and sends the file up in their place, and keep leaves them and asks at once whether the file or the folder stays",
+            proves: "with Google Drive, a file takes the name of a synced folder here, and a folder in it holds a Google Docs file in the cloud: one question names the document, the daemon comes to rest while it waits, remove takes the document and the folders out of the cloud and sends the file up in their place, keep leaves them and asks at once whether the file or the folder stays, and when the user removes the document in Google Drive with no answer, a scan ends the question and sends the file up",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(cloud_only_files_under_a_file(ctx)),
@@ -2930,7 +2930,7 @@ fn cloud_only_files_under_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
     let (home, cloud, _) = signed_in_device(ctx)?;
     let drive = ctx.drive()?;
     let mut documents = Vec::new();
-    for folder in ["Remove", "Keep"] {
+    for folder in ["Remove", "Keep", "Gone"] {
         let mark = ctx.mark();
         let name = format!("{folder}/plans/a.txt");
         write_file(&home.local.join(&name), document(&name))?;
@@ -2959,6 +2959,7 @@ fn cloud_only_files_under_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
     for (folder, choice, doc) in [
         ("Remove", "remove", &documents[0]),
         ("Keep", "keep", &documents[1]),
+        ("Gone", "no answer", &documents[2]),
     ] {
         let here = home.local.join(folder);
         fs::remove_dir_all(&here)?;
@@ -2975,9 +2976,15 @@ fn cloud_only_files_under_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
         );
         let question = open("cloud-only-files", &plans)?.remove(0);
         let started = Instant::now();
-        let id = question["id"].to_string();
-        cli.ok(&["decisions", "resolve", &id, "--choose", choice])?;
-        if choice == "remove" {
+        if folder == "Gone" {
+            // The user does it in Google Drive. The next scan finds it.
+            drive.trash(doc)?;
+            cli.reconcile()?;
+        } else {
+            let id = question["id"].to_string();
+            cli.ok(&["decisions", "resolve", &id, "--choose", choice])?;
+        }
+        if folder != "Keep" {
             wait_for_the_cloud(TO_THE_CLOUD, "the file in the place of the folder", || {
                 Ok(cloud.read(folder)?.as_deref() == Some(document("a file now").as_slice()))
             })?;
@@ -2997,7 +3004,7 @@ fn cloud_only_files_under_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
         measured(ctx, &format!("{choice} to its end"), started);
         ensure!(
             open("cloud-only-files", &plans)?.is_empty(),
-            "{folder}: the answer ended the question"
+            "{folder}: the question ended"
         );
         ensure!(
             fs::read(&here)? == document("a file now"),

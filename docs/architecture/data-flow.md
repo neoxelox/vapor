@@ -1104,9 +1104,11 @@ full list left out: a scan of that folder takes the rest at once.
 
 A folder in the list can hold only what no listing shows, such as a Google
 Doc. The cloud keeps it, the user is asked, and the folder comes back on
-this device. While the question waits, the next rounds leave the folder
-alone, also when it cannot come back: a file here took the name of the
-removed folder, or the volume refuses to make it.
+this device. A removal asks the cloud one time about each such folder. The
+next rounds leave alone what the cloud kept since the removal was queued,
+also when the folder cannot come back: a file here took the name of the
+removed folder, or the volume refuses to make it. That record is in memory
+only (`KeptFolders`), so a restart in the middle costs one more look.
 
 Two limits. Many folders that no rule hides, each with only hidden files,
 are all opened in each round, and a removal has two rounds at least: 10 000
@@ -2963,23 +2965,32 @@ say which reading is right. The rules:
   each answer does to it. After `remove`, the folder goes from the
   cloud when it holds nothing more, and the file goes up in its place.
   With the file at the name of a folder above, the removal of that folder
-  ends while the question waits, and the answer starts it again: `remove`
-  needs nothing at the path here.
+  ends when the cloud kept this one, and `remove` starts it again, with
+  nothing needed at the path here.
   The empty folder here goes too, with the files that an OS wrote into
   it. With the trash off it first gets a temporary name, and goes only
   when it still holds nothing else. Else it gets its name back, and
   Vapor looks again after a wait that `vapor status` shows.
-  After `keep`, a walk of the path of the file at once asks the
-  `type-mismatch` question. A link or a special file that took the name stays too:
-  the question says so, and after either answer the folder stays in
-  the cloud while that name is taken here. So it does when a link has the
-  name of a folder above: `remove` takes the files out of the cloud, and
-  touches nothing behind the link. While the question is
+  A link or a special file that took one of these names stays too: the
+  question says so, `remove` takes only the files out of the cloud, and
+  nothing behind a link is touched. After each answer that leaves the
+  folder in the cloud (`keep`, a file that the cloud refuses to remove, a
+  link here), a walk of what has the name here asks the `type-mismatch`
+  question at once. `remove` for one folder asks nothing again about
+  another one that the user keeps.
+  While the question is
   open, or its answer is not applied yet, no `type-mismatch` question
-  opens at that path or at a folder above it. After `remove`, that holds
+  opens about a file or a link at that path or at a folder above it. After
+  `remove`, that holds
   until the deletions that the answer queued have ended. An earlier `remove`
   answer at a path also holds the question while a later deletion
-  waits there. Such an
+  waits there. The files can leave the cloud with no answer, which no
+  changes feed says. So a scan that finds a file here held by an open
+  question removes the folder again: with nothing left in it the folder
+  goes, its question is withdrawn, and the file goes up. The file waits
+  for that until the next scan, which `vapor reconcile` starts at once. A
+  scan that finds no folder at the name in the cloud withdraws the question
+  too. Such an
   object can be a folder (a name that cannot be a sync path): the
   question and its options call it a folder that goes with all that
   it holds, never a file. Only the folder itself is compared: a change
@@ -3012,8 +3023,8 @@ say which reading is right. The rules:
   answer is spent. `keep` leaves the
   folder and the files where they are. A second removal of the folder
   while the question is open brings the folder back. When it finds
-  no object that the question does not name, the question stays as it
-  is. An answer covers only what the user saw, so when it finds one,
+  no object that the question does not name, the question stays, and its
+  text says what has the name of the folder here now. An answer covers only what the user saw, so when it finds one,
   the open question is withdrawn and a new question names every
   object; an answer to the old question fails and says that the
   question changed. The new question keeps the version that the old
