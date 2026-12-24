@@ -368,6 +368,17 @@ impl std::ops::Deref for Atomic<'_> {
 /// holds more than the statements that a tick runs.
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    static DISCARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread withdrew the work under a folder so far.
+#[cfg(test)]
+pub(crate) fn discards_of_this_thread() -> usize {
+    DISCARDS.with(std::cell::Cell::get)
+}
+
 impl DurableStateDb {
     pub fn open_default() -> Result<Self, StateDbError> {
         Self::open(runtime_paths::sqlite_database_path())
@@ -4506,6 +4517,8 @@ impl DurableStateDb {
         path: &Path,
         kind: PendingIntentKind,
     ) -> Result<usize, StateDbError> {
+        #[cfg(test)]
+        DISCARDS.with(|discards| discards.set(discards.get() + 1));
         let (lower, upper) = rows_under_bounds(path)?;
         Ok(self.connection.execute(
             "DELETE FROM queue_intents
@@ -5998,8 +6011,8 @@ impl DurableStateDb {
         Ok(())
     }
 
-    /// The rows that this connection inserted, changed, and deleted.
-    #[cfg(test)]
+    /// The rows that this connection inserted, changed, and deleted. While
+    /// the number stays, the queue and the index are as they were.
     pub(crate) fn rows_written(&self) -> u64 {
         self.connection.total_changes()
     }

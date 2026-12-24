@@ -5183,6 +5183,107 @@ fn a_walk_in_a_folder_of_another_spelling_starts_above_it() {
     }
 }
 
+/// A clash that stays costs an idle device nothing but a look at the disk, no
+/// more often than the device asks the cloud. A change of the queue is seen in
+/// the next tick.
+#[test]
+fn a_clash_that_stays_is_looked_at_no_more_often_than_the_cloud() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("Strasse/one.txt", b"of the one")]);
+    let (wanted, existing) = (device.local("Straße"), device.local("Strasse"));
+    if !wanted.exists() {
+        // Two spellings are two folders on this volume.
+        return;
+    }
+    device.start();
+    device.converge();
+    device
+        .running()
+        .runtime
+        .note_folder_clash((wanted.clone(), existing))
+        .expect("the clash");
+    device.tick(1_000);
+    // What an hour costs with no clash, to compare it with.
+    let hour = |device: &mut Device| {
+        let discards = crate::state_db::discards_of_this_thread();
+        let looks = crate::name_collision::spelling_reads_of_this_thread();
+        for _ in 0..3_600 {
+            device.tick(1_000);
+        }
+        (
+            crate::name_collision::spelling_reads_of_this_thread() - looks,
+            crate::state_db::discards_of_this_thread() - discards,
+        )
+    };
+    let (looks, discards) = hour(&mut device);
+    let clashes = std::mem::take(&mut device.running().runtime.folder_clashes);
+    let (looks_with_none, discards_with_none) = hour(&mut device);
+    let polls = 3_600 / constants::engine::REMOTE_POLL_IDLE_SECONDS as usize;
+    assert!(
+        looks - looks_with_none <= polls + 1,
+        "{looks} and {looks_with_none}"
+    );
+    assert_eq!((discards, discards_with_none), (0, 0));
+
+    // A download of the other folder comes into the queue: it is gone in the
+    // next tick.
+    device.running().runtime.folder_clashes = clashes;
+    device.tick(1_000);
+    let later = timestamp_ms(device.now_ms + 3_600_000);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intent(&wanted.join("two.txt"), PendingIntentKind::Download, later)
+        .expect("a download of the feed");
+    device.tick(1_000);
+    let queued = device.runtime().state_db().queue_depth().expect("depth");
+    assert_eq!(queued, 0);
+}
+
+/// The user removed `Photos`, and the removal waits for a retry. Nothing is on
+/// the disk under that name. A walk of another cloud folder, `photos`, starts
+/// in the folder above, where the cloud can hold both: only there it sees that
+/// `photos` has to wait. A folder with no such rows is walked on its own. The
+/// cloud folder of this test cannot hold both names, so nothing waits here.
+#[test]
+fn a_walk_starts_above_a_folder_that_the_index_knows_under_other_capitals() {
+    for (removed, listings_above) in [("Photos/a.txt", 1), ("Pictures/a.txt", 0)] {
+        let mut device = Device::synced(SyncMode::TwoWay, &[("notes.txt", b"the notes")]);
+        if !crate::name_collision::folds_case_at(&device.watch_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        device.start();
+        device.converge();
+        let (removed, other) = (device.local(removed), device.local("photos"));
+        let now = timestamp_ms(device.now_ms);
+        let state_db = device.running().runtime.state_db_mut();
+        state_db
+            .set_sync_index(&removed, "hash", 4, None, None, "op", timestamp_ms(0))
+            .expect("a row of the removed folder");
+        state_db
+            .enqueue_intent(&other, PendingIntentKind::ReconcileSubtree, now)
+            .expect("the walk of the other folder");
+        std::fs::create_dir(device.cloud.root.join("photos")).expect("folder");
+        std::fs::write(device.cloud.root.join("photos/b.txt"), b"of the other").expect("file");
+        device.cloud.take_listings();
+
+        device.converge();
+
+        let listed = device.cloud.take_listings();
+        assert_eq!(
+            listed.get("").copied().unwrap_or_default(),
+            listings_above,
+            "{}: {listed:?}",
+            removed.display()
+        );
+        assert_eq!(
+            files_under(&device.watch_root),
+            ["notes.txt", "photos/b.txt"]
+        );
+    }
+}
+
 /// The old and the new name of a folder that got another spelling in the
 /// cloud. A step to lower case joins the first two, and only the volume the
 /// second two.

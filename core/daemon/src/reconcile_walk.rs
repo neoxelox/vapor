@@ -2865,6 +2865,18 @@ impl ReconcileWalker {
                 &mut pairs,
             )?;
         }
+        // The folders that both sides hold under one name, for a folder that
+        // only the cloud holds and whose name one of them has here.
+        let is_folder_there = |pair: &EntryPair| {
+            (pair.remote.as_ref()).is_some_and(|remote| remote.kind == RemoteEntryKind::Directory)
+        };
+        let mut folders_on_both_sides: BTreeSet<String> = BTreeSet::new();
+        if (pairs.values()).any(|pair| pair.local.is_none() && is_folder_there(pair)) {
+            let on_both = pairs.iter().filter(|(_, pair)| {
+                pair.local.as_ref().is_some_and(|local| local.is_dir) && is_folder_there(pair)
+            });
+            folders_on_both_sides.extend(on_both.map(|(name, _)| name.clone()));
+        }
         for (name, pair) in pairs {
             if skipped_aliases.contains(&name) {
                 continue;
@@ -3234,6 +3246,38 @@ impl ReconcileWalker {
                         {
                             batch.push((local_path, PendingIntentKind::Delete, now));
                             continue;
+                        }
+                        // The index has rows under `Photos`, and `photos`,
+                        // which has the name here, is a folder of its own on
+                        // both sides. So this device had `Photos` and removed
+                        // it, and no other event may say so: a removal while
+                        // Vapor was off, or one of very many files. A rename to
+                        // `photos` goes the same way as each rename while Vapor
+                        // was off: the deletion of a file waits for the upload
+                        // that can be its move.
+                        let has_a_folder_there = existing
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| folders_on_both_sides.contains(name));
+                        if sync_mode == SyncMode::TwoWay
+                            && !self.merge_without_deletions
+                            && remote.kind == RemoteEntryKind::Directory
+                            && has_a_folder_there
+                            && state_db.sync_index_has_unhidden_rows_under(&local_path)?
+                        {
+                            if state_db.deletion_is_queued(&local_path)? {
+                                continue;
+                            }
+                            // Rows under both names with no removal are of a
+                            // disk that held the two side by side. The copy of
+                            // the sync folder on this one holds them as one.
+                            if !state_db.sync_index_has_unhidden_rows_under(&existing)?
+                                && self.left_out_under_cloud_folder(&local_path)
+                                    == LeftOutUnder::Nothing
+                            {
+                                batch.push((local_path, PendingIntentKind::Delete, now));
+                                continue;
+                            }
                         }
                         self.materialize_colliding_remote(
                             state_db,
@@ -7650,6 +7694,98 @@ mod tests {
                 fixture.queued_kinds(),
                 [(other.join("b.txt"), PendingIntentKind::Download)]
             );
+        }
+    }
+
+    /// `photos` is on both sides, and `Photos` is only in the cloud. The rows of
+    /// `Photos` say that it was here, so the scan carries its removal. When the
+    /// user renamed it to `photos` while Vapor was off, its files are queued as
+    /// uploads next to that, and each one can be the move of its cloud object.
+    /// The cloud folder stays with no row, with rows of files that a rule hides,
+    /// and with rows under both names: a disk held the two side by side, and the
+    /// copy of the sync folder on this one holds them as one. With the removal
+    /// in the queue, the scan says nothing of a clash.
+    #[test]
+    fn a_scan_carries_the_removal_of_a_folder_whose_name_another_one_has() {
+        #[derive(Clone, Copy, Debug)]
+        enum Before {
+            Removed,
+            Renamed,
+            Hidden,
+            NeverHere,
+            BothWereHere,
+            RemovalOnItsWay,
+        }
+        use PendingIntentKind::{Delete, Download, Upload};
+        for (gone, other) in [("Photos", "photos"), ("Strasse", "Straße")] {
+            for before in [
+                Before::Removed,
+                Before::Renamed,
+                Before::Hidden,
+                Before::NeverHere,
+                Before::BothWereHere,
+                Before::RemovalOnItsWay,
+            ] {
+                let case = format!("{gone} and {other}, {before:?}");
+                let mut fixture = Fixture::new();
+                let (gone_here, other_here) = (
+                    fixture.local_root.join(gone),
+                    fixture.local_root.join(other),
+                );
+                let file = seed_synced(&mut fixture, &format!("{gone}/a.txt"), b"12345", None);
+                if !other_here.exists() {
+                    // Two spellings are two folders on this volume.
+                    return;
+                }
+                if matches!(before, Before::Renamed) {
+                    std::fs::rename(&gone_here, &other_here).expect("another name");
+                } else {
+                    std::fs::remove_dir_all(&gone_here).expect("removal");
+                    std::fs::create_dir(&other_here).expect("the other folder");
+                }
+                match before {
+                    Before::Hidden => {
+                        fixture
+                            .state_db
+                            .mark_sync_index_hidden(&file, ts(0))
+                            .expect("a rule hides it");
+                    }
+                    Before::NeverHere => {
+                        fixture.state_db.remove_sync_index(&file).expect("no row");
+                    }
+                    Before::BothWereHere | Before::RemovalOnItsWay => {
+                        seed_synced(&mut fixture, &format!("{other}/b.txt"), b"12345", None);
+                    }
+                    Before::Removed | Before::Renamed => {}
+                }
+                if matches!(before, Before::RemovalOnItsWay) {
+                    fixture
+                        .state_db
+                        .enqueue_intent(&gone_here, Delete, ts(0))
+                        .expect("the removal");
+                }
+                fixture.provider = cloud_with_two_folders((gone, "a.txt"), (other, "b.txt"));
+                let mut walker =
+                    ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+
+                walk_to_its_end(&mut fixture, &mut walker);
+
+                let clash = (gone_here.clone(), other_here.clone());
+                let removal = (gone_here, Delete);
+                let (moved, from_the_cloud) = (
+                    (other_here.join("a.txt"), Upload),
+                    (other_here.join("b.txt"), Download),
+                );
+                let (queued, clashes) = match before {
+                    Before::Removed => (vec![removal, from_the_cloud], vec![]),
+                    Before::Renamed => (vec![removal, moved, from_the_cloud], vec![]),
+                    Before::Hidden | Before::NeverHere => (vec![from_the_cloud], vec![clash]),
+                    Before::BothWereHere => (vec![], vec![clash]),
+                    Before::RemovalOnItsWay => (vec![removal], vec![]),
+                };
+                assert_eq!(fixture.queued_kinds(), queued, "{case}");
+                assert_eq!(walker.take_folder_clashes(), clashes, "{case}");
+            }
         }
     }
 

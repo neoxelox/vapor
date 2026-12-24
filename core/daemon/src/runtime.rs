@@ -1231,6 +1231,9 @@ pub struct DaemonRuntime {
     /// The cloud folders that this device cannot hold, each with the entry
     /// that has its name in another spelling.
     folder_clashes: std::collections::BTreeMap<(PathBuf, PathBuf), FolderClash>,
+    /// The rows that the database had changed when the clashes were last
+    /// looked at, and the time.
+    folder_clashes_looked_at: Option<(u64, SystemTime)>,
     /// The folders on another volume that the walk under way has met
     /// so far, over all of its slices, each with the side of its disk.
     other_volume_seen_by_walk: std::collections::BTreeMap<PathBuf, crate::volumes::DiskSide>,
@@ -2128,7 +2131,7 @@ impl DaemonRuntime {
             // Also while an earlier poll is out: the waits of folders
             // end by what this device does, and not only by the feed.
             self.settle_folder_waits(&mut report.remote_poll, now)?;
-            self.end_folder_clashes(now)?;
+            self.look_at_the_folder_clashes(now)?;
             for folder in std::mem::take(&mut report.remote_poll.walks_with_holder_pass) {
                 // Past the bound, a walk goes without its holder pass,
                 // which only pairs the name of the folder sooner.
@@ -4185,6 +4188,7 @@ impl DaemonRuntime {
                 .map(|root| crate::volumes::VolumeBoundary::new(root).with_provider(provider)),
             other_volume_dirs_reported: std::collections::BTreeSet::new(),
             folder_clashes: std::collections::BTreeMap::new(),
+            folder_clashes_looked_at: None,
             other_volume_seen_by_walk: std::collections::BTreeMap::new(),
             other_volume_folders: None,
             cloud_dirs_set_aside: std::collections::BTreeSet::new(),
@@ -11927,6 +11931,30 @@ impl DaemonRuntime {
         Ok(())
     }
 
+    /// [`Self::end_folder_clashes`] at its pace. A clash can stay for years.
+    /// It is looked at when a row of the queue or of the index changed, and
+    /// else as often as an idle device asks the cloud: the disk can change
+    /// with no event that this daemon gets.
+    fn look_at_the_folder_clashes(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        if self.folder_clashes.is_empty() {
+            return Ok(());
+        }
+        let written = self.state_db.rows_written();
+        let pace = Duration::from_secs(constants::engine::REMOTE_POLL_IDLE_SECONDS);
+        let (rows_changed, is_due) = match self.folder_clashes_looked_at {
+            Some((rows, at)) => (
+                rows != written,
+                now.duration_since(at).unwrap_or(pace) >= pace,
+            ),
+            None => (true, true),
+        };
+        if !rows_changed && !is_due {
+            return Ok(());
+        }
+        self.folder_clashes_looked_at = Some((written, now));
+        self.end_folder_clashes(rows_changed, now)
+    }
+
     /// Asks for the walk of each cloud folder that this device can hold now:
     /// the entry that had its name here got another one, or left. No change
     /// of the cloud says so. While the index or the queue has something for
@@ -11944,7 +11972,11 @@ impl DaemonRuntime {
     /// Some rows stay with nothing on its way to remove them: the cloud
     /// refused the removal, or it never said what became of a file. They hold
     /// the other folder no longer than the longest wait of a spelling.
-    fn end_folder_clashes(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+    fn end_folder_clashes(
+        &mut self,
+        rows_changed: bool,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
         let (mut over, mut walks) = (Vec::new(), Vec::new());
         for (clash, state) in &mut self.folder_clashes {
             let (wanted, existing) = clash;
@@ -11974,8 +12006,10 @@ impl DaemonRuntime {
             if state.waited_long_enough {
                 continue;
             }
-            self.state_db
-                .discard_queued_of_kind_under(wanted, PendingIntentKind::Download)?;
+            if rows_changed {
+                self.state_db
+                    .discard_queued_of_kind_under(wanted, PendingIntentKind::Download)?;
+            }
             let (news, message) = match is_here {
                 true => (
                     ToldOfAClash::Clashes,
@@ -12209,7 +12243,14 @@ impl DaemonRuntime {
             // The disk finds a folder at a path that has another spelling
             // here, and it can be the folder of another cloud folder. The
             // folder above says which: a rename, or two that clash.
-            if let Some(folder) = crate::remote_sync::first_respelled_folder(&running_root) {
+            // So does a folder that is not on the disk, when the index has
+            // the rows of another one: this device removed that one, and the
+            // removal can still be on its way.
+            let respelled = match crate::remote_sync::first_respelled_folder(&running_root) {
+                None => first_folder_indexed_otherwise(&self.state_db, &scope_root, &running_root)?,
+                found => found,
+            };
+            if let Some(folder) = respelled {
                 walker = walker.with_holder_pass_for(&folder);
             } else if starts_above
                 || names_taken.contains_key(&running_root)
@@ -12874,6 +12915,31 @@ fn may_hold_an_ignore_file(
         }
     }
     false
+}
+
+/// The first folder on the way from `root` to `path`, `path` included, that
+/// the index knows only under other capitals.
+fn first_folder_indexed_otherwise(
+    state_db: &DurableStateDb,
+    root: &Path,
+    path: &Path,
+) -> Result<Option<PathBuf>, StateDbError> {
+    let Ok(below) = path.strip_prefix(root) else {
+        return Ok(None);
+    };
+    if !crate::name_collision::folds_case_at(root) {
+        return Ok(None);
+    }
+    let mut folder = root.to_path_buf();
+    for name in below.components() {
+        folder.push(name);
+        if state_db.sync_index_has_rows_under(&folder)? {
+            continue;
+        }
+        let known = state_db.sync_index_row_spelled_otherwise(&folder)?;
+        return Ok(known.map(|_| folder));
+    }
+    Ok(None)
 }
 
 /// Timeline text for a remote name that would alias a local file.

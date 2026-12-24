@@ -501,6 +501,10 @@ pub struct StagedExecutor {
     /// path that the index rows are under and the path that they go
     /// to: one intent carries each, the others wait.
     respells_running: BTreeMap<PathBuf, PathBuf>,
+    /// The changes of a spelling that the cloud refused because it holds both
+    /// names, each as the old and the new path. The move is asked for one
+    /// time, for as long as the index has something under the old name.
+    refused_spellings: BTreeSet<(PathBuf, PathBuf)>,
     /// A download in this tick brought an ignore file.
     an_ignore_file_landed: bool,
     /// What the look for a folder that this device renamed found so
@@ -1088,6 +1092,7 @@ impl StagedExecutor {
             clock,
             jobs: crate::provider_jobs::ProviderJobPool::inline(),
             respells_running: BTreeMap::new(),
+            refused_spellings: BTreeSet::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
             folder_moves_waiting: BTreeMap::new(),
             root_identity: Arc::default(),
@@ -1717,6 +1722,10 @@ impl StagedExecutor {
         }
         match stage {
             ActiveStage::Planner { permit } => {
+                self.refused_spellings.retain(|(old, _)| {
+                    state_db.sync_index_has_rows_under(old).unwrap_or(true)
+                        || !matches!(state_db.sync_index(old), Ok(None))
+                });
                 // A path on a disk that is mounted inside the root takes
                 // part in no step of the planner: no rename by spelling
                 // in the cloud, and no wait for one. `plan_intent` ends
@@ -1760,7 +1769,15 @@ impl StagedExecutor {
                 }
                 if !outside
                     && let Some(unknown) = removal_that_may_be_a_rename(state_db, env, &intent)?
-                    && respelling_to_carry(app, state_db, env, &intent, &path_here).is_none()
+                    && respelling_to_carry(
+                        app,
+                        state_db,
+                        env,
+                        &intent,
+                        &path_here,
+                        &self.refused_spellings,
+                    )
+                    .is_none()
                 {
                     app.release_work(permit);
                     wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
@@ -1768,8 +1785,14 @@ impl StagedExecutor {
                     return Ok(None);
                 }
                 if !outside
-                    && let Some((respelling, from, to)) =
-                        respelling_to_carry(app, state_db, env, &intent, &path_here)
+                    && let Some((respelling, from, to)) = respelling_to_carry(
+                        app,
+                        state_db,
+                        env,
+                        &intent,
+                        &path_here,
+                        &self.refused_spellings,
+                    )
                 {
                     // The move changes the folder that it takes the
                     // object from and the one that it puts it in.
@@ -2905,7 +2928,7 @@ impl StagedExecutor {
                 source,
                 from,
                 ..
-            } => match outcome {
+            } => match outcome.with_each_refusal_of_a_move_alike() {
                 ProviderJobOutcome::Move(Ok(())) => {
                     app.release_work(permit);
                     let made_again = env.folder_waits.seen(&plan.local_path);
@@ -3060,8 +3083,11 @@ impl StagedExecutor {
                 let the_feed_was_read_for_its_files =
                     self.waited_after_a_look_at_its_files(&respelling);
                 let mut made_by_this_device = true;
+                let the_new_name_is_there =
+                    matches!(&outcome, ProviderJobOutcome::MoveNameIsThere { .. });
                 let (result, op_id) = match outcome {
                     ProviderJobOutcome::Move(result) => (result, op_id),
+                    ProviderJobOutcome::MoveNameIsThere { error } => (Err(error), op_id),
                     ProviderJobOutcome::MoveMadeEarlier { op_id: tagged } => {
                         // A daemon that stopped before it stored the
                         // answer, or another device, made this move.
@@ -3268,6 +3294,37 @@ impl StagedExecutor {
                             error.kind == vapor_shared::ProviderErrorKind::NotFound,
                             now,
                         )?;
+                    }
+                    Err(error)
+                        if the_new_name_is_there
+                            && respelling.owed_from.is_none()
+                            && !owes_a_move_from_under(state_db, &respelling.old)? =>
+                    {
+                        // The cloud holds both names, so it is no rename:
+                        // this device removed `Photos`, and `photos` is
+                        // another folder. The rows stay, because the removal
+                        // needs them, and the walk has both listings.
+                        self.folder_moves_waiting.remove(&respelling.new);
+                        crate::logging::info(
+                            "The cloud refused a change of a spelling; comparing the folder instead",
+                            &[
+                                ("from", respelling.old.display().to_string()),
+                                ("to", respelling.new.display().to_string()),
+                                ("error", error.message),
+                            ],
+                        );
+                        if let Some(folder) = respelling.new.parent() {
+                            state_db.enqueue_intents_coalesced(
+                                &[(
+                                    folder.to_path_buf(),
+                                    PendingIntentKind::ReconcileSubtree,
+                                    now,
+                                )],
+                                crate::safeguards::IntentSource::Fresh,
+                            )?;
+                        }
+                        self.refused_spellings
+                            .insert((respelling.old, respelling.new));
                     }
                     Err(error)
                         if matches!(
@@ -5372,7 +5429,16 @@ impl StagedExecutor {
         let make_folder = match env.local_root {
             Some(root) if on_the_way(root, &plan.local_path) != OnTheWay::TheFolder => {
                 let path_here = PathOnThisDevice::read(env, &intent.path);
-                if respelling_to_carry(app, state_db, env, &intent, &path_here).is_some() {
+                if respelling_to_carry(
+                    app,
+                    state_db,
+                    env,
+                    &intent,
+                    &path_here,
+                    &self.refused_spellings,
+                )
+                .is_some()
+                {
                     // The cloud is owed the move of the folder since
                     // the plan. A new plan makes that move first.
                     app.release_work(permit);
@@ -6250,6 +6316,7 @@ fn a_job_that_sent_requests_ended(outcome: &ProviderJobOutcome) -> bool {
             | ProviderJobOutcome::RemoteDelete(_)
             | ProviderJobOutcome::Move(_)
             | ProviderJobOutcome::MoveMadeEarlier { .. }
+            | ProviderJobOutcome::MoveNameIsThere { .. }
             | ProviderJobOutcome::MoveSourceMissing { .. }
             | ProviderJobOutcome::TransferCompleted { .. }
             | ProviderJobOutcome::LandingHeld { .. }
@@ -6362,7 +6429,15 @@ fn respelling_of(state_db: &DurableStateDb, path: &Path) -> Option<Respelling> {
     let folds = new
         .parent()
         .is_some_and(crate::name_collision::folds_case_at);
-    (differ && folds && !crate::name_collision::exactly_present(&old)).then_some(Respelling {
+    // A folder that got its name just now has no rows yet: they follow the
+    // move. One with rows of its own came from the cloud, which holds both,
+    // and the other one was removed here.
+    let is_a_folder_of_its_own = state_db
+        .sync_index_has_unhidden_rows_under(&new)
+        .unwrap_or(true);
+    let is_renamed =
+        differ && folds && !is_a_folder_of_its_own && !crate::name_collision::exactly_present(&old);
+    is_renamed.then_some(Respelling {
         old,
         new,
         owed_from: None,
@@ -6608,6 +6683,7 @@ fn respelling_to_carry(
     env: &mut ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
     path_here: &PathOnThisDevice<'_>,
+    refused: &BTreeSet<(PathBuf, PathBuf)>,
 ) -> Option<(Respelling, RemotePath, RemotePath)> {
     let local_root = env.local_root?;
     if intent.kind == PendingIntentKind::ReconcileSubtree
@@ -6629,8 +6705,12 @@ fn respelling_to_carry(
     // folder above its new place go first: the cloud can hold that folder
     // under the old ones, also an empty one or one with nothing but hidden
     // files, and the provider refuses a move into it.
+    let was_refused = |respelling: &Respelling| {
+        refused.contains(&(respelling.old.clone(), respelling.new.clone()))
+    };
     if let Some(owed) = owed_cloud_move(state_db, &stored) {
         return respelled_folder_above(env, state_db, local_root, &owed.new)
+            .filter(|(respelling, ..)| !was_refused(respelling))
             .or_else(|| owed_move_to_make(state_db, local_root, &stored));
     }
     if state_db.sync_index(&stored).ok()?.is_some() {
@@ -6651,6 +6731,7 @@ fn respelling_to_carry(
         .filter(|(respelling, ..)| {
             !is_a_change_of_the_cloud || crate::name_collision::exactly_present(&respelling.new)
         })
+        .filter(|(respelling, ..)| !was_refused(respelling))
 }
 
 /// The change of capitals of a folder above `path` that the cloud does not
@@ -6913,8 +6994,16 @@ fn staged_file_of(path: &Path, device_id: &str, profile_id: &str, intent_id: i64
     ))
 }
 
-/// The cloud has nothing under the old spelling, or has something
-/// under the new one already: the rows of the old spelling describe
+/// Whether the cloud is owed the move of an entry whose rows lie at or under
+/// `folder`.
+fn owes_a_move_from_under(state_db: &DurableStateDb, folder: &Path) -> Result<bool, StateDbError> {
+    let carries = state_db.name_carries()?;
+    Ok(carries
+        .iter()
+        .any(|carry| carry.rows_at.starts_with(folder)))
+}
+
+/// The cloud has nothing under the old spelling: the rows of it describe
 /// no object that can be found. They go, so every path under the new
 /// spelling is compared as a path that never synced, which keeps the
 /// data of both sides, and the walk of the folder settles the names. The
@@ -7678,6 +7767,14 @@ fn plan_intent(
             match folder_of_a_download(env, state_db, intent, local_root, now) {
                 FolderOfDownload::There | FolderOfDownload::Make { .. } => {}
                 FolderOfDownload::UnderAFile(file) => {
+                    // `Straße` and `Strasse` are two names in the cloud, and
+                    // the user has nothing to answer about them. Names that
+                    // differ in capitals only are asked about as one name.
+                    if let Some(folder) = crate::remote_sync::first_respelled_folder(&file)
+                        && !is_the_same_name_in_other_capitals(&folder)
+                    {
+                        return compare_the_folder_with_two_spellings(state_db, folder, now);
+                    }
                     return wait_for_the_file_above(
                         state_db,
                         env.sync_mode,
@@ -9726,6 +9823,17 @@ fn first_folder_of_another_spelling(path: &Path, stored: &Path) -> Option<PathBu
         }
     }
     None
+}
+
+/// Whether the entry that the disk finds at `path` has the same name in
+/// other capitals, or in the other Unicode form.
+fn is_the_same_name_in_other_capitals(path: &Path) -> bool {
+    let folded = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        crate::name_collision::fold(&name.to_string_lossy())
+    };
+    crate::name_collision::colliding_local_path(path)
+        .is_some_and(|stored| folded(&stored) == folded(path))
 }
 
 /// Ends a download into a folder that this device stores under another
@@ -29131,6 +29239,10 @@ mod tests {
         /// Whether the next move fails as a request that never reached
         /// the cloud.
         refuse_next_move: bool,
+        /// The cloud paths that hold something, so that no move goes there.
+        names_there: Vec<String>,
+        /// The moves that were refused for one of them.
+        moves_refused: Vec<(String, String)>,
         /// Whether the provider says that it can move no object.
         cannot_move: bool,
         waiting: usize,
@@ -29305,13 +29417,21 @@ mod tests {
             folder_known: Option<&RemotePath>,
         ) -> Result<(), ProviderError> {
             self.held.wait_while(|state| state.hold_moves);
-            let refused = {
+            let (refused, is_taken) = {
                 let mut state = self.held.state.lock().expect("held");
                 state.move_tries += 1;
-                std::mem::take(&mut state.refuse_next_move)
+                let is_taken = state.names_there.iter().any(|name| name == to.as_str());
+                if is_taken {
+                    let refused = (from.as_str().to_string(), to.as_str().to_string());
+                    state.moves_refused.push(refused);
+                }
+                (std::mem::take(&mut state.refuse_next_move), is_taken)
             };
             if refused {
                 return Err(ProviderError::transient("the cloud did not answer"));
+            }
+            if is_taken {
+                return Err(ProviderError::precondition_failed("the name is there"));
             }
             self.inner.move_object(from, to, op_id, folder_known)?;
             self.held
@@ -33195,6 +33315,210 @@ mod tests {
             std::fs::read(fixture.local_root.join("photos/b.txt")).expect("the file"),
             b"of the other"
         );
+    }
+
+    /// The user removed `Photos` and made a new folder `photos`, which the cloud
+    /// also holds. The new folder has no index row yet, so the removal reads as
+    /// a rename. The cloud refuses the move one time. The removal goes on, and
+    /// the new folder stays. A folder that moved into the new one is owed a
+    /// move of its own, and does not ask for the refused one again, also when a
+    /// row under the old name stays for a file that a rule hides.
+    #[test]
+    fn a_removal_goes_on_when_the_cloud_refuses_to_read_it_as_a_rename() {
+        for moved_in in [false, true] {
+            let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+            if !crate::name_collision::folds_case_at(&fixture.local_root) {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            held.state.lock().expect("held").names_there = vec!["photos".to_string()];
+            held.release();
+            let (photos, other) = (
+                fixture.local_root.join("Photos"),
+                fixture.local_root.join("photos"),
+            );
+            std::fs::remove_dir_all(&photos).expect("removal");
+            std::fs::create_dir(&other).expect("folder");
+            std::fs::write(other.join("new.txt"), b"made here").expect("file");
+            if moved_in {
+                let (there, here) = (fixture.cloud_root.join("Trip"), other.join("Trip"));
+                for folder in [&there, &here] {
+                    std::fs::create_dir(folder).expect("folder");
+                    std::fs::write(folder.join("plan.txt"), b"the plan").expect("file");
+                }
+                let rows_at = fixture.local_root.join("Trip");
+                seed_synced_index(&mut fixture, &rows_at.join("plan.txt"), b"the plan");
+                let hidden = photos.join("id.key");
+                seed_synced_index(&mut fixture, &hidden, b"hidden");
+                fixture
+                    .state_db
+                    .mark_sync_index_hidden(&hidden, timestamp_ms(0))
+                    .expect("a rule hides it");
+                owe_the_move(&mut fixture, &here, &rows_at, &rows_at);
+            }
+            fixture
+                .state_db
+                .enqueue_intent(&photos, PendingIntentKind::Delete, timestamp_ms(0))
+                .expect("the removal");
+
+            run_the_queue_to_its_end(&mut fixture);
+
+            let refused = held.state.lock().expect("held").moves_refused.clone();
+            assert_eq!(
+                refused,
+                [("Photos".to_string(), "photos".to_string())],
+                "moved in: {moved_in}"
+            );
+            for file in ["f00.txt", "f01.txt"] {
+                assert!(
+                    !fixture.cloud_root.join("Photos").join(file).exists(),
+                    "{file}, moved in: {moved_in}"
+                );
+            }
+            assert_eq!(
+                std::fs::read(other.join("new.txt")).expect("the new file"),
+                b"made here"
+            );
+            // A later rename with the same two names is asked for again.
+            assert_eq!(fixture.executor.refused_spellings.is_empty(), !moved_in);
+        }
+    }
+
+    /// The cloud folder under the old name is another one than the index knows:
+    /// another device removed `Photos` and made it again. Its files are not the
+    /// ones that this device removed. The rows go, and the files stay, also
+    /// those with the same content.
+    #[test]
+    fn a_removal_takes_nothing_out_of_a_folder_that_was_made_again() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        let (photos, other) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        fixture
+            .state_db
+            .record_synced_folder(&photos, "the-first", timestamp_ms(0))
+            .expect("the id of the folder");
+        let ids = [("Photos".to_string(), "the-second".to_string())];
+        held.state.lock().expect("held").ids = ids.into();
+        std::fs::remove_dir_all(&photos).expect("removal");
+        std::fs::create_dir(&other).expect("folder");
+        fixture
+            .state_db
+            .enqueue_intent(&photos, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal");
+
+        // The answer about the rename, and no more of the removal.
+        for _ in 0..8 {
+            if !has_row(&fixture, "Photos/f00.txt") {
+                break;
+            }
+            let later = fixture.now + Duration::from_secs(60);
+            let next = fixture
+                .state_db
+                .lease_next_ready(later)
+                .expect("lease")
+                .expect("the removal");
+            fixture.now += Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS + 1);
+            fixture
+                .executor
+                .try_start(&mut fixture.app, next, timestamp_ms(0));
+            fixture.run_on_worker_threads();
+        }
+
+        for file in ["f00.txt", "f01.txt"] {
+            assert!(
+                fixture.cloud_root.join("Photos").join(file).exists(),
+                "{file}"
+            );
+            assert!(!has_row(&fixture, &format!("Photos/{file}")), "{file}");
+        }
+    }
+
+    /// The file `Straße` is here, and the cloud holds the folder `Strasse`,
+    /// which this device cannot hold next to it. The user is asked nothing
+    /// about a file with another name: the folder is compared.
+    #[test]
+    fn a_file_of_another_spelling_is_no_question_about_a_cloud_folder() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.local_root.join("Straße"), b"a file").expect("file");
+        if !fixture.local_root.join("Strasse").exists() {
+            // Two spellings are two names on this volume.
+            return;
+        }
+        std::fs::create_dir(fixture.cloud_root.join("Strasse")).expect("folder");
+        std::fs::write(fixture.cloud_root.join("Strasse/a.txt"), b"in the cloud").expect("file");
+        let file = fixture.local_root.join("Strasse/a.txt");
+        let download = fixture.enqueue_and_lease(&file, PendingIntentKind::Download);
+        fixture
+            .executor
+            .try_start(&mut fixture.app, download, timestamp_ms(0));
+        fixture.run_to_quiescence(8);
+
+        let questions = fixture
+            .state_db
+            .open_decisions_under(
+                crate::type_mismatch::DECISION_KIND,
+                &fixture.local_root,
+                fixture_now() + Duration::from_secs(60),
+            )
+            .expect("questions");
+        assert_eq!(questions, []);
+        let queued: Vec<_> = fixture
+            .state_db
+            .list_queue_intents(8)
+            .expect("queue")
+            .into_iter()
+            .map(|intent| (intent.path, intent.kind))
+            .collect();
+        let walk = (
+            fixture.local_root.join("Strasse"),
+            PendingIntentKind::ReconcileSubtree,
+        );
+        assert_eq!(queued, [walk]);
+    }
+
+    /// The user removed `Photos`, and a file of another cloud folder,
+    /// `photos`, landed before the removal went on. The disk finds that folder
+    /// at the name of the removed one. The removal is no rename: it takes the
+    /// files of `Photos` out of the cloud, and those of `photos` stay.
+    #[test]
+    fn a_removal_goes_on_after_a_file_of_another_folder_of_its_name_landed() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        let (photos, other) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::remove_dir_all(&photos).expect("removal");
+        // The file of the other cloud folder landed.
+        std::fs::create_dir(&other).expect("folder");
+        std::fs::write(other.join("b.txt"), b"of the other").expect("file");
+        seed_synced_index(&mut fixture, &other.join("b.txt"), b"of the other");
+        fixture
+            .state_db
+            .enqueue_intent(&photos, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal goes on");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert_eq!(held.moves(), [], "the removal is no rename");
+        for file in ["f00.txt", "f01.txt"] {
+            assert!(
+                !fixture.cloud_root.join("Photos").join(file).exists(),
+                "{file}"
+            );
+        }
+        assert!(other.join("b.txt").exists());
     }
 
     /// The cloud is owed the move of `Photos` to `Pics`, and the user makes a
