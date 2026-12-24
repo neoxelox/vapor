@@ -418,6 +418,16 @@ What follows from it (coordinator, 2026-12-23):
   rule hid the new name too, it can be one rename.
 - A hidden folder that left the cloud goes up again with all its files.
 
+A removal on this device right after the rule, 2026-12-24. A synced
+folder got a rule, and the user removed it here to free space. While the
+cloud was away or slow, no scan had marked the rows as hidden, so the
+removal was made in the cloud too. By D65 the row from before the rule is
+no evidence for that.
+
+| # | Decision |
+|---|---|
+| D72 | When a rule comes into force, the rows of all that it hides get the mark of a hidden file before the profile does anything else. So what leaves this device under a rule stays in the cloud, whatever the scan saw, and comes down when the rule goes, also when the rule goes before any scan. No order in time is compared: a folder that the user removed first and hid then, before the removal reached the cloud, stays in the cloud too, and comes down when the rule goes. In doubt a file stays. A `push-only` mirror still removes a whole folder with what is hidden in it, and an answer of the user still removes the hidden files that its question named (coordinator, 2026-12-24). |
+
 ### Round 17, 2026-12-23
 
 A cloud folder on a disk that folds case holds `Photos` or `photos`, not

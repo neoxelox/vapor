@@ -102,8 +102,8 @@ impl PendingIntentKind {
     }
 
     /// Whether this work ends when an ignore rule hides its path: the
-    /// path syncs in no direction then. A removal that this device made
-    /// while the path synced still reaches the cloud, and a walk leaves
+    /// path syncs in no direction then. A removal that this device made is
+    /// judged with what the cloud has at the path, and a walk leaves
     /// hidden names out itself.
     pub fn ends_at_a_hidden_path(self) -> bool {
         matches!(

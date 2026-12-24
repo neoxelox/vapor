@@ -1439,6 +1439,18 @@ pub struct DaemonRuntime {
     /// The generation of the ignore rules this runtime has reconciled
     /// for (`SharedEventPathFilter::rules_generation`).
     seen_rules_generation: u64,
+    /// The number of the last rules that this profile marked its rows for,
+    /// and the pass for newer ones.
+    rules_marked: Option<Arc<std::sync::atomic::AtomicU64>>,
+    marks_under_way: Option<crate::rule_marks::Pass>,
+    /// This run looked for a pass that the last one left open.
+    looked_for_an_open_pass: bool,
+    /// How many rows one tick asks the rules about.
+    rows_in_one_part: usize,
+    /// The folders that moved and whose rows still get a pass.
+    moved_folders: std::collections::VecDeque<PathBuf>,
+    /// The paths of work that ran when a rule came that hides them.
+    hidden_in_work: std::collections::BTreeSet<PathBuf>,
     /// The number of the last ignore-rule rebuild whose landing this
     /// runtime acted on.
     seen_rules_landed: u64,
@@ -1754,6 +1766,8 @@ impl DaemonRuntime {
             || self.scheduler.pending_count() > 0
             || !self.folders_waiting_for_rules.is_empty()
             || !self.walks_waiting_for_rules.is_empty()
+            || self.marks_under_way.is_some()
+            || !self.moved_folders.is_empty()
         {
             return true;
         }
@@ -1862,9 +1876,11 @@ impl DaemonRuntime {
             follow_ups_written = saved.is_ok();
             // Saved with the work that synced the files.
             let failures_ended = self.end_failures_of_synced_files();
+            let marked = self.mark_rows_written_under_a_rule(now);
             let report = report?;
             saved?;
             failures_ended?;
+            marked?;
             Ok(report)
         }));
         let committed = self.state_db.commit_batch();
@@ -1916,6 +1932,10 @@ impl DaemonRuntime {
         self.sample_throttle_inputs(now, throttle_inputs);
         self.queue_whole_scope_scan_when_due(now)?;
         self.reload_path_filter_if_requested(now)?;
+        if !self.mark_what_new_rules_hide(now)? {
+            self.publish_status();
+            return Ok(RuntimeTickReport::default());
+        }
         self.sweep_stale_leases_if_due(now)?;
         self.purge_trash_if_due(now);
         self.left_cloud_folders.tick(
@@ -2621,11 +2641,15 @@ impl DaemonRuntime {
         report.staged_executor = self.staged_executor.snapshot();
         self.emit_timeline_events(&report, now);
 
+        self.publish_status();
+
+        Ok(report)
+    }
+
+    fn publish_status(&self) {
         if let Some(publisher) = self.status_publisher.as_ref() {
             publisher.publish(DaemonStatusSnapshot::from_app(&self.app));
         }
-
-        Ok(report)
     }
 
     /// Adds what a pass of the staged executor did to the report of the
@@ -2789,6 +2813,162 @@ impl DaemonRuntime {
             );
             self.enqueue_whole_scope_reconcile(now)?;
             self.seen_rules_generation = generation;
+        }
+        Ok(())
+    }
+
+    /// Marks the rows that new rules hide, one part in a tick
+    /// ([`crate::rule_marks`]). `false` while rows are left: the profile starts
+    /// no work and ends none before that, so no removal and no scan decides by
+    /// a row that has no mark yet. The next tick comes at once.
+    ///
+    /// Rules that come meanwhile are asked in the pass after this one, all in
+    /// one. The rows of a folder that moved get a pass of their own. The state
+    /// database holds the digest of the rules in force while no pass is open:
+    /// a start under the same rules needs none then. After a stop in the
+    /// middle of a pass, the rules that it asked can be gone, and nobody knows
+    /// which files they hid. The first scan carries no removal over then.
+    fn mark_what_new_rules_hide(&mut self, now: SystemTime) -> Result<bool, DaemonRuntimeError> {
+        use std::sync::atomic::Ordering;
+        let (Some(filter), Some(marked)) = (self.path_filter.clone(), self.rules_marked.clone())
+        else {
+            return Ok(true);
+        };
+        let key = constants::state::RULES_MARKED_KEY;
+        let open = constants::state::RULES_MARKED_OPEN;
+        if !self.looked_for_an_open_pass && filter.rules_ready() {
+            self.looked_for_an_open_pass = true;
+            let known = self.state_db.state(key)?;
+            if known.is_some_and(|known| known.value == open)
+                && self.sync_scope.sync_mode == vapor_shared::SyncMode::TwoWay
+            {
+                logging::info(
+                    "The last run ended while new ignore rules were taken in; the next scan merges both sides and removes nothing",
+                    &[("profile_id", self.profile_id.clone())],
+                );
+                self.state_db
+                    .set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
+                self.enqueue_startup_reconstruction_reconcile(now)?;
+            }
+        }
+        loop {
+            let (last, number) = (marked.load(Ordering::Acquire), filter.rules_number());
+            let mut pass = match self.marks_under_way.take() {
+                Some(pass) => pass,
+                None if number > last => {
+                    // It looks at the rows of each folder too.
+                    self.moved_folders.clear();
+                    crate::rule_marks::Pass {
+                        folder: None,
+                        upto: number,
+                        after: None,
+                    }
+                }
+                None => match self.moved_folders.pop_front() {
+                    Some(folder) => crate::rule_marks::Pass {
+                        folder: Some(folder),
+                        upto: number,
+                        after: None,
+                    },
+                    None => return Ok(true),
+                },
+            };
+            let last = match pass.folder {
+                Some(_) => pass.upto.saturating_sub(1),
+                None => last,
+            };
+            let (sets, digest) = filter.with_rules_between(last, pass.upto, |rules| {
+                let newest = rules.last().map(|rules| crate::rule_marks::digest(rules));
+                (rules.len(), newest.unwrap_or_default())
+            });
+            let known = self.state_db.state(key)?;
+            let is_known = known.is_some_and(|known| known.value == digest);
+            if pass.folder.is_some() || sets != 1 || !is_known {
+                if pass.folder.is_none() && pass.after.is_none() {
+                    // Work of before the rules goes on in the workers, and can
+                    // write its row when they are gone again.
+                    let in_work = self.staged_executor.paths_in_work();
+                    filter.with_rules_between(last, pass.upto, |rules| {
+                        let is_hidden = |path: &&PathBuf| {
+                            rules
+                                .iter()
+                                .any(|rules| rules.should_ignore_kind(path, false))
+                        };
+                        self.hidden_in_work
+                            .extend(in_work.iter().filter(is_hidden).cloned());
+                    });
+                }
+                let (state_db, rows_in_one_part) = (&mut self.state_db, self.rows_in_one_part);
+                let is_over = filter.with_rules_between(last, pass.upto, |rules| {
+                    crate::rule_marks::mark_a_part(
+                        state_db,
+                        rules,
+                        &mut pass,
+                        rows_in_one_part,
+                        now,
+                    )
+                })?;
+                if !is_over {
+                    self.state_db.set_state(key, open, now)?;
+                    self.marks_under_way = Some(pass);
+                    self.tick_waker.notify();
+                    if let crate::provider_jobs::ProviderCallMode::Threaded { waker: Some(waker) } =
+                        &self.provider_call_mode
+                    {
+                        waker.notify();
+                    }
+                    return Ok(false);
+                }
+                if self.moved_folders.is_empty() {
+                    self.state_db.set_state(key, &digest, now)?;
+                }
+            }
+            if pass.folder.is_none() {
+                marked.store(pass.upto, Ordering::Release);
+                filter.forget_marked_rules();
+            }
+        }
+    }
+
+    /// Marks each row that this tick wrote for a name that a rule hides, or
+    /// that a rule hid while the work ran: a transfer that runs when the rule
+    /// comes goes to its end. A folder that moved can hold many rows. They get
+    /// their pass before any other work of the next tick.
+    fn mark_rows_written_under_a_rule(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::state_db::RowsWritten;
+        for rows in self.state_db.take_rows_written() {
+            match rows {
+                RowsWritten::File(file) => {
+                    let is_hidden = self.hidden_in_work.contains(&file)
+                        || self
+                            .path_filter
+                            .as_ref()
+                            .is_some_and(|filter| filter.should_ignore_kind(&file, false));
+                    if is_hidden {
+                        self.state_db.mark_hidden_rows(
+                            &file,
+                            crate::state_db::HiddenRows::At,
+                            crate::state_db::HiddenBy::IgnoreRule,
+                            now,
+                        )?;
+                    }
+                }
+                RowsWritten::Under(folder) => {
+                    self.state_db.set_state(
+                        constants::state::RULES_MARKED_KEY,
+                        constants::state::RULES_MARKED_OPEN,
+                        now,
+                    )?;
+                    self.moved_folders.push_back(folder);
+                }
+            }
+        }
+        if !self.hidden_in_work.is_empty() {
+            let in_work = self.staged_executor.paths_in_work();
+            self.hidden_in_work.retain(|path| in_work.contains(path));
         }
         Ok(())
     }
@@ -3266,6 +3446,7 @@ impl DaemonRuntime {
         &mut self,
         path_filter: Arc<crate::fs_events::SharedEventPathFilter>,
     ) {
+        self.rules_marked = Some(path_filter.marks_rows());
         self.path_filter = Some(path_filter);
     }
 
@@ -3698,6 +3879,7 @@ impl DaemonRuntime {
             Startup::DaemonProfile { neighbour_mirror } => neighbour_mirror,
             Startup::Standalone { .. } => None,
         };
+        let rules_marked = path_filter.as_ref().map(|filter| filter.marks_rows());
         let mut runtime = Self {
             app,
             volumes: sync_scope
@@ -3797,6 +3979,12 @@ impl DaemonRuntime {
             changes_feed_read: false,
             local_root_changed: false,
             seen_rules_generation: 0,
+            rules_marked,
+            marks_under_way: None,
+            looked_for_an_open_pass: false,
+            rows_in_one_part: crate::rule_marks::ROWS_IN_ONE_PART,
+            moved_folders: std::collections::VecDeque::new(),
+            hidden_in_work: std::collections::BTreeSet::new(),
             seen_rules_landed: 0,
             ignored_paths: None,
             cloud_full: None,
@@ -8540,6 +8728,7 @@ impl DaemonRuntime {
             })
         });
         !self.startup_reconstruction_barrier
+            && self.marks_under_way.is_none()
             && !rules_are_read_again
             && recorder_is_empty
             && self.scheduler.pending_count() == 0
@@ -11413,6 +11602,13 @@ impl DaemonRuntime {
     /// out: this runtime polls after them.
     pub(crate) fn poll_after(&mut self, polls: Vec<crate::remote_sync::EarlierPoll>) {
         self.earlier_polls.extend(polls);
+    }
+
+    /// The profile is suspended and ticks no more. The rules that others
+    /// replace from now on are kept for the profiles that still mark their
+    /// rows with them, and not for this one.
+    pub(crate) fn leave_the_shared_rules(&mut self) {
+        self.rules_marked = None;
     }
 
     /// Reclaims every shared-workgate permit this runtime holds when it is
@@ -25259,11 +25455,14 @@ mod tests {
         for _ in 0..40 {
             fixture.tick(6_000);
         }
-        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
-        assert_eq!(
-            fixture.runtime.state_db().failed_depth().expect("failed"),
-            0
-        );
+        let state_db = fixture.runtime.state_db();
+        let left = state_db.list_queue_intents(16).expect("queue");
+        let left: Vec<_> = left
+            .into_iter()
+            .map(|intent| (intent.kind, intent.path, intent.last_error))
+            .collect();
+        assert_eq!(left, Vec::new());
+        assert_eq!(state_db.failed_depth().expect("failed"), 0);
     }
 
     #[test]
@@ -27077,6 +27276,655 @@ mod tests {
             .expect("decisions");
         open.retain(|decision| decision.kind == crate::unsyncable::DECISION_KIND);
         open
+    }
+
+    /// The provider of a test whose cloud is away while `offline` is on.
+    fn cloud_behind(
+        provider: vapor_providers::FilesystemProvider,
+        offline: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Box<dyn Provider> {
+        Box::new(SwitchedProvider {
+            inner: provider,
+            signed_out: Arc::default(),
+            downloads_fail: Arc::default(),
+            device_full: Arc::default(),
+            cloud_full: Arc::default(),
+            offline: offline.clone(),
+            listings_held: Arc::default(),
+            root_calls: Arc::default(),
+            owed_copies: Arc::default(),
+            held_upload: Arc::default(),
+        })
+    }
+
+    /// A profile with `photos/a.txt`, `photos/renders/out.png`, and `more`
+    /// files next to `a.txt` in sync. Then the cloud goes away.
+    fn synced_renders_and_the_cloud_away(
+        mode: vapor_shared::SyncMode,
+        more: usize,
+    ) -> (BidirectionalFixture, Arc<std::sync::atomic::AtomicBool>) {
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut fixture = BidirectionalFixture::new_with_provider(mode, |provider| {
+            cloud_behind(provider, &offline)
+        });
+        if mode != vapor_shared::SyncMode::TwoWay {
+            fixture.runtime.acknowledge_one_way_mode(timestamp_ms(0));
+        }
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            std::fs::create_dir_all(root.join("photos/renders")).expect("folders");
+            for name in ["photos/a.txt", "photos/renders/out.png"] {
+                std::fs::write(root.join(name), b"synced").expect("file");
+            }
+            for number in 0..more {
+                std::fs::write(root.join(format!("photos/{number}.txt")), b"synced").expect("file");
+            }
+        }
+        scan_and_settle(&mut fixture);
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.tick(100);
+        (fixture, offline)
+    }
+
+    /// Puts `rules` in the ignore file of both sides, or takes the file away,
+    /// as the watcher reports it.
+    fn change_the_rules(fixture: &mut BidirectionalFixture, rules: Option<&str>) {
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            let file = root.join(".vaporignore");
+            match rules {
+                Some(rules) => std::fs::write(&file, rules).expect("rules"),
+                None => std::fs::remove_file(&file).expect("no rules"),
+            }
+        }
+        let file = fixture.watch_root.join(".vaporignore");
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        filter.request_reload();
+        fixture.record_local_event(&file, FsEventKind::Modified, fixture.now_ms);
+        for _ in 0..3 {
+            fixture.tick(100);
+        }
+    }
+
+    /// The user removes `name`, a folder or a file. The watcher reports each entry
+    /// that the rules of now do not hide, and the removals reach the queue.
+    fn remove_here(fixture: &mut BidirectionalFixture, name: &str) {
+        let folder = fixture.watch_root.join(name);
+        let mut gone: Vec<PathBuf> = local_tree_state(&folder).into_keys().collect();
+        gone.push(folder.clone());
+        if folder.is_dir() {
+            std::fs::remove_dir_all(&folder).expect("the user removes the folder");
+        } else {
+            std::fs::remove_file(&folder).expect("the user removes the file");
+        }
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        for path in gone.iter().filter(|path| !filter.should_ignore(path)) {
+            fixture.record_local_event(path, FsEventKind::Removed, fixture.now_ms);
+        }
+        for _ in 0..30 {
+            fixture.tick(1_000);
+        }
+    }
+
+    /// Which of the names are in the cloud, and which are here.
+    fn on_both_sides(fixture: &BidirectionalFixture, names: [&str; 2]) -> [(bool, bool); 2] {
+        names.map(|name| {
+            (
+                fixture.cloud_root.join(name).is_file(),
+                fixture.watch_root.join(name).is_file(),
+            )
+        })
+    }
+
+    const RENDER_AND_FILE: [&str; 2] = ["photos/renders/out.png", "photos/a.txt"];
+
+    /// The cloud is away. The user hides a folder that synced, and removes it
+    /// on this device, in one order or the other, alone or with the folder
+    /// above. For the sync, what a rule hides does not exist: its files stay
+    /// in the cloud, and come back when the rule goes. A `push-only` mirror
+    /// removes a whole folder with what is hidden in it, and what is extra
+    /// once no rule hides it.
+    #[test]
+    fn a_hidden_folder_that_leaves_this_device_stays_in_the_cloud() {
+        use vapor_shared::SyncMode::{PullOnly, PushOnly, TwoWay};
+        const BOTH: (bool, bool) = (true, true);
+        const CLOUD: (bool, bool) = (true, false);
+        const GONE: (bool, bool) = (false, false);
+        for (mode, removed, under_the_rule, after_it) in [
+            (TwoWay, "photos/renders", [CLOUD, BOTH], [BOTH, BOTH]),
+            (TwoWay, "photos", [CLOUD, GONE], [BOTH, GONE]),
+            (PushOnly, "photos/renders", [CLOUD, BOTH], [GONE, BOTH]),
+            (PushOnly, "photos", [GONE, GONE], [GONE, GONE]),
+            (PullOnly, "photos/renders", [CLOUD, BOTH], [BOTH, BOTH]),
+            (PullOnly, "photos", [CLOUD, BOTH], [BOTH, BOTH]),
+        ] {
+            for the_rule_is_first in [true, false] {
+                let case = format!("{mode:?}, {removed}, the rule first: {the_rule_is_first}");
+                let (mut fixture, offline) = synced_renders_and_the_cloud_away(mode, 0);
+                if the_rule_is_first {
+                    change_the_rules(&mut fixture, Some("renders/\n"));
+                    remove_here(&mut fixture, removed);
+                } else {
+                    remove_here(&mut fixture, removed);
+                    change_the_rules(&mut fixture, Some("renders/\n"));
+                }
+
+                offline.store(false, std::sync::atomic::Ordering::SeqCst);
+                settle(&mut fixture);
+                let found = on_both_sides(&fixture, RENDER_AND_FILE);
+                assert_eq!(found, under_the_rule, "{case}: under the rule");
+
+                change_the_rules(&mut fixture, None);
+                settle(&mut fixture);
+                let found = on_both_sides(&fixture, RENDER_AND_FILE);
+                assert_eq!(found, after_it, "{case}: after the rule");
+            }
+        }
+    }
+
+    /// The rule goes again before the cloud is back, and before any scan saw
+    /// it, with a stop of the daemon in between or not. The file was hidden
+    /// for a while, so what left this device is no removal, whatever form the
+    /// rule has, whether the watcher reports the removal or drops it, also
+    /// when Vapor takes a burst of removals as one walk, and also when the
+    /// ignore file is in the folder that goes.
+    #[test]
+    fn a_rule_that_went_before_a_scan_still_keeps_what_left_under_it() {
+        for (rules, removed, more) in [
+            ("renders/", "photos/renders", 0),
+            ("renders/", "photos/renders/out.png", 0),
+            ("renders", "photos/renders", 0),
+            ("*.png", "photos/renders", 0),
+            ("*.png", "photos/renders/out.png", 0),
+            ("renders/", "photos", 0),
+            ("*.png", "photos", 400),
+        ] {
+            for the_rule_is_first in [true, false] {
+                for stopped in [false, true] {
+                    let case = format!(
+                        "{rules}, {removed}, {more} more, the rule first: {the_rule_is_first}, \
+                         stopped: {stopped}"
+                    );
+                    let (mut fixture, offline) =
+                        synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, more);
+                    if the_rule_is_first {
+                        change_the_rules(&mut fixture, Some(rules));
+                        remove_here(&mut fixture, removed);
+                    } else {
+                        remove_here(&mut fixture, removed);
+                        change_the_rules(&mut fixture, Some(rules));
+                    }
+                    change_the_rules(&mut fixture, None);
+                    if stopped {
+                        fixture = fixture.restarted(|provider| cloud_behind(provider, &offline));
+                    }
+
+                    offline.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // How many removals one tick makes follows the processor
+                    // cores of the host, and the burst has some hundreds.
+                    fixture.converge(200);
+                    settle(&mut fixture);
+
+                    let [render, file] = on_both_sides(&fixture, RENDER_AND_FILE);
+                    assert_eq!(render, (true, true), "{case}");
+                    let file_stays = removed != "photos";
+                    assert_eq!(file, (file_stays, file_stays), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The same with the ignore file in the folder that goes: the removal
+    /// takes the rule along.
+    #[test]
+    fn a_rule_that_leaves_with_its_folder_still_keeps_what_it_hid() {
+        let (mut fixture, offline) =
+            synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 0);
+        let rules = fixture.watch_root.join("photos/.vaporignore");
+        std::fs::write(&rules, "renders/\n").expect("rules");
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        filter.request_reload();
+        fixture.record_local_event(&rules, FsEventKind::Created, fixture.now_ms);
+        fixture.tick(100);
+        std::fs::remove_dir_all(fixture.watch_root.join("photos")).expect("removal");
+        // The watcher reports the ignore file, which asks for a new read.
+        filter.request_reload();
+        for path in [rules, fixture.watch_root.join("photos")] {
+            fixture.record_local_event(&path, FsEventKind::Removed, fixture.now_ms);
+        }
+        for _ in 0..30 {
+            fixture.tick(1_000);
+        }
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        settle(&mut fixture);
+
+        let [render, file] = on_both_sides(&fixture, RENDER_AND_FILE);
+        assert_eq!((render, file), ((true, true), (false, false)));
+    }
+
+    /// Sync is paused while a burst of removals waits as one walk, and the
+    /// rule goes before the pause ends.
+    #[test]
+    fn a_burst_during_a_pause_takes_no_hidden_file_out_of_the_cloud() {
+        let (mut fixture, offline) =
+            synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 400);
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_pause();
+        fixture.tick(100);
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        change_the_rules(&mut fixture, Some("renders/\n"));
+        remove_here(&mut fixture, "photos");
+        change_the_rules(&mut fixture, None);
+        control.request_resume();
+        fixture.converge(200);
+        settle(&mut fixture);
+
+        let [render, file] = on_both_sides(&fixture, RENDER_AND_FILE);
+        assert_eq!((render, file), ((true, true), (false, false)));
+    }
+
+    /// The rule and the removal come while the daemon is stopped, and a removal
+    /// of the last run is still in the queue. The start marks the rows before
+    /// the queue goes on and before the first scan, so the files stay in the
+    /// cloud. A start under the same rules looks at no row.
+    #[test]
+    fn a_start_marks_the_rows_of_new_rules_before_the_queue_goes_on() {
+        for removed_before_the_stop in [true, false] {
+            let (mut fixture, offline) =
+                synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 0);
+            let photos = fixture.watch_root.join("photos");
+            if removed_before_the_stop {
+                remove_here(&mut fixture, "photos");
+                let queued = fixture.runtime.state_db().queued_kinds_at(&photos);
+                assert!(queued.expect("queue").contains(&PendingIntentKind::Delete));
+            }
+            let sides = [fixture.watch_root.clone(), fixture.cloud_root.clone()];
+            for side in &sides {
+                std::fs::write(side.join(".vaporignore"), "renders/\n").expect("rules");
+            }
+            if !removed_before_the_stop {
+                std::fs::remove_dir_all(&photos).expect("removal while stopped");
+            }
+            fixture = fixture.restarted(|provider| cloud_behind(provider, &offline));
+            offline.store(false, std::sync::atomic::Ordering::SeqCst);
+            settle(&mut fixture);
+            let case = format!("removed before the stop: {removed_before_the_stop}");
+            let [render, file] = on_both_sides(&fixture, RENDER_AND_FILE);
+            assert_eq!((render, file), ((true, false), (false, false)), "{case}");
+
+            // The row loses its mark, as a pass that ran would give it back.
+            let row = photos.join("renders/out.png");
+            fixture = fixture.restarted(|provider| cloud_behind(provider, &offline));
+            fixture
+                .runtime
+                .state_db
+                .clear_sync_index_hidden(&row)
+                .expect("row");
+            offline.store(true, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..5 {
+                fixture.tick(100);
+            }
+            let marked = fixture
+                .runtime
+                .state_db()
+                .sync_index_was_hidden_by_a_rule(&row);
+            assert!(
+                !marked.expect("row"),
+                "{case}: no pass under the same rules"
+            );
+        }
+    }
+
+    /// Somebody saves the ignore file many times while a pass runs. The next
+    /// pass asks all these rules together, and then none of them is kept. A
+    /// profile that is suspended keeps none either.
+    #[test]
+    fn many_saves_of_the_ignore_file_cost_one_pass_more() {
+        let (mut fixture, _offline) =
+            synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 0);
+        let photos = fixture.watch_root.join("photos");
+        for number in 0..5_000 {
+            let state_db = &mut fixture.runtime.state_db;
+            state_db
+                .set_sync_index(
+                    &photos.join(format!("{number}.txt")),
+                    "hash",
+                    1,
+                    None,
+                    None,
+                    "op",
+                    timestamp_ms(0),
+                )
+                .expect("row");
+        }
+        fixture.runtime.state_db.take_rows_written();
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        let save = |rules: String| {
+            std::fs::write(fixture.watch_root.join(".vaporignore"), rules).expect("rules");
+            filter.request_reload();
+            assert!(filter.rebuild_if_requested());
+        };
+        for number in 0..20 {
+            save(format!("{number}.txt\n"));
+        }
+        // The rules of the start again: their own pass was over long ago.
+        save(String::new());
+        assert_eq!(filter.replaced_rules_kept(), 20);
+        let mut ticks = 0;
+        loop {
+            fixture.tick(1);
+            ticks += 1;
+            if fixture.runtime.marks_under_way.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ticks, 3, "5 000 rows in parts of 2 000, one time");
+        assert_eq!(filter.replaced_rules_kept(), 0);
+        let state_db = fixture.runtime.state_db();
+        for (number, hidden) in [(0, true), (19, true), (20, false)] {
+            let row = photos.join(format!("{number}.txt"));
+            let marked = state_db.sync_index_was_hidden_by_a_rule(&row);
+            assert_eq!(marked.expect("row"), hidden, "{number}");
+        }
+
+        fixture.runtime.leave_the_shared_rules();
+        std::fs::write(fixture.watch_root.join(".vaporignore"), "a\n").expect("rules");
+        filter.request_reload();
+        assert!(filter.rebuild_if_requested());
+        assert_eq!(filter.replaced_rules_kept(), 0);
+    }
+
+    /// An upload was on its way when the rule came. It lands under the rule, or
+    /// after the rule went again. Its row says that a rule hid the file, so a
+    /// removal that nobody saw in that time is none.
+    #[test]
+    fn a_file_that_lands_after_a_new_rule_gets_the_mark_with_its_row() {
+        for the_rule_is_gone in [false, true] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.converge(20);
+            let movie = fixture.watch_root.join("cut.mov");
+            let other = fixture.watch_root.join("a.txt");
+            // The upload is in a worker: its intent is leased and it has no row.
+            fixture.runtime.staged_executor.hold_a_path_in_work(&movie);
+            change_the_rules(&mut fixture, Some("*.mov\n"));
+            assert!(fixture.runtime.hidden_in_work.contains(&movie));
+            if the_rule_is_gone {
+                change_the_rules(&mut fixture, None);
+            }
+            for path in [&movie, &other] {
+                let state_db = &mut fixture.runtime.state_db;
+                state_db
+                    .set_sync_index(path, "hash", 1, None, None, "op", timestamp_ms(0))
+                    .expect("the row that the upload writes");
+            }
+
+            let now = timestamp_ms(fixture.now_ms);
+            fixture
+                .runtime
+                .mark_rows_written_under_a_rule(now)
+                .expect("marks");
+
+            for (path, hidden) in [(&movie, true), (&other, false)] {
+                let marked = fixture
+                    .runtime
+                    .state_db()
+                    .sync_index_was_hidden_by_a_rule(path);
+                assert_eq!(
+                    marked.expect("row"),
+                    hidden,
+                    "rule gone: {the_rule_is_gone}"
+                );
+            }
+        }
+    }
+
+    /// The look before an upload found the same bytes in the cloud, or a
+    /// transfer ended: whatever writes the row of a hidden name in a tick, the
+    /// row has its mark when the tick ends.
+    #[test]
+    fn a_file_that_lands_under_a_name_that_a_rule_hides_gets_the_mark() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(20);
+        change_the_rules(&mut fixture, Some("*.mov\n"));
+        let movie = fixture.watch_root.join("cut.mov");
+        fixture
+            .runtime
+            .state_db
+            .set_sync_index(&movie, "hash", 1, None, None, "op", timestamp_ms(0))
+            .expect("the row that the work writes");
+        fixture.tick(1);
+        let marked = fixture
+            .runtime
+            .state_db()
+            .sync_index_was_hidden_by_a_rule(&movie);
+        assert!(marked.expect("row"));
+    }
+
+    /// Another device moves a folder into a place where a rule hides one of
+    /// its files. The device makes one rename, and the row of that file gets
+    /// the mark before any other work, so the file stays in the cloud when the
+    /// user removes the folder here.
+    #[test]
+    fn a_folder_that_moves_under_a_rule_marks_what_the_rule_hides_in_it() {
+        let mut fixture = BidirectionalFixture::new();
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            std::fs::create_dir_all(root.join("pics")).expect("folder");
+            std::fs::write(root.join("pics/.vaporignore"), "*.raw\n").expect("rules");
+            std::fs::create_dir_all(root.join("inbox")).expect("folder");
+            for name in ["inbox/x.raw", "inbox/a.txt"] {
+                std::fs::write(root.join(name), b"synced").expect("file");
+            }
+        }
+        scan_and_settle(&mut fixture);
+        let (from, to) = (
+            fixture.watch_root.join("inbox"),
+            fixture.watch_root.join("pics/inbox"),
+        );
+        std::fs::rename(&from, &to).expect("the rename that the device makes");
+        std::fs::rename(
+            fixture.cloud_root.join("inbox"),
+            fixture.cloud_root.join("pics/inbox"),
+        )
+        .expect("the move in the cloud");
+        fixture
+            .runtime
+            .state_db
+            .rekey_sync_index_under(&from, &to)
+            .expect("the rows follow the folder");
+        fixture.tick(100);
+        // The rows get their marks first, whatever comes after.
+        fixture.tick(100);
+        let marked = |fixture: &BidirectionalFixture, name: &str| {
+            let state_db = fixture.runtime.state_db();
+            state_db
+                .sync_index_was_hidden_by_a_rule(&to.join(name))
+                .expect("row")
+        };
+        assert!(marked(&fixture, "x.raw"));
+        assert!(!marked(&fixture, "a.txt"));
+
+        std::fs::remove_dir_all(&to).expect("the user removes the folder");
+        fixture.record_local_event(&to, FsEventKind::Removed, fixture.now_ms);
+        settle(&mut fixture);
+        let found = on_both_sides(&fixture, ["pics/inbox/x.raw", "pics/inbox/a.txt"]);
+        assert_eq!(found, [(true, false), (false, false)]);
+    }
+
+    /// The daemon stops in the middle of a pass, and the hidden folder and the
+    /// rule go before the next start. Nothing says any more which files the
+    /// rule hid, so the start removes nothing: both files come back.
+    #[test]
+    fn a_stop_in_the_middle_of_a_pass_removes_nothing_at_the_next_start() {
+        let (mut fixture, offline) =
+            synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 0);
+        let sides = [fixture.watch_root.clone(), fixture.cloud_root.clone()];
+        for side in &sides {
+            std::fs::write(side.join(".vaporignore"), "renders/\n").expect("rules");
+        }
+        fixture
+            .runtime
+            .path_filter
+            .clone()
+            .expect("filter")
+            .request_reload();
+        fixture.runtime.rows_in_one_part = 1;
+        fixture.tick(1);
+        assert!(fixture.runtime.marks_under_way.is_some(), "rows are left");
+        let out = fixture.watch_root.join("photos/renders/out.png");
+        let marked = fixture
+            .runtime
+            .state_db()
+            .sync_index_was_hidden_by_a_rule(&out);
+        assert!(!marked.expect("row"), "the stop comes before its part");
+
+        std::fs::remove_dir_all(fixture.watch_root.join("photos")).expect("removal");
+        for side in &sides {
+            std::fs::remove_file(side.join(".vaporignore")).expect("no rules");
+        }
+        fixture = fixture.restarted(|provider| cloud_behind(provider, &offline));
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        // A download into a folder that is gone here waits up to five minutes
+        // for the news that the folder has another name on this device.
+        for _ in 0..60 {
+            fixture.tick(6_000);
+        }
+        settle(&mut fixture);
+        assert_eq!(on_both_sides(&fixture, RENDER_AND_FILE), [(true, true); 2]);
+
+        // From here on a removal is one again, also over a start.
+        std::fs::remove_dir_all(fixture.watch_root.join("photos")).expect("removal");
+        fixture = fixture.restarted(|provider| cloud_behind(provider, &offline));
+        settle(&mut fixture);
+        assert_eq!(
+            on_both_sides(&fixture, RENDER_AND_FILE),
+            [(false, false); 2]
+        );
+    }
+
+    /// More rows than one tick looks at. The profile does no other work before
+    /// each row that the rules hide has its mark, and rules that come meanwhile
+    /// wait their turn: also those that another profile on the same folder
+    /// brings into force.
+    #[test]
+    fn the_rows_of_many_files_get_their_marks_before_any_other_work() {
+        let (mut fixture, _offline) =
+            synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 0);
+        let photos = fixture.watch_root.join("photos");
+        for number in 0..3_000 {
+            for name in [format!("renders/{number}.png"), format!("{number}.txt")] {
+                let state_db = &mut fixture.runtime.state_db;
+                state_db
+                    .set_sync_index(
+                        &photos.join(name),
+                        "hash",
+                        1,
+                        None,
+                        None,
+                        "op",
+                        timestamp_ms(0),
+                    )
+                    .expect("row");
+            }
+        }
+        fixture.runtime.state_db.take_rows_written();
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        let rules = fixture.watch_root.join(".vaporignore");
+        std::fs::write(&rules, "renders/\n").expect("rules");
+        filter.request_reload();
+        std::fs::remove_dir_all(&photos).expect("the user removes the folder");
+        fixture.record_local_event(&photos, FsEventKind::Removed, fixture.now_ms);
+        fixture.tick(10_000);
+        assert!(fixture.runtime.marks_under_way.is_some(), "rows are left");
+
+        // Another profile reads the ignore files again, with the rule gone.
+        std::fs::remove_file(&rules).expect("no rules");
+        filter.request_reload();
+        assert!(filter.rebuild_if_requested());
+        assert!(!filter.should_ignore(&photos.join("renders/2999.png")));
+        let mut ticks = 1;
+        while fixture.runtime.marks_under_way.is_some() {
+            let kinds = fixture.runtime.state_db().queued_kinds_at(&photos);
+            assert_eq!(kinds.expect("queue"), Vec::new(), "tick {ticks}");
+            fixture.tick(10_000);
+            ticks += 1;
+        }
+
+        assert!(ticks >= 4, "{ticks}");
+        let state_db = fixture.runtime.state_db();
+        for (name, hidden) in [
+            ("renders/0.png", true),
+            ("renders/2999.png", true),
+            ("0.txt", false),
+            ("2999.txt", false),
+        ] {
+            let marked = state_db.sync_index_was_hidden_by_a_rule(&photos.join(name));
+            assert_eq!(marked.expect("row"), hidden, "{name}");
+        }
+    }
+
+    /// The mark of a rule goes with the rule: the scan that follows the end of
+    /// the rule finds the file on both sides and takes the mark away, and a
+    /// removal after it is one for the cloud. Before that scan the row still
+    /// has its mark, so the file comes back.
+    #[test]
+    fn a_removal_after_the_end_of_a_rule_reaches_the_cloud() {
+        for scanned in [true, false] {
+            let (mut fixture, offline) =
+                synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 0);
+            let away = |on| offline.store(on, std::sync::atomic::Ordering::SeqCst);
+            away(false);
+            change_the_rules(&mut fixture, Some("renders/\n"));
+            settle(&mut fixture);
+            let row = fixture.watch_root.join("photos/renders/out.png");
+            let marked = |fixture: &BidirectionalFixture| {
+                let state_db = fixture.runtime.state_db();
+                state_db.sync_index_was_hidden_by_a_rule(&row).expect("row")
+            };
+            assert!(marked(&fixture));
+
+            away(!scanned);
+            change_the_rules(&mut fixture, None);
+            if scanned {
+                settle(&mut fixture);
+            }
+            assert_eq!(marked(&fixture), !scanned);
+            remove_here(&mut fixture, "photos/renders");
+            away(false);
+            settle(&mut fixture);
+
+            let [render, file] = on_both_sides(&fixture, RENDER_AND_FILE);
+            assert_eq!(render, (!scanned, !scanned), "scanned: {scanned}");
+            assert_eq!(file, (true, true), "scanned: {scanned}");
+        }
+    }
+
+    /// The user says that the file here wins over the cloud folder of its
+    /// name, and the question names the file in that folder that a rule hides.
+    /// The folder goes with it: else the answer would never come to an end.
+    #[test]
+    fn prefer_local_removes_the_hidden_file_that_its_question_names() {
+        let fixture = OfflineFixture::new();
+        mismatched_pair(&fixture, false);
+        let cloud = fixture.cloud_root.join("notes");
+        std::fs::write(cloud.join("today.log"), b"out of sync").expect("hidden file");
+        std::fs::write(fixture.watch_root.join(".vaporignore"), "*.log\n").expect("rule");
+        let mut runtime = fixture.run(&[]);
+        for _ in 0..2 {
+            let open = runtime.state_db().decisions(false).expect("decisions");
+            let Some(asked) = open.first() else {
+                break;
+            };
+            DurableStateDb::open(&fixture.database_path)
+                .expect("open")
+                .resolve_decision(asked.id, "prefer-local", timestamp_ms(1))
+                .expect("resolve");
+            runtime = fixture.run(&[]);
+        }
+
+        assert_eq!(
+            std::fs::read(&cloud).ok().as_deref(),
+            Some(&b"the local file"[..])
+        );
+        assert_eq!(runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
     /// A rule hides the cloud folder `build/`, and this device has a file of

@@ -9462,3 +9462,55 @@ fn a_hidden_folder_that_left_the_cloud_goes_up_with_no_wait_for_news() {
     device.scan();
     assert_eq!(id_of(&device, "music"), known, "the id is back");
 }
+
+/// A rule hides a folder with two files of one size and one time, as files from
+/// one archive have. The user removes one of them, and another device moves the
+/// folder in the cloud. When the rule goes, the other file is not the removed
+/// one under a new name: a move would send its content over the cloud file.
+#[test]
+fn a_file_that_left_under_a_rule_loses_its_cloud_object_to_no_other_file() {
+    let mut device = Device::new(SyncMode::TwoWay);
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+    let files = [
+        ("trip/one.raw", b"the first"),
+        ("trip/two.raw", b"the other"),
+        ("pics/cat.png", b"some  cat"),
+    ];
+    for (name, body) in files {
+        let path = device.local(name);
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        std::fs::write(&path, body).expect("file");
+        let file = std::fs::File::options().write(true).open(&path);
+        file.and_then(|file| file.set_modified(time)).expect("time");
+    }
+    device.start();
+    device.converge();
+    device.scan();
+    let filter = device.runtime().path_filter.clone().expect("a filter");
+    let rules = device.local(".vaporignore");
+    std::fs::write(&rules, "trip\n").expect("rules");
+    filter.request_reload();
+    device.converge();
+
+    std::fs::remove_file(device.local("trip/one.raw")).expect("the user removes it");
+    device.cloud.rename("trip", "pics/trip");
+    device.converge();
+    std::fs::remove_file(&rules).expect("rules");
+    filter.request_reload();
+    device.converge();
+    device.scan();
+    device.converge();
+
+    let cloud = &device.cloud.root;
+    let in_the_cloud: Vec<_> = files_under(cloud)
+        .iter()
+        .map(|name| std::fs::read(cloud.join(name)).expect("cloud file"))
+        .collect();
+    for (name, body) in files {
+        assert!(
+            in_the_cloud.iter().any(|there| there == body),
+            "the cloud lost {name}; it holds {:?}",
+            files_under(cloud)
+        );
+    }
+}

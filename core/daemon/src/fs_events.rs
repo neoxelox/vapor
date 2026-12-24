@@ -169,6 +169,13 @@ pub struct SharedEventPathFilter {
     /// a file the old rules hid is in scope now, and nothing else
     /// would notice it until it changes.
     rules_generation: std::sync::atomic::AtomicU64,
+    /// The rules that others replaced, each with its number, until every
+    /// profile on this folder marked the rows that they hide. A profile takes
+    /// in one pass all that came until then, and one that is suspended has
+    /// left, so they do not add up.
+    replaced_rules: std::sync::Mutex<Vec<(u64, EventPathFilter)>>,
+    /// The number of the last rules that each of these profiles marked for.
+    rules_marked: std::sync::Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicU64>>>,
     /// Whether the ignore files of the tree were read one time. Until
     /// then the rules in force are the ones `vapor.json` gives, and
     /// nothing is released on their word alone.
@@ -257,6 +264,8 @@ impl SharedEventPathFilter {
             rebuilds_landed: std::sync::atomic::AtomicU64::new(0),
             awaited_ignore_files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_generation: std::sync::atomic::AtomicU64::new(0),
+            replaced_rules: std::sync::Mutex::default(),
+            rules_marked: std::sync::Mutex::default(),
             first_rules_landed: AtomicBool::new(false),
             retry_at: std::sync::Mutex::new(None),
             last_failure: std::sync::Mutex::new(None),
@@ -289,6 +298,79 @@ impl SharedEventPathFilter {
     /// Whether the ignore files of the tree were read one time.
     pub fn rules_ready(&self) -> bool {
         self.first_rules_landed.load(Ordering::Acquire)
+    }
+
+    /// The number of the rules in force: 0 until the ignore files were read
+    /// one time, and one more with each change of what the rules decide.
+    pub(crate) fn rules_number(&self) -> u64 {
+        match self.rules_ready() {
+            true => 1 + self.rules_generation(),
+            false => 0,
+        }
+    }
+
+    /// Takes in a profile that marks the rows of its index for each set of
+    /// rules ([`crate::rule_marks`]), from the one in force on. The answer
+    /// holds the number of the last set that it marked for, and the profile
+    /// leaves when it drops the answer.
+    pub(crate) fn marks_rows(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        let last = std::sync::atomic::AtomicU64::new(self.rules_number().saturating_sub(1));
+        let last = Arc::new(last);
+        self.rules_marked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::downgrade(&last));
+        last
+    }
+
+    /// Asks the rules that came into force after the ones with the number
+    /// `last`, up to the number `upto`, the oldest first: the replaced ones,
+    /// and the ones in force when that is their number.
+    pub(crate) fn with_rules_between<T>(
+        &self,
+        last: u64,
+        upto: u64,
+        ask: impl FnOnce(&[&EventPathFilter]) -> T,
+    ) -> T {
+        let in_force = self.rules();
+        let replaced = self
+            .replaced_rules
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rules: Vec<&EventPathFilter> = replaced
+            .iter()
+            .filter(|(number, _)| (last + 1..=upto).contains(number))
+            .map(|(_, rules)| rules)
+            .collect();
+        if self.rules_number() == upto {
+            rules.push(&in_force);
+        }
+        ask(&rules)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replaced_rules_kept(&self) -> usize {
+        self.replaced_rules.lock().expect("rules").len()
+    }
+
+    /// Lets go of the replaced rules that every profile marked for.
+    pub(crate) fn forget_marked_rules(&self) {
+        let last = {
+            let mut marked = self
+                .rules_marked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            marked.retain(|last| last.strong_count() > 0);
+            marked
+                .iter()
+                .filter_map(|last| last.upgrade())
+                .map(|last| last.load(Ordering::Acquire))
+                .min()
+        };
+        self.replaced_rules
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(number, _)| last.is_some_and(|last| *number > last));
     }
 
     /// Whether a rebuild was asked for, runs, or failed and waits for
@@ -859,7 +941,13 @@ impl SharedEventPathFilter {
         // The first rules replace nothing that was acted on, so they
         // free nothing a reconcile would have to find.
         if changed && !first {
-            self.rules_generation.fetch_add(1, Ordering::AcqRel);
+            // A profile can still have to mark the rows that these hide.
+            let number = 1 + self.rules_generation.fetch_add(1, Ordering::AcqRel);
+            self.replaced_rules
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((number, unknown_before));
+            self.forget_marked_rules();
         }
         logging::info(
             "Reloaded the ignore rules",

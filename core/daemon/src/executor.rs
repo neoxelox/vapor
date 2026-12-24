@@ -479,6 +479,9 @@ pub struct StagedExecutor {
     active: BTreeMap<i64, ActiveExecution>,
     /// The paths in work, each by its [`path_in_work_key`].
     active_paths: BTreeSet<String>,
+    /// Paths that a test takes for work under way.
+    #[cfg(test)]
+    held_in_work: BTreeSet<PathBuf>,
     clock: Arc<dyn Clock>,
     /// Runs every blocking provider call (probes, begin/step/delete)
     /// off the tick thread. Inline (synchronous) by default for
@@ -1050,6 +1053,8 @@ impl StagedExecutor {
         Self {
             active: BTreeMap::new(),
             active_paths: BTreeSet::new(),
+            #[cfg(test)]
+            held_in_work: BTreeSet::new(),
             clock,
             jobs: crate::provider_jobs::ProviderJobPool::inline(),
             respells_running: BTreeMap::new(),
@@ -1216,6 +1221,20 @@ impl StagedExecutor {
     /// reclaimed out from under a live execution.
     pub fn active_intent_ids(&self) -> Vec<i64> {
         self.active.keys().copied().collect()
+    }
+
+    /// The paths of the work that is under way.
+    pub(crate) fn paths_in_work(&self) -> BTreeSet<PathBuf> {
+        let paths = self.active.values().map(|work| work.intent.path.clone());
+        #[cfg(test)]
+        let paths = paths.chain(self.held_in_work.iter().cloned());
+        paths.collect()
+    }
+
+    /// Takes `path` for one in work, as an upload in a worker is.
+    #[cfg(test)]
+    pub(crate) fn hold_a_path_in_work(&mut self, path: &Path) {
+        self.held_in_work.insert(path.to_path_buf());
     }
 
     /// Diagnostic view of every active execution: (intent id, path,
@@ -4512,6 +4531,23 @@ impl StagedExecutor {
                 report.retried += 1;
                 return Ok(None);
             }
+            // A rule can hide the entry since the plan. The planner keeps
+            // it then.
+            if is_a_hidden_entry_that_stays(
+                env,
+                state_db,
+                &plan.local_path,
+                plan.is_folder,
+                &mut std::collections::HashMap::new(),
+            )? {
+                state_db.requeue_leased(
+                    intent.id,
+                    now,
+                    Some("an ignore rule hides the path since the deletion was planned"),
+                )?;
+                report.retried += 1;
+                return Ok(None);
+            }
             // The last check before the request, in the same pass: only
             // a deletion whose request is out ends its file after the
             // question about its name opens again.
@@ -4558,7 +4594,7 @@ impl StagedExecutor {
                     &self.root_identity,
                     &intent,
                     &[],
-                    false,
+                    true,
                 ),
                 ProviderJobKind::RemoteDelete {
                     remote_path: plan.remote_path.clone(),
@@ -7163,8 +7199,8 @@ fn plan_intent(
     // can have been queued under other rules (a folder that moved in, a
     // rule added since, a queue that an earlier run left). A path that
     // they hide syncs in no direction, as the walk leaves a hidden name
-    // on both sides. A removal that this device made while the path
-    // synced still reaches the cloud.
+    // on both sides. A removal that this device made needs to know what the
+    // cloud has at the path: `continue_plan_delete` judges it.
     if intent.kind.ends_at_a_hidden_path()
         && env
             .path_filter
@@ -13248,9 +13284,10 @@ fn job_context(
 /// rules again, as the last step before the change: those of the path of
 /// the intent, and of the folder above each of `places`, the other paths
 /// of this device that the job takes something from or puts something at.
-/// With `moves_a_folder`, the path of the intent can be one in the folder,
-/// and a rule that hides it says nothing of the move. The planner asks the
-/// rules about both names, so with other rules since then it is asked again.
+/// With `other_rules_end_the_plan`, a rule that hides the path says too
+/// little: the path can be one in a folder that moves, and a deletion is
+/// judged with what the cloud has. The planner does that, so with other
+/// rules since then it is asked again.
 fn context_of_a_change(
     app: &DaemonApp,
     env: &ExecutionEnv<'_>,
@@ -13258,7 +13295,7 @@ fn context_of_a_change(
     root_identity: &Arc<crate::provider_jobs::RootIdentityReads>,
     intent: &DurableIntentRecord,
     places: &[Option<&Path>],
-    moves_a_folder: bool,
+    other_rules_end_the_plan: bool,
 ) -> JobContext {
     let filter = env.path_filter.cloned();
     let planned_under = filter.as_ref().map(|filter| filter.rules_generation());
@@ -13271,7 +13308,7 @@ fn context_of_a_change(
     JobContext {
         rules_are_unknown: Some(Box::new(move || {
             filter.as_ref().is_some_and(|filter| {
-                let its_own_path = match moves_a_folder {
+                let its_own_path = match other_rules_end_the_plan {
                     true => {
                         filter.may_touch(&path, kind)
                             && planned_under == Some(filter.rules_generation())
@@ -29244,8 +29281,8 @@ mod tests {
 
     /// The user hides the file with a new rule while its work waits, for a
     /// slot or for a worker. The rule is read, and the work was planned
-    /// before it. No transfer starts, and the work ends. A removal that
-    /// this device made while the file synced still reaches the cloud.
+    /// before it. No transfer starts, no removal is made in the cloud, and
+    /// the work ends.
     #[cfg(unix)]
     #[test]
     fn a_new_rule_ends_the_transfers_that_were_planned_before_it() {
@@ -29258,6 +29295,8 @@ mod tests {
                 std::fs::write(&rules, "*.env\n*.txt\n").expect("a new rule");
                 work.filter().request_reload();
                 assert!(work.filter().rebuild_if_requested());
+                let filter = work.filter();
+                crate::rule_marks::mark_all(&mut work.fixture.state_db, &filter, timestamp_ms(0));
                 let before = work.both_sides();
 
                 match gate {
@@ -29269,11 +29308,7 @@ mod tests {
                 }
                 changes_sent_in_ten_ticks_after(&mut work.fixture, Duration::from_secs(10));
                 assert!(!work.is_queued(), "{case}: the work is over");
-                if kind == PendingIntentKind::Delete {
-                    assert!(work.both_sides()[3].is_empty(), "{case}");
-                } else {
-                    assert_eq!(work.both_sides(), before, "{case}");
-                }
+                assert_eq!(work.both_sides(), before, "{case}");
             }
         }
     }

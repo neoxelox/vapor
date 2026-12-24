@@ -300,10 +300,21 @@ pub struct DurableStateDb {
     /// Opened by [`Self::open_read_only`]: the end of the connection
     /// follows the rule of its `Drop`.
     reads_only: bool,
+    /// What wrote or moved a row since [`Self::take_rows_written`].
+    rows_written: Vec<RowsWritten>,
     /// How often the rows of the look of an answer were looked for
     /// under a whole folder ([`Self::remove_rows_of_a_look`]).
     #[cfg(test)]
     pub searches_for_rows_of_a_look: usize,
+}
+
+/// Rows of the sync index that got their path, or their word on a sync, just
+/// now. No pass over the rows saw them under the ignore rules.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RowsWritten {
+    File(PathBuf),
+    /// All rows under a folder that moved here.
+    Under(PathBuf),
 }
 
 /// One write of several statements that lands whole or not at all: a
@@ -566,6 +577,7 @@ impl DurableStateDb {
             batch_guard,
             batch_poisoned: false,
             reads_only,
+            rows_written: Vec::new(),
             #[cfg(test)]
             searches_for_rows_of_a_look: 0,
         }
@@ -2490,8 +2502,39 @@ impl SyncIndexEntry {
 }
 
 impl DurableStateDb {
+    /// The rows that were written or moved since the last call. The row that
+    /// the look of an answer writes is none of them: it is no word on a sync.
+    pub fn take_rows_written(&mut self) -> Vec<RowsWritten> {
+        std::mem::take(&mut self.rows_written)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_sync_index(
+        &mut self,
+        path: &Path,
+        content_hash: &str,
+        size_bytes: u64,
+        local_modified_at: Option<SystemTime>,
+        remote_modified_at: Option<SystemTime>,
+        last_op_id: &str,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        self.write_sync_index(
+            path,
+            content_hash,
+            size_bytes,
+            local_modified_at,
+            remote_modified_at,
+            last_op_id,
+            now,
+        )?;
+        self.rows_written
+            .push(RowsWritten::File(path.to_path_buf()));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_sync_index(
         &mut self,
         path: &Path,
         content_hash: &str,
@@ -2591,7 +2634,7 @@ impl DurableStateDb {
         remote_id: Option<&str>,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
-        self.set_sync_index(
+        self.write_sync_index(
             path,
             content_hash.unwrap_or(""),
             size_bytes,
@@ -2795,6 +2838,7 @@ impl DurableStateDb {
         if from == to {
             return Ok(());
         }
+        self.rows_written.push(RowsWritten::File(to.to_path_buf()));
         let folder = to.parent().map(Path::to_path_buf);
         let (from, to) = (path_to_text(from)?, path_to_text(to)?);
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
@@ -2839,6 +2883,7 @@ impl DurableStateDb {
         if from == to {
             return Ok(());
         }
+        self.rows_written.push(RowsWritten::Under(to.to_path_buf()));
         let (lower, upper) = rows_under_bounds(from)?;
         let to_folder = to.to_path_buf();
         let to = format!("{}{}", path_to_text(to)?, std::path::MAIN_SEPARATOR);
@@ -3065,6 +3110,59 @@ impl DurableStateDb {
         delete_upload_records(&transaction, &records)?;
         transaction.commit()?;
         Ok(marked)
+    }
+
+    /// The files whose row is evidence of what this device did to them, which
+    /// a row with the mark of a rule is not: all of them, or those under
+    /// `folder`. In the order of their paths: the first `limit` ones behind
+    /// `after`. With each file, whether its row has no local time.
+    pub fn files_with_evidence(
+        &self,
+        folder: Option<&Path>,
+        after: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<(PathBuf, bool)>, StateDbError> {
+        // No row is at the lower bound: it ends in a separator.
+        let bounds = folder.map(rows_under_bounds).transpose()?;
+        let (lower, upper) = match bounds {
+            Some((lower, upper)) => (lower, Some(upper)),
+            None => (String::new(), None),
+        };
+        let after = after.map(path_to_text).transpose()?.unwrap_or(lower);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text, local_modified_at_ms IS NULL FROM sync_index
+             WHERE NOT hidden_by_rule AND path_text > ?1 AND (?2 IS NULL OR path_text < ?2)
+             ORDER BY path_text LIMIT ?3",
+        )?;
+        let files = statement
+            .query_map(
+                params![after, upper, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| Ok((path_from_text(row.get(0)?), row.get(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(files)
+    }
+
+    /// Gives each row from `first` to `last`, in the order of their paths, the
+    /// mark of an ignore rule ([`Self::mark_hidden_rows`]).
+    pub fn mark_files_hidden_by_a_rule(
+        &mut self,
+        first: &Path,
+        last: &Path,
+        at: SystemTime,
+    ) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index
+                 SET hidden_since_ms = coalesce(hidden_since_ms, ?1), hidden_by_rule = 1
+                 WHERE NOT hidden_by_rule AND path_text >= ?2 AND path_text <= ?3",
+            )?
+            .execute(params![
+                system_time_to_millis(at)?,
+                path_to_text(first)?,
+                path_to_text(last)?
+            ])?;
+        Ok(())
     }
 
     /// [`Self::synced_row`] for a removal in the cloud that would remove
