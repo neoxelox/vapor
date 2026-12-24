@@ -46,6 +46,7 @@ use crate::provider_jobs::{
     FileMark, HiddenObject, JobContext, LocalWorkError, MoveSource, ProbeHash, ProbeRequest,
     ProbeResult, ProviderJobKind, ProviderJobOutcome, TransferDirection, TransferPhase,
 };
+use crate::remote_move::RowOfARemovedFile;
 use crate::retry::RetryFailureKind;
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableIntentRecord, DurableStateDb, StateDbError};
@@ -365,6 +366,27 @@ impl MoveHints {
     }
 }
 
+/// The changes that the watcher reported and that are in their quiet window,
+/// or on the way from there to the queue. Empty in a fixture with no runtime
+/// around it.
+#[derive(Clone, Copy, Default)]
+pub struct ChangesNotQueued<'a> {
+    pub(crate) recorder: Option<&'a crate::event_intents::BoundedFsEventRecorder>,
+    pub(crate) scheduler: Option<&'a crate::scheduler::KeyedSupersedingScheduler>,
+}
+
+impl ChangesNotQueued<'_> {
+    /// Whether one of them is at `path` or at a folder above it.
+    fn at_or_above(&self, path: &Path) -> bool {
+        self.recorder.is_some_and(|recorder| {
+            recorder.with_state(|changes| changes.has_a_change_at_or_above(path))
+        }) || self.scheduler.is_some_and(|scheduler| {
+            path.ancestors()
+                .any(|path| scheduler.scheduled_intent(path).is_some())
+        })
+    }
+}
+
 /// Everything stage work needs beyond the app + durable queue. The
 /// runtime assembles one per tick; tests assemble their own.
 pub struct ExecutionEnv<'a> {
@@ -422,6 +444,8 @@ pub struct ExecutionEnv<'a> {
     /// (events inside their quiet window). The create half of a rename
     /// may be among them, so a deletion waits for it.
     pub local_changes_pending: bool,
+    /// The same changes, by their path.
+    pub changes_not_queued: ChangesNotQueued<'a>,
     /// A reconcile walk of this profile runs. It has not queued every
     /// change yet, so the other half of a rename that it found gone
     /// may still come.
@@ -2668,7 +2692,7 @@ impl StagedExecutor {
                         continue_plan_delete(state_db, env, &intent, plan, index, &probe, now)
                     }
                     PendingPlan::Download { plan } => {
-                        continue_plan_download(env, state_db, plan, &probe, intent.approved, now)
+                        continue_plan_download(env, state_db, &intent, plan, &probe, now)
                     }
                     PendingPlan::DownloadMoveCheck { plan, candidate } => {
                         continue_download_move_check(env, state_db, plan, candidate, &probe, now)
@@ -8467,6 +8491,52 @@ fn continue_plan_delete(
             return outcome;
         }
     }
+    if let Ok(Some(remote_entry)) = stat
+        && sync_mode == vapor_shared::SyncMode::TwoWay
+        && !intent.approved
+        && index.is_none()
+        && upload_record(state_db, &plan.local_path).is_none()
+        && let (Some(id), Some(root)) = (remote_entry.id.as_deref(), local_root)
+        && !local_root_is_in_doubt(env, state_db)
+    {
+        let taken = crate::remote_move::DeviceRenames {
+            state_db: &mut *state_db,
+            renamed: &mut Vec::new(),
+            tags: Some(env.tags),
+            local_root: root,
+            sync_mode,
+            now,
+            volumes: env.volumes,
+            path_filter: env.path_filter.map(AsRef::as_ref),
+        }
+        .take_the_row_of_a_removed_file(&plan.local_path, id);
+        let delay = Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+        match taken {
+            // With its row, the deletion is planned as any other, from its
+            // first look on: it waits for the other half of a rename, also
+            // for a change that the user made a moment ago, and compares the
+            // object.
+            Ok(RowOfARemovedFile::Taken) => {
+                return PlanOutcome::Hold {
+                    delay,
+                    reason: "waiting in case a queued upload is this file renamed",
+                };
+            }
+            Ok(RowOfARemovedFile::WorkRuns) => {
+                return PlanOutcome::Hold {
+                    delay,
+                    reason: "waiting for the work at the path that this file had before",
+                };
+            }
+            Ok(RowOfARemovedFile::None) => {}
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the index before a delete: {error}"),
+                };
+            }
+        }
+    }
     match stat {
         // Remote already gone: the deletion converged.
         Ok(None) => PlanOutcome::LeftBothSides(plan),
@@ -8555,7 +8625,8 @@ fn continue_plan_delete(
                             compared
                         }
                 }
-                // No row: this device never compared the cloud object
+                // No row, also not under the id of the object at another
+                // path: this device never compared the cloud object
                 // with anything, so it cannot know that the deletion
                 // was of this content. The object stays.
                 None => false,
@@ -8865,6 +8936,15 @@ fn continue_plan_directory_delete(
     let mut holds_one_that_stays = std::collections::HashSet::new();
     let mut folders_here = std::collections::HashMap::new();
     let mut held_a_synced_file = std::collections::HashSet::new();
+    let folder_was_at = match where_the_folder_was(state_db, probe) {
+        Ok(place) => place,
+        Err(error) => {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot read the index of a deleted folder: {error}"),
+            };
+        }
+    };
     for entry in entries {
         let Some(local) = path_here_under(&plan.local_path, &plan.remote_path, &entry.path) else {
             continue;
@@ -8946,6 +9026,36 @@ fn continue_plan_directory_delete(
         {
             kept += 1;
             continue;
+        }
+        // The user removed a folder that never held this one here. It comes
+        // down, as after each deletion that the index does not back.
+        match is_a_file_of_another_folder(
+            state_db,
+            env,
+            intent,
+            folder_was_at.as_deref(),
+            entry,
+            &local,
+        ) {
+            Ok(false) => {}
+            Ok(true) => {
+                holds_one_that_stays.extend(
+                    local
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|folder| *folder != plan.local_path)
+                        .map(Path::to_path_buf),
+                );
+                kept += 1;
+                batch.push((local, PendingIntentKind::Download, now));
+                continue;
+            }
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the index of a cloud file: {error}"),
+                };
+            }
         }
         if let Some(again) = &again {
             if is_folder {
@@ -9046,6 +9156,53 @@ fn continue_plan_directory_delete(
         ],
     );
     PlanOutcome::Noop("directory delete expanded into per-entry deletes")
+}
+
+/// Where the index has the cloud folder that the probe of a deletion found, by
+/// its id. `None` when the index does not know the id.
+fn where_the_folder_was(
+    state_db: &DurableStateDb,
+    probe: &ProbeResult,
+) -> Result<Option<PathBuf>, StateDbError> {
+    let Some(Ok(Some(folder))) = probe.stat.as_ref() else {
+        return Ok(None);
+    };
+    let Some(id) = folder.id.as_deref() else {
+        return Ok(None);
+    };
+    let place = state_db.path_of_remote_id(id)?;
+    Ok(place.and_then(|(place, is_folder)| is_folder.then_some(place)))
+}
+
+/// Whether this device had the cloud file `entry` at another place, and not in
+/// the folder that the user removed. The index has the row of the file under
+/// another folder than `folder_was_at`, where it has the removed one: another
+/// device moved the file into the folder, and this device never followed. The
+/// removal of the folder says nothing about such a file. With no
+/// `folder_was_at` nobody can say that the file was in the folder.
+fn is_a_file_of_another_folder(
+    state_db: &DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    folder_was_at: Option<&Path>,
+    entry: &vapor_providers::RemoteEntry,
+    local: &Path,
+) -> Result<bool, StateDbError> {
+    let Some(id) = entry.id.as_deref() else {
+        return Ok(false);
+    };
+    if entry.kind != vapor_providers::RemoteEntryKind::File
+        || env.sync_mode != vapor_shared::SyncMode::TwoWay
+        || intent.approved
+        || state_db.sync_index(local)?.is_some()
+        || upload_record(state_db, local).is_some()
+    {
+        return Ok(false);
+    }
+    let Some((row_at, false)) = state_db.path_of_remote_id(id)? else {
+        return Ok(false);
+    };
+    Ok(!folder_was_at.is_some_and(|folder| row_at.starts_with(folder)))
 }
 
 /// A deletion left the queue: the rows that the look of an answer
@@ -10195,11 +10352,12 @@ fn hash_of_any_object() -> ProbeHash {
 fn continue_plan_download(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
     mut plan: TransferPlan,
     probe: &ProbeResult,
-    approved: bool,
     now: SystemTime,
 ) -> PlanOutcome {
+    let approved = intent.approved;
     if probe.found_hidden {
         // No one removed the object, and the mirror does not write the
         // cloud to bring it back. The file here stays as it is.
@@ -10272,7 +10430,7 @@ fn continue_plan_download(
         // The files of another folder stay, also of one below: only the walk
         // can ask the user.
         if state_db
-            .sync_index_has_rows_under(&plan.local_path)
+            .sync_index_has_unhidden_rows_under(&plan.local_path)
             .unwrap_or(false)
             && !state_db
                 .has_rows_of_an_entry_elsewhere_under(&plan.local_path)
@@ -10294,6 +10452,27 @@ fn continue_plan_download(
     plan.remote_op_id = remote_entry.and_then(|entry| entry.op_id.clone());
     plan.remote_size = remote_entry.map(|entry| entry.size_bytes);
     plan.nothing_to_fetch = matches!(probe.stat, Some(Ok(None)));
+    // The index has the file of this object at another path, and this device
+    // has it at neither of the two. The user may have moved it here too, and
+    // removed it a moment ago. That removal is in its quiet window or in the
+    // queue, and it decides: a file that came down before it would undo it.
+    if let Some(id) = remote_entry.and_then(|entry| entry.id.as_deref())
+        && env.sync_mode == vapor_shared::SyncMode::TwoWay
+        && !approved
+        && let Some(root) = env.local_root
+        && crate::remote_move::row_of_a_file_that_left(state_db, root, &plan.local_path, id)
+            .is_ok_and(|row_at| row_at.is_some())
+        && (state_db
+            .deletion_is_queued(&plan.local_path)
+            .unwrap_or(false)
+            || env.changes_not_queued.at_or_above(&plan.local_path)
+                && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS)
+    {
+        return PlanOutcome::Defer {
+            delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
+            reason: "waiting in case the file was removed on this device a moment ago",
+        };
+    }
     // An object that an upload of this install wrote, with no record of
     // the outcome: a local file at the path was saved after that upload
     // read it, or was removed since, so nothing comes down. Its hash
@@ -12975,6 +13154,7 @@ pub(crate) fn rows_may_have_moved(
     hints.upload_could_be_one_of(state_db, || {
         let mut rows = state_db.sync_index_rows_under(path)?;
         rows.extend(state_db.sync_index(path)?);
+        rows.extend(state_db.row_that_left_both_sides(path)?);
         Ok(rows)
     })
 }
@@ -15322,6 +15502,7 @@ mod tests {
                 files_aside: self.files_aside.files(),
                 device_room: None,
                 local_changes_pending: self.local_changes_pending,
+                changes_not_queued: Default::default(),
                 walk_running: self.walk_running,
                 spelling_waits: &self.spelling_waits,
                 folder_waits: &mut self.folder_waits,
@@ -15451,6 +15632,7 @@ mod tests {
                     files_aside: self.files_aside.files(),
                     device_room: None,
                     local_changes_pending: false,
+                    changes_not_queued: Default::default(),
                     walk_running: false,
                     spelling_waits: &self.spelling_waits,
                     folder_waits: &mut self.folder_waits,
@@ -26061,6 +26243,7 @@ mod tests {
             files_aside: fixture.files_aside.files(),
             device_room: None,
             local_changes_pending: false,
+            changes_not_queued: Default::default(),
             walk_running: false,
             spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
             folder_waits: &mut crate::folder_waits::FolderWaits::default(),
@@ -31512,8 +31695,21 @@ mod tests {
     fn two_new_files_with_the_content_of_one_that_left_do_not_move_one_object_twice() {
         let mut fixture = Fixture::new();
         let left = fixture.local_root.join("left.txt");
-        seed_synced_index(&mut fixture, &left, b"synced");
-        std::fs::write(fixture.cloud_root.join("left.txt"), b"synced").expect("object");
+        let object = fixture.cloud_root.join("left.txt");
+        std::fs::write(&object, b"synced").expect("object");
+        let cloud_time = std::fs::metadata(&object).and_then(|object| object.modified());
+        fixture
+            .state_db
+            .set_sync_index(
+                &left,
+                &hash_hex_of_bytes(b"synced"),
+                6,
+                None,
+                cloud_time.ok(),
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("the row of a synced file");
         let mut slots = Vec::new();
         for class in [WorkClass::SmallUpload, WorkClass::Upload] {
             while let Ok(permit) = fixture.app.try_acquire_work(class) {
@@ -31780,6 +31976,7 @@ mod tests {
                 files_aside: fixture.files_aside.files(),
                 device_room: None,
                 local_changes_pending: false,
+                changes_not_queued: Default::default(),
                 walk_running: false,
                 spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
                 folder_waits: &mut crate::folder_waits::FolderWaits::default(),

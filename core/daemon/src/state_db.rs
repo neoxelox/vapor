@@ -2691,6 +2691,7 @@ impl DurableStateDb {
                      remote_modified_at_ms = excluded.remote_modified_at_ms,
                      last_op_id = excluded.last_op_id,
                      updated_at_ms = excluded.updated_at_ms,
+                     remote_id = CASE WHEN hidden_by_rule = 2 THEN NULL ELSE remote_id END,
                      hidden_since_ms = NULL,
                      hidden_by_rule = 0",
             )?
@@ -2782,16 +2783,32 @@ impl DurableStateDb {
         }
     }
 
+    /// The row of `path`. A row that a scan marked, because it found the name
+    /// on neither side, is no row of the path any more
+    /// ([`Self::row_that_left_both_sides`]).
     pub fn sync_index(&self, path: &Path) -> Result<Option<SyncIndexEntry>, StateDbError> {
+        self.row_at(path, false)
+    }
+
+    /// The row of `path` with that mark. Only a search by the id of a cloud
+    /// file asks for it.
+    pub(crate) fn row_that_left_both_sides(
+        &self,
+        path: &Path,
+    ) -> Result<Option<SyncIndexEntry>, StateDbError> {
+        self.row_at(path, true)
+    }
+
+    fn row_at(&self, path: &Path, left: bool) -> Result<Option<SyncIndexEntry>, StateDbError> {
         let path_text = path_to_text(path)?;
         let row = self
             .connection
             .prepare_cached(
                 "SELECT content_hash, size_bytes, local_modified_at_ms, remote_modified_at_ms,
                         last_op_id, updated_at_ms, remote_id
-                 FROM sync_index WHERE path_text = ?",
+                 FROM sync_index WHERE path_text = ?1 AND (hidden_by_rule = 2) = ?2",
             )?
-            .query_row(params![path_text], |row| {
+            .query_row(params![path_text, left], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -3195,6 +3212,10 @@ impl DurableStateDb {
     /// what became of such a folder while nobody listens, and work under a
     /// known folder that left the cloud waits for that word. A walk writes
     /// the id again when the folder is on both sides with no rule on it.
+    ///
+    /// The row of a name that left both sides goes when a rule hides the name.
+    /// The mark of the rule ends with the rule, and the row would be evidence
+    /// again for a file that never synced.
     pub fn mark_hidden_rows(
         &mut self,
         path: &Path,
@@ -3206,6 +3227,14 @@ impl DurableStateDb {
         let (lower, upper) = rows_under_bounds(path)?;
         let path_text = path_to_text(path)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        if by == HiddenBy::IgnoreRule {
+            transaction.execute(
+                "DELETE FROM sync_index
+                 WHERE hidden_by_rule = 2
+                   AND ((?4 AND path_text = ?1) OR (?5 AND path_text >= ?2 AND path_text < ?3))",
+                params![path_text, lower, upper, its_own, under],
+            )?;
+        }
         let marked = transaction.execute(
             "UPDATE sync_index SET hidden_since_ms = coalesce(hidden_since_ms, ?1),
                                    hidden_by_rule = ?7
@@ -3260,7 +3289,7 @@ impl DurableStateDb {
         let after = after.map(path_to_text).transpose()?.unwrap_or(lower);
         let mut statement = self.connection.prepare_cached(
             "SELECT path_text, size_bytes, local_modified_at_ms FROM sync_index
-             WHERE NOT hidden_by_rule AND path_text > ?1 AND (?2 IS NULL OR path_text < ?2)
+             WHERE hidden_by_rule <> 1 AND path_text > ?1 AND (?2 IS NULL OR path_text < ?2)
              ORDER BY path_text LIMIT ?3",
         )?;
         let files = statement
@@ -3277,13 +3306,20 @@ impl DurableStateDb {
     }
 
     /// Gives each row from `first` to `last`, in the order of their paths, the
-    /// mark of an ignore rule ([`Self::mark_hidden_rows`]).
+    /// mark of an ignore rule ([`Self::mark_hidden_rows`]). The row of a name
+    /// that left both sides goes, as there.
     pub fn mark_files_hidden_by_a_rule(
         &mut self,
         first: &Path,
         last: &Path,
         at: SystemTime,
     ) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "DELETE FROM sync_index
+                 WHERE hidden_by_rule = 2 AND path_text >= ?1 AND path_text <= ?2",
+            )?
+            .execute(params![path_to_text(first)?, path_to_text(last)?])?;
         self.connection
             .prepare_cached(
                 "UPDATE sync_index
@@ -3563,6 +3599,91 @@ impl DurableStateDb {
             .query_row(params![path_to_text(path)?], |row| row.get(0))
             .optional()?;
         Ok(known.flatten())
+    }
+
+    /// Marks the row of `path`, and every row under it, that was last written
+    /// before `before`: a scan found the name on neither side. For its own
+    /// path such a row is no row any more ([`Self::sync_index`]): a file that
+    /// comes back there on one side was not removed on the other one. It still
+    /// says which file the cloud object of its id is, wherever the cloud has
+    /// that object now. A row with another mark keeps it. The records of
+    /// uploads written before `before` go.
+    ///
+    /// `a_file_has_the_name` leaves out the row of the file at `path`.
+    pub(crate) fn mark_rows_that_left_both_sides(
+        &mut self,
+        path: &Path,
+        before: SystemTime,
+        a_file_has_the_name: bool,
+    ) -> Result<(), StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        let path_text = path_to_text(path)?;
+        // A comparison with no value matches no row.
+        let file_text = (!a_file_has_the_name).then_some(path_text.as_str());
+        let before_ms = system_time_to_millis(before)?;
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        transaction.execute(
+            "UPDATE sync_index SET hidden_since_ms = ?4, hidden_by_rule = 2
+             WHERE (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
+               AND updated_at_ms < ?4 AND hidden_since_ms IS NULL",
+            params![file_text, lower, upper, before_ms],
+        )?;
+        let old =
+            upload_records_written_before(&transaction, file_text, &lower, &upper, before_ms)?;
+        delete_upload_records(&transaction, &old)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Whether a row under `folder` carries the mark of
+    /// [`Self::mark_rows_that_left_both_sides`].
+    pub(crate) fn rows_under_left_both_sides(&self, folder: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM sync_index
+                 WHERE hidden_since_ms IS NOT NULL AND hidden_by_rule = 2
+                   AND path_text >= ? AND path_text < ? LIMIT 1",
+            )?
+            .exists(params![lower, upper])?)
+    }
+
+    /// Takes that mark off the row of the file at `path`, or off the rows under
+    /// the folder at it: the rows say where the cloud object was. A row of the
+    /// other kind is one of another entry that had the name.
+    pub(crate) fn no_longer_left_both_sides(
+        &mut self,
+        path: &Path,
+        is_folder: bool,
+    ) -> Result<(), StateDbError> {
+        let (file, lower, upper) = rows_of_the_entry(path, is_folder)?;
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET hidden_since_ms = NULL, hidden_by_rule = 0
+                 WHERE hidden_since_ms IS NOT NULL AND hidden_by_rule = 2
+                   AND (path_text = ? OR (path_text >= ? AND path_text < ?))",
+            )?
+            .execute(params![file, lower, upper])?;
+        Ok(())
+    }
+
+    /// Undoes [`Self::no_longer_left_both_sides`]: nothing took the rows along.
+    pub(crate) fn left_both_sides_all_the_same(
+        &mut self,
+        path: &Path,
+        is_folder: bool,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let (file, lower, upper) = rows_of_the_entry(path, is_folder)?;
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET hidden_since_ms = ?4, hidden_by_rule = 2
+                 WHERE hidden_since_ms IS NULL
+                   AND (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))",
+            )?
+            .execute(params![file, lower, upper, system_time_to_millis(now)?])?;
+        Ok(())
     }
 
     /// Whether the row of `path` carries the mark of a rule.
@@ -4173,17 +4294,9 @@ impl DurableStateDb {
                AND updated_at_ms < ?4",
             params![file_text, lower, upper, before_ms],
         )?;
-        let mut records = upload_records_under(&transaction, &lower, &upper)?;
-        if let Some(file) = file_text {
-            records.extend(upload_record_of(&transaction, file)?);
-        }
-        let mut gone = Vec::with_capacity(records.len());
-        for record in records {
-            if record.updated_at_ms < before_ms && !has_queued_intent(&transaction, &record.path)? {
-                gone.push(record);
-            }
-        }
-        delete_upload_records(&transaction, &gone)?;
+        let old =
+            upload_records_written_before(&transaction, file_text, &lower, &upper, before_ms)?;
+        delete_upload_records(&transaction, &old)?;
         transaction.commit()?;
         Ok(removed)
     }
@@ -4895,6 +5008,25 @@ impl DurableStateDb {
                 STATE_PENDING
             ],
         )?)
+    }
+
+    /// Whether an intent for `path` is in work, of another kind than `but`.
+    pub(crate) fn work_runs_at(
+        &self,
+        path: &Path,
+        but: PendingIntentKind,
+    ) -> Result<bool, StateDbError> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM queue_intents
+                 WHERE path_text = ? AND state = ? AND kind <> ? LIMIT 1",
+            )?
+            .exists(params![
+                path_to_text(path)?,
+                STATE_LEASED,
+                intent_kind_label(but)
+            ])?)
     }
 
     /// How many intents at `path` and under it stand in the way of a
@@ -6891,8 +7023,9 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              -- disk covers it: what happened to the file in that time
              -- was not watched.
              hidden_since_ms INTEGER,
-             -- A rule did it. The row is no evidence for a removal in
-             -- the cloud then.
+             -- 1: a rule did it. The row is no evidence for a removal in
+             -- the cloud then. 2: the same, because a scan found the name on
+             -- neither side.
              hidden_by_rule INTEGER NOT NULL DEFAULT 0,
              -- The id that the provider has for the cloud object, when
              -- it has ids. It stays with the object under a new name.
@@ -7251,6 +7384,19 @@ fn path_to_text(path: &Path) -> Result<String, StateDbError> {
         .ok_or_else(|| StateDbError::NonUtf8Path(path.display().to_string()))
 }
 
+/// The row of the file at `path`, or the bounds of the rows under the folder at
+/// it. The part of the other kind matches no row.
+fn rows_of_the_entry(
+    path: &Path,
+    is_folder: bool,
+) -> Result<(Option<String>, String, String), StateDbError> {
+    if !is_folder {
+        return Ok((Some(path_to_text(path)?), String::new(), String::new()));
+    }
+    let (lower, upper) = rows_under_bounds(path)?;
+    Ok((None, lower, upper))
+}
+
 /// The key range that holds every path under `directory`: from the
 /// folder's path plus a separator, up to the same text with the
 /// separator's successor. A range on the primary key, so no scan.
@@ -7424,6 +7570,29 @@ fn has_queued_intent(connection: &Connection, path_text: &str) -> Result<bool, S
             "SELECT 1 FROM queue_intents WHERE path_text = ? AND state IN (?, ?) LIMIT 1",
         )?
         .exists(params![path_text, STATE_PENDING, STATE_LEASED])?)
+}
+
+/// The records at `file` and between the bounds that were written before
+/// `before_ms`. The record of a path with queued work is left out: an upload
+/// that is out can land after that time.
+fn upload_records_written_before(
+    connection: &Connection,
+    file: Option<&str>,
+    lower: &str,
+    upper: &str,
+    before_ms: i64,
+) -> Result<Vec<StoredUploadRecord>, StateDbError> {
+    let mut records = upload_records_under(connection, lower, upper)?;
+    if let Some(file) = file {
+        records.extend(upload_record_of(connection, file)?);
+    }
+    let mut old = Vec::with_capacity(records.len());
+    for record in records {
+        if record.updated_at_ms < before_ms && !has_queued_intent(connection, &record.path)? {
+            old.push(record);
+        }
+    }
+    Ok(old)
 }
 
 fn delete_upload_records(
@@ -12758,6 +12927,86 @@ mod tests {
         assert_eq!(read.len(), kept);
         assert_eq!(read[0], root.join(format!("Folder{}", kept + 9)));
         assert_eq!(read[kept - 1], root.join("Folder10"));
+    }
+
+    /// A database with the row of a file at `in`, one under a folder `in`, and
+    /// the mark of a name that a scan found on neither side on both.
+    fn a_file_and_a_folder_of_one_name_that_left() -> (DurableStateDb, [PathBuf; 2]) {
+        let mut db = DurableStateDb::open_in_memory().expect("open");
+        let file = PathBuf::from("/tmp/vapor-root").join("in");
+        let under = file.join("a.txt");
+        for (path, id) in [(&file, "id-file"), (&under, "id-under")] {
+            db.write_sync_index(path, "hash", 1, None, None, "op", timestamp_ms(1))
+                .expect("row");
+            db.set_sync_index_remote_id(path, id).expect("id");
+        }
+        db.mark_rows_that_left_both_sides(&file, timestamp_ms(2), false)
+            .expect("mark");
+        (db, [file, under])
+    }
+
+    #[test]
+    fn the_mark_of_a_name_that_left_goes_off_and_on_for_one_kind_of_entry() {
+        for is_folder in [false, true] {
+            let (mut db, rows) = a_file_and_a_folder_of_one_name_that_left();
+            let marked = |db: &DurableStateDb| {
+                rows.each_ref()
+                    .map(|path| db.row_that_left_both_sides(path).expect("read").is_some())
+            };
+            assert_eq!(marked(&db), [true, true]);
+            db.no_longer_left_both_sides(&rows[0], is_folder)
+                .expect("off");
+            assert_eq!(marked(&db), [is_folder, !is_folder]);
+
+            // The row of the other kind syncs again in the meantime.
+            let other = usize::from(!is_folder);
+            db.write_sync_index(&rows[other], "new", 1, None, None, "op", timestamp_ms(3))
+                .expect("row");
+            db.left_both_sides_all_the_same(&rows[0], is_folder, timestamp_ms(4))
+                .expect("on");
+            assert_eq!(marked(&db), [!is_folder, is_folder]);
+        }
+    }
+
+    /// A rule that comes later hides such a name. Its row goes: the mark of the
+    /// rule ends with the rule, and the row would be evidence again.
+    #[test]
+    fn a_rule_ends_the_row_of_a_name_that_left() {
+        for by_the_scan in [true, false] {
+            let (mut db, [file, under]) = a_file_and_a_folder_of_one_name_that_left();
+            let seen = db.files_with_evidence(None, None, 8).expect("read");
+            let seen: Vec<PathBuf> = seen.into_iter().map(|(path, _)| path).collect();
+            assert_eq!(seen, [file.clone(), under.clone()]);
+            match by_the_scan {
+                true => db
+                    .mark_sync_index_hidden(&file, timestamp_ms(3))
+                    .map(|_| ()),
+                false => db.mark_files_hidden_by_a_rule(&file, &under, timestamp_ms(3)),
+            }
+            .expect("the rule");
+            for path in [&file, &under] {
+                assert!(!db.sync_index_was_hidden_by_a_rule(path).expect("read"));
+                assert_eq!(db.row_that_left_both_sides(path).expect("read"), None);
+                assert_eq!(db.sync_index(path).expect("read"), None);
+            }
+        }
+    }
+
+    /// The file that syncs at the name again is another cloud object, or the
+    /// caller names its id.
+    #[test]
+    fn a_file_that_syncs_at_a_name_that_left_does_not_take_the_id_of_the_old_one() {
+        let (mut db, [file, _]) = a_file_and_a_folder_of_one_name_that_left();
+        db.write_sync_index(&file, "hash", 1, None, None, "op", timestamp_ms(3))
+            .expect("row");
+        let id = |db: &DurableStateDb| db.sync_index(&file).expect("read").expect("row").remote_id;
+        assert_eq!(id(&db), None);
+
+        // A row with no mark keeps its id through a write that names none.
+        db.set_sync_index_remote_id(&file, "id-new").expect("id");
+        db.write_sync_index(&file, "edit", 2, None, None, "op", timestamp_ms(4))
+            .expect("row");
+        assert_eq!(id(&db).as_deref(), Some("id-new"));
     }
 
     fn timestamp_ms(milliseconds: u64) -> SystemTime {

@@ -1542,6 +1542,10 @@ pub struct DaemonRuntime {
     rows_in_one_part: usize,
     /// The folders that moved and whose rows still get a pass.
     moved_folders: std::collections::VecDeque<PathBuf>,
+    /// The names that the scan of one folder found on neither side, while
+    /// their rows can be those of an entry that the cloud has at another
+    /// place ([`Self::forget_names_that_left`]).
+    names_that_left: Vec<crate::reconcile_walk::NameThatLeft>,
     /// The paths of work that ran when a rule came that hides them.
     hidden_in_work: std::collections::BTreeSet<PathBuf>,
     /// The paths in work when new rules hid changed files, with the size and
@@ -2176,6 +2180,7 @@ impl DaemonRuntime {
             // Also while an earlier poll is out: the waits of folders
             // end by what this device does, and not only by the feed.
             self.settle_folder_waits(&mut report.remote_poll, now)?;
+            self.forget_names_that_left(now)?;
             self.look_at_the_folder_clashes(now)?;
             for folder in std::mem::take(&mut report.remote_poll.walks_with_holder_pass) {
                 // Past the bound, a walk goes without its holder pass,
@@ -2281,6 +2286,10 @@ impl DaemonRuntime {
                 files_aside: self.files_aside.files(),
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
+                changes_not_queued: crate::executor::ChangesNotQueued {
+                    recorder: self.recorder.as_deref(),
+                    scheduler: Some(&self.scheduler),
+                },
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
                 folder_waits: &mut self.folder_waits,
@@ -2403,6 +2412,21 @@ impl DaemonRuntime {
                         && let Some(walker) = self.reconcile_walker.as_mut()
                     {
                         stop = walker.take_stop();
+                        if walk_done {
+                            for name in walker.take_names_that_left() {
+                                self.names_that_left.retain(|known| known.path != name.path);
+                                self.names_that_left.push(name);
+                            }
+                            let past_the_bound = self
+                                .names_that_left
+                                .len()
+                                .saturating_sub(constants::engine::RECONCILE_HELD_NAMES);
+                            let oldest = self.names_that_left.drain(..past_the_bound).collect();
+                            crate::reconcile_walk::forget_names_that_left(
+                                &mut self.state_db,
+                                oldest,
+                            )?;
+                        }
                         let (mirror_reverts, mirror_deletes) = walker.take_mirror_deltas();
                         report.mirror_reverts += mirror_reverts;
                         report.mirror_deletes += mirror_deletes;
@@ -2643,6 +2667,7 @@ impl DaemonRuntime {
                                 // What the scan compared and no upload
                                 // met again is settled.
                                 self.names_taken.retain(|_, here| !here.compared);
+                                self.names_that_left.clear();
                                 self.settle_cloud_dirs_set_aside(set_aside_listed, now)?;
                                 let not_compared =
                                     std::mem::take(&mut self.dirs_not_compared_by_walk);
@@ -2763,6 +2788,10 @@ impl DaemonRuntime {
                 files_aside: self.files_aside.files(),
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
+                changes_not_queued: crate::executor::ChangesNotQueued {
+                    recorder: self.recorder.as_deref(),
+                    scheduler: Some(&self.scheduler),
+                },
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
                 folder_waits: &mut self.folder_waits,
@@ -4344,6 +4373,7 @@ impl DaemonRuntime {
             looked_for_an_open_pass: false,
             rows_in_one_part: crate::rule_marks::ROWS_IN_ONE_PART,
             moved_folders: std::collections::VecDeque::new(),
+            names_that_left: Vec::new(),
             hidden_in_work: std::collections::BTreeSet::new(),
             renamed_in_work: std::collections::BTreeMap::new(),
             rows_to_mark: std::collections::VecDeque::new(),
@@ -12172,6 +12202,48 @@ impl DaemonRuntime {
             self.state_db
                 .enqueue_intents_coalesced(&walks, crate::safeguards::IntentSource::Fresh)?;
         }
+        Ok(())
+    }
+
+    /// Forgets the rows of names that left both sides, once nothing can come
+    /// that needs them. The cloud can have the entry at another place: the
+    /// changes feed says so, and the row pairs the two. The user can have
+    /// removed the file at that other place here: its deletion finds the row
+    /// by the id of the cloud file. So the rows stay until a read of the
+    /// feed that began after the scan has answered, and no change of this
+    /// device and no deletion waits, and for as long as a deletion waits for
+    /// the other half of a rename at most. For their own paths they say
+    /// nothing meanwhile
+    /// ([`DurableStateDb::mark_rows_that_left_both_sides`]).
+    fn forget_names_that_left(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        if self.names_that_left.is_empty() {
+            return Ok(());
+        }
+        let work_waits = self.scheduler.pending_count() > 0
+            || self
+                .recorder
+                .as_ref()
+                .is_some_and(|recorder| recorder.with_state(|maps| maps.pending_event_count() > 0))
+            || !self
+                .state_db
+                .queued_paths_of_kind(PendingIntentKind::Delete)?
+                .is_empty();
+        let has_a_feed = self
+            .app
+            .provider()
+            .capabilities()
+            .supports_remote_changes_feed;
+        let feed_read = self.remote_poller.feed_reads().complete_from;
+        let longest = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS);
+        let (over, waiting) = std::mem::take(&mut self.names_that_left)
+            .into_iter()
+            .partition(|name| {
+                let the_feed_said_it =
+                    !has_a_feed || feed_read.is_some_and(|began| began >= name.listed_at);
+                (the_feed_said_it && !work_waits) || name.listed_at + longest <= now
+            });
+        self.names_that_left = waiting;
+        crate::reconcile_walk::forget_names_that_left(&mut self.state_db, over)?;
         Ok(())
     }
 

@@ -321,11 +321,12 @@ pub struct ReconcileWalker {
     /// The folders that a disk covers, with the last file under each one
     /// that the ignore rules were asked for.
     folders_under_a_disk: VecDeque<(PathBuf, Option<PathBuf>)>,
-    /// The names that left both sides and whose index rows hold an id,
-    /// with the time of the listing that found them gone. Those rows
-    /// pair a held entry; they are forgotten when the walk ends. The
-    /// last value says that a file had the name of the folder.
-    held_forgets: Vec<(PathBuf, SystemTime, bool)>,
+    /// The names that left both sides and whose index rows hold an id.
+    /// Those rows pair a held entry, and a whole-scope walk forgets them
+    /// when it ends. A walk of one folder did not look at the other places
+    /// that the cloud can have for the entry, so it hands them over
+    /// ([`Self::take_names_that_left`]).
+    held_forgets: Vec<NameThatLeft>,
     /// The names of the rows of each held entry, until the step that
     /// holds the names that left both sides reaches them. Each has its
     /// place in the bound from the moment its entry is held.
@@ -1544,9 +1545,13 @@ impl ReconcileWalker {
                     .remote
                     .as_ref()
                     .is_some_and(|remote| remote.kind == RemoteEntryKind::File);
-            if is_a_file_on_both_sides
-                || left_out.contains(&name)
-                || !state_db.sync_index_was_hidden_by_a_rule(&path)?
+            // The row of a name that left both sides describes neither of the
+            // files that are there now.
+            let left_before = state_db.row_that_left_both_sides(&path)?.is_some();
+            if !left_before
+                && (is_a_file_on_both_sides
+                    || left_out.contains(&name)
+                    || !state_db.sync_index_was_hidden_by_a_rule(&path)?)
             {
                 state_db.clear_sync_index_hidden(&path)?;
             } else {
@@ -1633,9 +1638,21 @@ impl ReconcileWalker {
             self.rows_of_held_entries
                 .retain(|rows| !rows.starts_with(&path));
             let reserved = self.rows_of_held_entries.len() < held_before;
-            if reserved || (self.can_hold(sync_mode, 1) && rows_hold_an_id(state_db, &path)?) {
-                self.held_forgets
-                    .push((path, listed_at, a_folder_became_a_file));
+            let holds = self.can_hold(sync_mode, 1) || self.can_hand_over(sync_mode);
+            if reserved || (holds && rows_hold_an_id(state_db, &path)?) {
+                if !self.is_whole_scope() {
+                    // They stay past the end of this walk.
+                    state_db.mark_rows_that_left_both_sides(
+                        &path,
+                        listed_at,
+                        a_folder_became_a_file,
+                    )?;
+                }
+                self.held_forgets.push(NameThatLeft {
+                    path,
+                    listed_at,
+                    a_file_had_the_name: a_folder_became_a_file,
+                });
                 continue;
             }
             removed += state_db.remove_sync_index_tree_written_before(
@@ -1906,46 +1923,34 @@ impl ReconcileWalker {
         true
     }
 
-    /// Forgets the rows of the names that left both sides and that the
-    /// walk held, unless this device has an entry at the name again, or
-    /// they may be the rows of an entry that this device moved: a move
-    /// that is owed to the cloud holds them, or a queued upload of a new
-    /// file can be one of their files.
+    /// Forgets the rows of the names that left both sides and that a
+    /// whole-scope walk held ([`forget_names_that_left`]).
     fn forget_what_the_walk_held(
         &mut self,
         state_db: &mut DurableStateDb,
-    ) -> Result<(), WalkError> {
-        let mut move_hints = crate::executor::MoveHints::default();
-        let mut removed = 0usize;
-        for (path, listed_at, a_file_had_the_name) in std::mem::take(&mut self.held_forgets) {
-            // An entry that is at the name again took the rows with it,
-            // or holds them: a move of this device or of the cloud that
-            // ended while the walk went on keeps the time that the rows
-            // were written at. A file holds its own row and none under
-            // it. The row of a file that left its name while the walk
-            // went on stays too: it is the evidence for that removal.
-            // A link and a special file are no entry.
-            let a_file_has_the_name = match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => true,
-                Ok(metadata) if metadata.is_dir() => continue,
-                _ => a_file_had_the_name,
-            };
-            if crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)? {
-                continue;
-            }
-            removed += state_db.remove_sync_index_tree_written_before(
-                &path,
-                listed_at,
-                a_file_has_the_name,
-            )?;
+    ) -> Result<(), StateDbError> {
+        if !self.is_whole_scope() {
+            return Ok(());
         }
-        if removed > 0 {
-            crate::logging::info(
-                "Forgot the sync index rows of names that left both sides, at the end of the walk",
-                &[("rows", removed.to_string())],
-            );
+        forget_names_that_left(state_db, std::mem::take(&mut self.held_forgets))
+    }
+
+    /// The names that a walk of one folder found on neither side, and whose
+    /// rows can be those of an entry that the cloud has at another place.
+    /// Empty for a whole-scope walk, which looks at every place.
+    pub(crate) fn take_names_that_left(&mut self) -> Vec<NameThatLeft> {
+        if self.is_whole_scope() {
+            return Vec::new();
         }
-        Ok(())
+        std::mem::take(&mut self.held_forgets)
+    }
+
+    /// Whether a walk of one folder can hand over one more name that left
+    /// both sides. Only `two-way` asks its rows for evidence of a removal.
+    fn can_hand_over(&self, sync_mode: SyncMode) -> bool {
+        sync_mode == SyncMode::TwoWay
+            && !self.is_whole_scope()
+            && self.held_forgets.len() < vapor_shared::constants::engine::RECONCILE_HELD_NAMES
     }
 
     /// Whether a cloud entry that is not paired with its index rows at
@@ -3460,16 +3465,71 @@ fn reopen_the_answer_about(
     Ok(())
 }
 
+/// A name that a walk found on neither side.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NameThatLeft {
+    pub path: PathBuf,
+    /// When the listing was asked for that found it gone.
+    pub listed_at: SystemTime,
+    /// A file had the name of the folder that left.
+    pub a_file_had_the_name: bool,
+}
+
+/// Forgets the rows of `names`, unless this device has an entry at the
+/// name again, or they may be the rows of an entry that this device moved:
+/// a move that is owed to the cloud holds them, or a queued upload of a new
+/// file can be one of their files.
+pub(crate) fn forget_names_that_left(
+    state_db: &mut DurableStateDb,
+    names: Vec<NameThatLeft>,
+) -> Result<(), StateDbError> {
+    let mut move_hints = crate::executor::MoveHints::default();
+    let mut removed = 0usize;
+    for name in names {
+        // An entry that is at the name again took the rows with it, or
+        // holds them: a move of this device or of the cloud that ended in
+        // the meantime keeps the time that the rows were written at. A file
+        // holds its own row and none under it, but for a row that is marked
+        // as one of a name that left: nothing wrote it since. The row of a
+        // file that left its name in the meantime stays too: it is the
+        // evidence for that removal. A link and a special file are no entry.
+        let a_file_has_the_name = match fs::symlink_metadata(&name.path) {
+            Ok(metadata) if metadata.is_file() => {
+                state_db.row_that_left_both_sides(&name.path)?.is_none()
+            }
+            Ok(metadata) if metadata.is_dir() => continue,
+            _ => name.a_file_had_the_name,
+        };
+        if crate::executor::rows_may_have_moved(state_db, &mut move_hints, &name.path)? {
+            continue;
+        }
+        removed += state_db.remove_sync_index_tree_written_before(
+            &name.path,
+            name.listed_at,
+            a_file_has_the_name,
+        )?;
+    }
+    if removed > 0 {
+        crate::logging::info(
+            "Forgot the sync index rows of names that left both sides",
+            &[("rows", removed.to_string())],
+        );
+    }
+    Ok(())
+}
+
 /// Whether the index rows of the name `path` hold the id of a cloud
 /// object: the row of the name, its folder row, or the first row under
 /// it. A provider gives an id to every file or to none, so the first
 /// row answers for the rest, and the look is three seeks whatever the
 /// size of the folder.
 fn rows_hold_an_id(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
+    let of_the_name = match state_db.sync_index(path)? {
+        None => state_db.row_that_left_both_sides(path)?,
+        row => row,
+    };
     Ok(state_db.synced_folder_id(path)?.is_some()
-        || state_db
-            .sync_index(path)?
-            .is_some_and(|row| row.remote_id.is_some())
+        || of_the_name.is_some_and(|row| row.remote_id.is_some())
         || state_db
             .sync_index_first_rows_under(path, 1)?
             .first()
@@ -5332,7 +5392,11 @@ mod tests {
 
             let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
             let listed_at = ts(0) + std::time::Duration::from_secs(3_600);
-            walker.held_forgets = vec![(file.clone(), listed_at, a_file_had_the_name)];
+            walker.held_forgets = vec![NameThatLeft {
+                path: file.clone(),
+                listed_at,
+                a_file_had_the_name,
+            }];
             walker
                 .forget_what_the_walk_held(&mut fixture.state_db)
                 .expect("the end of the walk");
@@ -6650,7 +6714,11 @@ mod tests {
         // Names that the walk holds from folders that it compared
         // before: two places are left.
         walker.held_forgets = (0..vapor_shared::constants::engine::RECONCILE_HELD_NAMES - 2)
-            .map(|index| (root.join(format!("gone{index:04}")), ts(0), false))
+            .map(|index| NameThatLeft {
+                path: root.join(format!("gone{index:04}")),
+                listed_at: ts(0),
+                a_file_had_the_name: false,
+            })
             .collect();
         for _ in 0..64 {
             if walker
@@ -6708,7 +6776,11 @@ mod tests {
         // Names that the walk holds from folders that it compared
         // before: two places are left, for the cloud entry and its rows.
         walker.held_forgets = (0..vapor_shared::constants::engine::RECONCILE_HELD_NAMES - 2)
-            .map(|index| (root.join(format!("gone{index:04}")), ts(0), false))
+            .map(|index| NameThatLeft {
+                path: root.join(format!("gone{index:04}")),
+                listed_at: ts(0),
+                a_file_had_the_name: false,
+            })
             .collect();
         for _ in 0..64 {
             if walker

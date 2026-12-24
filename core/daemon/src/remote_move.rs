@@ -126,7 +126,6 @@ impl DeviceRenames<'_> {
         is_folder: bool,
         id: Option<&str>,
     ) -> Result<CloudMove, StateDbError> {
-        let sync_mode = self.sync_mode;
         // A place on a disk that is mounted inside the root takes part
         // in no rename: nothing on the disk gets another name, and no
         // folder is made on it. The file-by-file path that follows
@@ -152,6 +151,27 @@ impl DeviceRenames<'_> {
         if from == to || (no_entry_at_to.is_none() && self.is_synced_at(to, from, is_folder)?) {
             return Ok(CloudMove::AlreadyThere);
         }
+        let count_again = self.rows_count_again(from, is_folder, id)?;
+        let settled = self.settle_by_the_rows(from, to, is_folder, id, no_entry_at_to)?;
+        // Nothing took the rows along. For their own path they say nothing.
+        if count_again && matches!(settled, CloudMove::FileByFile(_)) {
+            self.state_db
+                .left_both_sides_all_the_same(from, is_folder, self.now)?;
+        }
+        Ok(settled)
+    }
+
+    /// [`Self::settle`] with rows under `from` that say what synced there.
+    /// `no_entry_at_to` is why this device can have nothing at `to`.
+    fn settle_by_the_rows(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        is_folder: bool,
+        id: Option<&str>,
+        no_entry_at_to: Option<String>,
+    ) -> Result<CloudMove, StateDbError> {
+        let sync_mode = self.sync_mode;
         // This device moved the entry, and the move it owes the cloud
         // was to start at `from`, or the change names the object by the
         // path of its rows and the id that the index holds there. The
@@ -297,6 +317,102 @@ impl DeviceRenames<'_> {
             Err(NotRenamed::WorkRuns) => CloudMove::WaitsForWork,
             Err(NotRenamed::Refused(reason)) => CloudMove::FileByFile(reason),
         })
+    }
+
+    /// The user removed the file at `gone` on this device, the index has no
+    /// row there, and the cloud has the object `id` there. When the row of
+    /// that object is at another path, the row comes to `gone`, and the
+    /// answer is `true`. This device moved the file to `gone` and removed it
+    /// before the index followed, or the user removed it at its old path
+    /// while the cloud moved it here.
+    ///
+    /// The row says something only while it is the row of a file that is
+    /// gone from its own path. So nothing comes when the old path cannot be
+    /// looked at, is behind a link or on another disk, or when a rule or a
+    /// disk hid the file. Rows that an owed move is about to take stay where
+    /// that move looks for them. Work that runs at the old path can be what
+    /// took the file away: Vapor itself can have removed it. A deletion there
+    /// is the user's, and it says that this device has nothing there.
+    pub(crate) fn take_the_row_of_a_removed_file(
+        &mut self,
+        gone: &Path,
+        id: &str,
+    ) -> Result<RowOfARemovedFile, StateDbError> {
+        let Some(row_at) = row_of_a_file_that_left(self.state_db, self.local_root, gone, id)?
+        else {
+            return Ok(RowOfARemovedFile::None);
+        };
+        if self
+            .state_db
+            .work_runs_at(&row_at, PendingIntentKind::Delete)?
+        {
+            return Ok(RowOfARemovedFile::WorkRuns);
+        }
+        let on_another_disk = self.volumes.is_some_and(|volumes| {
+            let look = volumes.look();
+            look.path_is_outside(&row_at) || look.path_is_outside(gone)
+        });
+        let hidden_by_a_rule = self.path_filter.is_some_and(|filter| {
+            filter.should_ignore_kind(&row_at, false)
+                || filter.unknown_rules_above(&row_at).is_some()
+        });
+        if on_another_disk
+            || hidden_by_a_rule
+            || !self.says_what_synced(&row_at)?
+            || owed_moves_clash(self.state_db, &[&row_at, gone], None)?
+        {
+            return Ok(RowOfARemovedFile::None);
+        }
+        // The file is not on this device, so there is no content to compare.
+        self.move_rows(&row_at, gone, false, true)?;
+        crate::logging::info(
+            "A file was removed here at the path that the cloud has for it; its index row came to that path",
+            &[
+                ("path", gone.display().to_string()),
+                ("row_at", row_at.display().to_string()),
+            ],
+        );
+        Ok(RowOfARemovedFile::Taken)
+    }
+
+    /// Whether the index has the row of a synced file at `row_at`, where this
+    /// device has nothing: one that a scan found on neither side too.
+    fn says_what_synced(&self, row_at: &Path) -> Result<bool, StateDbError> {
+        if let Some(row) = self.state_db.row_that_left_both_sides(row_at)? {
+            return Ok(!self.state_db.is_row_of_a_look(&row)?);
+        }
+        Ok(self.state_db.synced_row(row_at)?.is_some() && !self.was_out_of_sight(row_at, false)?)
+    }
+
+    /// A scan can have found the entry at `rows_at` on neither side, and the
+    /// cloud has it elsewhere, by its id. Then its rows count again, for that
+    /// entry, and the answer is `true`. They do not when something is at
+    /// `rows_at` on this device by now, or nobody can say.
+    fn rows_count_again(
+        &mut self,
+        rows_at: &Path,
+        is_folder: bool,
+        id: Option<&str>,
+    ) -> Result<bool, StateDbError> {
+        let left = match is_folder {
+            true => {
+                self.state_db.rows_under_left_both_sides(rows_at)?
+                    && !self.state_db.sync_index_has_unhidden_rows_under(rows_at)?
+            }
+            false => self.state_db.row_that_left_both_sides(rows_at)?.is_some(),
+        };
+        let (true, Some(id)) = (left, id) else {
+            return Ok(false);
+        };
+        let count_again = self.state_db.path_of_remote_id(id)?
+            == Some((rows_at.to_path_buf(), is_folder))
+            && fs::symlink_metadata(rows_at)
+                .is_err_and(|error| crate::path_filter::nothing_is_there(&error));
+        if count_again {
+            self.state_db
+                .no_longer_left_both_sides(rows_at, is_folder)?;
+        }
+        Ok(count_again)
     }
 
     /// Whether an ignore rule hid the entry that the index holds at
@@ -564,6 +680,7 @@ impl DeviceRenames<'_> {
             || (is_folder && self.state_db.is_the_folder_of_the_rows_at(from, to)? == Some(true));
         if !is_folder {
             self.state_db.rekey_sync_index(from, to)?;
+            self.state_db.no_longer_left_both_sides(to, false)?;
             crate::type_mismatch::after_rows_moved(self.state_db, from, to)?;
             self.state_db.touch_sync_index_tree(to, self.now)?;
             return self.compare_what_was_found(to, is_folder, is_surely_the_entry);
@@ -657,6 +774,44 @@ pub(crate) fn is_surely_the_entry(
             rows_at == at
                 || crate::name_collision::colliding_local_path(rows_at).as_deref() == Some(at)
         }))
+}
+
+/// What [`DeviceRenames::take_the_row_of_a_removed_file`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RowOfARemovedFile {
+    /// The row is at the path of the removed file now.
+    Taken,
+    /// Work runs at the path of the row. Its end says what the row is worth.
+    WorkRuns,
+    /// No row says that this device had the file.
+    None,
+}
+
+/// Where the index has the row of the cloud file `id`, which the cloud has at
+/// `path`. `None` when the row is at `path`, or `path` has another row, or
+/// this device has something at one of the two places. A place counts as
+/// empty only when a look at it says so: a folder that cannot be read and a
+/// link on the way say nothing.
+pub(crate) fn row_of_a_file_that_left(
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    path: &Path,
+    id: &str,
+) -> Result<Option<PathBuf>, StateDbError> {
+    let is_empty = |place: &Path| {
+        matches!(vapor_shared::paths::link_above(local_root, place), Ok(None))
+            && fs::symlink_metadata(place)
+                .is_err_and(|error| crate::path_filter::nothing_is_there(&error))
+    };
+    let Some((row_at, false)) = state_db.path_of_remote_id(id)? else {
+        return Ok(None);
+    };
+    let left = row_at != path
+        && row_at.starts_with(local_root)
+        && is_empty(&row_at)
+        && is_empty(path)
+        && state_db.sync_index(path)?.is_none();
+    Ok(left.then_some(row_at))
 }
 
 /// The entry in the folder of `gone` that is the one the index holds
@@ -2008,6 +2163,195 @@ mod tests {
         assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
         assert_eq!(fs::read(&file).expect("the file stays"), b"here");
         assert!(fixture.renamed.is_empty());
+    }
+
+    /// The cloud has the file of the row `pics/x.raw` at `in/x.raw`, and the
+    /// user removed `in/x.raw` here. The row is evidence only while its own
+    /// place is surely empty, and nothing else has a claim on it.
+    #[test]
+    fn a_removed_file_takes_its_row_only_from_a_place_that_is_surely_empty() {
+        type Change = fn(&mut Fixture, &Path, &Path);
+        let owe = |fixture: &mut Fixture, old: &Path, _: &Path| {
+            let carry = NameCarry {
+                new: fixture.root.join("mine"),
+                rows_at: old.to_path_buf(),
+                cloud_at: old.to_path_buf(),
+            };
+            fixture.state_db.record_name_carry(&carry, now()).unwrap();
+        };
+        let (taken, none) = (RowOfARemovedFile::Taken, RowOfARemovedFile::None);
+        let cases: [(&str, RowOfARemovedFile, Option<&str>, Change); 14] = [
+            ("nothing is there", taken, None, |_, _, _| {}),
+            ("its folder left too", taken, None, |_, old, _| {
+                vapor_platform::fs_ops::remove_empty_folder(old.parent().unwrap()).unwrap();
+            }),
+            ("a file is there again", none, None, |_, old, _| {
+                fs::write(old, b"back").unwrap();
+            }),
+            ("a file is at the new place", none, None, |_, _, gone| {
+                fs::create_dir(gone.parent().unwrap()).unwrap();
+                fs::write(gone, b"new").unwrap();
+            }),
+            (
+                "a disk covers the old place",
+                none,
+                Some("pics"),
+                |_, _, _| {},
+            ),
+            (
+                "a disk covers the new place",
+                none,
+                Some("in"),
+                |_, _, _| {},
+            ),
+            ("a rule hid the file", none, None, |fixture, old, _| {
+                fixture.state_db.mark_sync_index_hidden(old, now()).unwrap();
+            }),
+            ("the new place has a row", none, None, |fixture, _, gone| {
+                let row = (gone, "other", 1, None, None, "op", now());
+                fixture
+                    .state_db
+                    .set_sync_index(row.0, row.1, row.2, row.3, row.4, row.5, row.6)
+                    .unwrap();
+            }),
+            ("the cloud is owed a move of it", none, None, owe),
+            (
+                "another object has the id",
+                none,
+                None,
+                |fixture, old, _| {
+                    fixture
+                        .state_db
+                        .set_sync_index_remote_id(old, "id-other")
+                        .unwrap();
+                },
+            ),
+            ("a rule hides the old place", none, None, |fixture, _, _| {
+                fs::write(fixture.root.join(".gitignore"), "pics/\n").unwrap();
+            }),
+            (
+                "an answer of the user wrote the row",
+                none,
+                None,
+                |fixture, old, _| {
+                    let db = &mut fixture.state_db;
+                    let id = db
+                        .create_decision(
+                            crate::type_mismatch::DECISION_KIND,
+                            crate::state_db::DecisionScope::Path,
+                            Some(old),
+                            "a file against a folder",
+                            &crate::type_mismatch::options(false),
+                            &serde_json::Value::Null,
+                            now(),
+                        )
+                        .unwrap();
+                    let answer = crate::type_mismatch::OPTION_PREFER_LOCAL;
+                    db.resolve_decision(id, answer, now()).unwrap();
+                    db.mark_decision_applied(id, now()).unwrap();
+                    db.set_sync_index(old, "hash", 5, None, None, "op", now())
+                        .unwrap();
+                    db.set_sync_index_remote_id(old, "id-x").unwrap();
+                },
+            ),
+            (
+                "work runs at the old place",
+                RowOfARemovedFile::WorkRuns,
+                None,
+                |fixture, old, _| {
+                    let db = &mut fixture.state_db;
+                    db.enqueue_intent(old, PendingIntentKind::ApplyRemoteDelete, now())
+                        .unwrap();
+                    db.lease_next_ready(now()).unwrap().unwrap();
+                },
+            ),
+            (
+                "a scan found the file on neither side",
+                taken,
+                None,
+                |fixture, old, _| {
+                    let later = now() + Duration::from_secs(60);
+                    fixture
+                        .state_db
+                        .mark_rows_that_left_both_sides(old, later, false)
+                        .unwrap();
+                },
+            ),
+        ];
+        for (case, wanted, disk, change) in cases {
+            let mut fixture = Fixture::new();
+            let old = fixture.synced("pics/x.raw", b"first");
+            let gone = fixture.root.join("in/x.raw");
+            fixture
+                .state_db
+                .set_sync_index_remote_id(&old, "id-x")
+                .unwrap();
+            fs::remove_file(&old).unwrap();
+            change(&mut fixture, &old, &gone);
+            let mut volumes = crate::volumes::VolumeBoundary::new(&fixture.root);
+            if let Some(disk) = disk {
+                volumes.pretend_outside(&fixture.root.join(disk));
+            }
+
+            let filter = crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            );
+            let mut renames = fixture.renames(SyncMode::TwoWay);
+            renames.volumes = Some(&volumes);
+            renames.path_filter = Some(&filter);
+            let answer = renames.take_the_row_of_a_removed_file(&gone, "id-x");
+
+            assert_eq!(answer.expect("read"), wanted, "{case}");
+            assert_eq!(fixture.has_row("pics/x.raw"), wanted != taken, "{case}");
+            if wanted == taken {
+                assert!(fixture.has_row("in/x.raw"), "{case}");
+                // It is a full row again, for the deletion that asked.
+                assert!(!fixture.state_db.sync_index_was_hidden(&gone).unwrap());
+            }
+        }
+    }
+
+    /// The same, where the look at the old place does not say that nothing is
+    /// there: its folder cannot be read, or it is a link to another folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_file_takes_no_row_from_a_place_that_nobody_can_look_at() {
+        use std::os::unix::fs::PermissionsExt;
+        for is_a_link in [false, true] {
+            let mut fixture = Fixture::new();
+            let old = fixture.synced("pics/deep/x.raw", b"first");
+            fixture
+                .state_db
+                .set_sync_index_remote_id(&old, "id-x")
+                .unwrap();
+            fs::remove_file(&old).unwrap();
+            // The one right above the file, and with it the one that holds it.
+            let folder = fixture.root.join("pics/deep");
+            if is_a_link {
+                let elsewhere = fixture.root.with_file_name("elsewhere");
+                fs::rename(&folder, &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+            } else {
+                fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            // An administrator reads every folder.
+            let can_look = fs::symlink_metadata(&old)
+                .is_err_and(|error| crate::path_filter::nothing_is_there(&error));
+
+            let gone = fixture.root.join("in/x.raw");
+            let mut renames = fixture.renames(SyncMode::TwoWay);
+            let taken = renames.take_the_row_of_a_removed_file(&gone, "id-x");
+
+            if !is_a_link {
+                fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let wanted = match can_look && !is_a_link {
+                true => RowOfARemovedFile::Taken,
+                false => RowOfARemovedFile::None,
+            };
+            assert_eq!(taken.expect("read"), wanted, "{is_a_link}");
+        }
     }
 
     #[test]

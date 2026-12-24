@@ -295,6 +295,21 @@ file is kept and not sent.
 - A cloud rename of a folder that this device removed brings the
   folder back under its new name, as before. The index row of the old
   path is no evidence for a deletion at the new path.
+- A removal at the new path is a case of its own (coordinator,
+  2026-12-24). When the user removes a file at the path that the cloud
+  has for it, and the index holds its row at another path where this
+  device has nothing, the row comes to the new path and the deletion
+  goes to the cloud. Before, a folder that both sides moved to the same
+  place brought back each file that the user removed in it, because the
+  row was still at the place before. The line above stays for a removal
+  at the old path only. One narrow case changes with it: the user
+  removes a file, another device moves it, and the user makes and removes
+  another file at exactly that new place. The cloud file then goes to the
+  trash of the provider, where it came back before. The removal of a
+  folder takes a row from another place only when that place is the one
+  where the index has the same folder, by its id. A file that another
+  device moved into the folder, and that this device never had there,
+  comes down.
 - A folder that this device holds at the old path of a cloud rename
   is the entry when one of the first 16 indexed files of the path at
   least is at its place in it, with any content, or when the index
