@@ -39,9 +39,9 @@
 
 ## Heavy jobs take turns
 
-Heavy jobs run in two lanes. One build job runs next to one guest run,
-and a script that takes both lanes runs alone. While no guest run needs
-its lane, a second build job of another checkout runs in it:
+Three heavy jobs run at one time at most. Two build jobs of two checkouts
+run next to one guest run. While no guest run needs its lane, a third
+build job runs in it. A script that takes both lanes runs alone:
 
 | Lane | Scripts |
 |---|---|
@@ -53,7 +53,7 @@ The scripts hold the rule for every checkout of the user
 (`scripts/heavy.sh`). A job whose lane is taken waits:
 
 ```
-[heavy] waits for test.sh in vapor (pid 4711): two jobs at a time on this machine, and one of them at most in a guest
+[heavy] waits for test.sh in vapor (pid 4711): three jobs at a time on this machine, and one of them at most in a guest
 [heavy] starts after 74 s
 ```
 
@@ -63,16 +63,31 @@ The scripts hold the rule for every checkout of the user
   needs both lanes keeps none while it waits: while an older job is
   before it in one lane, a younger one can use the other. When it is the
   oldest one, nothing passes it.
-- The oldest build job that waits can take the lane of the guests. It
-  does not while a guest run waits, or while a job for both lanes is
-  before it. A guest run that comes later waits for the end of that build.
+- The oldest build job that waits can take another place than the build
+  lane: first the third place, and then the lane of the guests. It does
+  not while a job for both lanes is before it, and it does not take the
+  lane of the guests while a guest run waits. A guest run that comes later
+  waits for the end of the build in its lane.
+- A build that would be the third job starts only while the machine has 8
+  GB of memory to give: the free, inactive, and speculative pages of a Mac
+  (`vm_stat`), or `MemAvailable` on Linux. Else it waits, and the line says
+  `waits for 8 GB of memory`. A guest run and the second job wait for no
+  memory.
+- **A checkout from before the third place has two lanes.** Next to a newer
+  one it runs its build in the build lane or in the lane of the guests, as
+  before, and a newer build starts next to it. No newer build starts next
+  to its `e2e`, `soak`, `perf`, or `release`. The other
+  way round is not covered: such a script of the older checkout does not
+  see a newer build in the third place, and starts next to it. Bring the
+  branch onto `main` first.
 - Two build jobs of one checkout never run together, because they write
   the same files.
 - A script that a heavy job starts belongs to that job and does not wait.
-- The lock is one of the kernel on two files in the user's temporary
-  directory (`vapor-heavy-guest-<uid>.lock` and
-  `vapor-heavy-build-<uid>.lock`, on Linux in `/tmp`). It is free when
-  its process ends, also after a crash. The jobs that wait have a ticket
+- The lock is one of the kernel on three files in the user's temporary
+  directory (`vapor-heavy-guest-<uid>.lock`,
+  `vapor-heavy-build-<uid>.lock`, and `vapor-heavy-third-<uid>.lock`, on
+  Linux in `/tmp`). It is free when its process ends, also after a crash.
+  The jobs that wait have a ticket
   in the directory `vapor-heavy-queue-<uid>` next to them, locked in the
   same way. A file that is there blocks nothing, so there is nothing to
   clean up.
