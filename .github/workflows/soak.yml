@@ -1,128 +1,138 @@
 name: soak
 
-# Tier S: the real vapor + vapord under hours of seeded file churn with
-# faults, checked by the model-based oracle after every phase. A
-# release gate: release.yml calls it next to lint, test, and perf, so a
-# tag ships only after every cell passed on every runner. Runs on
-# demand through workflow_dispatch; never on a schedule, never a PR
-# gate. Each cell is one (mode, load, faults, throttle) combination
-# from docs/development/soak-testing.md.
+# A measurement on a branch of its own, never merged: the CPU of the
+# daemon in the `pull-only` bulk cell of the soak, second by second, for
+# the daemon of this branch, for one of 2026-11-22, with no fault, and
+# with a profile.
 on:
-  workflow_call:
-    inputs:
-      duration:
-        description: "Planned length per cell (e.g. 45m, 2h)"
-        type: string
-        default: "45m"
-      seed:
-        description: "Workload seed (0 = derive from the run number)"
-        type: string
-        default: "0"
   workflow_dispatch:
     inputs:
       duration:
-        description: "Planned length per cell (e.g. 45m, 2h)"
         type: string
-        default: "45m"
+        default: "12m"
       seed:
-        description: "Workload seed (0 = derive from the run number)"
         type: string
-        default: "0"
+        default: "20261224"
 
 permissions:
   contents: read
 
 concurrency:
-  group: soak
+  group: soak-cpu-profile
   cancel-in-progress: false
 
 jobs:
-  soak:
-    name: soak (${{ matrix.os }}, ${{ matrix.cell }})
-    runs-on: ${{ matrix.os }}
-    # A cell runs for its duration plus build, provisioning, and up to
-    # one converge deadline per phase.
-    timeout-minutes: 300
-
+  cpu:
+    name: cpu (${{ matrix.case }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # macOS is the shipping OS; Linux runs the daemon on inotify
-        # since its native traits landed. Windows joins when its native
-        # watcher ships (docs/tasks/core.md): until then the driver
-        # would skip every cell by name, so it stays out of the matrix.
-        os: [macos-latest, ubuntu-latest]
-        cell:
-          - two-way-mixed-all-faults
-          - two-way-coding-crash
-          - two-way-large-crash
-          - pull-only-bulk
-          - push-only-mixed
-        include:
-          - cell: two-way-mixed-all-faults
-            args: --mode two-way --load mixed --faults all --throttle walk --cloud-image-mb 512
-          - cell: two-way-coding-crash
-            args: --mode two-way --load coding --faults crash
-          - cell: two-way-large-crash
-            args: --mode two-way --load large --faults crash-mid-transfer,freeze
-          - cell: pull-only-bulk
-            args: --mode pull-only --load bulk --faults pause-resume,config-reload
-          - cell: push-only-mixed
-            args: --mode push-only --load mixed --faults crash,cloud-root-vanish
-        exclude:
-          # The disk image behind the disk-full fault comes from hdiutil,
-          # macOS only; a tmpfs-backed image for Linux is open work.
-          - os: ubuntu-latest
-            cell: two-way-mixed-all-faults
+        case: [today, today-no-faults, today-profile, november]
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: false
 
-      - name: Cache Rust dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-soak-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-soak-
-
-      - name: Run soak cell
+      - name: Build the driver of today and the daemon of the case
         shell: bash
         env:
-          DURATION: ${{ inputs.duration || '45m' }}
-          SEED_INPUT: ${{ inputs.seed || '0' }}
+          CASE: ${{ matrix.case }}
         run: |
           set -euo pipefail
-          seed="$SEED_INPUT"
-          if [[ "$seed" == "0" ]]; then
-            seed="$GITHUB_RUN_NUMBER"
-          fi
-          # No cell of this matrix may skip: the ones that a runner cannot
-          # run are excluded above. A skip would be a gate that ran nothing.
-          ./scripts/soak.sh --duration "$DURATION" --seed "$seed" --release --keep --no-skip \
-            ${{ matrix.args }}
+          nproc; lscpu | grep -E '^(Model name|CPU\(s\))'
+          export VAPOR_ENV=dev VAPOR_DIR="$PWD/.vapor"
+          cargo build --quiet -p vapor-soak
+          case "$CASE" in
+            november)
+              git worktree add --quiet "$RUNNER_TEMP/november" 80c842ad3
+              (cd "$RUNNER_TEMP/november" && VAPOR_DIR="$PWD/.vapor" cargo build --quiet --release -p vapor-cli -p vapor-daemon)
+              mkdir -p target/release
+              cp "$RUNNER_TEMP/november/target/release/vapor" "$RUNNER_TEMP/november/target/release/vapord" target/release/ ;;
+            today-profile)
+              CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" \
+                cargo build --quiet --release -p vapor-cli -p vapor-daemon ;;
+            *)
+              cargo build --quiet --release -p vapor-cli -p vapor-daemon ;;
+          esac
+          target/release/vapord --version || true
 
-      - name: Upload soak artifacts
+      - name: Install perf
+        if: matrix.case == 'today-profile'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends linux-tools-common "linux-tools-$(uname -r)"
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+
+      - name: Run the cell and read the CPU each second
+        shell: bash
+        env:
+          CASE: ${{ matrix.case }}
+          DURATION: ${{ inputs.duration || '12m' }}
+          SEED: ${{ inputs.seed || '20261224' }}
+        run: |
+          set -euo pipefail
+          mkdir -p cpu
+          faults=pause-resume,config-reload
+          [[ "$CASE" != today-no-faults ]] || faults=none
+          getconf CLK_TCK >cpu/ticks-per-second
+          (
+            while :; do
+              for pid in $(pgrep -x vapord || true); do
+                stat="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null)" || continue
+                read -r -a f <<<"$stat"
+                echo "$(date +%s.%N) $pid ${f[11]} ${f[12]} ${f[17]} ${f[21]}" >>cpu/process.txt
+                for task in /proc/"$pid"/task/*; do
+                  line="$(cat "$task/stat" 2>/dev/null)" || continue
+                  name="$(cat "$task/comm" 2>/dev/null | tr ' ' '_')" || continue
+                  read -r -a f <<<"${line##*) }"
+                  echo "$(date +%s) ${task##*/} $name ${f[11]} ${f[12]}"
+                done >>cpu/threads.txt
+              done
+              sleep 1
+            done
+          ) &
+          sampler=$!
+          if [[ "$CASE" == today-profile ]]; then
+            (
+              until pid="$(pgrep -x vapord | head -n 1)" && [[ -n "$pid" ]]; do sleep 1; done
+              sleep 60
+              perf record -F 99 -g -p "$pid" -o cpu/perf.data -- sleep 480 >cpu/perf-record.txt 2>&1
+            ) &
+            recorder=$!
+          fi
+          status=0
+          ./scripts/soak.sh --skip-build --duration "$DURATION" --seed "$SEED" --release --keep --no-skip \
+            --mode pull-only --load bulk --faults "$faults" || status=$?
+          kill "$sampler" || true
+          if [[ "$CASE" == today-profile ]]; then
+            wait "$recorder" || true
+            perf report -i cpu/perf.data --no-children --percent-limit 0.3 -g none --sort comm,dso,symbol --stdio >cpu/self.txt 2>/dev/null || true
+            perf report -i cpu/perf.data --children --percent-limit 0.8 -g none --sort symbol --stdio >cpu/children.txt 2>/dev/null || true
+            perf report -i cpu/perf.data --no-children --percent-limit 1.5 -g caller,0.5,callee --max-stack 24 --sort symbol --stdio >cpu/callers.txt 2>/dev/null || true
+            rm -f cpu/perf.data
+          fi
+          exit "$status"
+
+      - name: Upload the figures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: soak-${{ matrix.os }}-${{ matrix.cell }}
+          name: cpu-${{ matrix.case }}
           path: |
+            cpu/
             .vapor/e2e/soak-*/soak-report.json
             .vapor/e2e/soak-*/soak-status.json
             .vapor/e2e/soak-*/ops.jsonl
-            .vapor/e2e/soak-*/model.json
-            .vapor/e2e/soak-*/home/logs/vapord.log
-            .vapor/e2e/soak-last-report.json
+            .vapor/e2e/soak-*/home/logs/
           if-no-files-found: ignore
