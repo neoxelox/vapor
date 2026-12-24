@@ -43,6 +43,7 @@ args=()
 skip_harness_build=0
 verbatim=0
 drive_mode=0
+full=0
 previous=""
 for arg in "$@"; do
   # Everything after `--` belongs to the harness as written. Google
@@ -64,6 +65,7 @@ for arg in "$@"; do
     --drive-check) subcommand="drive-check"; drive_mode=1 ;;
     --drive-sign-in) subcommand="drive-sign-in"; drive_mode=1 ;;
     --skip-build) skip_harness_build=1; args+=("$arg") ;;
+    --full) full=1; args+=("$arg") ;;
     --) subcommand=""; verbatim=1 ;;
     --provider=gdrive) drive_mode=1; args+=("$arg") ;;
     gdrive)
@@ -109,7 +111,29 @@ if [[ "$drive_mode" -eq 1 ]]; then
   export VAPOR_DIR="$ROOT_DIR/.vapor/e2e/harness"
 fi
 
+# What an exFAT or FAT32 card does with the renames of Vapor differs from
+# one version of macOS to the next. The guests of Tier VM have one
+# version and the runners another, so the tests with real cards run on
+# both. On a Mac that is not a virtual one they do not start, and the
+# harness refuses --full there.
+if [[ "$subcommand" == "run" && "$full" -eq 1 && "$(uname -s)" == "Darwin" &&
+  "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" == "1" ]]; then
+  cards_log="$ROOT_DIR/.vapor/cards.log"
+  mkdir -p "${cards_log%/*}"
+  cards=0
+  VAPOR_DIR="$ROOT_DIR/.vapor" vapor_heavy build \
+    env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+    cargo test --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-platform --lib -- \
+    --ignored --nocapture --test-threads=1 on_a_card 2>&1 | tee "$cards_log" || cards=1
+  # A filter that matches no test is green too.
+  grep -q "^test result: ok\. [1-9]" "$cards_log" || cards=1
+  if [[ "$cards" -ne 0 ]]; then
+    "$E2E_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"} || true
+    echo "e2e: the tests with real cards failed (above)" >&2
+    exit 1
+  fi
+fi
+
 if [[ -n "$subcommand" ]]; then
   exec "$E2E_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"}
 fi
-exec "$E2E_BIN" --repo-root "$ROOT_DIR" ${args[@]+"${args[@]}"}

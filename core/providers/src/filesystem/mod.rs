@@ -2348,8 +2348,13 @@ impl Provider for FilesystemProvider {
                 // listings, so the engine can never delete them itself,
                 // and a directory holding nothing else is empty as far as
                 // the user is concerned.
-                reap_internal_files(&resolved);
-                match fs::remove_dir(&resolved) {
+                // With the folder locked: a move into it can rely on one
+                // of these files.
+                let removed = fs_ops::while_no_move_goes_into(&resolved, || {
+                    reap_internal_files(&resolved);
+                    fs::remove_dir(&resolved)
+                });
+                match removed {
                     Ok(()) => Ok(DeleteOutcome::Removed),
                     // All that is left in the folder is a disk that is
                     // mounted in it. No listing shows the disk, so the
@@ -2579,7 +2584,9 @@ fn place_in_trash(source: &Path, destination: &Path) -> io::Result<()> {
         // the cloud root. A file on another volume is on a disk that
         // was mounted inside the cloud folder after the scope check,
         // and such a file is not removed.
-        .and_then(|()| vapor_platform::fs_ops::atomic_noclobber_rename(source, destination));
+        .and_then(|()| {
+            vapor_platform::fs_ops::atomic_noclobber_rename_on_a_worker(source, destination)
+        });
     match placed {
         Err(error)
             if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(source).is_ok() =>
@@ -3471,7 +3478,10 @@ impl FilesystemUploadSession {
     /// `rm` that never propagated).
     fn commit(&mut self) -> Result<(), ProviderError> {
         if self.require_absent {
-            match vapor_platform::fs_ops::atomic_noclobber_rename(&self.temp_path, &self.target) {
+            match vapor_platform::fs_ops::atomic_noclobber_rename_on_a_worker(
+                &self.temp_path,
+                &self.target,
+            ) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let _ = fs::remove_file(&self.temp_path);
@@ -3514,7 +3524,14 @@ impl FilesystemUploadSession {
             .hash_guard
             .as_ref()
             .expect("the caller checked the guard");
-        match exchange_into_place(&self.temp_path, &self.target, guard, self.caps.as_ref()) {
+        let swap = vapor_platform::fs_ops::atomic_swap;
+        match exchange_into_place(
+            &self.temp_path,
+            &self.target,
+            guard,
+            self.caps.as_ref(),
+            swap,
+        ) {
             Ok(None) => Ok(()),
             Ok(Some(copy)) => {
                 crate::logging::warning(
@@ -3659,11 +3676,12 @@ fn exchange_into_place(
     target: &Path,
     guard: &HashGuard,
     caps: &dyn FilesystemCapabilities,
+    swap: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<Option<PathBuf>, ExchangeError> {
     let upload = fs::symlink_metadata(temp_path)
         .ok()
         .and_then(|metadata| file_node(&metadata));
-    match vapor_platform::fs_ops::atomic_swap(temp_path, target) {
+    match swap(temp_path, target) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             return Err(ExchangeError::NoExchange);
@@ -3672,6 +3690,16 @@ fn exchange_into_place(
             return Err(ExchangeError::TargetGone);
         }
         Err(error) => return Err(ExchangeError::Commit(error)),
+    }
+    if nothing_is_at(temp_path) {
+        // The upload is in place. Something removed the replaced file, or
+        // the volume said that it knows the call and made a plain rename.
+        // Nobody can compare that file any more.
+        crate::logging::warning(
+            "The version that an upload replaced was gone before Vapor could compare it; when another writer had just put it there, it is lost",
+            &[("path", target.display().to_string())],
+        );
+        return Ok(None);
     }
     let replaced = temp_path;
     let is_the_verified_file = fs::symlink_metadata(replaced).ok().is_some_and(|metadata| {
@@ -3694,7 +3722,7 @@ fn exchange_into_place(
     // that name when it ends, and the sweep of stale temp files removes
     // it later. Undo the exchange, so that the version is under the
     // name again and the upload loses the race in the usual way.
-    if vapor_platform::fs_ops::atomic_swap(temp_path, target).is_ok() {
+    if swap(temp_path, target).is_ok() {
         let holds_the_upload = fs::symlink_metadata(temp_path)
             .ok()
             .is_some_and(|metadata| upload.is_some() && file_node(&metadata) == upload);
@@ -4634,10 +4662,16 @@ mod tests {
         let ours = cloud.join("our-upload.tmp");
         fs::write(&ours, b"our edit").expect("stage ours");
 
-        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref())
-            .ok()
-            .expect("the commit lands")
-            .expect("the replaced version is kept");
+        let copy = exchange_into_place(
+            &ours,
+            &target,
+            &guard,
+            provider.caps.as_ref(),
+            vapor_platform::fs_ops::atomic_swap,
+        )
+        .ok()
+        .expect("the commit lands")
+        .expect("the replaced version is kept");
 
         assert_eq!(fs::read(&target).expect("target"), b"our edit");
         assert_eq!(fs::read(&copy).expect("copy"), b"their edit");
@@ -4650,6 +4684,31 @@ mod tests {
             "{name} is not the name of a copy of doc.txt"
         );
         assert!(!ours.exists(), "nothing stays under the temp name");
+    }
+
+    /// macOS 26 answers an exchange on a FAT32 card with OK and makes a
+    /// plain rename: the upload is in place, and no other writer came.
+    #[test]
+    fn an_exchange_that_was_a_plain_rename_is_no_other_writer() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let (target, ours) = (cloud.join("doc.txt"), cloud.join("our-upload.tmp"));
+        fs::write(&target, b"base").expect("seed target");
+        fs::write(&ours, b"our edit").expect("stage ours");
+        let verified = fs::metadata(&target).expect("stat");
+        let guard = HashGuard {
+            expected: hash_hex_of_bytes(b"base"),
+            verified_size_mtime: Some((verified.len(), verified.modified().expect("mtime"))),
+            verified_node: file_node(&verified),
+        };
+        let rename = |from: &Path, to: &Path| fs::rename(from, to);
+        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref(), rename)
+            .ok()
+            .expect("the commit lands");
+        assert_eq!(copy, None);
+        assert_eq!(fs::read(&target).expect("target"), b"our edit");
+        assert_eq!(fs::read_dir(&cloud).expect("cloud").count(), 1);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4676,10 +4735,16 @@ mod tests {
         let ours = cloud.join("our-upload.tmp");
         fs::write(&ours, b"our edit").expect("stage ours");
 
-        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref())
-            .ok()
-            .expect("the commit lands")
-            .expect("the replaced version is kept");
+        let copy = exchange_into_place(
+            &ours,
+            &target,
+            &guard,
+            provider.caps.as_ref(),
+            vapor_platform::fs_ops::atomic_swap,
+        )
+        .ok()
+        .expect("the commit lands")
+        .expect("the replaced version is kept");
 
         assert_eq!(fs::read(&target).expect("target"), b"our edit");
         assert_eq!(fs::read(&copy).expect("copy"), b"their edit");
@@ -4708,9 +4773,15 @@ mod tests {
         let ours = cloud.join("our-upload.tmp");
         fs::write(&ours, b"our edit").expect("stage ours");
 
-        let copy = exchange_into_place(&ours, &target, &guard, provider.caps.as_ref())
-            .ok()
-            .expect("the commit lands");
+        let copy = exchange_into_place(
+            &ours,
+            &target,
+            &guard,
+            provider.caps.as_ref(),
+            vapor_platform::fs_ops::atomic_swap,
+        )
+        .ok()
+        .expect("the commit lands");
 
         assert_eq!(copy, None);
         assert_eq!(fs::read(&target).expect("target"), b"our edit");
@@ -4841,6 +4912,31 @@ mod tests {
             )
             .expect_err("no such file");
         assert_eq!(gone.kind, vapor_shared::ProviderErrorKind::NotFound);
+    }
+
+    /// The cleanup before the removal of a folder waits for a move into
+    /// it, which can rely on a temp file there. Afterwards it takes the
+    /// file that a stop left.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_that_a_move_goes_into_is_not_removed_in_that_moment() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let provider = provider_at(dir.path());
+        let folder = dir.path().join("docs");
+        fs::create_dir(&folder).expect("folder");
+        let left = folder.join(format!("{}1", constants::provider::HOLD_FILE_PREFIX));
+        fs::write(&left, b"").expect("temp file");
+        let remove = || provider.delete(&RemotePath::new("docs").expect("path"), "op", None);
+
+        let moves = fs::File::open(&folder).expect("open folder");
+        moves.lock().expect("the lock of a move");
+        let error = remove().expect_err("a move goes into the folder");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert!(left.exists());
+
+        moves.unlock().expect("the move ends");
+        remove().expect("removed");
+        assert!(!folder.exists());
     }
 
     #[test]

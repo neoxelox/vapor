@@ -445,6 +445,11 @@ pub mod provider {
     /// enumeration and every changes feed hide these; the local ingest
     /// path filter drops them unconditionally.
     pub const TEMP_FILE_PREFIX: &str = ".vapor-tmp-";
+    /// The start of the name of the empty file that keeps a folder in
+    /// place while a move goes into it, on a disk that would lose the
+    /// file with the folder. It starts with [`TEMP_FILE_PREFIX`], and it
+    /// is there for the moment of the move.
+    pub const HOLD_FILE_PREFIX: &str = ".vapor-tmp-hold-";
     /// The root identity marker written once into a sync root when a
     /// profile adopts it (`docs/architecture/data-flow.md` §Root
     /// identity). Hidden from enumeration, feeds, and local ingest
