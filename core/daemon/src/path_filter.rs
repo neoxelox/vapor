@@ -1064,12 +1064,16 @@ impl EventPathFilter {
 /// folder. A rule can hide the file that it was, and an upload of a hidden
 /// file cannot be undone. So it stays on this device until the user gives it
 /// a name. No rule changes that.
+///
+/// The name is not read as the one of a copy: the user names the device, and
+/// that name can look like a time and an extension. A recovered file has no
+/// extension, and its name ends with a number.
 fn waits_for_a_name(path: &str) -> bool {
     let is_unknown = |name: &str| {
-        std::iter::successors(crate::conflict::parse_conflict_copy_name(name), |copy| {
-            crate::conflict::parse_conflict_copy_name(&copy.canonical_file_name)
-        })
-        .any(|copy| copy.canonical_file_name == constants::conflict::UNKNOWN_ORIGINAL)
+        name.strip_prefix(constants::conflict::UNKNOWN_ORIGINAL)
+            .and_then(|rest| rest.strip_prefix(constants::conflict::COPY_MARKER))
+            .and_then(|rest| rest.rsplit('-').next())
+            .is_some_and(|last| !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()))
     };
     path.contains(constants::conflict::UNKNOWN_ORIGINAL) && path.split('/').any(is_unknown)
 }
@@ -3158,9 +3162,20 @@ mod tests {
             (format!("{COPY}-2"), true),
             (format!("docs/{COPY}/in.txt"), true),
             (format!("{COPY}~conflict-mac-1766000000001"), true),
+            // The name of the device looks like a time and an extension.
+            (
+                "recovered-file~conflict-nas-001132123456.local-1766000000000".into(),
+                true,
+            ),
+            // The clock of the device was not set.
+            ("recovered-file~conflict-mac-86400000".into(), true),
             // The user gave it a name, or has a file of that name.
             ("plan.txt".into(), false),
             ("recovered-file".into(), false),
+            (
+                "recovered-file~conflict-mac-1766000000000.mp4".into(),
+                false,
+            ),
             (
                 "recovered-file.txt~conflict-mac-1766000000000".into(),
                 false,

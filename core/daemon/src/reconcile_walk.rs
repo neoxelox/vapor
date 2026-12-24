@@ -787,10 +787,11 @@ impl ReconcileWalker {
     /// its name, it comes back as a conflict copy and uploads like one.
     /// So does every such file of a `pull-only` profile: a copy is
     /// local-only content, which the mirror moves to the trash, where
-    /// it can be restored. Bytes that equal the file now at the original
-    /// name are dropped instead, when no program has them open
-    /// ([`crate::files_aside`]); `verdict` is that comparison, made off
-    /// the tick thread.
+    /// it can be restored. One whose name is not known gets the name of a
+    /// copy too, and stays on this device in each mode. Bytes that equal
+    /// the file now at the original name are dropped instead, when no
+    /// program has them open ([`crate::files_aside`]); `verdict` is that
+    /// comparison, made off the tick thread.
     fn recover_set_aside_file(
         &mut self,
         sync_mode: SyncMode,

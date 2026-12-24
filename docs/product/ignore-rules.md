@@ -223,10 +223,12 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
   for folders too: a folder with such a name never syncs, with
   everything in it.
 - A file named `recovered-file~conflict-<device>-<time>` never syncs. A
-  crash in the middle of a download can leave a file with a very long name
-  under a temporary one that has no room for it. Vapor brings the file back
-  under this name, and cannot tell whether a rule hides the file that it
-  was. Give it another name, and it syncs by the rules for that name.
+  file with a very long name, from about 180 bytes, can lose it: when a
+  crash stops a download, or when two devices edit the file at once and the
+  name has no room for the one of a conflict copy. Vapor brings the file
+  back under this name, and cannot tell whether a rule hides the file that
+  it was. No question asks about it. Give it another name, and it syncs by
+  the rules for that name.
   `vapor ignored` lists it with the rule `recovered-file~conflict-*`.
 
 ## When a rule changes

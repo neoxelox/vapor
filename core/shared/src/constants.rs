@@ -1048,8 +1048,8 @@ pub mod decision {
 /// device it names. Each copy is a `conflict` decision.
 pub mod conflict {
     pub const COPY_MARKER: &str = "~conflict-";
-    /// The name of a file that a stop left under a temporary name with no
-    /// room for the name that it had.
+    /// The name of a file that was left under a temporary name with no room
+    /// for the name that it had. Its copy name asks no question.
     pub const UNKNOWN_ORIGINAL: &str = "recovered-file";
     /// The rule that keeps such a file on this device, as `vapor ignored`
     /// names it.
