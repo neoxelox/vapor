@@ -49,7 +49,7 @@ use crate::retry::RetryFailureKind;
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableIntentRecord, DurableStateDb, StateDbError};
 use crate::timeline::{FileAction, FileDirection, SyncedFile};
-use crate::trash::{SizeAndTime, size_and_time};
+use crate::trash::{Disposition, SizeAndTime, Takes, size_and_time};
 use crate::workgate::WorkgateSnapshot;
 use crate::{DaemonApp, workgate::WorkClass};
 
@@ -1021,6 +1021,9 @@ enum PlanOutcome {
     DiscardOnWorker {
         cloud_folder_waits: bool,
         what: DiscardOf,
+        /// The file that the plan compared with the sync index. `None`
+        /// for a folder, and for a removal that compares nothing.
+        judged: Option<SizeAndTime>,
     },
     /// A cloud deletion is about to remove a local file, and the cloud
     /// root is not known to be the folder the profile adopted. The
@@ -2375,6 +2378,7 @@ impl StagedExecutor {
             PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits,
                 what,
+                judged,
             } => {
                 if self.discard_copy_must_wait(app, state_db, &intent, now, report)? {
                     return Ok(None);
@@ -2388,6 +2392,7 @@ impl StagedExecutor {
                         mirror_delete: false,
                         cloud_folder_waits,
                         what,
+                        judged,
                     },
                     now_inst,
                 )
@@ -3301,6 +3306,22 @@ impl StagedExecutor {
                     self.complete(state_db, &intent, report)?;
                     Ok(None)
                 }
+                // A program saved the file two times while the worker
+                // moved it. The first one is a conflict copy, and it goes
+                // up. The other one is at the path and is planned again.
+                ProviderJobOutcome::LocalWork(Err(LocalWorkError::KeptAsACopy {
+                    copy,
+                    message,
+                })) => {
+                    state_db.enqueue_intents_coalesced(
+                        &[(copy, PendingIntentKind::Upload, now)],
+                        crate::safeguards::IntentSource::Fresh,
+                    )?;
+                    report.conflict_paths.push(intent.path.clone());
+                    wait_for_the_file_to_stay(state_db, &intent, &message, now)?;
+                    report.retried += 1;
+                    Ok(None)
+                }
                 ProviderJobOutcome::LocalWork(Err(LocalWorkError::MovedInPart)) => {
                     state_db.requeue_leased(intent.id, now, None)?;
                     report.retried += 1;
@@ -4151,6 +4172,7 @@ impl StagedExecutor {
             env,
             state_db,
             &intent.path,
+            None,
             &LocalHashes::default(),
             LinkInTheRemoval::Stays,
             now,
@@ -4159,6 +4181,7 @@ impl StagedExecutor {
             PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits,
                 what,
+                judged,
             } => {
                 if self.discard_copy_must_wait(app, state_db, intent, now, report)? {
                     return Ok(None);
@@ -4173,6 +4196,7 @@ impl StagedExecutor {
                         mirror_delete: true,
                         cloud_folder_waits,
                         what,
+                        judged,
                     },
                     now_inst,
                 );
@@ -4963,10 +4987,11 @@ impl StagedExecutor {
         let trash = env.trash.cloned();
         let local_root = env.local_root.map(Path::to_path_buf);
         let path = intent.path.clone();
-        // The planner judged the file as it is now. The worker may get
-        // to it later, and a save in between is a file nobody judged:
-        // the worker looks again and leaves such a file alone.
-        let judged = size_and_time(&path);
+        // The worker may get to the file later, and a save in between is
+        // a file nobody judged: the worker looks again and leaves such a
+        // file alone. A plan that compared the file says which one it
+        // was; any other plan takes the file as it is now.
+        let judged = kind.judged.or_else(|| size_and_time(&path));
         let reason = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
             constants::trash::REASON_CLOUD_DELETE
         } else {
@@ -4980,10 +5005,25 @@ impl StagedExecutor {
         let hides = env.path_filter.cloned();
         let rules_are_unknown = {
             let (filter, path, kind) = (env.path_filter.cloned(), path.clone(), intent.kind);
+            let root = local_root.clone();
             move || {
-                filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter.may_start(&path, kind))
+                filter.as_ref().is_some_and(|filter| {
+                    !filter.may_start(&path, kind)
+                        || root.as_deref().is_some_and(|root| {
+                            let spelling = std::cell::OnceCell::new();
+                            hidden_under_the_spelling_of_the_disk(
+                                filter,
+                                root,
+                                &path,
+                                &[false, true],
+                                || {
+                                    spelling.get_or_init(|| {
+                                        crate::name_collision::local_spelling(&path)
+                                    })
+                                },
+                            )
+                        })
+                })
             }
         };
         self.jobs.dispatch(
@@ -10294,6 +10334,11 @@ fn continue_apply_remote_delete(
         };
     }
     let cloud_holds_a_folder = the_probe_found_a_cloud_folder(probe);
+    #[cfg(test)]
+    hooks::run(&hooks::AT_THE_LOOK_OF_A_REMOVAL);
+    // Read before the comparison: a file that a program saves from here
+    // on is another one than the file that is compared.
+    let judged = size_and_time(&intent.path);
     match deletion_loses_to_local_state(state_db, intent, &probe.local_hashes) {
         Ok(Some(reason)) => {
             // The file that stays can have the name of a synced folder
@@ -10320,13 +10365,15 @@ fn continue_apply_remote_delete(
         env,
         state_db,
         &intent.path,
+        judged,
         &probe.local_hashes,
         LinkInTheRemoval::Stays,
         now,
     ) {
-        PlanOutcome::DiscardOnWorker { what, .. } => PlanOutcome::DiscardOnWorker {
+        PlanOutcome::DiscardOnWorker { what, judged, .. } => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: cloud_holds_a_folder,
             what,
+            judged,
         },
         other => other,
     };
@@ -10649,6 +10696,7 @@ fn continue_mirror_remote_delete(
         env,
         state_db,
         &intent.path,
+        None,
         &LocalHashes::default(),
         if cloud_holds_the_name {
             LinkInTheRemoval::GivesWay
@@ -10657,9 +10705,10 @@ fn continue_mirror_remote_delete(
         },
         now,
     ) {
-        PlanOutcome::DiscardOnWorker { what, .. } => PlanOutcome::DiscardOnWorker {
+        PlanOutcome::DiscardOnWorker { what, judged, .. } => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: cloud_holds_a_folder,
             what,
+            judged,
         },
         other => other,
     };
@@ -12084,12 +12133,14 @@ fn local_root_is_in_doubt(env: &ExecutionEnv<'_>, state_db: &DurableStateDb) -> 
 
 /// What a discard on a worker is: whether it counts as a removal of a
 /// strict mirror, whether the cloud holds a folder under the name
-/// (see [`PlanOutcome::DiscardOnWorker`]), and what it takes.
+/// (see [`PlanOutcome::DiscardOnWorker`]), what it takes, and the file
+/// that the plan judged.
 #[derive(Clone, Copy)]
 struct DiscardKind {
     mirror_delete: bool,
     cloud_folder_waits: bool,
     what: DiscardOf,
+    judged: Option<SizeAndTime>,
 }
 
 /// The files and the folders that a worker removed on this device, one
@@ -12152,7 +12203,7 @@ impl RemovedByWorker {
 fn discard_on_worker(
     trash: Option<&crate::trash::LocalTrash>,
     path: &Path,
-    judged: Option<(u64, Option<SystemTime>)>,
+    judged: Option<SizeAndTime>,
     reason: &str,
     at: SystemTime,
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
@@ -12166,17 +12217,29 @@ fn discard_on_worker(
         return Err(why_a_worker_stopped(rules_are_unknown));
     }
     a_link_took_a_folder_above(local_root, path)?;
+    let changed = || {
+        format!(
+            "{} changed while its removal waited for a worker",
+            path.display()
+        )
+    };
+    if judged.is_some() && size_and_time(path) != judged {
+        return Err(LocalWorkError::ChangedWhileCopied(changed()));
+    }
+    let takes = judged.map_or(Takes::WhatIsThere, Takes::TheJudged);
     let (done, failed) = match trash {
-        Some(_) if judged.is_some() && size_and_time(path) != judged => {
-            return Err(LocalWorkError::ChangedWhileCopied(format!(
-                "{} changed while its removal waited for a worker",
-                path.display()
-            )));
-        }
-        Some(trash) => (
-            trash.discard(path, reason, at, &may_go_on).map(|_| ()),
-            "cannot move to the trash",
-        ),
+        Some(trash) => match trash.discard_only(path, takes, reason, at, &may_go_on) {
+            Ok(Disposition::Kept(at)) if at == path => {
+                return Err(LocalWorkError::ChangedWhileCopied(changed()));
+            }
+            Ok(Disposition::Kept(copy)) => {
+                return Err(LocalWorkError::KeptAsACopy {
+                    copy,
+                    message: changed(),
+                });
+            }
+            done => (done.map(|_| ()), "cannot move to the trash"),
+        },
         // No trash: the removal itself, which never enters a disk
         // mounted in the folder.
         None => (fs_ops::remove_on_one_volume(path), "cannot remove"),
@@ -12592,10 +12655,15 @@ enum LinkInTheRemoval {
 /// two-way path walks it and removes only synced-and-unchanged files,
 /// preserving (and re-uploading) the rest. One-way pull is a strict
 /// mirror and removes the tree unconditionally.
+///
+/// `judged` is the file at `path` that the caller compared with the sync
+/// index. The removal takes that file only: one that a program saved
+/// since then stays and goes up. A mirror compares nothing and has none.
 fn apply_remote_delete_locally(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
     path: &Path,
+    judged: Option<SizeAndTime>,
     local_hashes: &LocalHashes,
     link: LinkInTheRemoval,
     now: SystemTime,
@@ -12607,11 +12675,16 @@ fn apply_remote_delete_locally(
     if local_root_is_in_doubt(env, state_db) {
         return PlanOutcome::LocalRootSuspect;
     }
+    #[cfg(test)]
+    hooks::run(&hooks::AT_THE_LOOK_OF_A_REMOVAL);
     // The same for the ignore rules: with rules that nobody knows, the
     // path can hold what the user hid.
+    // Its folder can have got a spelling that a rule hides, too. Both go
+    // back to the planner, which waits for the rules or ends the removal.
     if env
         .path_filter
         .is_some_and(|filter| !filter.may_start(path, PendingIntentKind::ApplyRemoteDelete))
+        || is_spelled_hidden_here(env, path, &[false, true])
     {
         return PlanOutcome::RulesNotKnown;
     }
@@ -12652,10 +12725,30 @@ fn apply_remote_delete_locally(
                 return PlanOutcome::DiscardOnWorker {
                     cloud_folder_waits: false,
                     what: DiscardOf::Folder,
+                    judged: None,
                 };
             }
-            match discard_local(env, path, now) {
-                Ok(()) => {
+            // With no file at the path when the caller compared it, the one
+            // that is there now came after that look.
+            let came_later = judged.is_none() && env.sync_mode == vapor_shared::SyncMode::TwoWay;
+            let discarded = if came_later {
+                Ok(Discarded::AnotherOneStays(path.to_path_buf()))
+            } else {
+                discard_local(env, path, judged, now)
+            };
+            match discarded {
+                Ok(Discarded::AnotherOneStays(at)) => {
+                    match upload_what_stays(state_db, path, &at, now) {
+                        Ok(()) => PlanOutcome::Noop(
+                            "a program saved the file while Vapor removed it; it stays and goes up",
+                        ),
+                        Err(message) => PlanOutcome::Fail {
+                            failure: RetryFailureKind::Transient,
+                            message,
+                        },
+                    }
+                }
+                Ok(Discarded::Gone) => {
                     let _ = env.tags.remove(path);
                     env.local_echoes.record_delete(path_key(path), now);
                     note_removed_here(env, path, false);
@@ -12670,6 +12763,7 @@ fn apply_remote_delete_locally(
                     PlanOutcome::DiscardOnWorker {
                         cloud_folder_waits: false,
                         what: DiscardOf::File,
+                        judged,
                     }
                 }
                 Err(error) => PlanOutcome::Fail {
@@ -12693,16 +12787,57 @@ fn note_removed_here(env: &mut ExecutionEnv<'_>, path: &Path, is_folder: bool) {
         .push(SyncedFile::removed(path, FileDirection::Down, cause).as_folder(is_folder));
 }
 
+/// What [`discard_local`] did with the file at a path.
+enum Discarded {
+    /// The file is gone, or in the trash.
+    Gone,
+    /// It is not the file that was judged, and it is at this path: its
+    /// own, or the one of a conflict copy.
+    AnotherOneStays(PathBuf),
+}
+
+/// Queues the upload of a file that a program saved while Vapor removed
+/// its older version, and that is `at` this path now. As a conflict copy
+/// it leaves its name to a file that was saved after it, which goes up
+/// too.
+fn upload_what_stays(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    at: &Path,
+    now: SystemTime,
+) -> Result<(), String> {
+    let mut stays = vec![(path.to_path_buf(), PendingIntentKind::Upload, now)];
+    if at != path {
+        stays.push((at.to_path_buf(), PendingIntentKind::Upload, now));
+    }
+    state_db
+        .enqueue_intents_coalesced(&stays, crate::safeguards::IntentSource::Fresh)
+        .map(|_| ())
+        .map_err(|error| format!("cannot queue the upload of {}: {error}", at.display()))
+}
+
 /// Removes a local file or directory the way the configuration asks:
 /// into the trash when there is one, else by unlinking. A `pull-only`
 /// mirror removal and a cloud deletion applied in `two-way` are the
-/// two reasons, and the trash entry records which.
-fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::io::Result<()> {
+/// two reasons, and the trash entry records which. With `judged`, only
+/// that file goes.
+fn discard_local(
+    env: &ExecutionEnv<'_>,
+    path: &Path,
+    judged: Option<SizeAndTime>,
+    now: SystemTime,
+) -> std::io::Result<Discarded> {
     let Some(trash) = env.trash else {
         // A file, unlinked through its folder. A folder never comes
         // here: its removal walks it, on a worker.
-        return fs_ops::remove_on_one_volume(path);
+        if judged.is_some()
+            && size_and_time(path).is_some_and(|now_there| Some(now_there) != judged)
+        {
+            return Ok(Discarded::AnotherOneStays(path.to_path_buf()));
+        }
+        return fs_ops::remove_on_one_volume(path).map(|()| Discarded::Gone);
     };
+    let takes = judged.map_or(Takes::WhatIsThere, Takes::TheJudged);
     let reason = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
         constants::trash::REASON_CLOUD_DELETE
     } else {
@@ -12710,8 +12845,9 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
     };
     // Never a copy here: this is the tick thread, and a copy reads
     // the file. `CrossesDevices` tells the caller to use a worker.
-    match trash.discard_without_copy(path, reason, now)? {
-        crate::trash::Disposition::Managed(id) => crate::logging::info(
+    match trash.discard_without_copy(path, takes, reason, now)? {
+        Disposition::Kept(at) => return Ok(Discarded::AnotherOneStays(at)),
+        Disposition::Managed(id) => crate::logging::info(
             "Moved a file Vapor removed on this device to the trash",
             &[
                 ("path", path.display().to_string()),
@@ -12719,7 +12855,7 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
                 ("reason", reason.to_string()),
             ],
         ),
-        crate::trash::Disposition::System(landed) => crate::logging::info(
+        Disposition::System(landed) => crate::logging::info(
             "Moved a file Vapor removed on this device to the user's trash",
             &[
                 ("path", path.display().to_string()),
@@ -12727,9 +12863,9 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
                 ("reason", reason.to_string()),
             ],
         ),
-        crate::trash::Disposition::Removed => {}
+        Disposition::Removed => {}
     }
-    Ok(())
+    Ok(Discarded::Gone)
 }
 
 /// Two-way guarded recursive delete of a remotely-removed directory.
@@ -12766,6 +12902,7 @@ fn guarded_remove_dir(
         Ok(Left::OsFilesForAWorker) => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: false,
             what: DiscardOf::OsFilesOfAFolder,
+            judged: None,
         },
         Err(message) => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
@@ -12862,8 +12999,13 @@ fn remove_dir_preserving_unsynced(
                     .mark_sync_index_hidden(&child, now)
                     .map_err(|error| format!("cannot mark the row of a hidden file: {error}"))?;
             } else if child_delete_is_safe(state_db, &child, &metadata, local_hashes)? {
-                match discard_local(env, &child, now) {
-                    Ok(()) => {
+                let judged = (metadata.len(), metadata.modified().ok());
+                match discard_local(env, &child, Some(judged), now) {
+                    Ok(Discarded::AnotherOneStays(at)) => {
+                        kept = true;
+                        upload_what_stays(state_db, &child, &at, now)?;
+                    }
+                    Ok(Discarded::Gone) => {
                         let _ = env.tags.remove(&child);
                         env.local_echoes.record_delete(path_key(&child), now);
                         forget_deleted_path(state_db, &child);
@@ -12913,8 +13055,8 @@ fn remove_dir_preserving_unsynced(
     // go with it: something can stay there, and then they stay too.
     if !kept && !need_a_worker {
         for os_file in os_files {
-            match discard_local(env, &os_file, now) {
-                Ok(()) => env.local_echoes.record_delete(path_key(&os_file), now),
+            match discard_local(env, &os_file, None, now) {
+                Ok(_) => env.local_echoes.record_delete(path_key(&os_file), now),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 // The trash is on another volume and takes a copy. The
                 // other files of an OS here go the same way, so none is
@@ -13393,6 +13535,9 @@ mod hooks {
         pub(super) static AFTER_THE_LANDING: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_AN_ASIDE_GOES: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_A_LOCAL_MOVE: Hook = const { RefCell::new(None) };
+        /// Runs before the comparison of a file that the cloud removed,
+        /// and before each removal here that acts on such an answer.
+        pub(super) static AT_THE_LOOK_OF_A_REMOVAL: Hook = const { RefCell::new(None) };
     }
 
     pub(super) fn set(hook: &'static LocalKey<Hook>, act: impl FnMut() + 'static) {
@@ -30414,6 +30559,7 @@ mod tests {
                     &mut env,
                     &mut fixture.state_db,
                     &root.join(removed),
+                    None,
                     &LocalHashes::default(),
                     LinkInTheRemoval::Stays,
                     now,
@@ -35203,6 +35349,206 @@ mod tests {
         assert!(!row.matches_local(size_bytes, modified_at));
     }
 
+    /// The trash of the user, the trash of Vapor, and no trash.
+    fn each_kind_of_trash(fixture: &Fixture) -> [(&'static str, crate::trash::LocalTrash); 3] {
+        let folder = |name: &str| fixture.local_root.with_file_name(name);
+        let of = |enabled, use_system| {
+            crate::trash::LocalTrash::new(
+                "default",
+                folder("trash"),
+                crate::trash::TrashSettings {
+                    enabled,
+                    use_system,
+                    ..crate::trash::TrashSettings::default()
+                },
+                Arc::new(vapor_platform::InMemoryTrashBin::new(folder("bin"))),
+            )
+            .with_copies_named_after("testdev")
+        };
+        [
+            ("the trash of the user", of(true, true)),
+            ("the trash of Vapor", of(true, false)),
+            ("no trash", of(false, false)),
+        ]
+    }
+
+    fn assert_both_trashes_are_empty(fixture: &Fixture, case: &str) {
+        assert!(names_in_the_trash(fixture).is_empty(), "{case}");
+        let bin = fixture.local_root.with_file_name("bin");
+        assert!(!bin.exists() || names_in(&bin).is_empty(), "{case}");
+    }
+
+    #[test]
+    fn a_file_saved_while_its_removal_takes_it_away_stays_and_goes_up() {
+        for index in 0..3 {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let local = root.join("doc.txt");
+            seed_synced_file(&mut fixture, &local, b"synced");
+            let (case, mut trash) = each_kind_of_trash(&fixture)
+                .into_iter()
+                .nth(index)
+                .expect("a trash");
+            let saved = local.clone();
+            trash.before_move = Some(Arc::new(one_time(move || save(&saved, b"saved between"))));
+            fixture.trash = Some(Arc::new(trash));
+
+            let report = run_one(
+                &mut fixture,
+                "doc.txt",
+                PendingIntentKind::ApplyRemoteDelete,
+            );
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(
+                std::fs::read(&local).expect("the saved file stays"),
+                b"saved between",
+                "{case}"
+            );
+            assert_eq!(bodies_in(&root), ["saved between"], "{case}");
+            assert!(nothing_waits_aside(&root), "{case}");
+            assert_both_trashes_are_empty(&fixture, case);
+            assert_eq!(
+                queued_kinds(&fixture),
+                vec![(PendingIntentKind::Upload, local)],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_saved_two_times_while_its_removal_takes_it_away_stays_with_a_conflict_copy() {
+        for index in 0..3 {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let local = root.join("doc.txt");
+            seed_synced_file(&mut fixture, &local, b"synced");
+            let (case, mut trash) = each_kind_of_trash(&fixture)
+                .into_iter()
+                .nth(index)
+                .expect("a trash");
+            let (first, second) = (local.clone(), local.clone());
+            trash.before_move = Some(Arc::new(one_time(move || save(&first, b"first save"))));
+            trash.after_move = Some(Arc::new(one_time(move || save(&second, b"second save"))));
+            fixture.trash = Some(Arc::new(trash));
+
+            let report = run_one(
+                &mut fixture,
+                "doc.txt",
+                PendingIntentKind::ApplyRemoteDelete,
+            );
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(
+                std::fs::read(&local).expect("the last save"),
+                b"second save",
+                "{case}"
+            );
+            assert_eq!(bodies_in(&root), ["first save", "second save"], "{case}");
+            assert!(nothing_waits_aside(&root), "{case}");
+            assert_both_trashes_are_empty(&fixture, case);
+            let copies = fixture.conflict_copies_of("doc");
+            assert_eq!(copies.len(), 1, "{case}");
+            let queued = queued_kinds(&fixture);
+            for goes_up in [local, copies[0].clone()] {
+                assert!(
+                    queued.contains(&(PendingIntentKind::Upload, goes_up)),
+                    "{case}: {queued:?}"
+                );
+            }
+        }
+    }
+
+    /// A program replaces the file: it is away while the removal looks at
+    /// it, and back when the removal acts. Nobody compared that file.
+    #[test]
+    fn a_file_that_comes_after_the_look_of_a_removal_stays_and_goes_up() {
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        fixture.trash = Some(Arc::new(
+            each_kind_of_trash(&fixture)
+                .into_iter()
+                .nth(1)
+                .expect("the trash of Vapor")
+                .1,
+        ));
+        let (saved, mut before) = (local.clone(), true);
+        hooks::set(&hooks::AT_THE_LOOK_OF_A_REMOVAL, move || {
+            if std::mem::take(&mut before) {
+                std::fs::remove_file(&saved).expect("away for a moment");
+            } else {
+                save(&saved, b"saved between");
+            }
+        });
+
+        let report = run_one(
+            &mut fixture,
+            "doc.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+        assert!(names_in_the_trash(&fixture).is_empty());
+        assert_eq!(
+            queued_kinds(&fixture),
+            vec![(PendingIntentKind::Upload, local)]
+        );
+    }
+
+    #[test]
+    fn a_file_saved_while_the_removal_of_its_folder_takes_it_away_stays_and_goes_up() {
+        let mut fixture = Fixture::new();
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir(&inbox).expect("folder");
+        let local = inbox.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let [_, (_, mut trash), _] = each_kind_of_trash(&fixture);
+        let saved = local.clone();
+        trash.before_move = Some(Arc::new(one_time(move || save(&saved, b"saved between"))));
+        fixture.trash = Some(Arc::new(trash));
+
+        let report = run_one(&mut fixture, "Inbox", PendingIntentKind::ApplyRemoteDelete);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+        assert!(names_in_the_trash(&fixture).is_empty());
+        assert!(
+            queued_kinds(&fixture).contains(&(PendingIntentKind::Upload, local)),
+            "{:?}",
+            queued_kinds(&fixture)
+        );
+    }
+
+    /// The trash is on another volume, so a worker makes the copy. The
+    /// program saves the file after the plan compared it and before the
+    /// worker gets to it.
+    #[test]
+    fn a_file_saved_before_a_worker_gets_to_its_removal_stays() {
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("doc.txt");
+        seed_synced_file(&mut fixture, &local, b"synced");
+        let mut trash = a_trash_on_another_volume(&fixture);
+        // The first move is the try of the plan.
+        let saved = local.clone();
+        trash.before_move = Some(Arc::new(one_time(move || save(&saved, b"saved between"))));
+        fixture.trash = Some(Arc::new(trash));
+
+        let report = run_one(
+            &mut fixture,
+            "doc.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+
+        run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+        assert_eq!(std::fs::read(&local).expect("it stays"), b"saved between");
+        assert!(names_in_the_trash(&fixture).is_empty());
+    }
+
     /// A rule that hides `photos` and not `Photos`. One with no wildcard
     /// takes the capitals as the volume does, and hides both.
     const HIDES_THE_LOWER_SPELLING: &str = "[!A-Z]hotos/";
@@ -35285,6 +35631,71 @@ mod tests {
                 assert_eq!(bodies_in(&photos), ["an edit that does not sync"], "{case}");
                 assert!(!staging.exists(), "{case}: the payload goes");
                 assert!(nothing_waits_aside(&photos), "{case}");
+            }
+        }
+    }
+
+    /// The user gives a folder a spelling that a rule hides while Vapor
+    /// asks the cloud about a removal in it, or while a worker has the
+    /// removal. The file is hidden from then on, so it stays.
+    #[test]
+    fn a_removal_takes_nothing_under_a_spelling_that_a_rule_hides_since_it_began() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            for (removed, on_a_worker) in [
+                ("Photos/a.txt", false),
+                ("Photos", false),
+                ("Photos/a.txt", true),
+            ] {
+                let case = format!("{removed}, on a worker: {on_a_worker}, {sync_mode:?}");
+                let mut fixture = Fixture::new();
+                fixture.sync_mode = sync_mode;
+                let root = fixture.local_root.clone();
+                if !crate::name_collision::folds_case_at(&root) {
+                    // Two spellings are two folders on this volume.
+                    return;
+                }
+                hide(&mut fixture, &[HIDES_THE_LOWER_SPELLING]);
+                std::fs::create_dir(root.join("Photos")).expect("folder");
+                let local = root.join("Photos/a.txt");
+                seed_synced_file(&mut fixture, &local, b"synced");
+                let folder = root.clone();
+                let respell = one_time(move || {
+                    std::fs::rename(folder.join("Photos"), folder.join("photos"))
+                        .expect("other capitals");
+                });
+                let mut trash = if on_a_worker {
+                    a_trash_on_another_volume(&fixture)
+                } else {
+                    let [_, (_, trash), _] = each_kind_of_trash(&fixture);
+                    trash
+                };
+                if on_a_worker {
+                    // The first move is the try of the plan.
+                    trash.before_move = Some(Arc::new(respell));
+                } else {
+                    hooks::set(&hooks::AT_THE_LOOK_OF_A_REMOVAL, respell);
+                }
+                fixture.trash = Some(Arc::new(trash));
+
+                let report = run_one(&mut fixture, removed, PendingIntentKind::ApplyRemoteDelete);
+                assert_eq!(report.failed, 0, "{case}");
+                run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+
+                assert_eq!(
+                    names_in(&root),
+                    ["photos"],
+                    "{case}: the folder has its new capitals"
+                );
+                assert_eq!(
+                    std::fs::read(root.join("photos/a.txt")).expect("it stays"),
+                    b"synced",
+                    "{case}"
+                );
+                assert!(names_in_the_trash(&fixture).is_empty(), "{case}");
+                hooks::set(&hooks::AT_THE_LOOK_OF_A_REMOVAL, || {});
             }
         }
     }

@@ -2336,12 +2336,67 @@ When local and remote versions of the same path diverge (both sides modified, or
 - **Rename-during-conflict.** If the loser is renamed by the user or remote during the conflict write, the conflict copy still lands at the resolved fallback path; the user-initiated rename becomes a separate follow-up intent through the normal scheduler.
 - **Deletion against a change.** If one side has deleted the path while the other side has a modified version, the modification wins and is written to the original canonical path (no conflict suffix). "Delete wins" is never the default: data preservation always wins over deletion, and no modification time is compared to decide it. A local copy that is exactly what the index last synced is not a modification: when its cloud object is found gone at upload time (a watcher reported the file again just as the cloud deleted it), the deletion applies here through the executor's own guard and the trash instead of a re-upload that would undo it and whose own events the feed would read as echoes. An upload the user asked for (the merge after a root answer) carries `approved` and is never read that way. A change that lands in the cloud after a deletion read the object, and before its request, wins too: the provider removes only the object that the deletion compared, and the changed object stays and comes down (§Local to remote, item 13).
 - **Determinism.** All inputs to the suffix (device_id, timestamp_ms) must be derivable from durable state or event metadata, so the same conflict replayed on the same device produces the same conflict path across daemon restarts.
-- **A stop between the two steps.** The local version is first set aside under a temporary name that carries the original name, and the cloud's version is then downloaded under the name. A daemon that stops between the two loses nothing: the next reconcile walk finds the set-aside file, and its comparison of the folder leaves the name alone. When nothing is at the name, the file goes back there and is compared again, so the empty name is never read as a removal made on this device. When the name holds other bytes, the set-aside file gets its conflict-copy name. In `pull-only` the file always gets its conflict-copy name, which the mirror sends to the trash, and the cloud's version comes to the name. A name too long to fit in the temporary name is not carried there. The walk then compares the empty name as usual: the cloud's version differs from the index row, so it comes to the name and no removal is read, and the set-aside file becomes a conflict copy named `recovered-file`.
+- **A stop between the two steps.** The local version is first set aside under a temporary name that carries the original name, and the cloud's version is then downloaded under the name. A daemon that stops between the two loses nothing: the next reconcile walk finds the set-aside file, and its comparison of the folder leaves the name alone. A file or a folder that a removal with the trash off set aside comes back the same way. When nothing is at the name, the file goes back there and is compared again, so the empty name is never read as a removal made on this device. When the name holds other bytes, the set-aside file gets its conflict-copy name. In `pull-only` the file always gets its conflict-copy name, which the mirror sends to the trash, and the cloud's version comes to the name. A name too long to fit in the temporary name is not carried there. The walk then compares the empty name as usual: the cloud's version differs from the index row, so it comes to the name and no removal is read, and the set-aside file becomes a conflict copy named `recovered-file`.
 - **A copy after an upload race.** When the upload of this device loses the race, the tick removes the index row of the path, queues the download of the cloud's version and the upload of the copy, and saves. Only then does the local file move to its conflict name, and work at either name waits for that rename. A daemon that stops before the save keeps the file at its name with its row, and the upload runs again. One that stops after the save keeps the file at its name with no row, and the download that waits keeps both versions.
 - **One writer and a stop after its upload.** A daemon that stops after an upload landed and before it recorded the outcome finds its own write in the cloud at the next start, and the user may have saved the file again by then (while no daemon ran, or in the seconds after the start). Both sides then differ from the index row, and that is no conflict: the upload read the local file, so every later save is newer than what the cloud holds. The engine knows such a write by a record of its own. In `two-way`, the tick that sends an upload writes the record of the local path into the state database: the op-id of the upload and the content hash of what it sends (`state-schema-migrations.md`). The next outcome of the path removes it. A try that lands nothing because its file changed, while it was read or after its hash was read, takes its own op-id out of the record, so a file that a program keeps writing does not push an earlier upload that landed out of the record. An upload that the engine stops before it asks the provider writes no try. The record holds the hash that the planner read, and a provider commits only bytes with that hash (§Local to remote, item 12), so an object that an upload of the record made holds what the record says. The record lives next to the index row of its path: whatever removes a row removes the record of its path, and a row that moves to another path (a folder that got another name on either side) takes the record with it, with its times. A cloud object holds an upload of this install with no recorded outcome when its tag is a recorded op-id of that path, its hash is the recorded hash, and the index row holds another op-id and is not newer than the record. A path with no index row has had none since the record, since a row never leaves without its record: that is the first upload of a new file, and it is proved the same way. The upload gate then sends the local file over the object, guarded by the hash of the object, also when the file holds the content of the last sync again; a download of the object fetches nothing and queues that upload instead. Only another writer makes a conflict: another device or another install (another op-id), a program that kept the tag and wrote other bytes (another hash), a program that moved the object of another file here (an op-id recorded for another path), an older object that came back with its old tag (a row newer than the record), or a writer that slipped in before the guarded write (the guard catches it). With no proof, the pair is compared as before, and the newest save and the write that landed are both kept, as a copy named after this device: an upload of an older build; a state database that was set aside (the records go with it); a path with a line break in its name, or one too long for an entry of the state database (it gets no record); and a record that could not be written (the log has a warning, and the upload goes all the same). One limit goes the other way. Two uploads of one path land and neither outcome is recorded, and later a restore in the cloud brings back the object of the first one, with its tag. Both uploads are newer than the index row, so the record proves the restored object, and the newest save goes over it instead of a copy. The restored content is an older save of this device, and the backup that it came from still holds it. A version restore in Google Drive does not bring back the tag; a restore from a backup of a cloud folder on a disk that keeps the extended attributes does. It takes two lost outcomes and such a restore. A deletion reads the record too: a file that the user deletes after such an upload, while the daemon runs or while none does, leaves the cloud when the object is exactly what the record says (§Local to remote, item 13). The record is part of the transaction of its tick, and the upload leaves only once that tick is saved, on a disk as on Google Drive: a kill of the daemon while the upload is out does not lose the record. The state database writes its log to the disk at checkpoints and not at each commit, so a loss of power can still take the last saved ticks with it. Such an upload then has no proof, and both versions are kept. A name that an ignore rule hides loses its records, as its row loses its weight: a file removed under the rule was not removed from sync. The provider is told of the write that landed either way (§The check after a Google Drive overwrite).
 - **A guard that fails while the upload is on its way.** A guarded upload whose cloud object changed before the commit lands nothing. The refusal does not say what the object holds now, so the engine reads the object one time, on a worker, and the upload gate judges it. What the planner knew of the object counts no longer, and neither does the index row: the one base is what the refused upload was to replace. The same bytes as this device sends are no conflict: another device sent the same edit, the index row takes the object as it is, and nothing is sent. An object that still holds what the upload was to replace was written again with the same content, so the upload goes one more time with the same guard. An object that is gone is a deletion against a change, so the edit goes to the cloud as a new file. An object that holds an earlier upload of this device that no index row recorded gets the newer save, with a guard. A folder under the name is a file against a folder, and the walk of the folder above decides. Other bytes keep both. An upload that goes out again after that look has a guard too, and a second guard that fails keeps both, so a file that another device writes again and again never holds this device in a loop.
 - **Two uploads that land in the same moment.** The guard of an upload is a check of what the cloud holds, then the write. A second device can write between the two, and both uploads then land: the later one replaced a version that its device never compared. That version is not lost. It stays next to the file as a copy named `{stem}~conflict-replaced-{timestamp_ms}{ext}`, where `replaced` stands in the place of a device id because no device chose to make the copy, and the time is when the replaced version was written. The copy syncs to every device like any file and joins the `conflict` decision of the file. The filesystem provider commits a guarded overwrite as an exchange of two files, so the file it replaced is in its hands at once; a volume with no such exchange keeps the check as its one protection. Version 3 of the Google Drive API has no conditional write of content, so the Drive provider reads the versions of the file after the upload (§The check after a Google Drive overwrite).
 - **A conflict that cannot finish yet.** A keep-both whose download fails (the cloud is away) puts the local version back under its name and is tried again; the local file is never left only under a temporary name.
+
+### A save in the middle of a step
+
+Vapor looks at a file on this device, decides, and then renames or
+removes it by its path. A program can save the file between the two.
+Nobody compared the file that it saved, so each step keeps it:
+
+- **No rename replaces a file.** The payload of a download in
+  `two-way`, a file that goes back to its name, and a conflict copy get
+  their name with a rename that refuses a name that is taken
+  (`fs_ops::atomic_noclobber_rename`). A conflict copy then takes the
+  next free name.
+- **A landing tries three times.** It moves the file at the name aside
+  and gives the payload the name. A file that a program saves in that
+  moment is moved aside too. After three tries the program has the name,
+  and the download waits: `vapor status` says that it waits for its file
+  to stay the same, the wait costs no attempt, and the download comes
+  again after it. A file that was moved aside goes when its bytes are
+  the ones of the last sync or of the payload, and its size and its time
+  are read one more time right before that. Any other one is a conflict
+  copy.
+- **A landing and a removal ask the ignore rules again.** A rule can
+  hide the file while it downloads, or while Vapor asks the cloud about
+  its removal, and so can a new spelling of its folder. The work then
+  ends, and the file here stays as it is, in `pull-only` too. While
+  Vapor reads the ignore files again, a payload waits for the end of
+  that read. In a folder whose rules are not known the work waits for
+  them (§A folder whose ignore rules are not known).
+- **A removal takes the file that was compared.** A deletion that came
+  from the cloud compares the file with the sync index. The size and the
+  time from that look go with the removal, also to a worker, and are
+  compared again with the file in the trash. With the trash off, the
+  file first gets a temporary name in its folder, is compared there, and
+  only then goes. A file that a program saved in between gets its name
+  back and goes up. When a later save has the name by then, the file is
+  a conflict copy.
+- **The index holds what Vapor wrote.** The size and the time that the
+  index and the echo record of a landing get are read before the payload
+  has its name. A file that a program saves right after differs from
+  them, so it is an edit and goes up. A local rename that follows one in
+  the cloud records the file that was compared, for the same reason.
+- **An answer acts on what the question showed.** An answer to a
+  conflict compares each version that it moves with the version that it
+  listed (`conflict-resolution.md`). With the trash off, `prefer-cloud`
+  and `remove` read the times too (§Decisions).
+
+This has limits:
+
+- A program that has a file open can write into it under each name. A
+  write that comes after the last look at a file that then goes is lost.
+- A save that leaves the size and the modification time as they were is
+  not seen.
+- A one-way mode has one side that decides. A `pull-only` download
+  replaces the file at its name, and a mirror removal takes what it
+  finds there. An overwrite has no undo.
 
 ### The check after a Google Drive overwrite
 
@@ -2703,7 +2758,19 @@ say which reading is right. The rules:
   local side goes up), and `prefer-cloud` (the local side goes to the
   trash, or is deleted when the trash is off, and the cloud side comes
   down; a local folder moves on a worker, and the answer is applied on
-  the tick after the move lands). The stored texts say what an answer
+  the tick after the move lands). With the trash off nothing brings the
+  local side back, so an item that changed after the answer stays, and
+  the question comes again. Vapor gives the file or the folder a
+  temporary name in the same folder, compares the change times in it
+  with the time of the answer, and removes it or gives it its name back.
+  The change time is the one that the system keeps, and no program can
+  set it. The change time of the folder itself does not count, because
+  the rename sets it. After a stop in the middle the next start gives
+  the item its name back, and the question is open again: an answer from
+  before a stop removes nothing. A rename that the disk refuses removes
+  nothing either, and `vapor status` shows the reason. When the clock of
+  this device was set back after the answer, a save can carry a time
+  from before the answer, and that file goes. The stored texts say what an answer
   removes and never name the trash, because the user can turn the trash
   on or off before the answer. A link or a special file here that has
   the name of a cloud file or folder gets the same question with
@@ -2845,6 +2912,10 @@ say which reading is right. The rules:
   at its path. The question then says that the file stays, and what
   each answer does to it. After `remove`, the folder goes from the
   cloud when it holds nothing more, and the file goes up in its place.
+  The empty folder here goes too, with the files that an OS wrote into
+  it. With the trash off it goes only when nothing in it changed since
+  Vapor looked at it, compared as for `prefer-cloud`. Else it stays, and
+  Vapor looks again after a wait that `vapor status` shows.
   After `keep`, a walk of the path at once asks the `type-mismatch`
   question. A link or a special file that took the name stays too:
   the question says so, and after either answer the folder stays in

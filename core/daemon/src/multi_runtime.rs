@@ -3563,7 +3563,8 @@ fn compose_slot_next_to(
             Arc::new(vapor_platform::NativeTrashBin::for_current_host()),
         )
         .with_sync_root(profile.scope.local_root.clone())
-        .with_device_id(&composer.volume_trash_id),
+        .with_device_id(&composer.volume_trash_id)
+        .with_copies_named_after(composer.device_id.as_str()),
     );
     runtime.set_concurrent_transfers(composer.concurrent_transfers);
     runtime.attach_device_room(composer.device_room.clone());

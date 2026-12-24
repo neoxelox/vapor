@@ -199,7 +199,11 @@ copies from the cloud and from the other devices. The command:
    name where it stands, and for a moment that is the name of the kept
    copy or the temporary name. A Put Back from there would make a file
    whose name says another version. The other copies go to the trash
-   of the system as usual;
+   of the system as usual. A program that has a version open can write
+   into it after the second list. So the command compares the size and
+   the time of each version again after its move to the trash. A version
+   that changed gets its name back, and the answer stops as at a step
+   that fails;
 4. records the answer as applied. When a step fails, nothing is lost:
    the step before it is undone where it can be, every removed version
    is in the trash, and the question opens again with the versions

@@ -2516,6 +2516,29 @@ fn volume_in_metadata(_metadata: &std::fs::Metadata) -> Option<VolumeId> {
     None
 }
 
+/// When anything of an entry changed last: its content, its name, its
+/// mode, or an attribute. The system sets this time, and no program can
+/// set it back, as one can with the modification time. A host that does
+/// not give it (Windows) answers with the later one of the two times that
+/// it has, which misses a time that a program set back.
+pub fn change_time(metadata: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    change_time_impl(metadata)
+}
+
+#[cfg(unix)]
+fn change_time_impl(metadata: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let seconds = u64::try_from(metadata.ctime()).ok()?;
+    let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+}
+
+#[cfg(windows)]
+fn change_time_impl(metadata: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    metadata.modified().ok().max(metadata.created().ok())
+}
+
 /// The identity of an entry on its volume: the device number and the
 /// inode on Unix. It stays with a folder that gets another name on the
 /// same volume. `None` where the metadata does not carry one (Windows).

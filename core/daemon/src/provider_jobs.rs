@@ -583,6 +583,13 @@ pub(crate) enum LocalWorkError {
     /// of the user. The folder stays, and the work is over: planned again,
     /// it would find the same names.
     HoldsAFileOfTheUser(String),
+    /// A program saved the file two times while its removal took place.
+    /// The first one is a conflict copy now, the second one is at the
+    /// path, and the work goes on as after [`Self::ChangedWhileCopied`].
+    KeptAsACopy {
+        copy: std::path::PathBuf,
+        message: String,
+    },
     /// What it moves by a copy holds more entries than one copy reads:
     /// a part moved, and the rest goes when the work is planned again.
     MovedInPart,

@@ -100,6 +100,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Fixed
 
+- A file that a program saves at the moment when Vapor replaces, renames, or removes it on this device is never lost. The saved file stays and syncs, or it is a conflict copy when its name is taken. A file that you hide with an ignore rule while its new version or its removal is on the way stays as it is. With the trash off, an answer that removes a file or a folder here leaves one that changed after the answer, and asks again.
 - Two downloads at the same moment no longer use up the space that Vapor keeps free on this device. That could happen when one file came down while Vapor checked the space for the other one. And Vapor's trash gives its oldest days only for space that the disk lacks, never for what a running download only plans to use.
 - The Mac app follows `vapor.json` while it runs. A file that breaks shows as an error with the reason in words, and no longer as the state from before. A repair by hand ends that with no new start, and Settings shows the rules that you edited in the file. Save asks before it replaces rules that changed there while you edited them. The language picker shows the language in use when `vapor.json` names one that Vapor does not have.
 - A one-way mode never empties the other side because its own folder does not exist. With a typing error in the path, or a disk that is away, Vapor made an empty folder and mirrored it. Now the setup names the missing folder, and the profile waits for it.

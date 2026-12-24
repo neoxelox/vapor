@@ -1103,6 +1103,17 @@ enum PreferLocal {
     AskedAgain(String),
 }
 
+/// Where the item on this device is that an answer removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalSide {
+    /// A worker still moves it, or the move waits for the local root.
+    Moves,
+    /// Gone, or in the trash.
+    Gone,
+    /// It stays: something in it changed too late for the answer.
+    Changed,
+}
+
 /// The retry state of an answer that could not be applied.
 #[derive(Debug)]
 struct DecisionRetry {
@@ -1605,8 +1616,10 @@ pub struct DaemonRuntime {
     decision_retries: std::collections::HashMap<i64, DecisionRetry>,
     /// The trash moves that answers wait for, by decision id: a folder,
     /// or an item that only a copy moves, goes on a worker.
-    decision_discards:
-        std::collections::HashMap<i64, crate::provider_jobs::ProviderCall<std::io::Result<()>>>,
+    decision_discards: std::collections::HashMap<
+        i64,
+        crate::provider_jobs::ProviderCall<std::io::Result<crate::trash::Disposition>>,
+    >,
     /// The `remove` answers about files that do not sync, by decision
     /// id, while a worker moves the files or the folder is next.
     cloud_only_removals: std::collections::HashMap<i64, CloudOnlyRemoval>,
@@ -9155,11 +9168,19 @@ impl DaemonRuntime {
         // An empty folder holds nothing to lose. One with files that an OS
         // writes into a folder goes to the trash with them.
         if present && vapor_platform::fs_ops::remove_empty_folder(&path).is_err() {
-            let moved = self.local_side_in_the_trash(decision.id, &path, now);
-            if !matches!(moved, Ok(true)) {
+            // Something that came into the folder since this look keeps
+            // it here, and the next try looks again.
+            let moved = self.local_side_in_the_trash(decision.id, &path, now, now);
+            if !matches!(moved, Ok(LocalSide::Gone)) {
                 self.cloud_only_removals
                     .insert(decision.id, CloudOnlyRemoval::FolderNext { removed });
-                return moved.map(|_| None);
+                return match moved? {
+                    LocalSide::Changed => Err(format!(
+                        "{} stays: something in it changed while Vapor removed it",
+                        path.display()
+                    )),
+                    _ => Ok(None),
+                };
             }
         }
         if present {
@@ -9856,6 +9877,36 @@ impl DaemonRuntime {
             return Ok(None);
         }
         let written = |error: crate::state_db::StateDbError| error.to_string();
+        // Vapor stopped while this answer removed the local side, with
+        // the trash off. The item is still here, under another name. The
+        // walk gives it its name back, and the user is asked again: an
+        // answer from before the stop removes nothing.
+        if choice == OPTION_PREFER_CLOUD
+            && !self.decision_discards.contains_key(&decision.id)
+            && std::fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && crate::conflict::waits_aside(&path)
+        {
+            self.state_db
+                .in_one_write(|db| {
+                    db.enqueue_intents_coalesced(
+                        &[(path.clone(), PendingIntentKind::ReconcileSubtree, now)],
+                        crate::safeguards::IntentSource::Fresh,
+                    )?;
+                    db.reopen_decision(decision.id, now)
+                })
+                .map_err(written)?;
+            self.give_a_holder_pass(&path);
+            logging::info(
+                "Reopened a question: Vapor stopped while it carried out the answer",
+                &[
+                    ("decision_id", decision.id.to_string()),
+                    ("path", path.display().to_string()),
+                ],
+            );
+            self.announce_decisions(&[decision.id], now);
+            return Ok(None);
+        }
         // An answer that keeps the cloud side takes the local side away.
         // The index rows at the path and under it describe what synced
         // before the clash: left in place, with no file here, they read
@@ -9939,16 +9990,8 @@ impl DaemonRuntime {
         }
         let summary = match choice {
             OPTION_KEEP_BOTH => {
-                let copy = crate::conflict::conflict_copy_path(
-                    &path,
-                    &self.device_id,
-                    now.duration_since(SystemTime::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0),
-                    |candidate| candidate.exists(),
-                );
-                match std::fs::rename(&path, &copy) {
-                    Ok(()) => {
+                match crate::conflict::rename_to_a_copy(&path, &path, &self.device_id, now) {
+                    Ok(copy) => {
                         self.local_echoes
                             .record_delete(crate::executor::path_key(&path), now);
                         self.state_db
@@ -9976,8 +10019,22 @@ impl DaemonRuntime {
                 }
             }
             OPTION_PREFER_CLOUD => {
-                if !self.local_side_in_the_trash(decision.id, &path, now)? {
-                    return Ok(None);
+                let answered_at = decision.resolved_at.unwrap_or(SystemTime::UNIX_EPOCH);
+                match self.local_side_in_the_trash(decision.id, &path, answered_at, now)? {
+                    LocalSide::Moves => return Ok(None),
+                    LocalSide::Gone => {}
+                    LocalSide::Changed => {
+                        let is_a_folder = path.is_dir();
+                        return self
+                            .ask_again(
+                                decision.id,
+                                &path,
+                                "the side on this device",
+                                &Asking::about_a_clash(&path, is_a_folder, &[]),
+                                now,
+                            )
+                            .map(Some);
+                    }
                 }
                 self.local_echoes
                     .record_delete(crate::executor::path_key(&path), now);
@@ -10274,23 +10331,27 @@ impl DaemonRuntime {
         ))
     }
 
-    /// Moves the local side of a `prefer-cloud` answer to the trash.
-    /// `Ok(false)` while a worker moves it: the tick thread walks no
-    /// folder and copies no file, so a folder, and an item that only a
-    /// copy moves, go on a worker, and a later tick takes the answer.
+    /// Moves the local side of a `prefer-cloud` answer to the trash. The
+    /// tick thread walks no folder and copies no file, so a folder, and
+    /// an item that only a copy moves, go on a worker, and a later tick
+    /// takes the answer. With the trash off nothing brings the item
+    /// back: then it stays when something in it changed after
+    /// `unchanged_since`, by the clock of this device.
     fn local_side_in_the_trash(
         &mut self,
         decision_id: i64,
         path: &Path,
+        unchanged_since: SystemTime,
         now: SystemTime,
-    ) -> Result<bool, String> {
+    ) -> Result<LocalSide, String> {
+        let takes = crate::trash::Takes::UnchangedSince(unchanged_since);
         let trash = self
             .trash
             .clone()
             .ok_or_else(|| "no trash attached".to_string())?;
         let moved = match self.decision_discards.get_mut(&decision_id) {
             Some(call) => match call.take() {
-                None => return Ok(false),
+                None => return Ok(LocalSide::Moves),
                 Some(done) => {
                     self.decision_discards.remove(&decision_id);
                     done?
@@ -10308,7 +10369,12 @@ impl DaemonRuntime {
                     }
                     None => None,
                 };
-                match trash.discard_without_copy(path, constants::trash::REASON_CLOUD_DELETE, now) {
+                match trash.discard_without_copy(
+                    path,
+                    takes,
+                    constants::trash::REASON_CLOUD_DELETE,
+                    now,
+                ) {
                     Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                         let item = path.to_path_buf();
                         let filter = self.path_filter.clone();
@@ -10326,39 +10392,51 @@ impl DaemonRuntime {
                                         filter.may_touch(&item, PendingIntentKind::Delete)
                                     })
                                 };
-                                trash
-                                    .discard(
-                                        &item,
-                                        constants::trash::REASON_CLOUD_DELETE,
-                                        now,
-                                        &may_go_on,
-                                    )
-                                    .map(|_| ())
+                                trash.discard_only(
+                                    &item,
+                                    takes,
+                                    constants::trash::REASON_CLOUD_DELETE,
+                                    now,
+                                    &may_go_on,
+                                )
                             },
                         );
                         match call.take() {
                             None => {
                                 self.decision_discards.insert(decision_id, call);
-                                return Ok(false);
+                                return Ok(LocalSide::Moves);
                             }
                             Some(done) => done?,
                         }
                     }
-                    other => other.map(|_| ()),
+                    other => other,
                 }
             }
         };
         match moved {
-            Ok(()) => Ok(true),
+            Ok(crate::trash::Disposition::Kept(at)) => {
+                // Another item took the name, and this one is a conflict
+                // copy now.
+                if at != path {
+                    self.state_db
+                        .enqueue_intents_coalesced(
+                            &[(at, PendingIntentKind::Upload, now)],
+                            crate::safeguards::IntentSource::Fresh,
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(LocalSide::Changed)
+            }
+            Ok(_) => Ok(LocalSide::Gone),
             // A try before this one moved it.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LocalSide::Gone),
             // The worker found another folder at the local root, or ignore
             // rules that nobody knows, and moved nothing. The answer waits
             // for the root, as it does when the look of the tick finds that
             // folder, or for the rules.
             Err(error) if crate::root_identity::is_not_the_adopted_root(&error) => {
                 self.last_root_check_inst = None;
-                Ok(false)
+                Ok(LocalSide::Moves)
             }
             Err(error) => Err(format!(
                 "cannot move {} to the trash: {error}",
@@ -19430,11 +19508,10 @@ mod tests {
             };
             scan_and_settle(&mut fixture);
             let question = asked(&fixture).expect("question");
-            let now = timestamp_ms(fixture.now_ms);
             fixture
                 .runtime
                 .state_db_mut()
-                .answer_question(&question, OPTION_PREFER_CLOUD, accepted, now)
+                .answer_question(&question, OPTION_PREFER_CLOUD, accepted, after_this_test())
                 .expect("answer");
             if trash_goes_off {
                 fixture
@@ -26074,6 +26151,258 @@ mod tests {
         let trashed = runtime.trash().expect("trash").list();
         assert_eq!(trashed.len(), 1);
         assert_eq!(trashed[0].kind, "directory");
+    }
+
+    /// A time of an answer that comes after every change this test makes.
+    /// The volume stamps a change with the real time.
+    fn after_this_test() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3_600)
+    }
+
+    /// A start of `fixture` with the trash off.
+    fn start_with_no_trash(
+        fixture: &OfflineFixture,
+    ) -> (DaemonRuntime, Arc<crate::clock::ManualClock>) {
+        let (mut runtime, clock) = fixture.start();
+        runtime.attach_trash(trash_that_is_off(fixture.temp.path()));
+        (runtime, clock)
+    }
+
+    fn trash_that_is_off(temp: &Path) -> crate::trash::LocalTrash {
+        crate::trash::LocalTrash::new(
+            "default",
+            temp.join("trash/default"),
+            crate::trash::TrashSettings {
+                enabled: false,
+                ..crate::trash::TrashSettings::default()
+            },
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )
+    }
+
+    fn tick_for_a_minute(runtime: &mut DaemonRuntime, clock: &crate::clock::ManualClock) {
+        use crate::clock::Clock as _;
+        for _ in 0..240 {
+            clock.advance(Duration::from_millis(250));
+            clock.advance_system(Duration::from_millis(250));
+            runtime
+                .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
+                .expect("tick");
+        }
+    }
+
+    fn body_of_the_local_side(local: &Path, is_folder: bool) -> Vec<u8> {
+        let file = if is_folder {
+            local.join("inner.txt")
+        } else {
+            local.to_path_buf()
+        };
+        std::fs::read(file).expect("the local side is at its name")
+    }
+
+    /// With the trash off nothing brings back what an answer removes. A
+    /// file that a program saved after the answer is no part of what the
+    /// user decided about.
+    #[test]
+    fn prefer_cloud_with_no_trash_removes_nothing_that_changed_after_the_answer() {
+        for local_is_dir in [true, false] {
+            for saved_after_the_answer in [true, false] {
+                let case = format!("folder: {local_is_dir}, saved after: {saved_after_the_answer}");
+                let fixture = OfflineFixture::new();
+                let local = mismatched_pair(&fixture, local_is_dir);
+                let question = open_mismatch(&fixture.run(&[]));
+                let before = body_of_the_local_side(&local, local_is_dir);
+                let (mut runtime, clock) = start_with_no_trash(&fixture);
+                let answered_at = if saved_after_the_answer {
+                    SystemTime::now() - Duration::from_secs(3_600)
+                } else {
+                    after_this_test()
+                };
+                runtime
+                    .state_db_mut()
+                    .resolve_decision(question.id, "prefer-cloud", answered_at)
+                    .expect("answer");
+
+                tick_for_a_minute(&mut runtime, &clock);
+
+                let answered = runtime
+                    .state_db()
+                    .decision(question.id)
+                    .expect("read")
+                    .expect("the question");
+                assert!(answered.applied_at.is_some(), "{case}: the answer is over");
+                assert!(!crate::conflict::waits_aside(&local), "{case}");
+                if saved_after_the_answer {
+                    assert_eq!(
+                        body_of_the_local_side(&local, local_is_dir),
+                        before,
+                        "{case}"
+                    );
+                    assert_ne!(
+                        open_mismatch(&runtime).id,
+                        question.id,
+                        "{case}: asked again"
+                    );
+                } else {
+                    assert_eq!(local.is_dir(), !local_is_dir, "{case}: the cloud side came");
+                    assert!(
+                        runtime
+                            .state_db()
+                            .decisions(false)
+                            .expect("open")
+                            .is_empty(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Vapor stopped between the rename and the removal of a local side,
+    /// with the trash off. The item comes back at the next start, and an
+    /// answer from before the stop removes nothing.
+    #[test]
+    fn a_stop_during_prefer_cloud_with_no_trash_brings_the_item_and_the_question_back() {
+        for local_is_dir in [true, false] {
+            let fixture = OfflineFixture::new();
+            let local = mismatched_pair(&fixture, local_is_dir);
+            let question = open_mismatch(&fixture.run(&[]));
+            let before = body_of_the_local_side(&local, local_is_dir);
+            {
+                let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
+                db.resolve_decision(question.id, "prefer-cloud", after_this_test())
+                    .expect("answer");
+            }
+            std::fs::rename(&local, crate::conflict::aside_path(&local, "removal-1-1"))
+                .expect("set aside before the stop");
+
+            let (mut runtime, clock) = start_with_no_trash(&fixture);
+            tick_for_a_minute(&mut runtime, &clock);
+
+            assert_eq!(
+                body_of_the_local_side(&local, local_is_dir),
+                before,
+                "folder: {local_is_dir}"
+            );
+            assert!(!crate::conflict::waits_aside(&local));
+            assert_eq!(
+                open_mismatch(&runtime).id,
+                question.id,
+                "folder: {local_is_dir}: the question is open again"
+            );
+        }
+    }
+
+    #[test]
+    fn keep_both_replaces_no_file_that_takes_the_name_of_the_copy() {
+        let fixture = OfflineFixture::new();
+        let local = mismatched_pair(&fixture, false);
+        let question = open_mismatch(&fixture.run(&[]));
+        {
+            let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
+            db.resolve_decision(question.id, "keep-both", timestamp_ms(1))
+                .expect("answer");
+        }
+        let taken = std::rc::Rc::new(std::cell::RefCell::new(PathBuf::new()));
+        crate::conflict::BEFORE_THE_RENAME_TO_A_COPY.with(|hook| {
+            let taken = taken.clone();
+            *hook.borrow_mut() = Some(Box::new(move |name: &Path| {
+                std::fs::write(name, b"took the name").expect("a program saves");
+                *taken.borrow_mut() = name.to_path_buf();
+            }));
+        });
+
+        drop(fixture.run(&[]));
+
+        assert_eq!(
+            std::fs::read(&*taken.borrow()).expect("the file that took the name"),
+            b"took the name"
+        );
+        let copies = names_in(&fixture.watch_root)
+            .into_iter()
+            .filter(|name| name.starts_with("notes~conflict-"))
+            .map(|name| std::fs::read(fixture.watch_root.join(name)).expect("copy"))
+            .collect::<Vec<_>>();
+        assert!(
+            copies.contains(&b"the local file".to_vec()),
+            "the local side has the next name: {copies:?}"
+        );
+        assert!(local.is_dir(), "the cloud side came down");
+    }
+
+    /// The answer `remove` about `plans`, whose files that do not sync are
+    /// gone from the cloud already.
+    fn answer_remove_about(runtime: &mut DaemonRuntime, plans: &Path, now: SystemTime) -> i64 {
+        let state_db = runtime.state_db_mut();
+        let id = crate::cloud_only_files::create(
+            state_db,
+            plans,
+            &vapor_providers::RemotePath::new("plans").expect("path"),
+            &[],
+            now,
+        )
+        .expect("ask");
+        state_db
+            .resolve_decision(id, crate::cloud_only_files::OPTION_REMOVE, now)
+            .expect("answer");
+        id
+    }
+
+    #[test]
+    fn a_remove_answer_with_no_trash_removes_a_folder_of_files_of_an_os() {
+        use crate::clock::Clock as _;
+        let fixture = OfflineFixture::new();
+        let plans = fixture.watch_root.join("plans");
+        for folder in [&plans, &fixture.cloud_root.join("plans")] {
+            std::fs::create_dir(folder).expect("folder");
+        }
+        std::fs::write(plans.join(".DS_Store"), b"a view").expect("file of the OS");
+        let (mut runtime, clock) = start_with_no_trash(&fixture);
+        clock.advance_system(Duration::from_secs(3_600));
+        answer_remove_about(&mut runtime, &plans, clock.now_system());
+
+        tick_for_a_minute(&mut runtime, &clock);
+
+        assert!(!plans.exists());
+        assert!(!crate::conflict::waits_aside(&plans));
+    }
+
+    /// The folder holds only a file that an OS wrote when the answer
+    /// looks at it. A file of the user comes right after that look.
+    #[test]
+    fn a_remove_answer_with_no_trash_keeps_a_folder_that_gets_a_file_after_the_look() {
+        // The clock of this fixture is far behind the time of the volume,
+        // so each change comes after each look.
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let plans = fixture.watch_root.join("plans");
+        for folder in [&plans, &fixture.cloud_root.join("plans")] {
+            std::fs::create_dir(folder).expect("folder");
+        }
+        std::fs::write(plans.join(".DS_Store"), b"a view").expect("file of the OS");
+        let notes = plans.join("notes.txt");
+        let mut trash = trash_that_is_off(fixture._temp.path());
+        let (saved, came) = (notes.clone(), std::sync::atomic::AtomicBool::new(false));
+        trash.before_move = Some(Arc::new(move || {
+            if !came.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::fs::write(&saved, b"of the user").expect("a program saves");
+            }
+        }));
+        fixture.runtime.attach_trash(trash);
+        let now = timestamp_ms(fixture.now_ms);
+        let id = answer_remove_about(&mut fixture.runtime, &plans, now);
+
+        for _ in 0..100 {
+            fixture.tick(6_000);
+        }
+
+        assert_eq!(std::fs::read(&notes).expect("it stays"), b"of the user");
+        assert!(!crate::conflict::waits_aside(&plans));
+        let answered = fixture.runtime.state_db().decision(id).expect("read");
+        assert!(
+            answered.is_some_and(|decision| decision.applied_at.is_some()),
+            "the next look ends the answer: the folder stays"
+        );
     }
 
     #[test]

@@ -114,6 +114,24 @@ pub fn conflict_copy_path(
     }
 }
 
+/// Whether an item that had the name of `original` waits in its folder
+/// under the name that [`aside_path`] gave it.
+pub fn waits_aside(original: &Path) -> bool {
+    let (Some(folder), Some(wanted)) = (original.parent(), original.file_name()) else {
+        return false;
+    };
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(set_aside_original_name)
+                .flatten()
+                .is_some_and(|name| wanted == name)
+        })
+    })
+}
+
 /// Gives the item at `from`, a file or a folder, the first name of a copy
 /// of `original` that is free, and returns that name. No rename replaces:
 /// a file that takes the name in the meantime keeps it, and the item gets

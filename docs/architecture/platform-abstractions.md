@@ -445,6 +445,11 @@ A folder is listed right before its removal: macOS takes one that holds
 nothing but `._` files for an empty one, and removes it with them.
 Windows goes by the path.
 
+`fs_ops::change_time` gives the time at which anything of an entry
+changed last. macOS and Linux keep that time themselves, so no program
+can set it back. Windows gives the later one of the modification time
+and the creation time, which misses a time that a program set back.
+
 `fs_ops::volume_mark` gives the UUID of a volume only when it is on the
 disk. macOS makes the one of a FAT or exFAT volume from its serial number
 (a UUID of version 3). A card with no serial number has none. When two
