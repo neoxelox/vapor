@@ -101,6 +101,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Fixed
 
+- A file with a very long name that a crash left without its name no longer goes to the cloud as `recovered-file~conflict-…`: an ignore rule can hide the file that it was. It stays on this device until you give it a name, and `vapor ignored` lists it.
 - When you connect the disk of a sync folder again, Vapor no longer asks for a moment which folder to sync. It looks a second time before it asks.
 - An ignore rule that hides a file hides its conflict copies too. A rule for `secret.txt` did not match `secret~conflict-….txt`, so that copy could go to the cloud.
 - What a program writes into a file that it has open is no longer lost when a new version comes from the cloud, or when Vapor removes the file here. The old version goes to the trash, or is a conflict copy when the trash is off, and the program writes on into it. With the trash off, "Keep the Cloud's" for a folder names the file that is open and the program, and asks again. With your local folder on a network share, a file that the cloud removed now goes to the trash, and a restore and an answer to a conflict work.

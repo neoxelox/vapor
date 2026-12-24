@@ -724,6 +724,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S77 | a copy made in the cloud that keeps the modification time (`cp -p`, a Finder duplicate) arrives as a second file, and the original stays on this device |
 | S78 | a synced file that changes on this device while an ignore rule hides it uploads when the rule goes, with no conflict copy |
 | S289 | an ignore rule that names a file hides its conflict copies too: a copy that is on both sides when the rule comes and changes on this device stays as it is in the cloud, a copy that is made after the rule never goes to the cloud, `vapor ignored` names the rule for both, and both sync when the rule goes |
+| S292 | a file that a crash left under a temporary name with no room for its own name comes back as `recovered-file~conflict-...`, stays out of the cloud over a scan and a restart, is in `vapor ignored` with the reason, and syncs when the user gives it a name |
 | S79 | a version that an upload replaced unseen, left by the provider as a `~conflict-replaced` copy, is one conflict decision whose option says what the copy is, and the answer keeps it on both sides |
 | S80 | two profiles on one cloud folder that both change one file before either upload lands keep both edits on both devices and in the cloud |
 | S81 | a burst of new files that the watcher folds into one scan of their folder starts to reach the cloud a few seconds after the burst ends, not after the 30 s the scan may be put off for |

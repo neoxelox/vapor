@@ -544,6 +544,7 @@ the cloud.
 | D76 | A rule that hides a file or a folder hides its conflict copies too, known by the name that Vapor gives a copy, because a copy holds what the original held (owner, 2026-12-24). A copy that is in the cloud when the rule comes stays there and syncs no more, as the file itself. A `!` rule brings no copy of a hidden file back, because `!*.txt` before `secret.txt` names each copy and was not written for one. A question that is open stays open, and its answer changes this device only. |
 | D78 | The six small gaps above are accepted limits (owner, 2026-12-24). The way out that was not taken: with the trash off, a conflict copy for each old version, after each change that the cloud sends. |
 | D79 | A folder with no marker at the path of a missing root gets a second look 10 seconds later (the cloud folder with the next check after that), before anybody is asked which folder to sync. macOS makes the folder of a mount point a moment before the disk is there. The profile is held for the missing root all that time, and the status says that Vapor looks again. It holds for both roots, whatever is in the folder. An answer to the question about the missing root never waits for that look (coordinator, 2026-12-24). |
+| D81 | A file that a crash left under a temporary name with no room for its own name stays on this device until the user gives it a name. A rule can hide the file that it was, nobody can tell, and an upload of a hidden file cannot be undone. `vapor ignored` lists it with a rule that no user rule changes (coordinator, 2026-12-24). |
 
 ### The `._` files of macOS
 
@@ -585,6 +586,8 @@ D77 is built in `core/daemon/src/files_aside.rs`. Built 2026-12-24.
 D76 is built in `core/daemon/src/path_filter.rs`
 (`with_the_names_of_originals`), and D79 in `core/daemon/src/runtime.rs`
 (`waits_for_the_disk_at`). Built 2026-12-24.
+D81 is built in `core/daemon/src/path_filter.rs` (`waits_for_a_name`).
+Built 2026-12-24.
 
 D7 is built with two crates. The crate that `cargo-fuzz` builds on the
 nightly (`tools/fuzz/libfuzzer`) is outside the workspace. It builds

@@ -4,7 +4,7 @@
 //! see.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -195,6 +195,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: conflict_copies_under_an_ignore_rule,
+        },
+        Scenario {
+            id: "S292",
+            name: "recovered-file-waits-for-a-name",
+            proves: "a file that a crash left under a temporary name with no room for its own name comes back as recovered-file~conflict-..., stays out of the cloud over a scan and a restart, is in vapor ignored with the reason, and syncs when the user gives it a name",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: recovered_file_waits_for_a_name,
         },
         Scenario {
             id: "S260",
@@ -1981,6 +1989,59 @@ fn removal_right_after_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     in_the_cloud(alone)
+}
+
+fn recovered_file_waits_for_a_name(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    // As a stop between the two renames of a landing leaves it.
+    let aside = home.local.join(format!(
+        "{}aside-op-1",
+        constants::provider::TEMP_FILE_PREFIX
+    ));
+    write_file(&aside, "private\n")?;
+    let daemon = start_primary(ctx)?;
+    ctx.allow_warning("its name is not known");
+    let recovered = |side: &Path| -> Option<String> {
+        let entries = fs::read_dir(side).ok()?;
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .find(|name| name.starts_with("recovered-file~conflict-"))
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "the file to come back", || {
+        recovered(&home.local).is_some()
+    })?;
+    let name = recovered(&home.local).ok_or_else(|| Failure::new("the file went"))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(daemon)?;
+    ctx.start_daemon()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        recovered(&home.cloud).is_none(),
+        "a file that a rule can hide went to the cloud"
+    );
+    let ignored = ctx.cli().json(&["ignored", "--json"])?;
+    ensure!(
+        ignored["entries"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(&name))
+                    && entry["rule"] == constants::conflict::UNKNOWN_ORIGINAL_RULE
+            })
+        }),
+        "vapor ignored does not name {name}: {ignored}"
+    );
+
+    fs::rename(home.local.join(&name), home.local.join("plan.txt"))?;
+    ctx.wait_same_content(
+        &home.local.join("plan.txt"),
+        &home.cloud.join("plan.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)
 }
 
 fn conflict_copies_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {

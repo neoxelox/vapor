@@ -879,6 +879,14 @@ impl ReconcileWalker {
                 return Ok(());
             }
         };
+        if verdict.file.original_name.is_none() {
+            // A rule can hide the file that it was.
+            crate::logging::warning(
+                "Recovered a local item that was set aside before a crash, and its name is not known; it stays on this device until you give it another name",
+                &[("path", copy.display().to_string())],
+            );
+            return Ok(());
+        }
         state_db.enqueue_intents_coalesced(
             &[(copy.clone(), PendingIntentKind::Upload, now)],
             crate::safeguards::IntentSource::Fresh,
