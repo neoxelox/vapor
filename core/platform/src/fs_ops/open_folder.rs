@@ -314,7 +314,6 @@ mod listing {
 
 #[cfg(unix)]
 mod imp {
-    use std::hash::{BuildHasher, Hasher, RandomState};
     use std::io;
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::Path;
@@ -349,25 +348,9 @@ mod imp {
             )
         }
 
-        /// The question for a name that nothing has makes the client ask for
-        /// the folder again, and with it for each name in it. The flush asks
-        /// for the time of the folder.
         pub(super) fn forget_what_is_in(&self, name: &Path) -> io::Result<bool> {
             let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-            let folder = at::open(self.base(), name, flags)?;
-            if !super::super::is_on_a_shared_volume(&folder) {
-                return Ok(false);
-            }
-            let nothing = format!(
-                "{}none-{:016x}",
-                vapor_shared::constants::provider::TEMP_FILE_PREFIX,
-                RandomState::new().build_hasher().finish()
-            );
-            match stat_at(&folder, &c_name(nothing.as_ref())?) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => at::flush(&folder)?,
-            }
-            Ok(true)
+            super::super::forget_the_names_in(&at::open(self.base(), name, flags)?)
         }
 
         pub(super) fn look_at(

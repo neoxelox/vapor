@@ -204,6 +204,28 @@ pub mod a_share {
     pub(super) fn is_pretended(path: &Path) -> bool {
         PRETENDED.with_borrow(|under| under.as_ref().is_some_and(|under| path.starts_with(under)))
     }
+
+    #[cfg(all(test, target_os = "macos"))]
+    thread_local! {
+        static ANSWER: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// The next folder that the server is asked for is on a share, and
+    /// `answer` runs at that moment: it makes what another device put there
+    /// and this one did not know yet.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn answer_with(answer: impl FnOnce() + 'static) {
+        ANSWER.set(Some(Box::new(answer)));
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn the_server_answers() -> bool {
+        let Some(answer) = ANSWER.take() else {
+            return false;
+        };
+        answer();
+        true
+    }
 }
 
 /// Atomically exchanges the files at `a` and `b`: after the call each
@@ -1828,16 +1850,19 @@ pub fn is_on_another_volume(error: &io::Error) -> bool {
 /// `remove_dir` alone does not do that on macOS, on any volume. It takes a
 /// file or a link with a name `._*` for a leftover of its own, whatever is
 /// in it, and removes a folder that holds nothing else, with those entries.
-/// So the folder is listed right before. An entry with such a name that
-/// comes in between the two calls can still be lost: no call of macOS
-/// closes that gap. This is the one caller of `remove_dir` for a folder.
+/// So the folder is listed right before, on a network share by what the
+/// server has. An entry with such a name that comes in between the two
+/// calls can still be lost: no call of macOS closes that gap. This is the
+/// one caller of `remove_dir` for a folder.
 #[allow(clippy::disallowed_methods)]
 pub fn remove_empty_folder(path: &Path) -> io::Result<()> {
-    if cfg!(target_os = "macos")
-        && let Some(entry) = std::fs::read_dir(path)?.next()
+    #[cfg(target_os = "macos")]
     {
-        entry?;
-        return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+        forget_the_names_in(&std::fs::File::open(path)?)?;
+        if let Some(entry) = std::fs::read_dir(path)?.next() {
+            entry?;
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+        }
     }
     std::fs::remove_dir(path)
 }
@@ -3040,6 +3065,33 @@ fn volume_of_open(open: &std::fs::File) -> Option<libc::statfs> {
     }
     // SAFETY: the call returned 0, so it wrote the whole structure.
     Some(unsafe { volume.assume_init() })
+}
+
+/// [`OpenFolder::forget_what_is_in`] for the open `folder`.
+///
+/// The question for a name that nothing has makes the client ask for the
+/// folder again, and with it for each name in it. The flush asks for the
+/// time of the folder.
+#[cfg(unix)]
+fn forget_the_names_in(folder: &std::fs::File) -> io::Result<bool> {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    #[cfg(all(test, target_os = "macos"))]
+    if a_share::the_server_answers() {
+        return Ok(true);
+    }
+    if !is_on_a_shared_volume(folder) {
+        return Ok(false);
+    }
+    let nothing = format!(
+        "{}none-{:016x}",
+        vapor_shared::constants::provider::TEMP_FILE_PREFIX,
+        RandomState::new().build_hasher().finish()
+    );
+    match one_volume::stat_at(folder, &one_volume::c_name(nothing.as_ref())?) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => at::flush(folder)?,
+    }
+    Ok(true)
 }
 
 /// The first failure of a read of many folders that goes on past it. An
@@ -4282,6 +4334,61 @@ mod volume_tests {
             .expect_err("the folder is not empty");
         assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}");
         assert_eq!(std::fs::read(&theirs).expect("the file"), b"of the user");
+    }
+
+    /// The removal of a large tree takes long. Another folder can have the
+    /// name when the last step comes, and a list of the open folder says
+    /// nothing about that one.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_took_the_name_of_an_open_one_stays() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path();
+        std::fs::create_dir(root.join("docs")).expect("the folder");
+        let parent = one_volume::open_dir(root).expect("the folder above");
+        let name = one_volume::c_name(std::ffi::OsStr::new("docs")).expect("a name");
+        let open = one_volume::open_dir_at(&parent, &name).expect("the folder is open");
+        std::fs::rename(root.join("docs"), root.join("moved")).expect("the user moves it");
+        std::fs::create_dir(root.join("docs")).expect("another folder");
+        let theirs = root.join("docs/._notes.txt");
+        std::fs::write(&theirs, b"of the user").expect("a file in it");
+
+        let error = one_volume::remove_empty_at(&parent, &name, &open).expect_err("another folder");
+        assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}");
+        assert_eq!(std::fs::read(&theirs).expect("the file"), b"of the user");
+
+        std::fs::remove_dir_all(root.join("docs")).expect("the other folder goes");
+        std::fs::rename(root.join("moved"), root.join("docs")).expect("it is back");
+        one_volume::remove_empty_at(&parent, &name, &open).expect("the open folder goes");
+        assert!(!root.join("docs").exists());
+    }
+
+    /// What this device knows of a folder on a share can be a minute old.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_share_a_folder_goes_only_by_what_the_server_has() {
+        for held_open in [true, false] {
+            let temp = tempfile::TempDir::new().expect("temp");
+            let docs = temp.path().join("docs");
+            std::fs::create_dir(&docs).expect("the folder");
+            let theirs = docs.join("._notes.txt");
+            let of_another_device = theirs.clone();
+            a_share::answer_with(move || {
+                std::fs::write(of_another_device, b"of another device").expect("a file");
+            });
+            let removed = if held_open {
+                let parent = one_volume::open_dir(temp.path()).expect("the folder above");
+                let name = one_volume::c_name(std::ffi::OsStr::new("docs")).expect("a name");
+                let open = one_volume::open_dir_at(&parent, &name).expect("the folder is open");
+                one_volume::remove_empty_at(&parent, &name, &open)
+            } else {
+                remove_empty_folder(&docs)
+            };
+            let error = removed.expect_err("the server has a file in it");
+            assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}");
+            let kept = std::fs::read(&theirs).expect("the file");
+            assert_eq!(kept, b"of another device", "held open: {held_open}");
+        }
     }
 
     #[test]
