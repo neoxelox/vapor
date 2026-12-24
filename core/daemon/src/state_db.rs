@@ -302,6 +302,9 @@ pub struct DurableStateDb {
     reads_only: bool,
     /// What wrote or moved a row since [`Self::take_rows_written`].
     rows_written: Vec<RowsWritten>,
+    /// The folders whose scan was asked for while a row for it waited in the
+    /// queue, since [`Self::take_scans_asked_again`].
+    scans_asked_again: std::collections::BTreeSet<PathBuf>,
     /// How often the rows of the look of an answer were looked for
     /// under a whole folder ([`Self::remove_rows_of_a_look`]).
     #[cfg(test)]
@@ -578,6 +581,7 @@ impl DurableStateDb {
             batch_poisoned: false,
             reads_only,
             rows_written: Vec::new(),
+            scans_asked_again: std::collections::BTreeSet::new(),
             #[cfg(test)]
             searches_for_rows_of_a_look: 0,
         }
@@ -1382,6 +1386,34 @@ impl DurableStateDb {
                 STATE_PENDING
             ],
         )?)
+    }
+
+    /// Puts the waiting scan of `folder` off until `at` when the scan of
+    /// another folder is due by then. That one waited while `folder` was
+    /// scanned, and is due again a moment after it. A folder that changes all
+    /// the time asks for a scan in each of its scans, and would never let
+    /// another one have its turn.
+    pub(crate) fn let_other_scans_go_first(
+        &mut self,
+        folder: &Path,
+        at: SystemTime,
+    ) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "UPDATE queue_intents SET available_at_ms = ?1, last_error = ?5
+                 WHERE path_text = ?2 AND kind = ?3 AND state = ?4 AND available_at_ms < ?1
+                   AND EXISTS (SELECT 1 FROM queue_intents AS other
+                               WHERE other.kind = ?3 AND other.state = ?4
+                                 AND other.path_text <> ?2 AND other.available_at_ms <= ?1)",
+            )?
+            .execute(params![
+                system_time_to_millis(at)?,
+                path_to_text(folder)?,
+                intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                STATE_PENDING,
+                sanitize_persisted_error(constants::engine::SCAN_TURN_WAIT_REASON)
+            ])?;
+        Ok(())
     }
 
     /// Makes every retry at `path` or under it due now: the user gave
@@ -2285,6 +2317,9 @@ impl DurableStateDb {
                 wake_waits_with_prefix(&transaction, &path_text, *observed_at, prefix)?;
             }
             if let Some((existing_id, existing_rank)) = existing_pending {
+                if *kind == PendingIntentKind::ReconcileSubtree {
+                    self.scans_asked_again.insert(path.clone());
+                }
                 if source == crate::safeguards::IntentSource::Fresh {
                     wake_retries_of(&transaction, &path_text, *observed_at)?;
                 }
@@ -2521,6 +2556,13 @@ impl SyncIndexEntry {
 }
 
 impl DurableStateDb {
+    /// The folders whose request for a scan joined a row that waited. The row
+    /// can be the one of a scan that paused and goes on from its place, past
+    /// the change that the request is about.
+    pub(crate) fn take_scans_asked_again(&mut self) -> std::collections::BTreeSet<PathBuf> {
+        std::mem::take(&mut self.scans_asked_again)
+    }
+
     /// The rows that were written or moved since the last call. The row that
     /// the look of an answer writes is none of them: it is no word on a sync.
     pub fn take_rows_written(&mut self) -> Vec<RowsWritten> {
@@ -4692,14 +4734,15 @@ const FOLDER_WAIT_REASONS: [&str; 3] = [
 /// the look at the cloud root, those of a
 /// deletion, the wait of work for the capitals of its folder, the
 /// wait of a download for the move of its folder, the waits for a
-/// folder that is not at its path in the cloud, and the wait for the
-/// ignore rules of a folder.
-const SELF_ENDING_WAIT_REASONS: [&str; 10] = [
+/// folder that is not at its path in the cloud, the wait for the
+/// ignore rules of a folder, and the wait of a scan for its turn.
+const SELF_ENDING_WAIT_REASONS: [&str; 11] = [
     constants::engine::CLOUD_ROOT_WAIT_REASON,
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
     constants::engine::IGNORE_RULES_WAIT_REASON,
     constants::engine::RENAME_HALF_WAIT_REASON,
     constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
+    constants::engine::SCAN_TURN_WAIT_REASON,
     constants::engine::SPELLING_WAIT_REASON,
     constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
     FOLDER_WAIT_REASONS[0],

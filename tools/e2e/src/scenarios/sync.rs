@@ -20,7 +20,7 @@ use crate::scenario::{
 use crate::scenarios::modes::{RULES_NOT_KNOWN, make_unreadable, wait_for_the_held_folder};
 use crate::scenarios::structure::inode_of;
 use crate::wait;
-use crate::{Failure, ensure};
+use crate::{Failure, ensure, fail};
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -211,6 +211,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: burst_starts_in_seconds,
+        },
+        Scenario {
+            id: "S286",
+            name: "second-burst-during-the-scan-of-the-first",
+            proves: "a burst of new files in a folder whose scan is under way, after that scan passed the folder and went on in the 8,000 folders under it, reaches the cloud with no other change and no scan of everything",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: second_burst_during_the_scan_of_the_first,
         },
         Scenario {
             id: "S152",
@@ -1636,6 +1644,73 @@ fn burst_starts_in_seconds(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
+}
+
+fn second_burst_during_the_scan_of_the_first(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FOLDERS: usize = 8_000;
+    const FILES: usize = 300;
+    const TRIES: usize = 5;
+    // So many folders take a slow host a while.
+    const LONG: Duration = Duration::from_secs(120);
+    let home = ctx.primary.clone();
+    // The scan of the folder needs seconds for the folders under it.
+    let make_folders = |try_number: usize| -> Result<(), Failure> {
+        for root in [&home.local, &home.cloud] {
+            for index in 0..FOLDERS {
+                fs::create_dir_all(root.join(format!("big/below{try_number}-{index:04}")))?;
+            }
+        }
+        Ok(())
+    };
+    make_folders(0)?;
+    start_primary(ctx)?;
+    ctx.settle(LONG)?;
+
+    let (here, there) = (home.local.join("big"), home.cloud.join("big"));
+    let files_there = |burst: &str| {
+        fs::read_dir(&there).map_or(0, |entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(burst))
+                .count()
+        })
+    };
+    let burst = |name: &str| -> Result<(), Failure> {
+        for index in 0..FILES {
+            fs::write(here.join(format!("{name}{index:03}.txt")), "burst\n")?;
+        }
+        Ok(())
+    };
+    let scanned_once_more = || {
+        fs::read_to_string(home.daemon_log()).map_or(0, |log| {
+            log.matches("A folder was named again while its walk was under way")
+                .count()
+        })
+    };
+    for number in 0..TRIES {
+        let before = scanned_once_more();
+        let [first, second] = ["first", "second"].map(|name| format!("{name}{number}-"));
+        burst(&first)?;
+        // The scan compares the folder itself before the ones under it.
+        ctx.wait_until(LONG, "a file of the first burst", || {
+            files_there(&first) > 0
+        })?;
+        burst(&second)?;
+        ctx.wait_until(LONG, "every file of both bursts", || {
+            files_there(&first) == FILES && files_there(&second) == FILES
+        })?;
+        ctx.settle(LONG)?;
+        if scanned_once_more() > before {
+            return Ok(());
+        }
+        // On a fast host the scan can be over before the second burst is.
+        // More folders make it longer.
+        make_folders(number + 1)?;
+        ctx.settle(LONG)?;
+    }
+    fail!(
+        "no burst came during the scan of the one before; the scenario proves nothing on this host"
+    )
 }
 
 /// A tool that rewrites `FILES` files in one folder twice a second,

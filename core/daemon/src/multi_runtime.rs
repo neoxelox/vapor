@@ -1703,7 +1703,7 @@ impl MultiProfileRuntime {
                     &[("profile_id", profile_id.clone())],
                 ),
             }
-            let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release(now)));
+            let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release()));
             workers = catch_unwind(AssertUnwindSafe(|| {
                 slot.runtime.hand_over_workers(deadline)
             }))
@@ -2320,7 +2320,7 @@ impl MultiProfileRuntime {
                             format!("profile suspended after {cause}"),
                             now,
                         );
-                        suspend_profile(slot, format!("{cause}: {error:?}"), now, &self.tick_waker);
+                        suspend_profile(slot, format!("{cause}: {error:?}"), &self.tick_waker);
                         slot.runtime_retry = Some(RuntimeRetry {
                             attempts,
                             at: now_inst + suspended_profile_retry_delay(attempts),
@@ -2336,7 +2336,7 @@ impl MultiProfileRuntime {
                         format!("profile suspended after panic: {reason}"),
                         now,
                     );
-                    suspend_profile(slot, format!("panicked: {reason}"), now, &self.tick_waker);
+                    suspend_profile(slot, format!("panicked: {reason}"), &self.tick_waker);
                     slot.runtime_retry = Some(RuntimeRetry {
                         attempts,
                         at: now_inst + suspended_profile_retry_delay(attempts),
@@ -2984,12 +2984,7 @@ fn run_state_rank(state: RunState) -> i32 {
     }
 }
 
-fn suspend_profile(
-    slot: &mut ProfileSlot,
-    reason: String,
-    now: SystemTime,
-    waker: &Arc<TickWaker>,
-) {
+fn suspend_profile(slot: &mut ProfileSlot, reason: String, waker: &Arc<TickWaker>) {
     logging::error(
         "Suspending failed profile; other profiles keep running",
         &[
@@ -3001,7 +2996,7 @@ fn suspend_profile(
     // healthy profiles are not starved of concurrency for the process
     // lifetime. Best-effort: guarded against a panic in the post-panic
     // suspension path (the runtime may be half-mutated).
-    let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release(now)));
+    let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release()));
     slot.runtime.leave_the_shared_rules();
     slot.failed = Some(reason);
     // A worker that acts in the cloud goes on after the suspension, and
