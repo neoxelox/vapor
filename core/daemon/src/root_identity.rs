@@ -692,7 +692,7 @@ pub(crate) fn another_folder_at(root: &Path) {
         if MADE.with(|made| made.borrow_mut().insert(folder)) {
             return;
         }
-        std::fs::remove_dir(root).expect("made again");
+        vapor_platform::fs_ops::remove_empty_folder(root).expect("made again");
     }
     panic!(
         "{TRIES} folders made at {} had a number and a time that an earlier folder had: \
@@ -3792,7 +3792,7 @@ mod tests {
 
         // No folder at the path: a worker finds the root not there, and
         // nothing that it cannot read.
-        std::fs::remove_dir(&root).expect("the other folder goes");
+        vapor_platform::fs_ops::remove_empty_folder(&root).expect("the other folder goes");
         let adopted = AdoptedLocalRoot::recorded(&state_db, &root)
             .expect("read")
             .expect("known by its folder");

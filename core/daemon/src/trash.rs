@@ -4691,7 +4691,7 @@ mod tests {
         else {
             panic!("managed");
         };
-        fs::remove_dir(root.join("kept")).expect("the folder goes");
+        fs_ops::remove_empty_folder(&root.join("kept")).expect("the folder goes");
         std::os::unix::fs::symlink(&outside, root.join("kept")).expect("link");
         let error = trash.restore(&id).expect_err("a folder out of the root");
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
@@ -6149,7 +6149,7 @@ mod tests {
             &|| {
                 looks.set(looks.get() + 1);
                 if looks.get() == 2 {
-                    fs::remove_dir(&place).expect("the place of the first step");
+                    fs_ops::remove_empty_folder(&place).expect("the place of the first step");
                     fs::write(&place, b"in its place").expect("a refusal");
                 }
                 true

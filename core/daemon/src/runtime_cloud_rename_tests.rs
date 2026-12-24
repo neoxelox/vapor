@@ -50,6 +50,9 @@ type OnStat = (String, usize, Box<dyn FnOnce(&Path) + Send>);
 /// a count of what a daemon asked of it.
 #[derive(Default)]
 struct CloudBook {
+    /// The time of the test clock. The feed gives it to each change that is
+    /// made now.
+    now_ms: u64,
     ids: BTreeMap<String, String>,
     next_id: u64,
     feed: Vec<RemoteChange>,
@@ -199,6 +202,11 @@ struct IdCloud {
 }
 
 impl IdCloud {
+    /// The time of the test clock.
+    fn now(&self) -> SystemTime {
+        timestamp_ms(self.book().now_ms)
+    }
+
     fn book(&self) -> std::sync::MutexGuard<'_, CloudBook> {
         self.book.lock().expect("cloud book")
     }
@@ -238,6 +246,7 @@ impl IdCloud {
         let target = self.root.join(to);
         let metadata = std::fs::metadata(&target).expect("renamed entry");
         let mut book = self.book();
+        let now = timestamp_ms(book.now_ms);
         let id = (!book.without_ids).then(|| book.id_of(to));
         book.feed.push(RemoteChange {
             path: RemotePath::new(to).expect("path"),
@@ -249,9 +258,7 @@ impl IdCloud {
                     RemoteEntryKind::File
                 },
             },
-            // The clock of these tests starts at the epoch. A change
-            // seen "now" would be work for a far future.
-            observed_at: SystemTime::UNIX_EPOCH,
+            observed_at: now,
             op_id: None,
             content_hash: None,
             size_bytes: metadata.is_file().then_some(metadata.len()),
@@ -265,7 +272,7 @@ impl IdCloud {
 
     /// Another device removes the file at `path`. The feed says so.
     fn remove(&self, path: &str) {
-        self.remove_seen_at(path, SystemTime::UNIX_EPOCH);
+        self.remove_seen_at(path, self.now());
     }
 
     /// [`Self::remove`], with the time at which the provider saw the
@@ -315,7 +322,7 @@ impl IdCloud {
         std::fs::remove_dir_all(self.root.join(path)).expect("cloud folder delete");
         self.book().forget(path);
         for (known, id) in gone.iter().zip(ids) {
-            self.announce_removal(known, id, SystemTime::UNIX_EPOCH);
+            self.announce_removal(known, id, self.now());
         }
     }
 
@@ -346,11 +353,12 @@ impl IdCloud {
     fn announce_file(&self, path: &str) {
         let metadata = std::fs::metadata(self.root.join(path)).expect("cloud file");
         let mut book = self.book();
+        let now = timestamp_ms(book.now_ms);
         let id = (!book.without_ids).then(|| book.id_of(path));
         book.feed.push(RemoteChange {
             path: RemotePath::new(path).expect("path"),
             kind: RemoteChangeKind::CreatedOrModified,
-            observed_at: SystemTime::UNIX_EPOCH,
+            observed_at: now,
             op_id: None,
             content_hash: None,
             size_bytes: Some(metadata.len()),
@@ -389,11 +397,12 @@ impl IdCloud {
     /// folder it never saw, or drops it.
     fn announce_folder(&self, path: &str) {
         let mut book = self.book();
+        let now = timestamp_ms(book.now_ms);
         let id = (!book.without_ids).then(|| book.id_of(path));
         book.feed.push(RemoteChange {
             path: RemotePath::new(path).expect("path"),
             kind: RemoteChangeKind::FolderMoved,
-            observed_at: SystemTime::UNIX_EPOCH,
+            observed_at: now,
             op_id: None,
             content_hash: None,
             size_bytes: None,
@@ -1087,6 +1096,7 @@ impl Device {
     fn tick(&mut self, advance_ms: u64) -> RuntimeTickReport {
         self.deliver_local_tree_changes();
         self.now_ms += advance_ms;
+        self.cloud.book().now_ms = self.now_ms;
         let (now, host) = (timestamp_ms(self.now_ms), self.host);
         let running = self.running();
         running.clock.advance(Duration::from_millis(advance_ms));
@@ -1103,6 +1113,7 @@ impl Device {
     fn tick_that_is_not_saved(&mut self, advance_ms: u64) -> DaemonRuntimeError {
         self.deliver_local_tree_changes();
         self.now_ms += advance_ms;
+        self.cloud.book().now_ms = self.now_ms;
         let (now, host) = (timestamp_ms(self.now_ms), self.host);
         let running = self.running();
         running.clock.advance(Duration::from_millis(advance_ms));
@@ -2912,11 +2923,12 @@ fn a_file_moved_out_of_a_folder_that_has_no_id_in_the_index_is_still_one_move() 
         device.local("Z/report.txt"),
     )
     .expect("local move");
-    std::fs::remove_dir(device.local("Inbox")).expect("local removal");
+    vapor_platform::fs_ops::remove_empty_folder(&device.local("Inbox")).expect("local removal");
     device
         .cloud
         .rename_with_no_feed_entry("Inbox/report.txt", "B/theirs.txt");
-    std::fs::remove_dir(device.cloud.root.join("Inbox")).expect("cloud removal");
+    vapor_platform::fs_ops::remove_empty_folder(&device.cloud.root.join("Inbox"))
+        .expect("cloud removal");
     device.cloud.lose_the_feed_history();
     let before = device.cloud.traffic();
     device.start();
@@ -3308,12 +3320,13 @@ fn an_ignored_file_that_stays_in_a_folder_the_cloud_removed_is_kept_and_not_sent
     std::fs::remove_dir_all(device.cloud.root.join("Photos")).expect("cloud removal");
     {
         let mut book = device.cloud.book();
+        let now = timestamp_ms(book.now_ms);
         let id = book.id_of("Photos");
         book.forget("Photos");
         book.feed.push(RemoteChange {
             path: RemotePath::new("Photos").expect("path"),
             kind: RemoteChangeKind::Removed,
-            observed_at: SystemTime::UNIX_EPOCH,
+            observed_at: now,
             op_id: None,
             content_hash: None,
             size_bytes: None,
@@ -4089,7 +4102,7 @@ fn a_file_that_the_cloud_removed_leaves_the_look_at_the_folder_once_the_feed_say
     // folder goes as one move, and the removal reaches this device.
     device
         .cloud
-        .announce_removal("Photos/a.jpg", id, SystemTime::UNIX_EPOCH);
+        .announce_removal("Photos/a.jpg", id, device.cloud.now());
     device.converge();
     assert_eq!(
         traffic_since(&device, &before),
@@ -4131,9 +4144,7 @@ fn another_folder_at_the_old_name_is_not_moved_after_the_feed_says_what_left() {
     // left in the look, and the folder under the old name has an id
     // that the index does not hold: it is not moved.
     for (file, id) in removed {
-        device
-            .cloud
-            .announce_removal(file, id, SystemTime::UNIX_EPOCH);
+        device.cloud.announce_removal(file, id, device.cloud.now());
     }
     device
         .cloud
@@ -4231,9 +4242,7 @@ fn a_folder_whose_first_files_the_cloud_all_removed_goes_file_by_file() {
     // which folder is under the old name. The files go one by one, and
     // a rename is no deletion: they go back to the cloud.
     for (file, id) in removed {
-        device
-            .cloud
-            .announce_removal(file, id, SystemTime::UNIX_EPOCH);
+        device.cloud.announce_removal(file, id, device.cloud.now());
     }
     device.converge();
     // Two uploads, and two removals of the folders that the other
@@ -7399,7 +7408,8 @@ fn a_question_ends_when_its_files_are_gone_from_the_cloud() {
             a_folder_replaced_by_a_file_while_these_hold_a_file_that_does_not_sync(&["Top/f0"]);
         std::fs::remove_file(odd_in(&device, "Top/f0")).expect("removed in the cloud");
         if the_folder_too {
-            std::fs::remove_dir(device.cloud.root.join("Top/f0")).expect("removed in the cloud");
+            vapor_platform::fs_ops::remove_empty_folder(&device.cloud.root.join("Top/f0"))
+                .expect("removed in the cloud");
         }
         if something_else {
             std::fs::create_dir(device.cloud.root.join("Top/New")).expect("a new folder");
@@ -11013,6 +11023,47 @@ fn the_removal_of_a_folder_comes_to_rest_when_the_cloud_refuses_something_in_it(
                 assert!(!top.exists(), "{case}: a scan");
             }
         }
+    }
+}
+
+/// `push-only`: the cloud refused for good to remove a file of the folder `Top`,
+/// which stays here. Later the user replaces the folder with a file in one
+/// moment, so only that file is reported. The refusal is over, and the file
+/// goes up with no scan of the day. When it is not over, the work ends.
+#[test]
+fn an_old_refusal_keeps_no_file_that_replaces_its_folder_back() {
+    for the_refusal_ended in [true, false] {
+        let mut device = Device::synced(SyncMode::PushOnly, TOP_TREE);
+        device.start();
+        device.converge();
+        let file = "Top/f0/a.txt".to_string();
+        device.cloud.book().refused_deletions.insert(file, true);
+        std::fs::remove_file(device.local("Top/f0/a.txt")).expect("removed here");
+        device.converge();
+        let failed = device
+            .runtime()
+            .state_db()
+            .failed_depth()
+            .expect("failures");
+        assert_eq!(failed, 1, "the cloud refused it");
+        if the_refusal_ended {
+            device.cloud.book().refused_deletions.clear();
+        }
+
+        let watch_root = device.watch_root.clone();
+        std::fs::remove_dir_all(device.local("Top")).expect("the folder");
+        std::fs::write(device.local("Top"), b"a file now").expect("file");
+        device.running().watched = local_tree_state(&watch_root);
+        let now = timestamp_ms(device.now_ms);
+        let (top, state_db) = (device.local("Top"), device.running().runtime.state_db_mut());
+        state_db
+            .enqueue_intent(&top, PendingIntentKind::Upload, now)
+            .expect("the one thing that the watcher reports");
+        device.converge();
+
+        let sent = std::fs::read(device.cloud.root.join("Top")).ok();
+        let expected = the_refusal_ended.then(|| b"a file now".to_vec());
+        assert_eq!(sent, expected, "the refusal ended: {the_refusal_ended}");
     }
 }
 

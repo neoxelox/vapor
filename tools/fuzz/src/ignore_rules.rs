@@ -151,7 +151,7 @@ fn nested_folder(root: &Path, first: Option<&PathBuf>) -> PathBuf {
             if kept {
                 return folder;
             }
-            let _ = fs::remove_dir(&folder);
+            let _ = fs::remove_dir_all(&folder);
         }
     }
     let folder = root.join(NESTED);

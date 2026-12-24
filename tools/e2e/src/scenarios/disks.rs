@@ -1543,7 +1543,7 @@ fn mirror_keeps_a_subvolume(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The subvolume goes, and the folder with it.
     fs::remove_file(&mine)?;
-    fs::remove_dir(&subvolume)?;
+    vapor_platform::fs_ops::remove_empty_folder(&subvolume)?;
     cli.ok(&["reconcile"])?;
     ctx.wait_absent(&photos, Duration::from_secs(90))?;
     ctx.settle(CONVERGE_TIMEOUT)?;

@@ -883,7 +883,7 @@ mod tests {
 
             let away = another_folder_takes_the_path(&setup.original);
             assert!(!hidden(&setup), "another folder is at the path");
-            fs::remove_dir(&root).expect("no folder");
+            vapor_platform::fs_ops::remove_empty_folder(&root).expect("no folder");
             assert!(!hidden(&setup), "no folder is at the path");
 
             fs::rename(&away, &root).expect("the disk is back");

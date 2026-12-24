@@ -415,7 +415,7 @@ impl FilesystemProvider {
             }
             let mut moved = Vec::new();
             let result = super::comparing::put_back_into(&cloud, &entry, root, &day, &mut moved)
-                .and_then(|()| fs::remove_dir(&entry))
+                .and_then(|()| vapor_platform::fs_ops::remove_empty_folder(&entry))
                 .map(|()| self.comparing.remove_empty_folders(root, &entry));
             for path in &moved {
                 self.remove_tags_under(path);
@@ -1554,7 +1554,7 @@ mod tests {
         }
         assert_eq!(cloud.provider.take_follow_up_changes(), Vec::new());
 
-        fs::remove_dir(&cloud.root).expect("no folder");
+        vapor_platform::fs_ops::remove_empty_folder(&cloud.root).expect("no folder");
         fs::rename(&away, &cloud.root).expect("back");
         poll(&cloud.provider);
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"two");
@@ -2295,7 +2295,7 @@ mod tests {
             .sweep_comparing(&took_it.root, |_| false, NextSweep::AtTheNextStart)
             .expect_err("nothing was swept");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        fs::remove_dir(&cloud.root).expect("the other disk leaves");
+        vapor_platform::fs_ops::remove_empty_folder(&cloud.root).expect("the other disk leaves");
         fs::rename(&away, &cloud.root).expect("back");
         assert_eq!(
             look_error(&cloud.root, &error).kind,

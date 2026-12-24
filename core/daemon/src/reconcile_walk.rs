@@ -6620,7 +6620,7 @@ mod tests {
         // removed `Archive`.
         std::fs::create_dir(root.join("Albums")).expect("folder");
         std::fs::rename(root.join("Archive/Photos"), root.join("Albums/Pics")).expect("moved here");
-        std::fs::remove_dir(root.join("Archive")).expect("removed here");
+        vapor_platform::fs_ops::remove_empty_folder(&root.join("Archive")).expect("removed here");
         let provider: Arc<dyn Provider> = Arc::new(ListingProvider {
             entries: vec![remote_entry_with_id(
                 "Pictures",
@@ -6678,7 +6678,7 @@ mod tests {
         // folder to the root under another name, and removed `Archive`.
         std::fs::create_dir(root.join("Albums")).expect("folder");
         std::fs::rename(root.join("Archive/Photos"), root.join("Albums/Pics")).expect("moved here");
-        std::fs::remove_dir(root.join("Archive")).expect("removed here");
+        vapor_platform::fs_ops::remove_empty_folder(&root.join("Archive")).expect("removed here");
         std::fs::write(root.join("Archive"), b"a file now").expect("a file in its place");
 
         walk_listing(
@@ -7564,7 +7564,8 @@ mod tests {
             let mut fixture = Fixture::new();
             std::fs::create_dir(fixture.local_root.join(one)).expect("folder");
             let is_one_name = fixture.local_root.join(other).exists();
-            std::fs::remove_dir(fixture.local_root.join(one)).expect("folder");
+            vapor_platform::fs_ops::remove_empty_folder(&fixture.local_root.join(one))
+                .expect("folder");
             if !is_one_name {
                 // Two spellings are two folders on this volume.
                 continue;

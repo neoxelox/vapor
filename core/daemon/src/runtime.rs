@@ -18899,7 +18899,7 @@ mod tests {
                     "{ensure_fails:?}, {elsewhere}: {outcome:?}"
                 );
                 assert!(root.is_dir());
-                std::fs::remove_dir(&root).expect("remove");
+                vapor_platform::fs_ops::remove_empty_folder(&root).expect("remove");
             }
             // A create that the backend refused made nothing. A rate
             // limit passes: the cloud is away.
@@ -18926,7 +18926,7 @@ mod tests {
                 matches!(outcome, CloudRootOutcome::Away(_)),
                 "{elsewhere}: {outcome:?}"
             );
-            std::fs::remove_dir(&root).expect("remove");
+            vapor_platform::fs_ops::remove_empty_folder(&root).expect("remove");
         }
     }
 
@@ -20132,7 +20132,8 @@ mod tests {
         let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
         // The filesystem provider makes its folder when it is built;
         // the place of another provider has none.
-        std::fs::remove_dir(&fixture.cloud_root).expect("no folder at the place");
+        vapor_platform::fs_ops::remove_empty_folder(&fixture.cloud_root)
+            .expect("no folder at the place");
         // The daemon queues the scan of the start when it composes the
         // profile.
         fixture
@@ -20775,7 +20776,8 @@ mod tests {
         }
 
         // The adopted folder is back: no answer is needed.
-        std::fs::remove_dir(&fixture.cloud_root).expect("the other folder goes");
+        vapor_platform::fs_ops::remove_empty_folder(&fixture.cloud_root)
+            .expect("the other folder goes");
         std::fs::rename(&parked, &fixture.cloud_root).expect("the adopted one is back");
         assert!(
             fixture.tick_until(6_000, |fixture| fixture.runtime.app().snapshot().run_state
@@ -21642,7 +21644,7 @@ mod tests {
                     status.reason
                 );
                 if the_disk_comes {
-                    std::fs::remove_dir(&root).expect("the disk mounts");
+                    vapor_platform::fs_ops::remove_empty_folder(&root).expect("the disk mounts");
                     std::fs::rename(&away, &root).expect("the disk mounts");
                 }
                 for _ in 0..12 {
@@ -23257,7 +23259,7 @@ mod tests {
 
             // The disk is back, and takes its marker. The mirror asks
             // again before it runs.
-            std::fs::remove_dir(&root).expect("covered again");
+            vapor_platform::fs_ops::remove_empty_folder(&root).expect("covered again");
             std::fs::rename(&disk, &root).expect("the disk is back");
             NO_FOLDER_TIME.set(true);
             ticks(&mut fixture);
@@ -23689,7 +23691,7 @@ mod tests {
 
         // The next look reads the folder. It starts from an empty index,
         // and the file comes back down.
-        std::fs::remove_dir(&marker).expect("the name is free");
+        vapor_platform::fs_ops::remove_empty_folder(&marker).expect("the name is free");
         let back = fixture.tick_until(6_000, |fixture| {
             fixture.watch_root.join("kept.txt").is_file()
         });
@@ -35107,7 +35109,8 @@ mod tests {
                 .is_some()
         );
         assert_eq!(fixture.runtime.other_volume_folders().0, Some(2));
-        std::fs::remove_dir(&fixture.watch_root).expect("the other folder goes");
+        vapor_platform::fs_ops::remove_empty_folder(&fixture.watch_root)
+            .expect("the other folder goes");
         std::fs::rename(&away, &fixture.watch_root).expect("the root is back");
         pretend(&mut fixture, &[&mounted, &appeared, &under_a_rule]);
         for _ in 0..3 {
@@ -35832,7 +35835,7 @@ mod tests {
 
         // Removed again while the question is open: the folder comes
         // back, and no second question opens.
-        std::fs::remove_dir(&plans).expect("removed again");
+        vapor_platform::fs_ops::remove_empty_folder(&plans).expect("removed again");
         fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
         fixture.converge(40);
         assert!(plans.is_dir(), "back again");
@@ -35899,7 +35902,7 @@ mod tests {
         let (mut fixture, plans, odd, question) = a_folder_kept_for_a_file_that_does_not_sync();
         let second = fixture.cloud_root.join("plans").join("odd\\two");
         std::fs::write(&second, b"also cloud only").expect("one more that does not sync");
-        std::fs::remove_dir(&plans).expect("removed again");
+        vapor_platform::fs_ops::remove_empty_folder(&plans).expect("removed again");
         fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
         fixture.converge(40);
         assert!(plans.is_dir(), "back again");
@@ -37118,7 +37121,7 @@ mod tests {
             if cloud_is_folder {
                 std::fs::remove_file(&docs).expect("the file leaves");
             } else {
-                std::fs::remove_dir(&docs).expect("the folder leaves");
+                vapor_platform::fs_ops::remove_empty_folder(&docs).expect("the folder leaves");
             }
             std::os::unix::fs::symlink(&leads_to, &docs).expect("a link");
             for _ in 0..10 {

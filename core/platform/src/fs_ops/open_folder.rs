@@ -595,7 +595,7 @@ mod imp {
         }
 
         pub(super) fn remove_folder(&self, name: &Path) -> io::Result<()> {
-            std::fs::remove_dir(self.0.join(name))
+            crate::fs_ops::remove_empty_folder(&self.0.join(name))
         }
     }
 }

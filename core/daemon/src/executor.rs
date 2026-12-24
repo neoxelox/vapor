@@ -2610,7 +2610,10 @@ impl StagedExecutor {
                         continue_plan_upload(env, state_db, plan, index, &probe, now)
                     }
                     PendingPlan::MirrorUpload { plan, index } => {
-                        continue_plan_mirror_upload(env, state_db, plan, index, &probe, now)
+                        let queued_at = intent.enqueued_at;
+                        continue_plan_mirror_upload(
+                            env, state_db, plan, index, &probe, queued_at, now,
+                        )
                     }
                     // The question about the name opened again while the
                     // look ran: the answer plans no more, and a folder
@@ -9018,6 +9021,7 @@ fn continue_plan_mirror_upload(
     mut plan: TransferPlan,
     index: Option<crate::state_db::SyncIndexEntry>,
     probe: &ProbeResult,
+    queued_at: SystemTime,
     now: SystemTime,
 ) -> PlanOutcome {
     let Some(stat) = probe.stat.as_ref() else {
@@ -9042,8 +9046,10 @@ fn continue_plan_mirror_upload(
             // again would make it queue both again, a loop with no
             // pause for as long as the folder stays. The folder stays when
             // the cloud refuses for good to remove it, or something in it.
-            // The next scan asks for both again.
-            match state_db.a_deletion_failed_at_or_under(&plan.local_path) {
+            // The next scan asks for both again. A refusal from before the
+            // upload was queued says nothing: no removal of the folder was
+            // tried since.
+            match state_db.a_deletion_failed_at_or_under(&plan.local_path, queued_at) {
                 Ok(false) => {}
                 Ok(true) => {
                     return PlanOutcome::Noop(
@@ -19693,7 +19699,7 @@ mod tests {
         fixture.run_to_quiescence(4);
         assert_eq!(fixture.executor.snapshot().waiting_for_download, 1);
 
-        std::fs::remove_dir(&folder).expect("the folder leaves");
+        fs_ops::remove_empty_folder(&folder).expect("the folder leaves");
         std::os::unix::fs::symlink(&outside, &folder).expect("a link");
         // A file that came and went leaves another time on the folder.
         let changed = |folder: &Path| {
@@ -20564,7 +20570,7 @@ mod tests {
         let photos = fixture.local_root.join("Photos");
         let new = fixture.local_root.join("g00.txt");
         std::fs::rename(photos.join("f00.txt"), &new).expect("the file moves out");
-        std::fs::remove_dir(&photos).expect("the folder leaves");
+        fs_ops::remove_empty_folder(&photos).expect("the folder leaves");
         let outside = fixture.local_root.with_file_name("outside");
         std::fs::create_dir_all(&outside).expect("a folder elsewhere");
         std::os::unix::fs::symlink(&outside, &photos).expect("a link");
@@ -20614,7 +20620,7 @@ mod tests {
             .expect("the row of the file");
         let rome = fixture.local_root.join("Rome");
         std::fs::rename(trips.join("Rome"), &rome).expect("the folder moves out");
-        std::fs::remove_dir(&trips).expect("the folder above leaves");
+        fs_ops::remove_empty_folder(&trips).expect("the folder above leaves");
         let outside = fixture.local_root.with_file_name("outside");
         std::fs::create_dir_all(&outside).expect("a folder elsewhere");
         std::os::unix::fs::symlink(&outside, &trips).expect("a link");
@@ -36582,6 +36588,22 @@ mod tests {
             let left: &[&str] = if link_comes { &["new"] } else { &[] };
             assert_eq!(names_in(&folder), left, "a link: {link_comes}");
         }
+    }
+
+    /// The start of a download failed after it made a folder, and the
+    /// user put a file into it that macOS takes for one of its own.
+    #[test]
+    fn a_folder_made_for_nothing_stays_with_a_file_of_the_user() {
+        let mut fixture = Fixture::new();
+        let folder = fixture.local_root.join("Docs");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join("._notes.txt"), b"of the user").expect("file");
+        let made = &mut fixture.executor.folders_made_for_nothing;
+        made.insert(folder.clone());
+
+        fixture.run_to_quiescence(1);
+
+        assert_eq!(names_in(&folder), ["._notes.txt"]);
     }
 
     // A program saves a file in the middle of a step of Vapor. A hook

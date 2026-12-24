@@ -3062,7 +3062,7 @@ fn remove_empty_trash_folders(root: &Path, taken: &Path) {
         .skip(1)
         .find(|folder| fs::symlink_metadata(folder).is_ok());
     while let Some(current) = folder.filter(|folder| *folder != root && folder.starts_with(root)) {
-        if fs::remove_dir(current).is_err() {
+        if fs_ops::remove_empty_folder(current).is_err() {
             return;
         }
         folder = current.parent();
@@ -6902,7 +6902,7 @@ mod tests {
         assert!(cloud.join("thing").is_dir());
 
         let seen_folder = seen_at(&provider, &path);
-        fs::remove_dir(cloud.join("thing")).expect("gone");
+        fs_ops::remove_empty_folder(&cloud.join("thing")).expect("gone");
         fs::write(cloud.join("thing"), b"a file again").expect("a file has the name now");
         assert_eq!(
             provider
@@ -7606,7 +7606,7 @@ mod tests {
             assert!(!cloud.join("docs").exists(), "{target}");
             let left = fs::read_dir(dir.path().join("away")).expect("away").count();
             assert_eq!(left, 0, "{target}");
-            fs::remove_dir(dir.path().join("away")).expect("clean");
+            fs_ops::remove_empty_folder(&dir.path().join("away")).expect("clean");
         }
     }
 

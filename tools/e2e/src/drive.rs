@@ -2050,7 +2050,7 @@ mod tests {
             !run_has_ended(kept_record, &kept("VaporSoak-soak-1"), dead),
             "a kept folder stays while its sandbox is there"
         );
-        fs::remove_dir(&sandbox).unwrap();
+        vapor_platform::fs_ops::remove_empty_folder(&sandbox).unwrap();
         assert!(run_has_ended(kept_record, &kept("VaporSoak-soak-1"), dead));
         assert!(
             !run_has_ended(kept_record, &kept("VaporSoak-soak-2"), dead),

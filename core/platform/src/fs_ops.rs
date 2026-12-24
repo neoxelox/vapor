@@ -1006,7 +1006,7 @@ fn link_based_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn folder_noclobber(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::create_dir(to)?;
-    std::fs::remove_dir(to)?;
+    crate::fs_ops::remove_empty_folder(to)?;
     std::fs::rename(from, to)
 }
 
@@ -1695,7 +1695,7 @@ mod tests {
         AT_A_MOMENT.with(|hook| {
             let folder = folder.clone();
             *hook.borrow_mut() = Some(Box::new(move |_| {
-                let _ = std::fs::remove_dir(&folder);
+                let _ = crate::fs_ops::remove_empty_folder(&folder);
             }));
         });
         let error = noclobber_or_plain(
@@ -1729,7 +1729,9 @@ mod tests {
                 || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
                 || Ok(true),
                 || {
-                    removal.set(Some(std::fs::remove_dir(&folder).map_err(|e| e.kind())));
+                    removal.set(Some(
+                        crate::fs_ops::remove_empty_folder(&folder).map_err(|e| e.kind()),
+                    ));
                     answer.map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code)))
                 },
             );
@@ -1828,7 +1830,8 @@ pub fn is_on_another_volume(error: &io::Error) -> bool {
 /// in it, and removes a folder that holds nothing else, with those entries.
 /// So the folder is listed right before. An entry with such a name that
 /// comes in between the two calls can still be lost: no call of macOS
-/// closes that gap.
+/// closes that gap. This is the one caller of `remove_dir` for a folder.
+#[allow(clippy::disallowed_methods)]
 pub fn remove_empty_folder(path: &Path) -> io::Result<()> {
     if cfg!(target_os = "macos")
         && let Some(entry) = std::fs::read_dir(path)?.next()
@@ -1836,6 +1839,14 @@ pub fn remove_empty_folder(path: &Path) -> io::Result<()> {
         entry?;
         return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
     }
+    std::fs::remove_dir(path)
+}
+
+/// Removes the link to a folder, or the junction, at `path`. Windows
+/// removes one as a folder, and what it leads to stays.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+fn remove_link_to_a_folder(path: &Path) -> io::Result<()> {
     std::fs::remove_dir(path)
 }
 
@@ -1865,8 +1876,7 @@ fn remove_on_one_volume_impl(path: &Path) -> io::Result<()> {
     if kind.is_dir() {
         std::fs::remove_dir_all(path)
     } else if kind.is_symlink_dir() {
-        // A link to a folder, or a junction, is removed as a folder.
-        std::fs::remove_dir(path)
+        remove_link_to_a_folder(path)
     } else {
         std::fs::remove_file(path)
     }
@@ -2407,7 +2417,7 @@ mod by_path {
 
         pub(super) fn remove_made(&mut self) -> io::Result<()> {
             while let Some(made) = self.made.last() {
-                match std::fs::remove_dir(made) {
+                match crate::fs_ops::remove_empty_folder(made) {
                     // Removed by another writer: the folder above may be
                     // empty now.
                     Ok(()) => {}
@@ -2550,9 +2560,7 @@ mod by_path {
         let kind = metadata.file_type();
         if !kind.is_dir() {
             if kind.is_symlink_dir() {
-                // A link to a folder, or a junction, is removed as a
-                // folder.
-                std::fs::remove_dir(path)
+                super::remove_link_to_a_folder(path)
             } else {
                 std::fs::remove_file(path)
             }
@@ -2575,7 +2583,7 @@ mod by_path {
                 other => other?,
             }
         }
-        match std::fs::remove_dir(path) {
+        match crate::fs_ops::remove_empty_folder(path) {
             Ok(()) => tally.took = true,
             Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => tally.left = true,
             Err(error) => return Err(super::cannot_remove(path, error)),
@@ -4178,7 +4186,7 @@ mod volume_tests {
         // it go all the same.
         let mut folder =
             FolderOnOneVolume::open_or_make(root, Path::new("a/b/c")).expect("the folders");
-        std::fs::remove_dir(root.join("a/b/c")).expect("removed by another writer");
+        crate::fs_ops::remove_empty_folder(&root.join("a/b/c")).expect("removed by another writer");
         folder.remove_made_folders().expect("the rest goes");
         assert!(!root.join("a").exists());
 
@@ -4629,7 +4637,7 @@ mod volume_tests {
                             let _ = std::fs::create_dir(&folder);
                             // Time for a move to find the folder.
                             std::thread::sleep(std::time::Duration::from_millis(5));
-                            let _ = std::fs::remove_dir(&folder);
+                            let _ = crate::fs_ops::remove_empty_folder(&folder);
                         }
                     });
                     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -4686,7 +4694,7 @@ mod volume_tests {
                     std::fs::write(root.join(from), b"adopted").expect("file");
                     let open = OpenFolder::open(&root).expect("open");
 
-                    std::fs::remove_dir(root.join("sub")).expect("the folder goes");
+                    crate::fs_ops::remove_empty_folder(&root.join("sub")).expect("the folder goes");
                     let error = rename(&open, from, to).expect_err(&case);
                     assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{case}");
                     let kept = std::fs::read(root.join(from)).expect(&case);
@@ -4732,7 +4740,7 @@ mod volume_tests {
                             let _ = std::fs::create_dir(&folder);
                             // Time for a move to find the folder.
                             std::thread::sleep(std::time::Duration::from_millis(5));
-                            let _ = std::fs::remove_dir(&folder);
+                            let _ = crate::fs_ops::remove_empty_folder(&folder);
                         }
                     });
                     let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);

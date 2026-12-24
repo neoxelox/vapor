@@ -333,7 +333,7 @@ impl DiskImage {
             }
         }
         self.attached = false;
-        let _ = std::fs::remove_dir(&self.mount_point);
+        let _ = vapor_platform::fs_ops::remove_empty_folder(&self.mount_point);
     }
 
     /// Detaches the image one time, and says whether it is detached now.

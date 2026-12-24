@@ -206,7 +206,7 @@ impl Drop for SandboxSecrets {
             .clear();
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_file(&self.carrier);
-        let _ = std::fs::remove_dir(&self.folder);
+        let _ = vapor_platform::fs_ops::remove_empty_folder(&self.folder);
     }
 }
 
