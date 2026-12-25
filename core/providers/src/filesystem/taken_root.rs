@@ -1282,6 +1282,37 @@ mod tests {
         }
     }
 
+    /// The folder of the file is new. No folder comes and goes in the other root.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_into_a_new_folder_makes_none_in_another_root() {
+        for tags_are_files in [false, true] {
+            let caps = if tags_are_files {
+                with_no_tags()
+            } else {
+                native()
+            };
+            let cloud = cloud_with(caps, true);
+            let before = tree(&cloud.root);
+            let session = cloud
+                .begin_upload("fresh/deeper/c.txt", RemotePrecondition::Absent)
+                .expect("begin");
+            swap(&cloud.root);
+            let changed = || {
+                let root = fs::metadata(&cloud.root).expect("the other root");
+                root.modified().expect("a time")
+            };
+            let (theirs, at) = (tree(&cloud.root), changed());
+
+            let error = to_the_end(session).expect_err("another root");
+
+            assert_eq!(error.kind, ProviderErrorKind::CloudRootUnavailable);
+            assert_eq!(tree(&cloud.root), theirs);
+            assert_eq!(changed(), at, "tags are files: {tags_are_files}");
+            assert_eq!(tree(&cloud.root.with_file_name("away")), before);
+        }
+    }
+
     /// On a disk of this device the marker is read one time while its file
     /// stays as it is, and on a share at each look.
     #[cfg(unix)]
