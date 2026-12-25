@@ -3,8 +3,7 @@
 # all against the release profile:
 #
 #   1. the property tests at a case count that Tier 1 has no time for,
-#      the whole table of what both sides did at one folder, and minutes
-#      of random work of real tools against a Google Drive in memory;
+#      and the whole table of what both sides did at one folder;
 #   2. one bounded soak cell, with the SLO checks asserted on its report;
 #   3. the latency suite: what a user waits for (one change at a time in
 #      both directions, bursts, large files, catch-ups, a restart, the
@@ -285,22 +284,6 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
   VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-soak --lib --release "$STORIES" -- --ignored
-
-  # Tier 1 runs a few seeds of it. A red run prints everything that happened in
-  # it, because the same seed can be green the next time.
-  REAL_TOOLS="the_work_of_real_tools_loses_no_file_on_google_drive"
-  echo "[perf] the work of real tools against a Google Drive in memory: $REAL_TOOLS_SECONDS seconds"
-  if ! grep -q "fn $REAL_TOOLS(" "$ROOT_DIR/core/daemon/src/runtime_drive_model_tests.rs"; then
-    echo "[perf] no test has the name $REAL_TOOLS any more" >&2
-    exit 1
-  fi
-  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
-    VAPOR_DRIVE_MODEL_STRICT=1 VAPOR_DRIVE_MODEL_AWAY=4 VAPOR_DRIVE_MODEL_PARTS=4 \
-    VAPOR_DRIVE_MODEL_AGAIN=4 \
-    VAPOR_DRIVE_MODEL_SECONDS="$REAL_TOOLS_SECONDS" VAPOR_DRIVE_MODEL_SEED="$RANDOM" \
-    VAPOR_DRIVE_MODEL_THREADS=4 \
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
-    -p vapor-daemon --lib --release "$REAL_TOOLS" -- --nocapture
 
   for ((round = 1; round <= rounds; round++)); do
     echo "[perf] soak cell $round of $rounds: two-way, steady load, crash faults, release profile, $DURATION, seed $SEED"

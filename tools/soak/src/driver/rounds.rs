@@ -8,7 +8,7 @@ use vapor_providers::gdrive::md5_hex_of_bytes;
 use super::*;
 use crate::person::{
     Act, Desk, Hands, Setting, Step, Story, Text, Tree, UNTITLED, another_folder_took_the_name,
-    device_name, its_folder_moved, old_texts, renamed_there_and_saved_here, sides_differ, story,
+    device_name, its_folder_moved, old_texts, renamed_there_and_saved_here, story,
     the_cloud_left_after_a_rename, wrong,
 };
 
@@ -51,6 +51,8 @@ const NEW_FOLDER_VANISHED: &str =
     "a new folder vanishes when the other device gave one of the same name another name";
 const DELETED_AFTER_THE_CLOUD_WAS_AWAY: &str = "a deleted file stays in the cloud when the cloud folder went away right after a rename of its \
      folder";
+const OLD_VERSION_MOVED: &str = "an old version that waits beside a file becomes a conflict copy when the file or its folder \
+     gets another name";
 /// The cloud folder goes away before a rename is there.
 const RIGHT_AFTER: Duration = Duration::from_secs(5);
 /// The first name of a new folder leaves the cloud soon after the person typed the
@@ -65,6 +67,26 @@ const APART_ON_DRIVE: Duration = Duration::from_secs(45);
 /// [`IN_A_HURRY`] in the story.
 const REACTS_AFTER: Duration = Duration::from_millis(700);
 const IN_A_HURRY: Duration = Duration::from_secs(1);
+
+/// What a round can find while, after the scan, each file that the person has is at its name
+/// with its newest text, on both sides: something more is there, or something was not right
+/// until the scan. No text is lost and none is mixed up. The first release does not wait for
+/// the repair of these, so a round with nothing else is `beside` and not red.
+const BESIDE_THE_FILES: [&str; 7] = [
+    "came-back",
+    "needless-copy",
+    "needs-a-scan",
+    "old-place",
+    "old-text",
+    "stray-file",
+    "too-many-copies",
+];
+/// A file that did not come before somebody asked for a scan.
+const CAME_WITH_A_SCAN: &str = "It came when somebody asked for a scan";
+/// The verdict of such a round.
+const WAITS_FOR_A_REPAIR: &str = "waits for a repair after the first release";
+/// More than one round of these in so many makes the run red.
+const ONE_BESIDE_IN: usize = 10;
 
 /// What came of a scan that a round asked for.
 struct Scan {
@@ -92,6 +114,9 @@ pub struct RoundRecord {
     /// What is wrong and no known fault explains. With one of them the round is
     /// red.
     pub violations: Vec<Violation>,
+    /// What is wrong in a round whose files are all as the person left them
+    /// ([`BESIDE_THE_FILES`]). Such a round has no other violations.
+    pub beside: Vec<Violation>,
     /// What a known fault explains, by the name of the fault.
     pub known: std::collections::BTreeMap<String, Vec<Violation>>,
     /// The story in plain words, for a round that did not end right.
@@ -128,6 +153,17 @@ impl Driver {
         for (number, desk) in days {
             self.look_at_a_day_again(number, &desk)?;
         }
+        // The rounds of people side by side are counted together at the end.
+        if (self.cfg.rounds.share.1 == 1 || self.cfg.rounds.only.is_some())
+            && let Some(detail) = too_many_beside(&self.rounds)
+        {
+            self.note(detail.clone());
+            self.violations.push(Violation {
+                kind: "too-many-rounds".to_string(),
+                path: String::new(),
+                detail,
+            });
+        }
         Ok(())
     }
 
@@ -161,7 +197,7 @@ impl Driver {
             record.story = told(&story);
             let record = record.clone();
             self.violations.extend(found);
-            self.tell_the_red_round(&story, &record)?;
+            self.tell_the_wrong_round(&story, &record)?;
         }
         Ok(())
     }
@@ -199,6 +235,7 @@ impl Driver {
             old_texts_kept: 0,
             internet_went: false,
             violations: Vec::new(),
+            beside: Vec::new(),
             known: std::collections::BTreeMap::new(),
             story: Vec::new(),
         };
@@ -223,18 +260,17 @@ impl Driver {
         if record.violations.is_empty() {
             self.rest(&story, &desk, &mut record, last_action)?;
         } else {
-            // Nobody can say what is right after half a story, but both sides must
-            // come to one end.
+            // Half a story too: what the person had when it stopped is there after a scan.
             let scan = self.scan();
             record.violations.extend(scan.wrong);
             if scan.ended {
-                let here = self.patiently(|driver| driver.tree(Side::Local, &story.day))?;
-                let there = self.patiently(|driver| driver.tree(Side::Cloud, &story.day))?;
-                let differ = sides_differ(&here, &there).into_iter();
-                record.violations.extend(differ.map(|violation| Violation {
-                    detail: format!("{}, also after a scan", violation.detail),
-                    ..violation
-                }));
+                let after = self.patiently(|driver| driver.what_is_wrong(&story.day, &desk))?;
+                record
+                    .violations
+                    .extend(after.into_iter().map(|violation| Violation {
+                        detail: format!("{}, also after a scan", violation.detail),
+                        ..violation
+                    }));
             }
         }
         if let Some(old) = &old_day
@@ -258,13 +294,18 @@ impl Driver {
             }
         }
         record.violations.extend(self.what_the_daemon_says(asked));
+        if every_file_is_right(&record.violations) {
+            record.beside = std::mem::take(&mut record.violations);
+        }
         self.violations.extend(record.violations.iter().cloned());
         self.last_verdict = Some(match record.violations.len() {
+            0 if !record.beside.is_empty() => format!("round {number} {WAITS_FOR_A_REPAIR}"),
             0 => format!("round {number} right"),
             count => format!("round {number} red: {count} things wrong"),
         });
         match (record.waited_seconds, record.violations.is_empty()) {
-            (_, false) => self.tell_the_red_round(&story, &record)?,
+            (_, false) => self.tell_the_wrong_round(&story, &record)?,
+            (_, true) if !record.beside.is_empty() => self.tell_the_wrong_round(&story, &record)?,
             (_, true) if !record.known.is_empty() => {
                 let names: Vec<&str> = record.known.keys().map(String::as_str).collect();
                 let stopped = (record.story.last())
@@ -365,7 +406,7 @@ impl Driver {
                 steps_at.push(self.started.elapsed().as_secs_f64());
                 let scan = self.scan();
                 let after = match self.shows(step.device, path, text, Duration::ZERO)? {
-                    true => "It came when somebody asked for a scan",
+                    true => CAME_WITH_A_SCAN,
                     false if scan.ended => "A scan did not bring it either",
                     false => "A scan did not end",
                 };
@@ -790,9 +831,9 @@ impl Driver {
         .collect()
     }
 
-    /// Writes a red round to the console and to a folder of the sandbox, with
-    /// both trees, the database, and the log as they are now.
-    fn tell_the_red_round(&mut self, story: &Story, record: &RoundRecord) -> Result<(), Failure> {
+    /// Writes a round with something wrong to the console and to a folder of the sandbox,
+    /// with both trees, the database, and the log as they are now.
+    fn tell_the_wrong_round(&mut self, story: &Story, record: &RoundRecord) -> Result<(), Failure> {
         let number = record.round;
         let mut again = format!("--load person --seed {} --round {number}", self.cfg.seed);
         if self.drive.is_some() {
@@ -805,13 +846,17 @@ impl Driver {
         if let (person, of @ 2..) = self.cfg.rounds.share {
             again += &format!(" --share {person}/{of}");
         }
+        let (verdict, wrong) = match record.violations.is_empty() {
+            true => (WAITS_FOR_A_REPAIR, &record.beside),
+            false => ("is red", &record.violations),
+        };
         let mut lines = vec![format!(
-            "round {number} is red. Its folder is `{}`. Again: {again}",
+            "round {number} {verdict}. Its folder is `{}`. Again: {again}",
             story.day
         )];
         lines.extend(record.story.iter().map(|line| format!("  {line}")));
         lines.push("What is wrong:".to_string());
-        lines.extend(record.violations.iter().map(|violation| {
+        lines.extend(wrong.iter().map(|violation| {
             let path = &violation.path;
             format!("  {} `{path}`: {}", violation.kind, violation.detail)
         }));
@@ -831,7 +876,7 @@ impl Driver {
         }
         lines.push("What the daemon says of the wrong files:".to_string());
         let log = self.log_since(record.began_ms);
-        for violation in &record.violations {
+        for violation in wrong {
             let said = (log.lines())
                 .filter(|line| !violation.path.is_empty() && line.contains(&violation.path));
             lines.extend(said.map(|line| format!("  {line}")));
@@ -879,6 +924,33 @@ fn copy_files(from: &Path, to: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether `violations` are only such ones that say: after the scan, each file that the
+/// person has is at its name with its newest text, on both sides ([`BESIDE_THE_FILES`]).
+/// The check of a round names a file for which that is not so with another kind. A story
+/// that stopped was judged after the scan as well, so what stopped it says nothing more.
+fn every_file_is_right(violations: &[Violation]) -> bool {
+    let says_nothing_of_a_file = |violation: &Violation| match violation.kind.as_str() {
+        "never-came" => violation.detail.contains(CAME_WITH_A_SCAN),
+        "not-as-the-person-left-it" => true,
+        kind => BESIDE_THE_FILES.contains(&kind),
+    };
+    !violations.is_empty() && violations.iter().all(says_nothing_of_a_file)
+}
+
+/// Says so when more than one round in [`ONE_BESIDE_IN`] waits for a repair: that is more
+/// than a person would bear.
+pub fn too_many_beside(rounds: &[RoundRecord]) -> Option<String> {
+    let beside = rounds.iter().filter(|round| !round.beside.is_empty());
+    let beside = beside.count();
+    (beside * ONE_BESIDE_IN > rounds.len()).then(|| {
+        format!(
+            "{beside} of {} rounds wait for a repair after the first release, and more than one \
+             in {ONE_BESIDE_IN} is too many",
+            rounds.len()
+        )
+    })
+}
+
 /// The known fault that explains `violation`, by what the story did and what the
 /// daemon wrote.
 fn known_fault(
@@ -921,12 +993,32 @@ fn known_fault(
     if a_new_folder_vanished(story, steps_at, violation, log) {
         return Some(NEW_FOLDER_VANISHED);
     }
+    if is_an_old_version(violation, log) {
+        return Some(OLD_VERSION_MOVED);
+    }
     let is_there_again = matches!(
         violation.kind.as_str(),
         "came-back" | "old-place" | "stray-file"
     );
     (is_there_again && its_folder_moved(story, steps_at, violation, apart))
         .then_some(DELETED_IN_A_FOLDER_THAT_MOVED)
+}
+
+/// Whether `violation` is a conflict copy that a scan made of an old version of a file. The
+/// daemon takes such a one for the rest of a crash, and says so. No round has a crash: a
+/// daemon that ends is a violation of its own.
+fn is_an_old_version(violation: &Violation, log: &str) -> bool {
+    let is_a_copy = match violation.kind.as_str() {
+        "a-scan-broke-it" => violation.detail.contains("(needless-copy)"),
+        kind => kind == "needless-copy",
+    };
+    let copy = format!("/{}", violation.path);
+    is_a_copy
+        && log.lines().any(|line| {
+            line.contains(
+                "Recovered a local item that was set aside before a crash as a conflict copy",
+            ) && line.ends_with(&copy)
+        })
 }
 
 /// Whether a device could not name its new folder, because the daemon removed it. The
@@ -1028,6 +1120,18 @@ pub fn summary(rounds: &[RoundRecord]) -> String {
             known.join(", ")
         ),
     };
+    let beside: Vec<String> = (rounds.iter())
+        .filter(|round| !round.beside.is_empty())
+        .map(|round| round.round.to_string())
+        .collect();
+    let red = match beside.is_empty() {
+        true => red,
+        false => format!(
+            "{red}, {} wait for a repair after the first release ({})",
+            beside.len(),
+            beside.join(", ")
+        ),
+    };
     let kept: usize = rounds.iter().map(|round| round.old_texts_kept).sum();
     let kept = match kept {
         0 => String::new(),
@@ -1077,6 +1181,113 @@ mod tests {
             path: path.to_string(),
             detail: detail.to_string(),
         }
+    }
+
+    /// A round with these kinds of things wrong gets its verdict by [`every_file_is_right`].
+    #[test]
+    fn a_round_waits_for_a_repair_only_while_every_file_is_right() {
+        let is_right = |wrong: &[(&str, &str)]| {
+            let wrong = wrong.iter().map(|(kind, detail)| found(kind, "a", detail));
+            every_file_is_right(&wrong.collect::<Vec<_>>())
+        };
+        let copy = ("old-text", "has the text from before");
+        for kind in BESIDE_THE_FILES {
+            assert!(is_right(&[(kind, ""), copy]), "{kind}");
+        }
+        let came = format!("did not show it. {CAME_WITH_A_SCAN}. The person waited");
+        let taken = ("not-as-the-person-left-it", "plan.txt is taken");
+        assert!(is_right(&[("never-came", &came), copy]));
+        assert!(is_right(&[taken]));
+        assert!(!is_right(&[]), "nothing is wrong");
+        assert!(!is_right(&[("never-came", "A scan did not bring it")]));
+        // One of these next to a copy too many, or after a story that stopped.
+        for kind in [
+            "missing",
+            "wrong-content",
+            "wrong-place",
+            "lost-text",
+            "lost-name",
+            "broken-file",
+            "sides-differ",
+            "a-scan-broke-it",
+            "changed-later",
+            "never-rests",
+            "scan-failed",
+            "asks-a-question",
+            "daemon-ended",
+            "daemon-error",
+        ] {
+            for beside in [copy, ("never-came", came.as_str()), taken] {
+                assert!(!is_right(&[beside, (kind, "")]), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_round_in_ten_can_wait_for_a_repair_and_no_more() {
+        let rounds = |all: u64, beside: u64| -> Vec<RoundRecord> {
+            let round = |number| RoundRecord {
+                round: number,
+                began_ms: 0,
+                actions: 1,
+                waited_seconds: None,
+                longest_look_seconds: 0.0,
+                old_texts_kept: 0,
+                internet_went: false,
+                violations: Vec::new(),
+                beside: match number <= beside {
+                    true => vec![found("stray-file", "a", "")],
+                    false => Vec::new(),
+                },
+                known: std::collections::BTreeMap::new(),
+                story: Vec::new(),
+            };
+            (1..=all).map(round).collect()
+        };
+        for (all, beside, is_too_many) in [
+            (0, 0, false),
+            (1, 0, false),
+            (1, 1, true),
+            (9, 1, true),
+            (10, 1, false),
+            (19, 2, true),
+            (20, 2, false),
+            (122, 12, false),
+            (122, 13, true),
+        ] {
+            let said = too_many_beside(&rounds(all, beside));
+            assert_eq!(said.is_some(), is_too_many, "{beside} of {all}");
+        }
+        let said = summary(&rounds(20, 2));
+        assert!(said.contains("none is red, 2 wait for a repair"), "{said}");
+    }
+
+    #[test]
+    fn the_line_of_the_daemon_explains_a_conflict_copy_of_an_old_version() {
+        let story = story(1, 1, Setting::default());
+        let path = "Day 0001/Photos/plan~conflict-mac-1.txt";
+        let log = |path: &str| {
+            format!(
+                "1 [INFO] (vapord): Recovered a local item that was set aside before a crash as \
+                 a conflict copy. conflict_copy=/a/{path}\n"
+            )
+        };
+        let known = |kind: &str, detail: &str, log: &str| {
+            known_fault(&story, &[], &found(kind, path, detail), log, true)
+        };
+        let by_a_scan = "is a conflict copy that nobody caused (needless-copy)";
+        assert_eq!(
+            known("a-scan-broke-it", by_a_scan, &log(path)),
+            Some(OLD_VERSION_MOVED)
+        );
+        assert_eq!(
+            known("needless-copy", "", &log(path)),
+            Some(OLD_VERSION_MOVED)
+        );
+        assert_eq!(known("a-scan-broke-it", "(missing)", &log(path)), None);
+        assert_eq!(known("needless-copy", "", &log("Day 0001/plan.txt")), None);
+        assert_eq!(known("needless-copy", "", ""), None);
+        assert_eq!(known("missing", by_a_scan, &log(path)), None);
     }
 
     #[test]

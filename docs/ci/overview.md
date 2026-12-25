@@ -35,8 +35,7 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   the size check reads the binaries that ship. Lint and the tests
   compile the other crates.
 - `perf.yml`: Tier 2, a release gate and on demand, never a PR gate:
-  the property tests at 4 000 cases each and four minutes of random work
-  against a Google Drive in memory, then one soak cell against
+  the property tests at 4 000 cases each, then one soak cell against
   the release profile with the SLO checks
   asserted on its report, then the latency suite with each figure
   against the budget of the runner's class (`scripts/perf.sh`), on a
@@ -83,7 +82,8 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   with other seeds each. With `red_again` they share the list of all programs that
   were ever red (`core/daemon/tests/drive_model_red_runs.txt`) and run each one in
   many orders. It starts by hand only (`workflow_dispatch`) and is no
-  gate. A red run goes on. Each red one comes out as a file of the
+  gate, but a release needs one run of it that somebody has read
+  (`docs/operations/release-process.md`). A red run goes on. Each red one comes out as a file of the
   `search-<machine>` artifact, with a line in the summary of the job. How to read
   one: `docs/development/runbook.md`. It has no build cache, which would push out
   the ones of the pull requests.

@@ -63,6 +63,8 @@ devices, with no scan. A red round prints its story in plain words and
 keeps `red-round-<n>/` in the sandbox. Read the story first and ask if
 the test is wrong, then if the product is ("Rounds of a person" in the
 process doc). `--round <n>` with the same seed tells one story again.
+A round that "waits for a repair after the first release" is not red, and
+gets the same look: name its task, or give it one.
 
 Run it in the background (it prints the sandbox and the status path
 first). Pick `--release` for any run whose CPU numbers matter. Pick a

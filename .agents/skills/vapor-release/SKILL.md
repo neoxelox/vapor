@@ -88,6 +88,9 @@ form; the runbook wins on any disagreement.
 8. Every third-party action a workflow references is on the repository
    allowlist and SHA-pinned; add the pattern before the workflow
    references it, including actions nested in a composite action.
+9. The search for lost files ran on this `main`: `search.yml`, by hand,
+   with the numbers of `docs/operations/release-process.md` (step 1).
+   Somebody has read each red run. No script judges it.
 
 ## Version source of truth
 

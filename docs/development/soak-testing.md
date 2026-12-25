@@ -355,7 +355,8 @@ versions of the file only, and the round does not ask Vapor for it.
 | `needs-a-scan` | all of this was wrong until somebody asked for a scan |
 | `a-scan-broke-it`, `changed-later` | it was right, and a scan changed it (each fifth round asks), or it changed some rounds later |
 | `never-came` | I waited for the file on the other device, and it did not come |
-| `not-as-the-person-left-it` | I could not do it: a file or a folder in front of me was gone |
+| `not-as-the-person-left-it` | I could not do it: a file or a folder in front of me was gone, or the name was still taken |
+| `too-many-rounds` | more than one round in ten waits for a repair (see below) |
 | `asks-a-question`, `daemon-error`, `daemon-ended`, `never-rests`, `scan-failed` | Vapor asks me something, fails, ends, never stops working, or does not end a scan |
 
 When both devices saved one file at the same time, each text must be
@@ -375,9 +376,32 @@ the story and the log. A round with nothing else is not red, the report
 names the fault, and the exit code stays 0. So a new kind stands out. The
 rule goes when the fault is repaired.
 
+**What the first release does not wait for.** One rule decides it: after
+the scan, each file that the person has is at its name with its newest
+text, on both sides. What is there next to it is counted, and the round
+is not red. It says "waits for a repair after the first release", and
+the report lists what it found under `beside`. These kinds can be in such
+a round: `needs-a-scan`, `came-back`, `old-place`, `stray-file`,
+`old-text`, `needless-copy`, and `too-many-copies`. Every other kind makes
+the whole round red, also next to one of these: a missing file, a wrong
+text, a fault that a scan makes, a daemon that fails or does not rest, or
+a question. A story can stop because a file came only with the scan, or
+because a name was still taken. Then the driver judges, after the scan,
+all that the person had by that moment.
+
+The first release waits only for a fault that loses or mixes up a text,
+sends a hidden file to the cloud, or works without end (owner,
+2026-12-24). The faults that such a round shows have their tasks in
+`docs/tasks/core.md`, or get one: read its story as you read a red one.
+More than one of these rounds in ten makes the run red. People side by
+side are counted together, and a run of one round is red with one. This
+rule goes after the first release, and each of these rounds is red again
+then.
+
 A red round prints its story, one line for each action, and what is
-wrong. `red-round-<n>/` in the sandbox keeps the story with a list of the
-files on both sides, the state database, and the logs. The run goes on with the next round and
+wrong, and so does a round that waits for a repair. `red-round-<n>/` in
+the sandbox keeps the story with a list of the files on both sides, the
+state database, and the logs. The run goes on with the next round and
 stops after ten red ones.
 
 ```

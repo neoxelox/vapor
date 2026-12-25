@@ -139,6 +139,13 @@ struct World {
     replaced: BTreeSet<Vec<u8>>,
     /// The files that left their name by an act of the user, with their content.
     left: Vec<(String, Vec<u8>)>,
+    /// The content of those that left while a rule hid them.
+    left_hidden: BTreeSet<Vec<u8>>,
+    /// The content of the files that the user removed since the last rest, or moved
+    /// to a name that a rule hides.
+    removed_here: BTreeSet<Vec<u8>>,
+    /// The content of those that the cloud had under names that no rule hides.
+    back_in_sight: BTreeSet<Vec<u8>>,
     ignore_files_seen: Vec<Option<Vec<u8>>>,
     is_paused: bool,
     written: usize,
@@ -173,6 +180,9 @@ impl World {
             renamed_here: BTreeSet::new(),
             replaced: BTreeSet::new(),
             left: Vec::new(),
+            left_hidden: BTreeSet::new(),
+            removed_here: BTreeSet::new(),
+            back_in_sight: BTreeSet::new(),
             ignore_files_seen: Vec::new(),
             is_paused: false,
             written: 0,
@@ -207,6 +217,9 @@ impl World {
         // the rule, so the file was out of sync.
         for (name, bodies) in std::mem::take(&mut self.left_while_stopped) {
             if self.is_hidden(&name) {
+                let of_the_name = self.left.iter().filter(|(left, _)| *left == name);
+                let of_the_name: Vec<_> = of_the_name.map(|(_, body)| body.clone()).collect();
+                self.left_hidden.extend(of_the_name);
                 self.must_stay(bodies);
             }
         }
@@ -254,7 +267,24 @@ impl World {
             .collect()
     }
 
+    /// The user removed a file that no rule hid, and another device had its object
+    /// under a hidden name at that moment. While it is there, it stays. Once it is
+    /// back under names that no rule hides, the removal can take it.
+    fn note_what_is_back_in_sight(&mut self) {
+        let mut removed: Vec<_> = self.removed_here.iter().cloned().collect();
+        removed.retain(|body| self.stays.contains(body) && !self.left_hidden.contains(body));
+        for body in removed {
+            let cloud = &self.device.cloud.root;
+            let mut names = files_under(cloud);
+            names.retain(|name| std::fs::read(cloud.join(name)).is_ok_and(|it| it == body));
+            if !names.is_empty() && !names.iter().any(|name| self.is_hidden(name)) {
+                self.back_in_sight.insert(body);
+            }
+        }
+    }
+
     fn tick(&mut self, step_ms: u64) -> RuntimeTickReport {
+        self.note_what_is_back_in_sight();
         // The watcher asks for a new read when an ignore file changed.
         let ignore_files = self.ignore_files();
         if ignore_files != self.ignore_files_seen {
@@ -351,6 +381,9 @@ impl World {
                     && self.hidden_at_the_stop.contains(&file)
             };
             self.left.push((file.clone(), body.clone()));
+            if is_hidden {
+                self.left_hidden.insert(body.clone());
+            }
             if !was_moved && !is_hidden {
                 removed.push(body.clone());
             }
@@ -374,8 +407,13 @@ impl World {
         let path = self.device.local(name);
         // The cloud can have given a hidden file a name that no rule hides. It
         // is here two times then, and the removal of the visible one counts.
+        let left_before = self.left.len();
         let removed = self.leave(name).1;
         self.replaced.extend(removed);
+        let gone = self.left[left_before..]
+            .iter()
+            .map(|(_, body)| body.clone());
+        self.removed_here.extend(gone);
         match path.is_dir() {
             true => std::fs::remove_dir_all(&path).expect("removal"),
             false => std::fs::remove_file(&path).expect("removal"),
@@ -389,6 +427,10 @@ impl World {
         for (file, is_new) in self.leave(from).0 {
             let moved = file.replacen(from, to, 1);
             self.takes_the_name(&moved);
+            if self.is_running() && self.is_hidden(&moved) {
+                let body = std::fs::read(self.device.local(&file));
+                self.removed_here.extend(body);
+            }
             if is_new || self.is_hidden(&moved) {
                 self.moved_here.insert(moved);
             } else {
@@ -588,6 +630,14 @@ impl World {
             // The feed is read every few seconds, so a rest is a time.
             quiet_ms = if is_quiet { quiet_ms + pass_ms } else { 0 };
             if quiet_ms >= 3 * LONG_PASS_MS {
+                // The removal by the user took what is gone. What the cloud has now
+                // is no file of this device any more, also when the rule goes.
+                for body in std::mem::take(&mut self.back_in_sight) {
+                    if !self.in_the_cloud(&body) {
+                        self.stays.remove(&body);
+                    }
+                }
+                self.removed_here.clear();
                 return Ok(());
             }
         }
@@ -611,6 +661,14 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// Whether the check is red once the cloud file `name` is gone by nobody's act.
+    fn finds_the_loss_of(&mut self, name: &str, pass_ms: u64) -> bool {
+        let now = timestamp_ms(self.device.now_ms);
+        self.device.cloud.remove_seen_at(name, now);
+        self.come_to_rest(pass_ms).expect("rest");
+        self.check("after the loss").is_err()
     }
 }
 
@@ -643,7 +701,7 @@ fn run(steps: &[Step], pass_ms: u64) -> Result<(), String> {
 #[test]
 fn the_orders_that_lost_a_file_lose_none() {
     use Step::*;
-    let orders: [(&str, &[Step]); 6] = [
+    let orders: [(&str, &[Step]); 7] = [
         (
             "two folders whose moves in the cloud wait for each other",
             &[
@@ -686,6 +744,19 @@ fn the_orders_that_lost_a_file_lose_none() {
         (
             "a new name that a rule hides before the cloud has it, and a removal",
             &[RemoveFile(0), MoveFile(2), Rule(0, 1), RemoveFolder(0)],
+        ),
+        (
+            "a removed file whose object had a hidden name while nothing ran",
+            &[
+                RemoveFolder(2),
+                StopOrStart,
+                MoveFolder(0),
+                CloudMovesFile(0),
+                Rule(0, 0),
+                CloudMovesFile(6),
+                RemoveFolder(0),
+                CloudMovesFile(4),
+            ],
         ),
     ];
     for (what, steps) in orders {
@@ -735,6 +806,87 @@ fn a_save_follows_its_folder_out_of_a_rule() {
             assert!(!left.exists(), "{case}: the folder went back as one");
         }
     }
+}
+
+/// The user moves a file that no rule hides, and removes it, or moves it on to a name
+/// that a rule hides, which is a removal for the cloud. In that moment another
+/// device has its object under a name that a rule hides. While it is there, it is no
+/// file of this device, and it stays, also when the rule goes. When it is back under
+/// its name before Vapor looks, the removal takes it, as with each file in sight. When
+/// Vapor looked in between, it comes down again.
+#[test]
+fn a_removed_file_that_a_hidden_name_held_for_a_moment_goes() {
+    use Step::*;
+    let moved = b"first pics/a.txt".to_vec();
+    let orders = [
+        (false, Some(0), false),
+        (false, None, false),
+        (true, Some(0), false),
+        (true, Some(3), false),
+        (true, None, false),
+        (true, Some(0), true),
+        (true, None, true),
+    ];
+    for (runs, comes_back_after, by_a_move) in orders {
+        let stays = comes_back_after != Some(0);
+        for pass_ms in [250, LONG_PASS_MS] {
+            let case = format!(
+                "it runs: {runs}, back after {comes_back_after:?} s, by a move: {by_a_move}, {pass_ms} ms"
+            );
+            let mut world = World::new(&[]);
+            world.remove("in/a.txt");
+            world.take(&StopOrStart);
+            world.move_here("pics/a.txt", "in/a.txt");
+            world.move_here("in/x.raw", "pics/y.raw");
+            if runs {
+                world.take(&StopOrStart);
+                world.come_to_rest(pass_ms).expect("rest");
+            }
+            world.take(&Rule(0, 0));
+            if runs {
+                world.come_to_rest(pass_ms).expect("rest");
+                world.device.cloud.rename("pics/y.raw", "in/x.raw");
+            }
+            let name = if runs { "in/a.txt" } else { "pics/a.txt" };
+            world.device.cloud.rename(name, "pics/y.raw");
+            match by_a_move {
+                true => world.move_here("in/a.txt", "in/x.raw"),
+                false => world.remove("in/a.txt"),
+            }
+            world.remove("pics/y.raw");
+            if let Some(seconds) = comes_back_after {
+                world.take(&Ticks(seconds, 1_000));
+                world.device.cloud.rename("pics/y.raw", name);
+            }
+            // Under the rule, and after it went. A file that the user moved to a
+            // hidden name goes up again then.
+            for _ in 0..if by_a_move { 1 } else { 2 } {
+                world.come_to_rest(pass_ms).expect("rest");
+                assert_eq!(world.check("at rest"), Ok(()), "{case}");
+                assert_eq!(world.stays.contains(&moved), stays, "{case}");
+                assert_eq!(world.in_the_cloud(&moved), stays, "{case}");
+                assert!(world.in_the_cloud(b"first in/x.raw"), "{case}");
+                world.take(&NoRule(0));
+            }
+            if stays && !by_a_move {
+                let name = comes_back_after.map_or("pics/y.raw", |_| name);
+                assert!(world.finds_the_loss_of(name, pass_ms), "{case}");
+            }
+        }
+    }
+}
+
+/// A file that left this device under a rule stays on the list when the rule goes. When
+/// the cloud loses it after that, the check says so.
+#[test]
+fn the_check_finds_the_loss_of_a_file_that_left_under_a_rule() {
+    use Step::*;
+    let mut world = World::new(&[]);
+    for step in [Rule(0, 0), RemoveFile(0), NoRule(0), Ticks(1, 1)] {
+        world.take(&step);
+    }
+    assert_eq!(world.check("before"), Ok(()));
+    assert!(world.finds_the_loss_of("in/x.raw", LONG_PASS_MS));
 }
 
 /// The user removes a synced file that a rule hides, or whose rule comes later,

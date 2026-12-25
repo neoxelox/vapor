@@ -30,7 +30,7 @@
 - Release body for a version (the changelog section, cut at GitHub's limit): `./scripts/notes.sh <version>`
 - Whether each published release still holds its installers (reads GitHub with `gh`; release preflight runs it): `./scripts/rollback.sh`; the same for a draft before its publish: `./scripts/rollback.sh --draft <tag>`; the tag of the last published release that holds an asset: `./scripts/rollback.sh --last <asset>`
 - What a CI job runs for a change (`docs/ci/overview.md`): `./scripts/scope.sh <lint|test|build> <macos|linux|windows>` (with several runner labels, such as `macos-latest ubuntu-latest`, it also says which runner each job takes)
-- Performance gate (the property tests at 4 000 cases each, four minutes of random work against a Google Drive in memory, 400 stories of a person against a perfect sync, one release-profile soak cell with SLO assertions, then the latency suite): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_DRIVE_MODEL_SECONDS`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`; `--budgets <class>` gates the latency figures with the budgets of a class of host, `--rounds <n>` measures budgets, `--only <groups>` runs a part of the latency suite alone, `--replay "<words>"` runs a red run of the random work again, `--supervisor` adds a case that installs a real service and is refused unless the host is a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`); see `docs/performance/acceptance-budgets-and-benchmark-harness.md`)
+- Performance gate (the property tests at 4 000 cases each, 400 stories of a person against a perfect sync, one release-profile soak cell with SLO assertions, then the latency suite): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`; `--budgets <class>` gates the latency figures with the budgets of a class of host, `--rounds <n>` measures budgets, `--only <groups>` runs a part of the latency suite alone, `--replay "<words>"` runs a red run of the random work again, `--supervisor` adds a case that installs a real service and is refused unless the host is a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`); see `docs/performance/acceptance-budgets-and-benchmark-harness.md`)
 - Fuzz targets of the parsers: `./scripts/fuzz.sh --stable` on any host (`proptest` edits the corpus, 4 000 cases for each target; `--cases <n>`, `--target <name>`); `./scripts/fuzz.sh` runs `cargo-fuzz` (`--seconds <n>`), which needs a pinned nightly toolchain that the script installs only on a GitHub-hosted runner (`--install`), so the perf gate runs it; see `docs/architecture/testing-strategy.md` (Fuzz tests)
 - Soak verification (Tier S): `./scripts/soak.sh` (`--duration`, `--seed`, `--mode`, `--load`, `--faults`, `--throttle`, `--release`, `--provider gdrive` with `--drive-prefix` for the Google Drive test account, `--status`, `--verify`; see `docs/development/soak-testing.md`)
 - Verification of the installed Mac app in a macOS virtual machine (Tier VM): `./scripts/vm.sh` (`--only Vxx`, `--keep`, `--video`, `--skip-build`, `--json`, `--build-only`, `--list`, `--guest`, `--guest-stop`, `--setup`, `--clean`; needs Tart; see `docs/development/vm-verification.md`)
@@ -330,9 +330,9 @@ Fast facts for local dev:
 
 ## A red run of the random work on Google Drive
 
-`scripts/perf.sh` runs random work of tools against a Google Drive in memory
-for four minutes, and the workflow `search.yml` for hours when somebody starts
-it (`docs/architecture/testing-strategy.md`, "The work of real tools on Google
+The workflow `search.yml` runs random work of tools against a Google Drive in
+memory for hours when somebody starts it, and `./scripts/perf.sh --search` does it on
+one machine (`docs/architecture/testing-strategy.md`, "The work of real tools on Google
 Drive"). When it is red, somebody has to read it. Do not start it again to get a
 green one: the same seed can be green the next time, because real threads take
 part. A run of `search.yml` gives each red one as a file of its own.

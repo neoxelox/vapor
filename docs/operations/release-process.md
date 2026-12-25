@@ -257,6 +257,17 @@ tests is the tree that merges, and the tag step checks it.
    - Keep `main` quiet from here to the merge of the release pull
      request: nothing else merges in between. A merge in between puts
      a tree on `main` that the gate did not test.
+   - Search for lost files on this `main`: start the workflow
+     `search.yml` by hand with at least 1 000 000 new seeds of the usual
+     share (`faults` 0) and 500 000 with many faults (`faults` 4), from a
+     first seed that no search had. On 18 machines that takes about two
+     and a half hours. Somebody reads each red run
+     (`docs/development/runbook.md`, "A red run of the random work on
+     Google Drive"). Most of them are an act of a person that the test
+     cannot tell from a loss, so no script can judge the search. A loss,
+     or a file with a wrong text and no word about it, holds the release
+     when it comes more often than 1 time in 500 000 seeds (owner,
+     2026-12-25).
    - Choose the target version. `./scripts/version.sh current` prints
      the current one.
    - Update `CHANGELOG.md`:
@@ -578,6 +589,7 @@ see a release that a person deleted. So the rules are:
 
 ## Release checklist
 
+- [ ] The search for lost files ran on the `main` of the release (`search.yml`), and each red run is read.
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.

@@ -63,11 +63,15 @@ fn after_a_new_one_came(
         ("pics/p.txt", b"another folder"),
     ];
     let without_ids = matches!(ids, Ids::Folders | Ids::None);
-    let mut device = Device::synced_on(SyncMode::TwoWay, files, without_ids);
-    device.cloud.book().folders_have_ids = ids == Ids::Folders;
-    device.cloud.book().transfers_name_no_folders = ids == Ids::EachAndNoFolderInTheIndex;
-    device.start();
-    device.converge();
+    let mut device = if ids == Ids::EachAndNoFolderInTheIndex {
+        device_whose_folders_have_no_id(files)
+    } else {
+        let mut device = Device::synced_on(SyncMode::TwoWay, files, without_ids);
+        device.cloud.book().folders_have_ids = ids == Ids::Folders;
+        device.start();
+        device.converge();
+        device
+    };
     let left = match when {
         Leaves::BeforeTheLook => leaves(&device.cloud, gone),
         Leaves::AfterTheLook => Vec::new(),

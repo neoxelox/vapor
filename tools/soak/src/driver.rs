@@ -43,7 +43,7 @@ use crate::workload::{
     size_for, storm_write,
 };
 
-pub use rounds::{RoundRecord, summary as summary_of_rounds};
+pub use rounds::{RoundRecord, summary as summary_of_rounds, too_many_beside};
 
 /// Daemon warnings a soak expects to see; anything else is listed in
 /// the report for a human to triage (never a violation by itself).
@@ -1011,8 +1011,10 @@ impl Driver {
         // violation too, so both are written before the run is judged.
         self.write_report()?;
         self.write_status(true)?;
-        let mut preserve =
-            self.state != RunState::Finished || !self.violations.is_empty() || self.cfg.keep;
+        let mut preserve = self.state != RunState::Finished
+            || !self.violations.is_empty()
+            || self.rounds.iter().any(|round| !round.beside.is_empty())
+            || self.cfg.keep;
         if let Some(drive) = &self.drive {
             match drive.finish(preserve) {
                 Ok(()) => {}
