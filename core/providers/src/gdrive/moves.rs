@@ -384,7 +384,8 @@ impl GoogleDriveProvider {
     /// The feed shows `changes`. Looks at each object that has the tag of a move on its
     /// record there: that move landed, and a look takes it off the record. Another change
     /// of an object costs no look. So a move has two looks at most, one after its lost
-    /// answer and one when it landed, and the record has one more at its end.
+    /// answer and one when it landed. A newer request of the object can add one, and the
+    /// record has one more at its end.
     pub(super) fn look_at_moves_that_landed(&self, changes: &[GdChange]) -> BTreeSet<String> {
         let landed: BTreeSet<&str> = {
             let moves = deletion_checks::lock(&self.moves);

@@ -8214,6 +8214,61 @@ fn an_old_folder_that_comes_back_during_a_sleep_takes_no_name_away() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The first move of an object gets no answer, and the second one gets its answer. The
+/// first one lands right behind it, in a folder in the trash, before Vapor knows whether
+/// the folder of the second one is still there. A page of the feed shows the object in
+/// that moment, and the feed does not show it again.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_move_that_lands_right_behind_a_newer_one_takes_no_save_along() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+        for feed_is_lost in [false, true] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(from).expect("the object");
+            run.step(Who::Here, &Step::Rename(path(from), path(to)));
+            let moves = format!("PATCH files/{object} to");
+            run.reaches(&moves, None, 250);
+            let first = run.waiting(&moves);
+            run.step(Who::Cloud, &write("src.new/package.json", "own c00002"));
+            run.step(Who::Cloud, &Step::Rename(path("src"), path("src.old")));
+            run.step(Who::Cloud, &Step::Rename(path("src.new"), path("src")));
+            run.step(Who::Cloud, &Step::Remove(path("src.old")));
+            run.let_go(first, ON_ITS_WAY);
+            let new = run.drive.book().at("src").expect("the new folder");
+            let to_the_new_one = format!("{moves} {new}");
+            run.reaches(&to_the_new_one, None, 1_000);
+            run.let_go(run.waiting(&to_the_new_one), Fault::None);
+            assert_eq!(run.drive.book().at(to), Some(object));
+            let asks = "mimeType = 'application/vnd.google-apps.folder' and ((";
+            run.reaches(asks, None, 250);
+            let held = run.waiting(asks);
+            let saved = match to.ends_with(".js") {
+                true => path(to),
+                false => format!("{to}/index.js"),
+            };
+            run.step(Who::Cloud, &write(&saved, "own c00001"));
+            what_was_late_lands(&mut run);
+            if feed_is_lost {
+                let mut book = run.drive.book();
+                book.feed_from = book.log.len();
+            }
+            // The second page is asked for when the first one is worked.
+            for _ in 0..2 {
+                run.reaches("GET changes", Some(held), 1_000);
+                run.let_go(run.waiting("GET changes"), Fault::None);
+            }
+            run.let_go(held, Fault::None);
+            run.run_for(120_000);
+            for line in run.judge() {
+                wrong += &format!("\n{from}, the feed is lost {feed_is_lost}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The first of many tries of a move is the one that Google Drive has in hand. It lands
 /// when the user has the folder at another place, in a folder that is in the trash.
 #[test]
