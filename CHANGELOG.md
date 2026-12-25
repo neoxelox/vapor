@@ -277,6 +277,7 @@ in its pull request and in the documents under `docs/`.
 - On a Mac, a file of yours with a name that starts with `._` stays in the trash of a cloud folder when you restore or remove the file next to it, and in a new cloud folder when the upload that made the folder fails. It was gone for good before.
 - The daemon log keeps every line after a file of it is full. From then on, lines of the daemon could go to an older file, and they were gone when that file was removed: `vapor logs` did not show them, and an error could be missing in a support report.
 - Google Drive: a save stays when the connection drops while it goes up, and another device removes or replaces its folder in the same seconds. Google Drive could store that save in the folder in the trash. Vapor counted it as synced, and the removal or the old text then came to this device.
+- When Vapor is stopped or crashes in the moment after you renamed a folder, a file that you had just deleted, on this device or in the cloud, stays deleted. It came back on both sides before.
 
 ### Docs
 

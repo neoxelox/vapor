@@ -429,7 +429,7 @@ that matter live in the sandbox:
 | `ops.jsonl` | continuously | one line per operation, fault, and note, with the version and hash written |
 | `model.json` | after every phase | the model, for `--verify` |
 | `home/logs/vapord.log` | by the daemon | the daemon log, the newest part |
-| `daemon-logs/vapord-<ms>.log` | when the daemon sets a log file aside | each older part of the daemon log, by the time of its first line; the daemon itself keeps three. A `bulk` run writes about 1 MB a minute, so about 110 MB in two hours |
+| `daemon-logs/vapord-<ms>.log` | when the daemon sets a log file aside | each older part of the daemon log, by the time of its first line; the daemon itself keeps three. Measured on Linux: from 27 MB in two hours (`large`) to 132 MB in 108 minutes (`coding`) |
 | `primary-daemon.out` | by the daemon | its stdout and stderr: a panic, or a daemon that ends before its log opens |
 | `daemon-threads.txt` | when the driver fails with a daemon that runs | what each thread of the daemon did then: on Linux its state and the kernel call that it waits in, on macOS its stack |
 

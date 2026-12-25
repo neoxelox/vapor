@@ -46,9 +46,12 @@ Runtime directory is not a `vapor.json` option and is resolved by precedence:
   Then the daemon goes on in the live file too. No line is lost, with one
   exception: when both processes set the same file aside within the same
   moment, the file that was full can be lost.
-- When no new file can be opened, the lines go on in the old one, under
-  the live name. When somebody removed the live file, the daemon makes a
-  new one after 8 MiB more at the latest, and the older files stay.
+- When no new file can be opened, the lines go on in the old one for 8 MiB
+  more, and then the daemon tries again. The old one keeps the live name,
+  unless another process set it aside.
+- When somebody removed the live file, its lines are gone, and those of the
+  daemon after it too, until the daemon wrote 8 MiB in that file. Then it
+  makes a new one, and the older files stay. A restart makes one at once.
 - Rust daemon logging falls back safely instead of panicking if the log file cannot be opened.
 - Default log level behavior:
   - `VAPOR_ENV=dev` -> `debug`

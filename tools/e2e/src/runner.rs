@@ -543,6 +543,9 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
         return result;
     }
 
+    // In a run that hangs, the scenario with this line and no verdict is
+    // the one to look at.
+    println!("[e2e] START {}: {}", scenario.id, scenario.name);
     let started = Instant::now();
     let scenario_root = run_root.join(scenario.id);
     let outcome = (|| -> Result<Outcome, Failure> {

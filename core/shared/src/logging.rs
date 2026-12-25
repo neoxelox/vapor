@@ -189,7 +189,12 @@ fn rotate_sink(sink: &mut LogSink) {
         is_aside = std::fs::rename(&sink.path, rotated_path(&sink.path, 1)).is_ok();
     }
     match open_log_file(&sink.path) {
-        Ok(file) => sink.file = file,
+        Ok(file) => {
+            if !is_full {
+                sink.written = file.metadata().map_or(0, |live| live.len());
+            }
+            sink.file = file;
+        }
         Err(error) => {
             if is_aside {
                 // The lines go on in it, and a reader looks for the live name.
@@ -645,5 +650,18 @@ mod tests {
         assert!(live.starts_with("The other process.\n"));
         assert!(live.contains("In the same file"));
         assert!(older_ones_stay());
+    }
+
+    #[test]
+    fn a_live_file_of_another_process_counts_with_what_is_in_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("vapord.log");
+        let mut sink = open_sink(&path);
+        sink.written = constants::runtime::LOG_FILE_MAX_BYTES;
+        std::fs::rename(&path, dir.path().join("aside")).expect("aside");
+        let theirs = "The other process.\n";
+        std::fs::write(&path, theirs).expect("live");
+        rotate_sink(&mut sink);
+        assert_eq!(sink.written, theirs.len() as u64);
     }
 }

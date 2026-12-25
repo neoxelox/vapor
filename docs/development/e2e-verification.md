@@ -198,9 +198,12 @@ harness starts three per core there. In a guest with four cores 194
 scenarios took 322 s that way, with 26% of the CPU used on average and
 82% at most.
 
-Output is one line per scenario:
+A scenario has one line when it starts and one with its verdict when it
+ends; one that is skipped has only the second. In a run that hangs, the
+scenario with only the first line is the one to look at:
 
 ```
+[e2e] START S03: local-ingest-converges
 [e2e] PASS S03: local writes become durable intents and drain; the cloud root matches byte for byte (1.9s)
 [e2e] SKIP R01: needs full: run with --full to include it
 [e2e] KNOWN-GAP S99: the assertion the scenario cannot meet yet, quoted (5.0s)

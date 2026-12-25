@@ -1014,18 +1014,26 @@ can put it back:
 A folder that got another name here and was then hidden, before the cloud had
 the new name, comes down again under the old one, next to the hidden folder.
 
-The digest is in the database only while no pass is open. After a stop in
+While no pass is open, the database holds the digest alone. After a stop in
 the middle of one, the rules that it asked can be gone, and nobody knows
 which files they hid. So the first pass of the next start in `two-way` marks
 every row, and the scan of the start takes the mark away from each file that
 is on both sides. So a removal that waited in the queue is undone too, and a
-file that got another name before the stop can be here under both names. A
-tick that panics after it wrote a row notes an open pass too, and an error
-of the state database keeps what is left for the next tick. A pass leaves
-out the rows that an answer of the user wrote: the question named those
-files, and the removal rests on their rows. The scan after the end of a rule
-takes the mark away from a file that is on both sides, so a later removal
-reaches the cloud.
+file that got another name before the stop can be here under both names.
+
+The rows of a folder that moved get a pass too, because a rule can hide the
+new name. That pass asks the rules in force, and every other row has its mark
+already. So its note keeps the digest of these rules. A start under the same
+rules asks them about each row again, marks only what they hide, and carries
+the waiting removals over. A start under other rules marks every row, also
+when the other rule is in an ignore file of the folder that moved. So does a
+start after a stop in which the upload of a file ran whose new name a rule
+hid: only memory knew that. A tick that panics after it wrote a row notes an
+open pass too, and an error of the state database keeps what is left for the
+next tick. A pass leaves out the rows that an answer of the user wrote: the
+question named those files, and the removal rests on their rows. The scan
+after the end of a rule takes the mark away from a file that is on both sides,
+so a later removal reaches the cloud.
 
 A folder that the rules hide, a link, and `.git` with its folders
 hold no ignore file that is read, so nothing
