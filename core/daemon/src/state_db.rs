@@ -5364,7 +5364,8 @@ impl DurableStateDb {
 
     /// Takes the time of the cloud object off the row of the synced file
     /// `path` when the row holds another id than `remote_id`: the size and the
-    /// time of another object do not say that it holds the same content.
+    /// time of another object do not say that it holds the same content, and
+    /// the last write of the row went into another object.
     pub(crate) fn compare_another_cloud_object(
         &mut self,
         path: &Path,
@@ -5381,7 +5382,8 @@ impl DurableStateDb {
 
     /// Records the id that the provider has for the cloud object of
     /// the synced file `path`. An id names one object, so a row that
-    /// held it for another path gives it up: the object is here now.
+    /// held it for another path gives it up, and the time of the object with
+    /// it: the object is here now, and what comes to the other path is another one.
     /// Nothing is written when the row holds the id already, and
     /// nothing when the path has no row.
     pub fn set_sync_index_remote_id(
@@ -5399,7 +5401,7 @@ impl DurableStateDb {
             .execute(params![remote_id, path_text])?;
         if changed > 0 {
             self.connection.execute(
-                "UPDATE sync_index SET remote_id = NULL
+                "UPDATE sync_index SET remote_id = NULL, remote_modified_at_ms = NULL
                  WHERE remote_id = ?1 AND path_text <> ?2",
                 params![remote_id, path_text],
             )?;

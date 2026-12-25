@@ -5313,6 +5313,13 @@ impl StagedExecutor {
                 &op_id,
                 now,
             );
+            // The same bytes can be in another object than the one of the row. One that
+            // another row has stays there: a scan and the feed ask first why it is here.
+            if let Some(id) = plan.object_id.as_deref()
+                && state_db.path_of_remote_id(id)?.is_none()
+            {
+                record_remote_id(state_db, &plan.local_path, Some(id));
+            }
             crate::logging::debug(
                 "Upload skipped: the cloud already holds these bytes",
                 &[("path", plan.local_path.display().to_string())],
@@ -15922,6 +15929,10 @@ fn holds_an_unrecorded_upload_of_this_install(
 /// when the object holds it now. The cloud made it late: the row names a newer
 /// write into that object, so what this device has is newer.
 ///
+/// A row with no time of its object names no write into it. Another object came to
+/// the name of the file, as in a swap of two names in the cloud. What it holds can be
+/// the newest text of its own file, and the file here is another one.
+///
 /// The record of the upload says so, and never the tag alone: a Mac that got the
 /// data of another one has the same device id. A move of the object, here or by
 /// another device, takes the tag of the upload away and leaves the content. The
@@ -15934,7 +15945,7 @@ pub(crate) fn upload_that_landed_late(
     cloud_hash: Option<&str>,
 ) -> Option<crate::state_db::AskedUpload> {
     let (index, id, op_id) = (index?, tag.id?, tag.op_id?);
-    if index.remote_id.as_deref() != Some(id) {
+    if index.remote_id.as_deref() != Some(id) || index.remote_modified_at.is_none() {
         return None;
     }
     let late = if tag.is_of_a_move {
@@ -20560,6 +20571,32 @@ mod tests {
             for side in [&docs, &fixture.cloud_root.join("docs")] {
                 assert_eq!(bodies_in(side), wanted, "removed: {is_removed}, {side:?}");
             }
+        }
+    }
+
+    /// Another program can put a new object with the same text in the place of a synced
+    /// file. An upload that sends nothing for that gives the row the id of the object with
+    /// its time: a late save is told by the object of the row. An object that another file
+    /// has stays with that one.
+    #[test]
+    fn a_skipped_upload_gives_the_row_the_id_of_a_new_object() {
+        for another_file_has_it in [false, true] {
+            let (mut fixture, noted) = fixture_that_owes_copies(0);
+            let [file, other] = ["file.txt", "other.txt"].map(|name| fixture.local_root.join(name));
+            for (path, id) in [(&file, "id-1"), (&other, "id-2")] {
+                if path == &file || another_file_has_it {
+                    seed_synced_file(&mut fixture, path, b"synced");
+                    (fixture.state_db.set_sync_index_remote_id(path, id)).expect("its id");
+                }
+            }
+            std::fs::write(fixture.cloud_root.join("file.txt"), "synced").expect("an object");
+            *noted.id_in_stat.lock().expect("id") = Some("id-2".to_string());
+            let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            fixture.run_to_quiescence(20);
+            let has_it = fixture.state_db.path_of_remote_id("id-2").expect("read");
+            let wanted = if another_file_has_it { other } else { file };
+            assert_eq!(has_it, Some((wanted, false)));
         }
     }
 

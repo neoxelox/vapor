@@ -1845,6 +1845,7 @@ fn finish_move(
                             state_db, to_local, there, now,
                         )?
                     {
+                        state_db.compare_another_cloud_object(to_local, id)?;
                         state_db.set_sync_index_remote_id(to_local, id)?;
                     }
                 }
