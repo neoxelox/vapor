@@ -836,7 +836,7 @@ fn a_change_after_an_upload_with_no_answer(part: Part) {
                     let state_db = device.running().runtime.state_db_mut();
                     state_db.put_off_uploads_of(&file, later);
                     device.tick(250);
-                    waker.wait_timeout(Duration::from_millis(20));
+                    waker.wait_for_a_worker(Duration::from_millis(20));
                 }
                 assert!(is_down(&file), "{name}: the other version never came");
             }
@@ -857,7 +857,7 @@ fn a_change_after_an_upload_with_no_answer(part: Part) {
                     break;
                 }
                 if !rests || poll_is_out {
-                    waker.wait_timeout(Duration::from_millis(100));
+                    waker.wait_for_a_worker(Duration::from_millis(100));
                 }
             }
             assert!(quiet_ticks >= 8, "{name}, {after_it:?}: no rest");

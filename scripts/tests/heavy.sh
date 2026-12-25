@@ -1068,6 +1068,18 @@ STAND_IN
   entry scripts/e2e.sh --only S01 --keep; is_a_job "guest build" "<--only><S01><--keep>"
   entry scripts/e2e.sh --sandbox; is_a_job "guest build" "<--sandbox>"
   entry scripts/e2e.sh -- run; is_a_job "guest build" "<--><run>"
+  # Only the plain run against Google Drive waits for the network.
+  entry scripts/e2e.sh --provider gdrive --only S99
+  is_a_job build "<--provider><gdrive><--only><S99>"
+  entry scripts/e2e.sh --provider=gdrive; is_a_job build "<--provider=gdrive>"
+  entry scripts/e2e.sh --provider gdrive --full
+  is_a_job "guest build" "<--provider><gdrive><--full>"
+  entry scripts/e2e.sh --provider filesystem
+  is_a_job "guest build" "<--provider><filesystem>"
+  entry scripts/e2e.sh --sandbox --provider gdrive
+  is_a_job "guest build" "<--sandbox><--provider><gdrive>"
+  entry scripts/perf.sh --provider gdrive; is_a_job "guest build" "<--provider><gdrive>"
+  entry scripts/soak.sh --provider gdrive; is_a_job "guest build" "<--provider><gdrive>"
   entry scripts/e2e.sh --list
   [[ "$said" == "a build in build" ]] || fail "e2e.sh --list: $said"
   entry scripts/e2e.sh --sandbox-stop

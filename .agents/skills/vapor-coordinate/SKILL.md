@@ -508,8 +508,9 @@ are shared, and the brief says so:
   checkout: two build jobs run next to one guest run, or three while no
   guest run needs its lane and the Mac has the memory, and a script that
   takes both lanes (`e2e`, `soak`, `perf`, `release`) runs alone
-  (`AGENTS.md` §8.4; owner, 2026-12-24). So the workers need no queue
-  script. A job
+  (`AGENTS.md` §8.4; owner, 2026-12-24). A run of `e2e` against Google
+  Drive is a build job (coordinator, 2026-12-25). So the workers need no
+  queue script. A job
   that waits names the one it waits for. That is "queued", not "blocked".
   A commit checks only what it changes, and the full lint and tests run
   one time before the pull request opens. More workers do not build

@@ -26,7 +26,7 @@
 - Sync `assets/` (locale catalogs, brand images) into every app surface: `./scripts/resources.sh`
 - Install git pre-commit hook: `./scripts/hooks.sh` (uninstall: `./scripts/hooks.sh uninstall`)
 - Version helper: `./scripts/version.sh`
-- Release gate (the immutable releases setting of the repository, the last release with an installer, format check, lint, Tier 1, the e2e suite once per provider, the app against Google Drive in a macOS guest, the e2e scenarios with a disk image in a macOS guest, a soak cell of 30 minutes against Google Drive, the latency cases against Google Drive, and the Tier VM suite; the setting needs the `gh` sign-in of an admin of the repository, the Google Drive legs need the sign-in of the test account, which `./scripts/e2e.sh --drive-sign-in` renews, and the three legs in a guest need Tart and the guest image): `./scripts/release.sh`; with the installer of the last release, which the gate needs when a published release holds one: `./scripts/release.sh --previous <installer>`; to go on where a gate stopped: `./scripts/release.sh --resume`
+- Release gate (the immutable releases setting of the repository, the last release with an installer, the latency cases against Google Drive, which need a link of 60 Mbit/s in each direction, format check, lint, Tier 1, the e2e suite once per provider, the app against Google Drive in a macOS guest, the e2e scenarios with a disk image in a macOS guest, a soak cell of 30 minutes against Google Drive, and the Tier VM suite; the setting needs the `gh` sign-in of an admin of the repository, the Google Drive legs need the sign-in of the test account, which `./scripts/e2e.sh --drive-sign-in` renews, and the three legs in a guest need Tart and the guest image): `./scripts/release.sh`; with the installer of the last release, which the gate needs when a published release holds one: `./scripts/release.sh --previous <installer>`; to go on where a gate stopped: `./scripts/release.sh --resume`
 - Release body for a version (the changelog section, cut at GitHub's limit): `./scripts/notes.sh <version>`
 - Whether each published release still holds its installers (reads GitHub with `gh`; release preflight runs it): `./scripts/rollback.sh`; the same for a draft before its publish: `./scripts/rollback.sh --draft <tag>`; the tag of the last published release that holds an asset: `./scripts/rollback.sh --last <asset>`
 - What a CI job runs for a change (`docs/ci/overview.md`): `./scripts/scope.sh <lint|test|build> <macos|linux|windows>` (with several runner labels, such as `macos-latest ubuntu-latest`, it also says which runner each job takes)
@@ -45,9 +45,9 @@ build job runs in it. A script that takes both lanes runs alone:
 
 | Lane | Scripts |
 |---|---|
-| build | `lint.sh`, `test.sh`, `build.sh`, `fuzz.sh`, the scripts per stack, `package.sh`, the pre-commit hook |
+| build | `lint.sh`, `test.sh`, `build.sh`, `fuzz.sh`, the scripts per stack, `package.sh`, the pre-commit hook, `e2e.sh --provider gdrive` (it waits for the network) |
 | guest | `vm.sh`, for the run; it builds first, as a job of the build lane |
-| both | `e2e.sh`, `soak.sh`, `perf.sh`, `release.sh` |
+| both | `e2e.sh` in every other form, `soak.sh`, `perf.sh`, `release.sh` |
 
 The scripts hold the rule for every checkout of the user
 (`scripts/heavy.sh`). A job whose lane is taken waits:

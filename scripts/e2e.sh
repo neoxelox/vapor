@@ -86,7 +86,14 @@ case "$subcommand" in
   # These read, or wait for a person in the browser. Only the build of
   # the harness is a job.
   list | providers | drive-check | drive-sign-in) ;;
-  *) vapor_heavy_script "guest build" "${BASH_SOURCE[0]}" "$@" ;;
+  *)
+    lanes="guest build"
+    # A run against Google Drive waits for the network and leaves the
+    # processor free. As a build job it still keeps its programs: two build
+    # jobs of one checkout never run together.
+    [[ "$subcommand" != run || "$drive_mode" -eq 0 || "$full" -eq 1 ]] || lanes=build
+    vapor_heavy_script "$lanes" "${BASH_SOURCE[0]}" "$@"
+    ;;
 esac
 
 # The harness links the provider crate, which takes the Google Drive

@@ -299,7 +299,7 @@ impl Device {
             if done(self, &report) {
                 return;
             }
-            waker.wait_timeout(Duration::from_millis(100));
+            waker.wait_for_a_worker(Duration::from_millis(100));
         }
         panic!("the device did not get there");
     }

@@ -96,8 +96,8 @@ refuses() {
 # passes <options of the Tier VM leg>
 passes() {
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
-  [[ "$legs" == "e2e --drive-check"*$'\n'"vm --e2e"$'\n'*$'\n'"vm $1" ]] ||
-    fail "expected the legs from the first to 'vm --e2e' and 'vm $1': $legs"
+  [[ "$legs" == "e2e --drive-check"$'\n'"$PERF"$'\n'*$'\n'"vm --e2e"$'\n'*$'\n'"vm $1" ]] ||
+    fail "expected the latency cases first, then the legs to 'vm --e2e' and 'vm $1': $legs"
 }
 
 # The setting is on, and no release has an installer yet.
@@ -188,15 +188,17 @@ again() {
   gate "$1" "$TEST_ROOT/tools-$1:$TEST_ROOT/gh:$PATH" true "" '[[]]' "${@:2}"
 }
 
+# The first leg, and the last one but one.
 PERF="perf --provider gdrive --budgets maintainer-mac-gdrive --no-skip"
+SOAK="soak --provider gdrive --duration 30m --seed 7 --mode two-way --load steady --throttle walk --no-skip"
+SOAK+=" --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut"
 
-# stopped <case>: a checkout whose gate stopped at the latency cases, the
-# last leg but one.
+# stopped <case>: a checkout whose gate stopped at the soak cell.
 stopped() {
   make_checkout "$1"
-  RED_LEG="$PERF" again "$1"
+  RED_LEG="$SOAK" again "$1"
   [[ "$status" == 1 ]] || fail "the gate went on after a red leg: $said"
-  [[ "$legs" == *"$PERF" ]] || fail "a leg ran after the red one: $legs"
+  [[ "$legs" == *"$SOAK" ]] || fail "a leg ran after the red one: $legs"
 }
 
 # ran <leg>..., each with its options: these legs ran and no other one.
@@ -211,7 +213,7 @@ ran() {
 
 every_leg_ran() {
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
-  [[ "$legs" == "e2e --drive-check"$'\n'"format check"*"soak "*"$PERF"$'\n'"vm " ]] ||
+  [[ "$legs" == "e2e --drive-check"$'\n'"$PERF"$'\n'"format check"*"$SOAK"$'\n'"vm " ]] ||
     fail "expected every leg: $legs"
   [[ "$said" != *"not run in this call"* ]] || fail "a leg did not run: $said"
 }
@@ -220,14 +222,26 @@ resume_goes_on_at_the_red_leg() {
   local checkout=goes-on
   stopped "$checkout"
   again "$checkout" --resume
-  ran "$PERF" "vm "
+  ran "$SOAK" "vm "
   [[ "$said" == *"[release] lint: passed on this tree at 2"*", so it does not run again"* ]] ||
     fail "the leg has no line: $said"
-  [[ "$said" == *"not run in this call, because each one passed on this tree before: format (check) (2"*"; lint (2"*"soak --provider gdrive (30 minutes) (2"* ]] ||
+  [[ "$said" == *"not run in this call, because each one passed on this tree before: perf --provider gdrive (the Google Drive cases) (2"*"; lint (2"*"e2e in a guest (each scenario that attaches a disk image) (2"* ]] ||
     fail "the last line does not name the legs: $said"
   # The end of a gate is a pass like any other.
   again "$checkout" --resume
   ran
+}
+
+# A link that is too slow makes the first leg red. No other leg costs its
+# time then, and the leg runs again when the link is good.
+a_red_first_leg_stops_the_gate_at_once() {
+  local checkout=slow-link
+  make_checkout "$checkout"
+  RED_LEG="$PERF" again "$checkout"
+  [[ "$status" == 1 ]] || fail "the gate went on after a red leg: $said"
+  [[ "$legs" == "e2e --drive-check"$'\n'"$PERF" ]] || fail "another leg ran: $legs"
+  again "$checkout" --resume
+  every_leg_ran
 }
 
 no_option_means_every_leg() {
@@ -275,7 +289,7 @@ a_change_in_the_checkout_starts_at_the_beginning() {
 a_leg_that_changes_a_file_gets_no_record() {
   local checkout=changes
   make_checkout "$checkout"
-  CHANGES_A_FILE=test RED_LEG="$PERF" again "$checkout"
+  CHANGES_A_FILE=test RED_LEG="$SOAK" again "$checkout"
   git -C "$TEST_ROOT/$checkout" checkout --quiet -- .
   again "$checkout" --resume
   [[ "$legs" == "e2e --drive-check"$'\n'"test "*"vm " ]] ||
@@ -287,11 +301,11 @@ a_leg_that_changes_a_file_gets_no_record() {
 a_leg_that_starts_with_a_change_gets_no_record() {
   local checkout=starts-with
   make_checkout "$checkout"
-  CHANGES_A_FILE=lint TAKES_IT_BACK=test RED_LEG="$PERF" again "$checkout"
+  CHANGES_A_FILE=lint TAKES_IT_BACK=test RED_LEG="$SOAK" again "$checkout"
   [[ "$said" == *"[release] test (Tier 1): a file of the checkout changed"* ]] ||
     fail "the leg has no line: $said"
   again "$checkout" --resume
-  ran "lint " "test " "$PERF" "vm "
+  ran "lint " "test " "$SOAK" "vm "
 }
 
 other_tools_start_at_the_beginning() {
@@ -313,8 +327,8 @@ a_red_leg_takes_its_old_pass_away() {
   RED_LEG="lint " again "$checkout" --resume
   move_the_records "$checkout" $((-2 * 60 * 60))
   again "$checkout" --resume
-  [[ "$legs" == *$'\n'"lint "$'\n'* && "$legs" != *"soak "* ]] ||
-    fail "expected lint and not the soak: $legs"
+  [[ "$legs" == *$'\n'"lint "$'\n'* && "$legs" != *"vm --e2e"* ]] ||
+    fail "expected lint and not the leg of the disk images: $legs"
 }
 
 # moves the records <seconds> back.
@@ -329,11 +343,11 @@ a_pass_counts_for_twelve_hours() {
   stopped "$checkout"
   move_the_records "$checkout" $((12 * 60 * 60 - 600))
   again "$checkout" --resume
-  ran "$PERF" "vm "
+  ran "$SOAK" "vm "
   move_the_records "$checkout" 1200
   again "$checkout" --resume
   # The two legs of the second gate are young enough.
-  [[ "$legs" == *"format check"*"soak "* && "$legs" != *"$PERF"* ]] ||
+  [[ "$legs" == *"$PERF"$'\n'"format check"*"vm --e2e" && "$legs" != *"soak "* ]] ||
     fail "expected the old legs only: $legs"
   # A clock that went back.
   move_the_records "$checkout" $((-24 * 60 * 60))
@@ -364,6 +378,7 @@ run_cases release-test "$TEST_ROOT" \
   no_sign_in_stops_the_gate \
   no_gh_stops_the_gate \
   resume_goes_on_at_the_red_leg \
+  a_red_first_leg_stops_the_gate_at_once \
   no_option_means_every_leg \
   a_pass_of_an_earlier_gate_hides_no_red_leg \
   another_tree_starts_at_the_beginning \
