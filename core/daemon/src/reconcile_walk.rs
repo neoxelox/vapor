@@ -1629,6 +1629,14 @@ impl ReconcileWalker {
                             ("reason", reason),
                         ],
                     );
+                    // Another spelling of the old path is the same folder here, and
+                    // it follows when the work under it is over.
+                    let spelled = crate::name_collision::local_spelling(&here);
+                    let is_the_same_folder = matches!(spelled,
+                        crate::name_collision::LocalSpelling::Other(stored) if stored == known_at);
+                    if is_folder && !is_the_same_folder {
+                        state_db.the_cloud_folder_is_at(&here, &id, now)?;
+                    }
                 }
             }
             self.renamed

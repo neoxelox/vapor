@@ -5516,10 +5516,6 @@ impl DurableStateDb {
             Some((None, _)) => self.compare_the_files_of_another_cloud_folder(path)?,
             _ => {}
         }
-        // The record of the other path goes, and with it what says that this
-        // device has another folder there. The old rows go first. While rows
-        // stay, the record stays with no id: the files that they describe are
-        // compared with those of the next cloud folder there.
         let other: Option<String> = self
             .connection
             .prepare_cached(
@@ -5528,18 +5524,7 @@ impl DurableStateDb {
             .query_row(params![remote_id, path_text], |row| row.get(0))
             .optional()?;
         if let Some(other) = other.map(path_from_text) {
-            // A disk that covers the place is no other folder of the user.
-            let here = crate::volumes::are_on_one_volume(&other, path)
-                .then(|| crate::root_identity::what_tells_a_folder_inside(&other))
-                .flatten();
-            self.forget_the_rows_of_a_folder_that_left(&other, here.as_deref(), now)?;
-            if self.sync_index_has_rows_under(&other)? {
-                self.connection
-                    .prepare_cached("UPDATE sync_folders SET remote_id = NULL WHERE path_text = ?")?
-                    .execute(params![path_to_text(&other)?])?;
-            } else {
-                self.end_the_record_of_a_folder(&other)?;
-            }
+            self.the_cloud_folder_left(&other, path, now)?;
         }
         self.connection.execute(
             "INSERT INTO sync_folders (path_text, remote_id, folder_here, updated_at_ms)
@@ -5559,6 +5544,50 @@ impl DurableStateDb {
             ],
         )?;
         Ok(is_another)
+    }
+
+    /// The cloud folder that the index has at `other` is at `path`. The record of
+    /// `other` goes, and with it what says that this device has another folder
+    /// there. The old rows go first. While rows stay, the record stays with no
+    /// id: the files that they describe are compared with those of the next
+    /// cloud folder there.
+    fn the_cloud_folder_left(
+        &mut self,
+        other: &Path,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        // A disk that covers the place is no other folder of the user.
+        let here = crate::volumes::are_on_one_volume(other, path)
+            .then(|| crate::root_identity::what_tells_a_folder_inside(other))
+            .flatten();
+        self.forget_the_rows_of_a_folder_that_left(other, here.as_deref(), now)?;
+        if self.sync_index_has_rows_under(other)? {
+            self.connection
+                .prepare_cached("UPDATE sync_folders SET remote_id = NULL WHERE path_text = ?")?
+                .execute(params![path_to_text(other)?])?;
+            return Ok(());
+        }
+        self.end_the_record_of_a_folder(other)
+    }
+
+    /// A list found the cloud folder `remote_id` at `path`, and this device does
+    /// not follow it there as one rename. The folder at its old path is one of
+    /// the user from here on, and no later rename of the cloud folder takes it
+    /// along. While the cloud is owed a move of the old path, the id stays: that
+    /// move compares it.
+    pub(crate) fn the_cloud_folder_is_at(
+        &mut self,
+        path: &Path,
+        remote_id: &str,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        match self.path_of_remote_id(remote_id)? {
+            Some((other, true)) if other != path && !self.row_waits_for_an_owed_move(&other)? => {
+                self.the_cloud_folder_left(&other, path, now)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Records what tells the synced folder `path` of this device from another
