@@ -423,8 +423,9 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
 /// The scenarios that take 45 seconds or more, the longest first. A run
 /// with no record of an earlier one, as on a CI runner, starts with them,
 /// so that none of them starts last and keeps the run open alone.
-const LONGEST: [&str; 10] = [
-    "S225", "S218", "S244", "S123", "S95", "S122", "S98", "S192", "S150", "S170",
+const LONGEST: [&str; 14] = [
+    "S303", "S281", "S148", "S149", "S225", "S218", "S244", "S123", "S95", "S122", "S98", "S192",
+    "S150", "S170",
 ];
 
 /// The scenarios in the order that they start, each with its place in the

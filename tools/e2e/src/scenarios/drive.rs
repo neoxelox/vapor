@@ -286,6 +286,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_removed_during_a_save(ctx)),
         },
         Scenario {
+            id: "S303",
+            name: "drive-idle-while-a-check-of-a-save-waits",
+            proves: "with Google Drive, saves of synced files whose uploads a kill cut off reach the cloud after the restart; and while Vapor waits to hear whether Drive still makes one of the lost uploads, it asks for the versions of no file and looks up no name",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(idle_while_a_check_of_a_save_waits(ctx)),
+        },
+        Scenario {
             id: "S282",
             name: "drive-cloud-only-files-under-a-file",
             proves: "with Google Drive, a file takes the name of a synced folder here, and a folder in it holds a Google Docs file in the cloud: one question names the document, the daemon comes to rest while it waits, remove takes the document and the folders out of the cloud and sends the file up in their place, keep leaves them and asks at once whether the file or the folder stays, and when the user removes the document in Google Drive with no answer, a scan ends the question and sends the file up",
@@ -2976,6 +2984,8 @@ fn idle_profile_checks_its_root_through_the_feed(ctx: &mut Ctx) -> Result<(), Fa
 /// A poll of the changes feed, and a look at a folder by its name.
 const POLL: &str = "GET drive/v3/changes";
 const LOOKUP: &str = "GET drive/v3/files";
+/// A new file on its way up.
+const UPLOAD: &str = "POST upload/drive/v3/files";
 
 /// How many polls of `requests` came at the cadence of an idle profile, and
 /// when it looked up files between two such polls. While a page of the feed is
@@ -3001,6 +3011,119 @@ fn what_an_idle_profile_asks(requests: &[(u64, String)]) -> (usize, Vec<u64>) {
     }
     // No poll says yet what the feed held at the end.
     (idle_polls, lookups)
+}
+
+/// The question of the provider for the versions of a file.
+const LIST_OF_VERSIONS: &str = "GET drive/v3/files/{id}/revisions";
+/// How long after its last save a check that waits has asked for the last time.
+/// The feed names the save, and the check asks one time, 60 seconds after that.
+const A_CHECK_ONLY_WAITS_AFTER: Duration = Duration::from_secs(150);
+
+fn idle_while_a_check_of_a_save_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILES: usize = 12;
+    const ROUNDS: usize = 3;
+    /// A dozen polls of the feed.
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    let (home, cloud, mut daemon) = signed_in_device(ctx)?;
+    let db = ctx.db_for(&home);
+    // Only a check that waits has the field `late`.
+    let checks = || {
+        db.scalar_i64(
+            "SELECT COUNT(*) FROM state_entries \
+             WHERE key LIKE 'provider.follow_up.%' AND value LIKE '{\"replacedCheck\":{%' \
+             AND value LIKE '%\"late\":{%'",
+        )
+        .unwrap_or(0)
+    };
+    let saves = |round: usize| -> BTreeMap<String, Vec<u8>> {
+        (0..FILES)
+            .map(|index| {
+                let name = format!("save-{index:02}.txt");
+                let text = document(&format!("save {round} of {name}"));
+                (name, text)
+            })
+            .collect()
+    };
+    let write_all = |round: usize| -> Result<(), Failure> {
+        saves(round)
+            .iter()
+            .try_for_each(|(name, text)| write_file(&home.local.join(name), text))
+    };
+    write_all(0)?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the files in the cloud", || {
+        Ok(cloud.listing()?.files.len() == FILES)
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    // A check waits only for an upload that the kill cut off before Drive made it.
+    // That is chance, so there are many uploads, and more than one round. The stage
+    // is the right moment: the engine has the upload on record when it begins.
+    let mut round = 0;
+    loop {
+        round += 1;
+        ensure!(
+            round <= ROUNDS,
+            "after {ROUNDS} kills no check of a lost upload waited, so this run proves nothing"
+        );
+        write_all(round)?;
+        ctx.wait_until(TO_THE_CLOUD, "an upload to be on its way", || {
+            is_uploading(ctx, &home, ".txt")
+        })?;
+        ctx.kill_daemon(daemon)?;
+        daemon = start(ctx, &home)?;
+        ctx.settle(LARGE_UPLOAD)?;
+        std::thread::sleep(A_CHECK_ONLY_WAITS_AFTER);
+        if checks() > 0 {
+            break;
+        }
+    }
+
+    let log = home.daemon_log();
+    let before = requests_to_drive(&log)?.len();
+    let waited_from = checks();
+    std::thread::sleep(WINDOW);
+    let waited_to = checks();
+    let requests = requests_to_drive(&log)?.split_off(before);
+    let (idle_polls, lookups) = what_an_idle_profile_asks(&requests);
+    let of_versions = requests
+        .iter()
+        .filter(|(_, what)| what == LIST_OF_VERSIONS)
+        .count();
+    ctx.note(format!(
+        "measured: {}s with {waited_from} checks that wait: {} requests, {idle_polls} polls of the feed, {of_versions} for the versions of a file",
+        WINDOW.as_secs(),
+        requests.len()
+    ));
+    ensure!(
+        waited_to > 0,
+        "the last check ended while the scenario looked, so this run proves nothing"
+    );
+    ensure!(
+        idle_polls > 0,
+        "no poll of the feed came in {}s",
+        WINDOW.as_secs()
+    );
+    ensure!(
+        of_versions == 0 && lookups.is_empty(),
+        "a check that waits asked Google Drive: {of_versions} requests for the versions of a \
+         file, and lookups at {lookups:?}"
+    );
+
+    let expected = saves(round);
+    let listing = cloud.listing()?;
+    ensure!(
+        listing.files.keys().eq(expected.keys()),
+        "the cloud holds other files than the ones that were saved: {:?}",
+        listing.files.keys().collect::<Vec<_>>()
+    );
+    for (name, text) in &expected {
+        ensure!(
+            cloud.read(name)?.as_ref() == Some(text) && file_holds(&home.local.join(name), text),
+            "{name} does not hold the last save on both sides"
+        );
+    }
+    Ok(())
 }
 
 /// How many times the daemon checked its cloud root because the
@@ -3879,20 +4002,19 @@ fn each_synced_file_has_a_row(ctx: &mut Ctx) -> Result<(), Failure> {
     };
     let mut saved = BTreeSet::new();
     let mut lost = BTreeMap::new();
+    let log = home.daemon_log();
     for round in 0..ROUNDS {
+        let before = requests_to_drive(&log)?.len();
         for index in 0..SAVES {
             let name = format!("save-{round}-{index:02}.txt");
             write_file(&home.local.join(&name), document(&name))?;
             saved.insert(name);
         }
-        ctx.wait_until(TO_THE_CLOUD, "an upload to be on its way", || {
-            cli.json(&["diagnostics", "--json"]).is_ok_and(|report| {
-                report["items"].as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item["stage"] == constants::intent::STAGE_UPLOADING)
-                })
-            })
+        // The stage of an upload begins with lookups, which nothing in the cloud
+        // follows. The log says when a file goes out.
+        ctx.wait_until(TO_THE_CLOUD, "an upload to go out", || {
+            requests_to_drive(&log)
+                .is_ok_and(|sent| sent.iter().skip(before).any(|(_, what)| what == UPLOAD))
         })?;
         ctx.daemon(daemon).signal(Signal::Stop)?;
         let known = recorded();
