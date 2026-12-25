@@ -348,8 +348,16 @@ The test keeps a ledger of each file, and not only of the contents. A file is go
 only when a person removed or replaced it, and never while it still stands
 somewhere. An act of a person stays open until Vapor has carried it to the other
 side. In that time an edit can go over a copy of the version that it began with,
-and a removal can take an equal copy along. Both are what the user asked for. A
-move is no removal: it never excuses the loss of the file that moved.
+and a removal can take an equal copy along. Both are what the user asked for. In the
+cloud, a removal takes only an object that an index row named at that name, or that
+Vapor sent: an equal one that another device puts there is a file of its own. A move is
+no removal: it never excuses the loss of the file that moved.
+
+Two equal files are two cloud objects, and the versions, the comments, and the
+sharing of a file belong to its object. So the test also sees when the user only
+renamed two equal files and one of them has the object of the other one. That fault is
+open in Vapor. Such a run counts on its own and is not red, also when one of the two
+files went to the trash of this device by it and the text of both stands on both sides.
 
 A person sees fewer files than the ledger could count, so it follows what a person
 means. A tool copies a folder, removes it, and puts the copy in its place: the copy is
@@ -388,6 +396,7 @@ random work on Google Drive).
 | `VAPOR_DRIVE_MODEL_SECONDS`, `VAPOR_DRIVE_MODEL_SEEDS` | Runs seeds for that long, or that many. Without both, 8 seeds run |
 | `VAPOR_DRIVE_MODEL_SEED`, `VAPOR_DRIVE_MODEL_THREADS` | The first seed, and how many runs go on at the same time |
 | `VAPOR_DRIVE_MODEL_ORDERS` | In how many orders the requests of each seed run. With more than one, only seeds with work on both sides and at least 12 steps run |
+| `VAPOR_DRIVE_MODEL_LIST`, `VAPOR_DRIVE_MODEL_LIST_PART` | Runs the programs of a file in place of seeds, each one in `VAPOR_DRIVE_MODEL_ORDERS` orders. `3/10` is the fourth of ten parts of that file. `core/daemon/tests/drive_model_red_runs.txt` has each program that was ever red |
 | `VAPOR_DRIVE_MODEL_FAULTS` | Each seed has requests that fail, and one in this many writes loses its answer or lands late. Without it, a third of the seeds has such requests, and there one in 12 fails in some way |
 | `VAPOR_DRIVE_MODEL_AWAY` | In one of this many seeds this device is away for 1, 30, or 72 hours: stopped, asleep, or with no connection. It mostly leaves with a write on its way. The other device works on, and in one of four such seeds the old place in the feed is lost |
 | `VAPOR_DRIVE_MODEL_PARTS` | In one of this many seeds each upload goes in two requests, as a large file does: one opens it, and one brings the content |

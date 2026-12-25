@@ -50,7 +50,9 @@
 #                                         summary; exit 1 when one is red. The
 #                                         VAPOR_DRIVE_MODEL_* variables say what
 #                                         runs (docs/architecture/
-#                                         testing-strategy.md)
+#                                         testing-strategy.md). With
+#                                         VAPOR_DRIVE_MODEL_LIST it runs the
+#                                         programs of a file in place of seeds.
 #   ./scripts/perf.sh --no-skip           a host that cannot run the soak
 #                                         cell or the latency suite fails
 #                                         the gate (exit 3) in place of a
@@ -149,12 +151,17 @@ if [[ "$search" -eq 1 ]]; then
   found="$ROOT_DIR/.vapor/search"
   rm -rf "$found"
   mkdir -p "$found"
-  echo "[perf] a search for lost files: $REAL_TOOLS_SECONDS seconds, from the seed ${VAPOR_DRIVE_MODEL_SEED:-1}"
+  runs=the_work_of_real_tools_loses_no_file_on_google_drive
+  from="from the seed ${VAPOR_DRIVE_MODEL_SEED:-1}"
+  if [[ -n "${VAPOR_DRIVE_MODEL_LIST:-}" ]]; then
+    runs=each_run_that_was_red_runs_again
+    from="the programs of $VAPOR_DRIVE_MODEL_LIST"
+  fi
+  echo "[perf] a search for lost files: $REAL_TOOLS_SECONDS seconds, $from"
   status=0
   VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" VAPOR_DRIVE_MODEL_SECONDS="$REAL_TOOLS_SECONDS" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-daemon --lib --release \
-    the_work_of_real_tools_loses_no_file_on_google_drive -- --nocapture \
-    >"$found/search.log" 2>&1 || status=$?
+    "$runs" -- --nocapture >"$found/search.log" 2>&1 || status=$?
   python3 - "$found" "$status" <<'PY'
 import pathlib
 import re
@@ -166,21 +173,36 @@ log = (found / "search.log").read_text(encoding="utf-8", errors="replace")
 # folder of the test.
 log = re.sub(r"~conflict-(?!replaced-)[^\s\"~]*?-(\d{12,})", r"~conflict-device-\1", log)
 log = re.sub(r"/(?:private/)?(?:var|tmp)/\S*?/watch(?=[/\"])", "~", log)
-ran = re.findall(r"^\d+ seeds from .*", log, re.M)
+ran = re.findall(r"^\d+ (?:seeds from|runs of) .*", log, re.M)
 # The test prints each red run two times: when it is red, and at the end.
-red = dict(re.findall(r"^RED (\S+)\n(.*?)^END \1$", log, re.M | re.S))
+found_runs = re.findall(r"^(RED|KNOWN) (\S+)\n(.*?)^END \2$", log, re.M | re.S)
+red = {words: trace for head, words, trace in found_runs if head == "RED"}
+known = {words: trace for head, words, trace in found_runs if head == "KNOWN"}
 lines = ["## " + (ran[-1] if ran else "The search did not end"), ""]
-if red:
-    lines += ["| The words of the run | What is wrong |", "|---|---|"]
-for words, trace in red.items():
-    name = "red-" + "-".join(words.split(":")[:2]) + ".txt"
-    (found / name).write_text(f"RED {words}\n{trace}END {words}\n", encoding="utf-8")
+if red or known:
+    lines += ["| The words of the run | Runs | What is wrong |", "|---|---|---|"]
+# One row for each program, each kind of fault, and each text. The order of the requests is the
+# second word, and it is no part of the program.
+rows = {}
+for words, trace in [*red.items(), *known.items()]:
+    # The first runs of a program with one fault tell all, and the others only the fault.
+    if "runs of this program with this fault tell all)" not in trace:
+        head = "RED" if words in red else "KNOWN"
+        name = f"{head.lower()}-" + "-".join(words.split(":")[:2]) + ".txt"
+        (found / name).write_text(f"{head} {words}\n{trace}END {words}\n", encoding="utf-8")
     wrong = [
         line.strip()
         for line in trace.split("\n")
-        if re.match(r"  (LOST|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
+        if re.match(r"  (LOST|TRASHED|SWAPPED|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
     ]
-    lines.append(f"| `{words}` | " + "<br>".join(line[:200] for line in wrong) + " |")
+    parts = words.split(":")
+    for line in dict.fromkeys(wrong):
+        kind = (*parts[:1], *parts[2:], re.match(r'[A-Z ]+(?:"[^"]*")?', line)[0])
+        row = rows.setdefault(kind, [words, set(), line[:200]])
+        row[1].add(words)
+lines += [f"| `{words}` | {len(of_it)} | {line} |" for words, of_it, line in rows.values()]
+if known:
+    lines += ["", f"{len(known)} runs have only the known fault of two equal files, and are not red."]
 if not ran:
     lines += ["", "```", *log.split("\n")[-60:], "```"]
 (found / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

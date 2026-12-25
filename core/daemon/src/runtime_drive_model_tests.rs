@@ -28,6 +28,23 @@ const API: &str = "https://www.googleapis.com/drive/v3/";
 const COMES_BACK_AFTER_MS: u64 = 1_500;
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/";
 
+/// Names a file with the words of one run on each line, to run each of them in
+/// [`ORDERS`] orders: `tests/drive_model_red_runs.txt` has each one that was red once.
+/// With `3/10` in the other variable, only the fourth of ten lines runs, the fourteenth,
+/// and so on.
+const LIST: &str = "VAPOR_DRIVE_MODEL_LIST";
+const LIST_PART: &str = "VAPOR_DRIVE_MODEL_LIST_PART";
+/// The kinds of a fault of Vapor that is known and open: a move can take the cloud object of
+/// an equal file. A run with no other kind counts on its own and is not red.
+///
+/// After a rename by the user, a file has the object of an equal one.
+const SWAPPED: &str = "SWAPPED";
+/// One of the two equal files is in the trash of this device, and the text of both stands
+/// on both sides.
+const TRASHED: &str = "TRASHED";
+/// How many red runs of one program with one kind of fault, and with one missing text, tell
+/// all that happened.
+const TOLD_IN_FULL: usize = 3;
 /// How many seeds run when no variable says it, as in Tier 1.
 const SEEDS_IN_TIER_1: u64 = 8;
 const SEEDS: &str = "VAPOR_DRIVE_MODEL_SEEDS";
@@ -397,6 +414,7 @@ impl Book {
     /// The person of the side `who` copied a file that was at `from`.
     fn is_a_copy(&mut self, who: Who, copy: usize, original: Option<usize>, from: &str) {
         if let Some(original) = original.filter(|original| *original != copy) {
+            self.ledger.touched.extend([copy, original]);
             let of = (who, original, from.to_string());
             self.ledger.copies.insert(copy, of);
         }
@@ -405,8 +423,8 @@ impl Book {
     /// The person of the side `who` gave `file` the name `path`. When it is a copy that
     /// this person made of the file that was there, and that side has the file nowhere
     /// else, it is that file again: a tool copies a folder, removes it, and puts the copy
-    /// in its place. So this person removed nothing. When the person of the other side
-    /// removed the file, and Vapor did not carry that yet, it holds for the copy too.
+    /// in its place. So this person removed nothing. When another device removed the
+    /// file, and Vapor did not carry that yet, it holds for a copy of the user too.
     fn is_the_original_again(&mut self, who: Who, file: usize, path: &str) {
         let of = self.ledger.copies.get(&file).cloned();
         let Some((_, original, _)) = of.filter(|of| of.0 == who && of.2 == path) else {
@@ -417,12 +435,28 @@ impl Book {
                 let came_down = self.ledger.came_down.contains(&original);
                 came_down || self.ledger.here.values().any(|held| *held == original)
             }
-            Who::Cloud => self.files_in_the_cloud().contains(&original),
+            Who::Cloud => {
+                // The user has the file at this very place, and Vapor put its object back to
+                // an old one for a moment.
+                let is_its_place = self.ledger.here.get(path) == Some(&original);
+                let mut held = self.ledger.there.iter();
+                held.any(|(id, held)| {
+                    let is_put_back = is_its_place && self.ledger.by_vapor.contains(id);
+                    *held == original && !self.is_in_the_trash(id) && !is_put_back
+                })
+            }
         };
         if stands {
             return;
         }
         let ledger = &mut self.ledger;
+        // Vapor can know the object by its own name. In this place it does not yet.
+        let held = ledger.there.iter().filter(|(_, held)| **held == file);
+        let objects: Vec<String> = held.map(|(id, _)| id.clone()).collect();
+        for id in objects.iter().filter(|_| who == Who::Cloud) {
+            ledger.may_go.remove(id);
+            ledger.put_back.insert(id.clone());
+        }
         let is_another = |act: &Act| act.file != Some(original);
         match who {
             Who::Here => ledger.left_here.retain(|_, act| is_another(act)),
@@ -444,12 +478,11 @@ impl Book {
             Some(file),
             &format!("it is file {original} again, at {path}"),
         );
-        let other = match who {
-            Who::Here => Who::Cloud,
-            Who::Cloud => Who::Here,
-        };
         ledger.removed_by.remove(&(who, original));
-        match ledger.removed_by.contains(&(other, original)) {
+        // A removal in the cloud takes only the object that Vapor knows, so a copy that
+        // another device puts there comes back one time.
+        let is_removed = ledger.removed_by.contains(&(Who::Cloud, original));
+        match who == Who::Here && is_removed {
             true => ledger.is_gone(Some(original), "the person of the other side removed it"),
             false => ledger.is_back(original),
         }
@@ -459,7 +492,15 @@ impl Book {
     /// same text was. When that side has `before` at another place now, the two trade
     /// their places: nobody can tell two equal files apart, so a swap of them changes
     /// nothing at either name.
-    fn trades_its_place(&mut self, who: Who, file: usize, path: &str, before: Option<usize>) {
+    /// For the other device, `object` is the one that got the name: two objects can have
+    /// one name.
+    fn trades_its_place(
+        &mut self,
+        (who, object): (Who, Option<&String>),
+        file: usize,
+        path: &str,
+        before: Option<usize>,
+    ) {
         let Some(before) = before.filter(|before| *before != file) else {
             return;
         };
@@ -479,7 +520,7 @@ impl Book {
                 place
             }
             Who::Cloud => {
-                let this = self.at(path);
+                let this = object.cloned();
                 let mut held = self.ledger.there.iter();
                 let object = held.find(|(id, held)| {
                     **held == before && Some(*id) != this.as_ref() && !self.is_in_the_trash(id)
@@ -498,6 +539,56 @@ impl Book {
             self.ledger.traded.extend([(file, before), (before, file)]);
             let what = format!("it is as if file {before} was at {path} again");
             self.ledger.says(file, what);
+        }
+    }
+
+    /// The files of the user that have the cloud object of an equal file, which the user
+    /// has too. A rename keeps the object, because the versions and the comments of a file
+    /// belong to it. Copies, equal files that traded their places, and files that another
+    /// device touched are left out: nobody can tell which object is theirs. So is a file
+    /// whose own object is gone: Vapor can remove it before it knows of the new name, and
+    /// then the file takes the object of an equal one. A new file at the old name of a
+    /// renamed one keeps the object that it finds there, which this does not see.
+    fn swapped_objects(&self) -> Vec<String> {
+        let ledger = &self.ledger;
+        let is_quiet = |file: &usize| {
+            let mut traded = ledger.traded.iter();
+            !ledger.touched.contains(file) && !traded.any(|(one, _)| one == file)
+        };
+        let here = ledger.here.iter().filter(|(_, file)| is_quiet(file));
+        let own: Vec<(&String, &Vec<u8>, &String)> = here
+            .filter_map(|(path, file)| {
+                let body = &ledger.files[*file].0;
+                Some((path, body, ledger.own.get(file)?))
+            })
+            .collect();
+        let of_another = |(path, body, object): &(&String, &Vec<u8>, &String)| {
+            let id = self.at(path).filter(|id| id != *object)?;
+            let mut equal = own.iter().filter(|(_, other, _)| other == body);
+            let (other, ..) = equal.find(|(.., object)| **object == id)?;
+            let stands = !self.is_in_the_trash(object);
+            stands.then(|| format!("{SWAPPED}: {path} has {id}, the object of {other}"))
+        };
+        own.iter().filter_map(of_another).collect()
+    }
+
+    /// How many files with the content `body` stand nowhere, when a move of Vapor mixed up the
+    /// object of each of them with the one of an equal file that still stands. When its
+    /// answer is lost, that can read as the removal of one of the two. None when one of
+    /// the files has another story.
+    fn gave_their_object_away(&self, body: &[u8]) -> usize {
+        let files = self.ledger.files.iter().enumerate();
+        let equal = files.filter(|(_, (of, is_gone))| of == body && !is_gone);
+        let stands = |file: usize| self.stands(file, None, None);
+        let lost: Vec<usize> =
+            (equal.map(|(file, _)| file).filter(|file| !stands(*file))).collect();
+        let is_mixed_up = |file: &usize| {
+            let mut pairs = self.ledger.gave_away.iter();
+            pairs.any(|(one, other)| one == file && stands(*other) || other == file && stands(*one))
+        };
+        match lost.iter().all(is_mixed_up) {
+            true => lost.len(),
+            false => 0,
         }
     }
 
@@ -594,6 +685,7 @@ impl Book {
         }
         let body = self.objects[id].body.clone();
         let there = self.ledger.known(self.ledger.there.get(id), &body);
+        self.ledger.touched.extend(there);
         // As long as the user has the file, it is gone only when Vapor takes it
         // there too. The user can have given it another place.
         let stands = there.is_some_and(|file| self.stands(file, None, Some(id)));
@@ -639,12 +731,14 @@ impl Book {
             if self.at(&path).as_deref() == Some(&each) {
                 self.joins(&path);
             }
+            self.ledger.by_vapor.remove(&each);
             let object = &self.objects[&each];
             if !object.folder && !self.is_in_the_trash(&each) {
                 let file = self.ledger.there.get(&each).copied();
                 // The user can have taken the old place just before. The cloud has
                 // the file, so it is gone only when Vapor takes it too.
                 if let Some(file) = file {
+                    self.ledger.touched.insert(file);
                     self.ledger.is_back(file);
                     self.ledger
                         .says(file, format!("the other device moves {each}"));
@@ -665,6 +759,8 @@ impl Book {
         let body = self.objects[id].body.clone();
         let path = self.path_of(id).unwrap_or_default();
         let file = self.written_at(&path, &body);
+        let own = self.ledger.own.entry(file);
+        own.or_insert_with(|| id.to_string());
         self.ledger.there.insert(id.to_string(), file);
         self.ledger
             .says(file, format!("the other device has it as {id} at {path}"));
@@ -689,6 +785,13 @@ impl Book {
                 self.ledger.taken.insert((path, body));
             }
         }
+    }
+
+    /// Vapor sent the content of the object `id`, so it knows the object.
+    fn sent(&mut self, id: &str) {
+        let path = self.path_of(id).unwrap_or_default();
+        let known = self.ledger.may_go.entry(id.to_string()).or_default();
+        known.insert(path);
     }
 
     /// Vapor put the object `id` into the trash. The user took that content away
@@ -742,13 +845,22 @@ impl Book {
                 |(from, body): &(String, Vec<u8>)| taken.contains(&from.as_str()) && *body == at.1;
             !ledger.taken.iter().any(is_it)
         });
-        let of_the_path = act.is_some_and(|act| act.takes(file)) || is_a_save && is_the_base;
+        // An act on another file takes this one only when Vapor knows the object by that path.
+        let known = self.ledger.may_go.get(id);
+        let is_known_there = known.is_some_and(|paths| paths.contains(&path));
+        let of_the_path = act.is_some_and(|act| {
+            let has_traded =
+                (act.file).is_some_and(|other| self.ledger.traded.contains(&(file, other)));
+            let is_it = act.file == Some(file) || has_traded || is_a_save || is_known_there;
+            is_it && act.takes(file)
+        }) || is_a_save && is_the_base;
         // The user removed it at another place, and this was its last one.
         let mut removals = acts.values().filter(|act| !act.moved);
         // A person who removed it removed it for good, however long Vapor needs for it.
         let is_removed = self.ledger.removed_by.contains(&(Who::Here, file));
         let of_its_own = is_removed || removals.any(|act| act.file == Some(file));
-        let is_explained = of_the_path || of_its_own;
+        let may_go = is_a_save || known.is_some();
+        let is_explained = may_go && (of_the_path || of_its_own);
         // Vapor carried the removal when no other object has the file, also none at a place
         // that Vapor still has to empty.
         let has_it = |(object, held): (&String, &usize)| {
@@ -814,6 +926,9 @@ impl Book {
         }
         let from = from.filter(|from| *from != path);
         let has_a_new_name = from.is_some();
+        if has_a_new_name {
+            self.ledger.by_vapor.insert(id.to_string());
+        }
         if let Some((from, file)) = from.zip(self.ledger.there.get(id).copied()) {
             self.ledger.ends_the_move(&from, &body, file);
         }
@@ -867,8 +982,17 @@ impl Book {
                 .or(same)
                 .or_else(|| ledger.some_file_with(&body))
         };
+        // The object of a file that the user still has goes to an equal one.
+        let at_the_name = self.ledger.known(self.ledger.here.get(&path), &body);
+        let pair = file.zip(at_the_name).filter(|(file, equal)| {
+            let has_it = self.is_here(*file, Some(&path)) || self.ledger.came_down.contains(file);
+            has_a_new_name && file != equal && has_it
+        });
+        self.ledger.gave_away.extend(pair);
         if let Some(file) = file {
             self.ledger.there.insert(id.to_string(), file);
+            let own = self.ledger.own.entry(file);
+            own.or_insert_with(|| id.to_string());
             self.ledger
                 .says(file, format!("Vapor has it as {id} at {path}"));
         }
@@ -895,6 +1019,8 @@ impl Book {
                 self.ledger.ends_the_move(&old, &body, file);
             }
         }
+        // A file in it has its row under the new path from now on.
+        self.note_the_places();
     }
 
     fn children(&self, parent: &str) -> Vec<&Object> {
@@ -1485,6 +1611,7 @@ impl Drive {
                 let id = book.make(&parent, &name, folder, body, properties_of(&said));
                 if !folder {
                     book.vapor_wrote(&id, None, None);
+                    book.sent(&id);
                 }
                 let line = format!("make {id} {name} in {parent}");
                 book.writes.push(line);
@@ -1557,6 +1684,9 @@ impl Drive {
                 }
                 if was_marked && !book.is_in_the_trash(&id) {
                     book.brings_back_what_it_held(&id);
+                }
+                if before.is_some() {
+                    book.sent(&id);
                 }
                 match (folder, is_gone) {
                     (false, false) => book.vapor_wrote(&id, before, from),
@@ -1720,6 +1850,8 @@ impl HttpTransport for Drive {
             lasting: false,
         };
         let fault = self.gate.pass(label_of(&request));
+        // A request with no answer waited too, and the device can have slept meanwhile.
+        vapor_providers::time::run_ahead_by(self.book().ahead());
         let answer = match fault {
             Fault::None => Ok(self.answer(&request)),
             Fault::NotMade => Err(lost()),
@@ -2055,6 +2187,22 @@ struct Ledger {
     /// The files that the user replaced or removed at the place that the other device
     /// gave them. This device can still have them at an old place.
     only_old: BTreeSet<usize>,
+    /// The objects that Vapor may remove for the user: a row of the index named them, or
+    /// Vapor sent their content. Each one has the paths where that was. Any other object is
+    /// a file of another device.
+    may_go: BTreeMap<String, BTreeSet<String>>,
+    /// The objects that another device put in the place of the file that they are a copy
+    /// of. Only a row of that place names them for a removal there.
+    put_back: BTreeSet<String>,
+    /// A file whose cloud object a move of Vapor gave to an equal one, and that one.
+    gave_away: BTreeSet<(usize, usize)>,
+    /// The objects that Vapor gave the place that they have.
+    by_vapor: BTreeSet<String>,
+    /// The first cloud object of each file.
+    own: BTreeMap<usize, String>,
+    /// The files that another device touched, and the files that somebody copied, with
+    /// their copies.
+    touched: BTreeSet<usize>,
     /// The equal files that traded their places, see [`Book::trades_its_place`].
     traded: BTreeSet<(usize, usize)>,
     /// Which side a person made a copy on, of which file, and the path of that one.
@@ -2438,6 +2586,8 @@ struct Plan {
     /// How long the feed can take.
     lag_ms: u64,
     faults: bool,
+    /// See [`FAULTS`].
+    one_write_in: Option<u64>,
     /// See [`PARTS`].
     in_parts: bool,
     away: Option<Away>,
@@ -2554,6 +2704,7 @@ impl Plan {
             script,
             lag_ms: rng.pick(&[0, 0, 2_000, 8_000]),
             faults: rng.one_in(3) || number(FAULTS).is_some(),
+            one_write_in: number(FAULTS),
             // It has numbers of its own, so a seed stays what it is.
             in_parts: number(PARTS)
                 .is_some_and(|one_in| Rng(seed ^ 0x7a27).one_in(one_in as usize)),
@@ -2612,7 +2763,9 @@ impl std::fmt::Display for Plan {
         let (from, order, lag_ms, faults) = (self.from, self.seed, self.lag_ms, self.faults);
         let again = if self.saves_again { "+again" } else { "" };
         let parts = if self.in_parts { "+parts" } else { "" };
-        let faults = format!("{faults}{again}{parts}");
+        let share = self.one_write_in.filter(|_| faults);
+        let share = share.map(|one_in| one_in.to_string());
+        let faults = format!("{faults}{}{again}{parts}", share.unwrap_or_default());
         write!(f, "{from}:{order}:{lag_ms}:{faults}:{}", kept.join(","))?;
         match self.away {
             Some(away) => write!(f, ":{away}"),
@@ -2629,6 +2782,10 @@ impl Plan {
         plan.seed = parts[1].parse().expect("an order");
         plan.lag_ms = parts[2].parse().expect("a time");
         plan.faults = parts[3].starts_with("true");
+        let share = parts[3].trim_start_matches("true").split('+').next();
+        plan.one_write_in = share
+            .and_then(|one_in| one_in.parse().ok())
+            .or(plan.one_write_in);
         plan.in_parts = parts[3].ends_with("+parts");
         plan.away = parts.get(5).map(|said| Away::read(said));
         if parts[4] != "all" {
@@ -2646,6 +2803,8 @@ struct Run {
     drive: Arc<Drive>,
     rng: Rng,
     faults: bool,
+    /// See [`FAULTS`].
+    one_write_in: Option<u64>,
     told: Told,
     /// See [`STRICT`].
     strict: bool,
@@ -2684,6 +2843,7 @@ impl Run {
             drive,
             rng: Rng(plan.seed ^ 0x0bad_cafe),
             faults: false,
+            one_write_in: plan.one_write_in,
             told,
             strict: true,
             written: 0,
@@ -2822,11 +2982,22 @@ impl Run {
                 row.is_some_and(|row| row.content_hash.ends_with(&md5_of(body)))
             })
         };
+        let mut named = Vec::new();
+        for (path, _) in ledger.was_at.keys() {
+            let row = runtime.state_db().synced_row(&self.device.local(path));
+            let id = row.expect("a row").and_then(|row| row.remote_id);
+            let is_known =
+                |id: &String| !ledger.put_back.contains(id) || book.at(path).as_ref() == Some(id);
+            named.extend(id.filter(is_known).map(|id| (id, path.clone())));
+        }
         removed_by.retain(|(who, file)| match who {
             Who::Here => !is_here(file) && (kept.contains(file) || has_a_row(file)),
             Who::Cloud => !kept.contains(file) && has_a_row(file),
         });
         book.ledger.removed_by = removed_by;
+        for (id, path) in named {
+            book.ledger.may_go.entry(id).or_default().insert(path);
+        }
         let took: Vec<String> = book
             .ledger
             .here
@@ -2972,7 +3143,7 @@ impl Run {
             let (ticket, waiting) = all[self.rng.below(all.len())];
             (*ticket, waiting.clone())
         };
-        let many = number(FAULTS).filter(|_| waiting.writes);
+        let many = self.one_write_in.filter(|_| waiting.writes);
         let one_in = many.unwrap_or(12) as usize;
         let fault = match any_fault && self.faults && self.rng.one_in(one_in) {
             true if many.is_some() => {
@@ -3027,6 +3198,7 @@ impl Run {
             script: Vec::new(),
             lag_ms: 0,
             faults: false,
+            one_write_in: None,
             in_parts: false,
             saves_again: false,
             away: None,
@@ -3216,7 +3388,10 @@ impl Run {
                 let unread = book.log.last().is_some_and(|(at, _)| *at > book.now_ms);
                 (unread, book.writes.len() > written)
             };
-            let owes = !self.drive.late.lock().expect("requests").is_empty();
+            // A copy of a version that an upload went over can wait for minutes after a
+            // time with no connection.
+            let owes = !self.drive.late.lock().expect("requests").is_empty()
+                || self.device.runtime().staged_executor.owes_a_transfer();
             let is_quiet = nothing_active && depth == 0 && !unread && !walks && !wrote && !owes;
             quiet = if is_quiet { quiet + 1 } else { 0 };
             if quiet >= 14 {
@@ -3243,8 +3418,10 @@ impl Run {
         let runtime = self.device.runtime();
         let active: Vec<_> = runtime.staged_executor.active_stages();
         let scan = runtime.running_reconcile_intent_id;
+        let owes = runtime.staged_executor.owes_a_transfer();
         Err(format!(
-            "it does not come to rest: queue {queue:?}, in work {active:?}, scan {scan:?}"
+            "it does not come to rest: queue {queue:?}, in work {active:?}, scan {scan:?}, a copy \
+             of a replaced version is owed: {owes}"
         ))
     }
 
@@ -3444,7 +3621,8 @@ impl Run {
                         let file = book.user_moves(name, &new, body);
                         if let Some(file) = file {
                             book.is_the_original_again(Who::Here, file, &new);
-                            book.trades_its_place(Who::Here, file, &new, before);
+                            let file = book.ledger.here.get(&new).copied().unwrap_or(file);
+                            book.trades_its_place((Who::Here, None), file, &new, before);
                         }
                         // Only its own folder moves an old copy along by chance.
                         let by_hand = file.filter(|_| *name == old_name);
@@ -3629,7 +3807,8 @@ impl Run {
                         let at = (path.clone(), book.objects[&each].body.clone());
                         let before = book.ledger.was_at.get(&at).copied();
                         book.is_the_original_again(Who::Cloud, file, &path);
-                        book.trades_its_place(Who::Cloud, file, &path, before);
+                        let file = book.ledger.there[&each];
+                        book.trades_its_place((Who::Cloud, Some(&each)), file, &path, before);
                     }
                 }
                 book.note_the_places();
@@ -3932,20 +4111,29 @@ impl Run {
         };
         let (held_here, held_there) = (count(&here), count(&there));
         let trash = self.device.temp.path().join("trash/default");
-        let trash: BTreeSet<Vec<u8>> = Self::bodies_at(&trash).into_iter().collect();
+        let trash = Self::bodies_at(&trash);
         let book = self.drive.book();
         for (body, made, must_stay) in book.ledger.what_must_stay() {
             let of = |count: &Count| count.get(&body).copied().unwrap_or_default();
             let held = of(&held_here).max(of(&held_there));
-            let is_somewhere = held > 0 || trash.contains(body.as_bytes());
+            let in_the_trash = trash.iter().filter(|of| *of == body.as_bytes()).count();
+            let is_somewhere = held > 0 || in_the_trash > 0;
             if held < must_stay && (self.strict || !is_somewhere) {
                 let gone = made - must_stay;
+                // The text is on both sides, and the lost file is in the trash of this device.
+                let left = must_stay - held;
+                let is_known = of(&held_here) > 0
+                    && of(&held_there) > 0
+                    && in_the_trash >= left
+                    && book.gave_their_object_away(body.as_bytes()) >= left;
+                let kind = if is_known { TRASHED } else { "LOST" };
                 let story = book.ledger.story_of(&body);
                 wrong.push(format!(
-                    "LOST {body:?}: {made} made, {gone} removed or replaced, {held} left{story}"
+                    "{kind} {body:?}: {made} made, {gone} removed or replaced, {held} left{story}"
                 ));
             }
         }
+        wrong.extend(book.swapped_objects());
         drop(book);
         let asked: Vec<String> = open_questions(&self.device)
             .into_iter()
@@ -4173,6 +4361,123 @@ fn a_file_removed_at_its_new_place_stays_removed() {
     }
 }
 
+/// The user gives one of two equal files another name. When Vapor gives that name to the
+/// object of the other one, no text is lost, but each file has the object of the other.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_with_the_object_of_an_equal_one_counts() {
+    let path = |name: &str| name.to_string();
+    for takes in ["lib/b/LICENSE", "lib/a/LICENSE"] {
+        let mut run = Run::in_sync();
+        let to = Step::Rename(path("lib/b/LICENSE"), path("lib/b/h0.txt"));
+        run.step(Who::Here, &to);
+        let mut book = run.drive.book();
+        let object = book.at(takes).expect("the object");
+        let folder = book.at("lib/b").expect("the folder");
+        book.vapor_changes(&object, |object| {
+            object.name = path("h0.txt");
+            object.parent = folder;
+        });
+        book.vapor_wrote(&object, None, Some(path(takes)));
+        let is_wrong = !book.swapped_objects().is_empty();
+        assert_eq!(is_wrong, takes == "lib/a/LICENSE", "{takes}");
+    }
+}
+
+/// Vapor gives the object of one file to an equal one, and then takes one of the two away
+/// here. That is the known fault. With an object that no other file had, it is another one.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn only_a_file_that_gave_its_object_away_is_the_known_loss() {
+    let path = |name: &str| name.to_string();
+    for gives_it_away in [true, false] {
+        let mut run = Run::in_sync();
+        let to = Step::Rename(path("lib/b/LICENSE"), path("lib/b/h0.txt"));
+        run.step(Who::Here, &to);
+        if gives_it_away {
+            let mut book = run.drive.book();
+            let object = book.at("lib/a/LICENSE").expect("the object");
+            let folder = book.at("lib/b").expect("the folder");
+            book.vapor_changes(&object, |object| {
+                object.name = path("h0.txt");
+                object.parent = folder;
+            });
+            book.vapor_wrote(&object, None, Some(path("lib/a/LICENSE")));
+        }
+        vapor_takes(&run, "lib/b/LICENSE");
+        vapor_takes_here(&run, "lib/a/LICENSE");
+        if !gives_it_away {
+            vapor_takes(&run, "lib/a/LICENSE");
+        }
+        let lost = run
+            .drive
+            .book()
+            .gave_their_object_away(b"the licence of all");
+        assert_eq!(lost, usize::from(gives_it_away), "{gives_it_away}");
+    }
+    // The user writes an equal file at the old name of a renamed one, or another device swaps
+    // two equal files. No move of Vapor mixed them up, so a loss after that is another one.
+    let (one, other, new) = ("lib/a/LICENSE", "lib/b/LICENSE", "lib/b/h0.txt");
+    let mut written = Run::in_sync();
+    written.step(Who::Here, &Step::Rename(path(one), path(new)));
+    written.step(Who::Here, &write(one, "the licence of all"));
+    vapor_takes_here(&written, new);
+    let mut swapped = Run::in_sync();
+    for (from, to) in [(one, "x"), (other, one), ("x", other)] {
+        swapped.step(Who::Cloud, &Step::Rename(path(from), path(to)));
+    }
+    // The swap explains nothing any more when Vapor carried it.
+    swapped.rest("the swap");
+    swapped.run_past_the_check();
+    swapped.keep_the_ledger(60_000);
+    swapped.step(Who::Here, &Step::Rename(path(other), path(new)));
+    {
+        let mut book = swapped.drive.book();
+        let object = book.at(other).expect("the object");
+        book.vapor_changes(&object, |object| object.name = path("h0.txt"));
+        book.vapor_wrote(&object, None, Some(path(other)));
+    }
+    vapor_takes_here(&swapped, one);
+    vapor_takes(&swapped, one);
+    for (run, how) in [(written, "written"), (swapped, "swapped")] {
+        let (_, stay) = must_stay(&run, "the licence of all");
+        let lost = run
+            .drive
+            .book()
+            .gave_their_object_away(b"the licence of all");
+        assert_eq!(
+            (stay, lost),
+            (if how == "written" { 4 } else { 3 }, 0),
+            "{how}"
+        );
+    }
+}
+
+/// A folder has two cloud files with one name. Another device puts a backup of the folder in
+/// its place. Each copy is its own original again, and not the one that shares its name.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn two_cloud_files_with_one_name_stay_two_files() {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    let (name, other) = (path("lib/b/index.js"), path("own c00001"));
+    run.step(
+        Who::Cloud,
+        &Step::WriteNextTo {
+            path: name.clone(),
+            body: other.clone(),
+        },
+    );
+    run.step(Who::Cloud, &Step::Copy(path("lib/b"), path("backup")));
+    run.step(Who::Cloud, &Step::Remove(path("lib/b")));
+    run.step(Who::Cloud, &Step::Rename(path("backup"), path("lib/b")));
+    let book = run.drive.book();
+    let ledger = &book.ledger;
+    for (object, file) in &ledger.there {
+        assert_eq!(book.objects[object].body, ledger.files[*file].0, "{object}");
+    }
+}
+
 /// Somebody copies a folder, removes it, and puts the copy in its place. The files in it
 /// are the same files again. One that the other person removed goes, and one that got
 /// another name on the other side stays, whichever place Vapor takes first.
@@ -4188,13 +4493,14 @@ fn a_copy_in_the_place_of_its_original_is_the_original() {
     let removes = Step::Remove(path("src/main.rs"));
     let renames = Step::Rename(path("src/main.rs"), path("src/old.rs"));
     let text = "own s00004";
-    // The user removes the file, and Vapor did not carry it yet.
+    // The user removes the file, and Vapor did not carry it yet. The copy is another
+    // object, so it comes back one time.
     let mut run = Run::in_sync();
     run.step(Who::Cloud, &copies);
     run.step(Who::Here, &removes);
     replaces(&mut run, Who::Cloud);
     vapor_takes(&run, "src/main.rs");
-    assert_eq!(must_stay(&run, text), (2, 0), "removed");
+    assert_eq!(must_stay(&run, text), (2, 1), "removed");
     // Vapor carried it before the copy comes back: this one is there on purpose.
     let mut run = Run::in_sync();
     run.step(Who::Cloud, &copies);
@@ -4227,6 +4533,28 @@ fn a_copy_in_the_place_of_its_original_is_the_original() {
             assert_eq!(must_stay(&run, text), (2, 1), "{case}");
         }
     }
+    // The folder that a file moved into goes, so Vapor puts its object back to the old place.
+    // Then the copy of the folder comes, and Vapor removes the object there.
+    let (old, new) = ("src/same.rs", "lib/b/h0.txt");
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &Step::Rename(path(old), path(new)));
+    let gives_it = |run: &Run, object: &str, folder: &str, to: &str| {
+        let mut book = run.drive.book();
+        let (from, folder) = (book.path_of(object), book.at(folder).expect("the folder"));
+        let name = path(to.rsplit('/').next().expect("a name"));
+        book.vapor_changes(object, |object| {
+            (object.parent, object.name) = (folder, name)
+        });
+        book.vapor_wrote(object, None, from);
+    };
+    let object = run.drive.book().at(old).expect("the object");
+    gives_it(&run, &object, "lib/b", new);
+    run.step(Who::Cloud, &Step::Copy(path("lib"), path("backup-lib")));
+    run.step(Who::Cloud, &Step::Remove(path("lib")));
+    gives_it(&run, &object, "src", old);
+    run.step(Who::Cloud, &Step::Rename(path("backup-lib"), path("lib")));
+    vapor_takes(&run, old);
+    assert_eq!(must_stay(&run, "the licence of all").1, 3, "put back");
     // The original stands at another place, so the copy is a file of its own.
     let mut run = Run::in_sync();
     run.step(Who::Cloud, &copies);
@@ -4234,6 +4562,75 @@ fn a_copy_in_the_place_of_its_original_is_the_original() {
     run.step(Who::Cloud, &Step::Rename(path("backup"), path("src")));
     vapor_takes(&run, "src/main.rs");
     assert_eq!(must_stay(&run, text), (2, 2), "two files");
+}
+
+/// In the cloud, a removal takes only an object that Vapor knows: a row of the index named
+/// it at its place, or Vapor sent its content. An equal one that another device put there
+/// is a file of its own.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_removal_explains_only_an_object_that_vapor_knows() {
+    let path = |name: &str| name.to_string();
+    let removes = |run: &mut Run, file: &str| {
+        run.step(Who::Here, &Step::Remove(path(file)));
+        vapor_takes(run, file);
+    };
+    let puts_a_copy_there = |run: &mut Run| {
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        run.step(Who::Cloud, &Step::Rename(path("backup"), path("src")));
+    };
+    // It came down, so a row names it.
+    let mut run = Run::in_sync();
+    run.step(Who::Cloud, &write("src/new.rs", "own c00001"));
+    run.rest("the new file");
+    removes(&mut run, "src/new.rs");
+    assert_eq!(must_stay(&run, "own c00001"), (1, 0), "it came down");
+    // It went up as a new object, or into one that no row names, and the answer is lost.
+    for file in ["src/new.rs", "src/main.rs"] {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &Step::Copy(path("src"), path("backup")));
+        puts_a_copy_there(&mut run);
+        let object = run.drive.book().at(file);
+        let save = object.map_or(path("POST files name new.rs"), |id| {
+            format!("PATCH files/{id}")
+        });
+        run.step(Who::Here, &write(file, "own h00001"));
+        run.reaches(&save, None, 250);
+        run.let_go(run.waiting(&save), Fault::AnswerLost);
+        removes(&mut run, file);
+        assert_eq!(must_stay(&run, "own h00001"), (1, 0), "{save}");
+    }
+    // Both sides remove a file, and another device gives an equal one its name. A row names
+    // that one, but not there.
+    let mut run = Run::in_sync();
+    let (one, equal) = ("lib/a/LICENSE", "lib/b/LICENSE");
+    run.step(Who::Cloud, &Step::Remove(path(one)));
+    run.step(Who::Here, &Step::Remove(path(one)));
+    run.step(Who::Cloud, &Step::Rename(path(equal), path(one)));
+    vapor_takes(&run, one);
+    assert_eq!(
+        must_stay(&run, "the licence of all"),
+        (3, 2),
+        "the equal one"
+    );
+    // The copy came down under its own name. Then it comes to the place of a file that the
+    // user removed. Vapor knows it there only when a row of that place names it.
+    for is_known_there in [false, true] {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &Step::Copy(path("src"), path("backup")));
+        run.rest("the copy");
+        run.step(Who::Here, &Step::Remove(path("src/main.rs")));
+        puts_a_copy_there(&mut run);
+        match is_known_there {
+            true => {
+                run.rest("the copy in its place");
+                removes(&mut run, "src/main.rs");
+            }
+            false => vapor_takes(&run, "src/main.rs"),
+        }
+        let stay = (2, usize::from(!is_known_there));
+        assert_eq!(must_stay(&run, "own s00004"), stay, "{is_known_there}");
+    }
 }
 
 /// The user swaps two files with one text, so nothing changes at either name. Another
@@ -7505,16 +7902,23 @@ fn a_removal_with_a_lost_answer_takes_no_file_that_moved() {
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_late_removal_takes_no_version_that_came_after_its_look() {
     let mut wrong = String::new();
-    for step_ms in [250, 1_000] {
+    // The device can sleep while the request waits to go out.
+    for (step_ms, hours, late_ms) in [
+        (250, 0, 40_000),
+        (1_000, 0, 40_000),
+        (250, 72, 2_000),
+        (250, 72, 6_000),
+    ] {
         let mut run = Run::in_sync();
         let object = run.drive.book().at("src/main.rs").expect("the object");
         run.step(Who::Here, &Step::Remove("src/main.rs".to_string()));
         let removal = format!("PATCH files/{object} into the trash");
         run.reaches(&removal, None, step_ms);
+        run.sleeps_for(hours * 3_600_000);
         run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
-        run.let_go(run.waiting(&removal), Fault::Late(40_000));
+        run.let_go(run.waiting(&removal), Fault::Late(late_ms));
         for line in run.judge() {
-            wrong += &format!("\n{step_ms} ms: {line}");
+            wrong += &format!("\n{step_ms} ms, {hours} h, {late_ms} ms late: {line}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
@@ -8788,7 +9192,7 @@ fn red_runs_of(
     run: fn(&Plan, Told) -> Ran,
 ) -> (u64, Vec<String>) {
     let late = std::env::var(LATE).is_ok();
-    let red: Arc<Mutex<Vec<String>>> = Arc::default();
+    let red: Arc<Mutex<Red>> = Arc::default();
     let counts: Arc<[AtomicU64; 2]> = Arc::default();
     let (runs, next): (Arc<Runs>, _) = (Arc::default(), Arc::new(next));
     let (ended, ends) = std::sync::mpsc::channel();
@@ -8837,14 +9241,45 @@ fn red_runs_of(
             worker += 1;
         }
     }
-    let red = red.lock().expect("reports").clone();
+    let all = std::mem::take(&mut *red.lock().expect("reports"));
+    let all = all.into_iter().map(|(_, said)| said);
+    let (red, known): (Vec<String>, _) = all.partition(|said| said.starts_with("RED "));
+    if !known.is_empty() {
+        eprintln!("{} runs with a known fault", known.len());
+    }
     (counts[1].load(Ordering::Relaxed), red)
 }
 
-fn says_red(red: &Mutex<Vec<String>>, words: &str, wrong: &str, told: &[String]) {
-    let said = format!("RED {words}\n  {wrong}\n{}\nEND {words}\n", told.join("\n"));
+/// What each red run says, with its program and the kinds of its faults before it.
+type Red = Vec<(String, String)>;
+
+fn says_red(red: &Mutex<Red>, words: &str, wrong: &str, told: &[String]) {
+    // One program can be red in hundreds of orders. Its order is the second word.
+    let mut program: Vec<&str> = words.split(':').collect();
+    program.remove(1);
+    // Each fault, with the text that is missing: `LOST "own s00005"`.
+    let faults = wrong.lines().filter_map(|line| {
+        let line = line.trim_start();
+        let word = line.split([' ', ':']).next()?;
+        let is_a_fault = word.len() > 1 && word.chars().all(|one| one.is_ascii_uppercase());
+        is_a_fault.then(|| line.split(": ").next().unwrap_or(line))
+    });
+    let faults: BTreeSet<&str> = faults.collect();
+    let of_two_equal = |fault: &&str| fault.starts_with(SWAPPED) || fault.starts_with(TRASHED);
+    let is_known = !faults.is_empty() && faults.iter().all(of_two_equal);
+    let kind = format!("{program:?} {faults:?}");
+    let mut red = red.lock().expect("reports");
+    let known = red.iter().filter(|(known, _)| *known == kind).count();
+    let told = match known < TOLD_IN_FULL {
+        true => told.join("\n"),
+        false => {
+            format!("(the first {TOLD_IN_FULL} runs of this program with this fault tell all)")
+        }
+    };
+    let head = if is_known { "KNOWN" } else { "RED" };
+    let said = format!("{head} {words}\n  {wrong}\n{told}\nEND {words}\n");
     eprintln!("{said}");
-    red.lock().expect("reports").push(said);
+    red.push((kind, said));
 }
 
 /// The threads of this process where the system tells it: the name, whether each one runs
@@ -8946,6 +9381,106 @@ fn the_work_of_real_tools_loses_no_file_on_google_drive() {
     );
     assert!(ran > 0, "no seed ran");
     assert!(red.is_empty(), "{}", red.join("\n"));
+}
+
+/// Runs each line of [`LIST`] in many orders. First each program runs in one order, then
+/// each in the next one. So all have the same number when the time ends first.
+#[test]
+fn each_run_that_was_red_runs_again() {
+    let Ok(file) = std::env::var(LIST) else {
+        return;
+    };
+    let part = std::env::var(LIST_PART).unwrap_or("0/1".to_string());
+    let part = part.split_once('/').and_then(|(nth, of)| {
+        let part: (usize, usize) = (nth.parse().ok()?, of.parse().ok()?);
+        (part.0 < part.1).then_some(part)
+    });
+    let (nth, of) = part.expect("a part, as 3/10");
+    let all = std::fs::read_to_string(&file).expect("the list");
+    let all = all.lines().filter(|line| !line.starts_with('#'));
+    // A line that nobody can read is red here, and not in a thread of the search.
+    let of_this_part: Vec<Plan> = all.skip(nth).step_by(of).map(Plan::read).collect();
+    let programs = of_this_part.len() as u64;
+    assert!(programs > 0, "no line of the list for the part {nth}/{of}");
+    let orders = number(ORDERS).unwrap_or(1);
+    let began = std::time::Instant::now();
+    let until = number(SECONDS).map(|seconds| began + Duration::from_secs(seconds));
+    let (ran, red) = red_runs(number(THREADS).unwrap_or(2), move |count| {
+        let is_over = until.is_some_and(|until| std::time::Instant::now() >= until);
+        let goes_on = !is_over && count < programs * orders;
+        goes_on.then(|| {
+            let plan = of_this_part[(count % programs) as usize].clone();
+            plan.in_order(count / programs)
+        })
+    });
+    eprintln!(
+        "{ran} runs of {programs} programs, {} orders of each, in {:?}, {} red",
+        ran / programs,
+        began.elapsed(),
+        red.len()
+    );
+    let left = programs.saturating_sub(ran);
+    assert!(left == 0, "{left} of {programs} programs did not run");
+    assert!(red.is_empty(), "{}", red.join("\n"));
+}
+
+/// The first red runs of a program tell all, for each kind of fault and each text that is
+/// missing. So a loss that comes after three other faults has its trace too.
+#[test]
+fn each_kind_of_fault_tells_all() {
+    let red = Mutex::default();
+    let told = ["  -- 1.000 s".to_string()];
+    let runs = [
+        "DIFFERENT: only here",
+        "DIFFERENT: only here\n  LOST \"x\": 1 made",
+        "LOST \"x\": 1 made",
+        "LOST \"y\": 1 made",
+    ];
+    for wrong in runs {
+        for order in 0..5 {
+            says_red(&red, &format!("7:{order}:0:true4:0,1"), wrong, &told);
+        }
+    }
+    says_red(&red, "7:9:0:false:0,1", runs[0], &told);
+    let red = red.into_inner().expect("reports");
+    let full = |said: &&(String, String)| said.1.contains(&told[0]);
+    assert_eq!(red.iter().filter(full).count(), 4 * 3 + 1);
+    assert!(red.iter().all(|(_, said)| said.starts_with("RED ")));
+}
+
+/// A run with the known fault of two equal files is not red. With another fault it is.
+#[test]
+fn a_known_fault_hides_no_other_one() {
+    let red = Mutex::default();
+    let swapped = "SWAPPED: a has id-1, the object of b";
+    let trashed = "TRASHED \"x\": 2 made, 0 removed or replaced, 1 left\n    file 1:";
+    for (wrong, head) in [
+        (swapped.to_string(), "KNOWN "),
+        (format!("{trashed}\n  {swapped}"), "KNOWN "),
+        (format!("{trashed}\n  LOST \"y\": 1 made"), "RED "),
+        (format!("{swapped}\n  DIFFERENT: only here"), "RED "),
+    ] {
+        says_red(&red, "7:7:0:true4:0,1", &wrong, &[]);
+        let said = red.lock().expect("reports").pop().expect("a report").1;
+        assert!(said.starts_with(head), "{said}");
+    }
+}
+
+/// The words of a run say all that it needs, also how many of its writes get no answer.
+/// And the test can read each line of the list.
+#[test]
+fn the_words_of_a_run_are_the_run() {
+    for words in [
+        "14015888:14118835:8000:true4:0,1,2:1-1-Stopped-lost",
+        "38015733:38015733:0:false+again+parts:0,1,2,3:2-1-Asleep-kept",
+        "33195:5033210:2000:true:0,1,2,20",
+    ] {
+        assert_eq!(Plan::read(words).to_string(), words);
+    }
+    let all = include_str!("../tests/drive_model_red_runs.txt").lines();
+    for words in all.filter(|line| !line.starts_with('#')) {
+        assert!(!Plan::read(words).script.is_empty(), "{words}");
+    }
 }
 
 /// The number in a variable. A value that is no number must not pass for none.

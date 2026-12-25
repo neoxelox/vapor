@@ -79,8 +79,10 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   `release.yml` calls it through `workflow_call`;
   `workflow_dispatch` takes a duration and a seed for a run by hand.
 - `search.yml`: hours of random work of real tools against a Google Drive in
-  memory (`./scripts/perf.sh --search`), on up to ten `ubuntu-latest` machines
-  with other seeds each. It starts by hand only (`workflow_dispatch`) and is no
+  memory (`./scripts/perf.sh --search`), on up to 18 `ubuntu-latest` machines
+  with other seeds each. With `red_again` they share the list of all programs that
+  were ever red (`core/daemon/tests/drive_model_red_runs.txt`) and run each one in
+  many orders. It starts by hand only (`workflow_dispatch`) and is no
   gate. A red run goes on. Each red one comes out as a file of the
   `search-<machine>` artifact, with a line in the summary of the job. How to read
   one: `docs/development/runbook.md`. It has no build cache, which would push out
