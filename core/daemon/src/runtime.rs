@@ -8827,7 +8827,7 @@ impl DaemonRuntime {
             // Any report counts towards the end of a rename record, also
             // one that is the echo of a write at the same path.
             self.local_echoes.note_reported(&event.path, now);
-            if is_local_self_write_echo(&mut self.local_echoes, &event, now) {
+            if is_local_self_write_echo(&mut self.local_echoes, &self.state_db, &event, now) {
                 suppressed += 1;
                 logging::debug(
                     "Suppressed stabilized event as a self-write echo",
@@ -13366,18 +13366,22 @@ fn blocked_intent_requeue_delay() -> Duration {
 /// watcher delivered last. FSEvents reports the daemon's own renames
 /// and trash moves as `Renamed`, and a file written seconds before
 /// ends its burst with `Modified`. Writes correlate by the size and
-/// the modification time of the file as the daemon applied it.
+/// the modification time of the file as the daemon applied it, while the
+/// index holds the file and no report found its path empty since.
 fn is_local_self_write_echo(
     local_echoes: &mut SelfWriteCache,
+    state_db: &DurableStateDb,
     event: &crate::debounce::StabilizedEvent,
     now: SystemTime,
 ) -> bool {
     let key = event.path.to_string_lossy();
-    // Gone, or stored under another spelling now: this name left.
-    if !crate::name_collision::exactly_present(&event.path) {
-        return local_echoes.matches_delete(&key, now);
-    }
-    let Ok(metadata) = std::fs::symlink_metadata(&event.path) else {
+    // Gone, or stored under another spelling now: this name left, and what the
+    // daemon put there is over.
+    let here = (crate::name_collision::exactly_present(&event.path))
+        .then(|| std::fs::symlink_metadata(&event.path).ok())
+        .flatten();
+    let Some(metadata) = here else {
+        local_echoes.note_left(&event.path);
         return local_echoes.matches_delete(&key, now);
     };
 
@@ -13395,6 +13399,12 @@ fn is_local_self_write_echo(
         return false;
     }
     if !metadata.is_file() {
+        return false;
+    }
+    // The daemon writes the row of a file in the tick that lands it. With no
+    // row the file left the sync since, and the user can have put it back. A
+    // row that cannot be read says nothing.
+    if matches!(state_db.sync_index(&event.path), Ok(None)) {
         return false;
     }
     local_echoes.suppresses_a_report(&key, &metadata, event.flags.modified, now)

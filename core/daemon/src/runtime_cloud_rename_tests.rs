@@ -41,6 +41,8 @@ mod late_uploads;
 mod move_sources;
 #[path = "runtime_own_removal_tests.rs"]
 mod own_removals;
+#[path = "runtime_put_back_tests.rs"]
+mod put_back;
 #[path = "runtime_same_folder_tests.rs"]
 mod same_folder;
 #[path = "runtime_same_shape_tests.rs"]
