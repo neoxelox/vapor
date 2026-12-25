@@ -1190,6 +1190,7 @@ impl Provider for IdProvider {
     fn note_unrecorded_write(
         &self,
         _path: &RemotePath,
+        _object_id: Option<&str>,
         base_hash: &str,
         content_hash: &str,
         op_id: &str,

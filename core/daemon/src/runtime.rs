@@ -16096,6 +16096,7 @@ mod tests {
         fn note_unrecorded_write(
             &self,
             path: &vapor_providers::RemotePath,
+            _object_id: Option<&str>,
             base_hash: &str,
             content_hash: &str,
             op_id: &str,

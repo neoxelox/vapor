@@ -283,6 +283,7 @@ in its pull request and in the documents under `docs/`.
 - When Vapor is stopped or crashes in the moment after you renamed a folder, a file that you had just deleted, on this device or in the cloud, stays deleted. It came back on both sides before.
 - Google Drive: a new file of this device that another device removes within seconds goes here too, right away. Vapor did not know yet that the removal was about that file. It stayed until the next full scan, and went back to the cloud when its folder got a new name first.
 - Google Drive: a file or a folder that you move stays, also when the connection breaks in that moment and another device removes or replaces the folder that it goes into. It could end in the trash of Google Drive with every edit in it. A move that Google Drive makes minutes late can bring an old folder back: it now gets the name of a copy, and the new folder with that name keeps its files.
+- Google Drive: when two devices save one file in the same moment and Vapor stops right then, the text of the other device comes back as a conflict copy, also when that device had just put a copy of the file or of its folder in place. That text stayed only in the version history of Google Drive.
 
 ### Docs
 

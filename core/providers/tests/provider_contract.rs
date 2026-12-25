@@ -1182,6 +1182,7 @@ fn contract_a_provider_that_owes_no_work_after_a_write_takes_the_note_of_one() {
         ] {
             provider.note_unrecorded_write(
                 &path,
+                None,
                 &hash_hex_of_bytes(b"base"),
                 &landed.content_hash,
                 "op-noted",
