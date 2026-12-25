@@ -2737,7 +2737,7 @@ impl StagedExecutor {
                     && match probe.stat.as_ref() {
                         Some(Ok(found)) => {
                             let there = found.as_ref().and_then(|entry| entry.id.as_deref());
-                            send_again_what_a_removal_took(state_db, &intent.path, there, now)?
+                            send_again_what_loses_its_object(state_db, &intent.path, there, now)?
                         }
                         _ => false,
                     };
@@ -2747,7 +2747,7 @@ impl StagedExecutor {
                     _ if on_another_volume => PlanOutcome::Noop(ON_ANOTHER_VOLUME),
                     _ if probe.folder_gone => PlanOutcome::FolderGone,
                     _ if removed_by_this_device => PlanOutcome::Noop(
-                        "a removal of this device took the cloud object; the file goes up again",
+                        "a request of this device with no answer can have taken the object or its text; the file goes up again",
                     ),
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(env, state_db, plan, index, &probe, now)
@@ -2893,7 +2893,7 @@ impl StagedExecutor {
                         && matches!(&probe.stat, Some(Ok(_)))
                         && !local_root_is_in_doubt(env, state_db)
                         && !is_on_another_volume(env, &intent.path)
-                        && send_again_what_a_removal_took(
+                        && send_again_what_loses_its_object(
                             state_db,
                             &plan.local_path,
                             cloud_tag.id,
@@ -4272,7 +4272,8 @@ impl StagedExecutor {
                     if env.sync_mode == vapor_shared::SyncMode::TwoWay
                         && let Some(id) = outcome.remote_id.as_deref()
                     {
-                        send_again_what_a_removal_took(state_db, &plan.local_path, Some(id), now)?;
+                        let there = Some(id);
+                        send_again_what_loses_its_object(state_db, &plan.local_path, there, now)?;
                     }
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
@@ -5268,6 +5269,11 @@ impl StagedExecutor {
             self.complete(state_db, &intent, report)?;
             return Ok(None);
         }
+        // A row that went since the plan must not come back with what the plan read.
+        if self.is_planned_again(state_db, &intent, &plan, now, report)? {
+            app.release_work(permit);
+            return Ok(None);
+        }
         // What the cloud holds, as the planner learned it: the guard of
         // a two-way overwrite, or what a mirror's probe read. A two-way
         // upload whose guard is still open compares at its preflight.
@@ -5653,11 +5659,8 @@ impl StagedExecutor {
             return Ok(None);
         }
         // The last look before the request. The next plan reads the row of now.
-        if its_row_changed(state_db, &plan)? {
+        if self.is_planned_again(state_db, &intent, &plan, now, report)? {
             app.release_work(permit);
-            let reason = "the index row of the path changed while the upload was on its way";
-            state_db.requeue_leased(intent.id, now, Some(reason))?;
-            report.retried += 1;
             return Ok(None);
         }
         // A provider commits only bytes with the hash that the plan
@@ -6150,6 +6153,25 @@ impl StagedExecutor {
             .get(&respelling.new)
             .filter(|wait| wait.respelling == *respelling)
             .and_then(|wait| Some((wait.waits, wait.refused_look?)))
+    }
+
+    /// Puts an upload back whose plan went by a row that is another one now
+    /// ([`its_row_changed`]). Whether it did.
+    fn is_planned_again(
+        &self,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+        plan: &TransferPlan,
+        now: SystemTime,
+        report: &mut StagedExecutorReport,
+    ) -> Result<bool, StateDbError> {
+        let changed = its_row_changed(state_db, plan)?;
+        if changed {
+            let reason = "the index row of the path changed while the upload was on its way";
+            state_db.requeue_leased(intent.id, now, Some(reason))?;
+            report.retried += 1;
+        }
+        Ok(changed)
     }
 
     /// A folder that this device renamed does not go to the cloud as
@@ -11509,7 +11531,7 @@ fn record_unchanged_remote(
     // The same bytes can be in another object, and the row takes the id of the one at
     // its name. Without a file here the row keeps the id of the one that was removed.
     if remote_id.is_some() && crate::remote_move::is_at(local_path, false) {
-        if send_again_what_a_removal_took(state_db, local_path, remote_id, now)
+        if send_again_what_loses_its_object(state_db, local_path, remote_id, now)
             .map_err(|error| format!("cannot read what this device removed: {error}"))?
         {
             return Ok(());
@@ -13460,34 +13482,92 @@ fn the_answer_of_a_removal(
 /// and the answer is `true`. Another object at the name is a file of its own then,
 /// and both stay.
 ///
-/// Whatever follows the cloud on the word of the row asks here first: an upload, a
-/// download when it lands over the file, a removal here, and a scan and the feed before
-/// they give the row the id of the other object. The file can be back from a backup, or
-/// its folder got another name while the removal waited for its next try.
-pub(crate) fn send_again_what_a_removal_took(
+/// The same when an upload of another text into the object has no outcome. That text can
+/// be over the one of the row by now, and it leaves with the object: to another name, or
+/// into the trash. Nobody else has the newest text then. A file that somebody did remove
+/// comes back one time.
+///
+/// And the same when an open move of this device took the object, and the cloud has
+/// another one at the name. The file here is not the one of the row: the user put it
+/// there after the move, and the row tells nothing of either. With nothing at the name,
+/// the last look before a removal asks for the move ([`send_again_what_a_move_took`]).
+fn send_again_what_a_removal_took(
     state_db: &mut DurableStateDb,
     path: &Path,
     there: Option<&str>,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
-    let id = state_db.synced_row(path)?.and_then(|row| row.remote_id);
-    let Some(id) = id.filter(|id| there != Some(id.as_str())) else {
+    let Some(row) = state_db.synced_row(path)? else {
         return Ok(false);
+    };
+    let id = row.remote_id.as_deref();
+    if id.is_some() && id == there || !crate::remote_move::is_at(path, false) {
+        return Ok(false);
+    }
+    let by_a_removal = match id {
+        Some(id) => state_db.removal_is_asked(id)?,
+        None => false,
     };
     // The row can be one of a file that left with its folder, and the file here is a
     // new one. With another object at the name, a save on the word of that row would go
     // over the object.
-    let taken = state_db.removal_is_asked(&id)?
-        && crate::remote_move::is_at(path, false)
-        && (there.is_some() || !state_db.row_is_of_an_entry_elsewhere(path)?);
-    if taken {
-        crate::logging::info(
-            "A removal of this device took the cloud object of a file; the file goes up again",
-            &[("path", path.display().to_string())],
-        );
-        send_as_a_new_file(state_db, path, now)?;
+    let what = if (by_a_removal || state_db.another_text_is_asked(&row)?)
+        && (there.is_some() || !state_db.row_is_of_an_entry_elsewhere(path)?)
+    {
+        match by_a_removal {
+            true => {
+                "A removal of this device took the cloud object of a file; the file goes up again"
+            }
+            false => {
+                "The cloud object of a file left its name with an older save on its way; the file goes up again"
+            }
+        }
+    } else if there.is_some()
+        && state_db.an_open_move_took_from(path, id)?
+        && !state_db.row_waits_for_an_owed_move(path)?
+        && fs::symlink_metadata(path)
+            .is_ok_and(|file| !row.is_the_same_file(file.len(), LocalVersion::of(&file)))
+    {
+        "A move of this device took the cloud object of the file that was here; the file goes up again"
+    } else {
+        return Ok(false);
+    };
+    crate::logging::info(what, &[("path", path.display().to_string())]);
+    send_as_a_new_file(state_db, path, now)?;
+    Ok(true)
+}
+
+/// The cloud has the object `there` at the name `path`, or nothing. Asked before the
+/// file at `path` follows that, and before its row takes the id. Two files can lose their
+/// object by it: the one at `path`, whose row names another object, and the one that had
+/// `there` until now. [`send_again_what_a_removal_took`] has the rule. The answer is
+/// whether the file at `path` goes up as a new one.
+///
+/// Whatever follows the cloud on the word of the row asks here first: an upload at both
+/// of its looks, a download when it lands over the file or has nothing to fetch, a
+/// removal here, and a scan and the feed before they give the row the id of the other
+/// object. The file can be back from a backup, or its folder got another name while the
+/// removal waited for its next try.
+///
+/// A new file has an object of its own, and nothing is on record for that one. So the
+/// question ends with it.
+pub(crate) fn send_again_what_loses_its_object(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    there: Option<&str>,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    if let Some(id) = there
+        && let Some((had_it, false)) = state_db.path_of_remote_id(id)?
+        && had_it != path
+        && let Some(row) = state_db.synced_row(&had_it)?
+        && state_db.another_text_is_asked(&row)?
+    {
+        // The file or its folder can have another name here by now, which the cloud does
+        // not have yet. With no row it is a new file there.
+        send_again_what_lost_its_object(state_db, Some(id), path, now)?;
     }
-    Ok(taken)
+    send_again_what_a_removal_took(state_db, path, there, now)
 }
 
 /// Records the id that the provider has for the cloud object of the
@@ -15089,7 +15169,7 @@ fn remove_dir_preserving_unsynced(
                 state_db
                     .mark_sync_index_hidden(&child, now)
                     .map_err(|error| format!("cannot mark the row of a hidden file: {error}"))?;
-            } else if send_again_what_a_removal_took(state_db, &child, None, now)
+            } else if send_again_what_loses_its_object(state_db, &child, None, now)
                 .map_err(|error| format!("cannot read the record of a removal: {error}"))?
             {
                 kept = true;
@@ -20640,13 +20720,109 @@ mod tests {
         }
     }
 
+    /// An open move took the object of the row, and the cloud has another one at the name.
+    /// Only a file that the user put there since goes up as a new one. The file of the
+    /// row can be back at its name, and it follows the cloud. A row that lost its id to
+    /// the file at the new name tells the same, and so does one of a folder that a tool
+    /// made again. A move that the cloud is still owed goes by the row, so it stays.
+    #[test]
+    fn only_a_new_file_at_the_old_name_of_a_move_goes_up_again() {
+        for (has_an_id, is_a_new_file, folder_is_made_again, is_owed) in [
+            (true, true, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            let mut fixture = Fixture::new();
+            let folder = fixture.local_root.join("in");
+            std::fs::create_dir(&folder).expect("a folder");
+            let [file, moved] = ["file.txt", "moved.txt"].map(|name| folder.join(name));
+            seed_synced_file(&mut fixture, &file, b"synced");
+            let keeps_them =
+                fs_ops::volume_keeps_change_times(&fixture.local_root) && !cfg!(windows);
+            let (db, now) = (&mut fixture.state_db, timestamp_ms(0));
+            db.keep_the_numbers_of_files(keeps_them);
+            db.keep_the_change_times_of_files(keeps_them);
+            if has_an_id {
+                (db.set_sync_index_remote_id(&file, "id-1")).expect("its id");
+            }
+            (db.record_move_asked("id-1", "op-move", (&file, &moved), now)).expect("the move");
+            (db.record_synced_folder(&folder, "id-in", now)).expect("its row");
+            if is_owed {
+                let carry = crate::state_db::NameCarry {
+                    new: moved.clone(),
+                    rows_at: file.clone(),
+                    cloud_at: file.clone(),
+                };
+                db.record_name_carry(&carry, now).expect("an owed move");
+            }
+            if folder_is_made_again {
+                std::fs::rename(&folder, fixture.local_root.join("old")).expect("it leaves");
+                std::fs::create_dir(&folder).expect("another folder");
+            }
+            if is_a_new_file {
+                std::fs::write(&file, "a new text").expect("the user writes");
+            } else {
+                let version = std::fs::metadata(&file).ok();
+                let version = version
+                    .as_ref()
+                    .and_then(LocalVersion::of)
+                    .expect("a version");
+                (db.set_sync_index_local_version(&file, version)).expect("the file of the row");
+                std::fs::rename(&file, &moved).expect("the user renames it");
+                std::fs::rename(&moved, &file).expect("and back");
+            }
+            let goes = send_again_what_a_removal_took(db, &file, Some("id-2"), now);
+            let case = format!(
+                "an id: {has_an_id}, new: {is_a_new_file}, folder: {folder_is_made_again}, owed: {is_owed}"
+            );
+            let wanted = is_a_new_file && !is_owed;
+            assert_eq!(goes.expect("the question"), wanted, "{case}");
+            let has_a_row = db.sync_index(&file).expect("read").is_some();
+            assert_eq!(has_a_row, !wanted, "{case}");
+        }
+    }
+
+    /// The look before an upload can be the first to see that the object of another file
+    /// has this name now. When an older save can be over the text of that file, it goes up
+    /// again. Otherwise its row alone says that the object left.
+    #[test]
+    fn an_upload_that_finds_the_object_of_another_file_sends_that_file_again() {
+        for an_older_save_is_out in [false, true] {
+            let (mut fixture, noted) = fixture_that_owes_copies(0);
+            let [file, other] = ["file.txt", "other.txt"].map(|name| fixture.local_root.join(name));
+            for (path, text, id) in [(&file, "old", "id-1"), (&other, "newest", "id-2")] {
+                seed_synced_file(&mut fixture, path, text.as_bytes());
+                (fixture.state_db.set_sync_index_remote_id(path, id)).expect("its id");
+            }
+            if an_older_save_is_out {
+                (fixture.state_db)
+                    .record_upload_asked("id-2", "op-old", "another hash", timestamp_ms(0))
+                    .expect("on record");
+            }
+            std::fs::write(fixture.cloud_root.join("file.txt"), "old").expect("an object");
+            *noted.id_in_stat.lock().expect("id") = Some("id-2".to_string());
+            let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            fixture.run_to_quiescence(20);
+            *noted.id_in_stat.lock().expect("id") = None;
+            run_the_queue_to_its_end(&mut fixture);
+            let there = std::fs::read_to_string(fixture.cloud_root.join("other.txt")).ok();
+            let wanted = an_older_save_is_out.then_some("newest");
+            assert_eq!(there.as_deref(), wanted);
+        }
+    }
+
     /// The plan of an upload goes by the row of its file, and the row changes after any
     /// step of the upload. A scan can find that the removal of the old object landed, and
     /// that a file of another device is at the name: the row goes. Or the row gets
     /// another hash, so the two files have another base. Both files stay then: an edit
     /// over a text that equals the old one, and an old text under a new version. Another
     /// id with the same hash changes nothing: the edit goes up, or the new version comes.
-    /// With nothing in the cloud, the file goes up.
+    /// With nothing in the cloud, the file goes up. So it does when the object leaves with
+    /// the row: an upload that finds nothing to send does not bring the row back.
     #[test]
     fn an_upload_whose_row_changes_on_the_way_goes_over_no_other_file() {
         const OLD: &str = "synced";
@@ -20661,6 +20837,7 @@ mod tests {
             ("another hash", OLD, NOTHING, true),
             ("another id", "a new text", OLD, false),
             ("another id", OLD, "of another device", false),
+            ("leaves", OLD, OLD, false),
         ] {
             let mut steps = 0;
             loop {
@@ -20705,9 +20882,13 @@ mod tests {
                         (state_db.set_sync_index(&file, &hash, 10, None, None, "op-2", now))
                             .expect("another row");
                     }
+                    "leaves" => {
+                        std::fs::remove_file(&there).expect("the object leaves");
+                        send_as_a_new_file(state_db, &file, now).expect("the scan");
+                    }
                     _ => {}
                 }
-                if change != "goes" {
+                if !["goes", "leaves"].contains(&change) {
                     (state_db.set_sync_index_remote_id(&file, "id-2")).expect("another id");
                 }
                 fixture.run_to_quiescence(20);

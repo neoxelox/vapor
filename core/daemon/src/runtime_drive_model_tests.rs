@@ -3224,6 +3224,19 @@ impl Run {
         })
     }
 
+    /// What the cloud has at `name`.
+    fn cloud_text(&self, name: &str) -> String {
+        let (_, there) = self.both_sides();
+        let at_it = there.into_iter().find(|(path, _)| path == name);
+        at_it.expect("a file in the cloud").1
+    }
+
+    fn cloud_has(&self, name: &str, text: &str) -> bool {
+        self.both_sides()
+            .1
+            .contains(&(name.to_string(), text.to_string()))
+    }
+
     /// The conflict copies that are next to the file `name` on this device.
     fn copies_of(&self, name: &str) -> Vec<String> {
         let path = self.device.local(name);
@@ -5943,6 +5956,271 @@ fn a_late_save_that_is_found_again_gets_no_copy() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The first save of the file `saved` gets no answer, and a newer one is up. The answer
+/// is what still has to land.
+fn with_a_newer_save_over_one_with_no_answer(saved: &str) -> (Run, HttpRequest) {
+    let mut run = Run::in_sync();
+    let object = run.drive.book().at(saved).expect("an object");
+    let save = format!("PATCH files/{object}");
+    run.step(Who::Here, &write(saved, "own h00001"));
+    run.reaches(&save, None, 250);
+    run.let_go(run.waiting(&save), Fault::Late(u64::MAX / 4));
+    run.step(Who::Here, &write(saved, "own h00002"));
+    run.run_for(60_000);
+    assert!(run.cloud_has(saved, "own h00002"), "the newer one is up");
+    let mut late = std::mem::take(&mut *run.drive.late.lock().expect("requests"));
+    let (_, first) = late.pop().expect("the first save is still out");
+    assert!(late.is_empty(), "nothing else is out");
+    (run, first)
+}
+
+/// A save got no answer, and a newer one is up. The first one lands late over it, and
+/// then another device gives that file the name of another one. Nobody but this device
+/// has the newest text by then, so it stays, whatever name the late save has now. The
+/// two files can be in one folder or in two, a scan or the feed can tell of the new
+/// name, and the user can have renamed the file or its folder here in the meantime.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_newest_text_stays_when_a_late_save_gets_the_name_of_another_file() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    let renames = |from: &str, to: &str| Step::Rename(path(from), path(to));
+    let [main, util, index] = ["src/main.rs", "src/util.rs", "lib/a/index.js"];
+    for (saved, other, swaps, stops, renamed_here) in [
+        (main, util, true, true, None),
+        (util, main, true, true, None),
+        (main, index, false, true, None),
+        (main, index, true, true, Some("src")),
+        (main, index, false, true, Some(main)),
+        (main, util, true, false, None),
+        (util, main, false, false, None),
+    ] {
+        let (mut run, first) = with_a_newer_save_over_one_with_no_answer(saved);
+        if stops {
+            run.drive.gate.set_open(true);
+            run.device.stop();
+        }
+        if let Some(name) = renamed_here {
+            run.step(Who::Here, &renames(name, "renamed"));
+        }
+        run.drive.answer(&first);
+        let text_of_the_other = run.cloud_text(other);
+        if swaps {
+            run.step(Who::Cloud, &renames(other, "swap"));
+            run.step(Who::Cloud, &renames(saved, other));
+            run.step(Who::Cloud, &renames("swap", saved));
+        } else {
+            run.step(Who::Cloud, &Step::Remove(path(other)));
+            run.step(Who::Cloud, &renames(saved, other));
+        }
+        assert!(
+            run.cloud_has(other, "own h00001"),
+            "the older text got the name"
+        );
+        if stops {
+            let mut book = run.drive.book();
+            book.feed_from = book.log.len();
+            drop(book);
+            run.start();
+        }
+        run.run_past_the_check();
+        run.rest("the end");
+        let ended = run.both_sides();
+        run.asks_for_a_scan();
+        run.rest("one more scan");
+        assert_eq!(run.both_sides(), ended, "it ends");
+        let mut wanted = vec!["own h00002".to_string()];
+        wanted.extend(swaps.then_some(text_of_the_other));
+        let (here, there) = ended;
+        for (side, files) in [("here", here), ("cloud", there)] {
+            for text in &wanted {
+                if !files.iter().any(|(_, body)| body == text) {
+                    for line in run.told.lock().expect("lines").iter() {
+                        println!("{line}");
+                    }
+                    wrong += &format!(
+                        "\n{saved} saved, {other}, swaps {swaps}, stops {stops}, {renamed_here:?}: {side}: no {text}: {files:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same when this device runs. The removal at the old name can go first, or the
+/// download at the new one.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_newest_text_stays_whichever_name_is_worked_on_first() {
+    let [saved, other] = ["src/main.rs", "lib/a/index.js"];
+    for the_removal_is_first in [true, false] {
+        let (mut run, first) = with_a_newer_save_over_one_with_no_answer(saved);
+        let object = run.drive.book().at(saved).expect("an object");
+        run.reaches("GET changes", None, 250);
+        run.drive.answer(&first);
+        run.step(Who::Cloud, &Step::Remove(other.to_string()));
+        run.step(
+            Who::Cloud,
+            &Step::Rename(saved.to_string(), other.to_string()),
+        );
+        run.let_go(run.waiting("GET changes"), Fault::None);
+        let last = match the_removal_is_first {
+            true => format!("GET files/{object}"),
+            false => "name = 'main.rs'".to_string(),
+        };
+        run.reaches(&last, None, 250);
+        let held = run.waiting(&last);
+        for _ in 0..30 {
+            run.let_others_go(Some(held), None);
+            run.tick(1_000);
+        }
+        let came = std::fs::read(run.device.local(other)).is_ok_and(|text| text == b"own h00001");
+        assert_eq!(came, !the_removal_is_first, "the order");
+        run.let_go(held, Fault::None);
+        run.run_past_the_check();
+        run.rest("the end");
+        let (here, there) = run.both_sides();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            let stays = files.iter().any(|(_, body)| body == "own h00002");
+            assert!(
+                stays,
+                "the removal first: {the_removal_is_first}: {side}: {files:?}\n{:#?}",
+                run.told
+            );
+        }
+    }
+}
+
+/// The feed tells of the new name in two steps, with a name in between that this device
+/// never has: work runs at the old name, so no rename follows the first step.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_newest_text_stays_when_the_feed_tells_of_a_name_in_between() {
+    let [saved, between, other] = ["src/main.rs", "src/between.rs", "lib/a/index.js"];
+    let renames = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+    let (mut run, first) = with_a_newer_save_over_one_with_no_answer(saved);
+    let object = run.drive.book().at(saved).expect("an object");
+    // The same text once more is work at the old name.
+    run.step(Who::Here, &write(saved, "own h00002"));
+    let look = format!("GET files/{object}");
+    run.reaches(&look, None, 250);
+    let held = run.waiting(&look);
+    run.drive.answer(&first);
+    run.step(Who::Cloud, &renames(saved, between));
+    for next_name in [Some(other), None] {
+        run.reaches("GET changes", Some(held), 250);
+        run.let_go(run.waiting("GET changes"), Fault::None);
+        run.tick(250);
+        if let Some(other) = next_name {
+            run.step(Who::Cloud, &Step::Remove(other.to_string()));
+            run.step(Who::Cloud, &renames(between, other));
+        }
+    }
+    run.let_go(held, Fault::None);
+    run.run_past_the_check();
+    run.rest("the end");
+    let (here, there) = run.both_sides();
+    for (side, files) in [("here", here), ("cloud", there)] {
+        let stays = files.iter().any(|(_, body)| body == "own h00002");
+        assert!(stays, "{side}: {files:?}\n{:#?}", run.told);
+    }
+}
+
+/// Another device removes a file whose newest save can be under an older one. It cannot
+/// have seen the newest text, so the file comes back one time. The next removal takes it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_removal_of_a_file_with_a_late_save_is_followed_the_second_time() {
+    let file = "src/main.rs";
+    for it_landed in [true, false] {
+        let (mut run, first) = with_a_newer_save_over_one_with_no_answer(file);
+        if it_landed {
+            run.drive.answer(&first);
+        }
+        for comes_back in [true, false] {
+            run.step(Who::Cloud, &Step::Remove(file.to_string()));
+            run.run_past_the_check();
+            run.rest("the removal");
+            let is_back = run.cloud_has(file, "own h00002");
+            let is_here = run.device.local(file).exists();
+            let case = format!("landed {it_landed}, comes back {comes_back}");
+            assert_eq!(
+                (is_back, is_here),
+                (comes_back, comes_back),
+                "{case}\n{:#?}",
+                run.told
+            );
+        }
+    }
+}
+
+/// The names of two files are swapped in the cloud and swapped back, with a scan in
+/// between, and only then the first save lands over the newer one.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_newest_text_stays_when_its_file_loses_its_object_and_gets_it_back() {
+    let mut wrong = String::new();
+    let renames = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+    for (saved, other) in [
+        ("src/main.rs", "src/util.rs"),
+        ("src/util.rs", "src/main.rs"),
+    ] {
+        let (mut run, first) = with_a_newer_save_over_one_with_no_answer(saved);
+        let object = run.drive.book().at(saved).expect("an object");
+        let swap = |run: &mut Run| {
+            run.step(Who::Cloud, &renames(other, "src/swap"));
+            run.step(Who::Cloud, &renames(saved, other));
+            run.step(Who::Cloud, &renames("src/swap", saved));
+        };
+        run.drive.gate.set_open(true);
+        run.device.stop();
+        swap(&mut run);
+        let mut book = run.drive.book();
+        book.feed_from = book.log.len();
+        drop(book);
+        run.start();
+        // The scan sees the new names, and the daemon stops before anything comes down.
+        let file = run.device.local(saved);
+        let has_it = |run: &Run| {
+            let row = run.device.runtime().state_db().sync_index(&file);
+            row.expect("read").and_then(|row| row.remote_id) == Some(object.clone())
+        };
+        for _ in 0..4_000 {
+            if !has_it(&run) {
+                break;
+            }
+            if !run.grant(false) {
+                run.tick(250);
+            }
+            run.tick(20);
+        }
+        assert!(!has_it(&run), "the scan sees the new names");
+        assert_eq!(std::fs::read(&file).expect("the file"), b"own h00002");
+        run.drive.gate.set_open(true);
+        run.device.stop();
+        swap(&mut run);
+        run.drive.answer(&first);
+        assert!(run.cloud_has(saved, "own h00001"), "over the newer one");
+        let mut book = run.drive.book();
+        book.feed_from = book.log.len();
+        drop(book);
+        run.start();
+        run.run_past_the_check();
+        run.rest("the end");
+        let (here, there) = run.both_sides();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            if !files.iter().any(|(_, body)| body == "own h00002") {
+                for line in run.told.lock().expect("lines").iter() {
+                    println!("{line}");
+                }
+                wrong += &format!("\n{saved} saved, {other}: {side}: {files:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Another program puts a new object with the same text in the place of a file. The
 /// user saves the file, gets no answer, and puts the old text back. The save lands
 /// late, in the new object, and it is one that the user took back.
@@ -6063,6 +6341,58 @@ fn a_save_at_the_name_of_another_file_in_the_cloud_is_no_late_save() {
                 "\n{saved} saved, {other}, swaps {}, stops {stops}: {faults:#?}",
                 text_of_the_other.is_some()
             );
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user gives a file another name, and the daemon stops before the answer of the
+/// move. The user puts another file at the old name, and another device makes one there
+/// too, with the old text. The row at the old name still tells of the object that moved,
+/// so the text of the other device is no base of the file here. Both stay.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_at_the_old_name_of_a_move_goes_over_no_file_of_another_device() {
+    let mut wrong = String::new();
+    let [old, new] = ["src/main.rs", "moved.rs"];
+    let text = "own s00004";
+    for (the_other_removes_it, stops) in [(true, true), (false, false)] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at(old).expect("an object");
+        run.step(Who::Here, &Step::Rename(old.to_string(), new.to_string()));
+        let moves = format!("PATCH files/{object}");
+        run.reaches(&moves, None, 250);
+        run.let_go(run.waiting(&moves), Fault::AnswerLost);
+        if stops {
+            run.drive.gate.set_open(true);
+            run.device.stop();
+        }
+        run.step(Who::Here, &write(old, "own h00001"));
+        if the_other_removes_it {
+            run.step(Who::Cloud, &Step::Remove(new.to_string()));
+        }
+        run.step(Who::Cloud, &write(old, text));
+        let theirs = run.drive.book().at(old).expect("the new object");
+        assert_ne!(theirs, object);
+        if stops {
+            run.start();
+        }
+        run.run_past_the_check();
+        run.rest("the end");
+        let (here, there) = run.both_sides();
+        let case = format!("removed there {the_other_removes_it}, stops {stops}");
+        for (side, files) in [("here", &here), ("cloud", &there)] {
+            let at_the_name = |(name, _): &&(String, String)| name.starts_with("src/main");
+            let mut texts: Vec<_> = (files.iter().filter(at_the_name))
+                .map(|(_, body)| body.as_str())
+                .collect();
+            texts.sort_unstable();
+            if texts != ["own h00001", text] {
+                for line in run.told.lock().expect("lines").iter() {
+                    println!("{line}");
+                }
+                wrong += &format!("\n{case}: {side}: {files:?}");
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

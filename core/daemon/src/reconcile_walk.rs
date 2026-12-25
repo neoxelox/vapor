@@ -1460,8 +1460,10 @@ impl ReconcileWalker {
                 Some(local) if local.is_dir == is_folder => {
                     if is_folder {
                         state_db.record_synced_folder(&here, id, now)?;
-                    } else if !a_removal_can_be_open
-                        || !crate::executor::send_again_what_a_removal_took(
+                    } else if !(a_removal_can_be_open
+                        || an_upload_can_be_late
+                        || a_move_can_be_late)
+                        || !crate::executor::send_again_what_loses_its_object(
                             state_db,
                             &here,
                             Some(id),
