@@ -13,7 +13,7 @@ on:
         type: string
         default: "60"
       machines:
-        description: "How many machines (up to 10)"
+        description: "How many machines (up to 18)"
         type: string
         default: "4"
       seed:
@@ -24,6 +24,10 @@ on:
         description: "In how many orders each seed runs"
         type: string
         default: "1"
+      red_again:
+        description: "Run each program that was ever red, and no seeds: set orders to a high number. Then seed, faults, away, parts, and again say nothing"
+        type: boolean
+        default: false
       faults:
         description: "One in this many writes gets no answer (0 = the usual share)"
         type: string
@@ -81,8 +85,8 @@ jobs:
               exit 1
             fi
           done
-          if ((MINUTES < 1 || MINUTES > 300 || MACHINES < 1 || MACHINES > 10 || ORDERS < 1)); then
-            echo "minutes are 1 to 300, machines 1 to 10, and orders 1 or more" >&2
+          if ((MINUTES < 1 || MINUTES > 300 || MACHINES < 1 || MACHINES > 18 || ORDERS < 1)); then
+            echo "minutes are 1 to 300, machines 1 to 18, and orders 1 or more" >&2
             exit 1
           fi
           echo "machines=[$(seq -s, 0 $((MACHINES - 1)))]" >>"$GITHUB_OUTPUT"
@@ -96,7 +100,7 @@ jobs:
 
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 18
       matrix:
         machine: ${{ fromJSON(needs.plan.outputs.machines) }}
 
@@ -121,12 +125,19 @@ jobs:
           AGAIN: ${{ inputs.again }}
           STRICT: ${{ inputs.strict }}
           MACHINE: ${{ matrix.machine }}
+          MACHINES: ${{ inputs.machines }}
+          RED_AGAIN: ${{ inputs.red_again }}
           VAPOR_DRIVE_MODEL_ORDERS: ${{ inputs.orders }}
         run: |
           set -euo pipefail
           export VAPOR_PERF_DRIVE_MODEL_SECONDS="$((MINUTES * 60))"
           export VAPOR_DRIVE_MODEL_SEED="$((SEED + MACHINE * 1000000))"
           export VAPOR_DRIVE_MODEL_THREADS="$(nproc)"
+          if [[ "$RED_AGAIN" == "true" ]]; then
+            export VAPOR_DRIVE_MODEL_LIST="$PWD/core/daemon/tests/drive_model_red_runs.txt"
+            export VAPOR_DRIVE_MODEL_LIST_PART="$MACHINE/$MACHINES"
+            FAULTS=0 AWAY=0 PARTS=0 AGAIN=0
+          fi
           if [[ "$FAULTS" != "0" ]]; then
             export VAPOR_DRIVE_MODEL_FAULTS="$FAULTS"
           fi
