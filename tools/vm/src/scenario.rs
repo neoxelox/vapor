@@ -49,6 +49,28 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the app, the daemon, or a job gets to start or to stop.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Each record of the database names its identifier by the number of a
+/// text, and the lowest bit of its disposition says whether it is on. The
+/// text can come after the record, so `awk` reads the file two times. A
+/// disposition that is no number is no answer, and neither is a file that
+/// cannot be read.
+const LOGIN_ITEM_SAVED_AS_OFF: &str = r#"
+states=$(for file in $(sudo sh -c 'ls /private/var/db/com.apple.backgroundtaskmanagement/*.btm'); do
+  sudo plutil -p "$file" > /tmp/login-items.txt || exit 1
+  awk '
+    NR == FNR { if ($2 == "=>" && $3 == "\"2.APP_BUNDLE_ID\"") texts[$1]; next }
+    $2 == "=>" && $3 == "{" { state = "" }
+    $1 == "\"disposition\"" { state = $3 }
+    $1 == "\"identifier\"" {
+      text = $0
+      sub(/.*value = /, "", text)
+      sub(/}.*/, "", text)
+      if (text in texts) print (state !~ /^[0-9]+$/ ? "unknown" : state % 2 ? "on" : "off")
+    }' /tmp/login-items.txt /tmp/login-items.txt || exit 1
+done) || exit 1
+[ "$states" = off ]
+"#;
+
 /// A press of the pointer button after which macOS closes a menu at the
 /// release. It does so after about half a second.
 pub const LONG_PRESS: Duration = Duration::from_millis(900);
@@ -553,6 +575,14 @@ impl<'a> Ctx<'a> {
                  | grep -q '2\\.{}$'",
                 APP_BUNDLE_ID.replace('.', "\\.")
             ))
+    }
+
+    /// Whether macOS has written to its database on disk that the login
+    /// item of the app is off. A restart reads that file. macOS keeps the
+    /// record of an item that is off, so no record is no answer.
+    pub fn login_item_saved_as_off(&self) -> bool {
+        self.guest
+            .succeeds(&LOGIN_ITEM_SAVED_AS_OFF.replace("APP_BUNDLE_ID", APP_BUNDLE_ID))
     }
 
     /// Waits until the daemon and its supervisor both run under launchd.

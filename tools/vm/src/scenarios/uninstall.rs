@@ -29,7 +29,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V90",
             name: "uninstall-in-a-terminal",
-            proves: "`vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the sign-in, the settings, the preferences, the record of the installer, the command, the app, and the login item of the app; the synced folders and the trash stay as they were, and after a restart nothing of Vapor runs or is registered to start; a copy of the CLI, another HOME, and `sudo`, also with the HOME of root, are refused before that, with nothing changed",
+            proves: "`vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the sign-in, the settings, the preferences, the record of the installer, the command, the app, and the login item of the app; the synced folders and the trash stay as they were, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start; a copy of the CLI, another HOME, and `sudo`, also with the HOME of root, are refused before that, with nothing changed",
             guest: GuestKind::Fresh,
             run: uninstall_in_a_terminal,
         },
@@ -57,7 +57,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V110",
             name: "uninstall-in-settings",
-            proves: "Uninstall in the alert of Settings, with the box for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app; the synced folders stay, and after a restart nothing of Vapor runs or is registered to start",
+            proves: "Uninstall in the alert of Settings, with the box for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app; the synced folders stay, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start",
             guest: GuestKind::Fresh,
             run: uninstall_in_settings,
         },
@@ -255,6 +255,17 @@ fn report_of(ctx: &Ctx, command: &str) -> Result<(Option<i32>, Value), Failure> 
     Ok((output.status.code(), report))
 }
 
+/// macOS writes a few seconds after the removal that the login item is off.
+/// A restart before that brings the item back.
+fn restart_after_the_removal(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_until(
+        PROCESS_TIMEOUT,
+        "macOS to save that the login item of the app is off",
+        || ctx.login_item_saved_as_off(),
+    )?;
+    ctx.restart_guest()
+}
+
 fn uninstall_in_a_terminal(ctx: &mut Ctx) -> Result<(), Failure> {
     install_in_use(ctx)?;
     let files = synced_files(ctx)?;
@@ -331,7 +342,7 @@ fn uninstall_in_a_terminal(ctx: &mut Ctx) -> Result<(), Failure> {
     as_the_user_left_it(ctx, "after the removal")?;
     ctx.shot("after")?;
 
-    ctx.restart_guest()?;
+    restart_after_the_removal(ctx)?;
     hold_for(
         Duration::from_secs(20),
         "nothing of Vapor starts after a restart of the Mac",
@@ -625,7 +636,7 @@ fn uninstall_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
     as_the_user_left_it(ctx, "after the removal")?;
     ctx.shot("after")?;
 
-    ctx.restart_guest()?;
+    restart_after_the_removal(ctx)?;
     hold_for(
         Duration::from_secs(20),
         "nothing of Vapor starts after a restart of the Mac",
