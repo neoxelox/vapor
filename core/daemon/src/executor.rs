@@ -4320,7 +4320,7 @@ impl StagedExecutor {
                                 &plan.local_path,
                                 &index,
                                 outcome.remote_modified_at.unwrap_or(now),
-                                plan.remote_op_id.as_deref(),
+                                (outcome.remote_id.as_deref(), plan.remote_op_id.as_deref()),
                                 now,
                             ) {
                                 Ok(()) => self.complete(state_db, &intent, report)?,
@@ -9015,10 +9015,28 @@ fn continue_plan_delete(
                 .content_hash
                 .clone()
                 .or_else(|| probe.content_hash_ok());
+            // The row names one object. Another one at the name came there since: the
+            // old one went by a request of this device whose answer was lost, or
+            // another device put its own file there. Nobody here removed that one, also
+            // when it holds the same.
+            let is_another_object = !intent.approved
+                && (index.as_ref())
+                    .and_then(|index| index.remote_id.as_ref())
+                    .zip(remote_entry.id.as_ref())
+                    .is_some_and(|(removed, there)| removed != there);
+            // The object has the op-id of an upload that went into another one: it is a
+            // copy of that one.
+            let is_a_copy = is_another_object
+                && (remote_entry.op_id.as_deref())
+                    .zip(remote_entry.id.as_deref())
+                    .is_some_and(|(op_id, there)| {
+                        (state_db.upload_went_into_another(op_id, there)).unwrap_or(true)
+                    });
             // An upload of this device that landed while its outcome was
             // never recorded: the object is exactly what it sent, its
             // op-id and its hash, so the deletion is of this content.
             let sent_by_an_unrecorded_upload = !out_of_sight
+                && !is_a_copy
                 && remote_hash.as_deref().is_some_and(|remote_hash| {
                     holds_an_unrecorded_upload_of_this_install(
                         state_db,
@@ -9035,15 +9053,8 @@ fn continue_plan_delete(
                 );
                 return PlanOutcome::RemoteDelete(plan);
             }
-            // This device asked for the removal of the object of the row and heard no
-            // outcome. Another object at the name came after that, and nobody here
-            // removed it, also when it holds the same.
-            let came_after_a_removal = !intent.approved
-                && (index.as_ref().and_then(|index| index.remote_id.as_deref()))
-                    .filter(|id| remote_entry.id.as_deref() != Some(id))
-                    .is_some_and(|id| state_db.removal_is_asked(id).unwrap_or(true));
             let unchanged = match &index {
-                Some(_) if out_of_sight || came_after_a_removal => false,
+                Some(_) if out_of_sight || is_another_object => false,
                 Some(index) => {
                     // The op-id tag alone is not proof (an in-place write
                     // keeps it); the size-and-mtime quick check has to
@@ -9145,12 +9156,12 @@ fn continue_plan_delete(
                 PlanOutcome::Noop(
                     "the file went away while it was out of sight; the cloud file is kept",
                 )
-            } else if came_after_a_removal {
+            } else if is_another_object {
                 crate::logging::info(
-                    "Kept a cloud file that took the name after this device removed the one before; downloading it",
+                    "Kept a cloud file that is another one than the file that was removed here; downloading it",
                     &[("path", plan.local_path.display().to_string())],
                 );
-                PlanOutcome::Noop("another cloud file took the name after the removal; kept")
+                PlanOutcome::Noop("another cloud file has the name of the removed one; kept")
             } else if index.is_some() {
                 crate::logging::warning(
                     "Remote changed since last sync; preserving it over a local deletion",
@@ -11466,7 +11477,7 @@ fn keep_local_file_of_unchanged_remote(
         &plan.local_path,
         index,
         remote.modified_at,
-        remote.op_id.as_deref(),
+        (remote.id.as_deref(), remote.op_id.as_deref()),
         now,
     ) {
         Ok(()) => PlanOutcome::Noop("the cloud copy holds the content last synced"),
@@ -11482,7 +11493,7 @@ fn record_unchanged_remote(
     local_path: &Path,
     index: &crate::state_db::SyncIndexEntry,
     remote_modified_at: SystemTime,
-    remote_op_id: Option<&str>,
+    (remote_id, remote_op_id): (Option<&str>, Option<&str>),
     now: SystemTime,
 ) -> Result<(), String> {
     state_db
@@ -11494,6 +11505,16 @@ fn record_unchanged_remote(
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         return a_scan_decides_the_removal(state_db, local_path, now);
+    }
+    // The same bytes can be in another object, and the row takes the id of the one at
+    // its name. Without a file here the row keeps the id of the one that was removed.
+    if remote_id.is_some() && crate::remote_move::is_at(local_path, false) {
+        if send_again_what_a_removal_took(state_db, local_path, remote_id, now)
+            .map_err(|error| format!("cannot read what this device removed: {error}"))?
+        {
+            return Ok(());
+        }
+        record_remote_id(state_db, local_path, remote_id);
     }
     let local_changed =
         local.is_ok_and(|metadata| metadata.is_file() && !index.is_the_file(&metadata));
@@ -13539,6 +13560,11 @@ fn record_folders_with_no_id(
 /// under it say. A folder that has rows and no id keeps them to compare
 /// with, and gets its id from the next scan that sees it on both sides.
 ///
+/// A download also records a folder that is another one than the index knows, in the
+/// cloud and on this device. The rows of the folder that left go then, and not at a later
+/// record, where the rows of the files that came since would go with them. An upload
+/// leaves them: the feed may not have told yet where the cloud folder of these rows is.
+///
 /// `folders_here` is what told the folders of this device before an upload
 /// read its file. A download lands in the folder that is there now.
 ///
@@ -13572,12 +13598,17 @@ fn record_folder_ids(
             continue;
         }
         let recorded = state_db.synced_folder_id(&local).and_then(|known| {
-            if known.is_some()
-                || state_db
-                    .sync_index_first_rows_under(&local, 2)?
-                    .iter()
-                    .any(|row| row.path != transferred)
-            {
+            let is_known = match known {
+                Some(known) => {
+                    folders_here.is_some()
+                        || known == *id
+                        || state_db.is_the_folder_of_the_index(&local)? != Some(false)
+                        || state_db.row_waits_for_an_owed_move(&local)?
+                }
+                None => (state_db.sync_index_first_rows_under(&local, 2)?.iter())
+                    .any(|row| row.path != transferred),
+            };
+            if is_known {
                 return Ok(());
             }
             let Some(folders_here) = folders_here else {
@@ -20698,15 +20729,16 @@ mod tests {
         }
     }
 
-    /// The answer of a removal was lost. Another device puts a file with the same text at
-    /// the name, and the removal is tried again. It is for the object that this device
-    /// removed, so the new one stays and comes down.
+    /// Another device puts a file with the same text at the name of the one that the user
+    /// removed here. The removal is for the object of the row, so the new one stays and
+    /// comes down, also when the answer of a first try was lost.
     #[test]
-    fn a_removal_that_is_tried_again_takes_no_object_that_came_after_it() {
+    fn a_removal_takes_only_the_object_that_the_row_names() {
         for (is_asked, id, stays) in [
             (true, "id-2", true),
             (true, "id-1", false),
-            (false, "id-2", false),
+            (false, "id-2", true),
+            (false, "id-1", false),
         ] {
             let (mut fixture, noted) = fixture_that_owes_copies(0);
             let file = fixture.local_root.join("file.txt");
@@ -20732,6 +20764,32 @@ mod tests {
             for side in [&fixture.local_root, &fixture.cloud_root] {
                 assert_eq!(bodies_in(side), wanted, "{is_asked}, {id}: {side:?}");
             }
+        }
+    }
+
+    /// The answer of a removal was lost, the user makes a new file at the name, and an
+    /// equal object of another device comes there. A download of that object has nothing
+    /// to bring, and the row does not take its id: the new file would go over it.
+    #[test]
+    fn a_download_gives_no_row_of_a_removed_file_the_id_of_another_object() {
+        let (mut fixture, noted) = fixture_that_owes_copies(0);
+        let file = fixture.local_root.join("file.txt");
+        seed_synced_file(&mut fixture, &file, b"synced");
+        std::fs::copy(&file, fixture.cloud_root.join("file.txt")).expect("an object");
+        std::fs::write(&file, "a new text").expect("a new file");
+        *noted.id_in_stat.lock().expect("id") = Some("id-2".to_string());
+        let now = timestamp_ms(0);
+        (fixture.state_db.set_sync_index_remote_id(&file, "id-1")).expect("its id");
+        let seen = crate::state_db::SeenObject::file("file.txt");
+        (fixture.state_db)
+            .record_removal_asked("id-1", "op-gone", seen, now)
+            .expect("the first try");
+        (fixture.state_db)
+            .enqueue_intent(&file, PendingIntentKind::Download, now)
+            .expect("queue");
+        run_the_queue_to_its_end(&mut fixture);
+        for side in [&fixture.local_root, &fixture.cloud_root] {
+            assert_eq!(bodies_in(side), ["a new text", "synced"], "{side:?}");
         }
     }
 
@@ -29860,6 +29918,58 @@ mod tests {
         }
     }
 
+    /// An upload into an object, or one that made a new object where the old one was
+    /// gone. The row has the id of the old one. After the first, somebody makes a copy of
+    /// the object, and it takes the name. It can carry the op-id of that upload. The copy
+    /// stays, and what this device sent goes.
+    #[test]
+    fn a_deletion_takes_no_copy_of_what_an_unrecorded_upload_sent() {
+        for went_into in [Some("id-1"), Some("id-2"), None] {
+            let (mut fixture, noted, local) =
+                fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+            seed_synced_index(&mut fixture, &local, b"base");
+            (fixture.state_db)
+                .set_sync_index_remote_id(&local, "id-1")
+                .expect("the id of the object that was there");
+            *noted.id_in_stat.lock().expect("id") = Some("id-of-the-copy".to_string());
+            let (op_id, at) = (lost_op_id(), timestamp_ms(1));
+            record_the_upload(&mut fixture, &local, &op_id, b"our edit", at);
+            if let Some(object) = went_into {
+                (fixture.state_db)
+                    .record_upload_asked(object, &op_id, "the hash that it sent", at)
+                    .expect("the request");
+            }
+            std::fs::remove_file(&local).expect("the user deletes the file");
+
+            run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Delete);
+
+            for side in [&local, &fixture.cloud_root.join("doc.txt")] {
+                assert_eq!(
+                    side.exists(),
+                    went_into.is_some(),
+                    "{went_into:?}: {side:?}"
+                );
+            }
+        }
+    }
+
+    /// The object at the name is another one with the same bytes, and a folder has the
+    /// name here by now. The row is of the file that was here, so it keeps its id.
+    #[test]
+    fn the_row_takes_no_id_while_a_folder_has_the_name() {
+        let mut fixture = Fixture::new();
+        let path = fixture.local_root.join("name");
+        std::fs::create_dir(&path).expect("a folder");
+        let (db, now) = (&mut fixture.state_db, timestamp_ms(1));
+        (db.set_sync_index(&path, "hash", 3, None, None, "op", now)).expect("the row");
+        (db.set_sync_index_remote_id(&path, "id-1")).expect("its id");
+        let row = db.sync_index(&path).expect("read").expect("the row");
+        let there = (Some("id-2"), Some("op"));
+        record_unchanged_remote(db, &path, &row, now, there, now).expect("it is recorded");
+        let row = db.sync_index(&path).expect("read").expect("the row");
+        assert_eq!(row.remote_id.as_deref(), Some("id-1"));
+    }
+
     #[test]
     fn a_deletion_with_only_the_record_of_an_upload_waits_for_an_atomic_save() {
         // The first save of the file went up, and the daemon stopped
@@ -34314,6 +34424,68 @@ mod tests {
         );
         assert_eq!(id_of(&fixture, "New").as_deref(), Some("id-new"));
         assert_eq!(id_of(&fixture, "Elsewhere"), None);
+    }
+
+    /// A download into a folder that the index knows by its id. When the folder in the
+    /// cloud and the one on this device are both others, the rows of the one that left
+    /// go, and a later record leaves the row of the download. Else the record stays, and
+    /// so it does while the cloud is owed the move of the folder, and at an upload.
+    #[test]
+    #[cfg_attr(windows, ignore = "no number of a folder there yet")]
+    fn a_download_records_a_folder_that_is_another_one_on_both_sides() {
+        let cases = [
+            ("id-2", true, false, true),
+            ("id-1", true, false, false),
+            ("id-2", false, false, false),
+            ("id-2", true, true, false),
+        ];
+        for (id, is_another_here, is_owed, is_recorded) in cases {
+            for is_upload in [false, true] {
+                let case = format!("{id}, {is_another_here}, {is_owed}, upload {is_upload}");
+                let mut fixture = Fixture::new();
+                let root = fixture.local_root.clone();
+                let (folder, moved) = (root.join("Photos"), root.join("Moved"));
+                let db = &mut fixture.state_db;
+                std::fs::create_dir(&folder).expect("a folder");
+                (db.record_synced_folder(&folder, "id-1", timestamp_ms(1))).expect("its row");
+                let (old, new) = (folder.join("old.txt"), folder.join("new.txt"));
+                (db.set_sync_index(&old, "hash", 3, None, None, "op", timestamp_ms(1)))
+                    .expect("the row of an older file");
+                if is_another_here {
+                    std::fs::rename(&folder, &moved).expect("it gets another name");
+                    std::fs::create_dir(&folder).expect("another folder");
+                }
+                if is_owed {
+                    let carry = crate::state_db::NameCarry {
+                        new: moved.clone(),
+                        rows_at: folder.clone(),
+                        cloud_at: folder.clone(),
+                    };
+                    db.record_name_carry(&carry, timestamp_ms(2))
+                        .expect("the move that the cloud is owed");
+                }
+                let told = crate::root_identity::what_tells_a_folder_inside(&folder);
+                let told = [(folder.clone(), told.expect("it is told"))];
+                (db.set_sync_index(&new, "hash", 3, None, None, "op", timestamp_ms(5)))
+                    .expect("the row of the transfer");
+                let above = (RemotePath::new("Photos").expect("path"), id.to_string());
+                let transfer = (Some("id-new"), &[above][..]);
+                let here = is_upload.then_some(&told[..]);
+                record_folder_ids(db, Some(&root), &new, transfer, here, timestamp_ms(5));
+                let known = db.synced_folder_id(&folder).expect("read");
+                let has_row =
+                    |db: &DurableStateDb, file: &Path| db.sync_index(file).expect("read").is_some();
+                let is_recorded = is_recorded && !is_upload;
+                let wanted = if is_recorded { id } else { "id-1" };
+                assert_eq!(known.as_deref(), Some(wanted), "{case}");
+                assert_eq!(has_row(db, &old), !is_recorded, "{case}");
+                if is_recorded {
+                    db.record_synced_folder(&folder, id, timestamp_ms(9))
+                        .expect("a later record");
+                }
+                assert!(has_row(db, &new), "{case}");
+            }
+        }
     }
 
     #[test]

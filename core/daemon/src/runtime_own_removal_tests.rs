@@ -645,3 +645,141 @@ fn a_scan_ends_the_record(the_daemon_stops: bool) {
     let left = ["in/sub/b.txt", "in/x.txt"];
     assert_eq!(files_under(&device.watch_root), left);
 }
+
+/// The files of both sides at rest. What this device removed went to no trash.
+fn names_at_rest(device: &mut Device) -> Vec<String> {
+    device.converge_in_steps_of(1_000);
+    device.converge();
+    device.scan();
+    on_both_sides(device)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The user removes a file here, and another device puts an equal one of its own at the
+/// name before this device hears of it. Nobody removed that one, so it comes down.
+/// Nothing goes to the cloud for it, so no device can send it back and forth, and the
+/// next removal takes it. When this device had heard of it, the first removal does.
+#[test]
+fn a_removal_takes_an_equal_file_of_another_device_once_this_one_knows_it() {
+    let others = ["in/sub/b.txt", "in/x.txt"];
+    for known in [false, true] {
+        let (mut device, first) = synced_device();
+        let uploads = device.cloud.book().uploads;
+        if !known {
+            takes_it_away(&device);
+        }
+        device.cloud.remove(FILE);
+        std::fs::write(device.cloud.root.join(FILE), "the one").expect("an equal file");
+        // With the hash of the content, as Google Drive gives it.
+        device.cloud.announce_file_with(FILE, Some("op-other"));
+        let second = device.cloud.book().ids.get(FILE).cloned();
+        assert_ne!(second, Some(first), "{known}");
+        if known {
+            device.converge();
+        } else {
+            let names = names_at_rest(&mut device);
+            assert_eq!(names, [FILE, others[0], others[1]], "it comes down");
+            assert_eq!(device.cloud.book().delete_requests, 0);
+        }
+        let row = device.runtime().state_db().sync_index(&device.local(FILE));
+        let row = row.expect("read").expect("a row");
+        assert_eq!(row.remote_id, second, "{known}");
+        takes_it_away(&device);
+        assert_eq!(names_at_rest(&mut device), others, "{known}");
+        let book = device.cloud.book();
+        assert_eq!((book.uploads, book.deletes), (uploads, 1), "{known}");
+    }
+}
+
+/// The user removes a file, and at that moment another device gives it another name. It
+/// comes down there with its object, while the removal of the old name still waits. Then
+/// a third device puts an equal file at the old name. The removal has nothing to take.
+#[test]
+fn a_removal_that_waits_at_a_name_that_the_object_left_takes_no_file_there() {
+    const MOVED: &str = "in/moved.txt";
+    let (mut device, id) = synced_device();
+    device.cloud.book().stat_fails_at = Some(FILE.to_string());
+    takes_it_away(&device);
+    device.tick(250);
+    device.cloud.rename(FILE, MOVED);
+    let row_of = |device: &Device, name: &str| {
+        let row = device.runtime().state_db().sync_index(&device.local(name));
+        row.expect("read")
+    };
+    let mut came = false;
+    for _ in 0..400 {
+        device.tick(1_000);
+        came = row_of(&device, MOVED).is_some_and(|row| row.remote_id.as_ref() == Some(&id));
+        if came {
+            break;
+        }
+    }
+    let waits = (device.runtime().state_db()).deletion_is_queued(&device.local(FILE));
+    let waits = waits.expect("read");
+    std::fs::write(device.cloud.root.join(FILE), "the one").expect("an equal file");
+    device.cloud.announce_file_with(FILE, Some("op-other"));
+    device.cloud.book().stat_fails_at = None;
+    let names = names_at_rest(&mut device);
+    assert!(came && waits, "came {came}, waits {waits}");
+    assert_eq!(names, ["in/moved.txt", FILE, "in/sub/b.txt", "in/x.txt"]);
+}
+
+/// The feed names an object that this device sent: a new file, and an edit. The daemon
+/// started again since, so only the row knows it. The row has the id of its object, so
+/// nothing is planned, and the cloud gets no request for the file.
+#[test]
+fn the_word_of_the_feed_about_an_own_upload_plans_nothing() {
+    const NEW: &str = "in/own.txt";
+    let (mut device, _) = synced_device();
+    std::fs::write(device.local(NEW), "a new file").expect("the user writes");
+    std::fs::write(device.local(FILE), "an edit").expect("the user saves");
+    device.converge();
+    for name in [NEW, FILE] {
+        let row = device.runtime().state_db().sync_index(&device.local(name));
+        let row = row.expect("read").expect("a row");
+        let its_object = device.cloud.book().ids.get(name).cloned();
+        assert_eq!(row.remote_id, its_object, "{name}");
+    }
+    device.stop();
+    device.start();
+    device.converge();
+    for name in [NEW, FILE] {
+        let looks = |device: &Device| device.cloud.book().stats.get(name).copied();
+        let before = looks(&device);
+        device
+            .cloud
+            .announce_file_with(name, Some("op-of-the-upload"));
+        device.converge();
+        assert!(!device.runtime().remote_poller.more_changes_expected());
+        assert_eq!(looks(&device), before, "{name}");
+    }
+}
+
+/// This device sends an edit, and right after it another device puts an equal file in its
+/// place. The feed names the bytes of our own write and another object. The row takes
+/// the id of that one, so a removal here takes it.
+#[test]
+fn an_equal_object_right_after_an_own_write_is_no_echo_of_it() {
+    let (mut device, first) = synced_device();
+    let uploads = device.cloud.book().uploads;
+    std::fs::write(device.local(FILE), "an edit").expect("the user saves");
+    for _ in 0..200 {
+        device.tick(250);
+        if device.cloud.book().uploads > uploads {
+            break;
+        }
+    }
+    device.tick(250);
+    device.cloud.remove_with_no_feed_entry(FILE);
+    std::fs::write(device.cloud.root.join(FILE), "an edit").expect("an equal file");
+    device.cloud.announce_file_with(FILE, Some("op-other"));
+    let second = device.cloud.book().ids.get(FILE).cloned();
+    assert!(second.is_some() && second != Some(first));
+    for _ in 0..40 {
+        device.tick(250);
+    }
+    let row = device.runtime().state_db().sync_index(&device.local(FILE));
+    assert_eq!(row.expect("read").expect("a row").remote_id, second);
+}

@@ -1161,7 +1161,11 @@ impl RemotePoller {
                                 || state_db
                                     .queued_kinds_at(&local_target)?
                                     .contains(&PendingIntentKind::ApplyRemoteDelete);
+                            // And an echo names the object of the row. Another one with
+                            // the same bytes is no write of this device.
+                            let another = names_another_object(state_db, &local_target, change)?;
                             if !left_since
+                                && !another
                                 && (remote_echoes.matches_write_checked(
                                     change.path.as_str(),
                                     change.op_id.as_deref(),
@@ -2141,6 +2145,18 @@ pub(crate) fn first_respelled_folder(path: &Path) -> Option<PathBuf> {
     let folder = folder_of_other_spelling(here)?;
     let name = here.strip_prefix(&folder).ok()?.iter().next()?;
     Some(folder.join(name))
+}
+
+/// Whether `change` names another object than the row of the file. It is no echo of our
+/// own write then, also with the same bytes. A download that fetches nothing gives the
+/// row the id of that object.
+fn names_another_object(
+    state_db: &DurableStateDb,
+    local_target: &Path,
+    change: &vapor_providers::RemoteChange,
+) -> Result<bool, StateDbError> {
+    let known = (state_db.sync_index(local_target)?).and_then(|row| row.remote_id);
+    Ok((known.as_ref().zip(change.id.as_ref())).is_some_and(|(known, id)| known != id))
 }
 
 /// Durable second-line echo correlator that outlives the live-cache TTL.
