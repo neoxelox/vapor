@@ -544,6 +544,23 @@ Vapor's trash off, such a file is gone at once.
       spelling is not sent again. From reading the code, in the third
       review of the pull request about names that swap and swap back,
       2026-12-25.
+- [ ] P-254 (fault) Ask for the folder after a file came back out of the
+      trash of Google Drive (`put_back_under_a_free_name` in
+      `core/providers/src/gdrive/deletions.rs`). The user removes a file,
+      and in that second another device saves it. Vapor sees that the
+      removal took a newer text, and takes the file back out of the
+      trash. It asks for the folder before that request, and not after
+      it. When the other device replaces the folder in between, or the
+      request has no answer and lands late, the file comes out of the
+      trash into a folder that is in it. The next look finds that nobody
+      put the file itself into the trash, and ends. The save is in the
+      trash of Google Drive then, and no log line names it. A move has
+      the right end for this (`core/providers/src/gdrive/moves.rs`): it
+      asks for the folder after the answer, and it stays on a record
+      until its outcome is known. Seen in 1 of 3,000 random runs, after a
+      sleep of 30 hours, and the cause is from reading the code. Done
+      when a test forces the order, with an answer and with none, and the
+      save is on both sides. 2026-12-25.
 
 ### A file or a folder comes back, stays, or gets a second copy
 

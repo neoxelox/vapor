@@ -331,6 +331,16 @@ impl SelfWriteCache {
         self.forget(key, SelfWriteKind::Delete);
     }
 
+    /// The daemon put a file or a folder at `path`, so each folder above it is there too.
+    /// A deletion that the daemon made at one of these names is over. The watcher can tell
+    /// of the new folder and of its removal by the user in one report, and nobody sees the
+    /// folder in between.
+    pub fn note_put(&mut self, path: &Path) {
+        for place in path.ancestors() {
+            self.forget_delete(&place.to_string_lossy());
+        }
+    }
+
     /// The caller saw that nothing is at `path` any more, so nothing is under it
     /// either. What comes there later is no write and no rename of the daemon,
     /// also when it looks the same: a file that the user puts back from the trash
@@ -370,6 +380,7 @@ impl SelfWriteCache {
     /// to `to` on this device.
     pub fn record_rename(&mut self, from: &Path, to: &Path, now: SystemTime) {
         self.recorded_count += 1;
+        self.note_put(to);
         if self.renames.len() >= OWN_RENAMES_MAX {
             self.renames.pop_front();
         }
