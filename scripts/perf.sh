@@ -178,9 +178,11 @@ found_runs = re.findall(r"^(RED|KNOWN) (\S+)\n(.*?)^END \2$", log, re.M | re.S)
 red = {words: trace for head, words, trace in found_runs if head == "RED"}
 known = {words: trace for head, words, trace in found_runs if head == "KNOWN"}
 lines = ["## " + (ran[-1] if ran else "The search did not end"), ""]
+lines += [*re.findall(r"^\d+ runs moved a folder .*", log, re.M), ""]
+lines += [*re.findall(r"^\d+ of \d+ programs save a file .*", log, re.M), ""]
 if red or known:
     lines += ["| The words of the run | Runs | What is wrong |", "|---|---|---|"]
-# One row for each program and each kind of fault. The order of the requests is the
+# One row for each program, each kind of fault, and each text. The order of the requests is the
 # second word, and it is no part of the program.
 rows = {}
 for words, trace in [*red.items(), *known.items()]:
@@ -192,11 +194,11 @@ for words, trace in [*red.items(), *known.items()]:
     wrong = [
         line.strip()
         for line in trace.split("\n")
-        if re.match(r"  (LOST|TRASHED|SWAPPED|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
+        if re.match(r"  (BACKUP|LOST|TRASHED|SWAPPED|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
     ]
     parts = words.split(":")
     for line in dict.fromkeys(wrong):
-        kind = (*parts[:1], *parts[2:], re.match(r"[A-Z ]+", line)[0])
+        kind = (*parts[:1], *parts[2:], re.match(r'[A-Z ]+(?:"[^"]*")?', line)[0])
         row = rows.setdefault(kind, [words, set(), line[:200]])
         row[1].add(words)
 lines += [f"| `{words}` | {len(of_it)} | {line} |" for words, of_it, line in rows.values()]
