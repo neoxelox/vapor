@@ -352,6 +352,9 @@ part. A run of `search.yml` gives each red one as a file of its own.
    - `DIFFERENT`: the two sides do not hold the same after a whole scan, and
      Vapor asks nothing about it.
    - `RESTLESS`: the work does not end.
+   - `NO END`: the run itself did not come to an end in two minutes. The lines below
+     say for each thread of the process whether it runs (`R`) or waits (`S`), and where
+     in the system. A thread that runs and runs turns in a loop, of Vapor or of the test.
    - `FAILED`: Vapor gave a piece of work up, before the last scan or after it.
    - `PANIC`: the test or a thread of the daemon panicked. The daemon catches a
      panic in one of its threads and goes on.
@@ -366,7 +369,9 @@ part. A run of `search.yml` gives each red one as a file of its own.
    of its own in `core/daemon/src/runtime_drive_model_tests.rs`. The tests there
    show how: a request is held at the gate while the other steps happen.
    `./scripts/perf.sh --replay "<words>"` runs the same steps 100 times in other
-   orders, prints the trace of each red one, and says how many were red.
+   orders, prints the trace of each red one, and says how many were red. Give it the
+   `VAPOR_DRIVE_MODEL_FAULTS` and `VAPOR_DRIVE_MODEL_STRICT` of the search, or other
+   requests fail.
 
 A green run says that no content was lost and that both sides hold the same. It
 does not say that each file is at the right place. When a trace shows a `PATCH`
