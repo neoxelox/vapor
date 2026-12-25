@@ -43,6 +43,10 @@ if [[ "$MODE" == "build" ]]; then
   exit 0
 fi
 
+# Thousands of tests share one log file. Each line costs a write and a turn at
+# the file, and nobody reads them: a red test prints what it knows.
+export VAPOR_LOG_LEVEL="${VAPOR_LOG_LEVEL:-warning}"
+
 echo "[rust-test] cargo test for ${*:2}${2:+ in }${MANIFEST}"
 # --no-fail-fast: keep running the remaining crates after one fails, so a
 # single red crate cannot hide failures in the crates tested after it.

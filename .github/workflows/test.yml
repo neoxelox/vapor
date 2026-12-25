@@ -158,8 +158,9 @@ jobs:
 
       # The compile has a step of its own, so the limit of "Run tests"
       # counts the tests alone: a cold cache compiles for longer than
-      # the tests run. The step has the environment of "Run tests", so
-      # that step finds nothing to compile.
+      # the tests run. The step has the environment of "Run tests", but
+      # for the temporary folder on macOS, which no build reads. So that
+      # step finds nothing to compile.
       - name: Compile the tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
@@ -170,6 +171,26 @@ jobs:
           ./scripts/rust/test.sh build
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             ./scripts/swift/test.sh build
+          fi
+
+      # The tests make and remove thousands of small files, and most of
+      # their time was the disk of the runner (docs/ci/overview.md). With
+      # no volume in memory they use that disk.
+      - name: Make a volume in memory for the tests (macOS)
+        id: memory
+        if: steps.scope.outputs.mode == 'full' && matrix.os == 'macos-latest'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          sectors=4194304 # 2 GiB
+          name=vapor-tests
+          if device="$(hdiutil attach -nomount "ram://$sectors")" \
+            && diskutil erasevolume APFS "$name" "${device%%[[:space:]]*}" \
+            && touch "/Volumes/$name/.metadata_never_index"; then
+            echo "folder=/Volumes/$name" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No volume in memory. The tests use the disk of the runner."
           fi
 
       # On Windows the temporary folders of the tests move from the
@@ -183,9 +204,12 @@ jobs:
         timeout-minutes: 10
         env:
           VAPOR_TEST_MAX_SECONDS: "300"
+          IN_MEMORY: ${{ steps.memory.outputs.folder }}
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          elif [[ -n "$IN_MEMORY" ]]; then
+            export TMPDIR="$IN_MEMORY"
           fi
           ./scripts/test.sh --suites
 

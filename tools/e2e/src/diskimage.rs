@@ -543,7 +543,11 @@ image-alias     : /sandbox/S96/disk.dmg
         if DiskImage::blocker().is_some() {
             return;
         }
-        let directory = tempfile::tempdir().expect("a temporary directory");
+        // Next to this program: macOS attaches no image that lies on a volume in memory,
+        // and the temporary folder can be on one.
+        let program = std::env::current_exe().expect("this program");
+        let on_a_disk = program.parent().expect("its folder");
+        let directory = tempfile::tempdir_in(on_a_disk).expect("a temporary directory");
         let disk = |name: &str| {
             DiskImage::create(directory.path(), name, 16, ImageFs::ExFat).expect("a disk image")
         };
