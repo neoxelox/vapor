@@ -2826,15 +2826,14 @@ impl GoogleDriveProvider {
                     .zip(drive_ahead_ms)
                     .map(|(at, ahead)| at.saturating_add_signed(ahead));
                 let left_after = check.looked_at_ms.or(sent_after_on_drive);
-                let own_writes: Vec<OwnWrite> = self
+                let (found_before, own_writes): (Vec<OwnWrite>, Vec<OwnWrite>) = self
                     .own_writes
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .iter()
                     .filter(|write| write.file_id == *file_id)
-                    .filter(|write| write.found_for.as_ref() != Some(op_id))
                     .cloned()
-                    .collect();
+                    .partition(|write| write.found_for.as_ref() == Some(op_id));
                 let late = check.late.iter();
                 let own_versions =
                     late.flat_map(|late| late.own_since.iter().chain(&late.same_text));
@@ -2852,11 +2851,12 @@ impl GoogleDriveProvider {
                     (own_writes.iter().map(OwnWrite::version))
                         .chain(saves.iter().copied())
                         .collect();
+                let is_after_it_left = |revision: &GdRevision| {
+                    left_after
+                        .is_none_or(|after| version_time_ms(revision).is_none_or(|at| at >= after))
+                };
                 let own_is_listed = revisions.iter().any(|revision| {
-                    is_the_write_of(own, revision, &own_writes)
-                        && left_after.is_none_or(|after| {
-                            version_time_ms(revision).is_none_or(|at| at >= after)
-                        })
+                    is_the_write_of(own, revision, &own_writes) && is_after_it_left(revision)
                 });
                 let waits = || {
                     Advance::Waits(Box::new(check.waits_after(
@@ -2957,6 +2957,20 @@ impl GoogleDriveProvider {
                 let no_answer = (revisions.iter())
                     .rfind(|revision| is_the_write_of(own, revision, &own_writes))
                     .filter(|_| own.id.is_none());
+                // An earlier check of this upload ended with a version that it noted. The
+                // engine can name the upload again after that. The noted version can be
+                // one of another device with the same text, and the upload can still
+                // land. So this check ends only when no other version can be the upload.
+                let is_noted = |revision: &GdRevision| {
+                    let mut noted = found_before.iter();
+                    noted.any(|write| write.revision_id.as_ref() == Some(&revision.id))
+                };
+                let mut can_be_it = revisions.iter().filter(|revision| {
+                    is_the_write_of(own, revision, &own_writes) && is_after_it_left(revision)
+                });
+                if no_answer.is_some() && can_be_it.all(is_noted) {
+                    return Ok(Advance::done());
+                }
                 let mut may_be_on_top_of = None;
                 if let Some(own) = no_answer {
                     let under = versions_under_a_late_write(

@@ -10096,29 +10096,20 @@ fn a_second_call_for_one_write_makes_no_second_check_and_no_second_copy() {
         vec![FollowUpChange::Finished(records[0].clone())]
     );
 
-    // The call comes once more after the check has ended. The check
-    // is made again, finds the copy under its name, and makes no
-    // second one.
+    // The call comes once more after the check has ended. The new
+    // check finds the version that the first one found, and ends.
     provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
     let again = started_records(&provider);
     assert_eq!(again.len(), 1);
-    let theirs = md5_hex_of_bytes(b"their edit");
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, 10));
-    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
     transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
-    transport.push_response(
-        200,
-        format!(
-            r#"{{"files":[{{"id":"copy-id","name":"doc~conflict-replaced-1795428005100.txt","mimeType":"text/plain","md5Checksum":"{theirs}"}}]}}"#
-        ),
-    );
     provider.poll_changes(Some("t2"), 100).expect("poll");
     run_owed_copies(&provider);
     assert_eq!(
         transport.recorded_requests().len() - before,
-        4,
-        "the versions, the head, the feed, the name"
+        2,
+        "the versions and the feed"
     );
     assert_eq!(
         provider.take_follow_up_changes(),

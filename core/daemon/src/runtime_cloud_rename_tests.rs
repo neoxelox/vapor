@@ -5136,6 +5136,20 @@ fn tick_with_workers_until(
     panic!("the device did not get there");
 }
 
+/// The user gives a folder another name while the daemon works. Windows refuses that as
+/// long as a worker has something in the folder open, and a person tries again.
+fn the_user_renames(from: &Path, to: &Path) {
+    for _ in 0..200 {
+        match std::fs::rename(from, to) {
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            renamed => return renamed.expect("another name"),
+        }
+    }
+    panic!("something in {} stays open", from.display());
+}
+
 /// Queues a scan of everything, for a test that does the ticks itself.
 fn ask_for_a_scan(device: &mut Device) {
     let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
@@ -6563,7 +6577,7 @@ fn a_folder_renamed_while_a_file_in_it_downloads_moves_as_one_and_the_file_lands
     device.cloud.create("docs/big.bin", &payload);
     tick_with_workers_until(&mut device, &waker, |_| downloaded.passes() > 0);
     tick_until_only_these_have_work(&mut device, &waker, &["docs/big.bin"]);
-    std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
+    the_user_renames(&device.local("docs"), &device.local("papers"));
     for _ in 0..5 {
         device.tick(1_000);
     }
@@ -6662,7 +6676,7 @@ fn a_staged_file_that_left_with_its_folder(restarted: bool) {
     }
     tick_until_only_these_have_work(&mut device, &waker, &["docs/big.bin"]);
     let seen = device.running().watched.clone();
-    std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
+    the_user_renames(&device.local("docs"), &device.local("papers"));
     let staged = staged_files_in(&device.local("papers"));
     assert_eq!(staged.len(), 1, "{staged:?}");
     let mine = format!("{}-mine", staged[0]);
@@ -6770,7 +6784,7 @@ fn downloads_that_wait_for_a_place_when_their_folder_is_renamed_do_not_make_it_a
     });
     let all = ["docs/large-1.bin", "docs/large-2.bin", "docs/large-3.bin"];
     tick_until_only_these_have_work(&mut device, &waker, &all);
-    std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
+    the_user_renames(&device.local("docs"), &device.local("papers"));
     downloaded.release();
 
     let mut quiet_ticks = 0;

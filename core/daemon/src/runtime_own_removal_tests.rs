@@ -317,7 +317,7 @@ fn a_file_with_another_path_at_the_answer_of_its_removal_stays() {
         if by_another_device {
             device.cloud.rename(from, to);
         } else {
-            std::fs::rename(device.local(from), device.local(to)).expect("another name");
+            the_user_renames(&device.local(from), &device.local(to));
         }
         for _ in 0..ticks_before_the_answer {
             device.tick(1_000);
