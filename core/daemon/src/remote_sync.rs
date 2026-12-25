@@ -1856,10 +1856,12 @@ fn finish_move(
                     // The move can be of another object than the one of the row, with a
                     // name in between that this device never had. A scan asks the same
                     // before it gives a row another id.
-                    let there = Some(id.as_str());
                     if env.sync_mode != SyncMode::TwoWay
-                        || !crate::executor::send_again_what_a_removal_took(
-                            state_db, to_local, there, now,
+                        || !crate::executor::send_again_what_loses_its_object(
+                            state_db,
+                            to_local,
+                            Some(id),
+                            now,
                         )?
                     {
                         state_db.compare_another_cloud_object(to_local, id)?;

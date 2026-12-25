@@ -2668,6 +2668,18 @@ impl DurableStateDb {
             .find(|asked| asked.content_hash == content_hash))
     }
 
+    /// Whether an upload of another text than the one of `row` asked to write into its
+    /// object, and nobody knows the outcome.
+    pub(crate) fn another_text_is_asked(&self, row: &SyncIndexEntry) -> Result<bool, StateDbError> {
+        let Some(id) = row.remote_id.as_deref() else {
+            return Ok(false);
+        };
+        let asked = self.on_record::<AskedUpload>(id)?;
+        Ok(asked.is_some_and(|asked| {
+            (asked.requests.iter()).any(|sent| sent.request.content_hash != row.content_hash)
+        }))
+    }
+
     /// Whether any upload has a record ([`Self::upload_asked`]).
     pub fn any_upload_asked(&self) -> Result<bool, StateDbError> {
         self.any_on_record::<AskedUpload>()
