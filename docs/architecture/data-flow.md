@@ -2093,14 +2093,24 @@ another one at the same path: its number on the volume
 cloud gives no ids. An upload into the cloud folder writes it again, for the
 folder that this device had before the file was read: some programs save a
 folder as a whole, as a new one that takes the name, and the user can also put
-another folder there while the upload runs. It counts on a file system of this device: APFS and
-HFS+ on a Mac, and the native ones on Linux. A Mac gives no number a second
-time (HFS+ can, after four billion), so the number alone counts there: a tool
-that gives a folder an older time (`touch -t`, `rsync -a`) also changes the
-time when it was made. Linux can give a number again at once, so the time
-when the folder was made counts too. FAT32 and exFAT make such a number up at
-each mount, and on a share it belongs to the server, so the row holds
-nothing there.
+another folder there while the upload runs. A move of a file in the cloud writes
+it too, when it ends: two folders of the user can change names, and then their
+files go as moves. A move names no folder of the cloud, so the id stays, and a
+folder with no row gets it from the next scan. When the number is not the one
+on record, the folder is compared one time. A move writes nothing for a folder
+that is no longer at the path when it ends. One order is left: the user gives
+the folder another name while the last move into it runs, and takes the name
+back. Until the next scan, a file that another device deletes in it comes back
+one time. The number counts on a file system of this device: APFS and HFS+ on a
+Mac, and the native ones on Linux. A Mac gives no number a second time (HFS+
+can, after four billion), so the number alone counts there: a tool that gives a
+folder an older time (`touch -t`, `rsync -a`) also changes the time when it was
+made. Linux can give a number again at once, so the time when the folder was
+made counts too. FAT32 and exFAT make such a number up at each mount, and on a
+share it belongs to the server, so the row holds nothing there. When two
+folders change names on such a volume and the user deletes or saves a file in
+one of them at that moment, the version of before stays in the cloud until the
+next scan. The same is true on Windows.
 
 Before the first poll
 of a profile the runtime hands every stored id back to the provider
@@ -2898,14 +2908,15 @@ the same sizes next to the old one. So two more things count:
   that was found by its size and its time is compared in the same way.
 
 When another folder took a path, the older rows under it describe the files of the
-folder before (`sync_folders.another_since_ms`). They are no evidence for a removal
-in the cloud: a copy from a backup can have the same files, and the user put them
-there. The first upload from the new folder asks for a scan of it. The scan renews
-the row of each file that both sides have, and a file that only this device has goes
-up. When the folder gets another path first, its older rows go, and the files are
-compared as ones that never synced. When the cloud folder left the path and this
-device has another folder there, the old rows go too. A disk that covers the path is
-no other folder: the rows of the files under it stay.
+folder before (`sync_folders.another_since_ms`). They are no evidence for a
+removal in the cloud: a copy from a backup can have the same files, and the user
+put them there. The first upload or move from the new folder asks for a scan of
+it. The scan renews the row of each file that both sides have, and a file that
+only this device has goes up. When the folder gets another path first, its older
+rows go, and the files are compared as ones that never synced. When the cloud
+folder left the path and this device has another folder there, the old rows go
+too. A disk that covers the path is no other folder: the rows of the files under
+it stay.
 
 When both sides gave an entry the same new name and no number proves it, the two
 are compared as a pair that never synced, which keeps both versions where they

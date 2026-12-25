@@ -45,6 +45,8 @@ mod move_sources;
 mod own_removals;
 #[path = "runtime_put_back_tests.rs"]
 mod put_back;
+#[path = "runtime_removed_in_a_moved_folder_tests.rs"]
+mod removed_in_a_moved_folder;
 #[path = "runtime_same_folder_tests.rs"]
 mod same_folder;
 #[path = "runtime_same_shape_tests.rs"]

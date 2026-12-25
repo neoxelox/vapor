@@ -4551,7 +4551,7 @@ impl DurableStateDb {
     }
 
     /// What the index holds to tell the folder at `path` from another one.
-    fn folder_mark(&self, path: &Path) -> Result<Option<String>, StateDbError> {
+    pub(crate) fn folder_mark(&self, path: &Path) -> Result<Option<String>, StateDbError> {
         let known: Option<Option<String>> = self
             .connection
             .prepare_cached("SELECT folder_here FROM sync_folders WHERE path_text = ?")?

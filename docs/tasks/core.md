@@ -563,6 +563,25 @@ Vapor's trash off, such a file is gone at once.
       each object an id, so it should not have this; not checked yet. Done
       when a swap of two folders with files, and one of a folder with an
       empty one, end right with no scan. 2026-12-25.
+- [ ] P-252 (fault) Bring the files of a folder to its new place when
+      another device moves the folder in the same second as Vapor. The user
+      gives a folder another name or place, and Vapor makes the same move in
+      a cloud folder on a disk. In that second another device moves the
+      folder on. The feed of the provider reports the two moves as one, from
+      the first name to the last one. Vapor compares only the first name
+      with its own move. So it takes the report for its own move and drops
+      it, with no line in the log (`settle_move` in
+      `core/daemon/src/remote_sync.rs`). The removal at the name between
+      still arrives. The files of the folder then go to the trash here, and
+      they do not come to the new place until the next whole scan, which can
+      be a day away. They are in the cloud, so nothing is lost. Until then a
+      person can ask for a scan: `vapor reconcile`, or Sync Now in the app.
+      Seen two times in 365 logs of stories of a person with two devices.
+      One of the two ended right, because a later change in that folder made
+      Vapor look again. The cause is from reading the code and both logs,
+      and no test forces it yet. Done when such a move ends at the last
+      place with no scan, and a move of Vapor alone still asks for no work.
+      2026-12-25.
 - [ ] P-113 (fault) Take `Photos` out of the cloud in `push-only` when
       this device has only `photos`, and the cloud holds both. A Mac finds
       `photos` at the name `Photos`, so the walk calls the cloud folder a
@@ -940,10 +959,15 @@ Vapor's trash off, such a file is gone at once.
       Until then a person can ask for a scan: `vapor reconcile`, or Sync Now
       in the app. A test that holds the upload while the feed tells of one
       move of the folder is red each time. The same end was seen one time on
-      Windows with a feed that tells of each file. That order is read and
-      not forced: 12 tries were right. Done when the row of a file does not
-      follow a folder that its cloud object is not in, or when the upload
-      waits for news of the folder. 2026-12-25.
+      Windows with a feed that tells of each file. That order is read and not
+      forced: 12 tries were right. A move has the same gap, from reading the
+      code: two folders change names here, and in the same seconds another
+      device gives one of the cloud folders another name and makes a new one
+      with the old name. The move goes into the new one, and the folder here
+      follows the other one. The files are then in two folders, and a file
+      can go to the trash here while it is in the cloud. Done when the row of
+      a file does not follow a folder that its cloud object is not in, or
+      when the upload waits for news of the folder. 2026-12-25.
 - [ ] P-249 (fault) Keep a new file in a folder that its cloud folder left file
       by file. Another device moves a folder in a cloud folder on a disk, and
       saves a file in it at the same moment. The feed then names the files and
@@ -977,7 +1001,8 @@ Vapor's trash off, such a file is gone at once.
          download does, so the old folder loses it with the first file. This
          is the cause, and the first one to try again after the repair of
          P-243: a file that waits for its download is forgotten when its folder
-         gets another name. Before that repair, the new folder follows a next
+         gets another name. That repair must not take the new file of P-246 off
+         this device. Before that repair, the new folder follows a next
          name as one, and the files that did not follow yet leave this device
          until the next scan. The form also gave up the id when the cloud has
          no folder there and a hidden file keeps the one here. Then such a
@@ -990,11 +1015,15 @@ Vapor's trash off, such a file is gone at once.
       gave its folder another name or place a moment before or after. With a
       cloud folder on a disk, such a move can arrive file by file. The
       removal waits under the old path, the file comes down at the new path,
-      and it is back on both sides. The same happens the other way around:
+      and it is back on both sides. It is also back when the other device
+      changes only the capitals of the folder while the removal is on its way
+      to the cloud, also where each cloud object has an id. The same happens
+      the other way around:
       another device removes a file or gives it another name, and this
       device gave the folder another name in that moment. The cloud folder
       then holds one file less than the index, so Vapor does not move it as
-      one, and sends its files one by one, the deleted one too. Here Vapor
+      one, and sends its files one by one, the deleted one too. Two folders
+      that change names here at that moment end the same way. Here Vapor
       can see that nobody changed the file. The user deletes it again:
       nothing is lost. It is the most frequent fault in the rounds of a
       person, about one in 20 with two devices. Rounds of that day that show

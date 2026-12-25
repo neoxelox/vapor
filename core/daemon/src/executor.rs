@@ -3185,6 +3185,12 @@ impl StagedExecutor {
                     )?;
                     // The object is the same one, so its id is too.
                     record_remote_id(state_db, &plan.local_path, source.remote_id.as_deref());
+                    record_the_folders_of_a_move(
+                        state_db,
+                        &plan.local_path,
+                        &plan.folders_here,
+                        now,
+                    )?;
                     crate::logging::info(
                         "Moved the cloud object instead of re-uploading a renamed file",
                         &[
@@ -3987,6 +3993,7 @@ impl StagedExecutor {
                             compare_a_folder_that_took_a_place(state_db, folder, now)?;
                         }
                     }
+                    count_the_row_of_a_transfer(state_db, &plan.local_path, now)?;
                     if plan.reverts_the_cloud {
                         report.mirror_reverts += 1;
                     }
@@ -13659,6 +13666,52 @@ fn record_folders_with_no_id(
         }
     }
     Ok(())
+}
+
+/// The end of a move in the cloud says, as the end of an upload does, which
+/// folder of this device the cloud folder holds the files of. A move names no
+/// id of a folder, so the one that the index has stays.
+pub(crate) fn record_the_folders_of_a_move(
+    state_db: &mut DurableStateDb,
+    moved: &Path,
+    folders_here: &[(PathBuf, String)],
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    for (folder, told) in folders_here {
+        // The user can have changed the folders again while the move ran.
+        if crate::root_identity::what_tells_a_folder_inside(folder).as_ref() != Some(told) {
+            continue;
+        }
+        let is_another = match state_db.synced_folder_id(folder)? {
+            Some(id) => state_db.record_synced_folder_as(folder, &id, Some(told.clone()), now)?,
+            None if state_db.folder_mark(folder)?.is_some() => {
+                state_db.record_synced_folder_with_no_id(folder, told, now)?
+            }
+            // The next scan that sees a new folder on both sides records it.
+            None => false,
+        };
+        if is_another {
+            compare_a_folder_that_took_a_place(state_db, folder, now)?;
+        }
+    }
+    count_the_row_of_a_transfer(state_db, moved, now)
+}
+
+/// The transfer of `path` from this device ended, and the folders above it are on
+/// record as they are now. Its row is one of the file in these folders. It can
+/// have the very time of that record, and would count as an older one.
+fn count_the_row_of_a_transfer(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let Some(folder) = path.parent() else {
+        return Ok(());
+    };
+    match state_db.another_folder_at_or_above_since(folder)? {
+        Some(since) => state_db.renew_a_row_from_before(path, since, now),
+        None => Ok(()),
+    }
 }
 
 /// Records the id of each folder that the transfer of `transferred`
