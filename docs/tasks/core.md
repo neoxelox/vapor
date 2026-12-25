@@ -2475,6 +2475,18 @@ Vapor's trash off, such a file is gone at once.
       says that the end of the session does not close a guest. Done when a
       guest that an agent started lives through the end of its session, or
       when the document says how to start one that does. 2026-12-25.
+- [ ] P-278 (fault) Leave no login item behind when the user removes Vapor
+      and restarts the Mac within seconds. macOS says at once that the login
+      item of the app is off, and writes that to its disk some seconds later
+      (2.8 s in one guest). A restart before that reads the old record, and the
+      item is on again with no app behind it. Nothing starts: in a guest no
+      process of Vapor ran in the 20 s after such a restart. What System
+      Settings shows then is not known. A restart directly after
+      `vapor uninstall` forces it. The command could wait until the database
+      of macOS on the disk has the item as off, as V90 and V110 of Tier VM do
+      (`login_item_saved_as_off` in `tools/vm/src/scenario.rs`). Done when a
+      removal with a restart at once leaves no login item that is on, or when
+      `docs/product/install.md` names the limit. 2026-12-25.
 
 ## Backlog
 
