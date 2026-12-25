@@ -802,7 +802,8 @@ Vapor's trash off, such a file is gone at once.
       that order makes no copy and undoes no save. 2026-12-24.
 - [ ] P-202 (fault) Keep a removal by the user when a folder goes back out
       of the trash of Google Drive (`take_back_out` in
-      `core/providers/src/gdrive/mod.rs`). The user removed a file from
+      `core/providers/src/gdrive/mod.rs`, and `put_where_it_belongs` in
+      `core/providers/src/gdrive/moves.rs`). The user removed a file from
       the folder before. The folder moves into one that leaves, Drive
       marks what it holds, and the move back takes it out of the trash.
       Drive brings the removed file back with it. No content is lost. A

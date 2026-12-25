@@ -2171,6 +2171,12 @@ impl DaemonRuntime {
                 self.sync_scope.local_root.as_deref(),
             )?;
             crate::follow_ups::note_lost_removals(&mut self.state_db, self.app.provider(), now)?;
+            crate::follow_ups::note_lost_moves(
+                &mut self.state_db,
+                self.app.provider(),
+                self.sync_scope.local_root.as_deref(),
+                now,
+            )?;
             self.remote_ids_restored = true;
         }
         let mut report = RuntimeTickReport {
@@ -4008,7 +4014,7 @@ impl DaemonRuntime {
         );
         let now = clock.now_system();
         let recovered_count = state_db.recover_leased(now)?;
-        state_db.requests_came_back_at_a_start(now)?;
+        state_db.uploads_came_back_at_a_start(now)?;
         match state_db.prune_failed_intents(now) {
             Ok(pruned) if pruned > 0 => logging::info(
                 "Pruned terminally-failed intents past the retention window / cap",
@@ -30378,6 +30384,11 @@ mod tests {
             .enqueue_intents_coalesced(&[removal], crate::safeguards::IntentSource::Fresh)
             .expect("the removal waits in the queue");
         before_the_stop(&mut fixture);
+        // The start would give the scan that runs now the time of the machine, which the
+        // clock of this test never reaches.
+        let now = timestamp_ms(fixture.now_ms);
+        let state_db = &mut fixture.runtime.state_db;
+        state_db.recover_leased(now).expect("no work runs");
         fixture.restarted(|provider| Box::new(provider))
     }
 
@@ -30527,9 +30538,19 @@ mod tests {
         assert_eq!(rules_note(&fixture), format!("{moved}{digest}"));
 
         let file = fixture.watch_root.join("cut.mov");
-        fixture.runtime.hidden_in_work.insert(file);
-        fixture.runtime.note_a_moved_folder(now).expect("a note");
-        assert_eq!(rules_note(&fixture), constants::state::RULES_MARKED_OPEN);
+        for its_own_name_is_hidden in [true, false] {
+            let runtime = &mut fixture.runtime;
+            let key = constants::state::RULES_MARKED_KEY;
+            runtime.state_db.set_state(key, &digest, now).expect("note");
+            runtime.hidden_in_work.clear();
+            if its_own_name_is_hidden {
+                runtime.hidden_in_work.insert(file.clone());
+            } else {
+                (runtime.renamed_in_work).insert(file.clone(), Default::default());
+            }
+            runtime.note_a_moved_folder(now).expect("a note");
+            assert_eq!(rules_note(&fixture), constants::state::RULES_MARKED_OPEN);
+        }
     }
 
     /// More rows than one tick looks at. The profile does no other work before

@@ -15,8 +15,9 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, OnTheWay, a_listing_shows,
-    is_the_named_object, is_the_object_seen, oauth, parse_rfc3339_millis, twins, unlisted_object,
+    API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GdFileList, GoogleDriveProvider, OnTheWay,
+    a_listing_shows, is_google_native_non_folder, is_the_named_object, is_the_object_seen,
+    named_children_url, oauth, parse_rfc3339_millis, twins, unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, Look, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath, logging};
@@ -265,7 +266,7 @@ impl GoogleDriveProvider {
 
     /// The id of the folder of `path`, from the ids that the engine gave back at the
     /// start. No request.
-    fn folder_that_the_engine_knows(
+    pub(super) fn folder_that_the_engine_knows(
         &self,
         path: &RemotePath,
     ) -> Result<Option<String>, ProviderError> {
@@ -445,26 +446,82 @@ impl GoogleDriveProvider {
                 (folder.clone(), None)
             }
             was_in => {
-                // The cache can trust a folder on the way to the path
-                // that went to the trash a moment ago.
-                if let Some(top) = folder
-                    .as_str()
-                    .split('/')
-                    .next()
-                    .filter(|top| !top.is_empty())
-                {
-                    self.evict_path(top);
-                }
-                // A file that has the name of a folder on the way would
-                // take the object into a file, which Drive refuses at
-                // each poll until the record ends.
-                let folder = self.ensure_folders(folder, OnTheWay::FoldersOnly, None)?.0;
+                let folder = self.folder_made_again(folder)?;
                 // Taken back out of the trash since the read above.
                 let moved_from = Some(was_in.cloned())
                     .filter(|was_in| was_in.as_deref() != Some(folder.as_str()));
                 (folder, moved_from)
             }
         };
+        let name = self.free_name(&folder, object, &object.name)?;
+        let mut change = serde_json::json!({ "trashed": false });
+        if name != object.name {
+            change["name"] = serde_json::Value::String(name.clone());
+        }
+        let mut url = format!("{API_BASE}/files/{}?fields=id", object.id);
+        // The object and the folder it goes into are not taken out
+        // while the request that moves it runs.
+        let _open = match &moved_from {
+            Some(was_in) => {
+                url.push_str(&format!("&addParents={}", oauth::url_encode(&folder)));
+                if let Some(was_in) = was_in {
+                    url.push_str(&format!("&removeParents={}", oauth::url_encode(was_in)));
+                }
+                Some(twins::OpenUpload::begin(
+                    &self.twins,
+                    Some(&object.id),
+                    Some(&folder),
+                )?)
+            }
+            None => None,
+        };
+        let back: Result<GdFile, ProviderError> = self.api_json("PATCH", url, Some(change));
+        match back {
+            Ok(_) => Ok(PutBack::Back(name)),
+            // A move answers 404 also for a folder that it names.
+            Err(error)
+                if error.kind == vapor_shared::ProviderErrorKind::NotFound
+                    && moved_from.is_some()
+                    && self.object_is_there(&object.id)? =>
+            {
+                Err(ProviderError::permanent(format!(
+                    "the move of {path} out of the trash names a folder that Drive does not find: {}",
+                    error.message
+                )))
+            }
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                Ok(PutBack::GoneForGood)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The id of the folder at `folder`, made again when it is not there.
+    pub(super) fn folder_made_again(&self, folder: &RemotePath) -> Result<String, ProviderError> {
+        // The cache can trust a folder on the way to the path
+        // that went to the trash a moment ago.
+        if let Some(top) = folder
+            .as_str()
+            .split('/')
+            .next()
+            .filter(|top| !top.is_empty())
+        {
+            self.evict_path(top);
+        }
+        // A file that has the name of a folder on the way would
+        // take the object into a file, which Drive refuses at
+        // each poll until the record ends.
+        Ok(self.ensure_folders(folder, OnTheWay::FoldersOnly, None)?.0)
+    }
+
+    /// `wanted` when no other live object in `folder` has that name, and else the name of
+    /// a copy of a replaced version next to it, for `object`.
+    pub(super) fn free_name(
+        &self,
+        folder: &str,
+        object: &GdFile,
+        wanted: &str,
+    ) -> Result<String, ProviderError> {
         let at_ms = object
             .modified_time
             .as_deref()
@@ -475,59 +532,23 @@ impl GoogleDriveProvider {
             .chain((2..=COPY_NAMES).map(Some))
             .map(|sequence| {
                 vapor_shared::conflict::copy_name(
-                    &object.name,
+                    wanted,
                     vapor_shared::constants::conflict::REPLACED_VERSION,
                     at_ms,
                     sequence,
                 )
             });
-        for name in std::iter::once(object.name.clone()).chain(copies) {
-            if self
-                .find_child(&folder, &name)?
-                .is_some_and(|holder| holder.id != object.id)
-            {
-                continue;
-            }
-            let mut change = serde_json::json!({ "trashed": false });
-            if name != object.name {
-                change["name"] = serde_json::Value::String(name.clone());
-            }
-            let mut url = format!("{API_BASE}/files/{}?fields=id", object.id);
-            // The object and the folder it goes into are not taken out
-            // while the request that moves it runs.
-            let _open = match &moved_from {
-                Some(was_in) => {
-                    url.push_str(&format!("&addParents={}", oauth::url_encode(&folder)));
-                    if let Some(was_in) = was_in {
-                        url.push_str(&format!("&removeParents={}", oauth::url_encode(was_in)));
-                    }
-                    Some(twins::OpenUpload::begin(
-                        &self.twins,
-                        Some(&object.id),
-                        Some(&folder),
-                    )?)
-                }
-                None => None,
+        for name in std::iter::once(wanted.to_string()).chain(copies) {
+            let found: GdFileList =
+                self.api_json("GET", named_children_url(folder, &name), None)?;
+            let is_another = |file: &GdFile| {
+                file.id != object.id
+                    && file.name == name
+                    && !is_google_native_non_folder(&file.mime_type)
             };
-            let back: Result<GdFile, ProviderError> = self.api_json("PATCH", url, Some(change));
-            return match back {
-                Ok(_) => Ok(PutBack::Back(name)),
-                // A move answers 404 also for a folder that it names.
-                Err(error)
-                    if error.kind == vapor_shared::ProviderErrorKind::NotFound
-                        && moved_from.is_some()
-                        && self.object_is_there(&object.id)? =>
-                {
-                    Err(ProviderError::permanent(format!(
-                        "the move of {path} out of the trash names a folder that Drive does not find: {}",
-                        error.message
-                    )))
-                }
-                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                    Ok(PutBack::GoneForGood)
-                }
-                Err(error) => Err(error),
-            };
+            if !found.files.iter().any(is_another) {
+                return Ok(name);
+            }
         }
         Err(ProviderError::permanent(
             "every name for an object that comes back out of the trash is taken",
@@ -568,7 +589,10 @@ impl GoogleDriveProvider {
         deletion_checks::look_again_at(&self.deletions, is_named)
     }
 
-    fn end_a_lost_comparison(&self, record: &DriveDeletion) -> Result<Look, ProviderError> {
+    fn end_a_lost_comparison(
+        &self,
+        record: &DriveDeletion,
+    ) -> Result<Look<DriveDeletion>, ProviderError> {
         let trashed = match record {
             DriveDeletion::DeletionCheck(trashed) => trashed,
             DriveDeletion::UnlistedCheck(trashed) => return self.end_a_lost_removal(trashed),
@@ -632,7 +656,10 @@ impl GoogleDriveProvider {
     /// The end of a lost comparison for `trashed`, an object that no
     /// listing shows: it stays in the trash when it is what the
     /// question named, and else comes back out of it.
-    fn end_a_lost_removal(&self, trashed: &TrashedUnlisted) -> Result<Look, ProviderError> {
+    fn end_a_lost_removal(
+        &self,
+        trashed: &TrashedUnlisted,
+    ) -> Result<Look<DriveDeletion>, ProviderError> {
         if trashed.root_id != self.require_root_id()? {
             deletion_checks::log_left_in_the_trash(
                 &trashed.path,
@@ -698,6 +725,6 @@ impl GoogleDriveProvider {
 }
 
 /// The folder of `path`: the cloud root for an entry at the top.
-fn folder_of(path: &RemotePath) -> RemotePath {
+pub(super) fn folder_of(path: &RemotePath) -> RemotePath {
     path.parent().unwrap_or_else(RemotePath::root)
 }

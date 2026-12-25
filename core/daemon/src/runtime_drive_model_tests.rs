@@ -23,6 +23,9 @@ const FOLDER: &str = "application/vnd.google-apps.folder";
 const MY_DRIVE: &str = "my-drive";
 const ROOT: &str = "id-vapor";
 const API: &str = "https://www.googleapis.com/drive/v3/";
+/// How long after a folder what it held in the trash comes out of it. Measured: one to two
+/// seconds.
+const COMES_BACK_AFTER_MS: u64 = 1_500;
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/";
 
 /// How many seeds run when no variable says it, as in Tier 1.
@@ -101,6 +104,9 @@ struct Book {
     gone_at: BTreeMap<String, u64>,
     /// When Vapor put an object into the trash.
     put_away: BTreeMap<String, u64>,
+    /// What went to the trash by a request of its own, and comes out of it because its
+    /// folder did, and when.
+    comes_back: Vec<(u64, String)>,
     /// What the daemon asked for that changed something, for a report.
     writes: Vec<String>,
     unknown: Vec<String>,
@@ -926,6 +932,15 @@ impl Book {
         }
     }
 
+    /// The folder `id` came out of the trash. One to two seconds later, Google Drive takes
+    /// out what went to the trash in it by a request of its own.
+    fn brings_back_what_it_held(&mut self, id: &str) {
+        let at_ms = self.now_ms + COMES_BACK_AFTER_MS;
+        let held = self.tree(id).into_iter().skip(1);
+        let held: Vec<_> = held.filter(|each| self.objects[each].trashed).collect();
+        (self.comes_back).extend(held.into_iter().map(|each| (at_ms, each)));
+    }
+
     fn note_tree(&mut self, id: &str) {
         for each in self.tree(id) {
             self.note(&each);
@@ -1262,7 +1277,18 @@ impl Drive {
 
     /// Does what is due of the requests that had no answer.
     fn do_what_is_late(&self) {
-        let now = self.book().now_ms;
+        let now = {
+            let mut book = self.book();
+            let now = book.now_ms;
+            let (due, rest) = (book.comes_back.drain(..)).partition(|(at, _)| *at <= now);
+            book.comes_back = rest;
+            let due: Vec<(u64, String)> = due;
+            for (_, id) in due {
+                book.objects.get_mut(&id).expect("an object").trashed = false;
+                book.note_tree(&id);
+            }
+            now
+        };
         let mut late = self.late.lock().expect("requests");
         let (due, rest) = late.drain(..).partition(|(at, _)| *at <= now);
         *late = rest;
@@ -1480,6 +1506,7 @@ impl Drive {
                     return json_answer(400, &json!({"error": {"code": 400, "errors": errors}}));
                 }
                 let was_gone = book.objects[&id].trashed;
+                let was_marked = book.reads_as_trashed(&id);
                 let from = book.path_of(&id);
                 let old = book.objects[&id].name.clone();
                 book.vapor_changes(&id, |object| {
@@ -1518,6 +1545,9 @@ impl Drive {
                     Some(body) => book.write(&id, body),
                     None if was_gone != is_gone => book.note_tree(&id),
                     None => book.note(&id),
+                }
+                if was_marked && !book.is_in_the_trash(&id) {
+                    book.brings_back_what_it_held(&id);
                 }
                 match (folder, is_gone) {
                     (false, false) => book.vapor_wrote(&id, before, from),
@@ -7494,6 +7524,641 @@ fn a_late_move_of_a_folder_into_itself_changes_nothing() {
     assert!(writes.iter().any(is_refused), "{writes:#?}");
     let wrong = run.judge();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The user moves a folder, or a file, into another folder. In the moment when the
+/// request goes out, another device replaces that other folder with a new one, and saves
+/// a file that moves. The move lands in the old folder, which is in the trash by then.
+/// Nobody removed the save, so it stays, and the move of the user is made.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn what_moves_into_a_folder_that_leaves_takes_no_save_along() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+        for fault in [Fault::None, Fault::AnswerLost, Fault::Late(6_000)] {
+            for saves_first in [false, true] {
+                let mut run = Run::in_sync();
+                let object = run.drive.book().at(from).expect("the object");
+                run.step(Who::Here, &Step::Rename(path(from), path(to)));
+                let moves = format!("PATCH files/{object} to");
+                run.reaches(&moves, None, 250);
+                let save = write("lib/a/index.js", "own c00001");
+                if saves_first {
+                    run.step(Who::Cloud, &save);
+                }
+                run.step(Who::Cloud, &write("src.new/package.json", "own c00002"));
+                run.step(Who::Cloud, &Step::Rename(path("src"), path("src.old")));
+                run.step(Who::Cloud, &Step::Rename(path("src.new"), path("src")));
+                run.step(Who::Cloud, &Step::Remove(path("src.old")));
+                if !saves_first {
+                    run.step(Who::Cloud, &save);
+                }
+                run.let_go(run.waiting(&moves), fault);
+                let lines = run.judge();
+                let case = format!("{from}, {fault:?}, saves first {saves_first}");
+                for line in lines
+                    .iter()
+                    .filter(|line| line.starts_with("LOST") || line.starts_with("DIFF"))
+                {
+                    wrong += &format!("\n{case}: {}", line.lines().next().unwrap_or_default());
+                }
+                // The file itself has a newer save. Whether it keeps its old name then
+                // depends on what this device hears of first.
+                let is_moved = run.drive.book().at(to) == Some(object);
+                if !is_moved && !from.ends_with(".js") {
+                    wrong += &format!("\n{case}: it is not at {to}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user moves a folder, or a file, into another folder, and the answer of the move
+/// does not come. The user takes it out again to a third place, and removes the other
+/// folder. The first move lands only after that, in the folder that is in the trash.
+/// Nobody removed what moved, so it stays.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_move_into_a_folder_in_the_trash_takes_nothing_along() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to, last) in [
+        ("lib/b", "src/h0", "lib/c"),
+        ("lib/b/index.js", "src/h0.js", "lib/c.js"),
+    ] {
+        for stops in [false, true] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(from).expect("the object");
+            run.step(Who::Here, &Step::Rename(path(from), path(to)));
+            let moves = format!("PATCH files/{object} to");
+            run.reaches(&moves, None, 250);
+            // It lands only when the test says so.
+            run.let_go(run.waiting(&moves), Fault::Late(u64::MAX / 4));
+            if stops {
+                run.restart();
+            }
+            run.step(Who::Here, &Step::Rename(path(to), path(last)));
+            run.run_for(60_000);
+            run.step(Who::Here, &Step::Remove(path("src")));
+            run.run_for(120_000);
+            let case = format!("{from}, stops {stops}");
+            let there = run.drive.book().at(last) == Some(object.clone());
+            let gone = run.drive.book().at("src").is_none();
+            if !there || !gone {
+                wrong += &format!("\n{case}: NOT FORCED, there {there}, gone {gone}");
+                continue;
+            }
+            run.tell("THE FIRST MOVE LANDS".to_string());
+            let late = std::mem::take(&mut *run.drive.late.lock().expect("requests"));
+            assert_eq!(late.len(), 1);
+            late.iter()
+                .for_each(|(_, request)| _ = run.drive.answer(request));
+            let lines = run.judge();
+            for line in lines
+                .iter()
+                .filter(|line| line.starts_with("LOST") || line.starts_with("DIFF"))
+            {
+                wrong += &format!("\n{case}: {}", line.lines().next().unwrap_or_default());
+            }
+            if run.drive.book().at(last) != Some(object) || !run.device.local(last).exists() {
+                wrong += &format!("\n{case}: it is not at {last}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The daemon ends in the moment when the request of a move went out, and Google Drive
+/// makes the move after the next start. By then another device saved something in what
+/// moves, and removed the folder that the move names. The start knows the move, and the
+/// save stays.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_move_takes_no_save_along_when_the_daemon_ends_in_that_moment() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+        for end in ["a crash", "a crash after one tick", "a quit"] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(from).expect("the object");
+            run.step(Who::Here, &Step::Rename(path(from), path(to)));
+            let moves = format!("PATCH files/{object} to");
+            run.reaches(&moves, None, 250);
+            run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+            run.step(Who::Cloud, &Step::Remove(path("src")));
+            run.let_go(run.waiting(&moves), Fault::Late(6_000));
+            match end {
+                "a crash after one tick" => _ = run.tick(20),
+                "a quit" => run.quits(),
+                _ => {}
+            }
+            run.restart();
+            for line in run.judge() {
+                wrong += &format!("\n{from}, {end}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The tick that puts a move on record cannot be saved, as on a full drive. The start
+/// after that knows nothing of the move, so its request did not go out.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_move_leaves_only_when_a_tick_saved_its_record() {
+    let path = |name: &str| name.to_string();
+    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at(from).expect("the object");
+        let prefix = constants::state::MOVE_ASKED_KEY_PREFIX;
+        let record = constants::state::request_on_record_key(prefix, &object);
+        let state_db = run.device.running().runtime.state_db_mut();
+        state_db.fail_the_commit_that_writes(&record);
+        run.step(Who::Here, &Step::Rename(path(from), path(to)));
+        let moves = format!("PATCH files/{object} to");
+        let is_not_saved = (0..240).any(|_| {
+            assert!(!run.let_others_go(None, Some(&moves)), "{from}: it is out");
+            let tick = std::panic::AssertUnwindSafe(|| run.tick(250));
+            std::panic::catch_unwind(tick).is_err()
+        });
+        assert!(is_not_saved, "{from}: no tick puts the move on record");
+        run.waits_for_a_worker(None);
+        assert!(!run.let_others_go(None, Some(&moves)), "{from}: it is out");
+    }
+}
+
+/// Google Drive carries out the one request that is on its way.
+fn what_was_late_lands(run: &mut Run) {
+    run.tell("WHAT WAS LATE LANDS".to_string());
+    let late = std::mem::take(&mut *run.drive.late.lock().expect("requests"));
+    assert_eq!(late.len(), 1);
+    (late.iter()).for_each(|(_, request)| _ = run.drive.answer(request));
+}
+
+/// It lands only when the test says so ([`what_was_late_lands`]).
+const ON_ITS_WAY: Fault = Fault::Late(u64::MAX / 4);
+
+/// What is not on both sides with this text.
+fn not_on_both_sides(run: &Run, files: &[(&str, &str)]) -> String {
+    let book = run.drive.book();
+    let there = |name: &str| {
+        let id = book.at(name)?;
+        Some(book.objects[&id].body.clone())
+    };
+    let here = |name: &str| std::fs::read(run.device.local(name)).ok();
+    let is_wrong = |(name, text): &&(&str, &str)| {
+        [there(name), here(name)]
+            != [Some(text.as_bytes()), Some(text.as_bytes())].map(|text| text.map(<[u8]>::to_vec))
+    };
+    (files.iter().filter(is_wrong))
+        .map(|(name, _)| format!("{name}: there {:?}, here {:?}; ", there(name), here(name)))
+        .collect()
+}
+
+/// What is wrong when the file at `path` is not the cloud object `id` on both sides: an
+/// object that gets another name is no removal and a new file.
+fn not_the_object(run: &Run, path: &str, id: &str) -> String {
+    let row = (run.device.runtime().state_db()).sync_index(&run.device.local(path));
+    let here = row.expect("read").and_then(|row| row.remote_id);
+    let there = run.drive.book().at(path);
+    match here.as_deref() == Some(id) && there.as_deref() == Some(id) {
+        true => String::new(),
+        false => format!("{path} is not {id}: here {here:?}, there {there:?}"),
+    }
+}
+
+/// The user moves a folder into another one, and the answer of the move does not come.
+/// Then the other folder gets a new name here, so Vapor moves the first one again and
+/// removes the folder at the old name. The first move lands only after that, and takes
+/// the folder into the one that is in the trash. Nobody removed what is in it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_move_into_a_folder_that_is_gone_takes_no_file_along() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for sleeps in [true, false] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("lib/b").expect("the folder");
+        run.step(Who::Here, &Step::Rename(path("lib/b"), path("src/h0")));
+        let moves = format!("PATCH files/{object} to");
+        run.reaches(&moves, None, 250);
+        run.let_go(run.waiting(&moves), ON_ITS_WAY);
+        if sleeps {
+            run.sleeps_for(600_000);
+        }
+        run.step(Who::Here, &Step::Rename(path("src"), path("src-h1")));
+        run.run_for(120_000);
+        what_was_late_lands(&mut run);
+        let lines = run.judge();
+        for line in lines {
+            wrong += &format!("\nsleeps {sleeps}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same first move, and the next one gets its answer. The user removes the folder
+/// after that, or another device does, and makes a new one with that name. Then the first
+/// move brings the old one back, and with it the files that went with it. The first look
+/// comes before these are back, or after it. Nobody removed what is in the new one.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_folder_that_a_late_move_brings_back_takes_no_name_away() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (by_the_user, lands_after_ms) in [(false, 0), (true, 0), (true, 2_000), (true, 4_000)] {
+        let who = || if by_the_user { Who::Here } else { Who::Cloud };
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("lib/b").expect("the folder");
+        let file = run.drive.book().at("lib/b/index.js").expect("the file");
+        run.step(Who::Here, &Step::Rename(path("lib/b"), path("src/h0")));
+        let moves = format!("PATCH files/{object} to");
+        run.reaches(&moves, None, 250);
+        run.let_go(run.waiting(&moves), ON_ITS_WAY);
+        run.run_for(60_000);
+        assert_eq!(run.drive.book().at("src/h0"), Some(object.clone()));
+        run.step(who(), &Step::Remove(path("src/h0")));
+        run.run_for(60_000);
+        assert!(run.drive.book().is_in_the_trash(&object));
+        run.step(who(), &write("src/h0/new.txt", "own n00001"));
+        run.run_for(60_000 + lands_after_ms);
+        what_was_late_lands(&mut run);
+        let mut lines = run.judge();
+        lines.push(not_on_both_sides(&run, &[("src/h0/new.txt", "own n00001")]));
+        let copy = run.drive.book().path_of(&object).unwrap_or_default();
+        if !copy.starts_with("src/h0~conflict-replaced") {
+            lines.push(format!("the old folder is at {copy:?}"));
+        }
+        lines.push(not_the_object(&run, &format!("{copy}/index.js"), &file));
+        for line in lines.iter().filter(|line| !line.is_empty()) {
+            wrong += &format!("\nby the user {by_the_user}, {lands_after_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same with a file: the user removes it, and makes a new one with that name. The
+/// old one comes back as a copy next to it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_a_late_move_brings_back_takes_no_name_away() {
+    let mut run = Run::in_sync();
+    let path = |name: &str| name.to_string();
+    let object = run.drive.book().at("lib/b/index.js").expect("the file");
+    run.step(
+        Who::Here,
+        &Step::Rename(path("lib/b/index.js"), path("src/h0.js")),
+    );
+    let moves = format!("PATCH files/{object} to");
+    run.reaches(&moves, None, 250);
+    run.let_go(run.waiting(&moves), ON_ITS_WAY);
+    run.run_for(60_000);
+    assert_eq!(run.drive.book().at("src/h0.js"), Some(object));
+    run.step(Who::Here, &Step::Remove(path("src/h0.js")));
+    run.run_for(60_000);
+    run.step(Who::Here, &write("src/h0.js", "own h00001"));
+    run.run_for(60_000);
+    what_was_late_lands(&mut run);
+    assert_eq!(run.judge(), Vec::<String>::new());
+    let wrong = not_on_both_sides(&run, &[("src/h0.js", "own h00001")]);
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// What a move put into a folder in the trash goes home, and in that moment the folder at
+/// home goes to the trash too. Nobody removed the save that is in it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_folder_that_leaves_during_the_way_home_takes_no_save_along() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+        for fault in [Fault::None, Fault::AnswerLost, Fault::Late(6_000)] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(from).expect("the object");
+            run.step(Who::Here, &Step::Rename(path(from), path(to)));
+            let moves = format!("PATCH files/{object} to");
+            run.reaches(&moves, None, 250);
+            run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+            run.step(Who::Cloud, &Step::Remove(path("src")));
+            run.let_go(run.waiting(&moves), Fault::AnswerLost);
+            run.reaches(&moves, None, 250);
+            run.step(Who::Cloud, &Step::Remove(path("lib")));
+            run.let_go(run.waiting(&moves), fault);
+            for line in run.judge() {
+                wrong += &format!("\n{from}, {fault:?}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The way home gets no answer, and Vapor makes it again. The user moves the folder on,
+/// and removes the one that was its home. The first way home lands after that. Nobody
+/// removed what moved, so it stays where the user has it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_way_home_takes_nothing_along() {
+    let mut run = Run::in_sync();
+    let path = |name: &str| name.to_string();
+    let object = run.drive.book().at("lib/a").expect("the folder");
+    run.step(Who::Here, &Step::Rename(path("lib/a"), path("src/h0")));
+    let moves = format!("PATCH files/{object} to");
+    run.reaches(&moves, None, 250);
+    run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+    run.step(Who::Cloud, &write("src.new/package.json", "own c00002"));
+    run.step(Who::Cloud, &Step::Rename(path("src"), path("src.old")));
+    run.step(Who::Cloud, &Step::Rename(path("src.new"), path("src")));
+    run.step(Who::Cloud, &Step::Remove(path("src.old")));
+    run.let_go(run.waiting(&moves), Fault::AnswerLost);
+    run.reaches(&moves, None, 250);
+    run.let_go(run.waiting(&moves), ON_ITS_WAY);
+    run.run_for(120_000);
+    // It came home, and the move of the user took it on.
+    assert_eq!(run.drive.book().at("src/h0"), Some(object.clone()));
+    run.step(Who::Here, &Step::Rename(path("src/h0"), path("docs")));
+    run.run_for(60_000);
+    assert_eq!(run.drive.book().at("docs"), Some(object.clone()));
+    run.step(Who::Here, &Step::Remove(path("lib")));
+    run.run_for(120_000);
+    assert_eq!(run.drive.book().at("lib"), None);
+    what_was_late_lands(&mut run);
+    assert_eq!(run.judge(), Vec::<String>::new());
+    assert_eq!(run.drive.book().at("docs"), Some(object));
+    let wrong = not_on_both_sides(&run, &[("docs/index.js", "own c00001")]);
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Google Drive is busy when the object goes home, for a minute or for longer. Once it
+/// works again, what moved comes out of the trash with the save in it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_way_home_outlasts_a_cloud_that_is_busy() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to, busy_ms) in [
+        ("lib/a", "src/h0", 60_000),
+        ("lib/a", "src/h0", 900_000),
+        ("lib/a/index.js", "src/h0.js", 90_000),
+        ("lib/a/index.js", "src/h0.js", 900_000),
+    ] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at(from).expect("the object");
+        run.step(Who::Here, &Step::Rename(path(from), path(to)));
+        let moves = format!("PATCH files/{object} to");
+        run.reaches(&moves, None, 250);
+        run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        run.let_go(run.waiting(&moves), Fault::AnswerLost);
+        let until = run.device.now_ms + busy_ms;
+        while run.device.now_ms < until {
+            if run.run_up_to(&moves, None, 1_000) {
+                run.let_go(run.waiting(&moves), Fault::Busy);
+            }
+        }
+        // The next try comes after at most as long as it was busy.
+        run.run_for(busy_ms + 60_000);
+        for line in run.judge() {
+            wrong += &format!("\n{from}, busy for {busy_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The device is away for more than a day after the answer was lost. When it is back, the
+/// look at the object works, and the first reads of the folder at home fail. The object
+/// comes home all the same.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_way_home_after_a_day_away_outlasts_a_read_that_fails() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+        for fault in [Fault::NotMade, Fault::Busy] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(from).expect("the object");
+            let home = format!("GET files/{}", run.drive.book().objects[&object].parent);
+            run.step(Who::Here, &Step::Rename(path(from), path(to)));
+            let moves = format!("PATCH files/{object} to");
+            run.reaches(&moves, None, 250);
+            run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+            run.step(Who::Cloud, &Step::Remove(path("src")));
+            run.let_go(run.waiting(&moves), Fault::AnswerLost);
+            run.sleeps_for(40 * 3_600_000);
+            let mut failed = 0;
+            while failed < 6 && run.run_up_to(&home, None, 1_000) {
+                run.let_go(run.waiting(&home), fault);
+                failed += 1;
+            }
+            assert!(failed > 0, "nothing asks for the folder at home");
+            run.run_for(120_000);
+            for line in run.judge() {
+                wrong += &format!("\n{from}, {fault:?}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The first of many tries of a move is the one that Google Drive has in hand. It lands
+/// when the user has the folder at another place, in a folder that is in the trash.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_first_of_many_tries_of_a_move_takes_nothing_along() {
+    let mut run = Run::in_sync();
+    let path = |name: &str| name.to_string();
+    let object = run.drive.book().at("lib/b").expect("the folder");
+    run.step(Who::Here, &Step::Rename(path("lib/b"), path("src/h0")));
+    let moves = format!("PATCH files/{object} to");
+    run.reaches(&moves, None, 250);
+    run.let_go(run.waiting(&moves), ON_ITS_WAY);
+    for _ in 0..6 {
+        run.reaches(&moves, None, 1_000);
+        run.let_go(run.waiting(&moves), Fault::NotMade);
+    }
+    run.run_for(600_000);
+    run.step(Who::Here, &Step::Rename(path("src/h0"), path("lib/c")));
+    run.run_for(60_000);
+    run.step(Who::Here, &Step::Remove(path("src")));
+    run.run_for(120_000);
+    assert_eq!(run.drive.book().at("lib/c"), Some(object.clone()));
+    what_was_late_lands(&mut run);
+    assert_eq!(run.judge(), Vec::<String>::new());
+    assert_eq!(run.drive.book().at("lib/c"), Some(object));
+}
+
+/// Another device of the user has the late move. Its old folder is back at the name of a
+/// new one for a moment, with a file that somebody had removed from it, and then it gets
+/// the name of a copy. This device follows: the files of the new folder stay, and the
+/// old folder is one more.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_old_folder_that_another_device_brings_back_for_a_moment_takes_no_file_away() {
+    let mut wrong = String::new();
+    for moment_ms in [2_000, 10_000, 60_000] {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &write("zz-old/old.txt", "own c00001"));
+        run.rest("the old folder");
+        let old = run.drive.book().at("zz-old").expect("the old folder");
+        let file = run.drive.book().at("zz-old/old.txt").expect("its file");
+        run.step(Who::Cloud, &Step::Remove("zz-old".to_string()));
+        run.rest("it is gone");
+        run.step(Who::Here, &write("lib/fresh/a.txt", "own h00001"));
+        run.rest("the new folder");
+        let names = |parent: Option<String>, name: &str| {
+            let mut book = run.drive.book();
+            for each in book.tree(&old) {
+                let object = book.objects.get_mut(&each).expect("an object");
+                object.trashed = false;
+                if each == old {
+                    object.name = name.to_string();
+                    object.parent = parent.clone().unwrap_or(object.parent.clone());
+                }
+            }
+            book.note_tree(&old);
+            book.note_the_places();
+        };
+        let lib = run.drive.book().at("lib");
+        names(lib, "fresh");
+        run.run_for(moment_ms);
+        let names = |name: &str| {
+            let mut book = run.drive.book();
+            book.objects.get_mut(&old).expect("it").name = name.to_string();
+            book.note(&old);
+            book.note_the_places();
+        };
+        names("fresh~conflict-replaced-1");
+        let mut lines = run.judge();
+        let kept = [
+            ("lib/fresh/a.txt", "own h00001"),
+            ("lib/fresh~conflict-replaced-1/old.txt", "own c00001"),
+        ];
+        lines.push(not_on_both_sides(&run, &kept));
+        lines.push(not_the_object(&run, kept[1].0, &file));
+        for line in lines.iter().filter(|line| !line.is_empty()) {
+            wrong += &format!("\nafter {moment_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// What the model says of a folder that comes out of the trash, as Google Drive was
+/// measured (`docs/architecture/provider-onboarding.md`): a file that went by a request of
+/// its own comes back one to two seconds after the folder. A new name for a folder that
+/// is not in the trash brings nothing back.
+#[test]
+fn a_folder_out_of_the_trash_brings_its_removed_files_back() {
+    let run = Run::in_sync();
+    let (folder, file) = {
+        let book = run.drive.book();
+        (book.at("lib/b"), book.at("lib/b/LICENSE"))
+    };
+    let (folder, file) = (folder.expect("the folder"), file.expect("the file"));
+    let ask = |id: &str, body: Value| {
+        let answer = run.drive.answer(&HttpRequest {
+            method: "PATCH",
+            url: format!("{API}files/{id}?fields=id"),
+            headers: Vec::new(),
+            body: Arc::new(body.to_string().into_bytes()),
+        });
+        assert_eq!(answer.status, 200);
+    };
+    let is_there_after = |ms: u64| {
+        run.drive.book().now_ms += ms;
+        run.drive.do_what_is_late();
+        !run.drive.book().is_in_the_trash(&file)
+    };
+    ask(&file, json!({"trashed": true}));
+    ask(&folder, json!({"name": "c", "trashed": false}));
+    assert!(!is_there_after(10_000), "the folder was not in the trash");
+    ask(&folder, json!({"trashed": true}));
+    is_there_after(10_000);
+    ask(&folder, json!({"trashed": false}));
+    assert!(!is_there_after(1_000));
+    assert!(is_there_after(1_000));
+}
+
+/// The move of a folder, or of a file, landed in a folder in the trash, and its answer is
+/// lost. Before Vapor looks for the object, another device removes the folder where it
+/// belongs, or puts something else at its name there. The object holds a save that nobody
+/// removed, so it stays, and nothing else goes for it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn what_comes_home_finds_its_folder_gone_or_its_name_taken() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to, takes_the_name) in [
+        ("lib/a", "src/h0", "lib/a/other.txt"),
+        ("lib/a/index.js", "src/h0.js", "lib/a/index.js"),
+    ] {
+        for is_gone in [true, false] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(from).expect("the object");
+            run.step(Who::Here, &Step::Rename(path(from), path(to)));
+            let moves = format!("PATCH files/{object} to");
+            run.reaches(&moves, None, 250);
+            run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+            run.step(Who::Cloud, &Step::Remove(path("src")));
+            run.let_go(run.waiting(&moves), Fault::AnswerLost);
+            match is_gone {
+                true => run.step(Who::Cloud, &Step::Remove(path("lib"))),
+                false => run.step(Who::Cloud, &write(takes_the_name, "own c00002")),
+            }
+            let lines = run.judge();
+            let case = format!("{from}, its folder is gone {is_gone}");
+            for line in lines {
+                wrong += &format!("\n{case}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A move of this device lands, and its answer is lost. Then another device gives the
+/// folder another name, and replaces nothing. What moved is in that folder on both
+/// sides, and no folder comes back at the old name, also when this device looks only
+/// after a sleep.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn what_moves_into_a_folder_that_gets_another_name_goes_along() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for (from, to, last) in [
+        ("lib/a", "src/h0", "src-c1/h0"),
+        ("lib/a/index.js", "src/h0.js", "src-c1/h0.js"),
+    ] {
+        for sleeps in [false, true] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(from).expect("the object");
+            run.step(Who::Here, &Step::Rename(path(from), path(to)));
+            let moves = format!("PATCH files/{object} to");
+            run.reaches(&moves, None, 250);
+            run.let_go(run.waiting(&moves), Fault::AnswerLost);
+            run.step(Who::Cloud, &Step::Rename(path("src"), path("src-c1")));
+            if sleeps {
+                run.sleeps_for(600_000);
+            }
+            run.run_for(90_000);
+            let blocked = run.device.runtime().state_db().blocked_depth();
+            let mut lines = run.judge();
+            if blocked.expect("blocked") > 0 {
+                lines.push("work ran out of tries for this".to_string());
+            }
+            let book = run.drive.book();
+            if book.at(last) != Some(object) || !run.device.local(last).exists() {
+                lines.push(format!("{last} is not there"));
+            }
+            if book.at("src").is_some() || run.device.local("src").exists() {
+                lines.push("the old name is back".to_string());
+            }
+            drop(book);
+            for line in lines {
+                wrong += &format!("\n{from}, sleeps {sleeps}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }
 
 /// The same late removal, and the daemon ends in the moment when its request went out.

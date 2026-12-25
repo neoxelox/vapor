@@ -209,6 +209,37 @@ pub(crate) fn note_lost_removals(
     Ok(())
 }
 
+/// Tells `provider` of each move that was out when the daemon stopped
+/// (`Provider::note_unrecorded_move`), as [`note_lost_removals`] does for a removal.
+pub(crate) fn note_lost_moves(
+    state_db: &mut DurableStateDb,
+    provider: &dyn Provider,
+    local_root: Option<&Path>,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let Some(local_root) = local_root else {
+        return Ok(());
+    };
+    let mut told = 0_usize;
+    for cut_off in state_db.moves_that_a_stop_cut_off(now)? {
+        let in_the_cloud = |path: &Path| match state_db.alias_remote_for_local(path)? {
+            Some(text) => Ok::<_, StateDbError>(RemotePath::new(text).ok()),
+            None => Ok(RemotePath::from_local(local_root, path)),
+        };
+        if let (Some(from), Some(to)) = (in_the_cloud(&cut_off.from)?, in_the_cloud(&cut_off.to)?) {
+            provider.note_unrecorded_move(&cut_off.id, &from, &to, &cut_off.op_id);
+            told += 1;
+        }
+    }
+    if told > 0 {
+        crate::logging::info(
+            "Told the provider of moves that a stop of the daemon cut off",
+            &[("moves", told.to_string())],
+        );
+    }
+    Ok(())
+}
+
 /// Writes what the provider reported (`Provider::take_follow_up_changes`):
 /// a record that started is stored, and one that finished is removed.
 /// The runtime calls it at the end of each tick, inside the batch of
@@ -302,6 +333,8 @@ mod tests {
         resumed: Mutex<Vec<String>>,
         /// The uploads that a start said got no answer.
         no_answer: Mutex<Vec<String>>,
+        /// The moves that a start said a stop cut off: the object, and both places.
+        cut_off: Mutex<Vec<[String; 3]>>,
         refuses: Vec<String>,
         kind: Option<&'static str>,
     }
@@ -378,6 +411,10 @@ mod tests {
         fn restore_uploads_with_no_answer(&self, op_ids: Vec<String>) {
             self.no_answer.lock().expect("lock").extend(op_ids);
         }
+        fn note_unrecorded_move(&self, id: &str, from: &RemotePath, to: &RemotePath, _: &str) {
+            let told = [id, from.as_str(), to.as_str()].map(str::to_string);
+            self.cut_off.lock().expect("lock").push(told);
+        }
     }
 
     /// Stores what `provider` reported, as the runtime does.
@@ -428,6 +465,24 @@ mod tests {
 
         let told = provider.no_answer.lock().expect("lock").clone();
         assert_eq!(told, ["op-0", "op-1", "op-2", "op-3"]);
+    }
+
+    /// A file can have another name here than in the cloud. The provider makes the folder
+    /// again that the path in the cloud names, so the start tells that one.
+    #[test]
+    fn a_start_names_a_move_by_its_places_in_the_cloud() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let root = Path::new("/sync");
+        let copy = root.join("docs/readme~conflict-1.md");
+        let paths = (copy.as_path(), &*root.join("old/readme.md"));
+        (state_db.record_move_asked("id-a", "op-1", paths, at(10))).expect("a record");
+        (state_db.record_name_alias("docs/Readme.md", &copy, "hash", at(10))).expect("an alias");
+
+        let provider = OwingProvider::default();
+        note_lost_moves(&mut state_db, &provider, Some(root), at(20)).expect("a start");
+
+        let told = provider.cut_off.lock().expect("lock").clone();
+        assert_eq!(told, [["id-a", "docs/Readme.md", "old/readme.md"]]);
     }
 
     #[test]

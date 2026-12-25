@@ -12,6 +12,7 @@ mod echoes;
 mod folders;
 mod landing;
 mod late_writes;
+mod moves;
 mod root_twins;
 mod twins;
 
@@ -679,13 +680,15 @@ fn an_upload_does_not_write_into_an_object_that_a_move_of_this_device_took() {
             )
             .expect_err("no answer");
 
-        // The provider knows the id by now, and asks for the object.
-        transport.push_response(
-            200,
-            format!(
-                r#"{{"id":"x","name":"doc.txt","mimeType":"text/plain","md5Checksum":"m-old","size":"5","parents":["root-folder"],"appProperties":{{"vaporOpId":"{tag_before}"}}}}"#
-            ),
+        // The provider knows the id by now, and asks for the object. When that has the
+        // tag of the move with no answer, it asks one more time.
+        let at_the_old_name = format!(
+            r#"{{"id":"x","name":"doc.txt","mimeType":"text/plain","md5Checksum":"m-old","size":"5","parents":["root-folder"],"appProperties":{{"vaporOpId":"{tag_before}"}}}}"#
         );
+        if tag_before == "dev-op-move" {
+            transport.push_response(200, at_the_old_name.clone());
+        }
+        transport.push_response(200, at_the_old_name);
         transport.push_response(
             200,
             format!(

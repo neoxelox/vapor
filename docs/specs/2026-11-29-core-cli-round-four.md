@@ -582,13 +582,14 @@ would get smaller and not close.
 
 ### A removal, and a save with no answer, 2026-12-25
 
-The random search and the days of a person found both cases. In each one
+The random search and the days of a person found these cases. In each one
 Vapor cannot know what the user meant, so it keeps the file.
 
 | # | Decision |
 |---|---|
 | D89 | A removal in the cloud takes only the exact object that the row of the sync index names (owner, 2026-12-25). The other choice was to remove what is at the path, and that took files that this device had never seen. The price: when another device replaces a file or a folder by a copy, and the user removed, renamed, or moved the old one here just before, the copy comes back under the old name one time. |
 | D90 | In `two-way`, when a save to the cloud got no answer and the user saved the file again after it, Vapor keeps the newest text for a day or two, also when another device removes the file or gives its name to another one (owner, 2026-12-25). The other choice was to follow the removal at once, and that could lose the newest text. The price: a file that was really removed in that time can come back one time. The user removes it again, and it stays away. It can also happen when both saves arrived and only the answer to the first one was lost. |
+| D91 | When a move in Google Drive got no answer, Vapor keeps what moved, also when the folder that it went into is in the trash by then (open with the owner, 2026-12-25). The other choice is to follow each removal at once, and that can lose a save that another device made a moment before. The price has two parts. A file or a folder can come back although another device removed the folder around it in the same seconds. And an old folder that the user had removed can come back next to the real one, with `~conflict-replaced` in its name. It can hold files that the user had removed from it in the last 30 days, because Google Drive brings them back with the folder. The user removes it again. |
 
 ## Design
 
@@ -1265,7 +1266,8 @@ D87 is built 2026-12-24.
   that keeps capitals apart and back could put the content of one file over
   another one.
 
-D89 and D90 are built 2026-12-25.
+D89 and D90 are built 2026-12-25. D91 is built the same day, and the owner has
+not decided it yet.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.

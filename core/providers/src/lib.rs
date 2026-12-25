@@ -1401,6 +1401,19 @@ pub trait Provider: Send + Sync {
         let _ = (seen, op_id);
     }
 
+    /// Tells the provider about a move of this device whose outcome nobody heard when
+    /// the daemon stopped: a [`Self::move_object`] of the object `id` from `from` to `to`,
+    /// tagged `op_id`. The request can have moved the object, or move it later, into a
+    /// folder that is in the trash of the backend by then.
+    ///
+    /// As [`Self::note_unrecorded_deletion`]: the follow-up of the move can be missing,
+    /// a second call starts no second piece of work, and the call costs no request.
+    ///
+    /// The default is for a backend whose requests do not land after a stop.
+    fn note_unrecorded_move(&self, id: &str, from: &RemotePath, to: &RemotePath, op_id: &str) {
+        let _ = (id, from, to, op_id);
+    }
+
     /// Tells the provider about an upload of this device to `path`
     /// whose outcome the engine never recorded, for a path that has no
     /// index row: the upload was to make the object. The engine wrote
@@ -1973,7 +1986,7 @@ pub(crate) mod tests {
         let disk_records = filesystem::follow_up_records_of_each_kind(folder.path(), now_ms);
         let drive_records = gdrive::follow_up_records_of_each_kind(now_ms);
         assert_eq!(disk_records.len(), 2);
-        assert_eq!(drive_records.len(), 7);
+        assert_eq!(drive_records.len(), 8);
 
         // Each provider takes all of its own, so each sample is a
         // record that its provider reads.
