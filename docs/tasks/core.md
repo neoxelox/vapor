@@ -647,6 +647,41 @@ Vapor's trash off, such a file is gone at once.
       and the text is in the trash (coordinator, 2026-12-25). Done when a
       test forces the order and both files stay, one of them as a conflict
       copy. 2026-12-25.
+- [ ] P-276 (fault) Join two folders of one name also when the second one was
+      made while a check ran. Google Drive only. Google Drive can hold two
+      folders of one name, and Vapor joins them: the device that made the later
+      one moves its files into the first one. Sometimes nobody does. The files
+      of this device are then in the later folder, and the path stands for the
+      first one. So Vapor takes them for removed by another device, and puts
+      them into its trash here. The plain case: two devices make the same new
+      folder in the same seconds, as one script on both does, while this device
+      still checks other new files. The other case, with one device: the create
+      of a folder gets no answer, Google Drive makes it seconds later, and that
+      moment is between the look and the create of the next try.
+      The cause, from reading the code and one log: `check_names` in
+      `core/providers/src/gdrive/twins.rs` reads the folder above one time, and
+      then judges the records name by name, with more requests in between. It
+      takes the records of a name only when it comes to it. So it also finds
+      the record of a folder that was made after the read, and the old read
+      says "not there". The look by its id finds the folder, and the record
+      ends. Nothing joins the two any more.
+      What a user sees: new files go from the folder here, with no question. No
+      file is lost: they are in the trash of Vapor, and in the second folder in
+      Google Drive. To get them back, restore them from the trash of Vapor, or
+      move them in Google Drive from the second folder into the first one. From
+      reading the code: the pair counts as a young one for 10 minutes. After
+      that, the next whole scan names the folder as one that cannot sync,
+      because a second object has its name.
+      Seen in 1 of about 2,400 runs of programs that were red before, all with
+      many lost answers (15007124, order 23187451). No number for two devices:
+      the random programs have one device with Vapor. The repair that fits is
+      about five lines in `check_names`: note the keys of the records right
+      before `read_names`, and let the list `records` in the loop take only
+      these. A newer record stays, and the next poll checks it with a read of
+      its own. The first task after the first release. Done when a test makes
+      the second folder while a check runs, once next to another device and
+      once after a lost answer, and at the end one folder holds all files on
+      both sides. 2026-12-25.
 - [ ] P-253 (fault) Keep a file that the user renames and renames back while the
       answer of the move is lost, where the cloud gives files no id. The cloud
       folder on a disk is such a cloud. It needs one device, and nobody removes a
@@ -1311,6 +1346,37 @@ Vapor's trash off, such a file is gone at once.
       Begin with that round, and a log line that names the check. Done when
       the old name goes to the trash of Vapor here with no scan, and a file
       that really is another one stays. 2026-12-25.
+- [ ] P-273 (fault) Leave no file at the old place when the user moves a
+      folder on right after both sides moved it back. The user moves the
+      folder `in` into `pics`, and Vapor moves it in the cloud. Another
+      device moves it back to `in` before it hears more, the user moves it
+      back here too, and then on to `album`. Between the first and the last
+      of these lie less than two seconds. The folder ends at `album` with
+      all its files, on both sides. But one or all of the files are also at
+      `in`, on both sides and with the same text. No text is lost. The user
+      deletes the folder `in` again. Only in a test so far, with a cloud
+      that has ids, as Google Drive has. The count: the acts at 144 moments,
+      with 0 to 5 looks of Vapor between them. With looks 250 ms apart 12 of
+      72 moments leave files at both places at `281d56f19`, and with looks
+      one second apart none of 72. The fault is older than the change that
+      made it visible (#298): the code before it leaves them at 14 of
+      the same 72 moments. The whole table of what the user does after both
+      sides moved an entry back meets three of these moments. It names them
+      as a gap (`is_the_gap_of_a_folder_that_moves_on` in
+      `runtime_cloud_rename_tests.rs`). The cause, from the log and the
+      code, not proved by a repair: the cloud is owed the move of the folder
+      to `album`. While it is, `take_the_row_of_a_removed_file` in
+      `core/daemon/src/remote_move.rs` answers that no row says that this
+      device had the file at `in` (`owed_moves_clash`). So the removal of
+      that file reads the cloud file as one that this device never had
+      ("Kept a cloud file that this device never compared; downloading it
+      again"). The likely repair is small: the removal waits until the owed
+      move is over or given up, as it does for work that runs at that path
+      (`RowOfARemovedFile::WorkRuns`), and asks again. Look first at a move
+      that is owed for hours, because the cloud does not answer: the wait
+      needs an end and a reason in the status. Done when the 144 moments
+      leave each file at one place, and the gap is out of the table.
+      2026-12-25.
 - [ ] P-266 (fault) Remove a file here that the other device gave other
       capitals and then deleted. The other device renames `budget.xlsx` to
       `BUDGET.xlsx` and deletes it about one second later. On this device
@@ -1354,6 +1420,52 @@ Vapor's trash off, such a file is gone at once.
       run. Not checked with Google Drive. Done when the emptied folder
       leaves the cloud after such a move, and a folder that the other device
       made there in the meantime, or that holds a file, stays. 2026-12-25.
+- [ ] P-274 (fault) Take the old object out of the cloud when a file is
+      saved right after its folder got two new places. This device renames
+      the folder `Work` to `Reading`. Some seconds later it gives `new
+      project` and `details` in it each other's name, and renames the folder
+      again, to `Reading/Work`. Then the person saves `naïve plan.txt` in
+      it. The other device has the file twice then: with the new text at
+      `Reading/Work`, and with the text from before at `Reading/details`. A
+      whole scan takes the old one away, which can be a day later. No text
+      is lost. Until then a person can delete the old file, or ask for a
+      scan: `vapor reconcile`, or Sync Now in the app. Seen in a round of a
+      person with a cloud folder on a disk (seed 52, round 31, on a runner
+      of GitHub, at `281d56f19`), and in the one more run of it on a Mac.
+      What the log shows: Vapor moved the cloud object to `Reading/details`,
+      the place of some seconds before, when the folder had left it here
+      already. The folder `Taxes 2026` next to the file was then taken to
+      its right place. For `naïve plan.txt` no line follows until the scan,
+      58 s later: "Removed from the cloud ... cause=it was deleted on this
+      device". Read, not proved: the save gave the file another content, so
+      nothing pairs it with that object any more, and it goes up as a new
+      file. Not checked with Google Drive. Done when a forced save at that
+      moment leaves one file on both sides with no scan, and an object that
+      another device changed in that time stays. 2026-12-25.
+- [ ] P-275 (fault) Carry a rename of the other device that came right
+      before the cloud folder went away. The other device renames
+      `School/Résumé copy.docx` to `contract final.docx` while the lid of
+      this device is closed. The lid opens, and Vapor queues the removal of
+      the old name and the download of the new one. Then this device has no
+      way to the cloud for some time. When the cloud folder is back, the
+      person renames the folder `School` to `new project`. At the end both
+      devices have the file under both names, and a scan does not change
+      that. No text is lost. The person deletes the old name again. Seen in
+      a round of a person with a cloud folder on a disk (seed 52, round 66,
+      on a runner of GitHub, at `281d56f19`), and in the one more run of it
+      on a Mac. What the log shows: the removal waited in the queue when the
+      cloud folder left. At its return Vapor dropped it with six others
+      ("Dropped deletions queued while the sync root was missing",
+      `forget_the_outage` in `core/daemon/src/runtime.rs`), because a
+      removal of that time can be one of the outage. The scan that follows
+      compares the two sides, and would find this one. But the person
+      renamed the folder before that. The file went up at its new place as a
+      new one ("Server-side move not possible; uploading instead"). Not
+      checked with Google Drive, where an object has an id. Done when a
+      removal that Vapor heard of before the cloud folder left still counts
+      after its return, also when the folder of the file gets another name
+      at that moment, and a removal that only the outage caused removes
+      nothing. 2026-12-25.
 
 ### A change comes late, waits, or goes file by file
 
@@ -2234,6 +2346,17 @@ Vapor's trash off, such a file is gone at once.
       about half of the seeds replay other work than before. Done when a
       test shows that two seeds next to each other, an even one and the odd
       one after it, give other numbers. 2026-12-25.
+- [ ] P-277 Make each story of a person strict again after the first
+      release. Until then a round of the soak is red only when a text is
+      missing or wrong after the scan, a hidden file goes out, work never
+      ends, or the daemon fails. A file at two places, or one that needs a
+      scan to come to its place, is named and counted, and more than 1 in 10
+      such rounds makes the run red. The faults behind them wait for the
+      time after the first release (owner, 2026-12-24), and without the rule
+      the soak of the tag would be red by chance in most runs. In 565 rounds
+      none lost a text. Done when the faults behind the eight rounds of
+      2026-12-25 are repaired (P-234, P-247, P-263, P-266, P-274, P-275),
+      and each such round is red again. 2026-12-25.
 - [ ] P-272 Keep a manual guest up after the session of the agent that
       started it. The owner tried the installer in a guest with a window
       (`./scripts/vm.sh --guest --window`), and the window disappeared after
