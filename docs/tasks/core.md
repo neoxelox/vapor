@@ -583,29 +583,149 @@ Vapor's trash off, such a file is gone at once.
       that nobody needs. After the first release. Done when a test holds each of
       the four orders, and each text stays in a file, or is in the trash of this
       device with a line in the log that says so. 2026-12-25.
-- [ ] P-265 (fault) Send a save into its own file when another device lets two
-      files change names, and the user saved the same text into both. Google
-      Drive only. `lib/a/LICENSE` and `lib/b/LICENSE` are in sync. The user saves
-      one new text into both. Before both saves are up, another device lets the
-      two files take the name of each other. The first save goes into its own
-      object, which has the other name by then. For the second save, Vapor finds
-      its text at that name already, from the first one, and takes it for sent
-      ("Upload skipped: the cloud already holds these bytes"). So the second
-      object keeps its older text. It comes down to the first name, over the save
-      of the user, because that file counts as synced. A user sees one of the two
-      files with its older text again, on both sides. No text is gone: the new
-      one stands in the other file. With two different texts, the second save
-      finds another text at the name and gets a conflict copy. That last part is
-      from reading the code. A cause that fits the log: the row of the second file
-      goes when its object leaves the name with a save on its way
-      (`send_again_what_a_removal_took` in `core/daemon/src/executor.rs`). The
-      file then goes up as a new one and meets the equal text. Nothing remembers
-      that this save was for the other object. Seen in 1 of 464,002 random
-      programs with a Google Drive in memory (seed 101029994). From reading that
-      log, and nothing is forced. It waits for the time after the first
-      release, because no text is lost and it is rare (coordinator,
-      2026-12-25). Done when a test holds both saves while the names change,
-      and both files have the new text on both sides. 2026-12-25.
+- [ ] P-265 (fault) Keep both saves of the user when the other device lets the
+      two files trade their names. The user saves two files with a few seconds
+      between them, and before both saves are up the other device gives each of
+      the two files the name of the other one. The upload of a save takes the
+      cloud object by the name in one place and by its id in another one, so the
+      two saves do not go into the two objects.
+      What a user sees has two forms, and no word about either:
+      - The two saves have different texts: both go into one object, one over the
+        other. One text of the user is on no side. It is only in the versions
+        of that object in Google Drive.
+      - The two saves have the same text: the first one goes into its own object.
+        For the second file Vapor then finds that text at its name ("Upload
+        skipped: the cloud already holds these bytes"), so its own object keeps
+        the old text. That old text comes down over the save of the user. The
+        saved text still stands in the other file.
+      The order: save A, save B, the names trade, then the two uploads. The two
+      saves were 1 to 27 seconds apart, and the trade began at most 33 seconds
+      after the second one. A device that sleeps between the saves and the
+      uploads makes the time longer: hours in the log of 143073549.
+      Seen in 5 of 2 553 621 new random programs, which is 1 in 511 000, all five in
+      the form with one same text. A sixth program (143073549) lost a text in the
+      form with two texts, and it is the other fault P-282: there the first upload
+      was already running when the names traded.
+      No request to Google Drive has to fail for it.
+      Done when a forced test for each form ends with both saves of the user on
+      both sides: each save in its own object, or a conflict copy beside it. A
+      third test lets the names trade with only one save, and the save follows
+      its object as it does now. 2026-12-25.
+- [ ] P-282 (fault) Keep a save when the slow upload of another file still goes
+      into the same object. Google Drive only. An upload that has begun goes by
+      the id of its object, whatever name that object has by then. The order:
+      1. The user saves `lib/b/LICENSE`. Its upload goes into its object, and
+         it is slow.
+      2. Another device gives that object the name `lib/a/LICENSE`, for example
+         because it lets the two files trade their names. Vapor follows that:
+         the object belongs to `lib/a/LICENSE` here now. That is right.
+      3. The user saves `lib/a/LICENSE`. The object at the name is the one of
+         its row, so the save goes into it.
+      4. The slow upload of `lib/b/LICENSE` lands in the same object, over the
+         save of `lib/a/LICENSE`.
+      The save of `lib/a/LICENSE` is then only in the version history of Google
+      Drive. No file has it, no conflict copy, and no line of the log says so.
+      The window: the other device changes the names while the upload runs, the
+      upload is still running about 5 to 10 seconds later, after Vapor heard of
+      the names, and the user saves the other file before it ends. A small file
+      is up in about a second, so this needs a large file or a slow or broken
+      connection.
+      Forced in a test tool with a Google Drive in memory: 31 of 512 orders, all
+      of them red on `main` before the repair of the traded names too. Seen
+      in 1 of 2 553 621 new random programs (143073549), where the device slept
+      for 30 hours with both uploads under way.
+      An idea for the rule, not tested: no save goes into an object while an
+      upload of another file into it has no known outcome. `upload_record` keeps
+      each such upload by the path of its file and not by the object, so the
+      question needs the id of the object in that record. Then both texts stay,
+      one as a conflict copy. A wait for the slow upload would be
+      the other way, and it needs an end. After the first release. Done when a
+      test holds the first upload over these four steps, and both saves are in a
+      file on both sides at the end. 2026-12-25.
+- [ ] P-281 (fault) Keep a save that lands in a file which another device just made
+      a backup. Google Drive only. A program on another device saves with a backup:
+      it gives the file another name (`notes.txt.bak`), puts a new file at the old
+      name, and removes the backup some seconds later. The user saves the same file
+      here in that moment. The upload goes to the cloud object by its id, so it
+      lands in the backup. This device records the save as synced. Then the new file
+      comes down over the text of the user, with no conflict copy, because nothing
+      here says that the save is somewhere else. The backup goes some seconds later,
+      and the save goes with it.
+      Where the text is then: in the trash of Google Drive, in the file with the
+      name of the backup, for 30 days, when the other program removes the backup
+      into the trash. A program that deletes for good leaves nothing. On this device
+      the text is not in the trash in any of the red orders: the file at the old
+      name got a newer version, and the backup went before it came down.
+      The window: from the last look of the upload at its object to the moment
+      when Google Drive makes the write. That is the time of one or two requests,
+      and as long as the write is on its way on a bad connection.
+      Seen with forced orders on the model of Google Drive: 80 of 504 orders of one
+      save and one backup are red, and all 80 have this shape. Not checked: if the random
+      search meets this order and counts it as a loss. A possible end: after the write, the answer or the
+      next look says which name the object has. When it is another one than the name
+      of the file, and another object has that name, the save goes up again next to
+      it, as a conflict copy does. Done when a table of
+      forced orders of one save and one backup leaves the save on both sides.
+      2026-12-25.
+- [ ] P-280 (fault) Delete an upload of this device that was never recorded only
+      when the user really removed its file. Vapor finds an object in the cloud
+      at a path where this device has no file, and the object is exactly what an
+      upload of this device sent. It takes that for a removal by the user and
+      deletes the object ("Deleting a cloud file that an upload of this device
+      sent and never recorded", in the plan of a deletion in
+      `core/daemon/src/executor.rs`). But the file of the user stands at another
+      path, and only its name or its folder changed. A moment later the feed
+      reports the deletion, and Vapor removes the file of the user as well
+      ("Moved a file Vapor removed on this device to the trash", reason
+      `cloud-delete`).
+      What a user sees: a new file is gone on both sides, with no word about it.
+      It is in the trash of the device and in the trash of Google Drive.
+      Two orders, each one time:
+      1. 165031803. The user makes a folder with two files. The request of the
+         second upload is on its way when Vapor restarts, and the user renames
+         the folder. After the start Vapor deletes that object under the old name
+         of the folder, and the answer comes late. In between it moves the folder
+         in the cloud, with the object in it, and drops the upload under the new
+         name because the cloud holds the file. Then the deletion takes effect.
+      2. 168012067. The user renames a folder, makes a new one with the old name,
+         and puts a file in it. The rename in the cloud gets no answer, so the
+         upload of the new file lands in the old folder. The file has no copy on
+         the device under the new name of the old folder, so Vapor deletes it.
+      `main` of 2026-12-25 (`9adf73678`) still has the first order, 1 of 1 000 runs of
+      that program.
+      Seen in 2 of 2 553 621 new random programs, both in the 679 621 where one of
+      four writes gets no answer. No program of the usual share has it.
+      An idea for the repair, from the logs only: before such a deletion, look for
+      the file of that upload at another path on this device, by its number on the
+      volume or by the record of the upload, and move the record there instead.
+      Done when a forced test for each order keeps the file on both sides, and a
+      third test removes the file for real and the object still goes. 2026-12-25.
+- [ ] P-279 (fault) Give a new file its own cloud object also when a file with
+      the same text was just removed. The user removes a file, or a folder with
+      it, and makes a new file at another place that has the same text by
+      chance: a licence, an empty file. Vapor takes the two for one renamed file
+      and moves the cloud object ("Moved the cloud object instead of
+      re-uploading a renamed file"). When the other device had changed the old
+      file in between, its newer text comes down over the new file.
+      What a user sees: the new file holds the text of the other device on both
+      sides, with no word about it. In one log a new `LICENSE` holds the text of
+      an `index.js`. The text of the user is gone when it stands nowhere else.
+      For a file that the user really renamed, the same behaviour is right: the
+      change of the other device follows it.
+      A second face: the user copies a file, and the copy takes the object of
+      another file with the same text that got a new name in the same moment. The
+      save of the other device in that object comes down over the copy, and the
+      other file keeps its old text (171033095). No text is gone there.
+      Seen in 2 of 2 553 621 new random programs (141041722, 171033095), and in two
+      programs that were red before, 1 of 1 000 orders each (10088678, order
+      12591082, and 15021514, order 19978808).
+      An idea for the repair, and nobody has read the code for it: where the
+      index has the number of the file on its volume, a rename is only sure when
+      the new file has that number. Without it, the new file goes up as a new
+      one when the object of the old file changed since the last sync.
+      Done when a test makes such a new file while the other device changes the
+      old one, and the new file keeps its text, and a second test renames the
+      file for real and still gets the change. 2026-12-25.
 - [ ] P-269 (fault) Keep a file that gets its old name back while another
       device makes a new one there. The user gives `src/main.rs` another
       name, and gives it the old name back some seconds later. The first
@@ -2250,20 +2370,30 @@ Vapor's trash off, such a file is gone at once.
       file no number (Windows, a Linux volume with no creation time).
       Found by reading, not reproduced. Done when a forced order is red
       without the repair and green with it. 2026-12-24.
-- [ ] P-224 (fault) Leave no second object when Google Drive makes the
-      first save of a new file late. The connection drops in the moment of
-      that save, Vapor gives the upload up and sends the file again, and
-      Drive still makes the first object seconds later. The cloud folder
-      then has two files of one name, and Vapor asks the user about the
-      name. When the user removed the new file in between, the file comes
-      back on this device. No content is lost: this device, the same
-      device with a new state database, a new device, and a device that
-      had the newer save each keep the newer text, and the older one stays
-      in the cloud. Seen with a Google Drive in memory: with 12 and 30
-      seconds there are two objects, and with 3 seconds there is one. The
-      removed file comes back with each of the three times. Done when a
-      test holds each of the three times: one object with the newest text,
-      and no file again that the user removed. 2026-12-24.
+- [ ] P-224 (fault) Leave no second object when Google Drive makes the first
+      save of a new file late. The connection drops in the moment of that
+      save, Vapor gives the upload up and sends the file again, and Drive
+      still makes the first object seconds later. The cloud folder then has
+      two files of one name, and Vapor asks the user about the name. When
+      the user removed the new file in between, the file comes back on this
+      device. No content is lost: this device, the same device with a new
+      state database, a new device, and a device that had the newer save
+      each keep the newer text, and the older one stays in the cloud. Seen
+      with a Google Drive in memory: with 12 and 30 seconds there are two
+      objects, and with 3 seconds there is one. The removed file comes back
+      with each of the three times. Seen one time with the real Google Drive
+      too, in a round of two people (seed 48, round 4, at `9adf73678`).
+      There the first save was not late: the connection dropped while it was
+      out, the save landed, and only its answer was lost. When the network
+      was back, the log said "The cloud holds an earlier upload of this
+      device that the index did not record; the local file goes up instead
+      of a download", and Vapor sent the file with a new request for a new
+      object. The other device deleted the file 22 s later. The log then
+      said "Skipping Drive deletion of an unmapped file id", and the file
+      was there again on both sides. Read from the log, the account was not
+      looked at. Done when a test holds each of the three times: one object
+      with the newest text, and no file again that the user removed. Done
+      also when such a file goes up into the object that landed. 2026-12-24.
 - [ ] P-5 (decision) Decide the Google verification path again before
       other people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
