@@ -28,6 +28,10 @@ on:
         description: "One in this many writes gets no answer (0 = the usual share)"
         type: string
         default: "0"
+      away:
+        description: "In one of this many seeds the device is away for hours (0 = none)"
+        type: string
+        default: "2"
       strict:
         description: "Count a file as lost also when it is in the trash of the device"
         type: boolean
@@ -58,9 +62,10 @@ jobs:
           SEED: ${{ inputs.seed }}
           ORDERS: ${{ inputs.orders }}
           FAULTS: ${{ inputs.faults }}
+          AWAY: ${{ inputs.away }}
         run: |
           set -euo pipefail
-          for name in MINUTES MACHINES SEED ORDERS FAULTS; do
+          for name in MINUTES MACHINES SEED ORDERS FAULTS AWAY; do
             if [[ ! "${!name}" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
               echo "$name is no number: ${!name}" >&2
               exit 1
@@ -101,6 +106,7 @@ jobs:
           MINUTES: ${{ inputs.minutes }}
           SEED: ${{ inputs.seed }}
           FAULTS: ${{ inputs.faults }}
+          AWAY: ${{ inputs.away }}
           STRICT: ${{ inputs.strict }}
           MACHINE: ${{ matrix.machine }}
           VAPOR_DRIVE_MODEL_ORDERS: ${{ inputs.orders }}
@@ -111,6 +117,9 @@ jobs:
           export VAPOR_DRIVE_MODEL_THREADS="$(nproc)"
           if [[ "$FAULTS" != "0" ]]; then
             export VAPOR_DRIVE_MODEL_FAULTS="$FAULTS"
+          fi
+          if [[ "$AWAY" != "0" ]]; then
+            export VAPOR_DRIVE_MODEL_AWAY="$AWAY"
           fi
           if [[ "$STRICT" == "true" ]]; then
             export VAPOR_DRIVE_MODEL_STRICT=1

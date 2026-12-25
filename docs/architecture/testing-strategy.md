@@ -331,12 +331,14 @@ on another one (a package tool, a switch of a branch, an archive, a backup that
 comes back, a swap of two names, an edit in place that keeps the date), and
 which of the waiting requests goes on next. So requests overlap as they do on a
 network. In a third of the seeds requests fail, lose their answer, or are done
-seconds later. The feed can be late, and the daemon can stop.
+seconds later. The feed can be late, and the daemon can stop. With
+`VAPOR_DRIVE_MODEL_AWAY` this device is away for hours in some seeds, while the
+other one works on.
 
 At the end both sides come to rest, and a whole scan runs. Then these hold:
 
 - No content is gone that nobody removed or replaced: it is on a side, or in the
-  trash of this device.
+  trash of this device. With `VAPOR_DRIVE_MODEL_STRICT` the trash does not count.
 - Both sides hold the same files.
 - The work ends, none of it stays failed, and no thread of the daemon panicked.
 
@@ -354,15 +356,17 @@ runs a part of its longer tables, and the release gate all of them.
 that takes the wrong cloud object is silent as long as each content is still
 somewhere. When several files have one content, only their number counts. After a
 person removed or replaced a file, an equal file at the same path counts as that
-one for 30 seconds more, and as long as Vapor has work there. When another device
+one for 30 seconds more, and as long as Vapor has work there. The hours of an
+absence do not lengthen that. When another device
 removes a folder, a file that Vapor put into the trash from there less than a
 minute ago goes along. A file that is old until the next whole scan is told and
 not red (`VAPOR_DRIVE_MODEL_LATE`).
 
 **What the stand-in copies from the real service** (measured, see
 `provider-onboarding.md`): what a folder in the trash holds reads as live for
-2.5 seconds, two objects can have one name, no write is conditional, and each
-write gets its own time.
+2.5 seconds, two objects can have one name, no write is conditional, each write
+gets its own time, and each answer has a `Date`. While the device sleeps, the
+clock that measures a time stands still for the provider, as on a Mac.
 
 **A red seed.** The threads of the daemon take part, so the same seed can have
 another order the next time and be green. The run that was red prints all of it:
@@ -376,11 +380,13 @@ random work on Google Drive).
 | `VAPOR_DRIVE_MODEL_SEED`, `VAPOR_DRIVE_MODEL_THREADS` | The first seed, and how many runs go on at the same time |
 | `VAPOR_DRIVE_MODEL_ORDERS` | In how many orders the requests of each seed run |
 | `VAPOR_DRIVE_MODEL_FAULTS` | Each seed has requests that fail, and one in this many writes loses its answer or lands late. Without it, a third of the seeds has such requests, and there one in 12 fails in some way |
+| `VAPOR_DRIVE_MODEL_AWAY` | In one of this many seeds this device is away for 1, 30, or 72 hours: stopped, asleep, or with no connection. It mostly leaves with a write on its way. The other device works on, and in one of four such seeds the old place in the feed is lost |
 | `VAPOR_DRIVE_MODEL_STRICT` | Each file counts, also when its content is in another file or in the trash of this device |
 | `VAPOR_DRIVE_MODEL_LATE` | A file that is old until the next whole scan is red too |
 
 `scripts/perf.sh` runs seeds for four minutes from a new first seed each time
-(`VAPOR_PERF_DRIVE_MODEL_SECONDS`), and prints that seed.
+(`VAPOR_PERF_DRIVE_MODEL_SECONDS`), and prints that seed. It counts strictly, and
+in one of four seeds the device is away.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 

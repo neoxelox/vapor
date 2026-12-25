@@ -46,6 +46,8 @@ const LATE: &str = "VAPOR_DRIVE_MODEL_LATE";
 /// or lands late. Without it, a third of the seeds has such requests, and there one
 /// in 12 of all requests fails in some way.
 const FAULTS: &str = "VAPOR_DRIVE_MODEL_FAULTS";
+/// In one of this many seeds this device is away for hours. Without it, in none.
+const AWAY: &str = "VAPOR_DRIVE_MODEL_AWAY";
 
 // -- Google Drive in memory ---------------------------------------------
 
@@ -80,6 +82,12 @@ struct Book {
     lags: Rng,
     /// How long what a folder in the trash holds still reads as live.
     marks_after_ms: u64,
+    /// How long this device was away. The ledger does not count that time.
+    away_ms: u64,
+    /// How long it slept.
+    slept_ms: u64,
+    /// What the feed knows no more: Google Drive answers 410 for a place before it.
+    feed_from: usize,
     /// When each object went to the trash by a request for it.
     gone_at: BTreeMap<String, u64>,
     /// When Vapor put an object into the trash.
@@ -102,6 +110,17 @@ pub(super) struct Drive {
 fn md5_of(body: &[u8]) -> String {
     let digest = md5::Md5::digest(body);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The time in the form of the header that each answer of Google Drive has.
+fn http_date(ms: u64) -> String {
+    let text = rfc3339(ms);
+    let month: usize = text[5..7].parse().expect("a month");
+    let month = &"JanFebMarAprMayJunJulAugSepOctNovDec"[month * 3 - 3..month * 3];
+    let day = (ms / 86_400_000 % 7) as usize * 3;
+    let day = &"ThuFriSatSunMonTueWed"[day..day + 3];
+    let (year, of_month, time) = (&text[..4], &text[8..10], &text[11..19]);
+    format!("{day}, {of_month} {month} {year} {time} GMT")
 }
 
 /// A time as Google Drive writes it.
@@ -131,6 +150,32 @@ fn rfc3339(ms: u64) -> String {
 }
 
 impl Book {
+    /// Forgets the names and the objects of more than half a minute ago. Else an
+    /// absence keeps them, because its hours do not count.
+    fn forgets_what_is_old(&mut self) {
+        let now = self.awake_ms();
+        let is_new = |at_ms: u64| now < at_ms + 30_000;
+        self.ledger.renames.retain(|(_, at_ms, ..)| is_new(*at_ms));
+        self.put_away.retain(|_, at_ms| is_new(*at_ms));
+        for before in self.ledger.before.values_mut() {
+            before.retain(|(at_ms, ..)| is_new(*at_ms));
+        }
+    }
+
+    /// The time of the provider.
+    fn ahead(&self) -> vapor_providers::time::Ahead {
+        vapor_providers::time::Ahead {
+            by: Duration::from_millis(self.now_ms - self.began_ms),
+            asleep: Duration::from_millis(self.slept_ms),
+        }
+    }
+
+    /// The time without the hours in which this device was away. The ledger goes by
+    /// it: nothing that it waits for can happen in those.
+    fn awake_ms(&self) -> u64 {
+        self.now_ms - self.away_ms
+    }
+
     fn is_in_the_trash(&self, id: &str) -> bool {
         let mut at = self.objects.get(id);
         while let Some(object) = at {
@@ -149,7 +194,7 @@ impl Book {
         while let Some(object) = at.and_then(|id| self.objects.get(id)) {
             if object.trashed {
                 let put_away = self.put_away.get(&object.id);
-                return put_away.is_some_and(|at_ms| self.now_ms < at_ms + 60_000);
+                return put_away.is_some_and(|at_ms| self.awake_ms() < at_ms + 60_000);
             }
             at = Some(&object.parent);
         }
@@ -221,7 +266,12 @@ impl Book {
         if here == there || ledger.files[here].0 != ledger.files[there].0 {
             return;
         }
-        let gone = (ledger.files[here].1, ledger.files[there].1);
+        // A file that a person removed on the other side gives way too: Vapor holds
+        // the equal one for it.
+        let gone = (
+            ledger.files[here].1 || self.is_removed_there(here),
+            ledger.files[there].1 || self.is_removed(there),
+        );
         let user_has_the_other = self.is_here(there, Some(path));
         let user_has_it_twice = self.is_here(here, Some(path));
         let other_object = self.object_with(here, Some(&id));
@@ -230,10 +280,20 @@ impl Book {
         match (gone, user_has_the_other, other_object) {
             ((true, true), ..) => {}
             ((true, false), ..) | ((false, false), false, Some(_)) => {
+                if gone.0 && !ledger.files[here].1 {
+                    let why = format!("the other device removed it, and {id} is there");
+                    ledger.is_gone(Some(here), &why);
+                }
                 ledger.here.insert(path.to_string(), there);
                 ledger.says(there, format!("{path} here has it, and not file {here}"));
             }
             ((false, true), ..) => {
+                if !ledger.files[there].1 {
+                    ledger.is_gone(
+                        Some(there),
+                        &format!("the user removed it, and {id} goes on"),
+                    );
+                }
                 ledger.says(here, format!("{id} at {path} has it, and not file {there}"));
                 ledger.there.insert(id, here);
             }
@@ -280,6 +340,20 @@ impl Book {
         here.any(|(at, held)| *held == file && Some(at.as_str()) != path && !is_left(at))
     }
 
+    /// Whether the user removed the file, and has it nowhere. The cloud can still have
+    /// it, until Vapor carries the removal.
+    fn is_removed(&self, file: usize) -> bool {
+        let mut removals = self.ledger.left_here.values().filter(|act| !act.moved);
+        removals.any(|act| act.file == Some(file)) && !self.is_here(file, None)
+    }
+
+    /// Whether the other device removed the file, and the cloud has it nowhere. This
+    /// device can still have it, until Vapor carries the removal.
+    fn is_removed_there(&self, file: usize) -> bool {
+        let mut removals = self.ledger.left_there.values().filter(|act| !act.moved);
+        removals.any(|act| act.file == Some(file)) && self.object_with(file, None).is_none()
+    }
+
     /// Another object than `id` that holds the file. An object at a place from
     /// which the user took this file counts no more: Vapor still has to empty it.
     fn object_with(&self, file: usize, id: Option<&str>) -> Option<String> {
@@ -313,17 +387,29 @@ impl Book {
         let gone = file.filter(|file| !self.stands(*file, None, None));
         self.ledger
             .is_gone(gone, &format!("the user took it at {path}"));
-        self.user_acts(path, body, Act::of_the_user(self.now_ms, file));
+        self.user_acts(path, body, Act::of_the_user(self.awake_ms(), file));
     }
 
     /// The user took `file` away from `path`. Vapor does the same in the cloud,
     /// at the path that the folder has there.
     fn user_acts(&mut self, path: &str, body: &[u8], act: Act) {
-        for at in self.ledger.also_at(Who::Cloud, path, self.now_ms) {
+        for at in self.ledger.also_at(Who::Cloud, path, self.awake_ms()) {
             let copied = at != path;
             let act = Act { copied, ..act };
             copy_an_act(&mut self.ledger.left_here, (at, body.to_vec()), act);
         }
+    }
+
+    /// The user saves `body` at `path`, over `old`. The same text again makes no other
+    /// file: Vapor has it as a file that did not change.
+    fn user_saves(&mut self, path: &str, old: Option<Vec<u8>>, body: &[u8]) {
+        if old.as_deref() == Some(body) {
+            return;
+        }
+        if let Some(old) = old {
+            self.user_takes(path, &old);
+        }
+        self.user_makes(path, body);
     }
 
     fn user_makes(&mut self, path: &str, body: &[u8]) {
@@ -338,17 +424,18 @@ impl Book {
         self.ledger.was_at.insert((path.to_string(), body), file);
     }
 
-    fn user_moves(&mut self, from: &str, to: &str, body: &[u8]) {
+    fn user_moves(&mut self, from: &str, to: &str, body: &[u8]) -> Option<usize> {
         self.joins(from);
         let file = self.file_at(from, body);
         self.ledger.here.remove(from);
-        self.user_acts(from, body, Act::of_the_user(self.now_ms, file).a_move());
+        self.user_acts(from, body, Act::of_the_user(self.awake_ms(), file).a_move());
         if let Some(file) = file {
             // The other device can have taken the old place just before. The user
             // has the file, so it is gone only when Vapor takes it too.
             self.ledger.is_back(file);
             self.user_has(to, file);
         }
+        file
     }
 
     /// The other device takes the content of the object `id` away.
@@ -383,11 +470,11 @@ impl Book {
             .left_in
             .insert((id.to_string(), body.clone()), act);
         let before = self.ledger.before.get(id).into_iter().flatten();
-        let before = before.filter(|(at_ms, ..)| self.now_ms < at_ms + 60_000);
+        let before = before.filter(|(at_ms, ..)| self.awake_ms() < at_ms + 60_000);
         let before = before.map(|(_, path, body)| (path.clone(), body.clone()));
         let left: Vec<_> = before.chain([(path.clone(), body.clone())]).collect();
         for (old_path, old_body) in left {
-            for at in self.ledger.also_at(Who::Here, &old_path, self.now_ms) {
+            for at in self.ledger.also_at(Who::Here, &old_path, self.awake_ms()) {
                 let copied = at != path || old_body != body;
                 let act = Act { copied, ..act };
                 copy_an_act(&mut self.ledger.left_there, (at, old_body.clone()), act);
@@ -434,7 +521,18 @@ impl Book {
     fn vapor_removed(&mut self, id: &str) {
         let body = self.objects[id].body.clone();
         let path = self.path_of(id).unwrap_or_default();
-        self.follows_the_user(id, path, body);
+        self.follows_the_user(id, path.clone(), body.clone());
+        // An act is over when Vapor removed the very file of it, or an equal one in its
+        // place. One that comes there after that is another one. After a save, Vapor can
+        // save over an equal one again.
+        let Some(file) = self.ledger.known(self.ledger.there.get(id), &body) else {
+            return;
+        };
+        self.ledger.ends_the_move(&path, &body, file);
+        if !self.stands(file, None, Some(id)) {
+            let acts = &mut self.ledger.left_here;
+            acts.retain(|(at, _), act| *at != path && (act.moved || act.file != Some(file)));
+        }
     }
 
     /// Vapor replaced or removed the content `body` of the object `id` at `path`.
@@ -444,11 +542,15 @@ impl Book {
         let Some(file) = self.ledger.known(self.ledger.there.get(id), &body) else {
             return;
         };
-        if self.stands(file, None, Some(id)) {
-            return;
-        }
         let acts = &self.ledger.left_here;
         let act = acts.get(&(path.clone(), body));
+        if self.stands(file, None, Some(id)) {
+            let of_the_user = act.is_some_and(|act| !act.moved && act.file == Some(file));
+            if of_the_user && self.has_only_old_places(file, id) {
+                self.ledger.only_old.insert(file);
+            }
+            return;
+        }
         let of_the_path = act.is_some_and(|act| act.takes(file));
         // The user removed it at another place, and this was its last one.
         let mut removals = acts.values().filter(|act| !act.moved);
@@ -459,6 +561,20 @@ impl Book {
                 .ledger
                 .says(file, format!("{why}, and no act explains it")),
         }
+    }
+
+    /// Whether the user has the file only where the other device took it away, and no
+    /// object but `id` holds it. Vapor still has to empty these places.
+    fn has_only_old_places(&self, file: usize, id: &str) -> bool {
+        let ledger = &self.ledger;
+        let body = &ledger.files[file].0;
+        let is_old = |at: &String| {
+            let act = ledger.left_there.get(&(at.clone(), body.clone()));
+            act.is_some_and(|act| act.moved && act.file == Some(file))
+        };
+        let mut places = ledger.here.iter().filter(|(_, held)| **held == file);
+        let is_a_copy = !ledger.by_hand.contains(&file) && places.all(|(at, _)| is_old(at));
+        is_a_copy && self.object_with(file, Some(id)).is_none()
     }
 
     /// Which files stand in the cloud now.
@@ -477,14 +593,26 @@ impl Book {
         if before.is_some() || from.is_some() {
             let old_path = from.clone().unwrap_or(path.clone());
             let old_body = before.clone().unwrap_or(body.clone());
+            let now = self.awake_ms();
             let all = self.ledger.before.entry(id.to_string()).or_default();
-            all.push((self.now_ms, old_path, old_body));
+            all.push((now, old_path, old_body));
         }
         if let Some(before) = before.filter(|before| *before != body) {
             self.follows_the_user(id, path.clone(), before);
         }
+        let from = from.filter(|from| *from != path);
+        let has_a_new_name = from.is_some();
+        if let Some((from, file)) = from.zip(self.ledger.there.get(id).copied()) {
+            self.ledger.ends_the_move(&from, &body, file);
+        }
+        // The object of a file that the user removed goes on as an equal file.
+        let removed = self.ledger.known(self.ledger.there.get(id), &body);
+        if let Some(file) = removed.filter(|file| has_a_new_name && self.is_removed(*file)) {
+            let why = format!("the user removed it, and {id} goes on at {path}");
+            self.ledger.is_gone(Some(file), &why);
+        }
         // What another device did with the object goes to the new name too.
-        if from.is_some_and(|from| from != path) {
+        if has_a_new_name {
             for ((of, _), act) in &mut self.ledger.left_in {
                 act.carried &= of != id;
             }
@@ -496,16 +624,24 @@ impl Book {
             // The user had it at this path, and took it away before it was up.
             let act = ledger.left_here.get(&(path.clone(), body.clone()));
             let of_the_act = act.and_then(|act| act.file).filter(|file| stays(file));
-            // It is in a copy that the user did not make, and nowhere else.
+            // It is in a copy that the user did not make, and nowhere else. One that a
+            // person removed needs no copy.
             let has_no_place = |file: &usize| !self.stands(*file, None, Some(id));
-            let in_a_copy =
-                || (0..ledger.files.len()).find(|file| stays(file) && has_no_place(file));
+            let in_a_copy = || {
+                let all = 0..ledger.files.len();
+                let all = all.filter(|file| stays(file) && has_no_place(file));
+                all.min_by_key(|file| self.is_removed(*file))
+            };
             // The folder can have another name on one of the sides.
             let at_that_place = || {
                 let mut here = ledger.here.iter().filter(|(_, file)| stays(file));
                 here.find(|(at, _)| {
-                    ledger.also_at(Who::Cloud, at, self.now_ms).contains(&path)
-                        || ledger.also_at(Who::Here, &path, self.now_ms).contains(*at)
+                    ledger
+                        .also_at(Who::Cloud, at, self.awake_ms())
+                        .contains(&path)
+                        || ledger
+                            .also_at(Who::Here, &path, self.awake_ms())
+                            .contains(*at)
                 })
             };
             let of_the_user = || ledger.here.values().copied().find(|file| stays(file));
@@ -526,6 +662,27 @@ impl Book {
         }
         self.joins(&path);
         self.note_the_places();
+    }
+
+    /// Vapor gave the folder `id` another name or place, and with it all files in it.
+    fn vapor_moved_the_folder(&mut self, id: &str, from: Option<String>) {
+        let (Some(from), Some(to)) = (from, self.path_of(id)) else {
+            return;
+        };
+        for each in self.tree(id) {
+            let path = self.path_of(&each).unwrap_or_default();
+            let old = format!("{from}{}", &path[to.len()..]);
+            let body = self.objects[&each].body.clone();
+            if let Some(file) = self
+                .ledger
+                .there
+                .get(&each)
+                .copied()
+                .filter(|_| old != path)
+            {
+                self.ledger.ends_the_move(&old, &body, file);
+            }
+        }
     }
 
     fn children(&self, parent: &str) -> Vec<&Object> {
@@ -878,8 +1035,7 @@ impl Drive {
 
     fn answer(&self, request: &HttpRequest) -> HttpResponse {
         let mut book = self.book();
-        let ahead = book.now_ms - book.began_ms;
-        vapor_providers::time::run_ahead_by(Duration::from_millis(ahead));
+        vapor_providers::time::run_ahead_by(book.ahead());
         let (address, query) = request.url.split_once('?').unwrap_or((&request.url, ""));
         let uploads = address.starts_with(UPLOAD);
         let endpoint = address
@@ -887,7 +1043,10 @@ impl Drive {
             .trim_start_matches(API)
             .to_string();
         let parts: Vec<&str> = endpoint.split('/').collect();
-        let missing = || json_answer(404, &json!({"error": {"code": 404}}));
+        let missing = || {
+            let errors = json!([{"domain": "global", "reason": "notFound"}]);
+            json_answer(404, &json!({"error": {"code": 404, "errors": errors}}))
+        };
         match (request.method, parts.as_slice()) {
             ("GET", ["about"]) => {
                 json_answer(200, &json!({"user": {"permissionId": "the-account"}}))
@@ -899,6 +1058,9 @@ impl Drive {
                 let from: usize = parameter(query, "pageToken")
                     .and_then(|token| token.parse().ok())
                     .expect("a token");
+                if from < book.feed_from {
+                    return json_answer(410, &json!({"error": {"code": 410}}));
+                }
                 let now = book.now_ms;
                 let shown = book.log[from..]
                     .iter()
@@ -1049,7 +1211,7 @@ impl Drive {
                 let (is_gone, folder) = (object.trashed, object.folder);
                 let before = body.is_some().then(|| object.body.clone());
                 if is_gone && !was_gone {
-                    let now = book.now_ms;
+                    let now = book.awake_ms();
                     book.put_away.insert(id.clone(), now);
                 }
                 book.writes.push(line);
@@ -1061,7 +1223,8 @@ impl Drive {
                 match (folder, is_gone) {
                     (false, false) => book.vapor_wrote(&id, before, from),
                     (false, true) => book.vapor_removed(&id),
-                    (true, _) => {}
+                    (true, false) => book.vapor_moved_the_folder(&id, from),
+                    (true, true) => {}
                 }
                 let now = book.describe(&book.objects[&id]);
                 json_answer(200, &now)
@@ -1228,7 +1391,11 @@ impl HttpTransport for Drive {
             Fault::Busy => Ok(json_answer(503, &json!({"error": {"code": 503}}))),
         };
         self.gate.is_done();
-        answer
+        let date = ("Date".to_string(), http_date(self.book().now_ms));
+        answer.map(|mut answer| {
+            answer.headers.push(date);
+            answer
+        })
     }
 }
 
@@ -1541,6 +1708,11 @@ struct Ledger {
     there: BTreeMap<String, usize>,
     /// Which file was the last one with a content at a path, on either side.
     was_at: BTreeMap<(String, Vec<u8>), usize>,
+    /// The files that the user replaced or removed at the place that the other device
+    /// gave them. This device can still have them at an old place.
+    only_old: BTreeSet<usize>,
+    /// The files that the user gave another place, and not with a folder.
+    by_hand: BTreeSet<usize>,
     /// What the user, or the other device, took away from a path, until Vapor has
     /// done the same on the other side. In that time an edit can go over a copy of
     /// the version that it began with, and a removal can take an equal copy along.
@@ -1686,22 +1858,33 @@ impl Ledger {
     /// sets have the contents that are at the path of an act on each side, and
     /// `kept` the files that stand in the cloud. `only_there` has those of them
     /// that are not at that path on this device.
+    ///
+    /// `is_owed` says that the index of Vapor still has the content at the path, and
+    /// that the user has it there no more. Vapor carries the act on that evidence, also
+    /// when the path was empty in the cloud for a moment and an equal file came there.
     fn end_acts(
         &mut self,
-        now_ms: u64,
-        feed_taken: usize,
+        (now_ms, feed_taken): (u64, usize),
         busy: &[String],
         places: &BTreeMap<String, String>,
         [on_this_device, in_the_cloud]: [&BTreeSet<(String, Vec<u8>)>; 2],
         [kept, only_there]: [&BTreeSet<usize>; 2],
+        is_owed: &dyn Fn(&str, &[u8]) -> bool,
     ) {
-        let is_busy = |path: &str| {
-            let above = |one: &str, other: &str| {
-                one.is_empty() || other == one || other.starts_with(&format!("{one}/"))
-            };
-            busy.iter()
-                .any(|busy| above(busy, path) || above(path, busy))
+        let above = |one: &str, other: &str| {
+            one.is_empty() || other == one || other.starts_with(&format!("{one}/"))
         };
+        let waits_at = |all: &[String], path: &str| {
+            let mut all = all.iter();
+            all.any(|busy| above(busy, path) || above(path, busy))
+        };
+        let is_busy = |path: &str| waits_at(busy, path);
+        // Work under a name goes to the object, also when the other device gave it
+        // another name meanwhile.
+        let goes_to = busy
+            .iter()
+            .flat_map(|path| self.also_at(Who::Cloud, path, now_ms));
+        let goes_to: Vec<String> = goes_to.collect();
         let is_open = |act: &mut Act| {
             if act.changes.is_some_and(|changes| feed_taken >= changes) {
                 act.heard_ms.get_or_insert(now_ms);
@@ -1721,7 +1904,9 @@ impl Ledger {
             // decide yet.
             let is_elsewhere =
                 !act.moved && act.file.is_some_and(|file| only_there.contains(&file));
-            open || waits || is_elsewhere || is_busy(path)
+            // At rest, a row that is still there is no evidence.
+            let is_owed = || !busy.is_empty() && is_owed(path, body);
+            open || waits || is_elsewhere || waits_at(&goes_to, path) || is_owed()
         });
         self.left_there.retain(|(path, body), act| {
             let at = (path.clone(), body.clone());
@@ -1804,10 +1989,27 @@ impl Ledger {
             acts.any(|(id, left)| *left == body && places.get(id).is_some_and(|at| at == path));
         let act = self.left_there.get(&(path.to_string(), body));
         let of_the_path = act.is_some_and(|act| act.takes(file));
+        let of_the_user = self.only_old.contains(&file);
         let why = format!("Vapor took it here at {path}");
-        match of_the_file || of_the_object || of_the_path {
-            true => self.is_gone(Some(file), &why),
+        match of_the_file || of_the_object || of_the_path || of_the_user {
+            true => {
+                self.is_gone(Some(file), &why);
+                // One act takes one file.
+                let acts = &mut self.left_there;
+                acts.retain(|(at, _), act| at != path && act.file != Some(file));
+                self.left_in.retain(|_, act| act.file != Some(file));
+            }
             false => self.says(file, format!("{why}, and no act explains it")),
+        }
+    }
+
+    /// Vapor took the object of `file` away from `path`. When the user moved the file
+    /// from there, that act is over.
+    fn ends_the_move(&mut self, path: &str, body: &[u8], file: usize) {
+        let at = (path.to_string(), body.to_vec());
+        let act = self.left_here.get(&at);
+        if act.is_some_and(|act| act.moved && act.file == Some(file)) {
+            self.left_here.remove(&at);
         }
     }
 
@@ -1821,6 +2023,7 @@ impl Ledger {
 
     /// A person moved a file that was gone. It is gone only when Vapor takes it.
     fn is_back(&mut self, file: usize) {
+        self.only_old.remove(&file);
         if std::mem::take(&mut self.files[file].1) {
             self.says(file, "not gone: a person moved it".to_string());
         }
@@ -1858,6 +2061,64 @@ struct Plan {
     /// How long the feed can take.
     lag_ms: u64,
     faults: bool,
+    away: Option<Away>,
+}
+
+/// This device is away for hours, and the other one works on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Away {
+    /// Before which step it goes.
+    at: usize,
+    hours: u64,
+    how: How,
+    /// Google Drive does not know the old place in the feed any more.
+    feed_is_lost: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    /// The daemon does not run. The user can work on this device.
+    Stopped,
+    /// The lid is closed: the daemon keeps its memory, and its clock stands still.
+    Asleep,
+    /// The daemon runs and the user can work, and no request gets through.
+    Offline,
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let feed = if self.feed_is_lost { "lost" } else { "kept" };
+        write!(f, "{}-{}-{:?}-{feed}", self.at, self.hours, self.how)
+    }
+}
+
+impl Away {
+    /// An absence in one of `one_in` seeds. It has numbers of its own, so the steps
+    /// of a seed stay what they are.
+    fn of(seed: u64, one_in: u64, steps: usize) -> Option<Self> {
+        let mut rng = Rng(seed ^ 0x00a3_a7a1);
+        rng.one_in(one_in as usize).then(|| Self {
+            at: rng.below(steps + 1),
+            hours: rng.pick(&[1, 30, 72]),
+            how: rng.pick(&[How::Stopped, How::Asleep, How::Offline]),
+            feed_is_lost: rng.one_in(4),
+        })
+    }
+
+    /// The words that `Display` writes.
+    fn read(said: &str) -> Self {
+        let parts: Vec<&str> = said.split('-').collect();
+        let hows = [How::Stopped, How::Asleep, How::Offline];
+        let mut hows = hows.into_iter();
+        Self {
+            at: parts[0].parse().expect("a step"),
+            hours: parts[1].parse().expect("hours"),
+            how: hows
+                .find(|how| format!("{how:?}") == parts[2])
+                .expect("a kind of absence"),
+            feed_is_lost: parts[3] == "lost",
+        }
+    }
 }
 
 impl Plan {
@@ -1901,6 +2162,7 @@ impl Plan {
             from: seed,
             kept: (0..script.len()).collect(),
             seed,
+            away: number(AWAY).and_then(|one_in| Away::of(seed, one_in, script.len())),
             script,
             lag_ms: rng.pick(&[0, 0, 2_000, 8_000]),
             faults: rng.one_in(3) || number(FAULTS).is_some(),
@@ -1921,7 +2183,11 @@ impl std::fmt::Display for Plan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kept: Vec<String> = self.kept.iter().map(usize::to_string).collect();
         let (from, order, lag_ms, faults) = (self.from, self.seed, self.lag_ms, self.faults);
-        write!(f, "{from}:{order}:{lag_ms}:{faults}:{}", kept.join(","))
+        write!(f, "{from}:{order}:{lag_ms}:{faults}:{}", kept.join(","))?;
+        match self.away {
+            Some(away) => write!(f, ":{away}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1932,6 +2198,7 @@ impl Plan {
         plan.seed = parts[1].parse().expect("an order");
         plan.lag_ms = parts[2].parse().expect("a time");
         plan.faults = parts[3] == "true";
+        plan.away = parts.get(5).map(|said| Away::read(said));
         if parts[4] != "all" {
             let steps = parts[4].split(',');
             plan.kept = steps.map(|at| at.parse().expect("a step")).collect();
@@ -2020,6 +2287,15 @@ impl Run {
         self.device.running().runtime.enable_transfer_workers(None);
     }
 
+    /// The end of a daemon that quits: it saves what it has in memory. Without it, the
+    /// daemon ends as in a crash.
+    fn quits(&mut self) {
+        self.tell("Quits".to_string());
+        let now = self.now();
+        let runtime = &mut self.device.running().runtime;
+        runtime.flush_for_shutdown(now).expect("the last save");
+    }
+
     fn restart(&mut self) {
         self.drive.gate.set_open(true);
         self.device.stop();
@@ -2032,8 +2308,7 @@ impl Run {
         book.ledger.at_ms = book.now_ms - book.began_ms;
         drop(book);
         self.drive.do_what_is_late();
-        let ahead = self.device.now_ms + advance_ms - self.drive.book().began_ms;
-        vapor_providers::time::run_ahead_by(Duration::from_millis(ahead));
+        vapor_providers::time::run_ahead_by(self.drive.book().ahead());
         let report = self.device.tick(advance_ms);
         let at = self.device.now_ms - self.drive.book().began_ms;
         self.tell(format!("  -- {}.{:03} s", at / 1_000, at % 1_000));
@@ -2044,14 +2319,14 @@ impl Run {
             let name = self.name_of(&path);
             self.tell(format!("       in work: {name} {kind:?} {stage:?}"));
         }
-        self.keep_the_ledger();
+        self.keep_the_ledger(0);
         self.settle();
         report.staged_executor.active_total == 0
     }
 
-    /// Tells the ledger which files Vapor took away on this device, and which
-    /// acts of a person it has done.
-    fn keep_the_ledger(&self) {
+    /// Tells the ledger which files Vapor took away on this device, and which acts of
+    /// a person it has done, as if it was `later_ms` later.
+    fn keep_the_ledger(&self, later_ms: u64) {
         let runtime = self.device.runtime();
         let waits = runtime
             .state_db()
@@ -2091,7 +2366,7 @@ impl Run {
                 let now = std::fs::read(self.device.local(at));
                 !book.ledger.here.contains_key(at) && now.is_ok_and(|now| now == *body)
             };
-            let now_ms = book.now_ms;
+            let now_ms = book.awake_ms();
             let mut new = book.ledger.also_at(Who::Cloud, &path, now_ms);
             // Or it is in a conflict copy next to its old path.
             let copies: Vec<String> = new.iter().flat_map(|at| self.copies_of(at)).collect();
@@ -2106,7 +2381,9 @@ impl Run {
             let stands = book.stands(file, Some(&path), None);
             book.ledger.vapor_took(&path, &places, stands);
         }
-        let (now_ms, feed_taken) = (book.now_ms, book.feed_taken);
+        let (now_ms, feed_taken) = (book.awake_ms() + later_ms, book.feed_taken);
+        let kept = book.files_in_the_cloud();
+        book.ledger.only_old.retain(|file| !kept.contains(file));
         let ledger = &book.ledger;
         let of_paths = ledger.left_here.iter().chain(&ledger.left_there);
         let of_objects = ledger.left_in.iter().filter_map(|((id, body), act)| {
@@ -2128,7 +2405,6 @@ impl Run {
         let on_this_device = asked.iter().filter(is_here).cloned().collect();
         let in_the_cloud = asked.iter().filter(is_there).cloned().collect();
         let sides = [&on_this_device, &in_the_cloud];
-        let kept = book.files_in_the_cloud();
         let removed = ledger.left_here.values().filter(|act| !act.moved);
         let removed: BTreeSet<usize> = removed.filter_map(|act| act.file).collect();
         let of_the_removed = ledger
@@ -2143,14 +2419,20 @@ impl Run {
             })
             .map(|(_, file)| *file)
             .collect();
+        let is_owed = |path: &str, body: &[u8]| {
+            let here = self.device.local(path);
+            let is_back = std::fs::read(&here).is_ok_and(|now| now == body);
+            let row = runtime.state_db().synced_row(&here).expect("a row");
+            !is_back && row.is_some_and(|row| row.content_hash.ends_with(&md5_of(body)))
+        };
         let ledger = &mut book.ledger;
         ledger.end_acts(
-            now_ms,
-            feed_taken,
+            (now_ms, feed_taken),
             &busy,
             &places,
             sides,
             [&kept, &only_there],
+            &is_owed,
         );
     }
 
@@ -2257,6 +2539,7 @@ impl Run {
             script: Vec::new(),
             lag_ms: 0,
             faults: false,
+            away: None,
         };
         Self::new(&plan, Told::default())
     }
@@ -2267,6 +2550,22 @@ impl Run {
         let mut waiting = state.waiting.iter();
         let found = waiting.find(|(_, waiting)| is_one_of(&waiting.label, label));
         *found.expect("a request that waits").0
+    }
+
+    /// The same as [`Self::run_up_to`], for a request that has to come. When it does
+    /// not, the test says what came in its place.
+    fn reaches(&mut self, label: &str, held: Option<u64>, step_ms: u64) {
+        if !self.run_up_to(label, held, step_ms) {
+            let told = self.told.lock().expect("lines");
+            let repeats = |line: &&String| {
+                let line = line.trim_start();
+                ["-- ", "in work", "GET changes"]
+                    .iter()
+                    .any(|word| line.starts_with(word))
+            };
+            let all: Vec<&String> = told.iter().filter(|line| !repeats(line)).collect();
+            panic!("no request comes with {label}:\n{all:#?}");
+        }
     }
 
     /// Lets every request but `held` go on, in steps of `step_ms`, until one
@@ -2545,10 +2844,7 @@ impl Run {
                     return false;
                 }
                 let mut book = self.drive.book();
-                if let Some(old) = old {
-                    book.user_takes(path, &old);
-                }
-                book.user_makes(path, body.as_bytes());
+                book.user_saves(path, old, body.as_bytes());
                 drop(book);
                 self.written += 1;
                 let at = match at_one_time {
@@ -2568,8 +2864,7 @@ impl Run {
                 std::fs::write(&target, body).expect("the new content");
                 set_time(&target, date.expect("a date"));
                 let mut book = self.drive.book();
-                book.user_takes(path, &old);
-                book.user_makes(path, body.as_bytes());
+                book.user_saves(path, Some(old), body.as_bytes());
                 drop(book);
                 self.touched(&target, FsEventKind::Modified);
                 true
@@ -2615,9 +2910,12 @@ impl Run {
                     }
                     for (name, body) in &files {
                         let new = format!("{new_name}{}", &name[old_name.len()..]);
-                        book.user_moves(name, &new, body);
+                        let file = book.user_moves(name, &new, body);
+                        // Only its own folder moves an old copy along by chance.
+                        let by_hand = file.filter(|_| *name == old_name);
+                        book.ledger.by_hand.extend(by_hand);
                     }
-                    let now = book.now_ms;
+                    let now = book.awake_ms();
                     let ledger = &mut book.ledger;
                     ledger.carry(Who::Here, now, &old_name, &new_name);
                     drop(book);
@@ -2689,6 +2987,9 @@ impl Run {
                 let body = body.clone();
                 match there {
                     Some(id) if book.objects[&id].folder => return false,
+                    Some(id) if book.objects[&id].body == body.as_bytes() => {
+                        book.write(&id, body.into_bytes());
+                    }
                     Some(id) => {
                         book.other_takes(&id);
                         book.write(&id, body.into_bytes());
@@ -2744,7 +3045,7 @@ impl Run {
                     return false;
                 }
                 book.other_moves(&id);
-                let now = book.now_ms;
+                let now = book.awake_ms();
                 book.ledger.carry(Who::Cloud, now, from, to);
                 let object = book.objects.get_mut(&id).expect("an object");
                 (object.parent, object.name) = (parent, name);
@@ -2801,9 +3102,16 @@ impl Run {
     }
 
     /// The work of the script, with requests and time between its steps.
-    fn work(&mut self, script: &Script) {
-        for (who, step) in script {
-            self.step(*who, step);
+    fn work(&mut self, script: &Script, away: Option<Away>) {
+        let mut left: VecDeque<_> = script.iter().cloned().collect();
+        for at in 0..=script.len() {
+            if let Some(away) = away.filter(|away| away.at == at) {
+                self.goes_away(away, &mut left);
+            }
+            let Some((who, step)) = left.pop_front() else {
+                break;
+            };
+            self.step(who, &step);
             // Most steps of a tool follow each other at once.
             let moves = match self.rng.below(6) {
                 0 => self.rng.below(60),
@@ -2827,6 +3135,148 @@ impl Run {
         self.faults = false;
     }
 
+    /// This device is away. The other one works on in that time, and the user too
+    /// when they can. What they do comes out of `left`.
+    fn goes_away(&mut self, away: Away, left: &mut VecDeque<(Who, Step)>) {
+        // It leaves in the middle of its work, and mostly with a write on its way.
+        let with_a_write = !self.rng.one_in(4);
+        for _ in 0..if with_a_write {
+            200
+        } else {
+            self.rng.below(60)
+        } {
+            let writes = |one: &Waiting| one.writes;
+            if with_a_write && self.drive.gate.state().waiting.values().any(writes) {
+                break;
+            }
+            if self.rng.one_in(3) || !self.grant(true) {
+                let step = self.rng.pick(&[20, 100, 250, 250, 1_000, 2_000]);
+                self.tick(step);
+            }
+        }
+        // What Vapor has done is over by then: hours later it excuses nothing. An act
+        // of a moment ago can still have its work before it.
+        self.keep_the_ledger(0);
+        self.keep_the_ledger(20_000);
+        self.drive.book().forgets_what_is_old();
+        self.tell(format!("Away {away:?}"));
+        // Nobody works on a device that sleeps, and none starts the daemon.
+        let can_be = |(who, step): &(Who, Step)| match who {
+            Who::Here => away.how != How::Asleep && !matches!(step, Step::Restart),
+            Who::Cloud => true,
+        };
+        // The steps of one side stay in their order.
+        let mut steps = Vec::new();
+        let mut here_waits = false;
+        let count = self.rng.below(left.len() + 1);
+        for _ in 0..left.len() {
+            let one = left.pop_front().expect("a step");
+            let waits = steps.len() >= count || !can_be(&one) || here_waits && one.0 == Who::Here;
+            here_waits |= waits && one.0 == Who::Here;
+            match waits {
+                true => left.push_back(one),
+                false => steps.push(one),
+            }
+        }
+        let count = steps.len();
+        match away.how {
+            // What waits at the gate is done or lost, and nobody reads the answer.
+            How::Stopped => {
+                if self.rng.one_in(2) {
+                    self.lose_what_waits(away.hours);
+                }
+                self.drive.gate.set_open(true);
+                if self.rng.one_in(2) {
+                    self.quits();
+                }
+                self.device.stop();
+            }
+            // The lid closes on requests that are about to go out, or on ones that went.
+            How::Asleep if self.rng.one_in(3) => {}
+            How::Asleep | How::Offline => self.lose_what_waits(away.hours),
+        }
+        let part_ms = away.hours * 3_600_000 / (count as u64 + 1);
+        for part in 0..=count {
+            match away.how {
+                How::Offline => {
+                    for _ in 0..12 {
+                        self.drive.book().away_ms += part_ms / 12;
+                        self.tick(part_ms / 12);
+                        self.lose_what_waits(away.hours);
+                    }
+                }
+                How::Stopped | How::Asleep => self.sleeps_for(part_ms),
+            }
+            if let Some((who, step)) = steps.get(part) {
+                self.step(*who, step);
+            }
+        }
+        if away.feed_is_lost {
+            let mut book = self.drive.book();
+            book.feed_from = book.log.len();
+        }
+        if away.how == How::Stopped {
+            self.start();
+        }
+        self.tell("Back".to_string());
+        // The end of the run waits for what is late.
+        let soon = self.device.now_ms + 1_800_000;
+        for (at, _) in self.drive.late.lock().expect("requests").iter_mut() {
+            *at = soon.min(*at);
+        }
+        // What waited goes out now. Its answer can be lost too, and the daemon can stop.
+        if away.how == How::Asleep && self.rng.one_in(2) {
+            self.lose_what_waits(1);
+            if self.rng.one_in(2) {
+                self.restart();
+            }
+        }
+    }
+
+    /// The hours pass for the other device and for Google Drive only.
+    fn sleeps_for(&mut self, ms: u64) {
+        self.device.now_ms += ms;
+        let mut book = self.drive.book();
+        book.now_ms = self.device.now_ms;
+        book.away_ms += ms;
+        book.slept_ms += ms;
+        drop(book);
+        self.drive.do_what_is_late();
+    }
+
+    /// The connection breaks. Each request that waits gets no answer, and Google
+    /// Drive has done it, or does it later, or never.
+    fn lose_what_waits(&mut self, hours: u64) {
+        let waits: Vec<(u64, Waiting)> = {
+            let state = self.drive.gate.state();
+            let mut waits: Vec<_> = state
+                .waiting
+                .iter()
+                .map(|(at, one)| (*at, one.clone()))
+                .collect();
+            waits.sort_by(|left, right| (&left.1.label, left.0).cmp(&(&right.1.label, right.0)));
+            waits
+        };
+        for (ticket, waiting) in waits {
+            let fault = match waiting.writes {
+                true => {
+                    // Google Drive carries out no request that is a day old.
+                    let later = Fault::Late(hours.min(24) * 1_800_000);
+                    self.rng.pick(&[
+                        Fault::NotMade,
+                        Fault::NotMade,
+                        Fault::AnswerLost,
+                        Fault::Late(6_000),
+                        later,
+                    ])
+                }
+                false => Fault::NotMade,
+            };
+            self.tell(format!("    {} ({fault:?})", waiting.label));
+            self.let_go(ticket, fault);
+        }
+    }
+
     /// The name and the content of each file, here and in the cloud.
     fn both_sides(&self) -> (Files, Files) {
         let text = |body: Vec<u8>| String::from_utf8_lossy(&body).into_owned();
@@ -2840,6 +3290,17 @@ impl Run {
         here.sort();
         there.sort();
         (here, there)
+    }
+
+    /// The user asks for a scan of everything.
+    fn asks_for_a_scan(&mut self) {
+        let (root, now) = (self.device.watch_root.clone(), self.now());
+        let runtime = &mut self.device.running().runtime;
+        let scan = [(root, PendingIntentKind::ReconcileSubtree, now)];
+        let queue = runtime.state_db_mut();
+        queue
+            .enqueue_intents_coalesced(&scan, crate::safeguards::IntentSource::Fresh)
+            .expect("queue a scan");
     }
 
     /// What is wrong at the end.
@@ -2871,16 +3332,7 @@ impl Run {
                 if here != there && !asks {
                     self.tell(format!("LATE: here {here:?}, in the cloud {there:?}"));
                 }
-                let (root, now) = (self.device.watch_root.clone(), self.now());
-                self.device
-                    .running()
-                    .runtime
-                    .state_db_mut()
-                    .enqueue_intents_coalesced(
-                        &[(root, PendingIntentKind::ReconcileSubtree, now)],
-                        crate::safeguards::IntentSource::Fresh,
-                    )
-                    .expect("queue a scan");
+                self.asks_for_a_scan();
             }
         }
         let (here, there) = self.both_sides();
@@ -2957,7 +3409,7 @@ fn run(plan: &Plan) -> (Vec<String>, Vec<String>) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut run = Run::new(plan, told.clone());
         run.strict = std::env::var(STRICT).is_ok();
-        run.work(&plan.script);
+        run.work(&plan.script, plan.away);
         run.judge()
     }));
     let wrong = result.unwrap_or_else(|panic| {
@@ -3148,7 +3600,15 @@ fn an_act_stays_open_until_vapor_has_carried_it() {
         let places = BTreeMap::from([("id".to_string(), "a.txt".to_string())]);
         let sides = [here, &BTreeSet::new()];
         let none = BTreeSet::new();
-        ledger.end_acts(now_ms, taken, &[], &places, sides, [&none, &none]);
+        let is_owed = |_: &str, _: &[u8]| false;
+        ledger.end_acts(
+            (now_ms, taken),
+            &[],
+            &places,
+            sides,
+            [&none, &none],
+            &is_owed,
+        );
     };
     for (now_ms, taken) in [(1_000_000, 4), (2_000_000, 5), (3_000_000, 5)] {
         ticks(&mut ledger, now_ms, taken, &at);
@@ -3488,8 +3948,30 @@ fn a_file_that_nobody_removed_counts(part: Part) {
             "own s00004",
             "",
         ),
+        (
+            vec![vec![
+                cloud(Step::Remove(path("src"))),
+                here(moves("lib", "src/h0")),
+                cloud(Step::MakeFolder(path("src"))),
+                cloud(moves("lib/a/LICENSE", "src/same.rs")),
+            ]],
+            "src/same.rs",
+            "the licence of all",
+            "",
+        ),
         // In these the file is another one. They have an equal copy, and a file that
         // a person removed must not count as lost.
+        (
+            vec![vec![
+                cloud(Step::Remove(path("src"))),
+                here(moves("lib", "src/h0")),
+                cloud(Step::MakeFolder(path("src"))),
+                cloud(moves("lib/a/LICENSE", "src/same.rs")),
+            ]],
+            "notes.txt",
+            "own s00007",
+            "",
+        ),
         (
             vec![
                 vec![here(Step::Copy(path("src"), path("backup")))],
@@ -3510,6 +3992,18 @@ fn a_file_that_nobody_removed_counts(part: Part) {
                 cloud(moves("src", "src-new")),
             ]],
             "src-new/util.rs",
+            "own s00005",
+            "",
+        ),
+        (
+            vec![
+                vec![here(Step::Copy(path("src/main.rs"), path("lib/x.txt")))],
+                vec![
+                    here(moves("lib/x.txt", "lib/y.txt")),
+                    here(Step::Remove(path("src/main.rs"))),
+                ],
+            ],
+            "src/util.rs",
             "own s00005",
             "",
         ),
@@ -3626,6 +4120,255 @@ fn a_removal_takes_a_file_that_two_objects_hold() {
     run.step(Who::Here, &Step::Remove(path("src/main.rs.bak")));
     run.step(Who::Cloud, &Step::Remove(path("src")));
     assert_eq!(run.judge(), Vec::<String>::new());
+}
+
+/// Another device saves a file between the look of an upload and its write, and
+/// Vapor keeps that version as a copy. The user removes an equal file at that time.
+/// The copy is the one of the version that nobody removed, and it counts.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_copy_of_a_replaced_version_counts_next_to_an_equal_file_that_went() {
+    let mut run = Run::in_sync();
+    run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+    run.rest("the equal file");
+    let object = |run: &Run, path: &str| run.drive.book().at(path).expect("the object");
+    let save = format!("PATCH files/{}", object(&run, "src/util.rs"));
+    let removal = format!("PATCH files/{}", object(&run, "lib/a/index.js"));
+    run.step(Who::Here, &write("src/util.rs", "own h00001"));
+    run.reaches(&save, None, 250);
+    let held = run.waiting(&save);
+    run.step(Who::Cloud, &write("src/util.rs", "own c00001"));
+    run.step(Who::Here, &Step::Remove("lib/a/index.js".to_string()));
+    run.reaches(&removal, Some(held), 250);
+    let removal = run.waiting(&removal);
+    run.let_go(held, Fault::None);
+    let copy = "POST files name util~conflict-replaced";
+    run.reaches(copy, Some(removal), 250);
+    run.let_go(run.waiting(copy), Fault::None);
+    assert_eq!(run.judge(), Vec::<String>::new());
+
+    let (here, _) = run.both_sides();
+    let mut names = here.iter().map(|(name, _)| name);
+    let copy = names.find(|name| name.contains("~conflict-replaced"));
+    lose(&run, copy.expect("the copy"));
+    let wrong = run.judge();
+    let lost = "LOST \"own c00001\"";
+    assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+}
+
+/// The other device gives two files the name of each other, and one of them is here at
+/// its new name `src/same.rs`, and still at the old one. With it comes the request that
+/// waits for the other file. `None` when the threads go in another order.
+fn at_both_places(order: u64) -> Option<(Run, Option<u64>)> {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync_after(order);
+    let other = run.drive.book().at("src/same.rs").expect("the object");
+    for (from, to) in [
+        ("lib/a/index.js", "lib/a/swap"),
+        ("src/same.rs", "lib/a/index.js"),
+        ("lib/a/swap", "src/same.rs"),
+    ] {
+        run.step(Who::Cloud, &Step::Rename(path(from), path(to)));
+    }
+    let its_look = format!("GET files/{other}");
+    let mut held = None;
+    for _ in 0..80 {
+        if run.let_others_go(held, held.is_none().then_some(its_look.as_str())) {
+            held = Some(run.waiting(&its_look));
+            run.let_others_go(held, None);
+        }
+        run.tick(250);
+        let is_here =
+            |at: &str| std::fs::read(run.device.local(at)).is_ok_and(|now| now == b"own s00000");
+        if is_here("src/same.rs") {
+            return is_here("lib/a/index.js").then_some((run, held));
+        }
+    }
+    None
+}
+
+/// The other device gives two files the name of each other. One is here at its new
+/// name, and still at the old one, when the user replaces it at the new one. Vapor
+/// takes the old one away, and nobody lost it, unless the user moved it before.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_old_place_of_a_file_that_the_user_replaced_is_no_lost_file() {
+    let path = |name: &str| name.to_string();
+    for (user_moves_it, save_goes_first) in [(false, false), (true, false), (true, true)] {
+        let mut orders = 1..=20;
+        let (mut run, held) = orders.find_map(at_both_places).expect("both places");
+        let own_object = run.drive.book().at("src/same.rs").expect("the object");
+        run.step(Who::Here, &write("src/same.rs", "own h00001"));
+        let mut old = "lib/a/index.js";
+        if !save_goes_first {
+            run.step(Who::Here, &Step::Rename(path("lib"), path("lib-h1")));
+            old = "lib-h1/a/index.js";
+        }
+        if user_moves_it {
+            run.step(Who::Here, &Step::Rename(path(old), path("kept.txt")));
+        }
+        if let Some(held) = held {
+            run.let_go(held, Fault::None);
+        }
+        if save_goes_first {
+            let save = format!("PATCH files/{own_object}");
+            run.reaches("name kept.txt", None, 250);
+            let kept = run.waiting("name kept.txt");
+            run.reaches(&save, Some(kept), 250);
+            run.let_go(run.waiting(&save), Fault::None);
+            run.tick(250);
+            run.let_go(kept, Fault::None);
+        }
+        let case = format!("moves: {user_moves_it}, save first: {save_goes_first}");
+        assert_eq!(run.judge(), Vec::<String>::new(), "{case}");
+        if user_moves_it {
+            lose(&run, "kept.txt");
+            let wrong = run.judge();
+            let lost = "LOST \"own s00000\"";
+            assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+        }
+    }
+}
+
+/// The user saves a file, and another device puts an equal copy of its folder in
+/// the place of the folder. The save goes over the copy. The folder gets one more
+/// name between the look of the save and its write, and that changes nothing.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_over_an_equal_copy_that_gets_another_name_is_no_lost_file() {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    // The feed tells of the copy only when the save is over.
+    run.drive.book().lag_ms = 300_000;
+    run.step(Who::Here, &write("lib/b/index.js", "own h00001"));
+    run.step(Who::Cloud, &Step::Copy(path("lib"), path("backup")));
+    run.step(Who::Cloud, &Step::Remove(path("lib")));
+    let copy = run.drive.book().at("backup/b/index.js").expect("the copy");
+    // Vapor did not look yet, and the old file is gone from the cloud.
+    run.tick(20);
+    run.step(Who::Cloud, &Step::Rename(path("backup"), path("lib")));
+    let save = format!("PATCH files/{copy}");
+    run.reaches(&save, None, 250);
+    let held = run.waiting(&save);
+    run.step(Who::Cloud, &Step::Rename(path("lib"), path("lib.old")));
+    for _ in 0..10 {
+        run.let_others_go(Some(held), None);
+        run.tick(6_000);
+    }
+    run.let_go(held, Fault::None);
+    assert_eq!(run.judge(), Vec::<String>::new());
+}
+
+/// What a person did before the device was away for hours excuses no file that comes
+/// after that, and nothing that the person did not take.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_act_of_before_an_absence_excuses_nothing_after_it() {
+    let path = |name: &str| name.to_string();
+    let lost = "LOST \"own s00004\"";
+    for how in [How::Stopped, How::Asleep, How::Offline] {
+        let away = Away {
+            at: 0,
+            hours: 30,
+            how,
+            feed_is_lost: false,
+        };
+        // An equal copy takes the place of a file that the user removed.
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &Step::Copy(path("src"), path("backup")));
+        run.rest("the copy");
+        run.step(Who::Here, &Step::Remove(path("src/main.rs")));
+        run.rest("the removal");
+        run.goes_away(away, &mut VecDeque::new());
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        run.step(Who::Cloud, &Step::Rename(path("backup"), path("src")));
+        assert_eq!(run.judge(), Vec::<String>::new(), "{how:?}");
+        lose(&run, "src/main.rs");
+        let wrong = run.judge();
+        let is_red = wrong.iter().any(|line| line.starts_with(lost));
+        assert!(is_red, "{how:?}, the copy: {wrong:?}");
+
+        // The user moves a file out of a folder that the other device removes.
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        let moves = Step::Rename(path("src/main.rs"), path("lib/x.txt"));
+        run.step(Who::Here, &moves);
+        run.reaches("GET changes", None, 250);
+        run.let_go(run.waiting("GET changes"), Fault::None);
+        run.goes_away(away, &mut VecDeque::new());
+        assert_eq!(run.judge(), Vec::<String>::new(), "{how:?}");
+        lose(&run, "lib/x.txt");
+        let wrong = run.judge();
+        let is_red = wrong.iter().any(|line| line.starts_with(lost));
+        assert!(is_red, "{how:?}, the move: {wrong:?}");
+    }
+}
+
+/// The user removes a file. For a moment the cloud has nothing at the path, and then
+/// a copy of the folder takes its place there. Vapor still has the row of the file,
+/// so the removal goes to the equal copy, however late that is.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_removal_takes_an_equal_copy_and_loses_none() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for edits_first in [false, true] {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &Step::Copy(path("lib"), path("backup")));
+        run.rest("the copy");
+        if edits_first {
+            let (file, body) = (path("lib/a/index.js"), path("own h00001"));
+            run.step(Who::Here, &Step::WriteInto { path: file, body });
+        }
+        run.step(Who::Here, &Step::Remove(path("lib/a/index.js")));
+        run.step(Who::Cloud, &Step::Remove(path("lib")));
+        run.tick(20);
+        run.step(Who::Cloud, &Step::Rename(path("backup"), path("lib")));
+        for _ in 0..10 {
+            run.tick(6_000);
+        }
+        for line in run.judge() {
+            wrong += &format!("\nedits first: {edits_first}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A removal or a move lands, and its answer is lost. The device sleeps, and another
+/// device puts an equal copy in the place of the file. The request was for the first
+/// file only, so the copy counts, also when Vapor takes it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_request_that_landed_excuses_no_equal_file_that_comes_later() {
+    let path = |name: &str| name.to_string();
+    for moves in [false, true] {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &Step::Copy(path("src"), path("backup")));
+        run.rest("the copy");
+        let object = run.drive.book().at("src/main.rs").expect("the object");
+        let (step, request) = match moves {
+            false => (Step::Remove(path("src/main.rs")), "into the trash"),
+            true => (
+                Step::Rename(path("src/main.rs"), path("lib/x.txt")),
+                "to id",
+            ),
+        };
+        run.step(Who::Here, &step);
+        let request = format!("PATCH files/{object} {request}");
+        run.reaches(&request, None, 250);
+        run.let_go(run.waiting(&request), Fault::AnswerLost);
+        run.sleeps_for(30 * 3_600_000);
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        run.step(Who::Cloud, &Step::Rename(path("backup"), path("src")));
+        let mut wrong = run.judge();
+        if wrong.is_empty() {
+            lose(&run, "src/main.rs");
+            wrong = run.judge();
+        }
+        let lost = "LOST \"own s00004\"";
+        let is_red = wrong.iter().any(|line| line.starts_with(lost));
+        assert!(is_red, "moves: {moves}: {wrong:?}");
+    }
 }
 
 /// A person moves a file, and it is lost while Vapor carries the move. The move
@@ -3754,7 +4497,7 @@ fn a_save_that_was_planned_first_leaves_the_object_that_a_move_takes() {
         let synced = Run::bodies_at(&run.device.local("src/main.rs")).remove(0);
         let synced = String::from_utf8(synced).expect("text");
         run.step(Who::Here, &write("src/main.rs", &synced));
-        assert!(run.run_up_to(&look, None, 250), "no look at the file");
+        run.reaches(&look, None, 250);
         let save = run.waiting(&look);
         let copy = Step::Copy(path("src/main.rs"), path("src/copy.rs"));
         run.step(Who::Here, &copy);
@@ -3811,7 +4554,7 @@ fn two_files_stay_when_a_move_has_no_answer(part: Part) {
                     &Step::Rename(path("src/util.rs"), path("src/new.rs")),
                 );
                 let change = format!("PATCH files/{object}");
-                assert!(run.run_up_to(&change, None, step_ms), "no move");
+                run.reaches(&change, None, step_ms);
                 let first = run.waiting(&change);
                 run.let_go(first, fault);
                 for line in run.judge() {
@@ -3847,12 +4590,12 @@ fn a_move_takes_no_file_that_came_after_its_look() {
         };
         // The look of the move itself, and not the one of its plan.
         let look = format!("GET files/{object}|and name = 'main.rs'");
-        assert!(run.run_up_to(&look, None, step_ms), "no look");
+        run.reaches(&look, None, step_ms);
         while !moves(&mut run) {
             let ticket = run.waiting(&look);
             run.let_go(ticket, Fault::None);
             run.tick(step_ms);
-            assert!(run.run_up_to(&look, None, step_ms), "no look of the move");
+            run.reaches(&look, None, step_ms);
         }
         run.step(Who::Cloud, &Step::Remove(path("src/main.rs")));
         assert!(run.run_up_to("and name = 'main.rs'", None, step_ms));
@@ -3956,7 +4699,7 @@ fn what_goes_into_a_cloud_folder_that_leaves(part: Part) {
             for step in &steps {
                 run.step(Who::Here, step);
             }
-            assert!(run.run_up_to(request, None, step_ms), "{what}: no request");
+            run.reaches(request, None, step_ms);
             run.step(Who::Cloud, &Step::Remove(removed.to_string()));
             for line in run.judge() {
                 wrong +=
@@ -4006,7 +4749,7 @@ fn a_version_that_an_upload_replaced_comes_back_when_its_folder_leaves() {
         let object = run.drive.book().at("src/main.rs").expect("an object");
         run.step(Who::Here, &write("src/main.rs", "own h00001"));
         let change = format!("PATCH files/{object}");
-        assert!(run.run_up_to(&change, None, step_ms), "no upload");
+        run.reaches(&change, None, step_ms);
         // After the last look of the upload, and before its write.
         run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
         let upload = run.waiting(&change);
@@ -4423,6 +5166,157 @@ fn a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(part: Part) {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// A folder gives way to a new one of its name. The save at the new path waits, and so
+/// does the removal at the old one, which has to go first. Gives both requests. `None`
+/// when Vapor takes the new file for a renamed one: then the removal waits for it.
+fn a_removal_next_to_a_save(order: u64) -> Option<(Run, u64, u64)> {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync_after(order);
+    run.step(Who::Here, &write("lib/b.new/index.js", "own h00001"));
+    run.rest("the new folder");
+    let object = |path: &str| run.drive.book().at(path).expect("the object");
+    let (old, new) = (object("lib/b/index.js"), object("lib/b.new/index.js"));
+    for step in [
+        Step::Rename(path("lib/b"), path("lib/b.old")),
+        Step::Rename(path("lib/b.new"), path("lib/b")),
+        Step::Remove(path("lib/b.old")),
+    ] {
+        run.step(Who::Here, &step);
+    }
+    let save = format!("PATCH files/{old}");
+    run.reaches(&save, None, 250);
+    let held = run.waiting(&save);
+    let removal = format!("PATCH files/{new} into the trash");
+    let comes = run.run_up_to(&removal, Some(held), 250);
+    comes
+        .then(|| run.waiting(&removal))
+        .map(|gone| (run, held, gone))
+}
+
+/// Vapor removes a file at its old path in the cloud, and the answer is lost.
+/// Before it asks again, the cloud folder gets its new name in one move, and the
+/// row of the file goes along. The object is in the trash by the request of this
+/// device, so nobody removed the file here.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_removal_with_a_lost_answer_takes_no_file_that_moved() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for step_ms in [250, 1_000, 3_000] {
+        let mut orders = 1..=20;
+        let found = orders.find_map(a_removal_next_to_a_save);
+        let (mut run, held, gone) = found.expect("an order with both requests");
+        run.step(Who::Here, &Step::Rename(path("lib"), path("lib-new")));
+        run.let_go(gone, Fault::AnswerLost);
+        run.let_go(held, Fault::NotMade);
+        run.tick(step_ms);
+        for line in run.judge() {
+            wrong += &format!("\n{step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A removal of this device lands late. Before that, another device saved the file,
+/// and Vapor saw it and brought the new version down. The object is in the trash by
+/// the request of this device, so the new version stays on both sides.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_removal_takes_no_version_that_came_after_its_look() {
+    let mut wrong = String::new();
+    for step_ms in [250, 1_000] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("the object");
+        run.step(Who::Here, &Step::Remove("src/main.rs".to_string()));
+        let removal = format!("PATCH files/{object} into the trash");
+        run.reaches(&removal, None, step_ms);
+        run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+        run.let_go(run.waiting(&removal), Fault::Late(40_000));
+        for line in run.judge() {
+            wrong += &format!("\n{step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same late removal, and the daemon ends in the moment when its request went out.
+/// After the start, Vapor knows that it asked for the removal, and the new version of
+/// the other device stays.
+#[test]
+#[ignore = "a known gap: the check of a removal is lost when the daemon ends in that moment"]
+fn a_late_removal_takes_no_new_version_when_the_daemon_ends_in_that_moment() {
+    let mut wrong = String::new();
+    for end in ["a crash", "a crash after one tick", "a quit"] {
+        for step_ms in [250, 1_000] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at("src/main.rs").expect("the object");
+            run.step(Who::Here, &Step::Remove("src/main.rs".to_string()));
+            let removal = format!("PATCH files/{object} into the trash");
+            run.reaches(&removal, None, step_ms);
+            run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+            run.let_go(run.waiting(&removal), Fault::Late(6_000));
+            match end {
+                "a crash after one tick" => _ = run.tick(20),
+                "a quit" => run.quits(),
+                _ => {}
+            }
+            run.restart();
+            for line in run.judge() {
+                wrong += &format!("\n{end}, {step_ms} ms: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The device sleeps for more than a day when a removal is about to go out. The
+/// request goes out after that, its answer is lost, and Google Drive makes it later,
+/// maybe only after the next scan. The user has the file again before that. Nobody
+/// removed that one, so it stays, also when the daemon stops before the answer, and
+/// when the outcome of the upload of the file was never known.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_put_back_after_a_removal_that_went_out_a_day_later_stays() {
+    let mut wrong = String::new();
+    for (is_known, stops) in [(true, false), (true, true), (false, false), (false, true)] {
+        // The second scan runs a quarter of an hour after the first one.
+        for (late_ms, step_ms) in [(60_000, 250), (60_000, 1_000), (3_000_000, 1_000)] {
+            let mut run = Run::in_sync();
+            run.step(Who::Here, &write("fresh.txt", "own h00001"));
+            let upload = "POST files name fresh.txt";
+            run.reaches(upload, None, step_ms);
+            if is_known {
+                run.let_go(run.waiting(upload), Fault::None);
+                run.rest("the upload");
+            } else {
+                run.let_go(run.waiting(upload), Fault::AnswerLost);
+            }
+            let object = run.drive.book().at("fresh.txt").expect("the object");
+            run.step(Who::Here, &Step::Remove("fresh.txt".to_string()));
+            let removal = format!("PATCH files/{object} into the trash");
+            let case =
+                format!("known: {is_known}, stops: {stops}, {late_ms} ms late, {step_ms} ms");
+            run.reaches(&removal, None, step_ms);
+            run.sleeps_for(30 * 3_600_000);
+            run.let_go(run.waiting(&removal), Fault::Late(late_ms));
+            run.step(Who::Here, &write("fresh.txt", "own h00001"));
+            if stops {
+                run.restart();
+            }
+            run.rest("the file that is back");
+            run.asks_for_a_scan();
+            for _ in 0..late_ms / 6_000 + 5 {
+                run.let_others_go(None, None);
+                run.tick(6_000);
+            }
+            for line in run.judge() {
+                wrong += &format!("\n{case}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The same write, and another device saved the file: its version is on its way
 /// down. Both versions stay.
 #[test]
@@ -4469,7 +5363,7 @@ fn a_file_put_back_after_a_removal_with_no_record_stays() {
         let object = run.drive.book().at("src/main.rs").expect("an object");
         run.step(Who::Here, &Step::Remove("src".to_string()));
         let removal = format!("PATCH files/{object} into the trash");
-        assert!(run.run_up_to(&removal, None, step_ms), "no removal");
+        run.reaches(&removal, None, step_ms);
         // The stop lets the request go, and nothing reads its answer.
         run.step(Who::Here, &Step::Restart);
         let back = Step::Rename("backup".to_string(), "src".to_string());
@@ -4480,28 +5374,6 @@ fn a_file_put_back_after_a_removal_with_no_record_stays() {
         }
         for line in run.judge() {
             wrong += &format!("\ntwin {twin}, {step_ms} ms: {line}");
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong}");
-}
-
-/// A removal of this device lands late. Before that, another device saved the file,
-/// and Vapor saw it and brought the new version down. The object is in the trash by
-/// the request of this device, so the new version stays on both sides.
-#[test]
-#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
-fn a_late_removal_takes_no_version_that_came_after_its_look() {
-    let mut wrong = String::new();
-    for step_ms in [250, 1_000] {
-        let mut run = Run::in_sync();
-        let object = run.drive.book().at("src/main.rs").expect("the object");
-        run.step(Who::Here, &Step::Remove("src/main.rs".to_string()));
-        let removal = format!("PATCH files/{object} into the trash");
-        assert!(run.run_up_to(&removal, None, step_ms), "no removal");
-        run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
-        run.let_go(run.waiting(&removal), Fault::Late(40_000));
-        for line in run.judge() {
-            wrong += &format!("\n{step_ms} ms: {line}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
