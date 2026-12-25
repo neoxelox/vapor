@@ -909,7 +909,7 @@ struct QueuedJob {
     kind: ProviderJobKind,
     /// The time of the thread that dispatched the job.
     #[cfg(test)]
-    ahead: std::time::Duration,
+    ahead: vapor_providers::time::Ahead,
     /// The request of the job, when the state database has it on record.
     on_record: Option<RequestOut>,
 }

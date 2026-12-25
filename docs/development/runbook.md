@@ -339,7 +339,9 @@ part. A run of `search.yml` gives each red one as a file of its own.
 
 1. **Find the red run in the log.** It begins with `RED <words>` and ends with
    `END <words>`. The words are the seed, the order, the delay of the feed,
-   whether requests fail, and the steps. The first seed of the whole run is in
+   whether requests fail, and the steps. When the device was away, they end with
+   the step before which it left, the hours, how, and whether the feed knew its
+   old place. The first seed of the whole run is in
    the line `<n> seeds from <first>`.
 2. **Read what is wrong.** It is in the lines after `RED`:
    - `LOST "<content>"`: nobody removed or replaced that content, and it is on no
@@ -380,5 +382,5 @@ it out before the trace goes into an issue or a pull request.
 - The GitHub release pipeline validates the tag ref first, then runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` in parallel; one `package (<platform>)` job per shipping platform proceeds only with `needs: [preflight, lint, test, perf, soak]`, and `publish` assembles the release from their assets.
 - Stable tag releases provision signing and notarization material on the runner before packaging.
 - Rust release profile uses `opt-level=3`, `lto=fat`, `codegen-units=1`, `panic=unwind`, and `strip=symbols`. A panic unwinds so that the daemon can suspend one profile and keep the others running.
-- Debug and test builds do not optimize, except the crates that compile the ignore rules (`[profile.dev.package]` in `Cargo.toml`): each fixture of a daemon test makes those rules. A release build does not read that section.
+- Debug and test builds do not optimize, except the crates that compile the ignore rules and the one that hashes files (`[profile.dev.package]` in `Cargo.toml`): each fixture of a daemon test makes those rules. A release build does not read that section.
 - Swift release build uses whole-module and cross-module optimization flags.
