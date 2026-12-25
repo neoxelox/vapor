@@ -4477,6 +4477,42 @@ fn a_version_that_a_save_replaced_in_another_object_comes_back() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The answer of a save gets lost, and the next save goes over it. In that moment another
+/// device saves too, and the daemon stops. The row still holds the text from before both
+/// saves. The next save can hold that text again, when the user takes the change back.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_version_that_a_second_save_replaced_comes_back() {
+    let file = "src/main.rs";
+    let mut wrong = String::new();
+    for takes_it_back in [true, false] {
+        let mut run = Run::in_sync();
+        let before = std::fs::read_to_string(run.device.local(file)).expect("the text");
+        let object = run.drive.book().at(file).expect("the object");
+        let [look, save] = ["GET", "PATCH"].map(|verb| format!("{verb} files/{object}"));
+        run.step(Who::Here, &write(file, "own h00001"));
+        run.reaches(&save, None, 250);
+        run.let_go(run.waiting(&save), Fault::AnswerLost);
+        let next = if takes_it_back { &before } else { "own h00002" };
+        run.step(Who::Here, &write(file, next));
+        // The check of the first save ends before the next one goes out.
+        run.reaches(&look, None, 250);
+        let held = run.waiting(&look);
+        for _ in 0..30 {
+            run.let_others_go(Some(held), None);
+            run.tick(1_000);
+        }
+        run.reaches(&save, None, 250);
+        run.step(Who::Cloud, &write(file, "own c00001"));
+        run.restart();
+        run.rest("the next save");
+        for line in run.judge() {
+            wrong += &format!("\nthe user takes the change back: {takes_it_back}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// One person swaps two files with one text, and the other one removes the file at the
 /// first name. That takes one of the two, whichever of them Vapor removes first. When it
 /// removes the other one too, that one is lost.
