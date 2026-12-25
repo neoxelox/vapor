@@ -1531,6 +1531,18 @@ Vapor's trash off, such a file is gone at once.
       which leaves the jobs, the sign-ins, and `~/.vapor` of each account.
       Done when the native one keeps the contract of the trait on each
       system that ships a package.
+- [ ] P-242 (fault) Find why a file has its other name again on Windows.
+      The user gives it another name and takes the old one back before
+      the answer of the move in the cloud, and only a scan saw the first
+      step. At the end the file has the other name again on this device.
+      No text is lost. Red one time, in CI, and no Windows app ships yet.
+      The case is left out on Windows in
+      `core/daemon/src/runtime_put_back_tests.rs`. Three forced orders are
+      green on a Mac, with the numbers of files and folders on and off:
+      the feed tells of the move before the user takes the name back, it
+      tells of it after that and before the answer, and both with the tag
+      of the move in the feed. Done when the order is forced and right,
+      and the case runs on Windows again. 2026-12-25.
 
 ## Backlog
 
