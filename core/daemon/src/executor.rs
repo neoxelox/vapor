@@ -16269,8 +16269,11 @@ fn with_the_object_on_record(
     mut plan: TransferPlan,
     now: SystemTime,
 ) -> TransferPlan {
-    let (vapor_shared::SyncMode::TwoWay, RemotePrecondition::HashEquals(_), Some(content_hash)) =
-        (env.sync_mode, &plan.precondition, &plan.content_hash)
+    let (
+        vapor_shared::SyncMode::TwoWay,
+        RemotePrecondition::HashEquals(base_hash),
+        Some(content_hash),
+    ) = (env.sync_mode, &plan.precondition, &plan.content_hash)
     else {
         return plan;
     };
@@ -16282,7 +16285,7 @@ fn with_the_object_on_record(
     let Some(id) = id else {
         return plan;
     };
-    match state_db.record_upload_asked(&id, &plan.op_id, content_hash, now) {
+    match state_db.record_upload_asked(&id, &plan.op_id, base_hash, content_hash, now) {
         Ok(()) => plan.asked_to_write = Some(id),
         // The upload goes all the same. When it gets no answer and lands late,
         // it reads as a save of another device.
@@ -20939,7 +20942,7 @@ mod tests {
             }
             if an_older_save_is_out {
                 (fixture.state_db)
-                    .record_upload_asked("id-2", "op-old", "another hash", timestamp_ms(0))
+                    .record_upload_asked("id-2", "op-old", "base", "another hash", timestamp_ms(0))
                     .expect("on record");
             }
             std::fs::write(fixture.cloud_root.join("file.txt"), "old").expect("an object");
@@ -30347,7 +30350,7 @@ mod tests {
             record_the_upload(&mut fixture, &local, &op_id, b"our edit", at);
             if let Some(object) = went_into {
                 (fixture.state_db)
-                    .record_upload_asked(object, &op_id, "the hash that it sent", at)
+                    .record_upload_asked(object, &op_id, "base", "the hash that it sent", at)
                     .expect("the request");
             }
             std::fs::remove_file(&local).expect("the user deletes the file");

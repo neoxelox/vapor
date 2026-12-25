@@ -1325,8 +1325,9 @@ pub trait Provider: Send + Sync {
 
     /// Tells the provider about an upload of this device to `path`
     /// whose outcome the engine never recorded. The upload was to
-    /// replace `base_hash`, the hash that the sync index records, with
-    /// `content_hash`, and it carried the tag `op_id`. A daemon stopped
+    /// replace `base_hash` with `content_hash`, and it carried the tag
+    /// `op_id`. The base is from the record of the upload, or from the
+    /// sync index when there is none. A daemon stopped
     /// before it stored what became of it: the upload can have landed,
     /// and it can have landed nothing.
     ///
