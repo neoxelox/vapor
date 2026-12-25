@@ -484,28 +484,43 @@ Vapor's trash off, such a file is gone at once.
       `core/daemon/src/state_db.rs`), and this answer has none. Done when a
       test with a crash in that moment leaves no version in the trash. From
       reading the code. 2026-12-25.
-- [ ] P-245 (fault) Keep a file that gets another name, or whose folder does,
-      while a move with a lost answer takes its cloud object. Google Drive
-      only (`data-flow.md`, "A move of this device that the cloud makes
-      late", *What stays*). One way there: the move lands late, a slow upload
-      of the file answers after it, and the user renames the file or its
-      folder in that moment. The other way: the user renames a folder and
-      copies one of its files in the next second or two, the copy takes the
-      object of that file, and the answer is lost. The file can then go to
-      the trash of this device, although nobody removed it. Its text is also
-      in the cloud, under the name of the other file. The user finds it
-      there, or takes the file back with `vapor trash restore`. The cause:
-      the record of the move names the file by one path (`AskedMove` in
-      `core/daemon/src/state_db.rs`). The file can be at another name now,
-      and a record that replaces the path gives up a file that is back at
-      the old one. So the record only adds a name of the file and never
-      replaces one, and the name that the move asked for never changes. Then
-      a rename can only add protection. The price: a file that another device
-      removes can come back one time. From reading the code, not reproduced.
-      Done when a test holds the file at each of its names, also with a new
-      folder at the old name, and
+- [ ] P-245 (fault) Never give a file the cloud object of an equal file that
+      is still here. Google Drive only. It needs one device, and nobody
+      removes a file. The most ordinary order: a folder holds two equal
+      photos, one of them in the cloud and the other one new. The user moves
+      both into another folder. The new photo has no row in the sync index,
+      so it counts as the first one under another name, and it takes the
+      cloud object of that one. With a stop of the daemon or a lost answer in
+      that moment, one of the two photos can go to the trash of this device.
+      Its text stays in the cloud, under the name of the other one, and
+      `vapor trash restore` brings the file back. With no stop, the two files
+      only swap their cloud objects, and with them their versions, comments,
+      and sharing. In 197,074 random runs with many faults, 3 lost a file
+      this way (seeds 40005404, 44005185, 47004126) and 108 swapped objects.
+      The swaps have three forms. The file that takes the object has no row
+      (32 runs). It has a row and an object of its own, which it may not take
+      in that moment, so it takes the equal one (42 runs, 41002761). Or two
+      files swap their names while a folder above them gets another one (34
+      runs, 41004037). One cause: a file with no object of its own to take
+      takes the one of any equal file whose old path is free, and a free path
+      does not say that the file is gone (`move_source_for` in
+      `core/daemon/src/executor.rs`). The repair: a file takes the object of
+      another row only when something proves that the file of that row is
+      gone. On a volume that keeps file numbers, a number that no row knows
+      is a new file. In every other case the file goes up as a new one.
+      A safe object goes before fewer uploads, so a folder that is copied
+      and then removed can go up again, and its test can change (`a_copy_that_kept_its_times_takes_the_files_of_the_folder_that_is_removed`).
+      A second part, for the record of a move with a lost answer (`AskedMove`
+      in `core/daemon/src/state_db.rs`): it names the file by one path, and
+      the file can be at another name now. The record only adds a name of the
+      file. It never replaces one, and the name that the move asked for never
+      changes. A record that followed the renames lost a file in each of
+      seven forms that were tried. The price of the added names: a file that
+      another device removes can come back one time. Done when the three seeds
+      lose nothing, when a table of the three forms leaves each file its own
+      object, with a stop and with a lost answer, and when
       `a_late_move_to_the_name_before_does_not_undo_a_rename_of_the_user`
-      stays green. 2026-12-25.
+      stays green. After the first release. 2026-12-25.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
@@ -860,6 +875,33 @@ Vapor's trash off, such a file is gone at once.
       not the cause of the same end in a cloud folder on a disk (P-232).
       Done when such a round ends with one file under the new name, with
       the new text. 2026-12-25.
+- [ ] P-243 (fault) Bring down a file whose folder got another name right
+      before its download. Another device puts files into a new folder and
+      gives a folder above it another name some seconds later. The feed names
+      the files, and the look of each download still finds its file. The
+      folder gets its new name, the transfer finds no file, and the download
+      ends with no word. Then the feed tells of the rename as one move, and
+      Vapor renames the folder here. It compares the folder after that only
+      when work still waits under the old name (`settle_entry` in
+      `core/daemon/src/remote_sync.rs`), and none does. The files are in the
+      cloud and not on this device until the next whole scan, which can be a
+      day away. Nothing is lost, and nothing says that files are missing: the
+      queue is empty. Until then a person can ask for a scan: `vapor
+      reconcile`, or Sync Now in the app. A story of a person showed it 1 time
+      in 12. Forced on the model cloud of the tests, 10 of 72 cases in
+      `two-way` miss files on this device, and 22 of 72 in `pull-only`, with each kind of
+      cloud ids, so Google Drive can too. The gate `download_begins` holds
+      the moment, and the rename comes with no entry in the feed until the
+      transfer is over. A repair that is not in: remember the folder of each
+      download that found no file, and compare the folder one time after its
+      rename. It brings all these files. But on a cloud whose folders have no
+      id (exFAT, FAT32, a network share), a file of the user can be up in a
+      folder that it made again under the old name, while its row went along
+      with the rename. The comparison then takes that file off this device,
+      hours before the whole scan does. So the comparison has to tell such a
+      row first. Done when a table of these orders is green in both modes, and
+      when a file of the user in the renamed folder stays in each of them.
+      2026-12-25.
 - [ ] P-246 (fault) Keep a new file on this device when its cloud folder gets
       two new names during the upload. Another device gives a folder in a
       cloud folder on a disk another name, and Vapor works file by file. The
