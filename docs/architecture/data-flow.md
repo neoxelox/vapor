@@ -2927,6 +2927,39 @@ pair it (no row under the old name, or a row under the new one) and a
 later rename makes the pair again. The daemon keeps 1 024 such pairs
 at most, in memory.
 
+**An answer of the cloud from before the move.** A scan asks for the
+lists of its next folders, and a page of the feed is read on a worker. The
+move can go out in that time, and the list or the page is read after the
+move has its answer. It shows the entry at its old place then. Read as it
+is, that is a rename by another device, and the entry would get its old
+name back on this device. When an older save of the file landed late in
+the same moment, that text came down at the new name, and the newer one
+went to the trash.
+
+So each question to the cloud and each move has a number from one counter
+(`order_ticket`). The daemon notes each move of an index row to another path,
+by this device or because it followed another one (`MovesMade`). An answer
+with a lower number does not say where the entry is:
+
+- **A list:** the scan does not compare the name at which the list shows the
+  entry, nor the name that the entry has now. The id of the object tells the
+  entry, so another one at the old name is compared. With no ids, the name, the
+  size, and the time tell it.
+- **A list of a folder that moved, or of one under it:** it is not compared at
+  all, and the folder is walked again at its new place. So it is when this device
+  follows a folder to another name or place, and a scan that runs or waits was to
+  find it at the old path.
+- **A page of the feed:** a change that takes the entry back to a place that it
+  left counts as a change of that path alone. The work on it asks the cloud what
+  is there.
+
+A rename that another device made in the same moment comes later: with the
+next page of the feed, or with the next scan. Each list is read one time, so a
+scan ends also while somebody renames in the folder again and again. A folder
+gets one more walk for each list that was older than its own move. The notes
+are in memory only, and they go when no older question is under way: a stop
+ends every question too.
+
 **A stop of the daemon.** The `name_carries` row is durable, and the
 wait for the feed is not. A daemon that stops before the move is made
 makes it after the next start. One that stops while the move waits for

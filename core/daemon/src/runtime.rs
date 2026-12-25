@@ -892,6 +892,12 @@ impl TickWaker {
         WAKER_OF_THIS_WORKER.set(Some(self.clone()));
     }
 
+    /// How many workers run or wait for their turn: the jobs of the pool, and each call
+    /// with a thread of its own.
+    pub(crate) fn workers_at_work(&self) -> usize {
+        self.workers.load(Ordering::SeqCst)
+    }
+
     /// Blocks until a worker ends, `timeout` at most. It does not wait when no
     /// worker runs, or when a test holds each one that does.
     pub(crate) fn wait_for_a_worker(&self, timeout: Duration) {
@@ -2028,6 +2034,11 @@ impl DaemonRuntime {
             filter.forget_folder_answers();
         }
         let mut follow_ups_written = false;
+        let walker = self.reconcile_walker.as_ref();
+        let list = walker.and_then(crate::reconcile_walk::ReconcileWalker::oldest_list);
+        let page = self.remote_poller.page_under_way();
+        self.state_db
+            .forget_moves_before(list.into_iter().chain(page).min());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let report = self.tick_in_batch(now, throttle_inputs);
             #[cfg(test)]

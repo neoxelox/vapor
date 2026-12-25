@@ -303,6 +303,8 @@ pub struct DurableStateDb {
     reads_only: bool,
     /// What wrote or moved a row since [`Self::take_rows_written`].
     rows_written: Vec<RowsWritten>,
+    /// See [`Self::note_a_move`].
+    moves_made: crate::moves_made::MovesMade,
     /// The folders whose scan was asked for while a row for it waited in the
     /// queue, since [`Self::take_scans_asked_again`].
     scans_asked_again: std::collections::BTreeSet<PathBuf>,
@@ -618,6 +620,7 @@ impl DurableStateDb {
             batch_poisoned: false,
             reads_only,
             rows_written: Vec::new(),
+            moves_made: crate::moves_made::MovesMade::default(),
             scans_asked_again: std::collections::BTreeSet::new(),
             keeps_file_numbers: false,
             keeps_change_times: false,
@@ -3401,6 +3404,24 @@ impl DurableStateDb {
         std::mem::take(&mut self.rows_written)
     }
 
+    /// The entry at `from` is at `to` now, on this device and in the cloud. A list of
+    /// the cloud that was asked for before can show it at `from` all the same.
+    pub(crate) fn note_a_move(&mut self, from: &Path, to: &Path) {
+        let known = crate::provider_jobs::order_ticket();
+        self.moves_made.note(from, to, known);
+    }
+
+    /// What moved while a question to the cloud was under way.
+    pub(crate) fn moves_made(&self) -> &crate::moves_made::MovesMade {
+        &self.moves_made
+    }
+
+    /// `oldest` is the order ticket of the oldest question to the cloud that is under
+    /// way, or none. No answer is older than a move before it.
+    pub(crate) fn forget_moves_before(&mut self, oldest: Option<u64>) {
+        self.moves_made.forget_before(oldest);
+    }
+
     /// [`Self::record_synced_version`] for a test that has no number at hand.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -3873,6 +3894,7 @@ impl DurableStateDb {
         if from == to {
             return Ok(());
         }
+        self.note_a_move(from, to);
         self.rows_written.push(RowsWritten::File(to.to_path_buf()));
         let folder = to.parent().map(Path::to_path_buf);
         let (from, to) = (path_to_text(from)?, path_to_text(to)?);
@@ -3918,6 +3940,7 @@ impl DurableStateDb {
         if from == to {
             return Ok(());
         }
+        self.note_a_move(from, to);
         self.rows_written.push(RowsWritten::Under(to.to_path_buf()));
         let (lower, upper) = rows_under_bounds(from)?;
         let to_folder = to.to_path_buf();
@@ -6032,6 +6055,34 @@ impl DurableStateDb {
             }
         }
         Ok(count)
+    }
+
+    /// Whether a walk waits in the queue at `from`, or at a folder that the entry leaves
+    /// when it goes to `to`. The walk finds nothing of the entry there.
+    pub(crate) fn a_queued_walk_misses(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> Result<bool, StateDbError> {
+        for folder in from.ancestors() {
+            if !crate::reconcile_walk::leaves(from, to, folder) {
+                break;
+            }
+            let waits = self
+                .connection
+                .prepare_cached(
+                    "SELECT 1 FROM queue_intents WHERE path_text = ?1 AND kind = ?2 AND state = ?3",
+                )?
+                .exists(params![
+                    path_to_text(folder)?,
+                    intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                    STATE_PENDING
+                ])?;
+            if waits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether work waits in the queue under the folder `path`, a

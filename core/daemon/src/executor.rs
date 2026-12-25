@@ -3140,6 +3140,7 @@ impl StagedExecutor {
                         now,
                     );
                     forget_deleted_path(state_db, &source.path);
+                    state_db.note_a_move(&source.path, &plan.local_path);
                     // The move took the object from the old name: the
                     // deletion of that name that waits in the queue
                     // has nothing left to remove, and would only ask.
@@ -11759,6 +11760,7 @@ fn apply_local_move(
         );
     }
     forget_deleted_path(state_db, &source.path);
+    state_db.note_a_move(&source.path, &plan.local_path);
     // The candidate can be another object with the same content: the
     // row takes the id of the object at its name.
     record_remote_id(
