@@ -5205,21 +5205,25 @@ fn nothing_is_queued(device: &mut Device, waker: &TickWaker) {
 }
 
 /// Ticks until the device is at rest: nothing is queued or in work for ten ticks.
-/// The clock stands still while a worker has a job in hand. On a slow machine, a
-/// wait of some minutes would else end before the answer of the worker comes. Not
-/// for a test that holds a worker at a gate.
+/// The clock stands still while a worker has a job in hand, or while a read of the feed is
+/// on its way: that read brings what another device changed. On a slow machine, ten ticks
+/// would else be over before the answer. Not for a test that holds a worker or the feed at
+/// a gate.
 fn rest_with_workers(device: &mut Device, waker: &TickWaker, what: &str) {
     let mut quiet_ticks = 0;
     crate::test_wait::until(what, || {
-        let step = match device.runtime().staged_executor.waits_for_a_worker() {
-            true => 0,
-            false => 1_000,
-        };
-        device.tick(step);
+        let runtime = &mut device.running().runtime;
+        let waits =
+            runtime.staged_executor.waits_for_a_worker() || runtime.remote_poller.poll_is_out();
+        device.tick(if waits { 0 } else { 1_000 });
         let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
             && device.runtime().staged_executor.active_stages().is_empty();
-        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
-        if !quiet {
+        quiet_ticks = match (quiet, waits) {
+            (false, _) => 0,
+            (true, false) => quiet_ticks + 1,
+            (true, true) => quiet_ticks,
+        };
+        if waits || !quiet {
             waker.wait_for_a_worker(Duration::from_millis(100));
         }
         quiet_ticks >= 10
