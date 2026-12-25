@@ -3157,8 +3157,8 @@ impl DaemonRuntime {
         let key = constants::state::RULES_MARKED_KEY;
         let open = constants::state::RULES_MARKED_OPEN;
         if !self.looked_for_an_open_pass && filter.rules_ready() {
-            self.looked_for_an_open_pass = true;
             let known = self.state_db.state(key)?;
+            self.looked_for_an_open_pass = true;
             let number = filter.rules_number();
             let in_force = filter.with_rules_between(number - 1, number, |rules| {
                 rules.last().map(|rules| crate::rule_marks::digest(rules))
@@ -3174,7 +3174,7 @@ impl DaemonRuntime {
             });
             if is_open && self.sync_scope.sync_mode == vapor_shared::SyncMode::TwoWay {
                 logging::info(
-                    "The last run ended while new ignore rules were taken in; no removal is carried over before the next scan compared both sides",
+                    "The last run ended before the ignore rules were asked about every file; no removal is carried over before the next scan compared both sides",
                     &[("profile_id", self.profile_id.clone())],
                 );
                 self.marks_every_row = true;
@@ -3294,7 +3294,7 @@ impl DaemonRuntime {
         }
     }
 
-    /// Rows wait for the question to rules that a later start cannot know.
+    /// Rows or changes wait for a question that a later start cannot ask again in full.
     fn note_an_open_pass(&mut self, now: SystemTime) -> Result<(), StateDbError> {
         self.state_db.set_state(
             constants::state::RULES_MARKED_KEY,
@@ -3306,18 +3306,18 @@ impl DaemonRuntime {
 
     /// The rows of a folder that moved wait for the question to the rules in
     /// force. While the note says that every other row has its mark, it keeps
-    /// the digest of these rules.
+    /// the digest of these rules. Only memory knows the hidden name of a file
+    /// whose upload still runs, so that leaves an open pass.
     fn note_a_moved_folder(&mut self, now: SystemTime) -> Result<(), StateDbError> {
         let key = constants::state::RULES_MARKED_KEY;
         let moved = constants::state::RULES_MARKED_BUT_A_MOVED_FOLDER;
+        let open = constants::state::RULES_MARKED_OPEN;
+        let only_in_memory = !self.hidden_in_work.is_empty() || !self.renamed_in_work.is_empty();
         let note = match self.state_db.state(key)?.map(|known| known.value) {
-            Some(known)
-                if known == constants::state::RULES_MARKED_OPEN || known.starts_with(moved) =>
-            {
-                return Ok(());
-            }
-            Some(digest) => format!("{moved}{digest}"),
-            None => constants::state::RULES_MARKED_OPEN.to_string(),
+            Some(known) if known == open => return Ok(()),
+            Some(known) if known.starts_with(moved) && !only_in_memory => return Ok(()),
+            Some(digest) if !only_in_memory => format!("{moved}{digest}"),
+            _ => open.to_string(),
         };
         self.state_db.set_state(key, &note, now)?;
         Ok(())
@@ -30307,16 +30307,26 @@ mod tests {
         );
     }
 
+    fn rules_note(fixture: &BidirectionalFixture) -> String {
+        let state_db = fixture.runtime.state_db();
+        let note = state_db.state(constants::state::RULES_MARKED_KEY);
+        note.expect("read").expect("the note").value
+    }
+
     /// The device renames a folder that synced, the user removes one file, and
     /// another device removes one in the cloud. The daemon stops when the cloud
     /// folder has moved and the rows of the folder wait for the question to the
     /// ignore rules.
     fn stopped_with_a_moved_folder_and_a_removal(
+        rules: Option<&str>,
         before_the_stop: impl FnOnce(&mut BidirectionalFixture),
     ) -> BidirectionalFixture {
         let (mut fixture, offline) =
             synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 0);
         offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        if rules.is_some() {
+            change_the_rules(&mut fixture, rules);
+        }
         let gone = ["gone.txt", "gone-there.txt"];
         for root in [&fixture.watch_root, &fixture.cloud_root] {
             for name in gone {
@@ -30331,14 +30341,8 @@ mod tests {
         for folder in [&from, &to] {
             fixture.record_local_event(folder, FsEventKind::Renamed, fixture.now_ms);
         }
-        let waits = |fixture: &BidirectionalFixture| {
-            let note = fixture
-                .runtime
-                .state_db()
-                .state(constants::state::RULES_MARKED_KEY);
-            // Else it is the digest alone.
-            note.expect("read").expect("the note").value.len() != 64
-        };
+        // Else it is the digest alone.
+        let waits = |fixture: &BidirectionalFixture| rules_note(fixture).len() != 64;
         for _ in 0..400 {
             if waits(&fixture) {
                 break;
@@ -30375,7 +30379,7 @@ mod tests {
             assert!(fixture.runtime.marks_under_way.is_some(), "rows are left");
         };
         for stops_in_a_pass in [false, true] {
-            let mut fixture = stopped_with_a_moved_folder_and_a_removal(|fixture| {
+            let mut fixture = stopped_with_a_moved_folder_and_a_removal(None, |fixture| {
                 if stops_in_a_pass {
                     ask_about_one_row(fixture);
                 }
@@ -30399,7 +30403,7 @@ mod tests {
     #[test]
     fn a_stop_before_the_marks_of_a_moved_folder_removes_nothing_under_other_rules() {
         for ignore_file in [".vaporignore", "pictures/.gitignore"] {
-            let mut fixture = stopped_with_a_moved_folder_and_a_removal(|fixture| {
+            let mut fixture = stopped_with_a_moved_folder_and_a_removal(None, |fixture| {
                 for root in [&fixture.watch_root, &fixture.cloud_root] {
                     std::fs::write(root.join(ignore_file), "*.mov\n").expect("rules");
                 }
@@ -30420,7 +30424,7 @@ mod tests {
     /// so the pass over the folder can ask them.
     #[test]
     fn rules_that_wait_behind_a_moved_folder_leave_the_note_of_an_open_pass() {
-        let mut fixture = stopped_with_a_moved_folder_and_a_removal(|fixture| {
+        let mut fixture = stopped_with_a_moved_folder_and_a_removal(None, |fixture| {
             fixture.runtime.rows_in_one_part = 1;
             fixture.tick(1);
             let filter = fixture.runtime.path_filter.clone().expect("filter");
@@ -30433,10 +30437,7 @@ mod tests {
             assert!(filter.rules_number() > before, "the rules are in force");
             let pass = fixture.runtime.marks_under_way.as_ref();
             assert!(pass.expect("rows are left").folder.is_some());
-            let state_db = fixture.runtime.state_db();
-            let note = state_db.state(constants::state::RULES_MARKED_KEY);
-            let note = note.expect("read").expect("the note").value;
-            assert_eq!(note, constants::state::RULES_MARKED_OPEN);
+            assert_eq!(rules_note(fixture), constants::state::RULES_MARKED_OPEN);
             std::fs::remove_file(&rules).expect("no rules");
         });
         settle(&mut fixture);
@@ -30444,6 +30445,78 @@ mod tests {
             on_both_sides(&fixture, ["gone.txt", "gone-there.txt", "pictures/a.txt"]),
             [(true, true); 3]
         );
+    }
+
+    /// Two sets of rules come before one tick, and the second is the one of the
+    /// moved folder. One pass asks both, and a start that does it again would ask
+    /// only the last one.
+    #[test]
+    fn rules_that_come_and_go_behind_a_moved_folder_leave_the_note_of_an_open_pass() {
+        let mut fixture = stopped_with_a_moved_folder_and_a_removal(None, |fixture| {
+            fixture.runtime.rows_in_one_part = 1;
+            let filter = fixture.runtime.path_filter.clone().expect("filter");
+            let rules = fixture.watch_root.join(".vaporignore");
+            std::fs::write(&rules, "*.mov\n").expect("rules");
+            filter.request_reload();
+            assert!(filter.rebuild_if_requested());
+            std::fs::remove_file(&rules).expect("no rules");
+            filter.request_reload();
+            assert!(filter.rebuild_if_requested());
+            fixture.tick(1);
+            assert!(fixture.runtime.marks_under_way.is_some(), "rows are left");
+            assert_eq!(rules_note(fixture), constants::state::RULES_MARKED_OPEN);
+        });
+        settle(&mut fixture);
+        assert_eq!(
+            on_both_sides(&fixture, ["gone.txt", "gone-there.txt", "pictures/a.txt"]),
+            [(true, true); 3]
+        );
+    }
+
+    /// The rules in force hide a file under the new name of its folder. The start
+    /// that does the pass again gives its row the mark, before any scan. So the
+    /// removal of that file reaches the cloud neither now nor when the rule goes.
+    #[test]
+    fn a_start_marks_what_the_rules_hide_under_the_new_name_of_a_folder() {
+        let mut fixture =
+            stopped_with_a_moved_folder_and_a_removal(Some("/pictures/a.txt\n"), |_| {});
+        let hidden = fixture.watch_root.join("pictures/a.txt");
+        std::fs::remove_file(&hidden).expect("the user removes it");
+        for ticks in 0.. {
+            if rules_note(&fixture).len() == 64 {
+                break;
+            }
+            assert!(ticks < 20, "the start does the pass again");
+            fixture.tick(1);
+        }
+        let state_db = fixture.runtime.state_db();
+        let marked = state_db.sync_index_was_hidden_by_a_rule(&hidden);
+        assert!(marked.expect("row"));
+
+        change_the_rules(&mut fixture, None);
+        scan_and_settle(&mut fixture);
+        assert_eq!(
+            on_both_sides(&fixture, ["gone.txt", "gone-there.txt", "pictures/a.txt"]),
+            [(false, false), (false, false), (true, true)]
+        );
+    }
+
+    /// An upload runs, and rules hid the new name of its file. Nothing in the
+    /// database says so, so a stop after the move of a folder has to mark every row.
+    #[test]
+    fn a_moved_folder_notes_an_open_pass_while_a_hidden_file_is_in_work() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(20);
+        let digest = rules_note(&fixture);
+        let now = timestamp_ms(fixture.now_ms);
+        let moved = constants::state::RULES_MARKED_BUT_A_MOVED_FOLDER;
+        fixture.runtime.note_a_moved_folder(now).expect("a note");
+        assert_eq!(rules_note(&fixture), format!("{moved}{digest}"));
+
+        let file = fixture.watch_root.join("cut.mov");
+        fixture.runtime.hidden_in_work.insert(file);
+        fixture.runtime.note_a_moved_folder(now).expect("a note");
+        assert_eq!(rules_note(&fixture), constants::state::RULES_MARKED_OPEN);
     }
 
     /// More rows than one tick looks at. The profile does no other work before
