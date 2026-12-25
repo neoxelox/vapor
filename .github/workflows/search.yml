@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.early == 'true' && 'search-early' || 'search-[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]-0' }}
+  group: ${{ inputs.early == 'true' && 'search-early-17' || 'search-[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]-0' }}
   cancel-in-progress: false
 
 jobs:
