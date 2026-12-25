@@ -486,6 +486,96 @@ fn a_file_whose_removal_got_no_answer_takes_no_name_of_a_new_file() {
     assert_eq!(files, wanted);
 }
 
+/// Another file of [`FILES`], with the text of the one that goes.
+const TWIN: &str = "in/twin.txt";
+/// The name that it has for a moment. No ignore rule hides it.
+const BETWEEN: &str = "in/twin-moves.txt";
+
+/// The user did `act` at [`FILE`], and each look of the daemon at the object there fails
+/// for some seconds. In that time another device gives its own equal file that name, by
+/// way of a name that this device never had, and the feed tells of the last step. Only
+/// from the feed can a row have the id of that object by then.
+fn after_an_equal_file_took_the_name(act: impl FnOnce(&mut Device)) -> Device {
+    let files = [FILES, &[(TWIN, b"the one".as_slice())]].concat();
+    let mut device = Device::synced_on(SyncMode::TwoWay, &files, false);
+    device.start();
+    device.converge();
+    act(&mut device);
+    device.cloud.book().stat_fails_at = Some(FILE.to_string());
+    device.cloud.rename_with_no_feed_entry(TWIN, BETWEEN);
+    device.cloud.rename_with_no_feed_entry(BETWEEN, FILE);
+    // With the hash of the content, as Google Drive gives it.
+    device.cloud.announce_with(BETWEEN, FILE, Some("op-twin"));
+    for _ in 0..40 {
+        device.tick(250);
+    }
+    let row = (device.runtime().state_db().sync_index(&device.local(FILE))).expect("read");
+    let its_object = device.cloud.book().ids.get(FILE).cloned();
+    let known = row.and_then(|row| row.remote_id);
+    assert_eq!(known, its_object, "the feed came in time");
+    device.cloud.book().stat_fails_at = None;
+    device.converge_in_steps_of(250);
+    device.scan();
+    device
+}
+
+/// The files of both sides, which are the same, as names and texts.
+fn on_both_sides(device: &Device) -> Vec<(String, String)> {
+    let here = names_and_bodies(&device.watch_root);
+    assert_eq!(here, names_and_bodies(&device.cloud.root));
+    let text = |body: Vec<u8>| String::from_utf8(body).expect("text");
+    here.into_iter()
+        .map(|(name, body)| (name, text(body)))
+        .collect()
+}
+
+/// The answer of a removal was lost, and the user makes a new file at the name. The row
+/// there is of the file that went, so it does not take the object that comes: an edit on
+/// the word of that row would go over the file of the other device. Both stay.
+#[test]
+fn a_new_file_stays_next_to_an_equal_one_that_another_device_moved_there() {
+    let act = |device: &mut Device| {
+        device.cloud.book().next_delete_answer_is_lost = true;
+        takes_it_away(device);
+        ticks_until_it_is_made(device);
+        std::fs::write(device.local(FILE), "a new text").expect("a new file");
+    };
+    let device = after_an_equal_file_took_the_name(act);
+    let files = on_both_sides(&device);
+    let mut texts: Vec<&str> = files.iter().map(|(_, body)| body.as_str()).collect();
+    texts.sort_unstable();
+    let wanted = ["a new text", "another folder", "next to it", "the one"];
+    assert_eq!(texts, wanted, "{files:?}");
+    assert!(
+        files.contains(&(FILE.to_string(), "the one".to_string())),
+        "{files:?}"
+    );
+}
+
+/// The same, and no removal went out: the user saved the file in its place, or took it
+/// away and made it again at once. The other device put its object in the place of the
+/// old one, so the row takes that object, and the edit goes over it with no copy.
+#[test]
+fn an_edit_goes_over_an_equal_object_when_no_removal_went_out() {
+    for makes_it_again in [false, true] {
+        let act = |device: &mut Device| {
+            if makes_it_again {
+                takes_it_away(device);
+                device.tick(250);
+            }
+            std::fs::write(device.local(FILE), "a new text").expect("the user writes");
+        };
+        let device = after_an_equal_file_took_the_name(act);
+        assert_eq!(device.cloud.book().delete_requests, 0, "{makes_it_again}");
+        let wanted = [
+            (FILE, "a new text"),
+            ("in/sub/b.txt", "next to it"),
+            ("in/x.txt", "another folder"),
+        ];
+        assert_eq!(on_both_sides(&device), named(&wanted), "{makes_it_again}");
+    }
+}
+
 /// The record changes nothing else. A program that saves by a removal and a new
 /// file makes no copy, also when the removal gets no answer. And a removal by
 /// another device is followed as soon as this one knows the end of its own.
