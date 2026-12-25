@@ -180,6 +180,8 @@ pub struct RemotePoller {
     /// listing asked for after it. Each poll has its own, so the answer
     /// of an earlier poll never marks the page of a later one.
     page_landed: Arc<AtomicU64>,
+    /// The order ticket of the moment when the last page was asked for.
+    page_asked: u64,
     /// When the last page landed, and the cadence that its poll kept.
     last_page: Option<(Instant, Duration)>,
     /// The last poll failed, or the provider refused it.
@@ -338,6 +340,7 @@ impl RemotePoller {
             last_activity_inst: None,
             in_flight_cadence: None,
             page_landed: Arc::default(),
+            page_asked: 0,
             last_page: None,
             last_poll_failed: false,
             failures: PollFailures::default(),
@@ -382,6 +385,11 @@ impl RemotePoller {
     /// starts, so that each of its listings is newer than the cursor.
     pub fn awaits_cursor(&self) -> bool {
         self.awaiting_cursor
+    }
+
+    /// The order ticket of the page that is asked for and not read yet.
+    pub(crate) fn page_under_way(&self) -> Option<u64> {
+        self.in_flight.as_ref().map(|_| self.page_asked)
     }
 
     /// Whether the feed has changes it has not handed over yet: a poll
@@ -668,6 +676,7 @@ impl RemotePoller {
         let provider = app.provider_handle();
         let cursor = self.cursor.clone();
         self.page_landed = Arc::default();
+        self.page_asked = order_ticket();
         let page_landed = Arc::clone(&self.page_landed);
         self.reads.started += 1;
         let read = (self.reads.started, now);
@@ -939,6 +948,9 @@ impl RemotePoller {
                 // once, for a page with an entry that left its name.
                 let mut names_taken = None;
                 while let Some(mut change) = changes.pop_front() {
+                    if is_from_before_a_move(state_db, local_root, &change, self.page_asked) {
+                        change = the_place_alone(&change);
+                    }
                     if is_a_late_move(state_db, env, local_root, &change, now)? {
                         // Nobody gave the file another name. What is left is
                         // the object at its place.
@@ -1665,6 +1677,36 @@ fn is_a_late_move(
     )
 }
 
+/// Whether the change takes moves back that this device made after the page was asked
+/// for (`asked`). The page is older then: it shows the entry at its place before.
+fn is_from_before_a_move(
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    change: &RemoteChange,
+    asked: u64,
+) -> bool {
+    let RemoteChangeKind::Moved { from, .. } = &change.kind else {
+        return false;
+    };
+    let (from, to) = (from.to_local(local_root), change.path.to_local(local_root));
+    state_db.moves_made().went(&to, &from, asked)
+}
+
+/// The change as one of its new place alone. The work on it asks the cloud what is
+/// there now.
+fn the_place_alone(change: &RemoteChange) -> RemoteChange {
+    match &change.kind {
+        RemoteChangeKind::Moved {
+            entry_kind: RemoteEntryKind::Directory,
+            ..
+        } => RemoteChange {
+            kind: RemoteChangeKind::FolderMoved,
+            ..change.clone()
+        },
+        _ => state_of_the_file(change),
+    }
+}
+
 /// What a file is after a move, as a change of its own.
 fn state_of_the_file(change: &RemoteChange) -> RemoteChange {
     RemoteChange {
@@ -1718,8 +1760,12 @@ fn settle_entry(
     }
     // Work that waits under the old path of a folder was queued for
     // what this device and the cloud held there. The rename takes it
-    // along or withdraws it, so the new folder is compared after.
-    let work_waited = is_folder && state_db.work_waits_under(from_local)?;
+    // along or withdraws it, so the new folder is compared after. A walk that
+    // was to find the folder at its old path finds nothing there.
+    let has_to_be_compared = is_folder
+        && (state_db.work_waits_under(from_local)?
+            || state_db.a_queued_walk_misses(from_local, to_local)?
+            || (env.running_walk).is_some_and(|walk| walk.misses(from_local, to_local)));
     let mut renamed = Vec::new();
     let settled = DeviceRenames {
         state_db: &mut *state_db,
@@ -1741,7 +1787,7 @@ fn settle_entry(
             is_folder,
         ));
     }
-    if work_waited && settled == CloudMove::RenamedOnDevice {
+    if has_to_be_compared && settled == CloudMove::RenamedOnDevice {
         report.enqueued_intents += state_db.enqueue_intents_coalesced(
             &[(
                 to_local.to_path_buf(),
@@ -3006,6 +3052,98 @@ mod tests {
         let walks = walks_due(&mut state_db, ts(300));
         assert!(walks.contains(&local_root), "{walks:?}");
         assert!(!walks.contains(&local_root.join("work/five")), "{walks:?}");
+    }
+
+    /// Another device gives a folder another name or place, and this device follows. A
+    /// walk that was to find it at the old path finds nothing there, so the folder is
+    /// walked at its new place: the user can have changed something in it while no
+    /// daemon ran. With no such walk, nothing is left to find.
+    #[test]
+    fn a_folder_that_this_device_renames_under_a_scan_is_walked_at_its_new_place() {
+        use crate::reconcile_walk::ReconcileWalker;
+        // Where the running scan is, and where a walk waits in the queue.
+        for (scan_of, queued_at, is_walked) in [
+            (None, None, false),
+            (Some("elsewhere"), Some("elsewhere"), false),
+            // The list of this one shows the folder at its new place.
+            (Some(""), Some(""), false),
+            (Some("work"), None, true),
+            (Some("work/docs"), None, true),
+            (Some("work/docs/inner"), None, true),
+            (None, Some("work"), true),
+            (None, Some("work/docs"), true),
+        ] {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let local_root = temp.path().join("root");
+            let docs = local_root.join("work/docs");
+            std::fs::create_dir_all(docs.join("inner")).expect("folders");
+            let clock = Arc::new(ManualClock::at_now());
+            let mut state_db = DurableStateDb::open(temp.path().join("state/vapor.sqlite"))
+                .expect("open state db");
+            (state_db.record_synced_folder(&docs, "id-docs", ts(0))).expect("its row");
+            let folder_at = |place: &str| match place {
+                "" => local_root.clone(),
+                place => local_root.join(place),
+            };
+            if let Some(place) = queued_at {
+                let walk = PendingIntentKind::ReconcileSubtree;
+                (state_db.enqueue_intent(&folder_at(place), walk, ts(900)))
+                    .expect("a walk that waits");
+            }
+            let place = |path: &str| vapor_providers::RemotePath::new(path).expect("path");
+            let renamed = vapor_providers::RemoteChange {
+                path: place("papers"),
+                kind: RemoteChangeKind::Moved {
+                    from: place("work/docs"),
+                    entry_kind: RemoteEntryKind::Directory,
+                },
+                observed_at: ts(0),
+                op_id: None,
+                content_hash: None,
+                size_bytes: None,
+                modified_at: None,
+                id: Some("id-docs".to_string()),
+            };
+            let provider = ScriptedFeed {
+                pages: std::sync::Mutex::new(vec![Ok(vec![renamed])]),
+                watched: true,
+            };
+            let mut app = DaemonApp::new_with_clock(Box::new(provider), clock.clone());
+            let mut poller = RemotePoller::new("default");
+            let scan =
+                scan_of.map(|folder| ReconcileWalker::new(&local_root, &folder_at(folder), None));
+            // The first poll reads where the feed begins.
+            for now in [ts(0), ts(20)] {
+                clock.advance(Duration::from_secs(61));
+                let shared: SharedClock = clock.clone();
+                poller
+                    .poll_if_due(
+                        &mut app,
+                        &mut state_db,
+                        PollEnv {
+                            remote_echoes: &mut SelfWriteCache::new(),
+                            local_echoes: &mut SelfWriteCache::new(),
+                            tags: None,
+                            local_root: Some(&local_root),
+                            path_filter: None,
+                            sync_mode: SyncMode::TwoWay,
+                            volumes: None,
+                            running_walk: scan.as_ref(),
+                            folder_waits: &mut Default::default(),
+                        },
+                        &shared,
+                        now,
+                        &ProviderCallMode::Inline,
+                    )
+                    .expect("poll");
+            }
+            assert!(local_root.join("papers/inner").is_dir(), "it is renamed");
+            let papers = local_root.join("papers");
+            let queued = state_db.list_queue_intents(8).expect("the queue");
+            let walks = queued.iter().filter(|walk| walk.path == papers).count();
+            let case = format!("a scan of {scan_of:?}, a walk of {queued_at:?}");
+            assert_eq!(walks, usize::from(is_walked), "{case}: {queued:?}");
+        }
     }
 
     fn quiet() -> Duration {

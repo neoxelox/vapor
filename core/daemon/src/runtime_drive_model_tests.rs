@@ -2219,6 +2219,8 @@ struct Run {
     strict: bool,
     /// How many files the user wrote: no two have the same time.
     written: u32,
+    /// It counts the workers of the daemon that runs.
+    waker: Arc<TickWaker>,
 }
 
 /// What happened, line by line. It outlasts a run that panics.
@@ -2252,6 +2254,7 @@ impl Run {
             told,
             strict: true,
             written: 0,
+            waker: Arc::default(),
         };
         for (count, path) in FILES.iter().enumerate() {
             let shared = path.ends_with("LICENSE") || path.ends_with("same.rs");
@@ -2284,7 +2287,9 @@ impl Run {
     fn start(&mut self) {
         self.drive.gate.set_open(false);
         self.device.start();
-        self.device.running().runtime.enable_transfer_workers(None);
+        self.waker = Arc::default();
+        let waker = Some(self.waker.clone());
+        self.device.running().runtime.enable_transfer_workers(waker);
     }
 
     /// The end of a daemon that quits: it saves what it has in memory. Without it, the
@@ -2607,21 +2612,24 @@ impl Run {
     /// slow disk must not let the clock of the test run ahead. Next to a held
     /// request it gets less, because it can wait for a lock of that one.
     fn waits_for_a_worker(&self, held: Option<u64>) -> bool {
-        let work = self.device.running.as_ref().expect("the daemon runs");
-        let work = work.runtime.staged_executor.work_in_flight();
+        let limit = Duration::from_millis(if held.is_some() { 50 } else { 10_000 });
+        self.waits_for_a_worker_until(held, std::time::Instant::now() + limit)
+    }
+
+    /// The jobs of the pool count, and so does each call with a thread of its own: a
+    /// poll of the feed, a list of the scan, a look at a root.
+    fn waits_for_a_worker_until(&self, held: Option<u64>, until: std::time::Instant) -> bool {
         let at_the_gate = || {
             let state = self.drive.gate.state();
-            let of_the_pool = |(ticket, one): (&u64, &Waiting)| {
-                let is_held = Some(*ticket) == held;
-                (is_held && one.of_the_pool, !is_held)
-            };
-            let all: Vec<_> = state.waiting.iter().map(of_the_pool).collect();
-            let held = all.iter().filter(|(is_held, _)| *is_held).count();
-            (held, all.iter().any(|(_, is_another)| *is_another))
+            let is_held = |ticket: &u64| Some(*ticket) == held;
+            let held = state
+                .waiting
+                .keys()
+                .filter(|ticket| is_held(ticket))
+                .count();
+            (held, state.waiting.len() > held)
         };
-        let limit = Duration::from_millis(if held.is_some() { 50 } else { 10_000 });
-        let until = std::time::Instant::now() + limit;
-        while work.jobs() > at_the_gate().0 && std::time::Instant::now() < until {
+        while self.waker.workers_at_work() > at_the_gate().0 && std::time::Instant::now() < until {
             if at_the_gate().1 {
                 return true;
             }
@@ -3463,6 +3471,7 @@ fn the_whole_table_of_orders_on_google_drive() {
     what_goes_into_a_cloud_folder_that_leaves(Part::All);
     two_files_stay_when_a_move_has_no_answer(Part::All);
     a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
+    a_list_and_a_rename_of_this_device(Part::All);
 }
 
 /// Three files have one content. Both sides remove the folder with two of them,
@@ -5059,10 +5068,337 @@ fn a_save_under_a_late_one_stays_when_another_device_goes_on() {
             );
             if !is_right {
                 wrong += &format!("\nstops {stops}, {side}: {of_it:?}");
+                if side == "here" {
+                    wrong += &format!("\n{}", run.told.lock().expect("lines").join("\n"));
+                }
             }
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Which answer comes first, and what the daemon reads before the other one.
+#[derive(Clone, Copy, Debug)]
+enum FirstAnswer {
+    /// Both come before the next tick, so the move is known when the list is read.
+    List,
+    /// The list is read before the move is known.
+    ListAndATick,
+    /// The list shows the new name already.
+    Move,
+}
+
+/// A scan asks for the list of a folder, and a rename of this device goes to the cloud
+/// at the same moment. The list can show the old name after the rename is made. That
+/// is no rename by another device: the entry keeps its new name here, also when an
+/// older save of the file lands late in between, and the newer save stays.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_list_from_before_a_rename_of_this_device_does_not_take_it_back() {
+    a_list_and_a_rename_of_this_device(Part::TierOne);
+}
+
+fn a_list_and_a_rename_of_this_device(part: Part) {
+    // What is renamed, to what, the folder whose list is old, and whether a scan has
+    // that list open too when a late save is in the object. A folder that goes into
+    // another one waits for the scan that is in it, so no list of it is older.
+    let renames = [
+        ("src/main.rs", "src/other.rs", "src", true),
+        ("src/main.rs", "src/Main.rs", "src", false),
+        ("src/main.rs", "lib/main.rs", "src", false),
+        ("src/main.rs", "lib/main.rs", "lib", false),
+        ("src", "source", "", false),
+        ("src", "source", "src", false),
+        ("src", "Src", "", false),
+    ];
+    let answers = [
+        FirstAnswer::List,
+        FirstAnswer::ListAndATick,
+        FirstAnswer::Move,
+    ];
+    let mut wrong = String::new();
+    for (from, to, listed, also_late) in renames {
+        for first in answers {
+            for is_late in [true, false] {
+                // Tier 1 runs the order in which the list is the older one.
+                let is_in_tier_one = matches!(first, FirstAnswer::List);
+                if part == Part::TierOne && !is_in_tier_one || is_late && !also_late {
+                    continue;
+                }
+                let mut run = Run::in_sync();
+                for line in run.a_list_meets_a_rename((from, to, listed), first, is_late) {
+                    wrong += &format!(
+                        "\n{from} to {to}, list of {listed:?}, first {first:?}, late save {is_late}: {line}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+impl Run {
+    /// Runs until the request `wanted` waits, and holds the last request `held` that
+    /// came before it, or `first`. One that holds everything else up goes on after 40
+    /// seconds.
+    fn runs_up_to_with(&mut self, wanted: &str, held: &str, first: u64) -> Option<(u64, u64)> {
+        let mut holds: Option<(u64, u32)> = Some((first, 0));
+        let either = format!("{wanted}|{held}");
+        for _ in 0..480 {
+            let ticket = holds.map(|(ticket, _)| ticket);
+            if self.let_others_go(ticket, Some(&either)) {
+                let is_wanted = {
+                    let state = self.drive.gate.state();
+                    let mut waiting = state.waiting.iter();
+                    waiting.any(|(_, one)| is_one_of(&one.label, wanted))
+                };
+                if is_wanted {
+                    let wanted = self.waiting(wanted);
+                    return match ticket {
+                        Some(held) => Some((held, wanted)),
+                        None => self.asked_next_to(wanted, held).map(|held| (held, wanted)),
+                    };
+                }
+                if let Some(before) = ticket {
+                    self.let_go(before, Fault::None);
+                }
+                holds = Some((self.waiting(held), 0));
+                continue;
+            }
+            if self.waits_for_a_worker(ticket) {
+                continue;
+            }
+            self.tick(250);
+            if let Some((ticket, ticks)) = &mut holds {
+                *ticks += 1;
+                if *ticks == 160 {
+                    let ticket = *ticket;
+                    self.let_go(ticket, Fault::None);
+                    holds = None;
+                }
+            }
+        }
+        None
+    }
+
+    /// The request `held` of a thread that began in the same tick as the one of `next_to`
+    /// and gets to the gate later.
+    fn asked_next_to(&mut self, next_to: u64, held: &str) -> Option<u64> {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.let_others_go(Some(next_to), Some(held)) {
+                return Some(self.waiting(held));
+            }
+            if !self.waits_for_a_worker_until(Some(next_to), until) {
+                return None;
+            }
+        }
+    }
+
+    /// The answers of a list and of a move of this device come, `first` first.
+    fn answers_come(&mut self, first: FirstAnswer, list: u64, moved: u64) {
+        self.tell(format!("{first:?} answers first"));
+        match first {
+            FirstAnswer::List | FirstAnswer::ListAndATick => {
+                self.let_go(list, Fault::None);
+                if matches!(first, FirstAnswer::ListAndATick) {
+                    self.tick(20);
+                }
+                self.let_go(moved, Fault::None);
+            }
+            FirstAnswer::Move => {
+                self.let_go(moved, Fault::None);
+                self.let_go(list, Fault::None);
+            }
+        }
+    }
+
+    /// What is wrong when `src/main.rs` is to be at `place` alone, on both sides.
+    fn is_not_alone_at(&self, place: &str, body: &str) -> Vec<String> {
+        let (here, there) = self.both_sides();
+        let mut wrong = Vec::new();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            let of_it = files.iter().filter(|(name, _)| {
+                let name = name.to_lowercase();
+                name.contains("main") || name.contains("other")
+            });
+            let of_it: Vec<(&str, &str)> = of_it
+                .map(|(name, body)| (name.as_str(), body.as_str()))
+                .collect();
+            if of_it != [(place, body)] {
+                wrong.push(format!("{side}: {of_it:?}"));
+            }
+        }
+        wrong
+    }
+
+    /// See [`a_list_from_before_a_rename_of_this_device_does_not_take_it_back`]. Gives
+    /// what is wrong.
+    fn a_list_meets_a_rename(
+        &mut self,
+        (from, to, listed): (&str, &str, &str),
+        first: FirstAnswer,
+        is_late: bool,
+    ) -> Vec<String> {
+        let id_of = |run: &Self, path: &str| run.drive.book().at(path).expect("an object");
+        let list = match listed {
+            "" => "'id-vapor' in parents and trashed = false".to_string(),
+            folder => format!("'{}' in parents and trashed = false", id_of(self, folder)),
+        };
+        let moved = id_of(self, from);
+        let moved = format!("PATCH files/{moved} name|PATCH files/{moved} to");
+        let rename = Step::Rename(from.to_string(), to.to_string());
+        let place = match from {
+            "src" => format!("{to}/main.rs"),
+            _ => to.to_string(),
+        };
+        let (list, moved) = if is_late {
+            let change = format!("PATCH files/{}", id_of(self, "src/main.rs"));
+            self.step(Who::Here, &write("src/main.rs", "own h00001"));
+            self.reaches(&change, None, 250);
+            let upload = self.waiting(&change);
+            self.let_go(upload, Fault::Late(60_000));
+            let lands_at = self.device.now_ms + 60_000;
+            self.step(Who::Here, &write("src/main.rs", "own h00002"));
+            self.run_for(50_000);
+            // The feed gives nothing before the rest has happened.
+            self.drive.book().lag_ms = 8_000;
+            self.drive.gate.set_open(true);
+            self.device.stop();
+            self.drive.book().now_ms = lands_at;
+            self.drive.do_what_is_late();
+            self.step(Who::Here, &rename);
+            self.device.now_ms = lands_at;
+            self.start();
+            // The scan is asked for when the rename is on its way.
+            self.reaches(&moved, None, 250);
+            let moved = self.waiting(&moved);
+            self.asks_for_a_scan();
+            self.reaches(&list, Some(moved), 250);
+            (self.waiting(&list), moved)
+        } else {
+            self.asks_for_a_scan();
+            self.reaches(&list, None, 250);
+            let open_list = self.waiting(&list);
+            if to == "Src" {
+                let third = "src-for-a-moment".to_string();
+                self.step(Who::Here, &Step::Rename(from.to_string(), third.clone()));
+                self.step(Who::Here, &Step::Rename(third, to.to_string()));
+            } else {
+                self.step(Who::Here, &rename);
+            }
+            match self.runs_up_to_with(&moved, &list, open_list) {
+                Some(both) => both,
+                None => return vec!["no list waits when the rename goes out".to_string()],
+            }
+        };
+        let body = Self::bodies_at(&self.device.local(&place)).remove(0);
+        let body = String::from_utf8(body).expect("text");
+        self.answers_come(first, list, moved);
+        self.run_past_the_check();
+        self.rest("the end");
+        // The judge asks for one more scan, which can repair what a list left out.
+        let mut wrong = self.is_not_alone_at(&place, &body);
+        wrong.extend(self.judge());
+        wrong.extend(self.is_not_alone_at(&place, &body));
+        let told = self.told.lock().expect("lines");
+        let is_taken_back = |line: &&String| {
+            line.contains("Renamed on this device")
+                || line.contains("Renamed the local file")
+                || line.contains("in work") && line.contains("ApplyRemoteDelete")
+        };
+        wrong.extend(told.iter().filter(is_taken_back).cloned());
+        wrong
+    }
+}
+
+/// A page of the feed is read, and it names an entry that this device renames before
+/// the worker is through with the page. The page shows the old name. That is no rename
+/// by another device either, and what that device saved still comes down.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_page_from_before_a_rename_of_this_device_does_not_take_it_back() {
+    let mut wrong = String::new();
+    for (from, to) in [
+        ("src/main.rs", "src/other.rs"),
+        ("src/main.rs", "lib/main.rs"),
+        ("src", "source"),
+        ("src", "lib/src"),
+    ] {
+        let mut run = Run::in_sync();
+        // The worker looks up the folder of a file that it does not know yet.
+        run.step(Who::Cloud, &write("fresh/deep/a.txt", "own c00001"));
+        let object = run.drive.book().at(from).expect("an object");
+        run.drive.book().note(&object);
+        run.reaches("GET changes", None, 250);
+        let of_the_page = "name = 'fresh'";
+        run.reaches(of_the_page, None, 250);
+        let look = run.waiting(of_the_page);
+        run.step(Who::Here, &Step::Rename(from.to_string(), to.to_string()));
+        let moved = format!("PATCH files/{object} name|PATCH files/{object} to");
+        run.reaches(&moved, Some(look), 250);
+        let moved = run.waiting(&moved);
+        run.let_go(moved, Fault::None);
+        // The rename is known before the worker goes on.
+        let is_known = |run: &Run| {
+            let told = run.told.lock().expect("lines");
+            told.iter()
+                .any(|line| line.contains("Moved the cloud object"))
+        };
+        for _ in 0..240 {
+            if is_known(&run) {
+                break;
+            }
+            run.let_others_go(Some(look), None);
+            if !run.waits_for_a_worker(Some(look)) {
+                run.tick(250);
+            }
+        }
+        assert!(is_known(&run), "{from} to {to}: the rename has no answer");
+        run.tick(250);
+        run.let_go(look, Fault::None);
+        run.run_past_the_check();
+        run.rest("the end");
+        for line in run.judge() {
+            wrong += &format!("\n{from} to {to}: {line}");
+        }
+        let told = run.told.lock().expect("lines").clone();
+        for line in told
+            .iter()
+            .filter(|line| line.contains("Renamed on this device"))
+        {
+            wrong += &format!("\n{from} to {to}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Another device moves a file into another folder and makes a new file at the old
+/// name. The scan asks for the lists of both folders, and follows the move by the first
+/// one. The second list is older than that, and it shows the new file: it comes down
+/// with this scan. The feed says nothing in all that time.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_new_file_at_the_old_name_of_a_moved_one_comes_down_with_the_same_scan() {
+    let mut run = Run::in_sync();
+    run.reaches("GET changes", None, 250);
+    let feed = run.waiting("GET changes");
+    let old = Run::bodies_at(&run.device.local("src/main.rs")).remove(0);
+    run.step(
+        Who::Cloud,
+        &Step::Rename("src/main.rs".to_string(), "lib/moved.rs".to_string()),
+    );
+    run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+    run.asks_for_a_scan();
+    for _ in 0..160 {
+        run.let_others_go(Some(feed), None);
+        if !run.waits_for_a_worker(Some(feed)) {
+            run.tick(250);
+        }
+    }
+    let here = |name: &str| std::fs::read(run.device.local(name)).unwrap_or_default();
+    assert_eq!(here("lib/moved.rs"), old);
+    assert_eq!(String::from_utf8_lossy(&here("src/main.rs")), "own c00001");
 }
 
 /// A package tool gives each file one date. One file takes the place of another

@@ -729,6 +729,23 @@ impl ReconcileWalker {
         std::mem::take(&mut self.dirs_with_unknown_rules)
     }
 
+    /// The order ticket of the oldest list that is asked for and not compared yet.
+    pub(crate) fn oldest_list(&self) -> Option<u64> {
+        let oldest = self.pending_enumerations.front()?;
+        Some(oldest.requested_ticket)
+    }
+
+    /// Whether the walk misses the folder that goes from `from` to `to`. It has still to
+    /// compare something in it, or a folder that the entry leaves: it finds nothing
+    /// there, and it can have been at the new place already.
+    pub(crate) fn misses(&self, from: &Path, to: &Path) -> bool {
+        let waiting = self.pending_dirs.iter().chain(self.held_entries.keys());
+        let asked = self.pending_enumerations.iter();
+        waiting
+            .chain(asked.map(|list| &list.directory))
+            .any(|directory| directory.starts_with(from) || leaves(from, to, directory))
+    }
+
     pub fn take_entries_left_out(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.entries_left_out)
     }
@@ -1273,6 +1290,112 @@ impl ReconcileWalker {
                 self.entries_left_out.push(path.clone());
             }
         }
+    }
+
+    /// Whether `directory`, or a folder above it, got another name or place after its
+    /// list was asked for (`asked`). The list is one of the old place, or of a place that
+    /// had nothing yet, so nothing is compared by it. The folder is walked again where it
+    /// is now, and so is another folder at the old place.
+    fn the_folder_moved_since_the_list(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        directory: &Path,
+        asked: u64,
+        remote_entries: &[RemoteEntry],
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        let moves = state_db.moves_made();
+        let is_now_at = match moves.place_now(directory, asked) {
+            Some(place) => place,
+            None if moves.is_in_what_came(directory, asked) => directory.to_path_buf(),
+            None => return Ok(false),
+        };
+        self.entries_left_out.push(directory.to_path_buf());
+        let mut has_another_folder = crate::remote_move::is_at(directory, true);
+        for id in remote_entries
+            .iter()
+            .filter_map(|entry| entry.id.as_deref())
+        {
+            let known = state_db.path_of_remote_id(id)?;
+            has_another_folder |= known.is_none_or(|(at, _)| !at.starts_with(&is_now_at));
+        }
+        let mut walks = BTreeSet::new();
+        if has_another_folder {
+            walks.insert(directory.to_path_buf());
+        }
+        if crate::remote_move::is_at(&is_now_at, true) {
+            walks.insert(is_now_at);
+        }
+        for folder in walks {
+            state_db.enqueue_intents_coalesced(
+                &[(folder, PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// An entry that got another name or place after the list of `directory` was asked
+    /// for (`asked`) is at a place that it left in the list, or at none. Read as it is,
+    /// that would be a rename by another device, and the entry would get its old name
+    /// back on this device. So the list compares neither the name that it shows for the
+    /// entry nor the one that the entry has. Another entry at the old name is compared.
+    /// A folder is walked under its new name, because this walk does not enter it. What
+    /// another device did to the entry since comes with the feed, or with the next scan.
+    fn leave_out_what_moved_since_the_list(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        directory: &Path,
+        asked: u64,
+        pairs: &mut BTreeMap<String, EntryPair>,
+        listed: &mut std::collections::BTreeSet<String>,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let moves = state_db.moves_made();
+        if moves.is_empty() {
+            return Ok(());
+        }
+        // The user can have removed the entry since. The list says nothing about its
+        // row, which the removal needs.
+        listed.extend(moves.names_that_came_to(directory, asked));
+        let mut left_out = Vec::new();
+        for (name, pair) in pairs.iter() {
+            let here = directory.join(name);
+            let went_to = moves.place_now(&here, asked);
+            let came_here = moves.came_to(&here, asked);
+            if pair.local.is_some() && went_to.is_none() && !came_here {
+                continue;
+            }
+            // Where the index has the entry that the list shows here.
+            let known_at = match &pair.remote {
+                None => None,
+                Some(remote) => match remote.id.as_deref() {
+                    Some(id) => state_db.path_of_remote_id(id)?.map(|(at, _)| at),
+                    None => match went_to.or(came_here.then(|| here.clone())) {
+                        Some(at) if is_like_the_entry_of(state_db, &at, remote)? => Some(at),
+                        _ => None,
+                    },
+                },
+            };
+            let is_elsewhere =
+                (known_at.as_ref()).is_some_and(|at| *at != here && moves.came_to(at, asked));
+            if is_elsewhere || came_here && known_at.as_ref() != Some(&here) {
+                left_out.push(name.clone());
+            }
+        }
+        for name in left_out {
+            let path = directory.join(&name);
+            pairs.remove(&name);
+            listed.insert(name);
+            if crate::remote_move::is_at(&path, true) {
+                state_db.enqueue_intents_coalesced(
+                    &[(path.clone(), PendingIntentKind::ReconcileSubtree, now)],
+                    crate::safeguards::IntentSource::Fresh,
+                )?;
+            }
+            self.entries_left_out.push(path);
+        }
+        Ok(())
     }
 
     /// Records the id of each entry that both sides hold, and settles
@@ -2274,6 +2397,15 @@ impl ReconcileWalker {
             self.entries_left_out.push(directory.to_path_buf());
             return Ok(());
         }
+        if self.the_folder_moved_since_the_list(
+            state_db,
+            directory,
+            listing_ticket,
+            &remote_entries,
+            now,
+        )? {
+            return Ok(());
+        }
         if let Some(folder) = crate::remote_sync::first_respelled_folder(directory) {
             // The folder of another cloud folder can land under this name
             // while the walk is on its way here. The listing below would
@@ -2717,6 +2849,14 @@ impl ReconcileWalker {
         }
         self.leave_out_what_is_owed_a_move(state_db, directory, &mut pairs, &mut listed, now)?;
         self.leave_out_what_waits_for_its_rename(directory, &mut pairs, &mut listed);
+        self.leave_out_what_moved_since_the_list(
+            state_db,
+            directory,
+            listing_ticket,
+            &mut pairs,
+            &mut listed,
+            now,
+        )?;
         self.settle_moves(
             sync_mode,
             state_db,
@@ -3866,6 +4006,26 @@ fn deleted_in_cloud_while_away(
         Some(_) => false,
         None => false,
     })
+}
+
+/// Whether the entry that goes from `from` to `to` leaves `folder`.
+pub(crate) fn leaves(from: &Path, to: &Path, folder: &Path) -> bool {
+    from.starts_with(folder) && !to.starts_with(folder)
+}
+
+/// Whether `remote`, an entry with no id, can be the one that the index has at `path`:
+/// a file has its size and its time, and a folder has its name alone.
+fn is_like_the_entry_of(
+    state_db: &DurableStateDb,
+    path: &Path,
+    remote: &RemoteEntry,
+) -> Result<bool, StateDbError> {
+    let row = state_db.sync_index(path)?;
+    Ok(
+        row.map_or(remote.kind == RemoteEntryKind::Directory, |row| {
+            row.matches_remote(remote.size_bytes, remote.modified_at)
+        }),
+    )
 }
 
 /// The mirror image: a synced file this device no longer has, while the
@@ -6374,6 +6534,135 @@ mod tests {
                 ))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A walk whose steps a test makes one by one, against a cloud with ids.
+    struct SteppedWalk {
+        fixture: Fixture,
+        walker: ReconcileWalker,
+        provider: Arc<ListingProvider>,
+    }
+
+    impl SteppedWalk {
+        /// `listed` is what the cloud shows at each path, and the ids are the paths.
+        /// Each of them is on this device too, with its row.
+        fn new(listed: &[(&str, RemoteEntryKind)]) -> Self {
+            let mut fixture = Fixture::new();
+            let mut entries = Vec::new();
+            for (path, kind) in listed {
+                let here = fixture.local_root.join(path);
+                let state_db = &mut fixture.state_db;
+                if *kind == RemoteEntryKind::Directory {
+                    std::fs::create_dir_all(&here).expect("a folder");
+                    (state_db.record_synced_folder(&here, path, ts(0))).expect("its row");
+                } else {
+                    std::fs::write(&here, b"text").expect("a file");
+                    let modified = std::fs::metadata(&here).and_then(|file| file.modified());
+                    let modified = Some(modified.expect("its time"));
+                    (state_db.set_sync_index(&here, "hash", 4, modified, None, "op-1", ts(0)))
+                        .and_then(|()| state_db.set_sync_index_remote_id(&here, path))
+                        .expect("its row");
+                }
+                entries.push(Self::entry(path, *kind, path));
+            }
+            let walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+            Self {
+                fixture,
+                walker,
+                provider: Arc::new(ListingProvider { entries }),
+            }
+        }
+
+        fn entry(path: &str, kind: RemoteEntryKind, id: &str) -> RemoteEntry {
+            RemoteEntry {
+                path: RemotePath::new(path).expect("a path"),
+                ..remote_entry_with_id("x", kind, 4, id)
+            }
+        }
+
+        /// Compares one folder, and asks for the list of the next one.
+        fn step(&mut self) -> bool {
+            self.walk(&|| false)
+        }
+
+        fn walk(&mut self, goes_on: &dyn Fn() -> bool) -> bool {
+            let (provider, mode) = (self.provider.clone(), ProviderCallMode::Inline);
+            let state_db = &mut self.fixture.state_db;
+            let two_way = SyncMode::TwoWay;
+            (self.walker)
+                .process(provider, &mode, two_way, state_db, 8, ts(1), goes_on)
+                .expect("a step of the walk")
+        }
+
+        /// Another device gave the entry at `old` the name `new`, and this device
+        /// follows it.
+        fn follows(&mut self, old: &str, new: &str) {
+            let root = &self.fixture.local_root;
+            let (old, new) = (root.join(old), root.join(new));
+            std::fs::rename(&old, &new).expect("this device follows");
+            let state_db = &mut self.fixture.state_db;
+            match new.is_dir() {
+                true => state_db.rekey_sync_index_under(&old, &new),
+                false => state_db.rekey_sync_index(&old, &new),
+            }
+            .expect("the rows follow");
+        }
+
+        fn names_in(&self, folder: &str) -> Vec<String> {
+            let folder = std::fs::read_dir(self.fixture.local_root.join(folder));
+            let names = folder.expect("a folder").flatten();
+            let mut names: Vec<_> = names
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// The walk has the list of a folder and did not compare it yet. Another device gave
+    /// an entry of the folder another name, and this device follows it in between. The
+    /// list shows the old name, and the entry keeps the new one. So it does when another
+    /// entry took the old name and left it too.
+    #[test]
+    fn a_list_from_before_a_rename_that_this_device_followed_does_not_take_it_back() {
+        for kind in [RemoteEntryKind::Directory, RemoteEntryKind::File] {
+            for another_one in [false, true] {
+                let folder = ("docs", RemoteEntryKind::Directory);
+                let mut walk = SteppedWalk::new(&[folder, ("docs/old", kind)]);
+                assert!(!walk.step(), "the root alone");
+                walk.follows("docs/old", "docs/new");
+                let mut wanted = vec!["new"];
+                if another_one {
+                    let next = walk.fixture.local_root.join("docs/old");
+                    match kind {
+                        RemoteEntryKind::Directory => std::fs::create_dir(&next),
+                        RemoteEntryKind::File => std::fs::write(&next, b"text"),
+                    }
+                    .expect("another entry");
+                    walk.follows("docs/old", "docs/newer");
+                    wanted.push("newer");
+                }
+                while !walk.walk(&|| true) {}
+                assert_eq!(walk.names_in("docs"), wanted, "{kind:?}");
+            }
+        }
+    }
+
+    /// This device gave a folder another name, and the walk asks for the list of the new
+    /// place before the rename is in the cloud. That list is empty. It says nothing about
+    /// the files that are there now, and the folder is walked again.
+    #[test]
+    fn a_list_of_the_new_place_from_before_the_move_removes_nothing() {
+        let folder = ("src", RemoteEntryKind::Directory);
+        let mut walk = SteppedWalk::new(&[folder, ("src/a.txt", RemoteEntryKind::File)]);
+        let new = walk.fixture.local_root.join("source");
+        walk.walker = ReconcileWalker::new(&walk.fixture.local_root, &new, None);
+        let provider: Arc<dyn Provider> = walk.provider.clone();
+        (walk.walker).request_listings(&provider, &ProviderCallMode::Inline, ts(1));
+        walk.follows("src", "source");
+        while !walk.step() {}
+        let again = [(new, PendingIntentKind::ReconcileSubtree)];
+        assert_eq!(walk.fixture.queued_kinds(), again);
     }
 
     #[test]
