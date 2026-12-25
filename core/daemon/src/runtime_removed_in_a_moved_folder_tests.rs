@@ -128,6 +128,19 @@ fn rename_there(device: &Device, ids: Ids, from: &str, to: &str) {
     }
 }
 
+/// The files that `there` has and `expected` has not, and the other way around, each with
+/// its text. A file with another text is in both lists.
+fn what_differs(there: &[(String, Vec<u8>)], expected: &[(String, Vec<u8>)]) -> String {
+    let only_in = |these: &[(String, Vec<u8>)], those: &[(String, Vec<u8>)]| -> Vec<String> {
+        (these.iter())
+            .filter(|file| !those.contains(file))
+            .map(|(name, text)| format!("{name}: {}", String::from_utf8_lossy(text)))
+            .collect()
+    };
+    let (found, missing) = (only_in(there, expected), only_in(expected, there));
+    format!("found {found:?}, expected {missing:?}")
+}
+
 fn waits_in_the_queue(device: &Device, name: &str, kind: PendingIntentKind) -> bool {
     let kinds = device
         .runtime()
@@ -181,16 +194,13 @@ fn removed_and_renamed(
         .map(|(name, body)| (folder.place_of(name), body.to_vec()))
         .collect();
     files.sort();
-    let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
-        files.iter().map(|(name, _)| name.clone()).collect()
-    };
     for (side, root) in [
         ("here", &device.watch_root),
         ("in the cloud", &device.cloud.root),
     ] {
         let there = names_and_bodies(root);
         if there != files {
-            return Err(format!("{side}: {:?}", names(&there)));
+            return Err(format!("{side}: {}", what_differs(&there, &files)));
         }
     }
     Ok(())
@@ -310,9 +320,9 @@ fn a_file_that_the_user_saves_after_its_folder_moved_is_in_one_place() {
             ] {
                 let there = names_and_bodies(root);
                 if there != files {
-                    let names: Vec<&String> = there.iter().map(|(name, _)| name).collect();
+                    let differs = what_differs(&there, &files);
                     wrong += &format!(
-                        "{folder:?}, ids {ids:?}, saved {saved} after {after_ms} ms, as a new file {new_file}, {side}: {names:?}\n"
+                        "{folder:?}, ids {ids:?}, saved {saved} after {after_ms} ms, as a new file {new_file}, {side}: {differs}\n"
                     );
                 }
             }
@@ -385,8 +395,8 @@ fn a_change_of_another_device_in_a_folder_that_moved_comes_alone() {
             ] {
                 let there = names_and_bodies(root);
                 if there != files {
-                    let names: Vec<&String> = there.iter().map(|(name, _)| name).collect();
-                    wrong += &format!("{folder:?}, ids {ids:?}, {change:?}, {side}: {names:?}\n");
+                    let differs = what_differs(&there, &files);
+                    wrong += &format!("{folder:?}, ids {ids:?}, {change:?}, {side}: {differs}\n");
                 }
             }
         }
