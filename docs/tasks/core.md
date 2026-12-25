@@ -484,6 +484,28 @@ Vapor's trash off, such a file is gone at once.
       `core/daemon/src/state_db.rs`), and this answer has none. Done when a
       test with a crash in that moment leaves no version in the trash. From
       reading the code. 2026-12-25.
+- [ ] P-245 (fault) Keep a file that gets another name, or whose folder does,
+      while a move with a lost answer takes its cloud object. Google Drive
+      only (`data-flow.md`, "A move of this device that the cloud makes
+      late", *What stays*). One way there: the move lands late, a slow upload
+      of the file answers after it, and the user renames the file or its
+      folder in that moment. The other way: the user renames a folder and
+      copies one of its files in the next second or two, the copy takes the
+      object of that file, and the answer is lost. The file can then go to
+      the trash of this device, although nobody removed it. Its text is also
+      in the cloud, under the name of the other file. The user finds it
+      there, or takes the file back with `vapor trash restore`. The cause:
+      the record of the move names the file by one path (`AskedMove` in
+      `core/daemon/src/state_db.rs`). The file can be at another name now,
+      and a record that replaces the path gives up a file that is back at
+      the old one. So the record only adds a name of the file and never
+      replaces one, and the name that the move asked for never changes. Then
+      a rename can only add protection. The price: a file that another device
+      removes can come back one time. From reading the code, not reproduced.
+      Done when a test holds the file at each of its names, also with a new
+      folder at the old name, and
+      `a_late_move_to_the_name_before_does_not_undo_a_rename_of_the_user`
+      stays green. 2026-12-25.
 
 ### A file or a folder comes back, stays, or gets a second copy
 

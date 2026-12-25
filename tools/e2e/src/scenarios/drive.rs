@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use vapor_shared::{ProviderErrorKind, constants};
 
-use crate::cloud::CloudSide;
+use crate::cloud::{CloudFile, CloudSide};
 use crate::daemon::Signal;
 use crate::drive::SignIn;
 use crate::host::Need;
@@ -168,7 +168,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S108",
             name: "drive-folder-renamed-here-is-one-move",
-            proves: "with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed",
+            proves: "with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed; of two files with the same text, one that gets another name while the folder of the other one does, each keeps its own object",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_renamed_here_is_one_move(ctx)),
@@ -1782,6 +1782,65 @@ fn folder_renamed_here_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
         trash_entries(ctx, &home)? == 0,
         "a rename of a folder put something in the trash of this device"
     );
+    equal_files_keep_their_objects(ctx, &home, &cloud)
+}
+
+/// Three pairs of files with one text for each pair, one file in `archive` and one in
+/// `archive/photos`. The first ones get another name, and at once the folder of the
+/// second ones does. On Google Drive the versions, the comments, and the sharing of a
+/// file belong to its object, so no two files may swap theirs.
+fn equal_files_keep_their_objects(
+    ctx: &mut Ctx,
+    home: &Home,
+    cloud: &CloudSide,
+) -> Result<(), Failure> {
+    let ids_at = |paths: Vec<&String>| -> Result<Vec<Option<String>>, Failure> {
+        let files = cloud.listing()?.files;
+        let id = |path| files.get(path).and_then(|file: &CloudFile| file.id.clone());
+        Ok(paths.into_iter().map(|path| id(path.as_str())).collect())
+    };
+    let mut moves = Vec::new();
+    let mut before = Vec::new();
+    // The files of the folder come first: the oldest row of a text is the first that
+    // a renamed file could take.
+    for folder in ["photos/", ""] {
+        for pair in ["one", "two", "three"] {
+            let from = format!("archive/{folder}{pair}.txt");
+            let to = match folder {
+                "" => format!("archive/{pair}-renamed.txt"),
+                _ => format!("pictures/{pair}.txt"),
+            };
+            write_file(&home.local.join(&from), document(pair))?;
+            moves.push((from, to));
+        }
+        wait_for_the_cloud(TO_THE_CLOUD, "equal files in the cloud", || {
+            before = ids_at(moves.iter().map(|(from, _)| from).collect())?;
+            Ok(before.iter().all(Option::is_some))
+        })?;
+        ctx.settle(TO_THE_CLOUD)?;
+    }
+    for (from, to) in moves.iter().filter(|(_, to)| to.starts_with("archive/")) {
+        fs::rename(home.local.join(from), home.local.join(to))?;
+    }
+    fs::rename(
+        home.local.join("archive/photos"),
+        home.local.join("pictures"),
+    )?;
+    let mut after = Vec::new();
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "each file under its new name in the cloud",
+        || {
+            after = ids_at(moves.iter().map(|(_, to)| to).collect())?;
+            Ok(after.iter().all(Option::is_some))
+        },
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    // Read again at rest: a swap can come after the last name.
+    after = ids_at(moves.iter().map(|(_, to)| to).collect())?;
+    for ((from, to), (was, is)) in moves.iter().zip(before.iter().zip(&after)) {
+        ensure!(is == was, "{to} has another cloud object than {from} had");
+    }
     Ok(())
 }
 
