@@ -6618,6 +6618,7 @@ impl Provider for GoogleDriveProvider {
     fn note_unrecorded_write(
         &self,
         path: &RemotePath,
+        object_id: Option<&str>,
         base_hash: &str,
         content_hash: &str,
         op_id: &str,
@@ -6658,7 +6659,12 @@ impl Provider for GoogleDriveProvider {
                 Some(parent) if !parent.is_root() => id_by_path.get(parent.as_str()).cloned(),
                 _ => Some(root_id.clone()),
             };
-            (id_by_path.get(path.as_str()).cloned(), parent_id)
+            // The table can still have the object that was at the path before, and no
+            // folder. The folder only says where a copy goes when the file has no place.
+            match object_id {
+                Some(id) => (Some(id.to_string()), parent_id.or(Some(root_id.clone()))),
+                None => (id_by_path.get(path.as_str()).cloned(), parent_id),
+            }
         };
         let check = match (file_id, parent_id) {
             (Some(file_id), Some(parent_id)) => {

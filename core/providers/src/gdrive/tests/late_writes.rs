@@ -371,7 +371,7 @@ fn a_late_write_that_the_engine_sees_wakes_its_check() {
     let (provider, stored) = after_an_upload_with_no_answer(&transport);
     // A scan shows the engine the write before the feed names the file.
     let path = RemotePath::new("doc.txt").expect("path");
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-doc", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &ours, "dev-op-doc", None);
     let stored = stored_after(stored, &provider);
     assert_eq!(stored.len(), 1, "one check for one write: {stored:?}");
     let listed = [
@@ -930,7 +930,7 @@ fn a_second_word_of_a_late_save_keeps_no_text_that_was_given_up() {
 
     let path = RemotePath::new("doc.txt").expect("path");
     let sent_after = SystemTime::now() - Duration::from_secs(180);
-    provider.note_unrecorded_write(&path, &newer, &ours, "dev-op-doc", Some(sent_after));
+    provider.note_unrecorded_write(&path, None, &newer, &ours, "dev-op-doc", Some(sent_after));
     dated_versions(&transport, "10:03:00", &listed);
     transport.push_response(200, FEED);
     let before = transport.recorded_requests().len();
@@ -987,7 +987,7 @@ fn a_late_write_after_the_same_text_by_another_device_keeps_what_it_went_over() 
         ]);
         let path = RemotePath::new("doc.txt").expect("path");
         let sent_after = SystemTime::now() - Duration::from_secs(16 * 60);
-        provider.note_unrecorded_write(&path, &last, &ours, "dev-op-doc", Some(sent_after));
+        provider.note_unrecorded_write(&path, None, &last, &ours, "dev-op-doc", Some(sent_after));
         let started = started_records(&provider).len();
         assert_eq!(started, 1, "the upload has a check again");
         dated_versions(&transport, "10:16:03", &versions(&listed));

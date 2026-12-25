@@ -9696,7 +9696,7 @@ fn the_daemon_finds_its_content_in_the_cloud(
     let seen = provider.stat(&path).expect("stat").expect("the file");
     assert_eq!(seen.content_hash.as_deref(), Some(ours.as_str()));
     let before = transport.recorded_requests().len();
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &ours, "dev-op-lost", None);
     assert_eq!(
         transport.recorded_requests().len(),
         before,
@@ -9876,7 +9876,14 @@ fn the_daemon_tells_the_record(
     let path = RemotePath::new("doc.txt").expect("path");
     provider.stat(&path).expect("stat").expect("the file");
     let before = transport.recorded_requests().len();
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", Some(recorded_at));
+    provider.note_unrecorded_write(
+        &path,
+        None,
+        "base-md5",
+        &ours,
+        "dev-op-lost",
+        Some(recorded_at),
+    );
     assert_eq!(transport.recorded_requests().len(), before, "no request");
     let records = started_records(provider);
     assert_eq!(records.len(), 1, "one check for one record");
@@ -10114,7 +10121,7 @@ fn a_second_call_for_one_write_makes_no_second_check_and_no_second_copy() {
 
     // The call comes again while the check waits for its poll: a tick
     // that the database did not save, and the upload that ran again.
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &ours, "dev-op-lost", None);
     let records = started_records(&provider);
     assert_eq!(records.len(), 1, "one check is owed for one write");
 
@@ -10141,7 +10148,7 @@ fn a_second_call_for_one_write_makes_no_second_check_and_no_second_copy() {
 
     // The call comes once more after the check has ended. The new
     // check finds the version that the first one found, and ends.
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &ours, "dev-op-lost", None);
     let again = started_records(&provider);
     assert_eq!(again.len(), 1);
     let before = transport.recorded_requests().len();
@@ -10295,8 +10302,8 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
     let ours = md5_hex_of_bytes(b"our edit");
     let path = RemotePath::new("notes/doc.txt").expect("path");
     let before = transport.recorded_requests().len();
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &ours, "dev-op-lost", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &ours, "dev-op-lost", None);
     assert_eq!(transport.recorded_requests().len(), before, "no request");
     let records = started_records(&provider);
     assert_eq!(records.len(), 1, "one check for one write");
@@ -11490,7 +11497,7 @@ fn a_move_marks_its_tag_and_a_check_for_that_tag_ends_with_no_copy() {
         Some("dev-op-move"),
         "the engine still reads the tag of the move"
     );
-    provider.note_unrecorded_write(&path, "base-md5", &content, "dev-op-move", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &content, "dev-op-move", None);
     let records = started_records(&provider);
     assert_eq!(records.len(), 1);
 
@@ -12738,7 +12745,7 @@ fn a_write_with_no_record_is_checked_at_the_version_that_it_sent() {
     // the upload sent, and the check looks at the moment of that
     // version, where another device wrote too.
     let ours = md5_hex_of_bytes(b"our edit");
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-doc", None);
+    provider.note_unrecorded_write(&path, None, "base-md5", &ours, "dev-op-doc", None);
     let theirs = md5_hex_of_bytes(b"their edit");
     let later = md5_hex_of_bytes(b"a later edit of the program");
     transport.push_response(

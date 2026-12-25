@@ -2702,12 +2702,20 @@ impl DurableStateDb {
         Ok(uploads.into_iter().find(|asked| asked.op_id == op_id))
     }
 
-    /// Whether the upload `op_id` asked to write into another cloud object than `id`, and
-    /// nobody knows its outcome. An upload that makes a new object is not on record here.
-    pub fn upload_went_into_another(&self, op_id: &str, id: &str) -> Result<bool, StateDbError> {
+    /// The cloud object that the upload `op_id` asked to write into, when nobody knows its
+    /// outcome. An upload that makes a new object is not on record here.
+    pub fn object_of_the_upload(&self, op_id: &str) -> Result<Option<String>, StateDbError> {
         let entries = self.entries_before::<AskedUpload>(None)?;
-        let mut asked = entries.iter().filter_map(|(_, asked)| asked.as_ref());
-        Ok(asked.any(|asked| asked.id != id && asked.has_the_tag(op_id)))
+        let mut asked = entries.into_iter().filter_map(|(_, asked)| asked);
+        let asked = asked.find(|asked| asked.has_the_tag(op_id));
+        Ok(asked.map(|asked| asked.id))
+    }
+
+    /// Whether the upload `op_id` asked to write into another cloud object than `id`, and
+    /// nobody knows its outcome.
+    pub fn upload_went_into_another(&self, op_id: &str, id: &str) -> Result<bool, StateDbError> {
+        let asked = self.object_of_the_upload(op_id)?;
+        Ok(asked.is_some_and(|asked| asked != id))
     }
 
     /// The last upload with no known outcome that sent the content with the hash

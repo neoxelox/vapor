@@ -4419,6 +4419,64 @@ fn a_folder_name_that_this_device_left_is_followed_when_another_device_uses_it()
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Another device puts a copy of a folder at its place, so each file there is another
+/// object with the same text. A save of this device goes into the new object, and in that
+/// moment the other device saves the file too. The daemon stops before the answer, or the
+/// answer gets lost. The text of the other device comes back as a copy next to the file.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_version_that_a_save_replaced_in_another_object_comes_back() {
+    let (file, text) = ("lib/b/index.js", "own c00001");
+    let path = |name: &str| name.to_string();
+    let orders = [
+        ("a stop", false, false),
+        ("a stop", true, true),
+        ("a lost answer", false, false),
+    ];
+    let mut wrong = String::new();
+    for (how, knows_the_copy, it_moves_on) in orders {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &Step::Copy(path("lib/b"), path("backup")));
+        if knows_the_copy {
+            run.rest("the copy");
+            // The folder is known, and the file in it is a new one.
+            run.step(Who::Cloud, &Step::Remove(path("backup/index.js")));
+            run.step(Who::Cloud, &Step::Copy(path(file), path("backup/index.js")));
+        }
+        run.step(Who::Cloud, &Step::Remove(path("lib/b")));
+        run.step(Who::Cloud, &Step::Rename(path("backup"), path("lib/b")));
+        let copy = run.drive.book().at(file).expect("the copy");
+        run.step(Who::Here, &write(file, "own h00001"));
+        let save = format!("PATCH files/{copy}");
+        run.reaches(&save, None, 250);
+        run.step(Who::Cloud, &write(file, text));
+        match how {
+            "a stop" => run.restart(),
+            _ => run.let_go(run.waiting(&save), Fault::AnswerLost),
+        }
+        if it_moves_on {
+            run.step(
+                Who::Cloud,
+                &Step::Rename(path(file), path("lib/b/moved.js")),
+            );
+        }
+        // The first look at the file comes when the check of the start has found
+        // nothing.
+        let look = format!("GET files/{copy}");
+        run.reaches(&look, None, 250);
+        let held = run.waiting(&look);
+        for _ in 0..40 {
+            run.let_others_go(Some(held), None);
+            run.tick(1_000);
+        }
+        run.rest("the save");
+        for line in run.judge() {
+            wrong += &format!("\n{how}, it moves on: {it_moves_on}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// One person swaps two files with one text, and the other one removes the file at the
 /// first name. That takes one of the two, whichever of them Vapor removes first. When it
 /// removes the other one too, that one is lost.

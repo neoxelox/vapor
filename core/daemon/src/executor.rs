@@ -13075,6 +13075,7 @@ fn note_own_write_the_index_does_not_know(
     );
     app.provider().note_unrecorded_write(
         &plan.remote_path,
+        None,
         base_hash,
         sent_hash.as_deref().unwrap_or(content_hash),
         cloud_op_id,
@@ -28793,6 +28794,7 @@ mod tests {
         fn note_unrecorded_write(
             &self,
             path: &RemotePath,
+            _object_id: Option<&str>,
             base_hash: &str,
             content_hash: &str,
             op_id: &str,

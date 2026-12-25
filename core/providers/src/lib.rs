@@ -1330,6 +1330,11 @@ pub trait Provider: Send + Sync {
     /// before it stored what became of it: the upload can have landed,
     /// and it can have landed nothing.
     ///
+    /// `object_id` is the object that the upload went into, when the
+    /// engine recorded it. It is not always the one that the index row
+    /// names, or the one at `path` now: another device can have put
+    /// another object there. `None` means the object at `path`.
+    ///
     /// The engine knows such an upload in two ways:
     ///
     /// - From the record that it wrote down before the upload went
@@ -1374,12 +1379,13 @@ pub trait Provider: Send + Sync {
     fn note_unrecorded_write(
         &self,
         path: &RemotePath,
+        object_id: Option<&str>,
         base_hash: &str,
         content_hash: &str,
         op_id: &str,
         sent_after: Option<std::time::SystemTime>,
     ) {
-        let _ = (path, base_hash, content_hash, op_id, sent_after);
+        let _ = (path, object_id, base_hash, content_hash, op_id, sent_after);
     }
 
     /// Tells the provider about a deletion of this device that was out when the

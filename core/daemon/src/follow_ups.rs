@@ -152,8 +152,11 @@ pub(crate) fn note_lost_uploads(
         let Some(remote) = remote else {
             continue;
         };
+        // The row can still name the object that was at the path before.
+        let object = state_db.object_of_the_upload(op_id)?;
         provider.note_unrecorded_write(
             &remote,
+            object.as_deref(),
             &row.content_hash,
             sent_hash,
             op_id,
