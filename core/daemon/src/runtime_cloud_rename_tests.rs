@@ -5703,6 +5703,17 @@ fn a_scan_asks_nothing(device: &mut Device, case: &str) {
 /// moves the time, and the first scan after it already reads nothing.
 #[test]
 fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
+    a_second_scan_asks_nothing_about_a_file(same_folder::Part::TierOne);
+}
+
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_of_ways_in_which_a_row_comes() {
+    a_second_scan_asks_nothing_about_a_file(same_folder::Part::All);
+}
+
+/// Tier 1 runs each way one time, every second one with ids.
+fn a_second_scan_asks_nothing_about_a_file(part: same_folder::Part) {
     use SyncMode::{PullOnly, PushOnly, TwoWay};
     type Act = fn(&mut Device);
     fn save(device: &Device, path: &str, body: &[u8]) {
@@ -5816,7 +5827,10 @@ fn a_second_scan_asks_nothing_about_a_file_whatever_way_its_row_came() {
     let looks_one_time =
         |way: &str| way.starts_with("another tag") || way.starts_with("the same bytes");
     for without_ids in [false, true] {
-        for (way, mode, act) in &ways {
+        for (nth, (way, mode, act)) in ways.iter().enumerate() {
+            if part == same_folder::Part::TierOne && (nth % 2 == 0) == without_ids {
+                continue;
+            }
             let case = format!("{way}, without ids: {without_ids}");
             let mut device = Device::synced_on(
                 *mode,
@@ -12065,6 +12079,18 @@ fn asked_of_the_cloud(device: &Device) -> usize {
 /// When the cloud refuses no more, the next scan takes what was refused.
 #[test]
 fn the_removal_of_a_folder_comes_to_rest_when_the_cloud_refuses_something_in_it() {
+    the_removal_of_a_folder_comes_to_rest(same_folder::Part::TierOne);
+}
+
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_of_removals_that_the_cloud_refuses() {
+    the_removal_of_a_folder_comes_to_rest(same_folder::Part::All);
+}
+
+/// Tier 1 runs each case in one mode, and each mode has its turn. The first case runs in
+/// both: there the next scan takes what was refused.
+fn the_removal_of_a_folder_comes_to_rest(part: same_folder::Part) {
     let many: Vec<String> = (0..30).map(|n| format!("Top/many/{n}.txt")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     let cases = [
@@ -12075,7 +12101,11 @@ fn the_removal_of_a_folder_comes_to_rest_when_the_cloud_refuses_something_in_it(
         (&["Top"], true),
     ];
     for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
-        for (refused, a_file_here) in cases {
+        for (nth, (refused, a_file_here)) in cases.into_iter().enumerate() {
+            let is_its_turn = nth == 0 || (nth % 2 == 0) == (mode == SyncMode::TwoWay);
+            if part == same_folder::Part::TierOne && !is_its_turn {
+                continue;
+            }
             let case = format!("{mode:?}, {}, a file here: {a_file_here}", refused[0]);
             let mut tree = TOP_TREE.to_vec();
             tree.extend(many.iter().map(|file| (*file, &b"one of many"[..])));
@@ -12535,12 +12565,21 @@ fn another_folder_at_the_old_place(
 
 /// The cloud moves `in` into `third`, and another folder is at `in` on this
 /// device by the time that Vapor reads that.
-/// What is wrong at the end of each case, or nothing.
-fn what_goes_wrong_with_another_folder(acts: Acts, tells: Tells) -> String {
-    ANOTHER_FOLDER
-        .map(|how| what_goes_wrong_with(how, acts, tells))
-        .concat()
+/// Each kind of another folder at the moment `acts`. Tier 1 runs each with one length of
+/// a tick, and each length has its turn. The release gate runs each with all of them.
+fn another_folder_at_the_old_place_stays(part: same_folder::Part, acts: Acts) {
+    let mut wrong = String::new();
+    for (nth, how) in ANOTHER_FOLDER.into_iter().enumerate() {
+        let steps = match part {
+            same_folder::Part::All => STEPS_MS.to_vec(),
+            same_folder::Part::TierOne => vec![STEPS_MS[(nth + acts as usize) % STEPS_MS.len()]],
+        };
+        wrong += &what_goes_wrong_with(how, acts, Tells::TheVolume, &steps);
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
 }
+
+const STEPS_MS: [u64; 3] = [250, 1_000, 6_000];
 
 const ANOTHER_FOLDER: [AnotherFolder; 11] = [
     AnotherFolder::Circle,
@@ -12566,17 +12605,13 @@ fn can_be(how: AnotherFolder, acts: Acts) -> bool {
     acts != Acts::AfterTheMove || !moves
 }
 
-fn what_goes_wrong_with(how: AnotherFolder, acts: Acts, tells: Tells) -> String {
+fn what_goes_wrong_with(how: AnotherFolder, acts: Acts, tells: Tells, steps: &[u64]) -> String {
     crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(tells == Tells::TheFilesOnly);
     let probe = TempDir::new().expect("temp dir");
     let told = crate::root_identity::what_tells_a_folder_inside(probe.path()).is_some();
     if tells == Tells::TheVolume && !told {
         return String::new();
     }
-    let steps: &[u64] = match tells {
-        Tells::TheVolume => &[250, 1_000, 6_000],
-        Tells::TheFilesOnly | Tells::NoIds => &[1_000],
-    };
     if !can_be(how, acts) {
         return String::new();
     }
@@ -12629,33 +12664,38 @@ fn a_folder_that_a_program_saved_as_a_whole_follows_the_cloud_after_its_upload()
 
 #[test]
 fn another_folder_at_the_old_place_stays_when_the_feed_names_the_move_later() {
-    let wrong = what_goes_wrong_with_another_folder(Acts::BeforeTheFeed, Tells::TheVolume);
-    assert!(wrong.is_empty(), "\n{wrong}");
+    another_folder_at_the_old_place_stays(same_folder::Part::TierOne, Acts::BeforeTheFeed);
 }
 
 #[test]
 fn another_folder_at_the_old_place_stays_when_both_sides_change_at_once() {
-    let wrong = what_goes_wrong_with_another_folder(Acts::AtTheSameTime, Tells::TheVolume);
-    assert!(wrong.is_empty(), "\n{wrong}");
+    another_folder_at_the_old_place_stays(same_folder::Part::TierOne, Acts::AtTheSameTime);
 }
 
 #[test]
 fn another_folder_at_the_old_place_stays_after_this_device_followed_the_cloud() {
-    let wrong = what_goes_wrong_with_another_folder(Acts::AfterTheMove, Tells::TheVolume);
-    assert!(wrong.is_empty(), "\n{wrong}");
+    another_folder_at_the_old_place_stays(same_folder::Part::TierOne, Acts::AfterTheMove);
 }
 
 #[test]
 fn another_folder_at_the_old_place_stays_when_both_sides_changed_before_the_start() {
-    let wrong = what_goes_wrong_with_another_folder(Acts::WhileVaporIsStopped, Tells::TheVolume);
-    assert!(wrong.is_empty(), "\n{wrong}");
+    another_folder_at_the_old_place_stays(same_folder::Part::TierOne, Acts::WhileVaporIsStopped);
 }
 
 #[test]
 fn another_folder_at_the_old_place_stays_when_only_a_scan_sees_the_move() {
     let acts = Acts::WhileVaporIsStoppedWithNoFeed;
-    let wrong = what_goes_wrong_with_another_folder(acts, Tells::TheVolume);
-    assert!(wrong.is_empty(), "\n{wrong}");
+    another_folder_at_the_old_place_stays(same_folder::Part::TierOne, acts);
+}
+
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_of_another_folder_that_the_volume_tells_apart() {
+    for acts in WHEN {
+        another_folder_at_the_old_place_stays(same_folder::Part::All, acts);
+    }
+    let with_no_feed = Acts::WhileVaporIsStoppedWithNoFeed;
+    another_folder_at_the_old_place_stays(same_folder::Part::All, with_no_feed);
 }
 
 /// What another device did with the folder `in`, in the cloud.
@@ -12676,6 +12716,17 @@ enum TheCloud {
 /// at one time, each with its old time. All of them stay and go up.
 #[test]
 fn a_copy_from_a_backup_stays_whatever_the_cloud_has_at_its_place() {
+    a_copy_from_a_backup_stays_at(same_folder::Part::TierOne);
+}
+
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_of_a_copy_from_a_backup() {
+    a_copy_from_a_backup_stays_at(same_folder::Part::All);
+}
+
+/// Tier 1 runs every second case: each act of the cloud, and each moment.
+fn a_copy_from_a_backup_stays_at(part: same_folder::Part) {
     let probe = TempDir::new().expect("temp dir");
     if crate::root_identity::what_tells_a_folder_inside(probe.path()).is_none() {
         return;
@@ -12689,17 +12740,22 @@ fn a_copy_from_a_backup_stays_whatever_the_cloud_has_at_its_place() {
         .map(|(path, body)| (path.as_str(), body.as_slice()))
         .collect();
     files.push(("third/t.txt", b"a folder that stays"));
-    for the_cloud in [
+    let there = [
         TheCloud::RemovedIt,
         TheCloud::HasAnotherOne,
         TheCloud::HasAFile,
         TheCloud::RemovedEachFile,
-    ] {
-        for acts in [
-            Acts::AtTheSameTime,
-            Acts::WhileVaporIsStopped,
-            Acts::WhileVaporIsStoppedWithNoFeed,
-        ] {
+    ];
+    let moments = [
+        Acts::AtTheSameTime,
+        Acts::WhileVaporIsStopped,
+        Acts::WhileVaporIsStoppedWithNoFeed,
+    ];
+    for (row, the_cloud) in there.into_iter().enumerate() {
+        for (column, acts) in moments.into_iter().enumerate() {
+            if part == same_folder::Part::TierOne && (row + column) % 2 != 0 {
+                continue;
+            }
             let case = format!("{the_cloud:?} {acts:?}");
             let mut device = Device::synced(SyncMode::TwoWay, &files);
             device.start();
@@ -13347,7 +13403,7 @@ fn where_only_the_files_tell_it_apart(part: same_folder::Part) {
     let mut wrong = String::new();
     for [how, acts, tells] in same_folder::cases(part, kinds, every) {
         let tells = [Tells::TheFilesOnly, Tells::NoIds][tells];
-        wrong += &what_goes_wrong_with(ANOTHER_FOLDER[how], WHEN[acts], tells);
+        wrong += &what_goes_wrong_with(ANOTHER_FOLDER[how], WHEN[acts], tells, &[1_000]);
     }
     assert!(wrong.is_empty(), "\n{wrong}");
 }

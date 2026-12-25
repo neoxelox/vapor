@@ -522,6 +522,29 @@ Vapor's trash off, such a file is gone at once.
       `a_late_move_to_the_name_before_does_not_undo_a_rename_of_the_user`
       stays green. After the first release. 2026-12-25.
 
+- [ ] P-248 (fault) Put each move of this device on record until its
+      outcome is known, also one to another spelling of a name and one
+      that the cloud is owed because both sides renamed a file. Today
+      only the move of a renamed file is on record (`record_move_asked`,
+      for `MoveRunning`; the other two run as `RespellRunning`). An
+      order that shows the gap: the user renames `a.txt` to `A.txt`. The
+      move gets no answer, and the next try makes it. The user renames
+      the file to `b.txt`, and that goes up. The user saves `b.txt`, and
+      just between the check and the commit of that save, Google Drive
+      makes the first move after all. The object of `b.txt` is at
+      `A.txt` then, with the tag of the save, so nothing shows the late
+      move. When the user also makes a new `A.txt`, `b.txt` goes to the
+      trash of this device, and its text is under `A.txt` on both sides.
+      No text is lost, and five rare events have to meet. Without the
+      save, the tag of the move shows it
+      (`has_an_own_tag_that_no_row_knows`). The pull request that keeps
+      16 moves of an object on record and not 4 changes the same record,
+      so this comes after it. Done when a test with that order keeps
+      both files at their names, and a file that only got another
+      spelling is not sent again. From reading the code, in the third
+      review of the pull request about names that swap and swap back,
+      2026-12-25.
+
 ### A file or a folder comes back, stays, or gets a second copy
 
 - [ ] P-234 (fault) Follow two folders of a cloud folder on a disk that
