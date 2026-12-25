@@ -860,6 +860,66 @@ Vapor's trash off, such a file is gone at once.
       not the cause of the same end in a cloud folder on a disk (P-232).
       Done when such a round ends with one file under the new name, with
       the new text. 2026-12-25.
+- [ ] P-246 (fault) Keep a new file on this device when its cloud folder gets
+      two new names during the upload. Another device gives a folder in a
+      cloud folder on a disk another name, and Vapor works file by file. The
+      user has a new file in a folder with that name here, and its upload
+      starts before Vapor knows the new cloud folder. The cloud folder then
+      gets one more name. The upload makes the folder with the first name
+      again, for this file alone. Vapor renames the folder here to the next
+      name, with the file in it. It finds no such file in the cloud, and
+      takes it for one that another device removed. So the file goes to the
+      trash of Vapor. It is also in the cloud, under the first name, so
+      nothing is lost. The next whole scan brings it back to this device
+      under that name (6 of 6 times in a test), and that can be a day away.
+      Until then a person can ask for a scan: `vapor reconcile`, or Sync Now
+      in the app. A test that holds the upload while the feed tells of one
+      move of the folder is red each time. The same end was seen one time on
+      Windows with a feed that tells of each file. That order is read and
+      not forced: 12 tries were right. Done when the row of a file does not
+      follow a folder that its cloud object is not in, or when the upload
+      waits for news of the folder. 2026-12-25.
+- [ ] P-249 (fault) Keep a new file in a folder that its cloud folder left file
+      by file. Another device moves a folder in a cloud folder on a disk, and
+      saves a file in it at the same moment. The feed then names the files and
+      not the new folder. The files follow here one by one. The old folder
+      stays here because of a file that a rule hides, or it is empty and waits
+      some seconds for its removal. It has the id of the cloud folder until the
+      next scan. The user puts a new file into it, and the cloud folder gets
+      one more name. When a scan sees that name before the new file is in the
+      cloud, Vapor gives the folder of the user that name, with the new file.
+      The file is then in that folder on every device, and no text is lost.
+      Forced on a Mac: 1 of 80 times when only the order of threads decides,
+      and each time when the scan comes before the removal of the old folder.
+      It also comes each time when a hidden file keeps the folder and Vapor
+      does not run during the last two steps. Six repairs were tried on
+      2026-12-25, and a review found a fault in each one:
+      1. The folder gives up the id when a file leaves it while its removal
+         waits. The feed can hold that removal back for 4 seconds while a write
+         runs somewhere in the cloud folder, so a part of the gap stays.
+      2. Vapor asks the cloud about the folder when no synced file is left in
+         it. With the answer "gone", the removal takes the empty folders of the
+         user in it too, also in a hidden `.git`.
+      3. The folder gives up the id with its last synced file. Then an emptied
+         folder does not follow its next name in the cloud and is removed.
+      4. The folder does not follow when no synced file and a new one is in it.
+         After an index that was set aside no file is known yet, so a whole
+         folder is copied on both sides.
+      5. A note of the moment in `sync_folders.another_since_ms`. The folder
+         then loses its record at its next rename, and in `pull-only` a hidden
+         file can go with it.
+      6. A file that follows here records the id of its new cloud folder, as a
+         download does, so the old folder loses it with the first file. This
+         is the cause, and the first one to try again after the repair of
+         P-243: a file that waits for its download is forgotten when its folder
+         gets another name. Before that repair, the new folder follows a next
+         name as one, and the files that did not follow yet leave this device
+         until the next scan. The form also gave up the id when the cloud has
+         no folder there and a hidden file keeps the one here. Then such a
+         folder does not follow a move that a scan finds.
+      Done when the story above ends right with a hidden file and with an empty
+      folder, and when the orders of the six forms still end as today.
+      2026-12-25.
 - [ ] P-233 (fault) Keep a file deleted when another device moves its folder
       at the same time. The user deletes a file here, and another device
       gave its folder another name or place a moment before or after. With a

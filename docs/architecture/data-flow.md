@@ -2066,23 +2066,26 @@ a file whose row was written in such a folder before the first download can
 come back one time.
 
 A scan can find the cloud folder at another path while this device cannot
-follow it there as one rename: the new path is taken here, or nothing shows
-which folder it is. The old path gives up the id in the same step. The folder
-that this device still has there is one of the user from then on, and no later
-rename of the cloud folder takes it along. While the cloud is owed a move from
-the old path the id stays, because that move compares it. It stays too when
-only the capitals of the folder changed: that is the same folder here, and it
-follows when the work under it is over. A move that the feed reports and that
-this device cannot follow ends in this scan too.
+follow it there as one rename: for example the new path is taken here, or
+nothing shows which folder it is. The old path gives up the id in the same
+step. The folder that this device still has there is one of the user from then
+on, and no later rename of the cloud folder takes it along. While the cloud is
+owed a move from the old path the id stays, because that move compares it. It
+stays too when only the capitals of the folder changed: that is the same folder
+here, and it follows in the same scan, or after the work that runs under it. A
+move that the feed reports and that this device cannot follow ends in this scan
+too.
 
 Two rare cases are left, and neither loses a file. When both sides get another
 folder at a path whose id went this way, the files that come down count as older
 than their folder until the next scan: one that another device removes in that
 time comes back one time. And a cloud folder on a disk can report a folder that
-moved file by file. The old path keeps the id until the first of these files is
-recorded at the new place, or until the next scan when Vapor stops before that.
-When the cloud folder gets one more name in that time, a new file that the user
-had put into the old folder goes along to it.
+moved file by file, without the new folder. The files follow here one by one.
+The old folder is removed some seconds later, and it stays when something of the
+user is in it, for example a file that an ignore rule hides. It keeps the id
+until the next scan, or until a new file of the user in it is in the cloud. When
+a scan sees the cloud folder at one more place before that, the folder here
+follows with the new file in it.
 
 The row of a folder also holds what tells the folder of this device from
 another one at the same path: its number on the volume
