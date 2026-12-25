@@ -7364,9 +7364,16 @@ fn a_file_put_back_after_a_removal_that_went_out_a_day_later_stays() {
             if stops {
                 run.restart();
             }
+            // The late removal lands in this time. A step reads both sides, so an hour
+            // goes by in steps of a minute.
+            let step_ms = (late_ms / 50).max(6_000);
+            for _ in 0..=late_ms / step_ms {
+                run.let_others_go(None, None);
+                run.tick(step_ms);
+            }
             run.rest("the file that is back");
             run.asks_for_a_scan();
-            for _ in 0..late_ms / 6_000 + 5 {
+            for _ in 0..5 {
                 run.let_others_go(None, None);
                 run.tick(6_000);
             }
