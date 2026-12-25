@@ -1966,6 +1966,9 @@ it (`sync_index.local_changed_at_ns`).
   start fetches the file again. When another device puts a folder at the place of
   such a file, or a file at the place of its folder, a scan asks the user, as for an
   edited file.
+- **A file that Vapor may not read is no failure.** A change of permissions moves
+  the time too. The comparison of such a file ends with no try, and each scan asks
+  one time again. When the file can be read, one look finds what changed.
 - **It pairs nothing.** A file that got another name has another time, and it is
   the synced one by its size, its time, and its number.
 - **Only a volume that keeps it gives any**

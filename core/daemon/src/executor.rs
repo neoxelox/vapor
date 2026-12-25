@@ -4782,6 +4782,21 @@ impl StagedExecutor {
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
+            // A change of permissions alone brings a file to its comparison too.
+            // Nobody can say if its content changed, and no try ends that. The
+            // row keeps its time, so the next scan asks again.
+            Err(error)
+                if plan.compares_with.is_some()
+                    && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                app.release_work(permit);
+                crate::logging::debug(
+                    "Could not compare a file that Vapor may not read; the next scan asks again",
+                    &[("path", intent.path.display().to_string())],
+                );
+                self.complete(state_db, &intent, report)?;
+                Ok(None)
+            }
             Err(error) => {
                 app.release_work(permit);
                 self.resolve_failure(
