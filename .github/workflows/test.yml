@@ -213,6 +213,17 @@ jobs:
           fi
           ./scripts/test.sh --suites
 
+      # The volume keeps the memory of what the tests wrote, also of what
+      # they removed. The scenarios after it start daemons and make disks.
+      - name: Take the volume in memory away (macOS)
+        if: always() && steps.memory.outputs.folder != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          IN_MEMORY: ${{ steps.memory.outputs.folder }}
+        run: hdiutil detach -force "$IN_MEMORY"
+
       # One scenario of Tier E2E mounts a disk with btrfs. The runner
       # image does not promise its tools. The other systems never mount
       # btrfs, so only the Linux job installs them, when they are not

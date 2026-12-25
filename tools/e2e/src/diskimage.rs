@@ -174,7 +174,6 @@ impl DiskImage {
         let create = Command::new("hdiutil")
             .args([
                 "create",
-                "-quiet",
                 "-size",
                 &format!("{size_mb}m"),
                 "-fs",

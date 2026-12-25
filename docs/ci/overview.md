@@ -298,7 +298,9 @@ and 7.5 to 9 for `build (macos-latest)`.
   300 s. On macOS the run gets a volume in memory (`TMPDIR`), because
   most of the time of the daemon tests was the disk of the runner: the
   writes of the state databases, and the flushes. When the runner makes
-  no such volume, the job says so and uses its disk. Ubuntu and a
+  no such volume, the job says so and uses its disk. The job takes the
+  volume away before Tier E2E when it can, because it holds up to 2 GiB
+  of memory. Ubuntu and a
   contributor's machine keep the default, so the tests also meet a real
   disk. Only the workflow makes this volume, and no script does.
 - Log lines of the tests: `scripts/rust/test.sh` runs the tests with
