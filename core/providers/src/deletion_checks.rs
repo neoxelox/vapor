@@ -95,8 +95,20 @@ struct Open<R> {
     /// The last look found the object at its place, so the request can
     /// still land. No look is made until the feed names the object.
     waits: bool,
+    /// A look came due while something worked on the object, or right before that. The
+    /// feed shows a change one time, so the look is made when the work is over.
+    named: bool,
     /// Since when, and for how long, no look is made ([`rest_after_a_failure`]).
     rests: Option<(u64, Duration)>,
+}
+
+impl<R> Open<R> {
+    /// The work is over, and no look is due until the feed names the object. When it did
+    /// that during the work, one is due now.
+    fn rests_until_named(&mut self) {
+        self.busy = false;
+        self.waits = !std::mem::take(&mut self.named);
+    }
 }
 
 /// What a look at the object of a check found.
@@ -251,6 +263,7 @@ impl<R: DeletionRecord> DeletionChecks<R> {
             attempts: 0,
             busy: false,
             waits: false,
+            named: false,
             rests: None,
         });
         Ok(())
@@ -270,8 +283,7 @@ impl<R: DeletionRecord> DeletionChecks<R> {
         };
         if let Some(earlier) = open.record.earlier().checked_sub(1) {
             open.record.set_earlier(earlier);
-            open.busy = false;
-            open.waits = true;
+            open.rests_until_named();
             let left = text_of(&open.record);
             self.changes.push(FollowUpChange::Started(left.clone()));
             self.open.insert(left, open);
@@ -286,7 +298,8 @@ impl<R: DeletionRecord> DeletionChecks<R> {
             return;
         };
         let new_key = text_of(&record);
-        (open.record, open.busy, open.waits) = (record, false, true);
+        open.record = record;
+        open.rests_until_named();
         if new_key != key {
             self.changes.push(FollowUpChange::Started(new_key.clone()));
             self.changes.push(FollowUpChange::Finished(key.to_string()));
@@ -352,6 +365,9 @@ impl<R: DeletionRecord> OpenCheck<R> {
         // record that is open already is stored already, and its entry stays.
         record.set_earlier(before.iter().map(|(_, _, counted)| counted).sum());
         key = text_of(&record);
+        let a_look_is_due = (before.iter())
+            .filter_map(|(open_key, ..)| state.open.get(open_key))
+            .any(|open| !open.waits);
         if !before.iter().any(|(open_key, _, _)| *open_key == key) {
             state.changes.push(FollowUpChange::Started(key.clone()));
         }
@@ -367,6 +383,7 @@ impl<R: DeletionRecord> OpenCheck<R> {
                 attempts: 0,
                 busy: true,
                 waits: false,
+                named: a_look_is_due,
                 rests: None,
             },
         );
@@ -469,17 +486,19 @@ pub(crate) fn begin_after_a_stop<R: DeletionRecord>(
 }
 
 /// Makes each check that waits due again when `is_named` says so of its
-/// object: the feed named it, or lost what it had to say. Whether one is.
+/// object: the feed named it, or lost what it had to say. Whether one is. A check that
+/// something works on gets its look after that, and does not count here.
 pub(crate) fn look_again_at<R: DeletionRecord>(
     checks: &SharedChecks<R>,
     is_named: impl Fn(&str) -> bool,
 ) -> bool {
     let mut any = false;
     for open in lock(checks).open.values_mut() {
-        if open.waits && open.record.object().is_some_and(&is_named) {
-            open.waits = false;
-            any = true;
+        if !open.record.object().is_some_and(&is_named) {
+            continue;
         }
+        open.named |= open.busy;
+        any |= std::mem::take(&mut open.waits);
     }
     any
 }
@@ -555,7 +574,8 @@ pub(crate) fn settle<R: DeletionRecord>(
         free.into_iter()
             .filter_map(|key| {
                 let open = state.open.get_mut(&key)?;
-                open.busy = true;
+                // This look answers each page before it.
+                (open.busy, open.named) = (true, false);
                 let record = open.record.clone();
                 Some((key, record))
             })
@@ -577,8 +597,7 @@ pub(crate) fn settle<R: DeletionRecord>(
             Ok(Look::GoesOnAs(record)) => state.goes_on_as(&key, record),
             Ok(Look::CanStillLand) => {
                 if let Some(open) = state.open.get_mut(&key) {
-                    open.busy = false;
-                    open.waits = true;
+                    open.rests_until_named();
                 }
             }
             Err(error) => {
@@ -688,6 +707,33 @@ mod tests {
 
     fn open_keys(checks: &SharedChecks<Note>) -> Vec<String> {
         lock(checks).open.keys().cloned().collect()
+    }
+
+    /// The feed names the object of an earlier request right before a new request of it,
+    /// or while that one runs. One look follows when the new one is over.
+    #[test]
+    fn a_look_that_came_due_around_a_request_is_made_after_it() {
+        let is_it = |object: &str| object == "x";
+        for (before, during) in [(false, false), (true, false), (false, true), (true, true)] {
+            let checks = SharedChecks::<Note>::default();
+            let looks = || {
+                let mut looks = 0;
+                settle(&checks, |_| {
+                    looks += 1;
+                    Ok(Look::CanStillLand)
+                });
+                looks
+            };
+            leave(&checks, note(Some("x"), 1));
+            assert_eq!([looks(), looks()], [1, 0], "it waits for the feed");
+            assert_eq!(before && look_again_at(&checks, is_it), before);
+            let request = OpenCheck::begin(&checks, note(Some("x"), 2)).expect("open");
+            assert!(!(during && look_again_at(&checks, is_it)), "it is at work");
+            assert_eq!(looks(), 0);
+            request.done_and_it_stays();
+            let due = usize::from(before || during);
+            assert_eq!([looks(), looks()], [due, 0], "{before} {during}");
+        }
     }
 
     #[test]

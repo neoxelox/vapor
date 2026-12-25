@@ -2453,7 +2453,11 @@ of `state_entries`: the oldest way back goes first, and never the move whose op-
 object has. The provider reads the object by its id at the next poll after a move with
 no answer, and when the feed shows the object with the op-id of a move on the record. A
 look at an object with that op-id takes the move off the record, so a move has two looks
-at most. Any other change of the object costs no request.
+at most. Any other change of the object costs no request. The feed can show the object
+while a request of this device works on it, or right before one, as when a late move
+lands close to a newer one. The feed shows that one time only, so the record remembers
+it, and one look follows when that request is over. This device can hear of the page
+before that look: the file leaves it for some seconds then, and comes back.
 
 The object goes back to its place before the move only when all of this holds: it has the
 op-id of a move on the record, it is in the folder that this move names, nobody put the
