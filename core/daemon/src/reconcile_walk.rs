@@ -332,6 +332,10 @@ pub struct ReconcileWalker {
     /// holds the names that left both sides reaches them. Each has its
     /// place in the bound from the moment its entry is held.
     rows_of_held_entries: BTreeSet<PathBuf>,
+    /// The objects in the rows of files that changed here or have another date, and whose
+    /// name another cloud object has. Such a row still names the object that had the name,
+    /// and that one can show under a new name in this walk. The file does not follow it.
+    objects_left_by_a_save: BTreeSet<String>,
     /// The walk compares the held folders again, and holds nothing more.
     second_look: bool,
     /// The walk of a folder that moved in the cloud compares the name
@@ -414,6 +418,7 @@ impl ReconcileWalker {
             folders_under_a_disk: VecDeque::new(),
             held_forgets: Vec::new(),
             rows_of_held_entries: BTreeSet::new(),
+            objects_left_by_a_save: BTreeSet::new(),
             second_look: false,
             holder_pass: None,
         }
@@ -1460,6 +1465,14 @@ impl ReconcileWalker {
                 Some(local) if local.is_dir == is_folder => {
                     if is_folder {
                         state_db.record_synced_folder(&here, id, now)?;
+                    } else if sync_mode == SyncMode::TwoWay
+                        && crate::executor::a_save_meets_another_object(state_db, &here, Some(id))?
+                    {
+                        // The upload of the save asks whether the object of the row is there.
+                        state_db.compare_another_cloud_object(&here, id)?;
+                        let row = state_db.synced_row(&here)?;
+                        self.objects_left_by_a_save
+                            .extend(row.and_then(|row| row.remote_id));
                     } else if !(a_removal_can_be_open
                         || an_upload_can_be_late
                         || a_move_can_be_late)
@@ -1506,6 +1519,9 @@ impl ReconcileWalker {
             }
         }
         for (name, known_at, is_folder, id) in moved {
+            if self.objects_left_by_a_save.contains(&id) {
+                continue;
+            }
             let here = directory.join(&name);
             let mut renamed = Vec::new();
             // A folder whose rename waits can have one more name in the

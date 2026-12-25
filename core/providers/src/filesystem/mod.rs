@@ -4254,6 +4254,7 @@ impl FilesystemUploadSession {
                 above,
                 &ids.above(self.root.path(), &self.remote_path),
             ),
+            left_its_name: false,
         })
     }
 
@@ -4863,6 +4864,7 @@ impl FilesystemDownloadSession {
             remote_modified_at: self.began_with.modified,
             remote_id: None,
             folder_ids: std::mem::take(&mut self.folder_ids),
+            left_its_name: false,
         }))
     }
 }

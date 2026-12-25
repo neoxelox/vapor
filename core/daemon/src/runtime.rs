@@ -15312,6 +15312,7 @@ mod tests {
                     remote_modified_at: None,
                     remote_id: None,
                     folder_ids: Vec::new(),
+                    left_its_name: false,
                 },
             ))
         }

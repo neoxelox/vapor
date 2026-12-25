@@ -1812,6 +1812,7 @@ mod tests {
                         remote_modified_at: None,
                         remote_id: None,
                         folder_ids: Vec::new(),
+                        left_its_name: false,
                     }));
                 }
                 let moved = max_bytes.min(self.0);
@@ -1858,6 +1859,7 @@ mod tests {
                     remote_modified_at: None,
                     remote_id: None,
                     folder_ids: Vec::new(),
+                    left_its_name: false,
                 }))
             }
             fn abort(&mut self) {}

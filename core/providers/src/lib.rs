@@ -521,6 +521,10 @@ pub struct TransferOutcome {
     /// and no folder above it: a folder that is not named can still be
     /// there. Empty on a backend without ids.
     pub folder_ids: Vec<(RemotePath, String)>,
+    /// The object that an upload went over had another name or another folder when the
+    /// content landed in it than when the upload began: somebody else moved it. `false`
+    /// where the backend cannot say.
+    pub left_its_name: bool,
 }
 
 /// A chunked upload or download in flight. Sessions hold whatever
@@ -1066,6 +1070,15 @@ pub trait Provider: Send + Sync {
 
     /// Metadata for a single remote path; `Ok(None)` when absent.
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError>;
+
+    /// Whether the object with the id `id` ([`RemoteEntry::id`]) is still in the cloud
+    /// root, under any name and in any folder that a sync path can name. One that is in the
+    /// trash, alone or with its folder, is not. The engine asks only for an id that the
+    /// backend gave. The default is the answer that loses no text: the engine then keeps
+    /// both versions.
+    fn has_object(&self, _id: &str) -> Result<bool, ProviderError> {
+        Ok(true)
+    }
 
     /// [`Self::stat`] for a caller that acts on "no object at `path`":
     /// the removal of a file on this device, or an upload that makes a
@@ -1788,6 +1801,7 @@ impl TransferSession for NoopTransferSession {
             remote_modified_at: None,
             remote_id: None,
             folder_ids: Vec::new(),
+            left_its_name: false,
         }))
     }
 

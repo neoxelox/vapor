@@ -384,6 +384,17 @@ pub(crate) struct ProbeRequest {
     /// the object can be under another name of the folder, and "no
     /// object" is no removal of it.
     pub folder_if_absent: Option<RemotePath>,
+    /// For an upload of a file with a row: whether the object of the row is still there,
+    /// asked only when another one is at the path and looks like it.
+    pub own_object: Option<OwnObject>,
+}
+
+/// The object that the row of a file names. Another one at the path of the file looks like
+/// it when it holds one of `texts`, as hashes: the text that synced last, or the save.
+pub(crate) struct OwnObject {
+    /// `None` when another file of this device has that object now.
+    pub id: Option<String>,
+    pub texts: Vec<String>,
 }
 
 /// Which entries under a cloud folder a list names.
@@ -433,6 +444,9 @@ pub(crate) struct ProbeResult {
     pub cloud_root_identity: Option<CloudRootIdentity>,
     /// The cloud has no folder at `folder_if_absent`, and no object.
     pub folder_gone: bool,
+    /// Whether the object of the row is still there. `None` when nothing was asked
+    /// ([`ProbeRequest::own_object`]).
+    pub own_object: Option<Result<bool, ProviderError>>,
 }
 
 /// What the walk over a cloud folder found.
@@ -1947,6 +1961,16 @@ fn run_probe(
         },
     };
     let content_hash = fetch_hash.then(|| context.provider.content_hash(&request.remote_path));
+    let own_object = request.own_object.as_ref().and_then(|own| {
+        let there = stat.as_ref()?.as_ref().ok()?.as_ref()?;
+        let hash = (there.content_hash.as_ref())
+            .or_else(|| content_hash.as_ref().and_then(|read| read.as_ref().ok()))?;
+        let looks_like_it = there.id.is_some() && there.id != own.id && own.texts.contains(hash);
+        looks_like_it.then(|| match own.id.as_deref() {
+            Some(id) => context.provider.has_object(id),
+            None => Ok(true),
+        })
+    });
     let also_stat = request
         .stat_also
         .as_ref()
@@ -2002,6 +2026,7 @@ fn run_probe(
         local_hashes,
         cloud_root_identity,
         folder_gone,
+        own_object,
     }
 }
 
@@ -2543,6 +2568,7 @@ mod tests {
                 local_hashes: crate::local_hash::LocalHashes::default(),
                 cloud_root_identity: None,
                 folder_gone: false,
+                own_object: None,
             };
             let look = match probe.look() {
                 Ok(Some(_)) => Look::There,
@@ -3019,6 +3045,7 @@ mod tests {
             remote_modified_at: None,
             remote_id: None,
             folder_ids: Vec::new(),
+            left_its_name: false,
         };
         let check = crate::local_hash::DisplacedFileCheck {
             local_root: None,
@@ -3456,6 +3483,7 @@ mod tests {
                     remote_modified_at: None,
                     remote_id: None,
                     folder_ids: Vec::new(),
+                    left_its_name: false,
                 }));
             }
             self.moved += max_bytes;
@@ -3750,6 +3778,7 @@ mod tests {
                 local_hashes_if_a_file: None,
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
+                own_object: None,
             }),
         );
         let completed = pool.harvest();

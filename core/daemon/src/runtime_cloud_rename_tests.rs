@@ -788,6 +788,10 @@ impl Provider for IdProvider {
         self.answers()?;
         self.inner.adopt_root(dir, device_id)
     }
+    fn has_object(&self, id: &str) -> Result<bool, ProviderError> {
+        self.answers()?;
+        Ok(self.cloud.path_of(id).is_some())
+    }
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
         self.answers()?;
         *self

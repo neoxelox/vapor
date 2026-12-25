@@ -1590,7 +1590,7 @@ impl GoogleDriveProvider {
     /// carry, or is not under the cloud root. Drive reads a folder in
     /// a folder that is in the trash as not in the trash, so each
     /// folder on the way is read.
-    fn path_of_folder(&self, folder_id: &str) -> Result<Option<String>, ProviderError> {
+    pub(super) fn path_of_folder(&self, folder_id: &str) -> Result<Option<String>, ProviderError> {
         let root_id = self.require_root_id()?;
         let mut names = Vec::new();
         let mut current = folder_id.to_string();

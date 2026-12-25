@@ -1647,6 +1647,7 @@ impl TransferSession for RevisionCopySession {
                         remote_modified_at: None,
                         remote_id: None,
                         folder_ids: Vec::new(),
+                        left_its_name: false,
                     };
                     self.give_back(Vec::new(), false);
                     Ok(TransferStep::Completed(outcome))
@@ -5936,6 +5937,19 @@ impl Provider for GoogleDriveProvider {
         }))
     }
 
+    fn has_object(&self, id: &str) -> Result<bool, ProviderError> {
+        let Some(file) = self.read_object(id)?.filter(|file| !file.trashed) else {
+            return Ok(false);
+        };
+        let root_id = self.require_root_id()?;
+        // Drive does not say of a file that its folder is in the trash.
+        match file.parents.first() {
+            Some(folder) if *folder == root_id => Ok(true),
+            Some(folder) => Ok(self.path_of_folder(folder)?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     fn look_for_removal(&self, path: &RemotePath) -> Result<RemovalLook, ProviderError> {
         // A restore uses the look of its own probe only.
         self.take_hidden_path(path);
@@ -7749,10 +7763,7 @@ impl GdriveUploadSession {
     /// or folder by now, by a move of this device: the object is another file
     /// then. A rename by somebody else keeps the tag that the object had.
     fn a_move_of_this_device_took(&self, current: &GdFile) -> bool {
-        let Some((parent_id, name)) = &self.overwritten else {
-            return false;
-        };
-        if current.name == *name && current.parents.contains(parent_id) {
+        if !self.is_elsewhere(current) {
             return false;
         }
         let new_tag = current
@@ -7763,6 +7774,13 @@ impl GdriveUploadSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         new_tag.is_some_and(|tag| own_moves.iter().any(|own| own == tag))
+    }
+
+    /// Whether `now`, the object that the upload goes over, has another name or folder than
+    /// when the upload began.
+    fn is_elsewhere(&self, now: &GdFile) -> bool {
+        (self.overwritten.as_ref())
+            .is_some_and(|(folder, name)| now.name != *name || !now.parents.contains(folder))
     }
 
     /// The re-verification before the commit and the commit are two
@@ -8286,6 +8304,10 @@ impl GdriveUploadSession {
             content_hash,
             remote_id,
             folder_ids: self.folder_ids.clone(),
+            // An answer without them says nothing of the place.
+            left_its_name: !file.name.is_empty()
+                && !file.parents.is_empty()
+                && self.is_elsewhere(&file),
         })
     }
 
@@ -8755,6 +8777,7 @@ impl GdriveDownloadSession {
             remote_modified_at: self.remote_modified_at,
             remote_id: Some(self.file_id.clone()).filter(|id| !id.is_empty()),
             folder_ids: self.folder_ids.clone(),
+            left_its_name: false,
         }))
     }
 }

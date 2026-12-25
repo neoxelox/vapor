@@ -542,7 +542,8 @@ impl DeviceRenames<'_> {
     /// under one of its paths records its outcome by the old path, so
     /// the rename waits for it. For a file, and for a change of capitals
     /// only, any work in the queue refuses the rename: the caller then
-    /// works file by file, or leaves the capitals to a walk.
+    /// works file by file, or leaves the capitals to a walk. In `two-way` so
+    /// does a file that is not as its row tells.
     pub(crate) fn rename(
         &mut self,
         here: &Path,
@@ -627,6 +628,17 @@ impl DeviceRenames<'_> {
                 {
                     return refused("work is queued under the old path");
                 }
+            }
+            // A save of a moment ago, or of a time with no daemon, is work too, and the queue
+            // does not have it yet. The object can be the backup of another program by now.
+            // That one goes some seconds later, and the save would go with it.
+            if !same_entry
+                && self.sync_mode == SyncMode::TwoWay
+                && let Some(row) = self.state_db.synced_row(rows_at)?
+                && row.local_modified_at.is_some()
+                && fs::symlink_metadata(here).is_ok_and(|file| !row.is_the_file(&file))
+            {
+                return refused("the file here has a change that is not up yet");
             }
         }
         // The rename goes by path, and the poll that asks for it can

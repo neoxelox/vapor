@@ -2195,7 +2195,11 @@ that the cloud asked for and that waits under the old path is
 withdrawn: a scan can have queued it for the same move, and the
 comparison of the folder after the rename asks for the others again. A
 file is renamed only when nothing is queued or in work for it, apart
-from such a removal. The folders above the new path are made, and the
+from such a removal. In `two-way` it also has to be as its row tells, when the row knows the
+time of the file. A save
+of a few seconds ago, or of a time with no daemon, is not in the queue yet, and it is
+work all the same: the save stays under the old name, and the old text comes down under
+the new one. So a save here and a new name there at the same moment end as two files. The folders above the new path are made, and the
 rename is a call that fails when the new path is taken, so nothing is
 ever replaced. The index rows, the folder rows,
 and the name aliases move in the transaction of the tick. Two callers
@@ -2606,9 +2610,10 @@ scan tells of it. So the guard names the object that the last look found, where 
 has ids for files (`provider-onboarding.md`, `SameObject`), and an equal file that another
 device put there is another object. When that guard fails at the begin, the upload is
 planned again. When it fails later, the upload looks at the name one more time. Both looks
-ask the record. With no removal on record, the upload goes over the equal object, as each
-edit does. This ends: each try takes the id of now, a second guard that fails later keeps
-both files, and a plan that fails at its begin waits longer each time.
+ask the record. With no removal on record, and with the object of the row gone from the
+cloud, the upload goes over the equal object, as each edit does ("Another file gets the
+name of a save that waits"). This ends: each try takes the id of now, a second guard that
+fails later keeps both files, and a plan that fails at its begin waits longer each time.
 
 When the removal lands on a version that nobody compared, the Google Drive
 provider takes the object out of the trash again (§The end of a compared
@@ -2913,6 +2918,83 @@ feed that began after the scan, once no change of this device and no
 deletion waits in the queue, and 5 minutes after the last scan that did not
 find the name (`RENAME_HALF_WAIT_MAX_SECONDS`) at the latest. At most 1 024 such names
 wait (`RECONCILE_HELD_NAMES`), and past that number the oldest go at once.
+
+### Another file gets the name of a save that waits
+
+The user saves a file, and before the save is up another device gives its name to another
+file: two files trade their names, or a program puts the old file aside and writes a new
+one. What the cloud has at the name then says nothing of the file here, also when it holds
+the text that synced last, or the text of the save. This is about `two-way` and a cloud
+that has ids for files (Google Drive): the object at the name has another id than the one
+in the row.
+
+The look before the upload then asks the provider whether the object of the row is still
+in the cloud folder (`Provider::has_object`), under any name. One in the trash is not, and
+neither is one whose folder is there:
+
+- It is there. Both texts stay: the save gets a conflict copy, and the file here takes what
+  the cloud has at the name.
+- The row names no object, because another file here has that object now. Both texts stay.
+- It is gone. The upload goes over the object at the name, as each edit does. There is one
+  exception: an upload of this device into that object is on record for the other file, for
+  example because its answer did not come yet. It could land over the save, so both texts stay.
+- The provider does not answer. The upload fails and is tried again later, as after each
+  look that fails.
+
+**A save that is on its way.** The upload writes by the id of the object, so the text lands
+in it also when another device gave the object another name or folder a moment before. The
+answer of the write names the place (`TransferOutcome::left_its_name`). Nobody can tell yet
+what that object is: the file under its new name, or the backup of a program that removes it
+some seconds later. So the upload stays on record under the id of the object, with the text
+that it brought (`upload.unanswered.<hash of the id>`, §Conflict handling, "A save of this
+device that the cloud makes late"). While the row of the object holds that text, the file
+goes up again when the object leaves the cloud, and when another object has the old name. A
+new name for good ends as one file with no copy. The record ends as the others there do, with
+a scan that lists the object more than 24 hours later. That is up to 48 hours on a device that
+runs, and longer after a sleep.
+
+No text gets lost by this rule, but there can be a file or a copy too many:
+
+- A file that somebody removes on another device while the record is there comes back one time.
+- The backup of the other program can come back one time too, as a file with its own name,
+  when that program removes it. The save is a conflict copy next to the new file by then.
+  When the user removed the file here before this device heard of the new name, it comes down
+  under the new name and can come back in the same way.
+- A new name for good ends as two files with the save, one under each name, when this device
+  hears of the name while the upload still runs. That needs a large file or a slow connection.
+- Two files that trade their names while a save of one is on its way end with one conflict
+  copy more.
+
+One order is not covered. When the other device makes a backup of a whole folder, the object
+itself has the name and the folder that it had, so the answer says nothing. The save goes with
+the old folder then (`docs/tasks/core.md`).
+
+The question to the provider costs one request, and one more for each folder above the
+object. It is asked only when another object with one of the two texts is at the name, so
+never for an ordinary save. An object that this device made for the same file, in an upload
+whose answer was lost, is no other file: its tag is on record for the path.
+
+Until the upload asked, the object at the name is not taken for the file by the plan of the
+upload, by a scan, or by a download that brings one of the two texts. That ends when the save
+is up, when the file here goes, or when it is as synced again. A scan that met such a save
+also does not give the file the new name of the object in its row, when it finds that one
+later. The feed is the exception: when it names a move that is made here already, the row
+takes the id of that object.
+
+The file here also does not follow its old object to the new name while it holds such a save:
+that can be a backup which goes some seconds later (§A name or a place that the cloud changed,
+"The rename"). One hole is left. The file follows all the same when its row knows no time of the
+file here and the save is not in the queue. The row knows none after the user saved the file
+again while its upload ran, and in rare orders after a removal that waited. The save is not in
+the queue in its first seconds, or after a crash in these seconds, until a scan finds it. When
+the feed tells of the new name first, or a scan compares the folder of the new name first, the
+file gets that name with the save in it.
+
+A file that has only another date is no save. It holds the text of its row, so it takes the
+object at the name, or what that one holds, with no question and no copy.
+
+So two files that trade their names while both saves wait can each end with a conflict copy
+next to them, also when all texts are equal.
 
 ## A name or a place that this device changed
 
@@ -3289,8 +3371,8 @@ When local and remote versions of the same path diverge (both sides modified, or
 - **A copy after an upload race.** When the upload of this device loses the race, the tick removes the index row of the path, queues the download of the cloud's version and the upload of the copy, and saves. Only then does the local file move to its conflict name, and work at either name waits for that rename. A daemon that stops before the save keeps the file at its name with its row, and the upload runs again. One that stops after the save keeps the file at its name with no row, and the download that waits keeps both versions.
 - **One writer and a stop after its upload.** A daemon that stops after an upload landed and before it recorded the outcome finds its own write in the cloud at the next start, and the user may have saved the file again by then (while no daemon ran, or in the seconds after the start). Both sides then differ from the index row, and that is no conflict: the upload read the local file, so every later save is newer than what the cloud holds. The engine knows such a write by a record of its own. In `two-way`, the tick that sends an upload writes the record of the local path into the state database: the op-id of the upload and the content hash of what it sends (`state-schema-migrations.md`). The next outcome of the path removes it. A try that lands nothing because its file changed, while it was read or after its hash was read, takes its own op-id out of the record, so a file that a program keeps writing does not push an earlier upload that landed out of the record. An upload that the engine stops before it asks the provider writes no try. An upload that found no folder at its begin leaves the record too. One that landed, and whose folder was not in the cloud after that, leaves only the hash of what it sent, with no op-id, and the row gives up the time of its object. When the folder comes back, or another device puts a copy of it in its place, the object there holds what this device sent. A copy carries the tag of who made it, or none, so its content decides: another object than the one of the row, which the index has at no other path either, counts as an earlier save of this device when it holds that text, while a file is at the path here. That ends with the next outcome of the path, and when the cloud shows the content of the row again. With no file here, nothing of that counts, and what the cloud has comes down. One limit that a user can notice: when another device saves that very text again on purpose in this time, the file here goes over it, and the text is in the version history of Google Drive. The record holds the hash that the planner read, and a provider commits only bytes with that hash (§Local to remote, item 12), so an object that an upload of the record made holds what the record says. The record lives next to the index row of its path: whatever removes a row removes the record of its path, and a row that moves to another path (a folder that got another name on either side) takes the record with it, with its times. A cloud object holds an upload of this install with no recorded outcome when its tag is a recorded op-id of that path, its hash is the recorded hash, and the index row holds another op-id and is not newer than the record. A path with no index row has had none since the record, since a row never leaves without its record: that is the first upload of a new file, and it is proved the same way. The upload gate then sends the local file over the object, guarded by the hash of the object, also when the file holds the content of the last sync again; a download of the object fetches nothing and queues that upload instead. Only another writer makes a conflict: another device or another install (another op-id), a program that kept the tag and wrote other bytes (another hash), a program that moved the object of another file here (an op-id recorded for another path), an older object that came back with its old tag (a row newer than the record), or a writer that slipped in before the guarded write (the guard catches it). With no proof, the pair is compared as before, and the newest save and the write that landed are both kept, as a copy named after this device: an upload of an older build; a state database that was set aside (the records go with it); a path with a line break in its name, or one too long for an entry of the state database (it gets no record); and a record that could not be written (the log has a warning, and the upload goes all the same). One limit goes the other way. Two uploads of one path land and neither outcome is recorded, and later a restore in the cloud brings back the object of the first one, with its tag. Both uploads are newer than the index row, so the record proves the restored object, and the newest save goes over it instead of a copy. The restored content is an older save of this device, and the backup that it came from still holds it. A version restore in Google Drive does not bring back the tag; a restore from a backup of a cloud folder on a disk that keeps the extended attributes does. It takes two lost outcomes and such a restore. A deletion reads the record too: a file that the user deletes after such an upload, while the daemon runs or while none does, leaves the cloud when the object is exactly what the record says (§Local to remote, item 13). The record is part of the transaction of its tick, and the upload leaves only once that tick is saved, on a disk as on Google Drive: a kill of the daemon while the upload is out does not lose the record. The state database writes its log to the disk at checkpoints and not at each commit, so a loss of power can still take the last saved ticks with it. Such an upload then has no proof, and both versions are kept. A name that an ignore rule hides loses its records, as its row loses its weight: a file removed under the rule was not removed from sync. The provider is told of the write that landed either way (§The check after a Google Drive overwrite).
 - **A guard that fails while the upload is on its way.** A guarded upload whose cloud object changed before the commit lands nothing. The refusal does not say what the object holds now, so the engine reads the object one time, on a worker, and the upload gate judges it. What the planner knew of the object counts no longer, and neither does the index row: the one base is what the refused upload was to replace. The same bytes as this device sends are no conflict: another device sent the same edit, the index row takes the object as it is, and nothing is sent. An object that still holds what the upload was to replace was written again with the same content, so the upload goes one more time, and its guard names the object that is there now. When a removal of this device is on record for the object of the row, another object with that content is a file of its own, and both stay (§A name or a place that the cloud changed, "A removal of this device that got no answer"). An object that is gone is a deletion against a change, so the edit goes to the cloud as a new file. An object that holds an earlier upload of this device that no index row recorded gets the newer save, with a guard. A folder under the name is a file against a folder, and the walk of the folder above decides. Other bytes keep both. An upload that goes out again after that look has a guard too, and a second guard that fails keeps both, so a file that another device writes again and again never holds this device in a loop.
-- **A late move of this device.** Google Drive can make a move after its answer was lost, and an upload that found the object under the old name would write into the file that has it now. A move changes no content, so the guard also reads the name and the folder of the object: when they are others and the object got the tag of a move of this provider since the upload began (it knows its last 512 moves, in memory), the upload lands nothing and is planned again as in the item above. When somebody else gave the object its new name, the save goes along with it. A late move that comes after the save is found by the retry of the file that asked for it: the index has the object for another file, and a move of this device for it is on record with no answer, or the object has a tag of this device that is not the one in the row of that file. The second sign is for a move to another spelling of a name, and for one that the cloud is owed: these are not on record. That file goes up again, whatever the object holds by then. When somebody else renamed the object, it has the tag of the row, and nothing goes up again. Two cases are left, and no text is lost in either. A late move that is not on record, with a save that lands after it, leaves the tag of the row too: the file then leaves its name, and its text is at the other one. And a row that got the id of another object from a scan keeps its old tag until the download: one copy too many can stay then. When the changes feed or a scan sees such a move before that retry, the record of the move tells it from a rename by somebody else (§A name or a place that the cloud changed). An overwrite of a `push-only` mirror has no guard: after such a late move the cloud can lack a file, or hold another text under its name, until the next scan compares the two sides.
-- **A save of this device that the cloud makes late.** Google Drive can carry out an upload seconds after this device gave it up with no answer. The user can have saved again by then, and that newer save can be up. The object holds the older text again, with a tag of this device, and the record of the path is gone, because the newer upload had an outcome. So in `two-way` this device also records each upload that writes into an object by the id of that object: the op-id, the hash of what it sends, and the time (`upload.unanswered.<hash of the id>` in `state_entries`), in the tick that sends it. An upload ends on record when its answer comes, or when the provider says that nothing landed. The age alone ends none, because this device can hear of the write days later, after a sleep. The record of an object ends when a listing shows the object with the content of its row, and was asked for 24 hours after the last upload into it got no answer, or after a start that found that upload in work. The late save is not in the object then, and Google Drive makes it no more. Nothing else ends a record: no newer upload, no download, no conflict, no other name or place of the file, and no restart. An object has 16 uploads on record at most, because a device with no connection tries again and again, and none of these tries may push out the one that the cloud has in hand. An upload in pieces is the same case: an upload session is never taken up again, so only the request with its last piece can land late.
+- **A late move of this device.** Google Drive can make a move after its answer was lost, and an upload that found the object under the old name would write into the file that has it now. A move changes no content, so the guard also reads the name and the folder of the object: when they are others and the object got the tag of a move of this provider since the upload began (it knows its last 512 moves, in memory), the upload lands nothing and is planned again as in the item above. When somebody else gave the object its new name, the save goes along with it. That can be a backup, and the save is kept for it (§Another file gets the name of a save that waits). A late move that comes after the save is found by the retry of the file that asked for it: the index has the object for another file, and a move of this device for it is on record with no answer, or the object has a tag of this device that is not the one in the row of that file. The second sign is for a move to another spelling of a name, and for one that the cloud is owed: these are not on record. That file goes up again, whatever the object holds by then. When somebody else renamed the object, it has the tag of the row, and nothing goes up again. Two cases are left, and no text is lost in either. A late move that is not on record, with a save that lands after it, leaves the tag of the row too: the file then leaves its name, and its text is at the other one. And a row that got the id of another object from a scan keeps its old tag until the download: one copy too many can stay then. When the changes feed or a scan sees such a move before that retry, the record of the move tells it from a rename by somebody else (§A name or a place that the cloud changed). An overwrite of a `push-only` mirror has no guard: after such a late move the cloud can lack a file, or hold another text under its name, until the next scan compares the two sides.
+- **A save of this device that the cloud makes late.** Google Drive can carry out an upload seconds after this device gave it up with no answer. The user can have saved again by then, and that newer save can be up. The object holds the older text again, with a tag of this device, and the record of the path is gone, because the newer upload had an outcome. So in `two-way` this device also records each upload that writes into an object by the id of that object: the op-id, the hash of what it sends, and the time (`upload.unanswered.<hash of the id>` in `state_entries`), in the tick that sends it. An upload ends on record when its answer comes, or when the provider says that nothing landed. One whose answer says that the object has another name by then stays (§Another file gets the name of a save that waits). The age alone ends none, because this device can hear of the write days later, after a sleep. The record of an object ends when a listing shows the object with the content of its row, and was asked for 24 hours after the last upload into it got no answer, or after a start that found that upload in work. The late save is not in the object then, and Google Drive makes it no more. Nothing else ends a record: no newer upload, no download, no conflict, no other name or place of the file, and no restart. An object has 16 uploads on record at most, because a device with no connection tries again and again, and none of these tries may push out the one that the cloud has in hand. An upload in pieces is the same case: an upload session is never taken up again, so only the request with its last piece can land late.
 
   An object holds such a late save when its tag and its hash are on record for its id, and the row of the path has that id and names another write into that object. When another object comes to the name of a file, as in a swap of two names in the cloud, the row gives up the time of its object until the two sides are compared, and it names no write into the new one. What that object holds is then the text of another file and no late save. A move of the object, here or by another device, puts its own tag in the place of the one of the save, and it writes no content. Google Drive has a mark of such a tag (`vaporMoved`), and the hash alone decides then. The tag of another upload is never passed over: another device can save the old text again on purpose. One order stays wrong. The object has the tag of a move, and somebody puts the text of an upload that is on record back into it: another device that renames the file at the same time, or a person or a program that leaves the tag as it is, up to a day after that upload. The newer save of this device goes over that text then. The text that lost is in the version history of the file in Google Drive. The id is the one that the last look at the path found, because another program can have put another object there since the row was written.
 

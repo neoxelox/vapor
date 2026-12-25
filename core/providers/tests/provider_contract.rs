@@ -1358,6 +1358,49 @@ fn contract_a_provider_that_owes_no_work_after_a_write_reports_none_and_takes_no
     }
 }
 
+/// The engine asks for the object of a file by its id, whatever has its name by then.
+#[test]
+fn contract_a_file_with_an_id_is_there_under_each_name_until_it_is_removed() {
+    for under_test in providers_under_test() {
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let path = |text: &str| RemotePath::new(text).expect("path");
+        let text = "object/one.txt";
+        let written = upload(
+            provider,
+            scratch.path(),
+            text,
+            b"1",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+        let Some(id) = written.remote_id else {
+            continue;
+        };
+        let is_there = || (provider.has_object(&id)).unwrap_or_else(|why| panic!("{name}: {why}"));
+        assert!(is_there(), "{name}: it went up");
+        let mut last = path(text);
+        if provider.capabilities().supports_server_side_move {
+            last = path("object/two.txt");
+            (provider.move_object(&path(text), &last, "op-move", None, None))
+                .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
+            assert!(is_there(), "{name}: it has another name");
+        }
+        let again = upload(
+            provider,
+            scratch.path(),
+            "object/three.txt",
+            b"1",
+            RemotePrecondition::Absent,
+        );
+        again.unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+        (provider.delete(&last, "op-delete", None))
+            .unwrap_or_else(|error| panic!("{name}: delete failed: {error}"));
+        assert!(!is_there(), "{name}: an equal file is another object");
+    }
+}
+
 #[test]
 fn contract_object_ids_are_for_each_object_of_a_kind_and_stay_with_a_moved_object() {
     for under_test in providers_under_test() {
@@ -1954,6 +1997,7 @@ impl Provider for MockObjectStoreProvider {
                 remote_modified_at: None,
                 remote_id: None,
                 folder_ids: Vec::new(),
+                left_its_name: false,
             }),
         }))
     }
@@ -1979,6 +2023,7 @@ impl Provider for MockObjectStoreProvider {
                 remote_modified_at: None,
                 remote_id: None,
                 folder_ids: Vec::new(),
+                left_its_name: false,
             }),
         }))
     }
@@ -2251,6 +2296,10 @@ impl Provider for MockIdStoreProvider {
         Ok(self.lock().entry(path))
     }
 
+    fn has_object(&self, id: &str) -> Result<bool, ProviderError> {
+        Ok(self.lock().objects.values().any(|object| object.id == id))
+    }
+
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
         let store = self.lock();
         let (_, file) = store.file(path)?;
@@ -2294,6 +2343,7 @@ impl Provider for MockIdStoreProvider {
                 remote_modified_at: Some(file.modified_at),
                 remote_id: Some(id.to_string()),
                 folder_ids: store.folder_ids_above(&request.remote_path),
+                left_its_name: false,
             }),
         }))
     }
@@ -2409,6 +2459,7 @@ impl IdUploadSession {
             remote_modified_at: Some(modified_at),
             remote_id: Some(id.clone()),
             folder_ids: store.folder_ids_above(path),
+            left_its_name: false,
         };
         store.objects.insert(
             path.as_str().to_string(),
