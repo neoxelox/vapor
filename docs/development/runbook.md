@@ -339,7 +339,7 @@ part. A run of `search.yml` gives each red one as a file of its own.
 
 1. **Find the red run in the log.** It begins with `RED <words>` and ends with
    `END <words>`. The words are the seed, the order, the delay of the feed,
-   whether requests fail, and the steps. When the device was away, they end with
+   whether requests fail and uploads go in parts, and the steps. When the device was away, they end with
    the step before which it left, the hours, how, and whether the feed knew its
    old place. The first seed of the whole run is in
    the line `<n> seeds from <first>`.

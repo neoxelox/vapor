@@ -1142,6 +1142,18 @@ Vapor's trash off, such a file is gone at once.
       one random run, 1 of 100 orders. Done when a test forces the swap at
       that moment, and there is no failed file and no ERROR line.
       2026-12-24.
+- [ ] P-237 (fault) End an upload whose file just left, and do not count it
+      as failed. The user renames a file in the moment in which its upload
+      opens it, and maybe writes a new one at the old name. The provider
+      answers "upload source ... disappeared", which counts as a failure
+      for good (`begin_upload` in `core/providers/src/gdrive/mod.rs` and in
+      `core/providers/src/filesystem/mod.rs`). No file is lost, and a new
+      file at the name goes up on its own. But the status shows one failure
+      until the next whole scan, a day at most. The right end is the one
+      that the plan of an upload has for this case: "local file vanished
+      before upload". Seen in 1 of 2,400 random runs with a Google Drive in
+      memory. Done when a test removes the file between the plan and the
+      opening, with both providers, and nothing counts as failed. 2026-12-25.
 
 ### Speed
 
