@@ -1835,7 +1835,19 @@ fn finish_move(
             }
             match (&change.id, is_folder) {
                 (Some(id), true) => state_db.record_synced_folder(to_local, id, now)?,
-                (Some(id), false) => state_db.set_sync_index_remote_id(to_local, id)?,
+                (Some(id), false) => {
+                    // The move can be of another object than the one of the row, with a
+                    // name in between that this device never had. A scan asks the same
+                    // before it gives a row another id.
+                    let there = Some(id.as_str());
+                    if env.sync_mode != SyncMode::TwoWay
+                        || !crate::executor::send_again_what_a_removal_took(
+                            state_db, to_local, there, now,
+                        )?
+                    {
+                        state_db.set_sync_index_remote_id(to_local, id)?;
+                    }
+                }
                 (None, _) => {}
             }
             // A backend can give an object a new modification time when

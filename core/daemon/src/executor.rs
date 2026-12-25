@@ -12455,8 +12455,8 @@ fn waits_for_its_folder(
 }
 
 /// Whether the index row that the plan of an upload went by is gone, or holds another
-/// hash. At any moment a scan can find that the row tells of an object that this device
-/// removed, and that another object is at the name
+/// hash. At any moment a scan or the feed can find that the row tells of an object that
+/// this device removed, and that another object is at the name
 /// ([`send_again_what_a_removal_took`]). The hash of the plan is no base for the two
 /// files then, and the plan would put one over the other. Another id with the same
 /// hash changes no plan.
@@ -13402,9 +13402,9 @@ fn the_answer_of_a_removal(
 /// and both stay.
 ///
 /// Whatever follows the cloud on the word of the row asks here first: an upload, a
-/// download when it lands over the file, a removal here, and a scan before it gives
-/// the row the id of the other object. The file can be back from a backup, or its folder got
-/// another name while the removal waited for its next try.
+/// download when it lands over the file, a removal here, and a scan and the feed before
+/// they give the row the id of the other object. The file can be back from a backup, or
+/// its folder got another name while the removal waited for its next try.
 pub(crate) fn send_again_what_a_removal_took(
     state_db: &mut DurableStateDb,
     path: &Path,

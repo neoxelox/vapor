@@ -2409,6 +2409,9 @@ The record is asked before a file here follows the cloud on the word of its row:
 
 - an upload that finds nothing, or another object, at the path;
 - a scan that finds another object there, before the row takes its id;
+- the feed, when it names a move of another object to that place, before the row takes
+  its id. Another device can use a name in between that this device never had, and the
+  feed tells of the last step only;
 - a download when it lands over the file, and one that would become a rename of it;
 - a removal here, also of a file in a folder that the cloud removed.
 
