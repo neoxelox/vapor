@@ -174,6 +174,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: folder_that_the_cloud_left,
         },
         Scenario {
+            id: "S309",
+            name: "removal-after-two-folders-changed-names",
+            proves: "the user lets two folders change names, and the cloud follows with moves; then another device removes a file in each of them; the files go here too and do not come back in the cloud, and the other files stay",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: removal_after_two_folders_changed_names,
+        },
+        Scenario {
             id: "S302",
             name: "write-with-the-old-date-while-stopped",
             proves: "while Vapor does not run, a tool writes into two synced files and gives them their old size and date, and the folder of one of them gets another name; the next start sends both, and the renamed folder is still one move",
@@ -1561,6 +1569,69 @@ fn folder_that_the_cloud_left(ctx: &mut Ctx) -> Result<(), Failure> {
             "the new file is not where the user made it, in {}",
             root.display()
         );
+    }
+    Ok(())
+}
+
+fn removal_after_two_folders_changed_names(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let files = [
+        "Photos/one.txt",
+        "Photos/two.txt",
+        "Invoices/three.txt",
+        "Invoices/four.txt",
+    ];
+    for file in files {
+        write_file(&home.local.join(file), file)?;
+    }
+    for file in files {
+        ctx.wait_exists(&home.cloud.join(file), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    for (from, to) in [
+        ("Photos", "aside"),
+        ("Invoices", "Photos"),
+        ("aside", "Invoices"),
+    ] {
+        fs::rename(home.local.join(from), home.local.join(to))?;
+    }
+    for file in [
+        "Invoices/one.txt",
+        "Invoices/two.txt",
+        "Photos/three.txt",
+        "Photos/four.txt",
+    ] {
+        ctx.wait_exists(&home.cloud.join(file), CONVERGE_TIMEOUT)?;
+    }
+    ctx.wait_absent(&home.cloud.join("Photos/one.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.cloud.join("Invoices/three.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let gone = ["Invoices/one.txt", "Photos/three.txt"];
+    for file in gone {
+        fs::remove_file(home.cloud.join(file))?;
+    }
+    for file in gone {
+        ctx.wait_absent(&home.local.join(file), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for root in [&home.local, &home.cloud] {
+        for file in gone {
+            ensure!(
+                !root.join(file).exists(),
+                "{file} is back in {}",
+                root.display()
+            );
+        }
+        for file in ["Invoices/two.txt", "Photos/four.txt"] {
+            ensure!(
+                root.join(file).exists(),
+                "{file} is gone from {}",
+                root.display()
+            );
+        }
     }
     Ok(())
 }
