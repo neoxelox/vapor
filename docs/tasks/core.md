@@ -733,9 +733,9 @@ Vapor's trash off, such a file is gone at once.
       new text in both files, or with both files and a question. The order as steps of
       the model of Google Drive: a trade with a stop before the third step, and the
       three renames of the other device at the steps 1, 4, and 5. 2026-12-25.
-- [ ] P-281 (fault) Keep a save that goes with a backup of another device in the two
+- [ ] P-281 (fault) Keep a save that goes with a backup of another device in the
       orders that are left. Google Drive only. A save of one file next to a backup of
-      that file is repaired. Both orders are from reading the code, not from a run.
+      that file is repaired. The first two are from reading the code, not from a run.
       1. A backup of a whole folder. A program on another device gives a folder
          another name (`src.old`), puts a new folder at the old name, and removes the
          old one some seconds later. The user saves a file of that folder here in that
@@ -757,8 +757,26 @@ Vapor's trash off, such a file is gone at once.
          The rename could refuse a row with no time too. That costs a download in place
          of a rename in `a_file_that_the_cloud_renamed_in_the_folder_leaves_the_look_once_the_feed_says_so`,
          so somebody has to read first when else a row has no time.
-      After the first release. Done when forced orders of both leave the save on both
-      sides. 2026-12-25.
+      The random search shows three more, on the code with that repair:
+      3. The file goes up again, and that second upload is too late. The log says "The
+         cloud object of a file left its name with an older save on its way; the file goes
+         up again". Then the other device writes the new file before the upload lands, or
+         the daemon stops first. The new file comes down over the save ("Remote changed
+         while the local copy stayed at the last sync").
+         `300456474:300456474:0:false:all:9-1-Stopped-kept`,
+         `401325924:401333843:0:true4:all`, `401154279:401170117:0:true4:all`.
+      4. A save that keeps the size and the old date of the file, while no daemon runs.
+         After the start the file gets the name of the backup ("Renamed the local file
+         instead of downloading a moved cloud object"), and only then Vapor sees that it
+         holds another text. `300297470:300297470:0:false:all:0-72-Stopped-kept`,
+         `300629673:300637592:0:false:all:0-1-Stopped-kept`.
+      5. The save is up in the backup, and the daemon stops before it hears of the new
+         name. After the start the file follows to the name of the backup.
+         `401384017:401399855:2000:true4:all:23-72-Stopped-kept`.
+      Known rate: 2 of 2 000 000 new random programs lose the save in their own order, and
+      128 did before that repair. Over all orders it is 6 of 40 764 runs.
+      After the first release. Done when forced orders of all five leave the save on
+      both sides. 2026-12-25.
 - [ ] P-280 (fault) Delete an upload of this device that was never recorded only
       when the user really removed its file. Vapor finds an object in the cloud
       at a path where this device has no file, and the object is exactly what an
