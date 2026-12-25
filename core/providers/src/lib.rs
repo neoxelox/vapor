@@ -415,6 +415,11 @@ pub enum RemotePrecondition {
     Absent,
     /// Target's current content hash must equal this value.
     HashEquals(String),
+    /// Target must still be the object with this id, and hold this content.
+    /// Another object with the same content fails the guard: it can be a file
+    /// that another device put there. The engine asks for it when its look at the
+    /// target gave an id, so a backend that gives a file no id never gets it.
+    SameObject { id: String, content_hash: String },
 }
 
 /// The content hash that the engine read from a file before it asked

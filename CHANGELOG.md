@@ -152,6 +152,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: a file that is back no longer goes to the trash when the device slept for a day while Vapor was about to remove its old version in the cloud, and Vapor then stopped or gave that work up.
 - Google Drive: what another device saves at the moment when this device removes the file, or its folder, no longer stays in the trash of Google Drive after a crash of Vapor or a long sleep of the device. A file that another device puts at that name stays, also when Vapor tries the removal again or you make a new file there. A file that gets another name at that moment stays under its new name.
 - Google Drive: a new file that you make at the name of a removed one no longer goes over a file with the old text that another device moves to that name.
+- Google Drive: an upload that waits or runs no longer goes over an equal file that another device puts at its name in that time, after you removed the old one.
 - Google Drive: a file that nobody removed is no longer removed on this device when Google Drive leaves its trash mark on it. Vapor takes the file out of the Drive trash, and in `pull-only` it leaves the file as it is on both sides.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A question about a file, such as which version of a conflict stays, no longer closes while the disk of the sync folder is away or another folder is in its place. It waits in the list, and you answer it when the disk is back.

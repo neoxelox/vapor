@@ -5893,6 +5893,81 @@ fn a_file_put_back_after_a_removal_with_no_record_stays() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The removal of a file gets no answer, and the user makes a new file at the name. While
+/// that one goes up, the removal lands, and another device gives an equal file of its own
+/// that name. The feed is late. That comes at each request of the upload in turn: at the
+/// look of its plan, at its begin, at the last look before it sends, and when the save
+/// itself is about to land. Both files stay each time.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_upload_takes_no_equal_file_that_came_while_it_was_on_its_way() {
+    const FILE: &str = "lib/b/LICENSE";
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    let mut moments = Vec::new();
+    loop {
+        let mut run = Run::in_sync();
+        let text = String::from_utf8(Run::bodies_at(&run.device.local(FILE)).remove(0));
+        let text = text.expect("text");
+        let old = run.drive.book().at(FILE).expect("the object");
+        run.step(Who::Here, &Step::Remove(path(FILE)));
+        let removal = format!("PATCH files/{old} into the trash");
+        run.reaches(&removal, None, 250);
+        run.let_go(run.waiting(&removal), Fault::Late(u64::MAX / 4));
+        run.drive.book().lag_ms = 60_000;
+        run.step(Who::Here, &write(FILE, "own h00001"));
+        // The first `moments` requests go, and the next one waits.
+        let save = format!("PATCH files/{old}");
+        let mut left = moments.len();
+        let (held, is_the_last) = loop {
+            let next = (run.drive.gate.state().waiting.iter().next())
+                .map(|(ticket, one)| (*ticket, one.label.clone()));
+            match next {
+                Some((_, label)) if label.ends_with(&save) => break (label, true),
+                Some((_, label)) if left == 0 => break (label, false),
+                Some((ticket, _)) => {
+                    run.let_go(ticket, Fault::None);
+                    left -= 1;
+                }
+                None if run.waits_for_a_worker(None) => {}
+                None => _ = run.tick(250),
+            }
+        };
+        let late = std::mem::take(&mut *run.drive.late.lock().expect("requests"));
+        late.iter()
+            .for_each(|(_, request)| _ = run.drive.answer(request));
+        let between = path("lib/a/LICENSE-moves");
+        let to_between = Step::Rename(path("lib/a/LICENSE"), between.clone());
+        run.step(Who::Cloud, &to_between);
+        run.step(Who::Cloud, &Step::Rename(between, path(FILE)));
+        let mut lines = run.judge();
+        let (here, there) = run.both_sides();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            for wanted in ["own h00001", &text] {
+                let is_it = |(name, body): &(String, String)| {
+                    name.starts_with("lib/b/LICENSE") && body == wanted
+                };
+                if !files.iter().any(is_it) {
+                    lines.push(format!("{side}, no {wanted:?}: {files:?}"));
+                }
+            }
+        }
+        for line in lines {
+            wrong += &format!("\nat request {}, {held}: {line}", moments.len());
+        }
+        moments.push((held, format!("GET files/{old}")));
+        if is_the_last {
+            break;
+        }
+    }
+    let looks = (moments.iter()).filter(|(held, look)| is_one_of(held, look));
+    assert!(
+        looks.count() > 1,
+        "not at each look at the object: {moments:?}"
+    );
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The same crash when a folder goes, and another device puts a file into the folder in
 /// that moment. Nobody removed that file.
 #[test]

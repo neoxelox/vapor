@@ -659,6 +659,26 @@ fn contract_write_preconditions_are_honored() {
             RemotePrecondition::HashEquals(hash_hex_of_bytes(b"version-1")),
         )
         .unwrap_or_else(|error| panic!("{name}: guarded overwrite failed: {error}"));
+
+        // With ids for files, the guard can name the object too. Another object with
+        // the same content is not the one that the engine looked at.
+        if !under_test.ids.are_for(RemoteEntryKind::File) {
+            continue;
+        }
+        let path = RemotePath::new("guarded.txt").expect("remote path");
+        let id = (provider.stat(&path).expect("stat"))
+            .and_then(|entry| entry.id)
+            .expect("an id");
+        for (id, is_the_object) in [("an-id-of-no-object".to_string(), false), (id, true)] {
+            let content_hash = hash_hex_of_bytes(b"version-2");
+            let guard = RemotePrecondition::SameObject { id, content_hash };
+            let sent = upload(provider, scratch.path(), "guarded.txt", b"version-3", guard);
+            let refused = sent.map(|_| ()).map_err(|error| error.kind);
+            let wanted = is_the_object
+                .then_some(())
+                .ok_or(ProviderErrorKind::PreconditionFailed);
+            assert_eq!(refused, wanted, "{name}");
+        }
     }
 }
 
@@ -1900,7 +1920,11 @@ impl Provider for MockObjectStoreProvider {
                     return Err(ProviderError::precondition_failed("object exists"));
                 }
             }
-            RemotePrecondition::HashEquals(expected) => {
+            RemotePrecondition::HashEquals(expected)
+            | RemotePrecondition::SameObject {
+                content_hash: expected,
+                ..
+            } => {
                 let current = objects
                     .get(request.remote_path.as_str())
                     .map(|content| hash_hex_of_bytes(content));
@@ -2098,6 +2122,12 @@ impl IdStore {
             RemotePrecondition::None => Ok(()),
             RemotePrecondition::Absent if current.is_none() => Ok(()),
             RemotePrecondition::HashEquals(expected) if current_hash.as_ref() == Some(expected) => {
+                Ok(())
+            }
+            RemotePrecondition::SameObject { id, content_hash }
+                if current.is_some_and(|object| object.id == *id)
+                    && current_hash.as_ref() == Some(content_hash) =>
+            {
                 Ok(())
             }
             _ => Err(ProviderError::precondition_failed("object diverged")),
