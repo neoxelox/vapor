@@ -676,6 +676,370 @@ fn a_late_word_of_an_own_upload_brings_no_old_name_back() {
     assert!(wrong.is_empty(), "\n{wrong}");
 }
 
+/// When two files that swapped their names swap them back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SwapBack {
+    /// The other side followed, and Vapor knows it.
+    WhenAllIsOver,
+    /// The first transfer that follows is about to begin.
+    BeforeATransfer,
+    /// The first transfer that follows is made, and Vapor does not know it yet.
+    AfterATransfer,
+}
+
+impl SwapBack {
+    const EACH: [Self; 3] = [
+        Self::WhenAllIsOver,
+        Self::BeforeATransfer,
+        Self::AfterATransfer,
+    ];
+
+    /// The gate at which a transfer waits, up or down.
+    fn gate(self, device: &Device, goes_up: bool) -> OpenAtTheEnd {
+        let book = device.cloud.book();
+        let gate = match (self, goes_up) {
+            (Self::AfterATransfer, true) => &book.landed,
+            (Self::AfterATransfer, false) => &book.downloaded,
+            (_, true) => &book.writes,
+            (_, false) => &book.download_begins,
+        };
+        if self != Self::WhenAllIsOver {
+            gate.hold();
+        }
+        OpenAtTheEnd(gate.clone())
+    }
+}
+
+/// The files of [`CAME`] give each other their names, with a third name in between.
+fn swap(rename: impl Fn(&str, &str)) {
+    let [(one, _), (other, _)] = [CAME[0], CAME[1]];
+    for (from, to) in [(one, "in/sub/x"), (other, one), ("in/sub/x", other)] {
+        rename(from, to);
+    }
+}
+
+/// Which side swaps the names of two files that Vapor synced some seconds ago, and how
+/// Vapor hears of it.
+#[derive(Clone, Copy, Debug)]
+struct Swaps {
+    in_the_cloud: bool,
+    /// `None`: this device sent the files.
+    came: Option<Came>,
+    back: SwapBack,
+    ids: Ids,
+    /// A scan finds the first swap, and no report comes.
+    a_scan_finds_it: bool,
+    /// The index has no number and no change time of a file.
+    nothing_tells_files_apart: bool,
+}
+
+impl Swaps {
+    fn new(in_the_cloud: bool, came: Option<Came>, back: SwapBack, ids: Ids) -> Self {
+        Self {
+            in_the_cloud,
+            came,
+            back,
+            ids,
+            a_scan_finds_it: false,
+            nothing_tells_files_apart: false,
+        }
+    }
+
+    /// `tags` are the ones of the objects that get the two names. A disk has no id and
+    /// no hash of a file in its feed.
+    fn swap(self, device: &mut Device, tags: [&str; 2], is_told: bool) {
+        if self.in_the_cloud {
+            swap(|from, to| device.cloud.rename_with_no_feed_entry(from, to));
+            for (nth, tag) in tags.into_iter().enumerate() {
+                let (is_at, was_at) = (CAME[nth].0, CAME[1 - nth].0);
+                let tag = (!tag.is_empty()).then_some(tag);
+                match self.ids {
+                    Ids::ForEachObject => device.cloud.announce_with(was_at, is_at, tag),
+                    _ => device.cloud.announce_version(is_at, tag, None),
+                }
+            }
+            return;
+        }
+        swap(|from, to| the_user_renames(&device.local(from), &device.local(to)));
+        device.running().watched = local_tree_state(&device.watch_root.clone());
+        if !is_told {
+            ask_for_a_scan(device);
+            return;
+        }
+        for (name, _) in CAME {
+            device.report_local_event(&device.local(name), FsEventKind::Renamed);
+        }
+    }
+
+    /// The two files swap their names, and swap them back.
+    fn there_and_back(self) -> Result<(), String> {
+        let apart = !self.nothing_tells_files_apart;
+        crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(!apart);
+        let (mut device, waker, tags) = match self.came {
+            None => device_with_an_upload(self.ids),
+            Some(came) => {
+                let (device, waker) = device_with_new_files(came, self.ids);
+                (device, waker, vec![String::new(); 2])
+            }
+        };
+        let came_at_ms = device.now_ms;
+        // The reports of the download come first, so that only the scan sees the swap.
+        for _ in 0..if self.a_scan_finds_it { 4 } else { 0 } {
+            device.tick(1_000);
+        }
+        let [one, other] = [tags[0].as_str(), tags[1].as_str()];
+        let gate = self.back.gate(&device, !self.in_the_cloud);
+        let before = gate.passes();
+        self.swap(&mut device, [other, one], !self.a_scan_finds_it);
+        wait_until(&mut device, &waker, |device| match self.back {
+            SwapBack::WhenAllIsOver => {
+                let is_there = |root: &Path, nth: usize| {
+                    std::fs::read(root.join(CAME[nth].0)).is_ok_and(|text| text == CAME[1 - nth].1)
+                };
+                let roots = [&device.watch_root, &device.cloud.root];
+                let followed = roots
+                    .iter()
+                    .all(|root| (0..2).all(|nth| is_there(root, nth)));
+                followed && has_no_work(device)
+            }
+            _ => gate.passes() > before,
+        });
+        self.swap(&mut device, [one, other], true);
+        if self.back != SwapBack::WhenAllIsOver {
+            if self.in_the_cloud {
+                the_feed_is_read(&mut device, &waker);
+            } else {
+                for _ in 0..6 {
+                    device.tick(1_000);
+                }
+            }
+            gate.release();
+        }
+        assert_that_the_record_lives(&device, came_at_ms);
+        holds(&mut device, &waker, &all_files(CAME))
+    }
+}
+
+fn assert_that_the_record_lives(device: &Device, since_ms: u64) {
+    let after_ms = device.now_ms - since_ms;
+    assert!(
+        after_ms < constants::self_write_cache::DEFAULT_TTL_MILLIS,
+        "the record is over: {after_ms} ms"
+    );
+}
+
+fn swap_there_and_back(cases: impl IntoIterator<Item = Swaps>) {
+    let mut wrong = String::new();
+    for case in cases {
+        if let Err(found) = case.there_and_back() {
+            wrong += &format!("{case:?}: {found}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// Each of the orders in which a name kept the text of the other file. The release gate
+/// runs the whole table ([`the_whole_table_of_names_that_swap_and_swap_back`]).
+#[test]
+fn two_files_that_swap_their_names_and_swap_back_keep_their_texts() {
+    use SwapBack::{AfterATransfer, WhenAllIsOver};
+    let (down, renamed) = (Some(Came::Down), Some(Came::ByARename));
+    swap_there_and_back([
+        Swaps::new(true, None, WhenAllIsOver, Ids::None),
+        Swaps::new(true, down, AfterATransfer, Ids::ForFolders),
+        Swaps::new(false, down, WhenAllIsOver, Ids::ForEachObject),
+        Swaps::new(false, renamed, AfterATransfer, Ids::None),
+        Swaps {
+            a_scan_finds_it: true,
+            ..Swaps::new(false, down, AfterATransfer, Ids::None)
+        },
+    ]);
+}
+
+#[test]
+#[ignore = "150 cases: the release gate runs them (scripts/perf.sh)"]
+fn the_whole_table_of_names_that_swap_and_swap_back() {
+    let mut cases = Vec::new();
+    for in_the_cloud in [true, false] {
+        for back in SwapBack::EACH {
+            for came in [None, Some(Came::Down), Some(Came::ByARename)] {
+                for ids in [Ids::ForEachObject, Ids::ForFolders, Ids::None] {
+                    cases.push(Swaps::new(in_the_cloud, came, back, ids));
+                }
+            }
+            // Any other provider reports each file, and Vapor renames file by file.
+            let in_a_folder = Some(Came::InARenamedFolder);
+            cases.push(Swaps::new(
+                in_the_cloud,
+                in_a_folder,
+                back,
+                Ids::ForEachObject,
+            ));
+        }
+    }
+    let with = |change: fn(&mut Swaps)| {
+        cases.iter().copied().map(move |mut case| {
+            change(&mut case);
+            case
+        })
+    };
+    let all: Vec<Swaps> = (cases.iter().copied())
+        .chain(with(|case| case.a_scan_finds_it = true).filter(|case| !case.in_the_cloud))
+        .chain(with(|case| case.nothing_tells_files_apart = true))
+        .collect();
+    assert_eq!(all.len(), 150);
+    swap_there_and_back(all);
+}
+
+/// Two files of one size and one date swap their names here, and swap back, where the
+/// index keeps no number of a file. Another device saved both some seconds ago.
+#[test]
+fn two_files_that_look_the_same_swap_their_names_and_swap_back() {
+    const TEXTS: [&[u8]; 2] = [b"text one", b"text two"];
+    crate::root_identity::NOTHING_TELLS_FOLDERS_APART.set(true);
+    let (mut device, waker) = device_with_new_files(Came::Down, Ids::ForEachObject);
+    let file = std::fs::metadata(device.local(CAME[0].0)).expect("a file");
+    if vapor_platform::fs_ops::number_of_a_file(&file).is_none() {
+        // Nothing at all tells the two files apart, so nobody sees the first swap.
+        return;
+    }
+    for ((name, _), text) in CAME.iter().zip(TEXTS) {
+        let file = device.cloud.root.join(name);
+        std::fs::write(&file, text).expect("a save of another device");
+        (std::fs::File::options().write(true).open(&file))
+            .and_then(|file| file.set_modified(timestamp_ms(1_000_000)))
+            .expect("its date");
+        device.cloud.announce_file(name);
+    }
+    let have = |root: &Path, texts: [&[u8]; 2]| {
+        let mut names = CAME.iter().zip(texts);
+        names.all(|((name, _), text)| std::fs::read(root.join(name)).is_ok_and(|now| now == text))
+    };
+    wait_until(&mut device, &waker, |device| {
+        have(&device.watch_root, TEXTS) && has_no_work(device)
+    });
+    let came_at_ms = device.now_ms;
+    let swaps = Swaps::new(false, None, SwapBack::WhenAllIsOver, Ids::ForEachObject);
+    swaps.swap(&mut device, ["", ""], true);
+    wait_until(&mut device, &waker, |device| {
+        have(&device.cloud.root, [TEXTS[1], TEXTS[0]]) && has_no_work(device)
+    });
+    swaps.swap(&mut device, ["", ""], true);
+    assert_that_the_record_lives(&device, came_at_ms);
+    let files = all_files(&[(CAME[0].0, TEXTS[0]), (CAME[1].0, TEXTS[1])]);
+    assert_eq!(holds(&mut device, &waker, &files), Ok(()));
+}
+
+/// A program writes into a file of a cloud folder on a disk that this device sent some
+/// seconds ago, and puts the old text with its date back. The tag of the file stays the
+/// one of the upload each time.
+#[test]
+fn an_old_text_that_comes_back_into_a_cloud_file_comes_down() {
+    let (mut device, waker, tags) = device_with_an_upload(Ids::None);
+    let sent_at_ms = device.now_ms;
+    let (name, text) = CAME[0];
+    let (here, there) = (device.local(name), device.cloud.root.join(name));
+    let date = std::fs::metadata(&there).and_then(|file| file.modified());
+    std::fs::write(&there, b"written in place").expect("another text");
+    (device.cloud).announce_version(name, Some(&tags[0]), None);
+    wait_until(&mut device, &waker, |device| {
+        std::fs::read(&here).is_ok_and(|now| now == b"written in place") && has_no_work(device)
+    });
+    std::fs::write(&there, text).expect("the old text");
+    (std::fs::File::options().write(true).open(&there))
+        .and_then(|file| file.set_modified(date.expect("a date")))
+        .expect("its date");
+    (device.cloud).announce_version(name, Some(&tags[0]), None);
+    assert_that_the_record_lives(&device, sent_at_ms);
+    assert_eq!(holds(&mut device, &waker, &all_files(CAME)), Ok(()));
+}
+
+/// The user puts another file at the name of one that just came, and then the first one
+/// back: when the other one is in the cloud, or while its upload is on its way.
+#[test]
+fn a_file_that_comes_back_over_a_new_one_goes_up_again() {
+    let mut wrong = String::new();
+    for back in [SwapBack::WhenAllIsOver, SwapBack::AfterATransfer] {
+        let (mut device, waker) = device_with_new_files(Came::Down, Ids::None);
+        let came_at_ms = device.now_ms;
+        let (place, first) = (
+            device.local(CAME[0].0),
+            device.watch_root.with_file_name("first"),
+        );
+        let in_the_cloud = device.cloud.root.join(CAME[0].0);
+        let gate = back.gate(&device, true);
+        let before = gate.passes();
+        the_user_renames(&place, &first);
+        std::fs::write(&place, b"written new").expect("another file");
+        wait_until(&mut device, &waker, |device| match back {
+            SwapBack::WhenAllIsOver => {
+                std::fs::read(&in_the_cloud).is_ok_and(|text| text == b"written new")
+                    && has_no_work(device)
+            }
+            _ => gate.passes() > before,
+        });
+        moved(&mut device, &first, &place);
+        if back != SwapBack::WhenAllIsOver {
+            for _ in 0..6 {
+                device.tick(1_000);
+            }
+            gate.release();
+        }
+        assert_that_the_record_lives(&device, came_at_ms);
+        if let Err(found) = holds(&mut device, &waker, &all_files(CAME)) {
+            wrong += &format!("{back:?}: {found}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// The user gives a folder another name. Another device takes that back, and moves the
+/// folder to the trash, all within seconds. The feed of a disk names each file of a
+/// folder that came, and another provider only the folder. Each names a folder that left
+/// one time.
+#[test]
+fn a_folder_that_got_its_name_back_in_the_cloud_and_is_removed_there_leaves_here() {
+    for names_each_file in [true, false] {
+        let (mut device, waker) = device_with_new_files(Came::Down, Ids::ForFolders);
+        let (name, other) = ("in/sub", "in/other");
+        let (from, to) = (device.local(name), device.local(other));
+        moved(&mut device, &from, &to);
+        wait_until(&mut device, &waker, |device| {
+            device.cloud.root.join(other).exists()
+                && !device.cloud.root.join(name).exists()
+                && has_no_work(device)
+        });
+        let left_at_ms = device.now_ms;
+        device.cloud.rename_with_no_feed_entry(other, name);
+        (device.cloud).announce_removal(other, None, device.cloud.now());
+        match names_each_file {
+            true => CAME
+                .iter()
+                .for_each(|(name, _)| device.cloud.announce_file(name)),
+            false => device.cloud.announce_folder(name),
+        }
+        wait_until(&mut device, &waker, |device| {
+            CAME.iter()
+                .all(|(name, _)| device.has_row(name) && device.local(name).exists())
+                && !device.local(other).exists()
+                && has_no_work(device)
+        });
+        let trash = device
+            .watch_root
+            .with_file_name("trash of the other device");
+        the_user_renames(&device.cloud.root.join(name), &trash);
+        device.cloud.book().forget(name);
+        (device.cloud).announce_removal(name, None, device.cloud.now());
+        the_feed_is_read(&mut device, &waker);
+        assert_that_the_record_lives(&device, left_at_ms);
+        assert_eq!(
+            holds(&mut device, &waker, &all_files(&[])),
+            Ok(()),
+            "each file: {names_each_file}"
+        );
+    }
+}
+
 /// The work of Vapor itself is no change of the user: what comes down goes up to
 /// nobody, and nothing is asked about it.
 #[test]
@@ -706,5 +1070,37 @@ fn what_vapor_wrote_here_is_still_no_change_of_the_user() {
         rest_with_workers(&mut device, &waker, "the device comes to rest");
         assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
         assert!(CAME.iter().all(|(name, _)| device.has_row(name)), "{ids:?}");
+
+        // The same when the row has no hash, and the look records it. So the next
+        // report is an echo again.
+        let (mut device, waker) = device_with_new_files(Came::Down, ids);
+        let before = device.cloud.traffic();
+        let hash_of = |device: &Device, name: &str| {
+            let row = device.runtime().state_db().sync_index(&device.local(name));
+            row.expect("read").expect("a row").content_hash
+        };
+        for (name, _) in CAME {
+            let (path, now) = (device.local(name), timestamp_ms(device.now_ms));
+            let file = std::fs::metadata(&path).expect("the file");
+            let version = crate::local_version::LocalVersion::of(&file);
+            let state_db = device.running().runtime.state_db_mut();
+            let row = state_db.sync_index(&path).expect("read").expect("a row");
+            (state_db.record_synced_version(
+                &path,
+                "",
+                row.size_bytes,
+                version,
+                row.remote_modified_at,
+                &row.last_op_id,
+                now,
+            ))
+            .expect("a row with no hash");
+            device.report_local_event(&path, FsEventKind::Renamed);
+        }
+        rest_with_workers(&mut device, &waker, "the device comes to rest");
+        assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
+        for (name, _) in CAME {
+            assert_ne!(hash_of(&device, name), "", "{ids:?}: {name}");
+        }
     }
 }

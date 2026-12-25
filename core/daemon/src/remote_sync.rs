@@ -1149,35 +1149,37 @@ impl RemotePoller {
                                 &[],
                                 now,
                             )?;
-                            // The object is there again. A delete the
-                            // daemon made at this path is over, and a
-                            // later removal is someone's real one.
-                            remote_echoes.forget_delete(change.path.as_str());
+                            something_is_at(remote_echoes, &change.path);
                             // An echo names a file that both sides hold. With
                             // no row it left the sync since, and somebody can
                             // have put the same object back. A removal that
                             // waits or runs here can have looked before that.
-                            let left_since = matches!(state_db.sync_index(&local_target), Ok(None))
-                                || state_db
-                                    .queued_kinds_at(&local_target)?
-                                    .contains(&PendingIntentKind::ApplyRemoteDelete);
+                            let queued = state_db.queued_kinds_at(&local_target)?;
+                            let row = state_db.sync_index(&local_target)?;
+                            let left_since = row.is_none()
+                                || queued.contains(&PendingIntentKind::ApplyRemoteDelete);
+                            // A download that runs there can bring what had the name for
+                            // a moment. Only a look after it finds that this one is back.
+                            let comes_down = queued.contains(&PendingIntentKind::Download);
                             // And an echo names the object of the row. Another one with
                             // the same bytes is no write of this device.
                             let another = names_another_object(state_db, &local_target, change)?;
+                            let is_on_record = row.is_some_and(|row| {
+                                remote_echoes.is_of_the_row(change.path.as_str(), &row.content_hash)
+                            });
                             if !left_since
+                                && !comes_down
                                 && !another
-                                && (remote_echoes.matches_write_checked(
-                                    change.path.as_str(),
-                                    change.op_id.as_deref(),
-                                    change.content_hash.as_deref(),
-                                    change.size_bytes,
-                                    change.modified_at,
-                                    now,
-                                ) || is_durable_self_write_echo(
-                                    state_db,
-                                    &local_target,
-                                    change,
-                                ))
+                                && (is_on_record
+                                    && remote_echoes.matches_write_checked(
+                                        change.path.as_str(),
+                                        change.op_id.as_deref(),
+                                        change.content_hash.as_deref(),
+                                        change.size_bytes,
+                                        change.modified_at,
+                                        now,
+                                    )
+                                    || is_durable_self_write_echo(state_db, &local_target, change))
                             {
                                 crate::logging::debug(
                                     "Suppressed remote change as an echo of the daemon's own write",
@@ -1221,6 +1223,7 @@ impl RemotePoller {
                             batch.push((local_target, PendingIntentKind::Download, event_time));
                         }
                         RemoteChangeKind::FolderMoved => {
+                            something_is_at(remote_echoes, &change.path);
                             // One entry stands for every file under the
                             // folder, and none of them has an entry of
                             // its own. The walk of the folder finds what
@@ -1618,6 +1621,7 @@ fn settle_move(
             vec![state_of_the_file(change)]
         });
     }
+    something_is_at(env.remote_echoes, &change.path);
     let (from_local, to_local) = (from.to_local(local_root), change.path.to_local(local_root));
     // The feed gives the renames in their order. One that touches a
     // folder whose rename waits is about the place that the folder has
@@ -2147,6 +2151,16 @@ pub(crate) fn first_respelled_folder(path: &Path) -> Option<PathBuf> {
     let folder = folder_of_other_spelling(here)?;
     let name = here.strip_prefix(&folder).ok()?.iter().next()?;
     Some(folder.join(name))
+}
+
+/// The cloud has something at `path`, so each folder above it is there too. A delete that
+/// the daemon made at one of these names is over, and a later removal is someone's real one.
+fn something_is_at(remote_echoes: &mut SelfWriteCache, path: &vapor_providers::RemotePath) {
+    let mut place = Some(path.clone());
+    while let Some(path) = place.filter(|path| !path.is_root()) {
+        remote_echoes.forget_delete(path.as_str());
+        place = path.parent();
+    }
 }
 
 /// Whether `change` names another object than the row of the file. It is no echo of our
