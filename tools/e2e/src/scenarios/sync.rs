@@ -166,6 +166,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: put_back_within_seconds,
         },
         Scenario {
+            id: "S307",
+            name: "folder-that-the-cloud-left",
+            proves: "a cloud folder gets a name that a folder of the user has here in other capitals, so Vapor works file by file; the user makes a new file in the old folder, and the cloud folder gets one more name while Vapor does not run; the new file stays in the old folder on both sides",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: folder_that_the_cloud_left,
+        },
+        Scenario {
             id: "S302",
             name: "write-with-the-old-date-while-stopped",
             proves: "while Vapor does not run, a tool writes into two synced files and gives them their old size and date, and the folder of one of them gets another name; the next start sends both, and the renamed folder is still one move",
@@ -1514,6 +1522,47 @@ fn put_back_within_seconds(ctx: &mut Ctx) -> Result<(), Failure> {
     in_time(ctx, went, "the file in the cloud");
     ctx.wait_exists(&home.local.join("sent.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)
+}
+
+fn folder_that_the_cloud_left(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let files = [
+        "a/details/one.txt",
+        "a/details/two.txt",
+        "a/x.txt",
+        "b/y.txt",
+    ];
+    for file in files {
+        write_file(&home.cloud.join(file), file)?;
+    }
+    for file in files {
+        ctx.wait_exists(&home.local.join(file), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    ctx.stop_daemon(first)?;
+    fs::rename(home.cloud.join("a/details"), home.cloud.join("b/DETAILS"))?;
+    write_file(&home.local.join("b/details/own.txt"), "own")?;
+    let second = ctx.start_daemon()?;
+    for file in ["one.txt", "two.txt"] {
+        ctx.wait_exists(&home.local.join("b/DETAILS").join(file), CONVERGE_TIMEOUT)?;
+    }
+    write_file(&home.local.join("a/details/mine.txt"), "a file of the user")?;
+    ctx.stop_daemon(second)?;
+    fs::rename(home.cloud.join("b/DETAILS"), home.cloud.join("b/again"))?;
+    ctx.start_daemon()?;
+
+    ctx.wait_exists(&home.local.join("b/again/one.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for root in [&home.local, &home.cloud] {
+        ensure!(
+            root.join("a/details/mine.txt").exists() && !root.join("b/again/mine.txt").exists(),
+            "the new file is not where the user made it, in {}",
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 fn write_with_the_old_date_while_stopped(ctx: &mut Ctx) -> Result<(), Failure> {

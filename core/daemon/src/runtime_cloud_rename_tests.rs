@@ -33,6 +33,8 @@ mod drive_model;
 mod file_moved_over;
 #[path = "runtime_file_number_tests.rs"]
 mod file_numbers;
+#[path = "runtime_folder_left_behind_tests.rs"]
+mod folder_left_behind;
 #[path = "runtime_late_move_tests.rs"]
 mod late_moves;
 #[path = "runtime_late_upload_tests.rs"]
@@ -491,7 +493,7 @@ impl IdCloud {
     fn rename_with_no_feed_entry(&self, from: &str, to: &str) {
         let target = self.root.join(to);
         std::fs::create_dir_all(target.parent().expect("parent")).expect("folders");
-        std::fs::rename(self.root.join(from), &target).expect("cloud rename");
+        the_user_renames(&self.root.join(from), &target);
         carry_the_tag(&self.root.join(from), Some(&target));
         self.book().rekey(from, to);
     }
@@ -5144,8 +5146,9 @@ fn tick_with_workers_until(
     panic!("the device did not get there");
 }
 
-/// The user gives a folder another name while the daemon works. Windows refuses that as
-/// long as a worker has something in the folder open, and a person tries again.
+/// The user gives a folder another name while the daemon works, here or in the cloud.
+/// Windows refuses that as long as a worker has something in the folder open, and a
+/// person tries again.
 fn the_user_renames(from: &Path, to: &Path) {
     for _ in 0..200 {
         match std::fs::rename(from, to) {
