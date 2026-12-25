@@ -190,7 +190,11 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_native_bin_satisfies_the_contract() {
-        let temp = tempfile::TempDir::new().expect("temp");
+        // Each volume has a trash of its own, and the temporary folder can be on a
+        // volume in memory. The folder of this program is on a disk.
+        let program = std::env::current_exe().expect("this program");
+        let on_a_disk = program.parent().expect("its folder");
+        let temp = tempfile::TempDir::new_in(on_a_disk).expect("temp");
         let bin = NativeTrashBin::for_current_host();
         let tag = format!("native-{}", std::process::id());
         // A host with no user trash (a container, a session with no

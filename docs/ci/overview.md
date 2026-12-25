@@ -295,7 +295,15 @@ and 7.5 to 9 for `build (macos-latest)`.
   the drive of the workspace. A test that opens a state database in a
   temporary folder costs 0.25 to 0.5 s on the system drive of the
   runner, against about 0.01 s on Ubuntu, and Tier 1 has a budget of
-  300 s. The other steps and systems keep the default.
+  300 s. On macOS the run gets a volume in memory (`TMPDIR`), because
+  most of the time of the daemon tests was the disk of the runner: the
+  writes of the state databases, and the flushes. When the runner makes
+  no such volume, the job says so and uses its disk. Ubuntu and a
+  contributor's machine keep the default, so the tests also meet a real
+  disk. Only the workflow makes this volume, and no script does.
+- Log lines of the tests: `scripts/rust/test.sh` runs the tests with
+  `VAPOR_LOG_LEVEL=warning`, unless the variable is set. The tests of one
+  run share one log file, and thousands of them waited for it.
 - Time limits: the `test` job has 45 minutes. The tests compile in a
   step of their own, and the step that runs Tier 1 has 10 minutes. The
   budget of 300 s is checked when the tests end, so it cannot stop a

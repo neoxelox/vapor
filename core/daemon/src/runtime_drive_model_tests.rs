@@ -2885,10 +2885,10 @@ impl Run {
         );
     }
 
-    /// Waits until each worker waits at the gate or has nothing to do. A worker can wait
-    /// for a lock that another one holds at the gate, so the wait is short while one
-    /// is there. With none there, each worker is on its way, also when a busy machine
-    /// gives it no turn for a while.
+    /// Waits until each worker waits at the gate or has nothing to do. None of them goes
+    /// on then before the test lets it. A worker can wait for a lock that another one
+    /// holds at the gate, so the wait is short while one is there. With none there, each
+    /// worker is on its way, also when a busy machine gives it no turn for a while.
     fn settle(&self) {
         let look = || {
             let state = self.drive.gate.state();
@@ -2901,17 +2901,19 @@ impl Run {
         let mut since = std::time::Instant::now();
         let limit = since + Duration::from_millis(200);
         loop {
+            let ((_, _, waiting), workers) = last;
+            if waiting >= workers {
+                return;
+            }
             std::thread::yield_now();
             let now = look();
             let instant = std::time::Instant::now();
             if now != last {
                 (last, since) = (now, instant);
             }
-            let ((_, _, waiting), workers) = now;
-            let quiet = instant.duration_since(since);
-            let all_wait = waiting >= workers && quiet > Duration::from_micros(150);
-            let has_a_lock = waiting > 0 && quiet > Duration::from_millis(2);
-            if all_wait || has_a_lock || instant > limit {
+            let has_a_lock =
+                waiting > 0 && instant.duration_since(since) > Duration::from_millis(2);
+            if has_a_lock || instant > limit {
                 return;
             }
         }
