@@ -411,18 +411,6 @@ Vapor's trash off, such a file is gone at once.
       original (`SetAsideVerdict::still_same_as`) compares the size and
       the time in the same way. Done when such a file stays in both
       places, with a test that swaps it at that moment. 2026-12-24.
-- [ ] P-201 (fault) Move an object back out of the trash of Google Drive
-      also when the question after its move got no answer (`move_object`
-      and `take_back_out` in `core/providers/src/gdrive/mod.rs`). The
-      folder of the move left, and the question fails with a 429, a 5xx,
-      or a timeout. The call returns before the move back. The next try
-      finds no source, and the files go up one by one. What this device
-      does not have (Google Docs, files that a rule hides, files that
-      still come down) stays in the trash of Google Drive, where the user
-      can restore it. Ask again before the next plan, and move the object
-      back then. A review found it by reading, and nobody ran it. Done
-      when a test with that order leaves nothing of the folder in the
-      trash. 2026-12-24.
 - [ ] P-213 (fault) Keep a file out of the trash of this device in two
       rare orders after a move that had no answer. Google Drive only, from
       reading, no run showed one. Both begin the same way: a copy asks for
@@ -557,10 +545,14 @@ Vapor's trash off, such a file is gone at once.
       trash of Google Drive then, and no log line names it. A move has
       the right end for this (`core/providers/src/gdrive/moves.rs`): it
       asks for the folder after the answer, and it stays on a record
-      until its outcome is known. Seen in 1 of 3,000 random runs, after a
-      sleep of 30 hours, and the cause is from reading the code. Done
-      when a test forces the order, with an answer and with none, and the
-      save is on both sides. 2026-12-25.
+      until its outcome is known. Seen in 4 of 9,000 random runs of one
+      program that was red before, each time after a sleep of 30 hours, and
+      the cause is from reading the code. It waits for the time after the
+      first release: it needs a save by another device in the second of a
+      removal, a request with no answer or a folder that is replaced in that
+      moment, and both at one file (coordinator, 2026-12-25). Done when a
+      test forces the order, with an answer and with none, and the save is on
+      both sides. 2026-12-25.
 - [ ] P-256 (fault) Keep the text of now in four rare orders after a save
       whose folder left the cloud. Google Drive only. The user saves a file, the
       save lands, and another device removes its folder or replaces it right
@@ -591,6 +583,99 @@ Vapor's trash off, such a file is gone at once.
       that nobody needs. After the first release. Done when a test holds each of
       the four orders, and each text stays in a file, or is in the trash of this
       device with a line in the log that says so. 2026-12-25.
+- [ ] P-255 (fault) Do not give a file the new name of another one that was
+      compared before it came. Another device lets two files take the name of
+      each other, `src/same.rs` with the text T and a new file with the text C.
+      For the object with T at the new name, Vapor finds that it is the file at
+      `src/same.rs` here, and asks the cloud if that old name is free. Before the
+      answer, the download of C lands at `src/same.rs`, and the folder `src`
+      leaves the cloud. So the answer is "free", and Vapor gives the file with C
+      the new name and the row of T. Then it takes C for an edit of the user, and
+      C goes over T. T is on neither side, only in the version history of Google
+      Drive. The cause: `apply_local_move` in `core/daemon/src/executor.rs` reads
+      the row of the old name again right before the rename, but never asks if it
+      still holds the text that was compared. The question to the cloud has to
+      last longer than the minute for which Vapor trusts a folder. One random
+      plan showed it, in 1 of 1,000 orders. It is rarer than 1 in 130,000 plans. Forced
+      on the model of Google Drive: 4 red of 36 orders. The repair is one
+      comparison, `row.content_hash == source.content_hash`, next to the look at
+      the file. It is written with its test
+      (`a_file_that_came_after_the_comparison_does_not_get_the_name_of_the_other`)
+      and waits for the first pull request after the first release. A review of
+      the repair found no order that it makes worse. The review saw one weak
+      point of the test: on a slow machine the download of C can land too late,
+      and then the test is green and does not hold the fault. So the test has to
+      say that C came first. Done when that test is on `main`. 2026-12-25.
+- [ ] P-265 (fault) Send a save into its own file when another device lets two
+      files change names, and the user saved the same text into both. Google
+      Drive only. `lib/a/LICENSE` and `lib/b/LICENSE` are in sync. The user saves
+      one new text into both. Before both saves are up, another device lets the
+      two files take the name of each other. The first save goes into its own
+      object, which has the other name by then. For the second save, Vapor finds
+      its text at that name already, from the first one, and takes it for sent
+      ("Upload skipped: the cloud already holds these bytes"). So the second
+      object keeps its older text. It comes down to the first name, over the save
+      of the user, because that file counts as synced. A user sees one of the two
+      files with its older text again, on both sides. No text is gone: the new
+      one stands in the other file. With two different texts, the second save
+      finds another text at the name and gets a conflict copy. That last part is
+      from reading the code. A cause that fits the log: the row of the second file
+      goes when its object leaves the name with a save on its way
+      (`send_again_what_a_removal_took` in `core/daemon/src/executor.rs`). The
+      file then goes up as a new one and meets the equal text. Nothing remembers
+      that this save was for the other object. Seen in 1 of 464,002 random
+      programs with a Google Drive in memory (seed 101029994). From reading that
+      log, and nothing is forced. It waits for the time after the first
+      release, because no text is lost and it is rare (coordinator,
+      2026-12-25). Done when a test holds both saves while the names change,
+      and both files have the new text on both sides. 2026-12-25.
+- [ ] P-253 (fault) Keep a file that the user renames and renames back while the
+      answer of the move is lost, where the cloud gives files no id. The cloud
+      folder on a disk is such a cloud. It needs one device, and nobody removes a
+      file. The cloud makes the move of `x.txt` to `y.txt`, and its answer does
+      not come. Some seconds later the user gives the file its old name back.
+      The cloud has nothing at `x.txt`, and the row in the sync index says that it
+      synced there. So Vapor reads a removal: the file goes to the trash of this
+      device, and the object at `y.txt` leaves the cloud too. `vapor trash
+      restore` brings the file back. A whole folder can go the same way. With ids,
+      the record of the move (`AskedMove` in `core/daemon/src/state_db.rs`) says
+      that the move took the object. Without one there is no record. On a local
+      disk the answer of a rename is not lost, so this needs a volume that can
+      fail after the work is done. A network share is one by its nature, and none
+      was tested. A stop of the daemon in that moment loses nothing (112 forced
+      runs). Forced on the test cloud: 5 of 42 runs with one rename, and 15 of 100
+      with two folders that swap and swap back. The repair can be a record of the
+      move by its two paths for such a cloud. Done when these orders leave the
+      tree as before and the trash empty. 2026-12-25.
+- [ ] P-260 (fault) Keep a save when a late move and a removal of this device
+      meet at one file of Google Drive. The order: the user gives
+      `src/same.rs` the name `lib/b/h0.txt`, and the move gets no answer.
+      The device sleeps for days, and another device replaces `lib`, so
+      the old `lib/b` is in the trash. After the sleep the other device
+      saves `src/same.rs`, and Vapor removes the file at its old name in
+      the cloud. Between the look of that removal and its request, the
+      first move lands: the file is `h0.txt` in the old folder now, in the
+      trash. The removal puts the file itself into the trash too, sees
+      another text, and takes it out again. The save is in the trash of
+      Google Drive at the end, with its folder, and no log line names it.
+      Two places are behind it, from reading the code:
+      1. A file that got another name or folder after the look comes out
+         of the trash where it is (`take_out_where_it_is` in
+         `core/providers/src/gdrive/deletions.rs`). Nothing asks if that
+         folder is in the trash.
+      2. In that second the look of the late move sees the file in the
+         trash by a request, and takes that for a removal by somebody
+         (`look_at_what_moved` in `core/providers/src/gdrive/moves.rs`,
+         `explicitly_trashed`). It was the request of this device, which
+         is undone a moment later. The record of the move ends, and
+         nothing looks for the file again.
+      Seen in 1 of 18,000 random orders of one program that was red
+      before. Related to P-254, the other way out of the trash that does
+      not ask for the folder after its request. One end for both can be a
+      record for each way out of the trash, as a move has one. It waits
+      for the time after the first release, because it is rarer than 1 in
+      500,000 random programs (coordinator, 2026-12-25). Done when a test
+      forces the order, and the save is on both sides. 2026-12-25.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
@@ -1156,11 +1241,19 @@ Vapor's trash off, such a file is gone at once.
       and there was no crash. The cause is read, not proved: a download sets
       the old version aside while the new one takes the name
       (`conflict.rs`), and the file moves in that moment, so the old version
-      stays aside until the next walk of the folder. A second round fits
-      that: the person gave two folders each other's name while a file came
-      down into one of them (seed 31, round 88). Done when a forced
-      rename at that moment leaves no copy, and a version that was set aside
-      before a real crash still becomes one. 2026-12-25.
+      stays aside until the next walk of the folder. The other way is two
+      folders that get each other's name while a file came down into one of
+      them (seed 31, round 88, and seed 45, round 76). Its cause is read too:
+      the old version waits in its folder for 3 to 5 seconds, until Vapor has
+      asked whether a program has it open, and it moves along with the folder.
+      `FileAside::end` (`core/daemon/src/files_aside.rs`) then finds the other
+      folder at the old path, answers `End::Gone`, and Vapor forgets the file.
+      After a plain rename nothing is at the old path. The answer is
+      `End::Missing`, Vapor looks for 10 minutes, and no copy comes. So a test
+      can force it: a file waits, its folder changes names with another one, a
+      pass runs, and then a scan. Done when a forced rename at that moment
+      leaves no copy, for two files and for two folders, and a version that
+      was set aside before a real crash still becomes one. 2026-12-25.
 - [ ] P-250 (fault) Make no copy of a text that the other device had seen
       when it saved over it, in Google Drive. This device saves a file. The
       other device sees the new text and saves the file some seconds later.
@@ -1176,6 +1269,74 @@ Vapor's trash off, such a file is gone at once.
       apart. A save by another program has no such word, and keeps its copy.
       Done when a second Vapor that saw the text makes no copy, and two
       saves at the same moment still keep both. 2026-12-25.
+- [ ] P-263 (fault) Show a file one time after the user put it back from the
+      trash and the other device gave it another name. The user deletes a
+      file on this device and puts it back some seconds later. About two
+      seconds after that, the other device gives the file another name. Then
+      this device has the file under both names, and the next whole scan
+      sends the old name up again, so both devices have it twice. The user
+      sees two files with one text, and deletes the old name again. No text
+      is lost. Seen in a round of a person with a cloud folder on a disk
+      (seed 47, round 31), and in each of four more runs of it on `main` at
+      `8cb2ae2a5`. The log says "preserving local file of unknown provenance
+      over a remote deletion": Vapor finds no row that it trusts for the old
+      name (`row_behind_a_cloud_removal` in `core/daemon/src/state_db.rs`),
+      6 s after "Upload skipped: the cloud already holds these bytes" for
+      the same path. That skip writes a row (`record_upload_index` in
+      `executor.rs`), so something takes the row away in between, or one of
+      the checks turns it down. Which one is not known, and the code was
+      read only to that point. The four steps alone do not show it: 38 short
+      stories on `main` ended right, with and without another file with the
+      same bytes, with the file away for 2 to 12 s, and with the cloud
+      folder gone before. In the long story the cloud folder came back 4 s
+      before the file did, a scan ran, and other files were on their way.
+      Begin with that round, and a log line that names the check. Done when
+      the old name goes to the trash of Vapor here with no scan, and a file
+      that really is another one stays. 2026-12-25.
+- [ ] P-266 (fault) Remove a file here that the other device gave other
+      capitals and then deleted. The other device renames `budget.xlsx` to
+      `BUDGET.xlsx` and deletes it about one second later. On this device
+      `budget.xlsx` stays until the next whole scan, which can be a day
+      away. The scan moves it to the trash of Vapor. No text is lost. Until
+      then a person can ask for a scan: `vapor reconcile`, or Sync Now in
+      the app. Seen in a round of a person with a cloud folder on a disk
+      (seed 48, round 23), and in each of four more runs of it on `main` at
+      `8cb2ae2a5`. Both changes come in one look at the cloud folder. The
+      new capitals are not carried to this device, but the removal of
+      `BUDGET.xlsx` is queued, and the plan drops it. The log says "this
+      device stores the entry under another spelling; nothing to remove"
+      (the plan of `ApplyRemoteDelete` in `core/daemon/src/executor.rs`,
+      `LocalSpelling::Other`). That line is right for two files that differ
+      only in capitals, which a cloud can hold. It is wrong when the index
+      has a row for `budget.xlsx`, this device has the file as the row says,
+      and the cloud has nothing at both spellings. Not checked with Google
+      Drive, where each object has an id. Done when a rename to other
+      capitals and a removal that come in one look take the file away here
+      with no scan, and a file that differs only in its capitals from a
+      removed one stays. 2026-12-25.
+- [ ] P-268 (fault) Take an emptied folder out of the cloud also when the
+      folder above it moves in that moment. This device gives the folders
+      `Trip` and `Música` each other's name, and moves `Música` into
+      `Trip/details` about nine seconds later. The files of the old
+      `Música/details` leave the cloud, as they should, and the removal of
+      that folder still waits for them ("waiting for the entries under a
+      deleted folder to leave"). Then the cloud folder `Música` is moved,
+      and Vapor withdraws the removal: "Withdrew the intents that the move
+      of a folder made needless", with `deletions=2`. So the empty folder
+      `Trip/details/Música/details` stays in the cloud, and no person made
+      it. All files are right on both sides, and this device does not have
+      the empty folder. A person sees it on the other device, and can delete
+      it there. Seen in a round of a person with a cloud folder on a disk
+      (seed 49, round 16), with the upload that makes its folder at the
+      last step. The code before that change was not compared, and the log
+      shows no upload in it. The withdrawal is right for a removal
+      whose files came along with the folder. It is wrong for a folder that
+      is not on this device any more. No check of the rounds looks for such
+      a folder: an empty folder does not sync, and the driver was changed
+      for this run. Not checked with Google Drive. Done when the emptied
+      folder leaves the cloud after such a move, and a folder that the other
+      device made there in the meantime, or that holds a file, stays.
+      2026-12-25.
 
 ### A change comes late, waits, or goes file by file
 
@@ -1430,6 +1591,43 @@ Vapor's trash off, such a file is gone at once.
       swapped folders are such ones. Done when a forced swap in that time
       goes up, and the report of a rename by Vapor still sends nothing.
       2026-12-25.
+- [ ] P-258 (fault) Take each removal by the user in a folder that Vapor or
+      the user made again. Vapor remembers its own deletions on this
+      device for 30 seconds (`SelfWriteCache` in
+      `core/daemon/src/self_write_cache.rs`), and whatever Vapor puts at a
+      path ends the records of that place and of each folder above it
+      (`note_put`). Three cases are left. In each one a removal by the
+      user counts as Vapor's own, and the item stays in the cloud until
+      the next whole scan. Nothing is lost.
+      1. Another device removes the folder `pack` and gives the folder
+         `later` its name, and both hold `sub/a.txt`. Vapor removes
+         `pack` here and renames `later`. The records of `pack/sub` and
+         `pack/sub/a.txt` stay, because a rename ends only the ones of
+         its own place and above. The user removes one of the two within
+         30 seconds. The end is one pass over the records below the new
+         place that ends the ones whose path is there now, as
+         `note_left` does. Not all of them: a late report of a real
+         removal has to stay an echo.
+      2. The cloud removes the folder `in`, and Vapor removes it here.
+         The user makes `in/sub/new.txt` within 30 seconds, and removes
+         `in` before its report. The report of the file ends only the
+         record of its own path (`is_local_self_write_echo` in
+         `core/daemon/src/runtime.rs`). `note_put` there ends the ones of
+         the folders above it too.
+      3. The user answers "remove" for a folder, the cloud keeps it for a
+         new hidden file, and Vapor makes it again
+         (`make_kept_folder_again` in `core/daemon/src/executor.rs`) with
+         no `note_put`. From reading the code; nobody ran it.
+      The test `a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it`
+      has no firm proof for a file that Vapor moves there: without that
+      call it is red in 10 of 20 runs, because the way depends on the
+      workers. Done when a test forces each of the three cases, and that
+      test asserts which way each of its cases takes and holds a real
+      rename of a folder with the ids of the cloud. A test of the model
+      of Google Drive
+      (`an_old_folder_that_comes_back_during_a_sleep_takes_no_name_away`)
+      lets a request land 30 hours after it left, and Google Drive takes
+      24 at most: let it land after one hour of the sleep. 2026-12-25.
 
 ### A question, the status, or an ignore rule is not right
 
@@ -1725,6 +1923,28 @@ Vapor's trash off, such a file is gone at once.
       size and the date of its row, reads nothing, a test with the hook of
       the flag proves it, and an edit that iCloud brings from another Mac
       still goes up. 2026-12-24.
+- [ ] P-261 Look one time at a folder whose move waits, and not at each file
+      in it. The user moves a folder while a large file in it goes up, and
+      many other files of it wait. The move waits for that upload, which is
+      right. In that time Vapor looks at each waiting file again each second.
+      Each look also writes the row of that file in the queue. Seen in a soak
+      on Google Drive: 230 files for 90 seconds, so about 230 small writes to
+      the disk each second, and no request to the cloud. One look for the
+      folder is enough. Done when a test counts the looks of such a wait, and
+      they do not grow with the number of files. 2026-12-25.
+- [ ] P-267 Ask again soon which program has an old file open, also on a busy
+      device. The old version of a file that the cloud replaced waits under a
+      hidden name of Vapor in its folder until Vapor has asked that question.
+      The next question waits 50 times as long as the last one took
+      (`Passes::is_due` in `core/daemon/src/files_aside.rs`), so that the
+      questions stay below 2% of one core. But Vapor measures the time by the
+      clock, and not the CPU time. On a busy device one question of 4.6 s was
+      seen, where 0.1 s of CPU is usual, and then the next one waits for almost
+      4 minutes. In that time the old version stays and takes its room on the
+      disk. Nothing is lost. V84 of Tier VM waits 90 seconds for such an end,
+      so a question of more than 1.8 s could make it red (from reading). Done
+      when the wait counts the CPU time of the question, and a test with a slow
+      question shows the short wait. 2026-12-25.
 
 ### Tests, and what no user should meet
 
@@ -1924,8 +2144,32 @@ Vapor's trash off, such a file is gone at once.
       green on a Mac, with the numbers of files and folders on and off:
       the feed tells of the move before the user takes the name back, it
       tells of it after that and before the answer, and both with the tag
-      of the move in the feed. Done when the order is forced and right,
-      and the case runs on Windows again. 2026-12-25.
+      of the move in the feed. The same case is red on a Mac when the answer
+      of the feed comes 2 to 5 ms late: 15 of 36 runs, and 0 of 36 with the
+      test helper that waits for the feed (`rest_with_workers`). The end is
+      another one there ("a scan still found work"), so the cause on Windows
+      is likely the same and not proved. Done when the case runs on Windows
+      again with that helper, and stays green there. 2026-12-25.
+- [ ] P-259 Let the Google Drive in memory of the random search refuse calls
+      as the real one does. It refuses a call only with 503. Let some calls
+      get 429, and 403 with `userRateLimitExceeded`: the provider reads these
+      as a rate limit and slows the account down, so the order of the calls
+      changes. Let a few get a 403 for one file too, which is a permanent
+      refusal. A review found a gap that only a refusal of a move shows, and
+      no search had seen it. Done when a search with these answers ran and
+      each red run is read. 2026-12-25.
+- [ ] P-264 Give each seed of the soak its own work. `Rng::new` in
+      `tools/soak/src/rng.rs` always sets the lowest bit of the seed, so the
+      seeds `2n` and `2n+1` give one row of numbers: the same operations,
+      the same storms, and the same cuts of the network. Seen on 2026-12-25:
+      two half hours against Google Drive with the seeds 298 and 299 did the
+      same work until the last phase. Until this is repaired, two runs count
+      as two only when their seeds are not such a pair. The rounds of a
+      person (`--load person`) are not touched, because they hash the seed.
+      The repair is one line: only a state of zero needs the bit. After it,
+      about half of the seeds replay other work than before. Done when a
+      test shows that two seeds next to each other, an even one and the odd
+      one after it, give other numbers. 2026-12-25.
 
 ## Backlog
 
