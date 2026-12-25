@@ -192,6 +192,7 @@ again() {
 PERF="perf --provider gdrive --budgets maintainer-mac-gdrive --no-skip"
 SOAK="soak --provider gdrive --duration 30m --seed 7 --mode two-way --load steady --throttle walk --no-skip"
 SOAK+=" --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut"
+PERSON="soak --load person --people 2 --provider gdrive --duration 15m --seed 7 --no-skip"
 
 # stopped <case>: a checkout whose gate stopped at the soak cell.
 stopped() {
@@ -213,7 +214,7 @@ ran() {
 
 every_leg_ran() {
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
-  [[ "$legs" == "e2e --drive-check"$'\n'"$PERF"$'\n'"format check"*"$SOAK"$'\n'"vm " ]] ||
+  [[ "$legs" == "e2e --drive-check"$'\n'"$PERF"$'\n'"format check"*"$SOAK"$'\n'"$PERSON"$'\n'"vm " ]] ||
     fail "expected every leg: $legs"
   [[ "$said" != *"not run in this call"* ]] || fail "a leg did not run: $said"
 }
@@ -222,7 +223,7 @@ resume_goes_on_at_the_red_leg() {
   local checkout=goes-on
   stopped "$checkout"
   again "$checkout" --resume
-  ran "$SOAK" "vm "
+  ran "$SOAK" "$PERSON" "vm "
   [[ "$said" == *"[release] lint: passed on this tree at 2"*", so it does not run again"* ]] ||
     fail "the leg has no line: $said"
   [[ "$said" == *"not run in this call, because each one passed on this tree before: perf --provider gdrive (the Google Drive cases) (2"*"; lint (2"*"e2e in a guest (each scenario that attaches a disk image) (2"* ]] ||
@@ -305,7 +306,7 @@ a_leg_that_starts_with_a_change_gets_no_record() {
   [[ "$said" == *"[release] test (Tier 1): a file of the checkout changed"* ]] ||
     fail "the leg has no line: $said"
   again "$checkout" --resume
-  ran "lint " "test " "$SOAK" "vm "
+  ran "lint " "test " "$SOAK" "$PERSON" "vm "
 }
 
 other_tools_start_at_the_beginning() {
@@ -343,7 +344,7 @@ a_pass_counts_for_twelve_hours() {
   stopped "$checkout"
   move_the_records "$checkout" $((12 * 60 * 60 - 600))
   again "$checkout" --resume
-  ran "$SOAK" "vm "
+  ran "$SOAK" "$PERSON" "vm "
   move_the_records "$checkout" 1200
   again "$checkout" --resume
   # The two legs of the second gate are young enough.

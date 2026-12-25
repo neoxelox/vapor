@@ -301,12 +301,21 @@ impl LoadShape {
                 storm_files: 0,
                 ..mixed
             },
+            // The driver takes its rounds from `crate::person`, and none of these
+            // weights.
+            "person" => Self {
+                op_interval_ms: 0,
+                storm_files: 0,
+                ..mixed
+            },
             _ => return None,
         })
     }
 
     pub fn known_names() -> &'static [&'static str] {
-        &["mixed", "steady", "trickle", "coding", "bulk", "large"]
+        &[
+            "mixed", "steady", "trickle", "coding", "bulk", "large", "person",
+        ]
     }
 
     /// Whether the shape gives folders another name or place.
@@ -575,6 +584,14 @@ pub fn storm_write(
 /// with it, so nothing the model never recorded is left for the
 /// daemon to sync.
 pub(crate) fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    write_atomically_over(target, bytes).map(drop)
+}
+
+/// Gives the file that had the name when the new one took it.
+pub(crate) fn write_atomically_over(
+    target: &Path,
+    bytes: &[u8],
+) -> Result<Option<fs::File>, Failure> {
     let parent = target
         .parent()
         .ok_or_else(|| Failure::new("target has no parent"))?;
@@ -583,12 +600,14 @@ pub(crate) fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), Failur
         .and_then(|name| name.to_str())
         .ok_or_else(|| Failure::new("target has no name"))?;
     let temp = parent.join(format!(".soak-write-{name}.tmp"));
-    let written = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, target));
-    if let Err(error) = written {
+    let written = fs::write(&temp, bytes).and_then(|()| {
+        let before = fs::File::open(target).ok();
+        fs::rename(&temp, target).map(|()| before)
+    });
+    written.map_err(|error| {
         let _ = fs::remove_file(&temp);
-        return Err(error.into());
-    }
-    Ok(())
+        error.into()
+    })
 }
 
 fn count_files(root: &Path) -> usize {

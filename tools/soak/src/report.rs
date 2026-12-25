@@ -216,6 +216,9 @@ pub struct Report {
     /// Every storm of the run; the summary is in the status.
     #[serde(default)]
     pub storms: Vec<StormRecord>,
+    /// Every round of a `person` run.
+    #[serde(default)]
+    pub rounds: Vec<crate::driver::RoundRecord>,
     /// What a run against Google Drive cost the test account.
     #[serde(default)]
     pub drive: Option<DriveRecord>,

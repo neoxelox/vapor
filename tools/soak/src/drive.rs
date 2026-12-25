@@ -20,11 +20,13 @@ use vapor_e2e::cloud::{CloudFile, CloudListing, CloudSide};
 use vapor_e2e::drive::{DriveChild, DriveRun};
 use vapor_e2e::oracle::{FileFacts, ListedFile, OracleOptions, TreeOracle};
 use vapor_e2e::secrets::Leak;
+use vapor_providers::gdrive::md5_hex_of_bytes;
 use vapor_providers::{HashAlgorithm, RemoteEntry, RemoteEntryKind, RemotePath};
 
 use crate::Failure;
 use crate::faults::FaultKind;
 use crate::model::{CameBack, Model, Violation};
+use crate::person::{Act, Desk, Text, Tree, known_text, places_of};
 use crate::report::Attempts;
 use crate::workload::{NotApplied, Op, case_only, content_for};
 
@@ -207,6 +209,29 @@ pub fn daemon_requests(log: &Path) -> Result<(u64, bool), Failure> {
     Ok((count, complete))
 }
 
+/// Whether the daemon read the changes feed to its end since `since_ms`: it asked
+/// for the changes two times with no other request in between, so the first answer
+/// held nothing to look at. One read can take most of a minute, because it asks for
+/// the folders above each object that changed in the account, and it can have more
+/// than one page.
+pub fn read_the_feed_since(log: &Path, since_ms: u64) -> Result<bool, Failure> {
+    let mut requests = Vec::new();
+    each_log_line(log, |line| {
+        let at = line.split_whitespace().next().unwrap_or_default();
+        if line.contains(DAEMON_REQUEST_LINE)
+            && let Ok(at) = at.parse::<u64>()
+            && at >= since_ms
+        {
+            let is_a_read = line.trim_end().ends_with("endpoint=drive/v3/changes");
+            requests.push((at, is_a_read));
+        }
+    })?;
+    // A log file set aside comes after the live one.
+    requests.sort_by_key(|(at, _)| *at);
+    let last = requests.iter().rev().take(2);
+    Ok(requests.len() > 1 && last.into_iter().all(|(_, is_a_read)| *is_a_read))
+}
+
 /// The attempts of the daemon in each span `[from, to)` of Unix
 /// milliseconds, read from the time at the start of each log line.
 pub fn daemon_attempts(log: &Path, spans: &[(u64, u64)]) -> Result<Vec<Attempts>, Failure> {
@@ -349,6 +374,13 @@ pub fn check_listing(
     Ok((violations, came_back))
 }
 
+/// The version that the last write of `hash` went over, from the versions of a
+/// file with the oldest first. A write that lost its answer is there twice.
+fn went_over<'a>(versions: &'a [String], hash: &str) -> Option<&'a String> {
+    let at = versions.iter().rposition(|version| version == hash)?;
+    versions[..at].iter().rfind(|version| *version != hash)
+}
+
 /// How far an operation of the other device got before it failed.
 #[derive(Default)]
 struct Steps {
@@ -370,6 +402,8 @@ pub struct DriveCloud {
     last_op: Option<Instant>,
     /// The files of the last listing, path by id.
     listed: BTreeMap<String, String>,
+    /// What the person deleted on the other device: the id by its slot.
+    trashed: BTreeMap<usize, String>,
 }
 
 impl DriveCloud {
@@ -395,6 +429,7 @@ impl DriveCloud {
             root_id,
             last_op: None,
             listed: BTreeMap::new(),
+            trashed: BTreeMap::new(),
         })
     }
 
@@ -480,23 +515,39 @@ impl DriveCloud {
         size: u64,
     ) -> Result<Outcome, Failure> {
         self.pace();
+        let (result, was_busy) = self.judged(op.kind(), |cloud, steps| {
+            cloud.apply_op(op, seed, version, size, steps)
+        })?;
+        Ok(match result {
+            Ok(bytes) => Outcome::Applied(bytes),
+            Err(not_applied) if was_busy => Outcome::Busy(not_applied),
+            Err(not_applied) => Outcome::NotApplied(not_applied),
+        })
+    }
+
+    /// Runs a change, and says whether a change that failed did so because the
+    /// account was busy at every try.
+    #[allow(clippy::type_complexity)]
+    fn judged<T>(
+        &mut self,
+        kind: &str,
+        change: impl FnOnce(&mut Self, &mut Steps) -> Result<T, Failure>,
+    ) -> Result<(Result<T, NotApplied>, bool), Failure> {
         let give_ups = |cloud: &Self| {
             let (side, run) = (cloud.side.give_ups(), cloud.run.give_ups());
             (side.busy + run.busy, side.maybe_landed + run.maybe_landed)
         };
         let (busy_before, maybe_landed_before) = give_ups(self);
         let mut steps = Steps::default();
-        let result = self.apply_op(op, seed, version, size, &mut steps);
-        let failure = match result {
-            Ok(bytes) => return Ok(Outcome::Applied(bytes)),
+        let failure = match change(self, &mut steps) {
+            Ok(done) => return Ok((Ok(done), false)),
             Err(failure) => failure,
         };
         let (busy_after, maybe_landed_after) = give_ups(self);
         if steps.changing && (steps.unknown || maybe_landed_after > maybe_landed_before) {
             return Err(Failure::new(format!(
-                "Google Drive did not answer a {} at any try, and a try may have landed, so \
+                "Google Drive did not answer a {kind} at any try, and a try may have landed, so \
                  the driver cannot know what the cloud holds: {}",
-                op.kind(),
                 failure.message
             )));
         }
@@ -504,11 +555,177 @@ impl DriveCloud {
             failure,
             removed_its_file: steps.removed_its_file,
         };
-        Ok(if busy_after > busy_before {
-            Outcome::Busy(not_applied)
-        } else {
-            Outcome::NotApplied(not_applied)
+        Ok((Err(not_applied), busy_after > busy_before))
+    }
+
+    /// The slots of a story begin at one again.
+    pub fn a_round_begins(&mut self) {
+        self.trashed.clear();
+    }
+
+    /// Whether the cloud has a file with these bytes at `path`.
+    pub fn holds(&self, path: &str, bytes: &[u8]) -> Result<bool, Failure> {
+        let entry = self.side.entry(path)?;
+        Ok(entry.is_some_and(|entry| entry.content_hash == Some(md5_hex_of_bytes(bytes))))
+    }
+
+    /// The files under `folder` with their MD5, from the objects of each folder.
+    /// Two objects with one name are two files.
+    pub fn tree_of(&self, folder: &str) -> Result<Tree, Failure> {
+        let Some(id) = self.side.id_of(folder)? else {
+            return Ok(Tree::new());
+        };
+        let listing = listing_from_drive(&id, |id| self.run.children(id))?;
+        let files = listing.files.into_iter();
+        let files = files.map(|(path, file)| (path, file.hash.unwrap_or_default()));
+        let twice = listing
+            .unsyncable
+            .into_iter()
+            .map(|name| (name, String::new()));
+        Ok(files
+            .chain(twice)
+            .map(|(path, hash)| (format!("{folder}/{path}"), hash))
+            .collect())
+    }
+
+    /// Does an act of a person on the other device. Gives the text that the file
+    /// had, and whether a failure says that the account was busy.
+    #[allow(clippy::type_complexity)]
+    pub fn act(
+        &mut self,
+        act: &Act,
+        desk: &Desk,
+        seed: u64,
+    ) -> Result<(Result<Option<Text>, NotApplied>, bool), Failure> {
+        self.pace();
+        self.judged("change of a person", |cloud, steps| {
+            cloud.do_act(act, desk, seed, steps)
         })
+    }
+
+    fn do_act(
+        &mut self,
+        act: &Act,
+        desk: &Desk,
+        seed: u64,
+        steps: &mut Steps,
+    ) -> Result<Option<Text>, Failure> {
+        let mut path = None;
+        let mut opened = None;
+        let mut met = None;
+        if let Some((at, is_new)) = places_of(act) {
+            for place in at {
+                let looked = match (is_new, place.rsplit_once('/')) {
+                    (true, Some((folder, _))) => folder,
+                    _ => place,
+                };
+                if let Some(entry) = self.side.entry(looked)? {
+                    opened = entry.id.filter(|_| !is_new);
+                    let hash = entry.content_hash.filter(|_| !is_new);
+                    met =
+                        hash.and_then(|hash| known_text(desk, act, seed, &hash, &md5_hex_of_bytes));
+                    path = Some(place.clone());
+                    break;
+                }
+            }
+        }
+        steps.changing = true;
+        match act {
+            Act::Unpack { files, .. } => {
+                for (_, path, text) in files {
+                    self.side.write(path, &text.bytes(seed))?;
+                    self.pace();
+                }
+            }
+            Act::NewFolder { dir } => {
+                let dir = format!("{}/{dir}", self.cloud_root);
+                self.run.make_folder(&dir)?;
+            }
+            Act::Save { at, text, .. } => {
+                let path = path.as_ref().unwrap_or(&at[0]);
+                let bytes = text.bytes(seed);
+                // The file that was looked at, with the name and the place that
+                // this device gave it since then.
+                let saved = match &opened {
+                    Some(id) => self.run.save_over(id, &bytes)?,
+                    None => false,
+                };
+                if !saved {
+                    self.side.write(path, &bytes)?;
+                } else if let Some(id) = &opened {
+                    // This device can save between the look and the write too.
+                    // Google Drive then puts the write over that text.
+                    let versions = self.run.versions(id)?;
+                    met = went_over(&versions, &md5_hex_of_bytes(&bytes))
+                        .and_then(|hash| known_text(desk, act, seed, hash, &md5_hex_of_bytes))
+                        .or(met);
+                }
+            }
+            Act::Move { from, to, .. } => {
+                self.refuse_a_taken_name(from, to)?;
+                self.side.rename(from, to)?;
+            }
+            Act::Swap { a, b, via } => {
+                // An earlier try can have ended half way, at a busy account.
+                let goes_on = self.side.id_of(via)?.is_some();
+                if !goes_on {
+                    self.side.rename(a, via)?;
+                }
+                if !goes_on || self.side.id_of(b)?.is_some() {
+                    self.side.rename(b, a)?;
+                }
+                self.side.rename(via, b)?;
+            }
+            Act::Duplicate { copies, .. } => {
+                for (_, of, copy) in copies {
+                    self.side.write(copy, &desk.text_of(*of).bytes(seed))?;
+                    self.pace();
+                }
+            }
+            Act::Trash {
+                slot,
+                at,
+                is_folder,
+                ..
+            } => {
+                // An earlier try can have ended after the deletion, at a busy account.
+                let id = match (self.trashed.get(slot).cloned(), opened) {
+                    (Some(id), _) => id,
+                    (None, opened) => {
+                        let id = match opened {
+                            Some(id) => id,
+                            None => self.side.id_of(&at[0])?.ok_or_else(|| {
+                                steps.changing = false;
+                                Failure::new(format!("the cloud has nothing at {}", at[0]))
+                            })?,
+                        };
+                        self.run.trash(&id)?;
+                        self.trashed.insert(*slot, id.clone());
+                        id
+                    }
+                };
+                if !is_folder {
+                    // The version of this moment goes with the file, also one that
+                    // this device saved after the look.
+                    let versions = self.run.versions(&id)?;
+                    let last = versions.last();
+                    met = last
+                        .and_then(|hash| known_text(desk, act, seed, hash, &md5_hex_of_bytes))
+                        .or(met);
+                }
+            }
+            Act::PutBack { slot, path } => {
+                let id = self.trashed.get(slot);
+                let id = id.ok_or_else(|| Failure::new(format!("{path} was not deleted here")))?;
+                self.run.untrash(id)?;
+            }
+            Act::Looks
+            | Act::LidCloses
+            | Act::LidOpens
+            | Act::InternetGoes
+            | Act::InternetComesBack => {}
+        }
+        Ok(met)
     }
 
     /// The file at `path`, or a failure that says it is not there.
@@ -904,6 +1121,56 @@ mod tests {
             (3, false),
             "once the oldest generation exists, rotation may have dropped lines"
         );
+    }
+
+    #[test]
+    fn a_save_goes_over_the_version_before_it() {
+        let versions = ["first", "of-this-device", "saved", "saved", "later"].map(String::from);
+        assert_eq!(
+            went_over(&versions, "saved"),
+            Some(&"of-this-device".to_string())
+        );
+        assert_eq!(went_over(&versions, "first"), None);
+        assert_eq!(went_over(&versions, "of-nobody"), None);
+    }
+
+    #[test]
+    fn a_read_of_the_feed_is_over_when_nothing_was_left_to_ask() {
+        let temp = TempDir::new().unwrap();
+        let log = temp.path().join("vapord.log");
+        let request = |at: u64, endpoint: &str| {
+            format!(
+                "{at} [DEBUG] (providers): {DAEMON_REQUEST_LINE}. method=GET endpoint={endpoint}\n"
+            )
+        };
+        let read = |at| request(at, "drive/v3/changes");
+        let folder = |at| request(at, "drive/v3/files/{id}");
+        let over = |lines: &[String]| {
+            fs::write(&log, lines.concat()).unwrap();
+            read_the_feed_since(&log, 1_500).unwrap()
+        };
+        assert!(!over(&[
+            read(1_000),
+            read(2_000),
+            folder(2_100),
+            folder(9_000)
+        ]));
+        assert!(
+            !over(&[read(2_000), folder(2_100), read(9_000), folder(9_100)]),
+            "the second page"
+        );
+        assert!(over(&[
+            read(2_000),
+            folder(2_100),
+            read(9_000),
+            read(14_000)
+        ]));
+        assert!(
+            !over(&[read(2_000), read(7_000), read(12_000), folder(12_100)]),
+            "a change that came late"
+        );
+        fs::write(temp.path().join("vapord.log.1"), read(2_000)).unwrap();
+        assert!(over(&[read(7_000)]), "a file set aside");
     }
 
     #[test]

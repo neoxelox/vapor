@@ -41,6 +41,7 @@ Process doc: `docs/development/soak-testing.md`. Driver:
 ./scripts/soak.sh --duration 1h --mode pull-only --load bulk
 ./scripts/soak.sh --duration 30m --load large --faults crash
 ./scripts/soak.sh --seed 42 --duration 20m --continue-on-violation   # collect everything
+./scripts/soak.sh --load person --people 8 --rounds 50 --seed 3      # short stories of a person
 ./scripts/soak.sh --provider gdrive --duration 10m --load steady \
   --faults crash,crash-mid-transfer,freeze,pause-resume,config-reload
 ```
@@ -56,6 +57,12 @@ cannot take (`disk-full`, `cloud-root-permissions`,
 folder is `/<prefix><run id>` in the test account (`--drive-prefix`,
 default `VaporSoak-`). The process doc has the rules, under "Google
 Drive mode".
+
+`--load person` asks if each file is where a person put it, on both
+devices, with no scan. A red round prints its story in plain words and
+keeps `red-round-<n>/` in the sandbox. Read the story first and ask if
+the test is wrong, then if the product is ("Rounds of a person" in the
+process doc). `--round <n>` with the same seed tells one story again.
 
 Run it in the background (it prints the sandbox and the status path
 first). Pick `--release` for any run whose CPU numbers matter. Pick a

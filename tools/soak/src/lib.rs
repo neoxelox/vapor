@@ -16,6 +16,7 @@ pub mod faults;
 pub mod health;
 pub mod model;
 pub mod perf;
+pub mod person;
 pub mod proxy;
 pub mod reaper;
 pub mod report;

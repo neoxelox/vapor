@@ -329,6 +329,7 @@ in its pull request and in the documents under `docs/`.
 - A commit of documents only waits for no other job. Its checks take about a second. Run `./scripts/hooks.sh` again to get the new hook.
 - The release gate starts with the latency cases against Google Drive, the one part that needs a fast link. They measure the link first, and stop with that reason when it gives less than 60 Mbit/s. An end-to-end run against Google Drive no longer stops the builds of other checkouts, and the daemon tests spend less time on waits.
 - `S303` proves against Google Drive that Vapor asks for no list of versions and looks up no name while it waits to hear whether Drive still makes a save that got no answer. `S217` no longer stops the daemon before an upload goes out, which made it fail on a slow link.
+- The soak has a load `person`: short stories of what somebody does with files on two devices (save, rename, move, duplicate, delete, put back, close the lid, lose the internet), on a disk and on Google Drive. Both devices must be right after each story with no scan, and a story that ends wrong is printed line by line. A release runs it on both.
 - The script tests of Tier 1 run in the `lint` jobs of CI and take no more time from the `test` jobs, which have a limit of 5 minutes. `./scripts/test.sh` still runs all of Tier 1. With `--branch`, it and `./scripts/lint.sh` check everything that a branch changes, and the pre-commit hook does so for an amend with nothing staged. Run `./scripts/hooks.sh` again to get the new hook.
 
 ## [0.2.0-alpha.3] - 2026-03-10

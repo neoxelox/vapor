@@ -684,7 +684,12 @@ asks a model what both trees must hold: nothing lost, nothing
 invented, both trees converged, one-way reverts honoured, contested
 payloads both surviving. The first violation freezes the run with the
 sandbox intact; `ops.jsonl` and the daemon log carry the evidence. The
-driver (`tools/soak`) reuses the e2e harness library. The matrix in
+driver (`tools/soak`) reuses the e2e harness library. One of its loads,
+`--load person`, asks another question: short stories of what somebody
+does with files on two devices, and both sides have to be right after
+each one with no scan. Tier 1 tells ten of these stories against one
+folder, which is a perfect sync, and the release gate 400
+(`scripts/perf.sh`), so the stories themselves are checked. The matrix in
 `soak.yml` is a release gate; one bounded cell is the Tier 2 gate
 next to it. Full process:
 `docs/development/soak-testing.md`. Never a PR gate: a soak is

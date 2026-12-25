@@ -487,6 +487,22 @@ Vapor's trash off, such a file is gone at once.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
+- [ ] P-234 (fault) Follow two folders of a cloud folder on a disk that
+      change names. The other device has `Photos` and `Invoices`, and lets
+      them change names. Then two things go wrong on this device until the
+      next whole scan, which can be a day away. A file can be missing: Vapor
+      takes it out of its old folder, as it should, and does not bring it to
+      the new one. It is in the cloud and in the trash of Vapor, so nothing
+      is lost. Or a file stays in its old folder too, next to the new one.
+      Until then a person can ask for a scan: `vapor reconcile`, or Sync Now
+      in the app. The feed of the provider reports one move for one of the
+      two folders and the files that appeared in the other one. For the rest
+      it reports nothing, because a folder has that name again. Seen in four
+      stories of a person on 2026-12-25, about one in 90 with two devices,
+      and it comes again each time or each second time. Google Drive gives
+      each object an id, so it should not have this; not checked yet. Done
+      when a swap of two folders with files, and one of a folder with an
+      empty one, end right with no scan. 2026-12-25.
 - [ ] P-113 (fault) Take `Photos` out of the cloud in `push-only` when
       this device has only `photos`, and the cloud holds both. A Mac finds
       `photos` at the name `Photos`, so the walk calls the cloud folder a
@@ -809,6 +825,84 @@ Vapor's trash off, such a file is gone at once.
       copy. No content is lost. Found by reading, not reproduced. Done when
       a test tags the file in the middle of the read, and the new version
       lands with no conflict copy. 2026-12-24.
+- [ ] P-235 (fault) Make one file in Google Drive when the other device
+      renames a file and this device saves it a second later. The person
+      has two files then, on both devices: the new name with the text from
+      before, and the old name with the new text. Nothing is lost. The log
+      says that the object that the cloud moved is another one than the
+      entry that the index holds. Read, not proved: the save goes up before
+      the feed tells of the rename. The cloud has nothing under the old
+      name, so the save makes a new object, and the row takes its id. The
+      row had the id of the renamed object until then, so a look by that id
+      would find it. Seen in a round of a person on the test account. It is
+      not the cause of the same end in a cloud folder on a disk (P-232).
+      Done when such a round ends with one file under the new name, with
+      the new text. 2026-12-25.
+- [ ] P-233 (fault) Keep a file deleted when another device moves its folder
+      at the same time. The user deletes a file here, and another device
+      gave its folder another name or place a moment before or after. With a
+      cloud folder on a disk, such a move can arrive file by file. The
+      removal waits under the old path, the file comes down at the new path,
+      and it is back on both sides. The same happens the other way around:
+      another device removes a file or gives it another name, and this
+      device gave the folder another name in that moment. The cloud folder
+      then holds one file less than the index, so Vapor does not move it as
+      one, and sends its files one by one, the deleted one too. Here Vapor
+      can see that nobody changed the file. The user deletes it again:
+      nothing is lost. It is the most frequent fault in the rounds of a
+      person, about one in 20 with two devices. Rounds of that day that show
+      it (a later soak can draw other stories from a seed): seed 6, rounds
+      1, 15, and 69, and seed 7, round 14; the other way around seed 6,
+      round 18, and seed 7, round 51. A repair is a new rule for a deletion,
+      so it needs a design round with the owner first. Vapor would remove
+      the object at the new path only when all of this is true: the old path
+      has a row and a removal by the user that waits; the cloud has nothing
+      at the old path; the new object has the same name, size, and date; and
+      it has the same content. The danger: a program copies a file with its
+      date, and the first one is removed. That looks the same, and Vapor
+      would remove the copy, which goes to the trash of the cloud. Done when
+      the owner decided, and when a table of orders covers the copy too.
+      2026-12-25.
+- [ ] P-241 (fault) Take a deleted file out of the cloud when the cloud
+      folder was away right after a rename of its folder. A person renames
+      the folder `Photos` to `Trip`, and in the next second the cloud folder
+      on a disk goes away. It comes back, and the person deletes a file in
+      `Trip`. The cloud keeps the file in `Photos`, and so does each other
+      device, until the next whole scan, which can be a day away. Nothing is
+      lost. Until then a person can ask for a scan: `vapor reconcile`, or
+      Sync Now in the app. One device is enough. Seen in a round of a person
+      on 2026-12-25, one time in about 60 with one device. The cause is
+      read, not proved: Vapor drops the deletions that waited while the
+      cloud folder was away, and the scan at its return still finds the file
+      under the new name. The later deletion is of a name that the cloud
+      never had, and nothing looks at the old one again. Done when such a
+      round ends right with no scan. 2026-12-25.
+- [ ] P-239 (fault) Do not remove an empty folder that a person made a
+      moment ago because the cloud lost another one with its name. The
+      Finder calls each new folder `untitled folder` until the person types
+      a name. The lid of this device is closed, the other device makes a
+      folder and names it, and the lid opens. The feed gives both names, and
+      Vapor queues a removal of `untitled folder`, which this device never
+      had. When the person makes a folder here in the next three seconds,
+      it vanishes before they type its name. The folder is empty, so no
+      file is at risk. Seen in a round of a person on a disk (seed 7, round
+      62). The cause is read, not proved: the index has no row for a folder
+      with no file, and the log has no line for the removal of a folder.
+      Done when Vapor removes only a folder that it made or saw before, the
+      log names each folder that it removes, and such a round ends right.
+      2026-12-25.
+- [ ] P-232 (fault) Make one file of a rename on one device and a save on
+      the other one at the same moment, in a cloud folder on a disk. One
+      device renames a file, and the other one saves it a second later. The
+      person has two files then: the new name with the text from before, and
+      the old name with the new text. No text is lost. The save of the other
+      device is a new file on the disk, so its number is not the one that
+      the index holds, and the rename becomes an upload
+      (`data-flow.md` §Local to remote, item 14). In Google Drive the save
+      goes into the renamed object. The rounds of a person count such files
+      (`old_texts_kept` in the report of `./scripts/soak.sh --load person`).
+      Done when such a round ends with one file under the new name, with the
+      new text, and no edit is ever replaced. 2026-12-25.
 
 - [ ] P-228 (fault) Leave no record of a removal that sent nothing. The
       provider looks at the path first, and when the object is not there it
@@ -1157,6 +1251,21 @@ Vapor's trash off, such a file is gone at once.
 
 ### Speed
 
+- [ ] P-226 (speed) Remember the folders outside the synced folder while
+      Vapor reads the changes of a Google Drive account. The feed names
+      each object that changed in the whole account. For one outside the
+      synced folder, the provider asks for the folders above it, one request
+      after the other (`path_for_changed_file` in
+      `core/providers/src/gdrive/mod.rs`). It remembers the object as
+      outside, and not its folder. So 100 new photos in one other folder
+      ask for that folder 100 times, about 0.33 s each, and nothing from the
+      cloud comes to this device until the read ends. Two test devices with
+      a folder each in one account made reads of 48 s, 47 s, and 37 s
+      (2026-12-25). Nothing is lost. The folder can move into the synced
+      folder later, so what Vapor remembers about it goes when the feed
+      names the folder or one above it. Done when a page with 100 new files
+      in one outside folder asks for that folder one time, and a file in a
+      folder that moved in comes to this device. 2026-12-25.
 - [ ] P-110 (speed) Remember between two looks at a removed cloud folder
       which of its folders hold only hidden files. Each round of a removal
       opens them all again today, so 10 000 of them are 10 000 requests in
