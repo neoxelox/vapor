@@ -602,3 +602,148 @@ fn a_file_in_the_cloud_root_asks_for_no_folder() {
         [(RequestKind::List, 1), (RequestKind::Upload, 1)]
     );
 }
+
+/// The file `new` as Drive shows it after the upload of [`an_upload_into`], with the
+/// tag of that upload.
+fn the_new_file() -> String {
+    format!(
+        r#"{{"id":"new","name":"f.txt","md5Checksum":"{}","size":"7","parents":["id-p"],"trashed":false,"appProperties":{{"vaporOpId":"dev-op1"}}}}"#,
+        md5_hex_of_bytes(b"payload")
+    )
+}
+
+/// The save landed, and no answer said so. Drive still shows the file as live in the
+/// folder that the cache trusts, also when a folder above it went to the trash.
+#[test]
+fn a_look_that_finds_a_save_with_no_answer_reads_the_folders_above_it() {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let path = RemotePath::new("t/p/f.txt").expect("path");
+    for (above_is_gone, after_a_start) in [(true, false), (false, false), (true, true)] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_asks(&transport);
+        if after_a_start {
+            provider.restore_uploads_with_no_answer(vec!["dev-op1".to_string()]);
+        } else {
+            transport.push_response(200, NONE);
+            let upload = an_upload_into(
+                &scratch,
+                "t/p/f.txt",
+                Some("t/p"),
+                RemotePrecondition::Absent,
+            );
+            let mut session = provider
+                .begin_upload(upload)
+                .expect("the folder is trusted");
+            transport.push_transport_error("the connection broke");
+            let lost = end_of(&mut session).expect_err("no answer");
+            assert_eq!(lost.kind, ProviderErrorKind::Transient, "{lost}");
+        }
+
+        let before = transport.recorded_requests().len();
+        transport.push_response(200, format!(r#"{{"files":[{}]}}"#, the_new_file()));
+        transport.push_response(200, the_new_file());
+        let folder = |id, name, above, trashed| {
+            let kind = format!(r#"{{"mimeType":"{FOLDER_MIME}","#);
+            read_of(id, name, above, trashed).replacen('{', &kind, 1)
+        };
+        transport.push_response(200, folder("id-p", "p", "id-t", false));
+        transport.push_response(200, folder("id-t", "t", "root-folder", above_is_gone));
+        if above_is_gone {
+            // No other `t` is in the root: for `t`, for `t/p`, and for the file.
+            for _ in 0..3 {
+                transport.push_response(200, NONE);
+            }
+        }
+        let found = provider.stat(&path).expect("a look");
+        let asked = last_requests(&transport, before);
+        assert_eq!(found.is_some(), !above_is_gone, "{asked:?}");
+        assert_eq!(asked.len(), if above_is_gone { 7 } else { 4 }, "{asked:?}");
+
+        // A save that is there counts from now on, and the next look costs what every
+        // look costs.
+        if !above_is_gone {
+            let before = transport.recorded_requests().len();
+            transport.push_response(200, the_new_file());
+            assert!(provider.stat(&path).expect("a look").is_some());
+            assert_eq!(last_requests(&transport, before).len(), 1);
+        }
+    }
+}
+
+/// What Drive answers to the request that commits. It gets the file as Drive has it
+/// after a commit.
+type Answers = fn(&ScriptedHttpTransport, &str);
+
+/// Uploads a small file or a large one with `answers` to its commit. Gives whether it
+/// landed, and whether it is on the list of the writes with no answer.
+fn a_write_with(answers: Answers, is_large: bool) -> (bool, bool) {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_asks(&transport);
+    let known = Some("t/p");
+    let mut upload = an_upload_into(&scratch, "t/p/f.txt", known, RemotePrecondition::Absent);
+    if is_large {
+        let (source, _) = a_file_of_many_chunks(&scratch);
+        upload.planned_hash = planned_hash(&source);
+        upload.local_source = source;
+    }
+    let content = std::fs::read(&upload.local_source).expect("the file");
+    let committed = format!(
+        r#"{{"id":"new","name":"f.txt","md5Checksum":"{}","parents":["id-p"],"trashed":false}}"#,
+        md5_hex_of_bytes(&content)
+    );
+    transport.push_response(200, NONE);
+    let mut session = provider.begin_upload(upload).expect("a session");
+    if is_large {
+        let place = "https://upload.example/session".to_string();
+        let headers = vec![("Location".to_string(), place)];
+        transport.push_response_with_headers(200, "", headers);
+        session.step(u64::MAX).expect("the session opens");
+    }
+    assert!(!provider.landings.got_no_answer("dev-op1"));
+
+    answers(&transport, &committed);
+    let end = std::panic::AssertUnwindSafe(|| end_of(&mut session).is_ok());
+    let landed = std::panic::catch_unwind(end).unwrap_or(false);
+    (landed, provider.landings.got_no_answer("dev-op1"))
+}
+
+/// A write that can have landed with no word of it stays on the list, and one with a
+/// known outcome leaves it.
+#[test]
+fn a_write_has_no_answer_until_its_outcome_is_known() {
+    let without_an_outcome: [(&str, Answers); 4] = [
+        ("no answer", |transport, _| {
+            transport.push_transport_error("the connection broke");
+        }),
+        ("a server error", |transport, _| {
+            transport.push_response(503, "{}");
+        }),
+        ("an answer that nobody can read", |transport, _| {
+            transport.push_response(200, "not JSON");
+        }),
+        ("a request that panics", |transport, _| {
+            transport.while_request_runs(1, || panic!("the transport broke"));
+        }),
+    ];
+    for is_large in [false, true] {
+        for (what, answers) in without_an_outcome {
+            let ended = a_write_with(answers, is_large);
+            assert_eq!(ended, (false, true), "large {is_large}, {what}");
+        }
+        let refused = a_write_with(|transport, _| transport.push_response(400, "{}"), is_large);
+        assert_eq!(refused, (false, false), "large {is_large}, refused");
+        let landed: Answers = |transport, committed| {
+            transport.push_response(200, committed);
+            transport.push_response(200, BOTH_FOLDERS);
+        };
+        let landed = a_write_with(landed, is_large);
+        assert_eq!(landed, (true, false), "large {is_large}, landed");
+    }
+    // Drive holds every byte and names no file: it can still make one.
+    let holds_every_byte: Answers = |transport, _| {
+        transport.push_response(308, "");
+        transport.push_transport_error("the session is not given back");
+    };
+    assert_eq!(a_write_with(holds_every_byte, true), (false, true));
+}

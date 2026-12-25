@@ -1481,6 +1481,16 @@ pub trait Provider: Send + Sync {
     fn restore_remote_ids(&self, known: Vec<RemoteIdentity>) {
         let _ = known;
     }
+
+    /// Takes back the op-ids of the uploads that an earlier run sent
+    /// and for which it stored no outcome. The cloud can carry one out
+    /// after this start. Called one time for a provider, right after
+    /// [`Self::restore_remote_ids`], and as that one it reads memory only.
+    ///
+    /// The default is for a backend that carries out nothing late.
+    fn restore_uploads_with_no_answer(&self, op_ids: Vec<String>) {
+        let _ = op_ids;
+    }
 }
 
 pub use filesystem::FilesystemProvider;

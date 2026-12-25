@@ -2564,6 +2564,18 @@ a file that left can be on top of a version of another device that no one saw:
 the check of a replaced version (§Conflict handling) runs for it all the same,
 and the copy goes into the cloud root when no folder is left for it.
 
+An upload with no answer cannot ask that, and Google Drive can still make it
+seconds later. A look at the path then finds the file with the op-id of that
+upload, and it can trust the folder above from up to 60 seconds before
+(`FOLDER_ID_TRUST`), when the feed has not told of the folder yet. So the
+provider remembers the op-ids of the uploads that got no answer. When a look
+finds one of them, the upload is in the file, and a second look reads each
+folder up to the cloud root. When a folder left, the path holds no file, or the
+one of the new folder, and the save goes up again. A start hands the op-ids of
+the upload records to the provider (§Conflict handling, "One writer and a stop
+after its upload", and "A save of this device that the cloud makes late"). No
+other look sends a request more.
+
 Where the volume does not tell the two apart, the files are the evidence.
 The folder is the entry when one of the first 16 indexed files of that path
 is in it as it synced, when each of them is at its place with any content,

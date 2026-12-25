@@ -2685,6 +2685,15 @@ impl DurableStateDb {
         self.any_on_record::<AskedUpload>()
     }
 
+    /// The op-id of each upload that has a record ([`Self::upload_asked`]).
+    pub fn uploads_asked(&self) -> Result<Vec<String>, StateDbError> {
+        let entries = self.entries_before::<AskedUpload>(None)?.into_iter();
+        let requests = entries
+            .flat_map(|(_, record)| record)
+            .flat_map(|on| on.requests);
+        Ok(requests.map(|sent| sent.request.op_id).collect())
+    }
+
     /// A listing that was asked for at `listed_at` shows the cloud object `id` with
     /// the content of its row, so no late upload is in it. The cloud makes no upload
     /// that is a day older than that, so the record of such uploads ends.

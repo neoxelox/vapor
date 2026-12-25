@@ -17,6 +17,7 @@
 //! the same text names the same entry in every run, and no provider
 //! gets a record of another kind.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -109,6 +110,9 @@ pub(crate) fn log_the_end_of_records(provider: &str, ended: usize) {
 /// sync can be back. Only the newest upload of a record is told, with
 /// the time when it was recorded. A path with no row is a create, which
 /// the first look at the path tells the provider of.
+///
+/// The provider also gets the op-id of every upload in the records: the cloud can
+/// still carry one out (`Provider::restore_uploads_with_no_answer`).
 pub(crate) fn note_lost_uploads(
     state_db: &DurableStateDb,
     provider: &dyn Provider,
@@ -117,8 +121,16 @@ pub(crate) fn note_lost_uploads(
     let Some(local_root) = local_root else {
         return Ok(());
     };
+    let records = state_db.upload_records()?;
+    // A path keeps its last tries, and an object that they write into more of them.
+    let mut op_ids: BTreeSet<String> = state_db.uploads_asked()?.into_iter().collect();
+    let tries = records.iter().flat_map(|(_, record)| &record.uploads);
+    op_ids.extend(tries.map(|(op_id, _)| op_id.clone()));
+    if !op_ids.is_empty() {
+        provider.restore_uploads_with_no_answer(op_ids.into_iter().collect());
+    }
     let mut told = 0_usize;
-    for (path, record) in state_db.upload_records()? {
+    for (path, record) in records {
         let Some((op_id, sent_hash)) = record.uploads.first() else {
             continue;
         };
@@ -288,6 +300,8 @@ mod tests {
     struct OwingProvider {
         changes: Mutex<Vec<FollowUpChange>>,
         resumed: Mutex<Vec<String>>,
+        /// The uploads that a start said got no answer.
+        no_answer: Mutex<Vec<String>>,
         refuses: Vec<String>,
         kind: Option<&'static str>,
     }
@@ -361,6 +375,9 @@ mod tests {
             *self.resumed.lock().expect("lock") = taken;
             refused
         }
+        fn restore_uploads_with_no_answer(&self, op_ids: Vec<String>) {
+            self.no_answer.lock().expect("lock").extend(op_ids);
+        }
     }
 
     /// Stores what `provider` reported, as the runtime does.
@@ -384,6 +401,33 @@ mod tests {
             .into_iter()
             .map(|entry| entry.value)
             .collect()
+    }
+
+    #[test]
+    fn a_start_names_every_upload_whose_outcome_no_run_stored() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let root = Path::new("/sync");
+        let sent = |op_id: &str| (op_id.to_string(), format!("hash-of-{op_id}"));
+        // Two tries of one file and one of another. No row: both files are new.
+        for (name, uploads) in [
+            ("a.txt", vec![sent("op-2"), sent("op-1")]),
+            ("b.txt", vec![sent("op-3")]),
+        ] {
+            let kept = state_db.set_upload_record(&root.join(name), &uploads, at(10));
+            assert!(kept.expect("a record"));
+        }
+
+        // An older try of the first one is on record for its object only.
+        for op_id in ["op-0", "op-1"] {
+            let asked = state_db.record_upload_asked("id-a", op_id, "hash", at(10));
+            asked.expect("a record");
+        }
+
+        let provider = OwingProvider::default();
+        note_lost_uploads(&state_db, &provider, Some(root)).expect("a start");
+
+        let told = provider.no_answer.lock().expect("lock").clone();
+        assert_eq!(told, ["op-0", "op-1", "op-2", "op-3"]);
     }
 
     #[test]
