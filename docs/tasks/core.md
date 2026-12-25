@@ -612,7 +612,127 @@ Vapor's trash off, such a file is gone at once.
       one as a conflict copy. A wait for the slow upload would be
       the other way, and it needs an end. After the first release. Done when a
       test holds the first upload over these four steps, and both saves are in a
-      file on both sides at the end. 2026-12-25.
+      file on both sides at the end.
+      A second face, with a move in place of an upload: the user renames the
+      folder `lib/b` to `lib/b-h0` and makes a new `lib/b` with a new
+      `index.js`. Vapor moves the old `index.js` in the cloud, and that request
+      is slow. Vapor still finds the object at `lib/b/index.js` and sends the
+      new file into it. Then the move lands, and the old file has the text of
+      the new one on both sides. Its old text is only in the version history and
+      in the trash of Google Drive. Seen in 1 of 5 000 orders of one program at
+      `9adf73678` (`168012067:823277641:0:true4:all`), and in no new one. One
+      rule covers both: no save goes into an object while a request of this
+      device into it, an upload or a move, has no known outcome. 2026-12-25.
+- [ ] P-285 (fault) Keep both saves of one text when two files trade their names
+      while an upload runs. Google Drive only. A user sees one of the two files with
+      its older text again, on both sides, with no word about it. The saved text
+      still stands in the other file, so no text is lost.
+      Way 1, the more frequent one:
+      1. The user saves one new text into two files, a few seconds apart. Both
+         uploads have had their last look at the names.
+      2. Another device lets the two files trade their names.
+      3. The first save lands in its own object, which has the name of the second
+         file by then. That is right.
+      4. The upload of the second file finds that object at its name and sends
+         nothing. It waits for a new try. Its request is on record.
+      5. The download of the first file lands and takes the object of the second one.
+         An older rule sees the request on record ("A move took the cloud object of
+         another file; that file goes up again") and removes the row of the second file
+         (`send_again_what_loses_its_object` in `core/daemon/src/executor.rs`).
+      6. With no row, the equal text at the name counts as the save ("Upload skipped:
+         the cloud already holds these bytes"). The other object keeps the older text,
+         and that comes down over the first file.
+      Way 2: a copy took the place of the whole folder before (a copy of `src`, the old
+      one goes, the copy gets its name). Then the object in the row is gone, and the
+      equal text at the name counts as the save too, with no request on record.
+      Way 3: the feed tells of the trade while the second upload waits, and gives its row
+      the object at the name.
+      Known rate since the repair of the traded names: 315 of 5 994 runs of the six
+      programs that had the fault before (up to 89 of 999 for 142000929). Three of the
+      six are red in their own order, which is 3 of 2 553 621 random programs.
+      What was tried on 2026-12-25, and why it is not in:
+      1. "The record of an upload ends when the cloud refuses it at the begin." No
+         measurable difference: 2 of 480 runs were red with it, and 3 of 320 without it.
+         No test was red without it.
+      2. "The row stays while the file is not as its row tells." It closes way 1. It was
+         red in one test, `the_newest_text_stays_when_the_feed_tells_of_a_name_in_between`,
+         and there it lost a text. The user saves two times, and the first upload has no
+         answer. The same text is written one more time, so the file has the text of its
+         row and only another date. Then the first upload lands late, over the newest
+         text. The older rule in step 5 is there for exactly that case.
+      3. The same, but only when each upload on record is newer than the row. The tests of
+         saves were green with it. The whole suite of the daemon did not run on it. From
+         reading the code only: the user saves, the answer is lost, and the user takes the
+         save back. The upload is newer than the row then, and the file
+         has only another date, so this form still takes it for a save. A forced test of
+         that order was green, so no loss is shown. The form is not in because nobody ran
+         the tables of forced orders on it, and nobody reviewed it.
+      Points 2 and 3 have one weakness: the size and the date do not say if the file holds
+      another text than its row. The rule needs the text of the file. The tick thread reads
+      no file, so a worker has to answer that question.
+      The rule that is missing: an equal text at the name is no proof that a save is up,
+      when this device sent that text for another file. It needs a record of which upload
+      of this device wrote the object at the name, and it asks each save that finds its
+      text in the cloud already. A lost index must not turn it into a conflict copy of
+      every file: with no record, an equal text stays a proof.
+      After the first release. Done when a test forces each of the three ways, both files
+      have the saved text on both sides or a conflict copy with it, and a first sync of
+      two equal sides still makes no copy. 2026-12-25.
+- [ ] P-286 (fault) Take no other file of the cloud away when the user removes a
+      file whose row names no object. Google Drive only. The user saves a file, and
+      before the save is up another device lets it trade its name with a second
+      file. That second file gets the object of the first one here, so the row of
+      the first file names none. When the user removes the first file then, the plan
+      of the deletion compares only the text, because it needs an id in the row to
+      see that another object has the name. With an equal old text in both files it
+      puts that other object into the trash of Google Drive.
+      What a user sees: nothing is missing here, because the same text stands in the
+      other file. On the other device the file that got the name is gone, and it is in
+      the trash of Google Drive for 30 days. It happens on `main` before the repair
+      of the traded names too.
+      One condition closes it (no id in the row, and an id at the name: another
+      object). It was built and taken out again on 2026-12-25: the test
+      `a_deletion_that_runs_when_its_folder_is_owed_a_move_back_removes_nothing_of_it`
+      is red with it, because its row has no id either. Nobody read yet if that row can
+      exist outside the test.
+      After the first release. Done when a forced test removes such a file, the other
+      object stays, it comes down one time at most, and the next removal goes to the
+      cloud. 2026-12-25.
+- [ ] P-287 (fault) Keep both files when a new file of this device meets another
+      file with the same text at its name. Google Drive only. The user saves the same
+      new text into two files, for example one licence in two folders. Another device
+      lets the names of the two trade in the same minute.
+      What a user sees, on both sides: `main.rs` has the new text, and `index.js` has the
+      old text of `main.rs`. The new text is not lost, it stands in one of the two files.
+      *The order:* the user saves `index.js`. The other device puts `main.rs` aside,
+      and the user saves `main.rs`. The daemon stops and starts. `main.rs` has no file
+      in the cloud then, so the save goes up as a new one. Before that lands, the
+      other device gives `index.js` the name `main.rs`. Two cloud files have one name
+      and one text, and Vapor puts its new one into the trash of Google Drive. Then
+      the file from aside gets the name `index.js`, with the old text of `main.rs`.
+      *The cause:* two things together. A save does not follow its file to a name
+      aside, because that can be a backup, so it goes up as a new file. And the check
+      for two files that two devices made in the same moment takes the new one for a
+      double.
+      *That check is the better place for the repair.* It does not look at the text
+      alone: it takes out only an object that this device made itself. But of the other
+      object it asks only for the name, the folder, the text, the size, and that Google
+      Drive made it earlier (`stands_for` and `verdict` in
+      `core/providers/src/gdrive/twins.rs`). It does not ask if that one is new too. A
+      file that came to the name by a rename can be months old. An idea, not tested:
+      the other object counts only when Google Drive made it in the same minutes
+      (`createdTime`, which the answer has already). Else both stay, and the user is
+      asked about the name.
+      *How often:* 300 of 300 runs of this order on the code of `37911f069`, and 65 of
+      300 on `main` ce5644fc9, side by side, with the same end. On `main` it depends on
+      whether Vapor saw the save before it heard of the name aside. In the two tables
+      of a trade, 35 of 1,219 orders are red with the repair (219 on `main`). All 35
+      have two equal new texts, and in 27 of them such a double goes to the trash. The
+      cause of the other 8 is not read yet.
+      After the first release. Done when a forced test of this order ends with the
+      new text in both files, or with both files and a question. The order as steps of
+      the model of Google Drive: a trade with a stop before the third step, and the
+      three renames of the other device at the steps 1, 4, and 5. 2026-12-25.
 - [ ] P-281 (fault) Keep a save that goes with a backup of another device in the two
       orders that are left. Google Drive only. A save of one file next to a backup of
       that file is repaired. Both orders are from reading the code, not from a run.
@@ -652,7 +772,7 @@ Vapor's trash off, such a file is gone at once.
       `cloud-delete`).
       What a user sees: a new file is gone on both sides, with no word about it.
       It is in the trash of the device and in the trash of Google Drive.
-      Two orders, each one time:
+      Three orders:
       1. 165031803. The user makes a folder with two files. The request of the
          second upload is on its way when Vapor restarts, and the user renames
          the folder. After the start Vapor deletes that object under the old name
@@ -663,15 +783,26 @@ Vapor's trash off, such a file is gone at once.
          and puts a file in it. The rename in the cloud gets no answer, so the
          upload of the new file lands in the old folder. The file has no copy on
          the device under the new name of the old folder, so Vapor deletes it.
-      `main` of 2026-12-25 (`9adf73678`) still has the first order, 1 of 1 000 runs of
-      that program.
+      3. 18081144, order 20567710. Only this device works. The user moves the folder
+         `lib/b` to `src/h0`. The request goes out, its answer never comes, and the
+         device sleeps. The user gives `src` the name `src-h1`. Vapor forgets the
+         open move ("the folder under the new name is no longer what the index
+         describes") and works file by file. The folder had moved in the cloud after
+         all, so the object that Vapor deletes under the old name ("Removed from the
+         cloud", "it was deleted on this device") is `src-h1/h0/index.js`, which the
+         user still has. The words: `18081144:20567710:8000:true4:all:3-72-Asleep-kept`.
+      `main` of 2026-12-25 (`9adf73678`) still has the first order. This one is red
+      each time, so it is the program to try a repair with:
+      `165031803:165031803:0:true4:all`. The second order did not come again in
+      5 000 orders of its program, and one time in the list of old red programs
+      (`10040682:24286963:0:true4:all`). The third one is 1 of 1 177 orders there.
       Seen in 2 of 2 553 621 new random programs, both in the 679 621 where one of
       four writes gets no answer. No program of the usual share has it.
       An idea for the repair, from the logs only: before such a deletion, look for
       the file of that upload at another path on this device, by its number on the
       volume or by the record of the upload, and move the record there instead.
-      Done when a forced test for each order keeps the file on both sides, and a
-      third test removes the file for real and the object still goes. 2026-12-25.
+      Done when a forced test for each order keeps the file on both sides, and
+      another test removes the file for real and the object still goes. 2026-12-25.
 - [ ] P-279 (fault) Give a new file its own cloud object also when a file with
       the same text was just removed. The user removes a file, or a folder with
       it, and makes a new file at another place that has the same text by
@@ -1463,9 +1594,12 @@ Vapor's trash off, such a file is gone at once.
       only in capitals, which a cloud can hold. It is wrong when the index
       has a row for `budget.xlsx`, this device has the file as the row says,
       and the cloud has nothing at both spellings. Not checked with Google
-      Drive, where each object has an id. Done when a rename to other
-      capitals and a removal that come in one look take the file away here
-      with no scan, and a file that differs only in its capitals from a
+      Drive, where each object has an id. A whole folder can do it too:
+      another device gave a copied folder other capitals and deleted it one
+      second later, and its 19 files stayed here until the scan (seed 50,
+      story 84, with the repair of the traded names). Done when a rename to
+      other capitals and a removal that come in one look take the file away
+      here with no scan, and a file that differs only in its capitals from a
       removed one stays. 2026-12-25.
 - [ ] P-268 (fault) Take an emptied folder out of the cloud also when the
       folder above it moves in that moment. This device gives the folders
@@ -2436,6 +2570,66 @@ Vapor's trash off, such a file is gone at once.
       none lost a text. Done when the faults behind the eight rounds of
       2026-12-25 are repaired (P-234, P-247, P-263, P-266, P-274, P-275),
       and each such round is red again. 2026-12-25.
+- [ ] P-284 (fault) Give two files whose names differ only in capitals two
+      names for their conflict copies at once. On a disk that joins
+      capitals, `A.txt` and `a.txt` can each need a conflict copy in the
+      same millisecond. The two names of the copies then differ only in
+      capitals too, and the disk takes them for one. Vapor finds the second
+      name taken ("Could not move a local file to its conflict name ... File
+      exists"), takes another one, and keeps both files. But it logs a
+      WARNING, which a user could take for a fault. Seen one time, in S291
+      on a runner of GitHub (2026-12-25), which was red by that line alone.
+      Done when the second copy takes the next free name with no warning,
+      and a test makes both in one millisecond. 2026-12-25.
+- [ ] P-283 (test) Spend less time in the daemon tests on Windows. The job
+      `test (windows-latest)` has a limit of 300 s for the run of Tier 1
+      (`VAPOR_TEST_MAX_SECONDS`), and on a slow runner of GitHub it reaches the
+      limit with no failed test. On 2026-12-25 one run needed 301 s and was red,
+      and one needed 297 s. The same job runs in the workflow of a release.
+      The runner makes the difference, and not the code: the same tests of the
+      same code took 162 s and 301 s.
+
+      | Run of 2026-12-25 | Tier 1 | Daemon tests | Provider tests |
+      |---|---|---|---|
+      | `main` with #322 | 162 s | 2 344 in 141 s | 823 in 7 s |
+      | #323, first | 233 s | 2 346 in 209 s | 823 in 7 s |
+      | #323, last | 297 s | 2 346 in 268 s | 823 in 9 s |
+      | #326, the core of `main` with #322 | 301 s | 2 344 in 263 s | 823 in 12 s |
+
+      Where the time goes, estimated from the time stamps of the two logs with
+      4 threads: on the slow runner 100 tests of 2 s or more take 570 of 1 045 s
+      of thread time, and on the fast one 62 tests take 260 of 558 s. Most of it
+      is in `runtime` (869 tests, 452 s on the fast runner). The longest ones
+      there: `a_move_takes_no_entry_that_came_to_the_old_name` (12.9 s, and
+      21.9 s on the slow one), `a_deletion_that_waits_with_no_place_left_is_planned_at_the_end_of_its_wait`
+      (8.5 s and 13.3 s), and `a_yes_counts_for_the_folder_that_was_there_and_is_adopted`
+      (7.7 s and 16.3 s).
+      First look at what these tests wait for. On macOS a volume in memory for
+      the test folders took out much of the time (#301). Whether Windows has a
+      like way is not known. The limit stays, and no test leaves without a
+      place that covers it. Done when Tier 1 on a slow Windows runner, one whose
+      provider tests take 12 s, needs 240 s or less. 2026-12-25.
+- [ ] P-288 (test) Let the cloud with ids of the daemon tests answer as Google
+      Drive does in three more orders. It is `IdCloud` in
+      `core/daemon/src/runtime_cloud_rename_tests.rs`, a folder on the disk with
+      a list of ids. The random orders around an ignore rule run on it, and so do
+      many tests of renames. The three differences are from reading the code. No
+      red run came from one of them.
+      1. A folder that the daemon moves gets its tag only when the held answer
+         comes. Google Drive writes the tag together with the move. A scan during
+         the hold sees the folder with no tag. When another device moves the
+         folder on in that time, the tag is written nowhere.
+      2. An upload whose folder left answers with a new id for that folder. The
+         folder took its real id along. The index can record the new one when it
+         knows none.
+      3. On Windows, another device cannot move a folder while a worker has a
+         part of an upload open in it, and that worker can wait for the same lock.
+         The test tries for about 4 seconds and ends with "stays open". Google
+         Drive has no such limit.
+      After the first release. Done when the tag moves with the folder, when an
+      upload takes the ids of its folders at its begin, and when a move by
+      another device on Windows waits for no worker that waits for it. A test
+      covers each of the first two. 2026-12-25.
 - [ ] P-272 Keep a manual guest up after the session of the agent that
       started it. The owner tried the installer in a guest with a window
       (`./scripts/vm.sh --guest --window`), and the window disappeared after
