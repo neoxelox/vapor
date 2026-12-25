@@ -17,6 +17,11 @@
 //! Drive writes into an object by its id, so another device can have moved the
 //! object by the time of the commit. The answer names the folder that it is in,
 //! and then the question is about that one.
+//!
+//! A write with no answer asks nothing. The next look can find it by the tag that
+//! it put on the object, and trust the folder above from before. So when a look
+//! finds that tag, a second one reads each folder up to the root
+//! ([`GoogleDriveProvider::look_up`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
@@ -103,6 +108,12 @@ struct LandingState {
     /// The paths under which a write found no folder, or got no answer. The
     /// cache of the provider still trusts the folders on their way.
     doubts: Vec<RemotePath>,
+    /// The op-ids of the writes that got no answer, in this run or before the start of
+    /// the daemon. One that landed leaves when a look finds it, and one that Drive
+    /// never made stays. There is no limit: without its op-id a write in the trash
+    /// would count as landed. Each one is a few bytes for an upload that went out in
+    /// full.
+    no_answer: BTreeSet<String>,
     /// A test that scripts each answer of Drive for another reason asks for no
     /// folder.
     #[cfg(test)]
@@ -181,6 +192,22 @@ impl Landings {
     #[cfg(test)]
     pub(super) fn how_many_wait(&self) -> usize {
         self.state().waiting.len()
+    }
+
+    /// Notes the write `op_id`, before the request that commits it goes out. It counts
+    /// as one with no answer until [`Self::note_outcome`], so no way out of that
+    /// request forgets it.
+    pub(super) fn note_no_answer(&self, op_id: &str) {
+        self.state().no_answer.insert(op_id.to_string());
+    }
+
+    pub(super) fn got_no_answer(&self, op_id: &str) -> bool {
+        self.state().no_answer.contains(op_id)
+    }
+
+    /// The write `op_id` landed under the cloud root, or it was refused.
+    pub(super) fn note_outcome(&self, op_id: &str) {
+        self.state().no_answer.remove(op_id);
     }
 
     /// Whether each folder above the object of a write whose answer came at

@@ -4864,9 +4864,38 @@ impl GoogleDriveProvider {
             .filter(|found| crate::time::since(found.found_at) <= HIDDEN_PATH_TRUST)
     }
 
-    /// The lookup behind [`Self::resolve`]. A listing asks for the
-    /// folders that join the folder too, and those take the walk from
-    /// the root: the folders above a folder say which ones join it.
+    /// The lookup behind [`Self::resolve`]: [`Self::look_once`], and in one case a
+    /// second one.
+    ///
+    /// The object can carry the tag of a write that got no answer. That write
+    /// counts as landed only when the folders above were still there after it: Drive
+    /// writes into an object of a folder in the trash too, and marks the object some
+    /// seconds later. The first look can trust a folder from before the write. It
+    /// also shows that the write is in the object, so what the second one reads of
+    /// each folder up to the root is from after the write. A single look from the root
+    /// does not show that: it can read a folder, and the write lands after that. The
+    /// path can name another object by then.
+    fn look_up(
+        &self,
+        path: &RemotePath,
+        for_a_listing: bool,
+        from: WalkFrom,
+    ) -> Result<Found, ProviderError> {
+        let found = self.look_once(path, for_a_listing, from)?;
+        let tag = found.file.as_ref().and_then(GdFile::tag);
+        let Some(lost) = tag.filter(|tag| self.landings.got_no_answer(tag)) else {
+            return Ok(found);
+        };
+        let again = self.look_once(path, for_a_listing, WalkFrom::Root)?;
+        if again.file.as_ref().and_then(GdFile::tag) == Some(lost) {
+            self.landings.note_outcome(lost);
+        }
+        Ok(again)
+    }
+
+    /// One lookup of a path. A listing asks for the folders that join the
+    /// folder too, and those take the walk from the root: the folders above
+    /// a folder say which ones join it.
     ///
     /// A path whose id the cache holds costs one read of the id, and
     /// the folder above it is confirmed as `from` says. A walk lists
@@ -4875,7 +4904,7 @@ impl GoogleDriveProvider {
     /// ([`Self::trust_folder`]), from the time of the folder where it
     /// started: a path stands no longer than the oldest request that it
     /// rests on.
-    fn look_up(
+    fn look_once(
         &self,
         path: &RemotePath,
         for_a_listing: bool,
@@ -6648,6 +6677,12 @@ impl Provider for GoogleDriveProvider {
         self.owe_the_check_of_a_told_create(&root_id, parent_id, path, content_hash, op_id);
     }
 
+    fn restore_uploads_with_no_answer(&self, op_ids: Vec<String>) {
+        for op_id in op_ids {
+            self.landings.note_no_answer(&op_id);
+        }
+    }
+
     fn restore_remote_ids(&self, known: Vec<RemoteIdentity>) {
         let restored = known.len();
         // What a request of this run found is newer than what the
@@ -8058,6 +8093,7 @@ impl GdriveUploadSession {
         self.reverify_precondition_before_commit()?;
         self.report_the_check_before_the_commit(&content_md5);
         self.report_the_new_file(&content_md5);
+        self.landings.note_no_answer(&self.op_id);
         let committed = self
             .handle()
             .execute_authed(
@@ -8083,6 +8119,7 @@ impl GdriveUploadSession {
                     self.check_for_a_replaced_version(&content_md5, None);
                     self.the_new_file_landed(None, &content_md5);
                 } else {
+                    self.landings.note_outcome(&self.op_id);
                     self.the_new_file_was_refused();
                 }
                 self.end_the_check_before_the_commit();
@@ -8129,6 +8166,7 @@ impl GdriveUploadSession {
         // With no answer about its folder, the write is one whose outcome
         // nobody knows: the next try finds the object, or sends it again.
         counted?;
+        self.landings.note_outcome(&self.op_id);
         Ok(TransferOutcome {
             bytes_total: stored_bytes,
             remote_modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
@@ -8296,6 +8334,7 @@ impl TransferSession for GdriveUploadSession {
                     self.reverify_precondition_before_commit()?;
                     self.report_the_check_before_the_commit(&sent);
                     self.report_the_new_file(&sent);
+                    self.landings.note_no_answer(&self.op_id);
                 }
                 let response = match self.handle().execute_authed(
                     "PUT",
@@ -8317,6 +8356,7 @@ impl TransferSession for GdriveUploadSession {
                             self.check_after_a_lost_answer();
                             self.the_new_file_landed(None, "");
                         } else {
+                            self.landings.note_outcome(&self.op_id);
                             self.the_new_file_was_refused();
                         }
                         self.end_the_check_before_the_commit();
@@ -8366,6 +8406,8 @@ impl TransferSession for GdriveUploadSession {
                                  the upload starts again",
                             ));
                         }
+                        // Drive lacks bytes, so it can make no file of them.
+                        self.landings.note_outcome(&self.op_id);
                         let taken = acknowledged - self.sent_bytes;
                         if taken < chunk_len {
                             // The part that Drive did not take goes
@@ -8408,6 +8450,7 @@ impl TransferSession for GdriveUploadSession {
                             self.check_after_a_lost_answer();
                             self.the_new_file_landed(None, "");
                         } else {
+                            self.landings.note_outcome(&self.op_id);
                             self.the_new_file_was_refused();
                         }
                         self.end_the_check_before_the_commit();

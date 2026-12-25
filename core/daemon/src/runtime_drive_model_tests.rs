@@ -3999,6 +3999,7 @@ fn the_whole_table_of_orders_on_google_drive() {
     two_files_stay_when_a_move_has_no_answer(Part::All);
     a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
     a_list_and_a_rename_of_this_device(Part::All);
+    a_save_with_no_answer_that_lands_in_the_trash(Part::All);
 }
 
 /// Three files have one content. Both sides remove the folder with two of them,
@@ -5641,6 +5642,159 @@ fn a_version_that_an_upload_replaced_comes_back_when_its_folder_leaves() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A save gets no answer, and Google Drive makes it later. While the next try is under
+/// way, another device puts a copy of the folder in its place, or removes the folder,
+/// so the save lands in the trash, and the feed tells of the folder after that. The
+/// daemon can start again in between. Nobody removed that content: it goes up again.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_with_no_answer_that_lands_in_the_trash_goes_up_again() {
+    a_save_with_no_answer_that_lands_in_the_trash(Part::TierOne);
+}
+
+fn a_save_with_no_answer_that_lands_in_the_trash(part: Part) {
+    let path = |name: &str| name.to_string();
+    let swap = [
+        Step::Copy(path("src"), path("backup")),
+        Step::Remove(path("src")),
+        Step::Rename(path("backup"), path("src")),
+    ];
+    let removal = [Step::Remove(path("src"))];
+    let mut cases = Vec::new();
+    for save in [
+        ("an edit", "src/main.rs", "PATCH files/id-"),
+        ("a new file", "src/new.rs", "POST files name new.rs"),
+    ] {
+        for then in [
+            ("a copy in its place", &swap[..]),
+            ("no folder", &removal[..]),
+        ] {
+            // The request of the next try at which the folder goes: a start asks for
+            // more before it comes to the file.
+            for (starts_again, requests) in [(false, 0..10), (true, 8..30)] {
+                for goes_at in requests {
+                    for lands_after in 0..3 {
+                        // The orders that lose an edit when the provider looks only one
+                        // time are among these.
+                        let is_in_tier_one = matches!(
+                            (starts_again, goes_at, lands_after),
+                            (false, 4 | 5, _) | (true, 19, 0)
+                        );
+                        if part == Part::All || is_in_tier_one {
+                            cases.push((save, then, starts_again, goes_at, lands_after));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (next, ran) = (AtomicU64::new(0), AtomicU64::new(0));
+    let wrong = Mutex::new(Vec::new());
+    let one_more = |count: &AtomicU64| count.fetch_add(1, Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let number = one_more(&next) as usize;
+                    let Some((save, then, starts_again, goes_at, lands_after)) = cases.get(number)
+                    else {
+                        break;
+                    };
+                    let mut run = Run::in_sync();
+                    let at = (*goes_at, *lands_after);
+                    if !run.a_lost_save_lands_in_the_trash(*save, then.1, *starts_again, at) {
+                        continue;
+                    }
+                    if save.0 == "an edit" {
+                        one_more(&ran);
+                    }
+                    let mut lines = run.judge();
+                    let (here, there) = run.both_sides();
+                    for (side, files) in [("here", here), ("in the cloud", there)] {
+                        if !files.iter().any(|(_, body)| body == "own h00001") {
+                            lines.push(format!("the save is not {side}"));
+                        }
+                    }
+                    for line in lines {
+                        wrong.lock().expect("lines").push(format!(
+                            "\n{}, {}, starts again {starts_again}, goes at {goes_at}, lands \
+                             {lands_after} later: {line}",
+                            save.0, then.0
+                        ));
+                    }
+                }
+            });
+        }
+    });
+    let wrong = wrong.into_inner().expect("lines").concat();
+    assert!(wrong.is_empty(), "{wrong}");
+    let (ran, edits) = (ran.into_inner() as usize, cases.len() / 2);
+    assert!(
+        ran * 3 > edits,
+        "only {ran} of {edits} orders of an edit came about"
+    );
+}
+
+impl Run {
+    /// The save `(_, file, request)` gets no answer. At the request `goes_at` after it
+    /// the other device does `steps`, which the feed tells 5 s later, and
+    /// `lands_after` requests later Google Drive makes the save. `false` when the next
+    /// save goes out before the folder: that is another order.
+    fn a_lost_save_lands_in_the_trash(
+        &mut self,
+        (_, file, request): (&str, &str, &str),
+        steps: &[Step],
+        starts_again: bool,
+        (goes_at, lands_after): (usize, usize),
+    ) -> bool {
+        let step_ms = if goes_at % 2 == 0 { 250 } else { 1_000 };
+        self.drive.book().marks_after_ms = 2_500;
+        self.step(Who::Here, &write(file, "own h00001"));
+        self.reaches(request, None, step_ms);
+        let save = self.waiting(request);
+        self.let_go(save, Fault::Late(3_600_000));
+        if starts_again {
+            self.restart();
+        }
+        for came in 0..=goes_at + lands_after {
+            if came == goes_at {
+                let told = self.drive.book().log.len();
+                for step in steps {
+                    self.step(Who::Cloud, step);
+                }
+                for (shown, _) in &mut self.drive.book().log[told..] {
+                    *shown += 5_000;
+                }
+            }
+            if came == goes_at + lands_after {
+                break;
+            }
+            let any = "GET |POST |PATCH ";
+            let comes = self.run_up_to(any, None, step_ms);
+            let state = self.drive.gate.state();
+            let mut waiting = state.waiting.values();
+            let is_the_next_save = waiting.any(|one| is_one_of(&one.label, request));
+            drop(state);
+            if !comes || is_the_next_save {
+                if came < goes_at {
+                    return false;
+                }
+                break;
+            }
+            let one = self.waiting(any);
+            let label = self.drive.gate.state().waiting[&one].label.clone();
+            self.tell(format!("    {label}"));
+            self.let_go(one, Fault::None);
+        }
+        for (at, _) in self.drive.late.lock().expect("requests").iter_mut() {
+            *at = 0;
+        }
+        self.drive.do_what_is_late();
+        self.tell("the late save lands".to_string());
+        true
+    }
 }
 
 /// Google Drive does a save long after this device gave it up. The user saved the
