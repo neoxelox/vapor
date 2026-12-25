@@ -178,7 +178,7 @@ for words, trace in red.items():
     wrong = [
         line.strip()
         for line in trace.split("\n")
-        if re.match(r"  (LOST|DIFFERENT|RESTLESS|FAILED|PANIC|UNKNOWN)", line)
+        if re.match(r"  (LOST|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
     ]
     lines.append(f"| `{words}` | " + "<br>".join(line[:200] for line in wrong) + " |")
 if not ran:

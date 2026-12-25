@@ -340,7 +340,9 @@ At the end both sides come to rest, and a whole scan runs. Then these hold:
 - No content is gone that nobody removed or replaced: it is on a side, or in the
   trash of this device. With `VAPOR_DRIVE_MODEL_STRICT` the trash does not count.
 - Both sides hold the same files.
-- The work ends, none of it stays failed, and no thread of the daemon panicked.
+- The work ends, none of it stays failed, and no thread of the daemon panicked. A run
+  that takes more than two minutes has no end: it is red, with what each thread does,
+  and a new thread takes its place.
 
 The test keeps a ledger of each file, and not only of the contents. A file is gone
 only when a person removed or replaced it, and never while it still stands
@@ -348,6 +350,13 @@ somewhere. An act of a person stays open until Vapor has carried it to the other
 side. In that time an edit can go over a copy of the version that it began with,
 and a removal can take an equal copy along. Both are what the user asked for. A
 move is no removal: it never excuses the loss of the file that moved.
+
+A person sees fewer files than the ledger could count, so it follows what a person
+means. A tool copies a folder, removes it, and puts the copy in its place: the copy is
+the original again. Two files with one text swap their names: nothing changed at either
+name. A removal explains the loss of its file until Vapor carried it, however long that
+takes, and of no other file after that. A save over an equal file of another device is
+a loss when Vapor itself took the old file away from that name before.
 
 Next to the seeds, the file forces the orders in which a file was once lost. Tier 1
 runs a part of its longer tables, and the release gate all of them.
@@ -365,7 +374,7 @@ not red (`VAPOR_DRIVE_MODEL_LATE`).
 **What the stand-in copies from the real service** (measured, see
 `provider-onboarding.md`): what a folder in the trash holds reads as live for
 2.5 seconds, two objects can have one name, no write is conditional, each write
-gets its own time, and each answer has a `Date`. While the device sleeps, the
+gets its own time, each answer has a `Date`, and a folder does not go into itself. While the device sleeps, the
 clock that measures a time stands still for the provider, as on a Mac.
 
 **A red seed.** The threads of the daemon take part, so the same seed can have
