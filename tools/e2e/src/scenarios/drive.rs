@@ -617,6 +617,9 @@ fn changes_here_reach_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
         Some(&document("first")),
         "a new file",
     )?;
+    // The scan of the start can still have work for the file, and an edit
+    // during it is no work of its own.
+    ctx.settle(TO_THE_CLOUD)?;
 
     let mark = ctx.mark();
     write_file(&local, document("second, after an edit"))?;
@@ -628,6 +631,7 @@ fn changes_here_reach_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
         Some(&document("second, after an edit")),
         "an edit",
     )?;
+    ctx.settle(TO_THE_CLOUD)?;
 
     let mark = ctx.mark();
     fs::remove_file(&local)?;
@@ -934,6 +938,9 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
     wait_for_the_cloud(FROM_THE_CLOUD, "no question when the folders left", || {
         Ok(open_decisions(&cli)?.is_empty())
     })?;
+    // The scan that closed the questions also sends `build` at last. An edit
+    // before that upload goes out is a part of it, and no work of its own.
+    ctx.settle(FROM_THE_CLOUD)?;
     for name in names {
         let mark = ctx.mark();
         let content = document(&format!("{name}, edited"));
