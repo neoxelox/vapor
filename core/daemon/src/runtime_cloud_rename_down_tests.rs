@@ -322,7 +322,7 @@ fn removed_at_the_old_name_while_its_work_lands(
         .running()
         .runtime
         .enable_transfer_workers(Some(waker.clone()));
-    let landed = device.cloud.book().landed.clone();
+    let landed = OpenAtTheEnd(device.cloud.book().landed.clone());
     landed.hold();
     let passes = landed.passes();
 
