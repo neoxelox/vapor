@@ -3317,6 +3317,44 @@ impl Run {
         }
     }
 
+    /// The stage of the download of `path`, when it is in work.
+    fn stage_of_the_download(&self, path: &str) -> Option<crate::executor::ExecutionStage> {
+        let here = self.device.local(path);
+        let stages = self.device.runtime().staged_executor.active_stages();
+        let mut downloads = stages
+            .iter()
+            .filter(|(_, at, kind, ..)| *at == here && *kind == PendingIntentKind::Download);
+        downloads.next().map(|(_, _, _, stage, ..)| *stage)
+    }
+
+    /// Lets every request go on, in steps of `step_ms`, and each look at the entry `id`
+    /// fails. `ends` gets the number of looks for the plan of the download of `path`
+    /// that failed.
+    fn looks_fail_until(
+        &mut self,
+        id: &str,
+        path: &str,
+        step_ms: u64,
+        ends: impl Fn(&Self, usize) -> bool,
+    ) {
+        let look = format!("GET files/{id}");
+        let mut failed = 0;
+        for _ in 0..10_000 {
+            if ends(self, failed) {
+                return;
+            }
+            if self.let_others_go(None, Some(&look)) {
+                let stage = self.stage_of_the_download(path);
+                failed += usize::from(stage == Some(crate::executor::ExecutionStage::Planner));
+                self.tell(format!("    {look} (NotMade)"));
+                self.let_go(self.waiting(&look), Fault::NotMade);
+            } else if !self.waits_for_a_worker(None) {
+                self.tick(step_ms);
+            }
+        }
+        panic!("the look at {path} does not come to its end");
+    }
+
     /// Lets every request that waits go on, but those that have `label` in their
     /// words. The answer is whether one of these waits.
     fn let_all_go_but(&mut self, label: &str) -> bool {
@@ -6640,6 +6678,73 @@ fn a_late_save_of_this_device_gives_way_to_the_newer_one() {
         run.let_go(run.waiting(&save), Fault::None);
         for line in run.judge() {
             wrong += &format!("\n{step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Google Drive holds an older save of this device: its answer got lost and the user took
+/// it back, or it landed after the next one. The look right before the download says so.
+/// While that look fails, one time or for an hour, nothing comes down, whichever of its
+/// requests it is. Then the text that the file has here goes over the older save.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn no_older_save_comes_down_when_the_look_before_the_download_fails() {
+    const AN_HOUR_MS: u64 = 60 * 60 * 1_000;
+    let file = "src/main.rs";
+    let mut wrong = String::new();
+    for (is_taken_back, fails_at, ms) in [
+        (true, file, 0),
+        (true, "src", 0),
+        (false, file, 0),
+        (false, file, AN_HOUR_MS),
+    ] {
+        let case = format!("taken back {is_taken_back}, no look at {fails_at} for {ms} ms");
+        let mut run = Run::in_sync();
+        let mut newest = std::fs::read_to_string(run.device.local(file)).expect("the text");
+        let [object, fails] =
+            [file, fails_at].map(|path| run.drive.book().at(path).expect("an entry"));
+        let save = format!("PATCH files/{object}");
+        run.step(Who::Here, &write(file, "own h00001"));
+        run.reaches(&save, None, 250);
+        if is_taken_back {
+            let upload = run.waiting(&save);
+            run.step(Who::Here, &write(file, &newest));
+            run.let_go(upload, Fault::AnswerLost);
+        } else {
+            run.let_go(run.waiting(&save), Fault::Late(40_000));
+            newest = "own h00002".to_string();
+            run.step(Who::Here, &write(file, &newest));
+            run.reaches(&save, None, 250);
+            run.let_go(run.waiting(&save), Fault::None);
+        }
+        // The next try of the save looks too, and it would find the older one.
+        run.looks_fail_until(&fails, file, 250, |_, failed| failed > 0);
+        let until = run.device.now_ms + ms;
+        run.looks_fail_until(&fails, file, 2_000, |run, _| run.device.now_ms >= until);
+        if ms > 0 {
+            let queue = run.device.runtime().state_db().list_queue_intents(8);
+            let waits: Vec<_> = (queue.expect("queue").into_iter())
+                .map(|intent| (intent.kind, intent.attempt_count, intent.last_error))
+                .collect();
+            // The feed can name the file again while a try runs: that is a second row.
+            let is_right = (waits.iter()).all(|(kind, tries, why)| {
+                let look = "cannot stat remote before download: ";
+                *kind == PendingIntentKind::Download
+                    && (5..=20).contains(tries)
+                    && why.as_ref().is_some_and(|why| why.starts_with(look))
+            });
+            if !is_right || !(1..=2).contains(&waits.len()) {
+                wrong += &format!("\n{case}: {waits:?}");
+            }
+        }
+        for line in run.judge() {
+            wrong += &format!("\n{case}: {line}");
+        }
+        let copies = run.copies_of(file);
+        let other = not_on_both_sides(&run, &[(file, &newest)]);
+        if !other.is_empty() || !copies.is_empty() {
+            wrong += &format!("\n{case}: {other}copies {copies:?}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

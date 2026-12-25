@@ -497,6 +497,29 @@ impl ProbeResult {
             .as_ref()
             .and_then(|result| result.as_ref().ok().cloned())
     }
+
+    /// What the look at the path found: the object, or `None` when it is not there. An
+    /// error says that a request of the look failed, and nobody knows then what the
+    /// object holds. An object whose hash the backend can never give comes without one.
+    pub fn look(&self) -> Result<Option<&RemoteEntry>, &ProviderError> {
+        let is_gone =
+            |error: &ProviderError| error.kind == vapor_shared::ProviderErrorKind::NotFound;
+        let entry = match self.stat.as_ref() {
+            Some(Ok(Some(entry))) => entry,
+            Some(Err(error)) if !is_gone(error) => return Err(error),
+            _ => return Ok(None),
+        };
+        match &self.content_hash {
+            Some(Err(error)) if entry.content_hash.is_none() => {
+                match error.kind.retry_classification() {
+                    _ if is_gone(error) => Ok(None),
+                    vapor_shared::RetryFailureKind::Permanent => Ok(Some(entry)),
+                    _ => Err(error),
+                }
+            }
+            _ => Ok(Some(entry)),
+        }
+    }
 }
 
 /// What tells that a cloud file is the one that the index holds.
@@ -2427,6 +2450,63 @@ mod tests {
     use super::*;
     use crate::clock::SystemClock;
     use std::sync::atomic::AtomicUsize;
+
+    /// "Not there" is an answer, also of the read of the hash: the object left between the
+    /// two requests. So is "no hash, now or later".
+    #[test]
+    fn a_look_says_what_is_there_or_that_a_request_failed() {
+        use vapor_shared::ProviderErrorKind::{self, NotFound, Permanent, Transient};
+        #[derive(Debug, PartialEq)]
+        enum Look {
+            There,
+            NotThere,
+            Failed,
+        }
+        let error = |kind: ProviderErrorKind| ProviderError::new(kind, "an error");
+        let object = |content_hash: Option<&str>| {
+            Ok(Some(RemoteEntry {
+                path: RemotePath::new("a.txt").expect("path"),
+                kind: vapor_providers::RemoteEntryKind::File,
+                size_bytes: 1,
+                modified_at: std::time::SystemTime::UNIX_EPOCH,
+                content_hash: content_hash.map(str::to_string),
+                op_id: None,
+                tag_is_of_a_move: false,
+                id: None,
+            }))
+        };
+        let fails = |kind| Some(Err(error(kind)));
+        for (stat, content_hash, expected) in [
+            (object(None), Some(Ok("hash".to_string())), Look::There),
+            (object(None), None, Look::There),
+            (Ok(None), fails(Transient), Look::NotThere),
+            (Err(error(NotFound)), None, Look::NotThere),
+            (Err(error(Transient)), None, Look::Failed),
+            (Err(error(Permanent)), None, Look::Failed),
+            (object(None), fails(Transient), Look::Failed),
+            (object(None), fails(NotFound), Look::NotThere),
+            (object(None), fails(Permanent), Look::There),
+            (object(Some("hash")), fails(Transient), Look::There),
+        ] {
+            let case = format!("{stat:?}, {content_hash:?}");
+            let probe = ProbeResult {
+                stat: Some(stat),
+                found_hidden: false,
+                content_hash,
+                also_stat: None,
+                subtree: None,
+                local_hashes: crate::local_hash::LocalHashes::default(),
+                cloud_root_identity: None,
+                folder_gone: false,
+            };
+            let look = match probe.look() {
+                Ok(Some(_)) => Look::There,
+                Ok(None) => Look::NotThere,
+                Err(_) => Look::Failed,
+            };
+            assert_eq!(look, expected, "{case}");
+        }
+    }
 
     struct StubProvider {
         delete_calls: AtomicUsize,
