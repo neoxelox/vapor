@@ -1162,6 +1162,14 @@ enum PlanOutcome {
     },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The new names of the folders with no id in the index that moved in the cloud, for the
+    /// count of the random work on Google Drive.
+    pub(crate) static MOVED_BY_ITS_FILES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl StagedExecutor {
     pub fn new() -> Self {
         Self::with_clock(Arc::new(SystemClock))
@@ -2145,6 +2153,11 @@ impl StagedExecutor {
                         return Ok(None);
                     }
                     let looked_at_its_files = matches!(source, MoveSource::Files(_));
+                    #[cfg(test)]
+                    if looked_at_its_files {
+                        let new = respelling.new.clone();
+                        MOVED_BY_ITS_FILES.with_borrow_mut(|all| all.push(new));
+                    }
                     self.respells_running
                         .insert(respelling.old.clone(), respelling.new.clone());
                     let op_id = allocate_op_id(env, &intent, now);
