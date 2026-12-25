@@ -24,11 +24,14 @@ form; the runbook wins on any disagreement.
    stops with "CHANGELOG.md missing section" when it does not.
 4. `./scripts/release.sh` green on the release commit, on its branch,
    before the push: the immutable releases setting of the repository,
-   the installer of the last release, the format check, lint, Tier 1,
-   the e2e suite once per provider, the app against Google Drive in a
-   guest, the e2e scenarios with a disk image in a guest, one soak cell
-   of 30 minutes against Google Drive, the latency cases against Google
-   Drive, and the Tier VM suite.
+   the installer of the last release, the latency cases against Google
+   Drive, the format check, lint, Tier 1, the e2e suite once per
+   provider, the app against Google Drive in a guest, the e2e scenarios
+   with a disk image in a guest, one soak cell of 30 minutes against
+   Google Drive, and the Tier VM suite.
+   The latency cases need a link of 60 Mbit/s in each direction, and no
+   other leg does. They run first, so the link has to be good for a
+   quarter of an hour. On a slower link the gate stops there and says so.
    The setting comes first and needs the `gh` sign-in of an admin. When
    it is off, stop and tell the owner: only the owner asks for a change
    of a setting. When a published release holds an installer, the gate

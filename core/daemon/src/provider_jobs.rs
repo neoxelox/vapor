@@ -813,16 +813,26 @@ impl<T: Send + 'static> ProviderCall<T> {
                 let waker = waker.clone();
                 #[cfg(test)]
                 let ahead = vapor_providers::time::ahead();
+                #[cfg(test)]
+                if let Some(waker) = &waker {
+                    waker.a_worker_begins();
+                }
                 let spawned = std::thread::Builder::new()
                     .name(format!("vapor-provider-{name}"))
                     .spawn(move || {
                         #[cfg(test)]
                         vapor_providers::time::run_ahead_by(ahead);
+                        #[cfg(test)]
+                        if let Some(waker) = &waker {
+                            waker.is_told_by_this_thread();
+                        }
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
                             .map_err(|payload| panic_message(payload.as_ref()));
                         let _ = tx.send(result);
                         if let Some(waker) = waker {
                             waker.notify();
+                            #[cfg(test)]
+                            waker.a_worker_ended();
                         }
                     });
                 match spawned {
@@ -1151,6 +1161,10 @@ impl ProviderJobPool {
                 ..
             } => {
                 *in_flight += 1;
+                #[cfg(test)]
+                if let Some(waker) = &*waker {
+                    waker.a_worker_begins();
+                }
                 if job_tx.send(job).is_err() {
                     // Worker channel torn down (only on drop); nothing to do.
                     *in_flight -= 1;
@@ -1231,6 +1245,10 @@ fn worker_main(
     gates: Arc<TransferGates>,
     waker: Option<Arc<TickWaker>>,
 ) {
+    #[cfg(test)]
+    if let Some(waker) = &waker {
+        waker.is_told_by_this_thread();
+    }
     loop {
         let job = {
             let receiver = job_rx
@@ -1259,6 +1277,8 @@ fn worker_main(
         }
         if let Some(waker) = &waker {
             waker.notify();
+            #[cfg(test)]
+            waker.a_worker_ended();
         }
     }
 }

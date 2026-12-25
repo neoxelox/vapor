@@ -4,12 +4,12 @@
 # made, before its branch is pushed, so the tree that it tests is the
 # tree that merges. The immutable releases setting of the repository
 # and the last release with an installer (both read with the
-# maintainer's gh), format, lint, the Tier 1 suite, the e2e suite once
-# per provider the harness knows, the app against Google Drive in a
-# macOS guest, the e2e scenarios that attach a disk image in a macOS
-# guest, one soak cell of 30 minutes against Google Drive, the latency
-# cases against Google Drive, and the Tier VM suite, which installs the
-# release's installer in a macOS guest. The Google Drive legs need the
+# maintainer's gh), the latency cases against Google Drive, format,
+# lint, the Tier 1 suite, the e2e suite once per provider the harness
+# knows, the app against Google Drive in a macOS guest, the e2e
+# scenarios that attach a disk image in a macOS guest, one soak cell of
+# 30 minutes against Google Drive, and the Tier VM suite, which installs
+# the release's installer in a macOS guest. The Google Drive legs need the
 # dedicated test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the
 # OAuth client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET),
 # exported or in .env. They never run in CI and never against a personal
@@ -204,6 +204,16 @@ if [[ -z "$tree" ]]; then
   step "the checkout has a change in it, so every leg runs, and --resume will not know what passed"
 fi
 
+# What a user waits for with a cloud folder in Google Drive, gated by
+# the budgets that rounds on the maintainer's Mac measured. A figure
+# over its budget names the rate-limited answers of its run. This is the
+# one leg that needs a fast link, so it runs first: the link has to be
+# good for a quarter of an hour and not for the whole gate. The leg
+# measures the link before its cases, and a slow one ends it with that
+# reason.
+leg "perf --provider gdrive (the Google Drive cases)" \
+  "$ROOT_DIR/scripts/perf.sh" --provider gdrive --budgets maintainer-mac-gdrive --no-skip
+
 # check, not apply: a gate that reformats would pass on a tree that is
 # not the release commit, which is the tree that merges.
 leg "format (check)" "$ROOT_DIR/scripts/format.sh" check
@@ -236,12 +246,6 @@ leg "soak --provider gdrive (30 minutes)" \
   --mode two-way --load steady --throttle walk --no-skip \
   --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut
 
-# What a user waits for with a cloud folder in Google Drive, gated by
-# the budgets that rounds on the maintainer's Mac measured. A figure
-# over its budget names the rate-limited answers of its run.
-leg "perf --provider gdrive (the Google Drive cases)" \
-  "$ROOT_DIR/scripts/perf.sh" --provider gdrive --budgets maintainer-mac-gdrive --no-skip
-
 # Another installer under the same path is another test.
 if [[ ${#previous[@]} -gt 0 ]]; then
   of_the_leg=" $(git hash-object --no-filters -- "${previous[1]}")"
@@ -249,7 +253,7 @@ fi
 leg "vm (Tier VM)" "$ROOT_DIR/scripts/vm.sh" ${previous[@]+"${previous[@]}"}
 
 echo
-echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, and Tier VM"
+echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive latency cases, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, and Tier VM"
 if [[ ${#previous[@]} -eq 0 ]]; then
   echo "[release] Tier VM skipped its scenarios of an update: no published release holds an installer yet"
 fi

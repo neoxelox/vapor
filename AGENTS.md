@@ -518,14 +518,17 @@ never run together, because they write the same files. A build job
 compiles or tests on the machine: `lint`, `test`, `build`, `fuzz`, the
 packaging, and the pre-commit hook. A guest run is a run of `vm`, which
 builds first, as a build job, and then takes the lane of the guests.
-`e2e`, `soak`, `perf`, and `release` take both lanes. The rule counts
-the whole machine: every checkout, every agent, and the person. The
-scripts hold it: each takes the lock of its lanes (`scripts/heavy.sh`),
-and a job whose lane is taken waits and says for which job. So a heavy
-job always goes through a script: a raw `cargo build` or `swift test`
-takes no lock. A new script that compiles takes the lock too, and a Tier
-1 test fails when one does not. No variable turns the rule off, and none
-is to be added.
+`e2e`, `soak`, `perf`, and `release` take both lanes, with one exception:
+a run of `e2e` against Google Drive (`--provider gdrive`) waits for the
+network and uses little of the processor, so it is a build job
+(coordinator, 2026-12-25). `perf` and `soak` against Google Drive measure,
+and stay alone. The rule counts the whole machine: every checkout, every
+agent, and the person. The scripts hold it: each takes the lock of its
+lanes (`scripts/heavy.sh`), and a job whose lane is taken waits and says
+for which job. So a heavy job always goes through a script: a raw
+`cargo build` or `swift test` takes no lock. A new script that compiles
+takes the lock too, and a Tier 1 test fails when one does not. No
+variable turns the rule off, and none is to be added.
 
 ## 8.5) Runtime data directory policy
 

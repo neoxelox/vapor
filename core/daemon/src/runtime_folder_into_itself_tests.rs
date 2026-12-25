@@ -244,7 +244,7 @@ fn tick_until(
         if done(device) {
             return;
         }
-        waker.wait_timeout(Duration::from_millis(100));
+        waker.wait_for_a_worker(Duration::from_millis(100));
     }
     let state_db = device.runtime().state_db();
     let left: Vec<_> = (state_db.list_queue_intents(16).expect("queue").into_iter())
@@ -323,7 +323,7 @@ fn the_first_move_and_the_work_in_the_folder_do_not_wait_for_each_other() {
             } else {
                 for _ in 0..20 {
                     device.tick(1_000);
-                    waker.wait_timeout(Duration::from_millis(20));
+                    waker.wait_for_a_worker(Duration::from_millis(20));
                 }
                 let (uploads, _, deletes, moves) = traffic_since(&device, &before);
                 assert_eq!((uploads, deletes), (0, 0), "{runs:?}");
@@ -389,7 +389,7 @@ fn other_capitals_of_the_folder_do_not_let_its_work_go_before_the_first_move() {
         device.cloud.book().stats.clear();
         for _ in 0..40 {
             device.tick(1_000);
-            waker.wait_timeout(Duration::from_millis(20));
+            waker.wait_for_a_worker(Duration::from_millis(20));
         }
         let (uploads, _, deletes, moves) = traffic_since(&device, &before);
         assert_eq!((uploads, deletes, moves.len()), (0, 0, 0));

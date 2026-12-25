@@ -5131,7 +5131,7 @@ fn tick_with_workers_until(
         if done(device) {
             return;
         }
-        waker.wait_timeout(Duration::from_millis(100));
+        waker.wait_for_a_worker(Duration::from_millis(100));
     }
     panic!("the device did not get there");
 }
@@ -5173,7 +5173,7 @@ fn rest_with_workers(device: &mut Device, waker: &TickWaker, what: &str) {
             && device.runtime().staged_executor.active_stages().is_empty();
         quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
         if !quiet {
-            waker.wait_timeout(Duration::from_millis(100));
+            waker.wait_for_a_worker(Duration::from_millis(100));
         }
         quiet_ticks >= 10
     });
@@ -12064,8 +12064,10 @@ fn the_removal_of_a_folder_comes_to_rest_when_the_cloud_refuses_something_in_it(
                 device.tick(2_000);
             }
             let asked = asked_of_the_cloud(&device);
-            for _ in 0..300 {
-                device.tick(2_000);
+            // Ten minutes, from one check of the roots to the next one: nothing
+            // else is due.
+            for _ in 0..40 {
+                device.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
             }
             assert_eq!(asked_of_the_cloud(&device), asked, "{case}: at rest");
             let state_db = device.runtime().state_db();
@@ -12807,7 +12809,7 @@ fn two_moves_and_a_lost_answer(after_the_second: bool) {
         crate::test_wait::until(what, || {
             let step = if moves(device).is_empty() { 250 } else { 0 };
             device.tick(step);
-            waker.wait_timeout(Duration::from_millis(100));
+            waker.wait_for_a_worker(Duration::from_millis(100));
             done(device)
         });
     };
@@ -12826,7 +12828,7 @@ fn two_moves_and_a_lost_answer(after_the_second: bool) {
             writes.release();
             crate::test_wait::until("the answer of the second move", || {
                 device.tick(0);
-                waker.wait_timeout(Duration::from_millis(100));
+                waker.wait_for_a_worker(Duration::from_millis(100));
                 device.has_row("two.txt")
             });
             "two.txt"
@@ -13591,7 +13593,7 @@ fn a_name_that_left_both_sides_stays_when_one_side_has_it_again() {
         Nowhere,
     }
     for again in [Again::Here, Again::InTheCloud, Again::Nowhere] {
-        for wait_ms in [0, 60_000] {
+        for waits in [0, 60] {
             let mut device = Device::synced(
                 SyncMode::TwoWay,
                 &[("in/a.txt", b"first"), ("mine/w.txt", b"work")],
@@ -13613,12 +13615,15 @@ fn a_name_that_left_both_sides_stays_when_one_side_has_it_again() {
                 .enqueue_intents_coalesced(&[scan], source)
                 .expect("ask for the scan");
             let mut saves = 0;
-            let mut work = |device: &mut Device, ticks: u64| {
-                for _ in 0..ticks {
+            // A save before each tick, so a change waits in each of them.
+            let mut work = |device: &mut Device, seconds: u64| {
+                for _ in 0..seconds {
                     saves += 1;
-                    let text = format!("save {saves}");
+                    // The watcher of these tests sees a save by its size and its time,
+                    // and two saves can come in one tick of the clock of a file.
+                    let text = "x".repeat(1 + saves % 7);
                     std::fs::write(device.local("mine/w.txt"), text).expect("save");
-                    device.tick(250);
+                    device.tick(1_000);
                 }
             };
             for _ in 0..40 {
@@ -13627,21 +13632,22 @@ fn a_name_that_left_both_sides_stays_when_one_side_has_it_again() {
                     break;
                 }
             }
-            assert!(!device.runtime().names_that_left.is_empty());
-            work(&mut device, wait_ms / 250);
+            work(&mut device, waits);
+            let is_known = !device.runtime().names_that_left.is_empty();
+            assert!(is_known, "{again:?} {waits}: no quiet moment came");
             match again {
                 Again::Here => std::fs::rename(&kept, &file).expect("the user puts it back"),
                 Again::InTheCloud => device.cloud.create("in/a.txt", b"first"),
                 Again::Nowhere => {}
             }
-            work(&mut device, 320_000 / 250 - wait_ms / 250);
+            work(&mut device, 320 - waits);
             assert!(device.runtime().names_that_left.is_empty(), "{again:?}");
             let row = device.runtime().state_db().sync_index(&file);
             let is_there = again != Again::Nowhere;
             assert_eq!(
                 row.expect("index").is_some(),
                 is_there,
-                "{again:?} {wait_ms}: here {:?}, in the cloud {:?}, queue {:?}",
+                "{again:?} {waits}: here {:?}, in the cloud {:?}, queue {:?}",
                 files_under(&device.watch_root),
                 files_under(&device.cloud.root),
                 device.runtime().state_db().list_queue_intents(8)
@@ -13655,7 +13661,7 @@ fn a_name_that_left_both_sides_stays_when_one_side_has_it_again() {
             };
             assert_eq!(files_under(&device.watch_root), names, "{again:?}");
             assert_eq!(files_under(&device.cloud.root), names, "{again:?}");
-            assert!(device.trash_is_empty(), "{again:?} {wait_ms}");
+            assert!(device.trash_is_empty(), "{again:?} {waits}");
         }
     }
 }

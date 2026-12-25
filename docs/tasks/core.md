@@ -1377,21 +1377,6 @@ Vapor's trash off, such a file is gone at once.
       that gets it. Done when a run on a commit from before the repair
       stops with `wrong-content`, and the same seed is green after it.
       2026-12-24.
-- [ ] P-216 (test) Let the latency run against Google Drive measure the link
-      first, and say when it is too slow. The run (`./scripts/perf.sh
-      --provider gdrive`, a leg of the release gate) compares each figure
-      with a budget, and a 5 MB file needs a fast link for that. On
-      2026-12-24 a weak Wi-Fi gave 1 to 8 Mbit/s: the 5 MB file took 11 to
-      21 s up in the median of three rounds, against a budget of 5.18 s, and
-      nothing in the report said why. The tool sends and reads a small file
-      and one of 5 MB, three times each, with no limit of a daemon, before
-      it starts the daemon. The difference is the speed of each direction.
-      60 Mbit/s are enough: the daemon takes 80 percent of the link there,
-      so the file costs it about 0.8 s, half of the room between the median
-      and the budget. A patch of the tool does this (about 60 lines in
-      `tools/soak/src/perf/cases.rs`). Done when the report holds both
-      speeds, and a run on a slow link stops with that reason and not with a
-      figure over its budget. 2026-12-24.
 - [ ] P-218 (test) Let the random test of real tools on Google Drive ask if
       each file is at its place
       (`core/daemon/src/runtime_drive_model_tests.rs`). It checks that no

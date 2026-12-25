@@ -298,9 +298,19 @@ tests is the tree that merges, and the tag step checks it.
      and prints the two commands that get the installer and start the
      gate with it. It stops too when GitHub does not answer.
      It then asks Google whether the sign-in of the dedicated test
-     account is good (`./scripts/e2e.sh --drive-check`), then runs the
-     format check (it changes no file), `lint`, `test`, and the e2e
-     suite once per provider the harness knows
+     account is good (`./scripts/e2e.sh --drive-check`).
+     The first leg is the latency cases against a folder of that account
+     (`./scripts/perf.sh --provider gdrive`): one change at a time, in
+     each direction. A case that fails, or a figure over its budget of
+     `maintainer-mac-gdrive`, fails the gate
+     (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
+     The cases need a link of 60 Mbit/s in each direction, and no other
+     leg does, so they run first: the link has to be good for a quarter
+     of an hour and not for the whole gate. The leg measures the link
+     before its cases. On a slower one it stops the gate and says so, and
+     `--resume` starts there again on a faster link.
+     Then the gate runs the format check (it changes no file), `lint`,
+     `test`, and the e2e suite once per provider the harness knows
      (`./scripts/e2e.sh --providers`). The
      Google Drive leg runs only here and by hand, never in CI. It
      needs the sign-in of the test account (`VAPOR_E2E_GDRIVE_TOKEN`)
@@ -332,11 +342,6 @@ tests is the tree that merges, and the tag step checks it.
      at its start, but the sign-in check at the start of the gate has
      stopped it before (`docs/development/soak-testing.md`, "Google
      Drive mode").
-     Then the latency cases run against a folder of the same account
-     (`./scripts/perf.sh --provider gdrive`): one change at a time, in
-     each direction. A case that fails, or a figure over its budget of
-     `maintainer-mac-gdrive`, fails the gate
-     (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
      The gate runs both Drive legs with `--no-skip`: a host that cannot
      run the soak cell or the latency cases fails the gate, where a run
      by hand reports a skip.
@@ -554,7 +559,7 @@ see a release that a person deleted. So the rules are:
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, the Google Drive latency cases, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.

@@ -23,7 +23,7 @@ use crate::perf::bench::{
     Bench, Dir, count_files, holds, is_large, payload, put_in_place, rss_bytes, write_file,
     write_large,
 };
-use crate::perf::budgets::percentile;
+use crate::perf::budgets::{median, percentile};
 use crate::throttle_file::Station;
 
 /// The window over which an idle daemon is read: the one that the idle
@@ -39,6 +39,14 @@ const HEAVY_SAMPLES: usize = 3;
 const GAP: Duration = Duration::from_millis(1_500);
 
 const MEBIBYTE: f64 = 1024.0 * 1024.0;
+
+/// The size of the large file of the `file-5mb` cases.
+const LARGE_FILE: usize = 5_000_000;
+/// What the link must give in each direction for the cases with Google
+/// Drive. The daemon takes 80 percent of the link on an idle host, so a
+/// [`LARGE_FILE`] costs it 0.8 s at this speed: less than the room
+/// between the median and the budget of `drive-file-5mb-up`.
+const LINK_MEGABITS: f64 = 60.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Change {
@@ -102,7 +110,7 @@ fn one_change(
             let (name, size) = match change {
                 Change::New => (format!("{folder}/f{index}.ts"), 300),
                 Change::Edit => (format!("{folder}/edited.ts"), 300 + index),
-                _ => (format!("{folder}/f{index}.bin"), 5_000_000),
+                _ => (format!("{folder}/f{index}.bin"), LARGE_FILE),
             };
             let bytes = payload(&stamp, size);
             if change == Change::FiveMegabytes && dir == Dir::Down {
@@ -260,7 +268,7 @@ fn one_drive_change(
             let (path, size) = match change {
                 Change::New => (format!("{folder}/f{index}.ts"), 300),
                 Change::Edit => (format!("{folder}/edited.ts"), 300 + index),
-                _ => (format!("{folder}/f{index}.bin"), 5_000_000),
+                _ => (format!("{folder}/f{index}.bin"), LARGE_FILE),
             };
             let bytes = payload(&stamp, size);
             match dir {
@@ -330,11 +338,76 @@ pub fn drive_changes(bench: &mut Bench, round: &mut Round) -> Result<(), Failure
     outcome
 }
 
+/// The speed of the link in Mbit/s, from the seconds that a small file and
+/// a [`LARGE_FILE`] took. What both cost is the requests, and the rest is
+/// the link. A link that is too fast to tell from the requests reads as
+/// 1 000 Mbit/s.
+fn megabits(small: &[f64], large: &[f64]) -> Option<f64> {
+    let transfer = median(large)? - median(small)?;
+    Some(LARGE_FILE as f64 * 8.0 / 1e6 / transfer.max(0.04))
+}
+
+/// Whether more samples of a direction would change nothing: the best of two or
+/// more is ten times too slow, and the verdict on all of them is "too slow".
+/// One sample says too little, because one slow answer or one refused request
+/// takes as long.
+fn is_far_too_slow(small: &[f64], large: &[f64]) -> bool {
+    let best = |values: &[f64]| values.iter().copied().min_by(f64::total_cmp);
+    large.len() > 1
+        && megabits(small, large).is_some_and(|speed| speed < LINK_MEGABITS)
+        && best(small)
+            .zip(best(large))
+            .and_then(|(small, large)| megabits(&[small], &[large]))
+            .is_some_and(|speed| speed < LINK_MEGABITS / 10.0)
+}
+
+/// Measures the link with no daemon on it, and puts it into the report. On
+/// a slow link the figures tell how slow the link is and nothing about the
+/// build, so the cases do not start.
+fn the_link_is_fast_enough(
+    side: &vapor_e2e::cloud::CloudSide,
+    round: &mut Round,
+) -> Result<(), Failure> {
+    let files = [("link/small.bin", 300), ("link/large.bin", LARGE_FILE)];
+    let mut up = [Vec::new(), Vec::new()];
+    let mut down = [Vec::new(), Vec::new()];
+    for index in 0..HEAVY_SAMPLES {
+        for (slot, (path, size)) in files.into_iter().enumerate() {
+            let bytes = payload(&format!("{path} {index} {:?}", SystemTime::now()), size);
+            let began = Instant::now();
+            side.write(path, &bytes)?;
+            up[slot].push(began.elapsed().as_secs_f64());
+            let began = Instant::now();
+            side.read(path)?;
+            down[slot].push(began.elapsed().as_secs_f64());
+        }
+        if is_far_too_slow(&up[0], &up[1]) || is_far_too_slow(&down[0], &down[1]) {
+            break;
+        }
+    }
+    side.remove("link")?;
+    let (up, down) = megabits(&up[0], &up[1])
+        .zip(megabits(&down[0], &down[1]))
+        .ok_or_else(|| Failure::new("the link has no sample"))?;
+    round.notes.push(format!(
+        "drive-changes: the link gave {up:.0} Mbit/s up and {down:.0} Mbit/s down"
+    ));
+    if up.min(down) < LINK_MEGABITS {
+        return Err(Failure::new(format!(
+            "the link is too slow to judge the build: {up:.0} Mbit/s up and {down:.0} Mbit/s \
+             down, and the cases need {LINK_MEGABITS:.0} in each direction. Run them again on a \
+             faster link"
+        )));
+    }
+    Ok(())
+}
+
 fn drive_changes_with(
     bench: &mut Bench,
     drive: &crate::drive::DriveCloud,
     round: &mut Round,
 ) -> Result<(), Failure> {
+    the_link_is_fast_enough(drive.side(), round)?;
     bench.start_running()?;
     let local = bench.local();
     let side = drive.side();
@@ -1107,4 +1180,33 @@ pub fn adapter(dir: &Path, round: &mut Round) -> Result<(), Failure> {
     }
     round.median("adapter-upload", uploads_ms)?;
     round.median("adapter-overhead", ratios)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_speed_of_the_link_leaves_out_what_the_requests_cost() {
+        // 5 MB are 40 Mbit. The requests cost 1.2 s in both files.
+        let speed = |small: &[f64], large: &[f64]| megabits(small, large).expect("a speed");
+        assert!((speed(&[1.2, 1.2, 1.2], &[1.7, 1.7, 1.7]) - 80.0).abs() < 0.01);
+        // One slow answer of Google Drive is not the link.
+        assert!((speed(&[1.2, 9.0, 1.2], &[1.7, 1.7, 30.0]) - 80.0).abs() < 0.01);
+        assert_eq!(speed(&[1.2], &[1.1]).round(), 1_000.0);
+        assert_eq!(megabits(&[], &[]), None);
+    }
+
+    #[test]
+    fn only_a_link_that_stays_slow_ends_the_measurement_early() {
+        // The first large file met a busy Google Drive. The link is fast.
+        assert!(!is_far_too_slow(&[1.2], &[9.2]));
+        assert!(!is_far_too_slow(&[1.2, 1.2], &[9.2, 1.7]));
+        // The weak link of a day on which a build looked three times slower.
+        assert!(is_far_too_slow(&[1.2, 1.2], &[9.2, 11.4]));
+        // One slow small file hides the slow link, so the third sample decides.
+        assert!(!is_far_too_slow(&[1.2, 16.0], &[8.0, 8.0]));
+        // Too slow for the cases, and not so slow that a third sample costs much.
+        assert!(!is_far_too_slow(&[1.2, 1.2], &[3.2, 3.4]));
+    }
 }

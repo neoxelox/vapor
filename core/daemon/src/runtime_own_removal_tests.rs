@@ -321,7 +321,7 @@ fn a_file_with_another_path_at_the_answer_of_its_removal_stays() {
         }
         for _ in 0..ticks_before_the_answer {
             device.tick(1_000);
-            waker.wait_timeout(Duration::from_millis(20));
+            waker.wait_for_a_worker(Duration::from_millis(20));
         }
         deleted.release();
         rest_with_workers(&mut device, &waker, &case);
@@ -357,7 +357,7 @@ fn a_newer_version_that_comes_down_as_the_removal_lands_stays() {
     device.cloud.remove(FILE);
     for _ in 0..20 {
         device.tick(1_000);
-        waker.wait_timeout(Duration::from_millis(20));
+        waker.wait_for_a_worker(Duration::from_millis(20));
     }
     downloaded.release();
     let files = at_rest_with_workers(&mut device, &waker, "a newer version");
