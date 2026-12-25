@@ -427,6 +427,10 @@ fn run_people(repo_root: &std::path::Path, people: u64, release: bool, built: bo
     }
     rounds.sort_by_key(|round| round.round);
     println!("[soak] {}", vapor_soak::driver::summary_of_rounds(&rounds));
+    if let Some(too_many) = vapor_soak::driver::too_many_beside(&rounds) {
+        println!("[soak] {too_many}");
+        worst = worse(worst, 1);
+    }
     ExitCode::from(worst)
 }
 
