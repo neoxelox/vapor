@@ -1299,6 +1299,7 @@ impl ReconcileWalker {
         let a_move_can_be_late = sync_mode == SyncMode::TwoWay && state_db.any_move_asked()?;
         let a_removal_can_be_open =
             sync_mode == SyncMode::TwoWay && state_db.any_removal_asked()?;
+        let an_upload_can_be_late = sync_mode == SyncMode::TwoWay && state_db.any_upload_asked()?;
         let another_folder_since = state_db.another_folder_in_a_list_since(directory, listed_at)?;
         for (name, pair) in pairs.iter() {
             let Some(remote) = pair.remote.as_ref() else {
@@ -1366,6 +1367,14 @@ impl ReconcileWalker {
                         moved.push((name.clone(), known_at, is_folder, id.to_string()));
                     }
                 }
+            }
+            if an_upload_can_be_late
+                && let Some(hash) = remote.content_hash.as_deref()
+                && let Some(row) = state_db.sync_index(&here)?
+                && row.remote_id.as_deref() == Some(id)
+                && row.content_hash == hash
+            {
+                state_db.end_uploads_that_are_not_in(id, listed_at)?;
             }
             if (a_move_can_be_late || a_removal_can_be_open) && !is_folder {
                 state_db.end_requests_that_an_object_outlived(id, &here, listed_at)?;
@@ -3896,6 +3905,10 @@ fn tagged_by_an_unrecorded_upload(
     remote: &RemoteEntry,
     index: Option<&crate::state_db::SyncIndexEntry>,
 ) -> Result<bool, WalkError> {
+    let hash = remote.content_hash.as_deref();
+    if crate::executor::upload_that_landed_late(state_db, index, remote.into(), hash).is_some() {
+        return Ok(true);
+    }
     let Some(op_id) = remote.op_id.as_deref() else {
         return Ok(false);
     };
@@ -6418,6 +6431,7 @@ mod tests {
             content_hash: None,
             op_id: None,
             id: None,
+            tag_is_of_a_move: false,
         }
     }
 

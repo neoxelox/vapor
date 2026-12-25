@@ -35,6 +35,8 @@ mod file_moved_over;
 mod file_numbers;
 #[path = "runtime_late_move_tests.rs"]
 mod late_moves;
+#[path = "runtime_late_upload_tests.rs"]
+mod late_uploads;
 #[path = "runtime_move_source_tests.rs"]
 mod move_sources;
 #[path = "runtime_own_removal_tests.rs"]
@@ -166,6 +168,15 @@ struct CloudBook {
     tag_with_no_answer: Option<String>,
     /// The next upload to this name lands, and its answer is lost.
     no_answer_for_an_upload_to: Option<String>,
+    /// The next upload into the object with this name gets no answer, and the
+    /// cloud makes it later ([`IdCloud::a_late_upload_lands`]).
+    makes_an_upload_late_to: Option<String>,
+    late_uploads: Vec<LateUpload>,
+    /// What the daemon told the provider of its writes with no recorded outcome:
+    /// the hash that the row had, the hash that went out, and the tag.
+    told_of_writes: Vec<(String, String, String)>,
+    /// The op-ids among them that came with the time of the upload.
+    told_with_a_time: std::collections::BTreeSet<String>,
     /// A folder that the plain look at a path still finds after it left,
     /// as a look from a record of some seconds ago does.
     folder_seen_before: Option<String>,
@@ -195,6 +206,13 @@ struct CloudBook {
     /// The most entries that a page of the feed holds; all of them
     /// when `None`.
     page_size: Option<usize>,
+}
+
+/// An upload that the cloud has in hand, and that the device gave up.
+struct LateUpload {
+    id: String,
+    op_id: String,
+    body: Vec<u8>,
 }
 
 /// A move in the cloud whose answer is a failure.
@@ -450,6 +468,21 @@ impl IdCloud {
         });
     }
 
+    /// The cloud makes the upload that it had in hand: the object gets the old
+    /// content and the tag of that upload, wherever it is by now. Returns its
+    /// path, or `None` when the object is gone.
+    fn a_late_upload_lands(&self) -> Option<String> {
+        let late = self.book().late_uploads.pop().expect("an upload in hand");
+        let place = self.path_of(&late.id)?;
+        let object = self.root.join(&place);
+        std::fs::write(&object, &late.body).expect("the old content");
+        let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
+        vapor_providers::tags::OpIdTagStore::new(Arc::new(native))
+            .write_op_id(&object, &late.op_id)
+            .expect("the tag of the upload");
+        Some(place)
+    }
+
     /// The same rename, with nothing in the feed for it.
     fn rename_with_no_feed_entry(&self, from: &str, to: &str) {
         let target = self.root.join(to);
@@ -590,6 +623,8 @@ struct IdSession {
     /// The object that had the name when an upload began. Google Drive writes
     /// into it, wherever it is by now.
     writes_into: Option<String>,
+    /// What the cloud makes later, with no answer now.
+    late: Option<LateUpload>,
 }
 
 impl IdSession {
@@ -611,6 +646,10 @@ impl TransferSession for IdSession {
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
         if let Some(sends) = &self.sends {
             sends.pass();
+        }
+        if let Some(late) = self.late.take() {
+            self.cloud.book().late_uploads.push(late);
+            return Err(ProviderError::transient("the cloud did not answer"));
         }
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
@@ -803,6 +842,7 @@ impl Provider for IdProvider {
                 content_hash: None,
                 op_id: None,
                 id: None,
+                tag_is_of_a_move: false,
             }));
         }
         let found = found.map(|entry| self.with_id(entry));
@@ -853,14 +893,20 @@ impl Provider for IdProvider {
         writes.pass();
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
+        let op_id = request.op_id.clone();
+        let body = std::fs::read(&request.local_source).unwrap_or_default();
         let inner = self.inner.begin_upload(request)?;
         drop(turn);
-        let (sends, landed, writes_into) = {
+        let (sends, landed, writes_into, late) = {
             let mut book = self.cloud.book();
             book.uploads += 1;
             let object = (!book.without_ids && self.cloud.root.join(&path).exists())
                 .then(|| book.id_of(&path));
-            (book.uploading.clone(), book.landed.clone(), object)
+            let is_late = object.is_some()
+                && (book.makes_an_upload_late_to.take_if(|name| *name == path)).is_some();
+            let late = object.clone().filter(|_| is_late);
+            let late = late.map(|id| LateUpload { id, op_id, body });
+            (book.uploading.clone(), book.landed.clone(), object, late)
         };
         Ok(Box::new(IdSession {
             inner: Some(inner),
@@ -870,6 +916,7 @@ impl Provider for IdProvider {
             sends: Some(sends),
             landed,
             writes_into,
+            late,
         }))
     }
     fn begin_download(
@@ -901,6 +948,7 @@ impl Provider for IdProvider {
             sends: None,
             landed,
             writes_into: None,
+            late: None,
         }))
     }
     fn delete(
@@ -1105,6 +1153,20 @@ impl Provider for IdProvider {
             root_changed: false,
             has_more: end < book.feed.len(),
         }))
+    }
+    fn note_unrecorded_write(
+        &self,
+        _path: &RemotePath,
+        base_hash: &str,
+        content_hash: &str,
+        op_id: &str,
+        sent_after: Option<SystemTime>,
+    ) {
+        if sent_after.is_some() {
+            self.cloud.book().told_with_a_time.insert(op_id.to_string());
+        }
+        let told = [base_hash, content_hash, op_id].map(str::to_string);
+        self.cloud.book().told_of_writes.push(told.into());
     }
     fn restore_remote_ids(&self, known: Vec<RemoteIdentity>) {
         *self.restored.lock().expect("restored") = known;
@@ -10398,6 +10460,7 @@ fn an_answer_does_not_act_on_a_look_at_the_cloud_from_an_earlier_round() {
                         content_hash: version.content_hash,
                         op_id: None,
                         id: None,
+                        tag_is_of_a_move: false,
                     }),
                     subtree: None,
                 })

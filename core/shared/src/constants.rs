@@ -264,6 +264,14 @@ pub mod state {
     /// removal has no known outcome. Written and removed as an entry of
     /// [`MOVE_ASKED_KEY_PREFIX`].
     pub const REMOVAL_ASKED_KEY_PREFIX: &str = "removal.unrecorded.";
+    /// The cloud objects that this device asked to write into by an upload that
+    /// has no known outcome. Written and removed as an entry of
+    /// [`MOVE_ASKED_KEY_PREFIX`].
+    pub const UPLOAD_ASKED_KEY_PREFIX: &str = "upload.unanswered.";
+    /// How many uploads into one object such an entry keeps. A device with no
+    /// connection tries again and again, and none of these tries may push out the
+    /// one that the cloud has in hand.
+    pub const UPLOADS_ON_RECORD_PER_OBJECT: usize = 16;
     /// How many requests for one object such an entry keeps when its kind says no
     /// other number, newest first: the cloud can carry out an earlier one, whose
     /// answer was lost, after a later one was sent.

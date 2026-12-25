@@ -2277,7 +2277,7 @@ impl Run {
             if self.let_others_go(held, Some(label)) {
                 return true;
             }
-            if held.is_none() && self.waits_for_a_worker() {
+            if self.waits_for_a_worker(held) {
                 continue;
             }
             self.tick(step_ms);
@@ -2285,15 +2285,45 @@ impl Run {
         false
     }
 
+    /// Lets `ms` go by, and every request with it.
+    fn run_for(&mut self, ms: u64) {
+        let until = self.device.now_ms + ms;
+        while self.device.now_ms < until {
+            self.let_others_go(None, None);
+            if self.waits_for_a_worker(None) {
+                continue;
+            }
+            self.tick((until - self.device.now_ms).min(1_000));
+        }
+    }
+
+    /// Lets everything happen that a late write leads to. The check for it gives the
+    /// engine a minute.
+    fn run_past_the_check(&mut self) {
+        self.run_for(80_000);
+    }
+
     /// Whether a request came from a worker that was busy with something else,
-    /// with no request at the gate. The worker gets some real time for it: a slow
-    /// disk must not let the clock of the test run ahead.
-    fn waits_for_a_worker(&self) -> bool {
+    /// with none but `held` at the gate. The worker gets some real time for it: a
+    /// slow disk must not let the clock of the test run ahead. Next to a held
+    /// request it gets less, because it can wait for a lock of that one.
+    fn waits_for_a_worker(&self, held: Option<u64>) -> bool {
         let work = self.device.running.as_ref().expect("the daemon runs");
         let work = work.runtime.staged_executor.work_in_flight();
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while work.jobs() > 0 && std::time::Instant::now() < until {
-            if !self.drive.gate.state().waiting.is_empty() {
+        let at_the_gate = || {
+            let state = self.drive.gate.state();
+            let of_the_pool = |(ticket, one): (&u64, &Waiting)| {
+                let is_held = Some(*ticket) == held;
+                (is_held && one.of_the_pool, !is_held)
+            };
+            let all: Vec<_> = state.waiting.iter().map(of_the_pool).collect();
+            let held = all.iter().filter(|(is_held, _)| *is_held).count();
+            (held, all.iter().any(|(_, is_another)| *is_another))
+        };
+        let limit = Duration::from_millis(if held.is_some() { 50 } else { 10_000 });
+        let until = std::time::Instant::now() + limit;
+        while work.jobs() > at_the_gate().0 && std::time::Instant::now() < until {
+            if at_the_gate().1 {
                 return true;
             }
             std::thread::yield_now();
@@ -2357,7 +2387,12 @@ impl Run {
     fn come_to_rest(&mut self) -> Result<(), String> {
         let mut quiet = 0;
         for round in 0..900 {
-            let step = if round < 40 { 1_000 } else { 6_000 };
+            // The check for a late write gives the engine a minute.
+            let step = if round < 40 && quiet < 2 {
+                1_000
+            } else {
+                6_000
+            };
             let written = self.drive.book().writes.len();
             let nothing_active = self.tick(step);
             // A poll of the feed comes in most rounds. It is no work.
@@ -3986,6 +4021,302 @@ fn a_version_that_an_upload_replaced_comes_back_when_its_folder_leaves() {
         }
         for line in run.judge() {
             wrong += &format!("\n{step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Google Drive does a save long after this device gave it up. The user saved the
+/// file again in that time, and the newer save is up. The late one goes over it in
+/// the cloud. It is a write of this device, so the newer save goes over it again.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_save_of_this_device_gives_way_to_the_newer_one() {
+    let mut wrong = String::new();
+    for step_ms in [250, 1_000] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("the object");
+        let save = format!("PATCH files/{object}");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        assert!(run.run_up_to(&save, None, step_ms), "no first save");
+        run.let_go(run.waiting(&save), Fault::Late(40_000));
+        run.step(Who::Here, &write("src/main.rs", "own h00002"));
+        assert!(run.run_up_to(&save, None, step_ms), "no second save");
+        run.let_go(run.waiting(&save), Fault::None);
+        for line in run.judge() {
+            wrong += &format!("\n{step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The answer of a save does not come, and Google Drive makes the write later, over a
+/// save of another device. That version stays, whatever this device did in between: it
+/// sent the save again, it stopped, or it had no connection.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_version_that_a_late_save_goes_over_stays() {
+    const LATE_MS: u64 = 30_000;
+    let mut wrong = String::new();
+    for between in ["sent again", "sent again, and a stop", "no connection"] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        let change = format!("PATCH files/{object}");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        assert!(run.run_up_to(&change, None, 250), "no upload");
+        let upload = run.waiting(&change);
+        run.let_go(upload, Fault::Late(LATE_MS));
+        let lands_at = run.device.now_ms + LATE_MS;
+        if between == "no connection" {
+            // The record of the upload is on the disk, and then nothing.
+            run.tick(250);
+            run.drive.gate.set_open(true);
+            run.device.stop();
+            run.drive.book().now_ms = lands_at - 60;
+        } else {
+            run.run_for(LATE_MS - 2_000);
+            if between.ends_with("a stop") {
+                run.step(Who::Here, &Step::Restart);
+            }
+            while run.device.now_ms + 250 < lands_at {
+                run.run_for(250);
+            }
+        }
+        run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+        if between == "no connection" {
+            run.drive.book().now_ms = lands_at;
+            run.drive.do_what_is_late();
+            run.device.now_ms = lands_at + 1_000;
+            run.start();
+        }
+        run.run_past_the_check();
+        for line in run.judge() {
+            wrong += &format!("\n{between}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same while both texts of a conflict are kept: the version of the other device
+/// comes down, and the index has no row for the file yet.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_version_that_a_late_save_goes_over_stays_while_a_conflict_ends() {
+    const LATE_MS: u64 = 60_000;
+    let mut wrong = String::new();
+    for goes_first in [false, true] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        let change = format!("PATCH files/{object}");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        assert!(run.run_up_to(&change, None, 250), "no upload");
+        let upload = run.waiting(&change);
+        run.let_go(upload, Fault::Late(LATE_MS));
+        let lands_at = run.device.now_ms + LATE_MS;
+        run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+        let download = run.run_until_it_comes_down("src/main.rs");
+        assert!(run.device.now_ms < lands_at, "the save landed too early");
+        while run.device.now_ms + 250 < lands_at {
+            run.let_others_go(Some(download), None);
+            run.tick(250);
+        }
+        run.step(Who::Cloud, &write("src/main.rs", "own c00002"));
+        if goes_first {
+            run.let_go(download, Fault::None);
+        }
+        run.tick(250);
+        if !goes_first {
+            run.let_go(download, Fault::None);
+        }
+        run.run_past_the_check();
+        for line in run.judge() {
+            wrong += &format!("\nthe download goes first {goes_first}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A late save lands, and something happens before this device hears of it: the file
+/// gets another name here or by another device, or this device is away for days. The
+/// newer save stays.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_save_that_is_heard_of_later_gives_way_to_the_newer_one() {
+    const THREE_DAYS_MS: u64 = 3 * 24 * 60 * 60 * 1_000;
+    let mut wrong = String::new();
+    for then in [
+        "nothing, after three days",
+        "renamed here",
+        "renamed here after a stop",
+        "renamed by another device",
+        "removed here, after three days",
+        "another object with the same text before",
+        "the old text by another device",
+    ] {
+        let mut run = Run::in_sync();
+        let path = |name: &str| name.to_string();
+        if then.starts_with("another object") {
+            let text = Run::bodies_at(&run.device.local("src/main.rs")).remove(0);
+            let text = String::from_utf8(text).expect("text");
+            run.step(Who::Cloud, &Step::Remove(path("src/main.rs")));
+            run.step(Who::Cloud, &write("src/main.rs", &text));
+            run.run_for(20_000);
+        }
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        let change = format!("PATCH files/{object}");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        assert!(run.run_up_to(&change, None, 250), "{then}: no upload");
+        let upload = run.waiting(&change);
+        // The other device saves the old text on purpose, and no late save lands.
+        let on_purpose = then.starts_with("the old text");
+        run.let_go(
+            upload,
+            Fault::Late(if on_purpose { u64::MAX / 4 } else { 60_000 }),
+        );
+        let lands_at = run.device.now_ms + 60_000;
+        run.step(Who::Here, &write("src/main.rs", "own h00002"));
+        run.run_for(50_000);
+        // The feed gives nothing before the rest has happened.
+        run.drive.book().lag_ms = 8_000;
+        let away = !(then == "renamed here" || then.starts_with("another object") || on_purpose);
+        if away {
+            run.drive.gate.set_open(true);
+            run.device.stop();
+            run.drive.book().now_ms = lands_at;
+            run.drive.do_what_is_late();
+        } else {
+            while run.device.now_ms < lands_at {
+                run.run_for(250);
+            }
+        }
+        let mut last = Some("src/main.rs");
+        match then {
+            "renamed here" | "renamed here after a stop" => {
+                run.step(
+                    Who::Here,
+                    &Step::Rename(path("src/main.rs"), path("src/other.rs")),
+                );
+                last = Some("src/other.rs");
+            }
+            "renamed by another device" => {
+                let mut book = run.drive.book();
+                let file = book.objects.get_mut(&object).expect("the object");
+                file.name = "other.rs".to_string();
+                let tag = "another-device-op-1";
+                file.properties
+                    .insert("vaporOpId".to_string(), tag.to_string());
+                let mark = md5_of(tag.as_bytes());
+                file.properties.insert("vaporMoved".to_string(), mark);
+                book.note(&object);
+                last = Some("src/other.rs");
+            }
+            _ if on_purpose => {
+                let mut book = run.drive.book();
+                book.write(&object, b"own h00001".to_vec());
+                let file = book.objects.get_mut(&object).expect("the object");
+                // The mark of an earlier move stays, as Google Drive keeps it.
+                let mark = md5_of(b"another-device-op-1");
+                file.properties.insert("vaporMoved".to_string(), mark);
+                let tag = "another-device-op-2".to_string();
+                file.properties.insert("vaporOpId".to_string(), tag);
+                book.note(&object);
+            }
+            "removed here, after three days" => {
+                run.step(Who::Here, &Step::Remove(path("src/main.rs")));
+                last = None;
+            }
+            _ => {}
+        }
+        if away {
+            run.device.now_ms = lands_at;
+            if then.contains("three days") {
+                run.device.now_ms += THREE_DAYS_MS;
+            }
+            run.start();
+        }
+        run.run_past_the_check();
+        run.drive.late.lock().expect("requests").clear();
+        for line in run.judge() {
+            // The harness does not know that the other device took the newer text away.
+            if !on_purpose {
+                wrong += &format!("\n{then}: {line}");
+            }
+        }
+        let (here, there) = run.both_sides();
+        let of_this_file = |files: &Files| -> Files {
+            let is_it = |name: &String| name.contains("main") || name.contains("other");
+            files
+                .iter()
+                .filter(|(name, _)| is_it(name))
+                .cloned()
+                .collect()
+        };
+        let expected: Files = last
+            .map(|name| {
+                (
+                    name.to_string(),
+                    format!("own h0000{}", if on_purpose { 1 } else { 2 }),
+                )
+            })
+            .into_iter()
+            .collect();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            let files = of_this_file(&files);
+            if files != expected {
+                wrong += &format!("\nNOT THE NEWEST {then}, {side}: {files:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user saves, closes the lid, and goes on at another computer. The late save has
+/// gone over the newer one by then, and the other computer builds on the older text.
+/// Both the newest text and the newer save of this device stay.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_under_a_late_one_stays_when_another_device_goes_on() {
+    let mut wrong = String::new();
+    for stops in [false, true] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        let change = format!("PATCH files/{object}");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        assert!(run.run_up_to(&change, None, 250), "no upload");
+        let upload = run.waiting(&change);
+        run.let_go(upload, Fault::Late(60_000));
+        let lands_at = run.device.now_ms + 60_000;
+        run.step(Who::Here, &write("src/main.rs", "own h00002"));
+        run.run_for(50_000);
+        // The device sleeps, or it is off.
+        if stops {
+            run.drive.gate.set_open(true);
+            run.device.stop();
+        }
+        run.drive.book().now_ms = lands_at;
+        run.drive.do_what_is_late();
+        run.drive.book().now_ms = lands_at + 30_000;
+        run.drive.book().write(&object, b"own c00001".to_vec());
+        run.device.now_ms = lands_at + 60_000;
+        if stops {
+            run.start();
+        }
+        run.run_past_the_check();
+        run.rest("the end");
+        let (here, there) = run.both_sides();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            let of_it = files.iter().filter(|(name, _)| name.contains("main"));
+            let of_it: Vec<(&str, &str)> = of_it
+                .map(|(name, body)| (name.as_str(), body.as_str()))
+                .collect();
+            let is_right = matches!(
+                of_it[..],
+                [("src/main.rs", "own c00001"), (copy, "own h00002")]
+                    if copy.starts_with("src/main~conflict-replaced-")
+            );
+            if !is_right {
+                wrong += &format!("\nstops {stops}, {side}: {of_it:?}");
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

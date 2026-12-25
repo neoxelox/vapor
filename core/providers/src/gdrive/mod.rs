@@ -771,6 +771,16 @@ impl GdFile {
         let properties = self.app_properties.as_ref()?;
         properties.get(OP_ID_PROPERTY).map(String::as_str)
     }
+
+    /// Whether a move left that tag ([`OP_MOVED_PROPERTY`]).
+    fn tag_is_of_a_move(&self) -> bool {
+        let mark = self
+            .app_properties
+            .as_ref()
+            .and_then(|properties| properties.get(OP_MOVED_PROPERTY));
+        self.tag()
+            .is_some_and(|tag| mark.is_some_and(|mark| *mark == moved_mark(tag)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -930,10 +940,11 @@ struct ReplacedCheck {
     /// milliseconds since the Unix epoch. For a record from before the
     /// commit, when the upload last looked at the file.
     landed_at_ms: u64,
-    /// Set in a record from before the commit: when Drive answered
-    /// the last look at the file, on the clock of Drive. Nobody
-    /// measured that commit, and the time of the version it wrote says
-    /// how long it took.
+    /// Set in a record from before the commit, and in the one of a
+    /// commit whose answer did not come: when Drive answered the last
+    /// look at the file, on the clock of Drive. Nobody measured such a
+    /// commit. In the first record, the time of the version that it wrote
+    /// says how long it took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     looked_at_ms: Option<u64>,
     /// A time on the clock of this device after which the upload left:
@@ -955,9 +966,89 @@ struct ReplacedCheck {
     /// its commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     own_revision_id: Option<String>,
+    /// The upload got no answer, and the versions of the file hold none that it
+    /// wrote. Drive can still make that write ([`LATE_WRITE_WITHIN`]). Until
+    /// then the check asks for nothing, and the feed wakes it when it names the
+    /// file ([`ReplacedState::waiting`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    late: Option<Box<LateWrite>>,
+}
+
+/// What a check knows of a write that Drive can make long after the upload was
+/// given up.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LateWrite {
+    /// The feed named the file since the last list: the write can be there.
+    may_be_in: bool,
+    /// When Drive gave the last list of versions, which did not hold the write, on
+    /// the clock of Drive.
+    listed_at_ms: Option<u64>,
+    /// The time of the newest version in that list.
+    newest_ms: Option<u64>,
+    /// The ids of the last versions that this device wrote since. A late write that
+    /// goes over one of them takes nothing away from another device, also after a
+    /// stop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own_since: Vec<String>,
+    /// The ids of the versions that later tries of the same text wrote. None of them
+    /// is the late write, however many saves came after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    same_text: Vec<String>,
+}
+
+impl LateWrite {
+    fn note_an_own_version(&mut self, id: &str, has_the_same_text: bool) {
+        let ids = match has_the_same_text {
+            true => &mut self.same_text,
+            false => &mut self.own_since,
+        };
+        ids.retain(|known| known != id);
+        ids.push(id.to_string());
+        let too_many = ids.len().saturating_sub(OWN_VERSIONS_SINCE_MAX);
+        ids.drain(..too_many);
+    }
 }
 
 impl ReplacedCheck {
+    /// This check, for the time in which it waits. `revisions` does not hold its
+    /// write.
+    fn waits_after(
+        &self,
+        revisions: &[GdRevision],
+        own_writes: &[WrittenVersion<'_>],
+        saves: &[WrittenVersion<'_>],
+        drive_ahead_ms: Option<i64>,
+    ) -> Self {
+        let mut late = LateWrite {
+            may_be_in: false,
+            listed_at_ms: drive_ahead_ms
+                .map(|ahead| epoch_millis_now().saturating_add_signed(ahead)),
+            newest_ms: revisions.iter().filter_map(version_time_ms).max(),
+            ..*self.late.clone().unwrap_or_default()
+        };
+        for revision in revisions {
+            let has_the_same_text = revision.md5_checksum.as_deref() == Some(&self.own_md5);
+            // The late write of another try is known too, and it is no save.
+            if is_a_known_write(revision, if has_the_same_text { own_writes } else { saves }) {
+                late.note_an_own_version(&revision.id, has_the_same_text);
+            }
+        }
+        Self {
+            late: Some(Box::new(late)),
+            ..self.clone()
+        }
+    }
+
+    /// Whether Drive makes the write of this check no more, at `now`.
+    fn is_too_old_to_wait(&self, now: SystemTime) -> bool {
+        let now_ms = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        // A clock that was ahead gives no check more time.
+        now_ms.abs_diff(u128::from(self.landed_at_ms)) > LATE_WRITE_WITHIN.as_millis()
+    }
+
     /// What the upload meant to replace, as the check looks for it.
     fn base(&self) -> WrittenVersion<'_> {
         WrittenVersion {
@@ -1045,6 +1136,13 @@ pub(crate) fn follow_up_records_of_each_kind(now_ms: u64) -> Vec<String> {
             sent_after_ms: Some(now_ms),
             base_revision_id: Some("revision-1".to_string()),
             own_revision_id: Some("revision-2".to_string()),
+            late: Some(Box::new(LateWrite {
+                may_be_in: true,
+                listed_at_ms: Some(now_ms),
+                newest_ms: Some(now_ms),
+                own_since: vec!["revision-3".to_string()],
+                same_text: vec!["revision-4".to_string()],
+            })),
         }),
         FollowUpRecord::ReplacedCheckAtPath(ReplacedCheckAtPath {
             root_id: "root-id".to_string(),
@@ -1203,9 +1301,129 @@ struct ReplacedState {
     /// The check whose copy the engine runs as a transfer
     /// ([`Provider::take_owed_transfer`]). One copy is out at a time.
     copying: Option<Arc<ReplacedOrigin>>,
+    /// The checks whose write Drive can still make. They are not in
+    /// the line: they hold up no other check, and they ask for nothing.
+    waiting: Vec<WaitingCheck>,
+}
+
+#[derive(Debug)]
+struct WaitingCheck {
+    check: ReplacedCheck,
+    record: String,
+    /// When the feed named the file, on the clock that does not jump.
+    named_at: Option<std::time::Instant>,
+}
+
+impl WaitingCheck {
+    fn is_named(&mut self) {
+        self.check.late.get_or_insert_default().may_be_in = true;
+        self.named_at.get_or_insert_with(crate::time::instant);
+    }
 }
 
 impl ReplacedState {
+    /// Puts `check` among the ones that wait, in place of its stored `record`.
+    fn wait_for_the_feed(&mut self, check: ReplacedCheck, record: &str) {
+        let new = ReplacedOrigin::new(FollowUpRecord::ReplacedCheck(check.clone())).record;
+        self.replace_the_record(record, &new);
+        self.waiting.push(WaitingCheck {
+            check,
+            record: new,
+            named_at: None,
+        });
+        if self.waiting.len() > WAITING_CHECKS_MAX {
+            // One that the feed named is the most likely to have its write.
+            let oldest = (0..self.waiting.len()).min_by_key(|at| {
+                let entry = &self.waiting[*at];
+                (entry.named_at.is_some(), entry.check.landed_at_ms)
+            });
+            let oldest = oldest.map(|at| self.waiting.remove(at));
+            (self.changes).extend(oldest.map(|oldest| FollowUpChange::Finished(oldest.record)));
+        }
+    }
+
+    /// The daemon hears of the new record first: whenever it stops between the
+    /// two, it holds one.
+    fn replace_the_record(&mut self, old: &str, new: &str) {
+        if old != new {
+            let [old, new] = [old, new].map(str::to_string);
+            self.changes.push(FollowUpChange::Started(new));
+            self.changes.push(FollowUpChange::Finished(old));
+        }
+    }
+
+    /// Changes each waiting check that `which` names, and its stored record.
+    /// Returns whether there is one.
+    fn change_waiting(
+        &mut self,
+        which: impl Fn(&ReplacedCheck) -> bool,
+        change: impl Fn(&mut WaitingCheck),
+    ) -> bool {
+        let mut found = false;
+        let mut waiting = std::mem::take(&mut self.waiting);
+        for entry in waiting.iter_mut().filter(|entry| which(&entry.check)) {
+            found = true;
+            change(entry);
+            let check = FollowUpRecord::ReplacedCheck(entry.check.clone());
+            let new = ReplacedOrigin::new(check).record;
+            self.replace_the_record(&entry.record, &new);
+            entry.record = new;
+        }
+        self.waiting = waiting;
+        found
+    }
+
+    /// Whether another upload of the same text into the same file got no answer
+    /// either, and its check has not ended.
+    fn has_another_try_of(&self, check: &ReplacedCheck) -> bool {
+        let in_the_line = self
+            .queue
+            .iter()
+            .filter_map(|entry| match &entry.origin.check {
+                FollowUpRecord::ReplacedCheck(check) => Some(check),
+                FollowUpRecord::ReplacedCheckAtPath(_) => None,
+            });
+        let waiting = self.waiting.iter().map(|entry| &entry.check);
+        in_the_line.chain(waiting).any(|other| {
+            other.file_id == check.file_id
+                && other.own_md5 == check.own_md5
+                && other.op_id != check.op_id
+                && other.own_revision_id.is_none()
+        })
+    }
+
+    /// Takes up the waiting checks whose file the feed named, once the engine had
+    /// its time. One whose write Drive makes no more looks one last time in the same
+    /// way: this device can have been away. Returns the file and the content of the
+    /// write of each of them.
+    fn take_up_the_waiting(
+        &mut self,
+        engine_repairs_within: Duration,
+        now: SystemTime,
+    ) -> Vec<(String, String)> {
+        let mut known = Vec::new();
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.retain_mut(|entry| {
+            if entry.check.is_too_old_to_wait(now) {
+                entry.named_at.get_or_insert_with(crate::time::instant);
+            }
+            let is_due = |at: std::time::Instant| crate::time::since(at) >= engine_repairs_within;
+            if !entry.named_at.is_some_and(is_due) {
+                return true;
+            }
+            known.push((entry.check.file_id.clone(), entry.check.own_md5.clone()));
+            let check = FollowUpRecord::ReplacedCheck(entry.check.clone());
+            self.queue.push_back(ReplacedEntry {
+                origin: Arc::new(ReplacedOrigin::new(check)),
+                work: ReplacedWork::Check,
+                attempts: 0,
+            });
+            false
+        });
+        self.waiting = waiting;
+        known
+    }
+
     /// Whether a check for the write of `check` has not ended yet: one
     /// in the line, the one a poll works on, or the one whose copy is
     /// out.
@@ -1433,7 +1651,7 @@ impl TransferSession for RevisionCopySession {
             },
             // A copy has nothing to wait for. It goes to the end of the
             // line like a piece that failed.
-            Ok(Advance::Later) => {
+            Ok(Advance::Later | Advance::Waits(_)) => {
                 self.give_back(vec![(work, attempts)], true);
                 Err(ProviderError::transient(
                     "the copy of a replaced version waits for a later turn",
@@ -1488,10 +1706,78 @@ struct CopyTarget {
     name: String,
 }
 
+/// Whether `revision` is the version that the upload `own` wrote. An upload with no
+/// answer goes by its content, and another upload of this device can have sent the
+/// same content: the ids that this device knows tell the two apart.
+fn is_the_write_of(
+    own: WrittenVersion<'_>,
+    revision: &GdRevision,
+    own_writes: &[WrittenVersion<'_>],
+) -> bool {
+    own.is(revision) && !(own.id.is_none() && is_a_known_write(revision, own_writes))
+}
+
+/// The versions that the write `own`, which got no answer, can have gone over when
+/// Drive made it late. A write goes over one version: the one that had the name at
+/// that moment.
+///
+/// - Drive dated the write when it made it. That version is the one right before it.
+/// - Drive dated the write when it had the bytes, long before it made it. A list
+///   that did not hold the write yet says so. Each version that is as new as the
+///   newest one of that list can be the one then.
+///
+/// `can_be_missing` says of a version whether it can be on no side then.
+fn versions_under_a_late_write(
+    revisions: &[GdRevision],
+    own: &GdRevision,
+    late: Option<&LateWrite>,
+    left_after: Option<u64>,
+    is_the_base: impl Fn(&GdRevision) -> bool,
+    can_be_missing: impl Fn(&GdRevision) -> bool,
+) -> Vec<GdRevision> {
+    let is_not_before = |revision: &GdRevision, since: Option<u64>| {
+        let at = version_time_ms(revision);
+        at.zip(since).is_some_and(|(at, since)| at >= since)
+    };
+    let slack = u64::try_from(REPLACED_VERSION_SLACK_BEFORE.as_millis()).unwrap_or(u64::MAX);
+    let since_the_look = left_after.map(|at| at.saturating_sub(slack));
+    let own_at = revisions.iter().position(|revision| revision.id == own.id);
+    // With no time of the look, what is listed after the base is no history.
+    let right_before = own_at.and_then(|at| {
+        let revision = revisions[..at].last()?;
+        let is_no_history = match since_the_look {
+            Some(_) => is_not_before(revision, since_the_look),
+            None => revisions[..at - 1].iter().any(&is_the_base),
+        };
+        is_no_history.then_some(revision)
+    });
+    let made_after_a_list = late.filter(|late| !is_not_before(own, late.listed_at_ms));
+    let since_the_list = revisions.iter().filter(|revision| {
+        made_after_a_list.is_some_and(|late| is_not_before(revision, late.newest_ms))
+    });
+    let mut under: Vec<GdRevision> = Vec::new();
+    for revision in since_the_list.chain(right_before) {
+        if can_be_missing(revision) && !under.iter().any(|known| known.id == revision.id) {
+            under.push(revision.clone());
+        }
+    }
+    under
+}
+
+/// Whether `revision` is one of `writes`, by its id.
+fn is_a_known_write(revision: &GdRevision, writes: &[WrittenVersion<'_>]) -> bool {
+    writes
+        .iter()
+        .any(|write| write.id == Some(revision.id.as_str()))
+}
+
 /// What one piece of [`ReplacedWork`] leaves to do.
 enum Advance {
     /// The piece ended, and these pieces follow it.
     Then(Vec<ReplacedWork>),
+    /// The write of the check is not in the list of versions and can come late:
+    /// the check waits for the feed.
+    Waits(Box<ReplacedCheck>),
     /// The piece cannot be done yet, and nothing failed: it is asked
     /// again at a later poll.
     Later,
@@ -1566,6 +1852,19 @@ const COMMIT_AFTER_ITS_BYTES: Duration = Duration::from_secs(3);
 /// of those reads took 1.7 seconds, and this is room on top of it.
 const OWN_VERSION_LISTED_WITHIN: Duration = Duration::from_secs(10);
 
+/// How long after an upload that got no answer Drive can still make its write.
+const LATE_WRITE_WITHIN: Duration =
+    Duration::from_millis(vapor_shared::constants::state::REQUEST_LANDS_WITHIN_MILLIS);
+/// How long a waiting check gives the engine after the feed named the file. The
+/// engine sees the late write too. When it has the version that the write went
+/// over, it puts that one back, and nothing is left to keep.
+const ENGINE_REPAIRS_WITHIN: Duration = Duration::from_secs(60);
+/// How many checks wait at most. A stop that cuts an upload before its commit
+/// leaves one, and most of them never get a write.
+const WAITING_CHECKS_MAX: usize = 256;
+/// How many ids of later versions of this device a waiting check keeps.
+const OWN_VERSIONS_SINCE_MAX: usize = 4;
+
 /// When Drive answered the last look of an upload at a file, and on
 /// which clock.
 #[derive(Clone, Copy, Debug)]
@@ -1612,11 +1911,13 @@ const OWN_MOVES_MAX: usize = 512;
 
 /// One upload that this provider made: the file, what it wrote, and
 /// the id of the version when the answer of the commit gave one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct OwnWrite {
     file_id: String,
     md5: String,
     revision_id: Option<String>,
+    /// The upload with no answer whose check found this version.
+    found_for: Option<String>,
 }
 
 impl OwnWrite {
@@ -1642,12 +1943,22 @@ struct SameMoment {
     /// and are not the base: another writer put that content back.
     /// Only a check that knows the base by its id finds them. The
     /// upload meant to replace that content, so none of them is kept
-    /// as a copy. One of them can hold the name, and then the upload's
-    /// own version was replaced unseen.
+    /// as a copy, but for the one that a late write went over
+    /// ([`versions_under_a_late_write`]). One of them can hold the name,
+    /// and then the upload's own version was replaced unseen.
     base_again: Vec<GdRevision>,
 }
 
 impl SameMoment {
+    /// Adds versions that another writer made, each one time.
+    fn add(&mut self, others: impl IntoIterator<Item = GdRevision>) {
+        for revision in others {
+            if !self.others.iter().any(|known| known.id == revision.id) {
+                self.others.push(revision);
+            }
+        }
+    }
+
     /// Whether the list shows no write of another writer at that
     /// moment: nothing was replaced unseen.
     fn has_one_writer(&self) -> bool {
@@ -1766,7 +2077,8 @@ fn versions_of_the_same_moment(
     // sets the time the file has on its disk).
     let md5 = |revision: &GdRevision| revision.md5_checksum.clone().unwrap_or_default();
     let time_ms = |revision: &GdRevision| version_time_ms(revision).map(u128::from);
-    let Some(own_at) = revisions.iter().rposition(|revision| own.is(revision)) else {
+    let is_own = |revision: &GdRevision| is_the_write_of(own, revision, own_writes);
+    let Some(own_at) = revisions.iter().rposition(is_own) else {
         return SameMoment::default();
     };
     // The base is listed before the upload when Drive gave both their
@@ -2098,6 +2410,8 @@ pub struct GoogleDriveProvider {
     own_moves: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// [`OWN_VERSION_LISTED_WITHIN`], as a value that a test can set.
     own_version_listed_within: Duration,
+    /// [`ENGINE_REPAIRS_WITHIN`], as a value that a test can set.
+    engine_repairs_within: Duration,
     /// The creates of this provider whose checks are owed, and what
     /// its uploads write into at this moment ([`twins`]). An upload
     /// and the creation of a folder add to it, and the changes poll
@@ -2158,6 +2472,7 @@ impl GoogleDriveProvider {
             own_writes: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             own_moves: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             own_version_listed_within: OWN_VERSION_LISTED_WITHIN,
+            engine_repairs_within: ENGINE_REPAIRS_WITHIN,
             twins: Arc::default(),
             twins_running: Mutex::new(()),
             deletions: Arc::default(),
@@ -2287,6 +2602,16 @@ impl GoogleDriveProvider {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
+        let known = self
+            .replaced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_up_the_waiting(self.engine_repairs_within, crate::time::wall());
+        // Hours can be between the upload and this moment. The saves of this device
+        // since then can have pushed it out of the memory.
+        for (file_id, own_md5) in known {
+            self.remember_own_write(&file_id, &own_md5);
+        }
         for _ in 0..REPLACED_WORK_PER_POLL {
             let next = {
                 let mut state = self
@@ -2320,6 +2645,15 @@ impl GoogleDriveProvider {
                     Ok(Advance::Later) => {
                         waits = true;
                         vec![(work, attempts)]
+                    }
+                    Ok(Advance::Waits(check)) => {
+                        let mut state = self
+                            .replaced
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.running = None;
+                        state.wait_for_the_feed(*check, &origin.record);
+                        continue;
                     }
                     Err(error) => {
                         waits = error.kind != vapor_shared::ProviderErrorKind::NotFound;
@@ -2495,12 +2829,53 @@ impl GoogleDriveProvider {
                     .zip(drive_ahead_ms)
                     .map(|(at, ahead)| at.saturating_add_signed(ahead));
                 let left_after = check.looked_at_ms.or(sent_after_on_drive);
+                let own_writes: Vec<OwnWrite> = self
+                    .own_writes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .filter(|write| write.file_id == *file_id)
+                    .filter(|write| write.found_for.as_ref() != Some(op_id))
+                    .cloned()
+                    .collect();
+                let late = check.late.iter();
+                let own_versions =
+                    late.flat_map(|late| late.own_since.iter().chain(&late.same_text));
+                let own_versions = own_versions.map(|id| WrittenVersion {
+                    md5: "",
+                    id: Some(id),
+                });
+                // The ones whose answer named the version.
+                let saves: Vec<WrittenVersion<'_>> = (own_writes.iter())
+                    .filter(|write| write.found_for.is_none() && write.revision_id.is_some())
+                    .map(OwnWrite::version)
+                    .chain(own_versions)
+                    .collect();
+                let own_writes: Vec<WrittenVersion<'_>> =
+                    (own_writes.iter().map(OwnWrite::version))
+                        .chain(saves.iter().copied())
+                        .collect();
                 let own_is_listed = revisions.iter().any(|revision| {
-                    own.is(revision)
+                    is_the_write_of(own, revision, &own_writes)
                         && left_after.is_none_or(|after| {
                             version_time_ms(revision).is_none_or(|at| at >= after)
                         })
                 });
+                let waits = || {
+                    Advance::Waits(Box::new(check.waits_after(
+                        &revisions,
+                        &own_writes,
+                        &saves,
+                        drive_ahead_ms,
+                    )))
+                };
+                if !own_is_listed && check.late.is_some() {
+                    // The feed named the file for another change.
+                    return Ok(match check.is_too_old_to_wait(crate::time::wall()) {
+                        true => Advance::done(),
+                        false => waits(),
+                    });
+                }
                 if !own_is_listed {
                     // The write did not land, or the list is behind
                     // it. One read does not say which: the check asks
@@ -2517,6 +2892,10 @@ impl GoogleDriveProvider {
                     if crate::time::since(*first) < self.own_version_listed_within {
                         return Ok(Advance::Later);
                     }
+                    // With no answer, Drive can still make the write.
+                    if own.id.is_none() && !check.is_too_old_to_wait(crate::time::wall()) {
+                        return Ok(waits());
+                    }
                     if check.sent_after_ms.is_some() {
                         // A stop cut the upload before its commit,
                         // which is common at a start.
@@ -2532,28 +2911,93 @@ impl GoogleDriveProvider {
                     }
                     return Ok(Advance::done());
                 }
-                let own_writes: Vec<OwnWrite> = self
-                    .own_writes
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .iter()
-                    .filter(|write| write.file_id == *file_id)
-                    .cloned()
-                    .collect();
-                let own_writes: Vec<WrittenVersion<'_>> =
-                    own_writes.iter().map(OwnWrite::version).collect();
                 // A time of this device that Drive could not put on its
                 // own clock bounds nothing: a device clock that is
                 // behind would widen the moment. The commit then counts
                 // as one that left no record.
                 let commit = match (left_after, check.sent_after_ms) {
+                    // An upload whose answer was lost measured how long it waited for
+                    // it. The write can have come at any moment of that time.
+                    _ if check.looked_at_ms.is_some() && check.commit_took_ms > 0 => {
+                        CommitSpan::Took(Duration::from_millis(check.commit_took_ms))
+                    }
                     (Some(left_after), _) => CommitSpan::Since(left_after),
                     (None, Some(_)) => CommitSpan::Took(UNRECORDED_COMMIT_TOOK),
                     (None, None) => CommitSpan::Took(Duration::from_millis(check.commit_took_ms)),
                 };
-                let same_moment =
+                let mut same_moment =
                     versions_of_the_same_moment(&revisions, base, own, commit, &own_writes);
+                // The text of the base or of this upload can come from another device
+                // too: it takes the edit back, or makes the same one. Where the ids
+                // are known, they tell that. Another try of this upload that got no
+                // answer has no id that this device knows.
+                let another_try_is_open = self
+                    .replaced
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .has_another_try_of(check);
+                let is_of_another_writer = |revision: &GdRevision| {
+                    let content = revision.md5_checksum.as_deref().unwrap_or_default();
+                    let is_a_known_text = content == own.md5 && another_try_is_open
+                        || content == base.md5 && base.id.is_none();
+                    !(content.is_empty() || is_a_known_text || base.is(revision))
+                        && !own_writes
+                            .iter()
+                            .any(|write| write.md5 != own.md5 && write.is(revision))
+                        && !is_a_known_write(revision, &own_writes)
+                };
+                // The last save of this device can lie under the late write as well,
+                // but for the one that the upload meant to replace. The engine puts it
+                // back, but not when somebody wrote over the late one first.
+                let last_own = revisions
+                    .iter()
+                    .rfind(|revision| is_a_known_write(revision, &saves))
+                    .filter(|revision| revision.md5_checksum.as_deref() != Some(own.md5))
+                    .filter(|revision| !base.is(revision));
+                let is_the_last_own =
+                    |revision: &GdRevision| last_own.is_some_and(|last| last.id == revision.id);
+                // With no answer, only the list says when the write was made.
+                let no_answer = (revisions.iter())
+                    .rfind(|revision| is_the_write_of(own, revision, &own_writes))
+                    .filter(|_| own.id.is_none());
+                let mut may_be_on_top_of = None;
+                if let Some(own) = no_answer {
+                    let under = versions_under_a_late_write(
+                        &revisions,
+                        own,
+                        check.late.as_deref(),
+                        left_after,
+                        // With no record of the upload, the tag alone says that the
+                        // write is of this device. It can be of another Mac with the
+                        // same data, and that one knew what it replaced.
+                        |revision| check.sent_after_ms.is_some() && base.is(revision),
+                        |revision| {
+                            revision.id != own.id
+                                && (is_of_another_writer(revision) || is_the_last_own(revision))
+                        },
+                    );
+                    if !under.is_empty() {
+                        same_moment.own.get_or_insert_with(|| own.clone());
+                    }
+                    same_moment.add(under);
+                    // Drive lists the versions by their times. When the write has
+                    // the name all the same, each version that is dated after it
+                    // was made before it.
+                    may_be_on_top_of = revisions
+                        .iter()
+                        .skip_while(|revision| revision.id != own.id)
+                        .skip(1)
+                        .filter(|revision| is_of_another_writer(revision))
+                        .last();
+                }
+                // The next upload with the same content is not this one.
+                let ends = || {
+                    if let Some(own) = no_answer {
+                        self.remember_the_version_of(file_id, op_id, own);
+                    }
+                };
                 if same_moment.own.is_none() {
+                    ends();
                     self.log_no_verdict(
                         owed,
                         "the versions of the file hold none of what the upload replaced",
@@ -2561,7 +3005,8 @@ impl GoogleDriveProvider {
                     return Ok(Advance::done());
                 }
                 // The common answer, and it costs the one request.
-                if same_moment.has_one_writer() {
+                if same_moment.has_one_writer() && may_be_on_top_of.is_none() {
+                    ends();
                     return Ok(Advance::done());
                 }
                 let url =
@@ -2573,6 +3018,14 @@ impl GoogleDriveProvider {
                     }
                     Err(error) => return Err(error),
                 };
+                ends();
+                if no_answer.is_some_and(|own| head.version_id() == Some(own.id.as_str())) {
+                    same_moment.others.retain(|other| !is_the_last_own(other));
+                    same_moment.add(may_be_on_top_of.cloned());
+                }
+                if same_moment.has_one_writer() {
+                    return Ok(Advance::done());
+                }
                 let property = |name: &str| {
                     head.app_properties
                         .as_ref()
@@ -2598,6 +3051,17 @@ impl GoogleDriveProvider {
                     tag == op_id
                         || property(OP_MOVED_PROPERTY).is_some_and(|mark| *mark == moved_mark(tag))
                 });
+                // This device gave the write up, and what it did after it counts: no
+                // copy of a late write is kept.
+                let this_device_went_on = check.late.is_some()
+                    || no_answer.is_some()
+                        && (revisions.iter()).any(|revision| {
+                            is_a_known_write(revision, &own_writes)
+                                && version_time_ms(revision) >= left_after
+                        });
+                let is_an_old_text = |revision: &GdRevision| {
+                    this_device_went_on && no_answer.is_some_and(|own| own.id == revision.id)
+                };
                 Ok(Advance::Then(
                     same_moment
                         .into_kept(
@@ -2606,6 +3070,7 @@ impl GoogleDriveProvider {
                             no_other_upload_tagged_the_head,
                         )
                         .into_iter()
+                        .filter(|revision| !is_an_old_text(revision))
                         .map(|revision| {
                             ReplacedWork::Copy(Box::new(RevisionCopy {
                                 file_id: file_id.clone(),
@@ -2622,6 +3087,18 @@ impl GoogleDriveProvider {
             }
             ReplacedWork::Copy(copy) => self.advance_revision_copy(*copy, max_bytes),
         }
+    }
+
+    /// Notes that `version` is the one that the upload `op_id` of this device, which
+    /// got no answer, wrote into the file `file_id`: another upload with the same content, which
+    /// got no answer either, can still come.
+    fn remember_the_version_of(&self, file_id: &str, op_id: &str, version: &GdRevision) {
+        self.push_own_write(OwnWrite {
+            file_id: file_id.to_string(),
+            md5: version.md5_checksum.clone().unwrap_or_default(),
+            revision_id: Some(version.id.clone()),
+            found_for: Some(op_id.to_string()),
+        });
     }
 
     /// One line for a check that ended and could not say whether a
@@ -2682,6 +3159,7 @@ impl GoogleDriveProvider {
             sent_after_ms: at_path.sent_after_ms,
             base_revision_id: None,
             own_revision_id: None,
+            late: None,
         }))
     }
 
@@ -2715,15 +3193,23 @@ impl GoogleDriveProvider {
     /// with a write that left no record, so no answer named its
     /// version ([`Self::own_writes`]).
     fn remember_own_write(&self, file_id: &str, content_md5: &str) {
+        self.push_own_write(OwnWrite {
+            file_id: file_id.to_string(),
+            md5: content_md5.to_string(),
+            revision_id: None,
+            found_for: None,
+        });
+    }
+
+    fn push_own_write(&self, write: OwnWrite) {
         let mut own_writes = self
             .own_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        own_writes.push_back(OwnWrite {
-            file_id: file_id.to_string(),
-            md5: content_md5.to_string(),
-            revision_id: None,
-        });
+        if own_writes.contains(&write) {
+            return;
+        }
+        own_writes.push_back(write);
         while own_writes.len() > OWN_WRITES_MAX {
             own_writes.pop_front();
         }
@@ -3587,6 +4073,10 @@ impl GoogleDriveProvider {
     /// lost can have landed on one of them now, so a check that waits for that
     /// looks again. It looks before the engine hears of the change.
     fn the_feed_named(&self, is_named: impl Fn(&str) -> bool) {
+        self.replaced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .change_waiting(|check| is_named(&check.file_id), WaitingCheck::is_named);
         if self.look_again_at_deletions(is_named) {
             self.settle_deletion_checks();
         }
@@ -3598,6 +4088,10 @@ impl GoogleDriveProvider {
         self.forget_what_the_trash_held();
         self.forget_the_places_no_path_names();
         self.look_again_at_deletions(|_| true);
+        self.replaced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .change_waiting(|_| true, WaitingCheck::is_named);
     }
 
     /// Drops each place that no path names. A look left it for an entry
@@ -4907,6 +5401,7 @@ impl GoogleDriveProvider {
                 .and_then(|properties| properties.get(OP_ID_PROPERTY))
                 .cloned(),
             id: Some(file.id.clone()).filter(|id| !id.is_empty()),
+            tag_is_of_a_move: file.tag_is_of_a_move(),
         }
     }
 
@@ -5927,6 +6422,7 @@ impl Provider for GoogleDriveProvider {
                     file_id: check.file_id.clone(),
                     md5: check.own_md5.clone(),
                     revision_id: check.own_revision_id.clone(),
+                    found_for: None,
                 });
             }
         }
@@ -5940,12 +6436,29 @@ impl Provider for GoogleDriveProvider {
                 &[("checks", resumed.len().to_string())],
             );
         }
+        // A check that waited goes on to wait: a start asks nothing for it. The
+        // feed goes on where it was, and names what changed since.
+        let mut state = self
+            .replaced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resumed.retain(|origin| match &origin.check {
+            FollowUpRecord::ReplacedCheck(check) if check.late.is_some() => {
+                state.waiting.push(WaitingCheck {
+                    check: check.clone(),
+                    record: origin.record.clone(),
+                    named_at: (check.late.as_ref())
+                        .filter(|late| late.may_be_in)
+                        .map(|_| crate::time::instant()),
+                });
+                false
+            }
+            _ => true,
+        });
         // The check runs from its start: the versions of the file give
         // the same answer again, and a copy that an earlier run made is
         // found under its name and not made twice.
-        self.replaced
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        state
             .queue
             .extend(resumed.into_iter().map(|origin| ReplacedEntry {
                 origin: Arc::new(origin),
@@ -6017,6 +6530,7 @@ impl Provider for GoogleDriveProvider {
                     sent_after_ms,
                     base_revision_id: None,
                     own_revision_id: None,
+                    late: None,
                 })
             }
             _ => FollowUpRecord::ReplacedCheckAtPath(ReplacedCheckAtPath {
@@ -6033,6 +6547,10 @@ impl Provider for GoogleDriveProvider {
             .replaced
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The engine sees a write that a check waits for.
+        if state.change_waiting(|check| check.op_id == op_id, WaitingCheck::is_named) {
+            return;
+        }
         // The upload itself left a check when the answer of its commit
         // did not come, and an earlier run can have left one: that
         // check is the one for this write.
@@ -7106,6 +7624,7 @@ impl GdriveUploadSession {
             },
             base_revision_id: self.base_revision_id.clone(),
             own_revision_id: own_revision_id.map(str::to_string),
+            late: None,
         })
     }
 
@@ -7120,6 +7639,7 @@ impl GdriveUploadSession {
             file_id: check.file_id.clone(),
             md5: check.own_md5.clone(),
             revision_id: check.own_revision_id.clone(),
+            found_for: None,
         });
         while own_writes.len() > OWN_WRITES_MAX {
             own_writes.pop_front();
@@ -7196,8 +7716,13 @@ impl GdriveUploadSession {
                 let by_the_wall = crate::time::wall().duration_since(wall);
                 crate::time::since(at).max(by_the_wall.unwrap_or_default())
             })
-            .unwrap_or_default();
-        let check = self.replaced_check(own_md5, own_revision_id, commit_took, None);
+            .unwrap_or_default()
+            .max(Duration::from_millis(1));
+        // With no answer, the time of the look says from when on the write can be there.
+        let looked_at = self
+            .looked_at
+            .filter(|at| own_revision_id.is_none() && matches!(at, LookTime::Drive(_)));
+        let check = self.replaced_check(own_md5, own_revision_id, commit_took, looked_at);
         if let Some(check) = &check {
             self.remember_own_write(check);
         }
@@ -7207,6 +7732,16 @@ impl GdriveUploadSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(check) = check {
+            if let Some(id) = &check.own_revision_id {
+                state.change_waiting(
+                    |waits| waits.file_id == check.file_id,
+                    |entry| {
+                        let has_the_same_text = entry.check.own_md5 == check.own_md5;
+                        let late = entry.check.late.get_or_insert_default();
+                        late.note_an_own_version(id, has_the_same_text);
+                    },
+                );
+            }
             let origin = Arc::new(ReplacedOrigin::new(FollowUpRecord::ReplacedCheck(check)));
             state
                 .changes

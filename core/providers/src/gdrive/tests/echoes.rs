@@ -773,6 +773,7 @@ fn remove(provider: &GoogleDriveProvider) -> Result<DeleteOutcome, ProviderError
         content_hash: Some(md5_hex_of_bytes(OWN_BYTES)),
         op_id: Some(OWN_OP.to_string()),
         id: Some("own".to_string()),
+        tag_is_of_a_move: false,
     };
     provider
         .delete(&seen.path, "dev-x-op3", Some(&seen))

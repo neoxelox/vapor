@@ -2457,12 +2457,11 @@ impl DurableStateDb {
         here: &Path,
         listed_at: SystemTime,
     ) -> Result<(), StateDbError> {
-        let lands_within = Duration::from_millis(constants::state::REQUEST_LANDS_WITHIN_MILLIS);
         let Some((record, at)) = self.entry_on_record::<R>(id)? else {
             return Ok(());
         };
         let has_its_row = (self.path_of_remote_id(id)?).is_none_or(|(path, _)| path == here);
-        if at + lands_within >= listed_at || !has_its_row {
+        if !lands_no_more(at, listed_at) || !has_its_row {
             return Ok(());
         }
         if self.a_file_needs(&record, Some(here))? {
@@ -2531,6 +2530,7 @@ impl DurableStateDb {
             return Ok(());
         }
         self.renew_requests_at::<AskedMove>(&leased, now)?;
+        self.renew_requests_at::<AskedUpload>(&leased, now)?;
         self.renew_requests_at::<AskedRemoval>(&leased, now)
     }
 
@@ -2554,6 +2554,78 @@ impl DurableStateDb {
             }
         }
         Ok(())
+    }
+
+    /// Records that this device asks to write into the cloud object `id` by the
+    /// upload `op_id`, which sends the content with the hash `content_hash`.
+    pub fn record_upload_asked(
+        &mut self,
+        id: &str,
+        op_id: &str,
+        content_hash: &str,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let asked = AskedUpload {
+            op_id: op_id.to_string(),
+            content_hash: content_hash.to_string(),
+            at_ms: system_time_to_millis(now)?,
+        };
+        self.put_on_record(id, asked, now)
+    }
+
+    /// The upload `op_id` into the cloud object `id`, when nobody knows its outcome.
+    /// The object can get its content at any moment then, also after a newer upload.
+    pub fn upload_asked(&self, id: &str, op_id: &str) -> Result<Option<AskedUpload>, StateDbError> {
+        let asked = self.on_record::<AskedUpload>(id)?;
+        let uploads = asked.into_iter().flat_map(|asked| asked.requests);
+        Ok(uploads.into_iter().find(|asked| asked.op_id == op_id))
+    }
+
+    /// The last upload with no known outcome that sent the content with the hash
+    /// `content_hash` into the cloud object `id`.
+    pub fn upload_asked_that_sent(
+        &self,
+        id: &str,
+        content_hash: &str,
+    ) -> Result<Option<AskedUpload>, StateDbError> {
+        let asked = self.on_record::<AskedUpload>(id)?;
+        let uploads = asked.into_iter().flat_map(|asked| asked.requests);
+        Ok(uploads
+            .into_iter()
+            .find(|asked| asked.content_hash == content_hash))
+    }
+
+    /// The answer of an upload into the object `id` came at `now`, and it does not say
+    /// the outcome ([`Self::renew_move_asked`]).
+    pub fn renew_upload_asked(&mut self, id: &str, now: SystemTime) -> Result<(), StateDbError> {
+        self.renew_on_record::<AskedUpload>(id, now)
+    }
+
+    /// Whether any upload has a record ([`Self::upload_asked`]).
+    pub fn any_upload_asked(&self) -> Result<bool, StateDbError> {
+        self.any_on_record::<AskedUpload>()
+    }
+
+    /// A listing that was asked for at `listed_at` shows the cloud object `id` with
+    /// the content of its row, so no late upload is in it. The cloud makes no upload
+    /// that is a day older than that, so the record of such uploads ends.
+    pub fn end_uploads_that_are_not_in(
+        &mut self,
+        id: &str,
+        listed_at: SystemTime,
+    ) -> Result<(), StateDbError> {
+        match self.entry_on_record::<AskedUpload>(id)? {
+            Some((_, at)) if lands_no_more(at, listed_at) => {
+                self.forget_on_record::<AskedUpload>(id)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The outcome of the upload `op_id` into the cloud object `id` is known. An
+    /// earlier one, whose answer was lost, stays on record.
+    pub fn end_upload_asked(&mut self, id: &str, op_id: &str) -> Result<(), StateDbError> {
+        self.end_on_record::<AskedUpload>(id, op_id)
     }
 
     /// Puts a request for the cloud object `id` on record, before it goes out. The
@@ -2903,6 +2975,11 @@ pub struct DeviceRoomWait {
     pub trash_gives_later: bool,
 }
 
+/// Whether the cloud carries out no request of the time `at` any more, at `now`.
+fn lands_no_more(at: SystemTime, now: SystemTime) -> bool {
+    at + Duration::from_millis(constants::state::REQUEST_LANDS_WITHIN_MILLIS) < now
+}
+
 /// A request of this device for one cloud object. Its answer can be lost, and the
 /// cloud can have carried it out, or carry it out later.
 pub trait Request: serde::Serialize + serde::de::DeserializeOwned {
@@ -2988,6 +3065,31 @@ impl Request for AskedRemoval {
 
     fn op_id(&self) -> &str {
         &self.op_id
+    }
+}
+
+/// An upload that writes into a cloud object.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AskedUpload {
+    op_id: String,
+    /// The hash of the content that it sends.
+    pub content_hash: String,
+    at_ms: i64,
+}
+
+impl Request for AskedUpload {
+    const KEY_PREFIX: &'static str = constants::state::UPLOAD_ASKED_KEY_PREFIX;
+    const PER_OBJECT: usize = constants::state::UPLOADS_ON_RECORD_PER_OBJECT;
+
+    fn op_id(&self) -> &str {
+        &self.op_id
+    }
+}
+
+impl AskedUpload {
+    /// The upload left after this moment.
+    pub fn sent_after(&self) -> Option<SystemTime> {
+        millis_to_system_time(self.at_ms).ok()
     }
 }
 
@@ -8514,6 +8616,47 @@ mod tests {
         if let Some(id) = id {
             (state_db.set_sync_index_remote_id(path, id)).expect("its id");
         }
+    }
+
+    /// A device with no connection tries a save again and again. The first try, which
+    /// the cloud can have in hand, stays on record until a listing shows that the
+    /// object does not hold it, a day after the last word of it.
+    #[test]
+    fn an_upload_with_no_outcome_stays_on_record_through_the_tries_that_follow() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut state_db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        for tried in 0..12 {
+            (state_db.record_upload_asked("x", &format!("op{tried}"), "hash", hour(1)))
+                .expect("a try goes out");
+        }
+        state_db
+            .end_upload_asked("x", "op11")
+            .expect("the last one landed");
+
+        let on_record =
+            |state_db: &DurableStateDb, id, op_id| state_db.upload_asked(id, op_id).expect("read");
+        let first = on_record(&state_db, "x", "op0").expect("a try");
+        assert_eq!(
+            (first.content_hash.as_str(), first.sent_after()),
+            ("hash", Some(hour(1)))
+        );
+        assert_eq!(on_record(&state_db, "x", "op11"), None, "it landed");
+        assert_eq!(on_record(&state_db, "y", "op0"), None, "another object");
+        let sent = |hash| state_db.upload_asked_that_sent("x", hash).expect("read");
+        assert!(sent("hash").is_some());
+        assert!(sent("other").is_none());
+
+        // The device slept between the record and the request.
+        state_db
+            .renew_upload_asked("x", hour(40))
+            .expect("no answer");
+        for (listed_at, stays) in [(41, true), (64, true), (65, false)] {
+            (state_db.end_uploads_that_are_not_in("x", hour(listed_at))).expect("a listing");
+            let is_there = on_record(&state_db, "x", "op0").is_some();
+            assert_eq!(is_there, stays, "a listing at hour {listed_at}");
+        }
+        assert!(!state_db.any_upload_asked().expect("read"));
     }
 
     /// A removal with no outcome counts for its object only, until its own outcome

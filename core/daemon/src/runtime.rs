@@ -18623,6 +18623,7 @@ mod tests {
             content_hash: None,
             op_id: None,
             id: None,
+            tag_is_of_a_move: false,
         }
     }
 

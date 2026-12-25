@@ -1496,6 +1496,20 @@ Vapor's trash off, such a file is gone at once.
       file no number (Windows, a Linux volume with no creation time).
       Found by reading, not reproduced. Done when a forced order is red
       without the repair and green with it. 2026-12-24.
+- [ ] P-224 (fault) Leave no second object when Google Drive makes the
+      first save of a new file late. The connection drops in the moment of
+      that save, Vapor gives the upload up and sends the file again, and
+      Drive still makes the first object seconds later. The cloud folder
+      then has two files of one name, and Vapor asks the user about the
+      name. When the user removed the new file in between, the file comes
+      back on this device. No content is lost: this device, the same
+      device with a new state database, a new device, and a device that
+      had the newer save each keep the newer text, and the older one stays
+      in the cloud. Seen with a Google Drive in memory: with 12 and 30
+      seconds there are two objects, and with 3 seconds there is one. The
+      removed file comes back with each of the three times. Done when a
+      test holds each of the three times: one object with the newest text,
+      and no file again that the user removed. 2026-12-24.
 - [ ] P-5 (decision) Decide the Google verification path again before
       other people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
