@@ -69,13 +69,7 @@ fn at_rest_with_workers(
     case: &str,
 ) -> Vec<(String, String)> {
     rest_with_workers(device, waker, case);
-    let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
-    (device.running().runtime.state_db_mut())
-        .enqueue_intents_coalesced(
-            &[(root, PendingIntentKind::ReconcileSubtree, now)],
-            crate::safeguards::IntentSource::Fresh,
-        )
-        .expect("queue a scan");
+    ask_for_a_scan(device);
     rest_with_workers(device, waker, case);
     the_same_on_both_sides(device, case)
 }
@@ -377,27 +371,75 @@ fn a_newer_version_that_comes_down_as_the_removal_lands_stays() {
 
 /// The device sleeps for a day after the record of the removal, and before its
 /// request goes out. The file comes back, and a scan finds the object still there.
-/// Then the request lands. The record counts its day from the request.
+/// Then the request lands. The record counts its day from the request, also when the
+/// device slept in the middle of a tick, which read its time before that.
 #[test]
 fn a_removal_that_goes_out_after_a_sleep_takes_no_file_away() {
+    for sleeps_in_a_tick in [false, true] {
+        goes_out_after_a_sleep(sleeps_in_a_tick);
+    }
+}
+
+fn goes_out_after_a_sleep(sleeps_in_a_tick: bool) {
     let (mut device, waker) = device_with_workers();
     device.cloud.book().next_delete_fails = true;
     let deleting = OpenAtTheEnd(device.cloud.book().deleting.clone());
     deleting.hold();
     takes_it_away(&device);
     tick_with_workers_until(&mut device, &waker, |_| deleting.passes() > 0);
-    device.now_ms += 25 * HOUR_MS;
     puts_it_back(&device);
-    deleting.release();
+    if sleeps_in_a_tick {
+        let two_days = Duration::from_millis(48 * HOUR_MS);
+        device.running().clock.advance_system(two_days);
+        deleting.release();
+        nothing_is_queued(&mut device, &waker);
+        device.now_ms += 48 * HOUR_MS;
+    } else {
+        device.now_ms += 25 * HOUR_MS;
+        deleting.release();
+    }
     at_rest_with_workers(&mut device, &waker, "before it lands");
     device.cloud.remove(FILE);
-    let files = at_rest_with_workers(&mut device, &waker, "after it landed");
+    let case = format!("after it landed, a sleep in a tick: {sleeps_in_a_tick}");
+    let files = at_rest_with_workers(&mut device, &waker, &case);
     let wanted = [
         (FILE, "the one"),
         ("in/sub/b.txt", "next to it"),
         ("in/x.txt", "another folder"),
     ];
-    assert_eq!(files, named(&wanted));
+    assert_eq!(files, named(&wanted), "{case}");
+}
+
+/// The daemon gives up the removal while its job runs, so nobody reads the answer.
+/// The file comes back, the device sleeps for a day, and a scan finds the object
+/// still there. The job goes on and gets no answer, and the request lands late.
+#[test]
+fn a_removal_that_the_daemon_gave_up_takes_no_file_away() {
+    for gives_up in GivesUp::EACH {
+        let case = format!("{gives_up:?}");
+        let (mut device, waker) = device_with_workers();
+        device.cloud.book().next_delete_fails = true;
+        let deleting = OpenAtTheEnd(device.cloud.book().deleting.clone());
+        deleting.hold();
+        takes_it_away(&device);
+        tick_with_workers_until(&mut device, &waker, |_| deleting.passes() > 0);
+        puts_it_back(&device);
+        gives_up.its_work(&mut device, &waker);
+        nothing_is_queued(&mut device, &waker);
+        device.now_ms += 25 * HOUR_MS;
+        ask_for_a_scan(&mut device);
+        nothing_is_queued(&mut device, &waker);
+        deleting.release();
+        at_rest_with_workers(&mut device, &waker, &case);
+        device.cloud.remove(FILE);
+        let files = at_rest_with_workers(&mut device, &waker, &case);
+        let wanted = [
+            (FILE, "the one"),
+            ("in/sub/b.txt", "next to it"),
+            ("in/x.txt", "another folder"),
+        ];
+        assert_eq!(files, named(&wanted), "{case}");
+    }
 }
 
 /// Another device removes the whole folder while the removal has no answer. The
@@ -475,9 +517,16 @@ fn a_save_makes_no_copy_and_a_removal_by_another_device_is_followed() {
 
 /// The removal did not land, and a scan a day later finds the object at its place.
 /// Nothing of this device is on its way any more, so the record ends, and a removal
-/// by another device is followed.
+/// by another device is followed. So it is when the daemon stopped with the removal
+/// out.
 #[test]
 fn a_scan_a_day_after_a_removal_ends_its_record() {
+    for the_daemon_stops in [false, true] {
+        a_scan_ends_the_record(the_daemon_stops);
+    }
+}
+
+fn a_scan_ends_the_record(the_daemon_stops: bool) {
     let (mut device, _) = synced_device();
     device.cloud.book().next_delete_fails = true;
     takes_it_away(&device);
@@ -486,6 +535,10 @@ fn a_scan_a_day_after_a_removal_ends_its_record() {
         if device.cloud.book().delete_requests > 0 {
             break;
         }
+    }
+    if the_daemon_stops {
+        device.stop();
+        device.start();
     }
     std::fs::write(device.cloud.root.join(FILE), "a newer version").expect("a save");
     device.cloud.announce_file(FILE);

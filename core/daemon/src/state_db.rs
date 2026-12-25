@@ -1996,7 +1996,6 @@ impl DurableStateDb {
     /// `attempt_count`: documented in `data-flow.md` §Local to remote,
     /// while fresh leases keep their retry history.
     pub fn recover_leased(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
-        self.renew_requests_of_leased_work(now)?;
         // Startup: stale leases reset their retry history (a lost process
         // owned them long enough that the backoff should restart).
         let stale_leases_count = self.recover_stale_leases_inner(now, true)?;
@@ -2388,6 +2387,7 @@ impl DurableStateDb {
                     && asked
                         .requests
                         .iter()
+                        .map(|sent| &sent.request)
                         .any(|tried| tried.to != path && (id.is_some() || tried.from == path))
             }))
     }
@@ -2438,9 +2438,9 @@ impl DurableStateDb {
     /// A listing that was asked for at `listed_at` shows the cloud object `id` at
     /// `here`. The cloud carries out no request that is a day older than that, so an
     /// old request for the object did not remove it, and does not move it any more.
-    /// The record ends, unless something can still need it: the object is not where
-    /// its row is, or work waits at a path of the request, which can be the request
-    /// itself.
+    /// Each old request ends. One that is still out is not old. All of them stay while
+    /// something can still need the record: the object is not where its row is, or
+    /// work waits at a path of a request.
     pub fn end_requests_that_an_object_outlived(
         &mut self,
         id: &str,
@@ -2461,13 +2461,28 @@ impl DurableStateDb {
             return Ok(());
         };
         let has_its_row = (self.path_of_remote_id(id)?).is_none_or(|(path, _)| path == here);
-        if !lands_no_more(at, listed_at) || !has_its_row {
+        if !has_its_row || self.a_file_needs(&record, Some(here))? {
             return Ok(());
         }
-        if self.a_file_needs(&record, Some(here))? {
-            return Ok(());
+        self.end_the_old(record, at, listed_at)
+    }
+
+    /// Ends each request of `record` that the cloud carries out no more at the time of
+    /// a listing. One that is still out stays.
+    fn end_the_old<R: Request>(
+        &mut self,
+        mut record: OnRecord<R>,
+        at: SystemTime,
+        listed_at: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let lands_within = constants::state::REQUEST_LANDS_WITHIN_MILLIS.cast_signed();
+        let old = system_time_to_millis(listed_at)?.saturating_sub(lands_within);
+        let all = record.requests.len();
+        (record.requests).retain(|sent| sent.is_out || sent.at_ms >= old);
+        match record.requests.len() < all {
+            true => self.write_on_record(&record, at),
+            false => Ok(()),
         }
-        self.forget_on_record::<R>(id)
     }
 
     /// Whether only `record` tells what became of the object of a file here: work
@@ -2485,7 +2500,7 @@ impl DurableStateDb {
              LIMIT 1",
         )?;
         let here = here.map(path_to_text).transpose()?;
-        let named = record.requests.iter().flat_map(Request::paths);
+        let named = (record.requests.iter()).flat_map(|sent| sent.request.paths());
         for path in named.chain(here.as_deref()) {
             if waits.exists(params![path])? {
                 return Ok(true);
@@ -2494,66 +2509,59 @@ impl DurableStateDb {
         Ok(false)
     }
 
-    /// The answer to the last request for the object `id` came at `now`, and it does
-    /// not say the outcome. The device can have slept before the request went out, so
-    /// the day in which the cloud carries it out begins now.
-    pub fn renew_move_asked(&mut self, id: &str, now: SystemTime) -> Result<(), StateDbError> {
-        self.renew_on_record::<AskedMove>(id, now)
-    }
-
-    /// The same for a removal ([`Self::renew_move_asked`]).
-    pub fn renew_removal_asked(&mut self, id: &str, now: SystemTime) -> Result<(), StateDbError> {
-        self.renew_on_record::<AskedRemoval>(id, now)
-    }
-
-    fn renew_on_record<R: Request>(
+    /// The job of the request `op_id` for the object `id` ended at `now`, and nobody
+    /// heard the outcome. The request went out before that, or not at all, so the day
+    /// in which the cloud carries it out ends a day from now at the latest.
+    pub fn request_came_back(
         &mut self,
         id: &str,
+        op_id: &str,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
-        match self.entry_on_record::<R>(id)? {
-            Some((record, _)) => self.write_on_record(&record, now),
-            None => Ok(()),
-        }
+        self.came_back::<AskedMove>(id, Some(op_id), now)?;
+        self.came_back::<AskedUpload>(id, Some(op_id), now)?;
+        self.came_back::<AskedRemoval>(id, Some(op_id), now)
     }
 
-    /// The same for the requests of the work that a stop left leased: each went out
-    /// before `now`, or not at all. After a stop of the daemon that is so for all of
-    /// them. A run that gives up its work can have a job that still sends its request.
-    fn renew_requests_of_leased_work(&mut self, now: SystemTime) -> Result<(), StateDbError> {
-        let leased: Vec<String> = self
-            .connection
-            .prepare_cached("SELECT path_text FROM queue_intents WHERE state = ?")?
-            .query_map(params![STATE_LEASED], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        if leased.is_empty() {
-            return Ok(());
-        }
-        self.renew_requests_at::<AskedMove>(&leased, now)?;
-        self.renew_requests_at::<AskedUpload>(&leased, now)?;
-        self.renew_requests_at::<AskedRemoval>(&leased, now)
+    /// The same for each request that was out when the daemon stopped. Asked at the
+    /// start, before any job runs.
+    pub fn requests_came_back_at_a_start(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        self.all_came_back::<AskedMove>(now)?;
+        self.all_came_back::<AskedUpload>(now)?;
+        self.all_came_back::<AskedRemoval>(now)
     }
 
-    fn renew_requests_at<R: Request>(
-        &mut self,
-        leased: &[String],
-        now: SystemTime,
-    ) -> Result<(), StateDbError> {
+    fn all_came_back<R: Request>(&mut self, now: SystemTime) -> Result<(), StateDbError> {
         for (_, record) in self.entries_before::<R>(None)? {
-            let Some(record) = record else {
-                continue;
-            };
-            let row = self.path_of_remote_id(&record.id)?;
-            let row = row.map(|(path, _)| path_to_text(&path)).transpose()?;
-            let paths = record.requests.iter().flat_map(Request::paths);
-            if paths
-                .chain(row.as_deref())
-                .any(|path| leased.iter().any(|leased| leased == path))
-            {
-                self.write_on_record(&record, now)?;
+            if let Some(record) = record {
+                self.came_back::<R>(&record.id, None, now)?;
             }
         }
         Ok(())
+    }
+
+    /// The request `op_id` for the object `id`, or each one that is out, is out no
+    /// more.
+    fn came_back<R: Request>(
+        &mut self,
+        id: &str,
+        op_id: Option<&str>,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let Some((mut record, _)) = self.entry_on_record::<R>(id)? else {
+            return Ok(());
+        };
+        let at_ms = system_time_to_millis(now)?;
+        let mut any = false;
+        for sent in &mut record.requests {
+            if sent.is_out && op_id.is_none_or(|op_id| op_id == sent.request.op_id()) {
+                (sent.is_out, sent.at_ms, any) = (false, at_ms, true);
+            }
+        }
+        match any {
+            true => self.write_on_record(&record, now),
+            false => Ok(()),
+        }
     }
 
     /// Records that this device asks to write into the cloud object `id` by the
@@ -2568,7 +2576,7 @@ impl DurableStateDb {
         let asked = AskedUpload {
             op_id: op_id.to_string(),
             content_hash: content_hash.to_string(),
-            at_ms: system_time_to_millis(now)?,
+            sent_after_ms: system_time_to_millis(now)?,
         };
         self.put_on_record(id, asked, now)
     }
@@ -2578,6 +2586,7 @@ impl DurableStateDb {
     pub fn upload_asked(&self, id: &str, op_id: &str) -> Result<Option<AskedUpload>, StateDbError> {
         let asked = self.on_record::<AskedUpload>(id)?;
         let uploads = asked.into_iter().flat_map(|asked| asked.requests);
+        let uploads = uploads.map(|sent| sent.request);
         Ok(uploads.into_iter().find(|asked| asked.op_id == op_id))
     }
 
@@ -2590,15 +2599,10 @@ impl DurableStateDb {
     ) -> Result<Option<AskedUpload>, StateDbError> {
         let asked = self.on_record::<AskedUpload>(id)?;
         let uploads = asked.into_iter().flat_map(|asked| asked.requests);
+        let uploads = uploads.map(|sent| sent.request);
         Ok(uploads
             .into_iter()
             .find(|asked| asked.content_hash == content_hash))
-    }
-
-    /// The answer of an upload into the object `id` came at `now`, and it does not say
-    /// the outcome ([`Self::renew_move_asked`]).
-    pub fn renew_upload_asked(&mut self, id: &str, now: SystemTime) -> Result<(), StateDbError> {
-        self.renew_on_record::<AskedUpload>(id, now)
     }
 
     /// Whether any upload has a record ([`Self::upload_asked`]).
@@ -2615,10 +2619,8 @@ impl DurableStateDb {
         listed_at: SystemTime,
     ) -> Result<(), StateDbError> {
         match self.entry_on_record::<AskedUpload>(id)? {
-            Some((_, at)) if lands_no_more(at, listed_at) => {
-                self.forget_on_record::<AskedUpload>(id)
-            }
-            _ => Ok(()),
+            Some((record, at)) => self.end_the_old(record, at, listed_at),
+            None => Ok(()),
         }
     }
 
@@ -2637,7 +2639,11 @@ impl DurableStateDb {
         request: R,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
-        let mut requests = vec![request];
+        let mut requests = vec![Sent {
+            request,
+            at_ms: system_time_to_millis(now)?,
+            is_out: true,
+        }];
         if let Some(earlier) = self.on_record(id)? {
             requests.extend(earlier.requests);
         }
@@ -2686,7 +2692,7 @@ impl DurableStateDb {
             return Ok(());
         };
         if record.has_the_tag(op_id) {
-            record.requests.retain(|asked| asked.op_id() != op_id);
+            (record.requests).retain(|sent| sent.request.op_id() != op_id);
             self.write_on_record(&record, at)?;
         }
         Ok(())
@@ -2975,11 +2981,6 @@ pub struct DeviceRoomWait {
     pub trash_gives_later: bool,
 }
 
-/// Whether the cloud carries out no request of the time `at` any more, at `now`.
-fn lands_no_more(at: SystemTime, now: SystemTime) -> bool {
-    at + Duration::from_millis(constants::state::REQUEST_LANDS_WITHIN_MILLIS) < now
-}
-
 /// A request of this device for one cloud object. Its answer can be lost, and the
 /// cloud can have carried it out, or carry it out later.
 pub trait Request: serde::Serialize + serde::de::DeserializeOwned {
@@ -3005,13 +3006,26 @@ type Entry<R> = (String, Option<OnRecord<R>>);
 pub struct OnRecord<R> {
     id: String,
     /// Newest first.
-    requests: Vec<R>,
+    requests: Vec<Sent<R>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Sent<R> {
+    #[serde(flatten)]
+    request: R,
+    /// When it was put on record, and after that when its job ended.
+    at_ms: i64,
+    /// Its job did not end yet, so the request can still go out. The device can sleep
+    /// for some days in that time. Only the word that it is out is written: an entry
+    /// has a longest length, and it must not grow when the request comes back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_out: bool,
 }
 
 impl<R: Request> OnRecord<R> {
     /// Whether one of the requests has the tag `op_id`.
     pub fn has_the_tag(&self, op_id: &str) -> bool {
-        self.requests.iter().any(|asked| asked.op_id() == op_id)
+        (self.requests.iter()).any(|sent| sent.request.op_id() == op_id)
     }
 }
 
@@ -3042,14 +3056,15 @@ impl Request for AskedMove {
 impl MoveAsked {
     /// The path of the file that had the object when the move `op_id` went out.
     pub fn taken_from(&self, op_id: &str) -> Option<&Path> {
-        let tried = self.requests.iter().find(|tried| tried.op_id == op_id)?;
+        let mut moves = self.requests.iter().map(|sent| &sent.request);
+        let tried = moves.find(|tried| tried.op_id == op_id)?;
         Some(Path::new(&tried.from))
     }
 
     /// Whether a move asked for another file than the one at `path`.
     pub fn is_for_another_file_than(&self, path: &Path) -> bool {
         path_to_text(path).map_or(true, |path| {
-            self.requests.iter().any(|tried| tried.to != path)
+            (self.requests.iter()).any(|sent| sent.request.to != path)
         })
     }
 }
@@ -3074,7 +3089,7 @@ pub struct AskedUpload {
     op_id: String,
     /// The hash of the content that it sends.
     pub content_hash: String,
-    at_ms: i64,
+    sent_after_ms: i64,
 }
 
 impl Request for AskedUpload {
@@ -3089,7 +3104,7 @@ impl Request for AskedUpload {
 impl AskedUpload {
     /// The upload left after this moment.
     pub fn sent_after(&self) -> Option<SystemTime> {
-        millis_to_system_time(self.at_ms).ok()
+        millis_to_system_time(self.sent_after_ms).ok()
     }
 }
 
@@ -8627,8 +8642,11 @@ mod tests {
         let mut state_db =
             DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
         for tried in 0..12 {
-            (state_db.record_upload_asked("x", &format!("op{tried}"), "hash", hour(1)))
-                .expect("a try goes out");
+            let op_id = format!("op{tried}");
+            (state_db.record_upload_asked("x", &op_id, "hash", hour(1))).expect("a try goes out");
+            if tried < 10 {
+                (state_db.request_came_back("x", &op_id, hour(1))).expect("no answer");
+            }
         }
         state_db
             .end_upload_asked("x", "op11")
@@ -8647,15 +8665,21 @@ mod tests {
         assert!(sent("hash").is_some());
         assert!(sent("other").is_none());
 
-        // The device slept between the record and the request.
-        state_db
-            .renew_upload_asked("x", hour(40))
-            .expect("no answer");
-        for (listed_at, stays) in [(41, true), (64, true), (65, false)] {
+        // The device sleeps while one try is out.
+        let look = |state_db: &mut DurableStateDb, listed_at, on_record_then: [bool; 2]| {
             (state_db.end_uploads_that_are_not_in("x", hour(listed_at))).expect("a listing");
-            let is_there = on_record(&state_db, "x", "op0").is_some();
-            assert_eq!(is_there, stays, "a listing at hour {listed_at}");
-        }
+            let left = ["op0", "op10"].map(|op_id| on_record(state_db, "x", op_id).is_some());
+            assert_eq!(left, on_record_then, "a listing at hour {listed_at}");
+        };
+        look(&mut state_db, 25, [true, true]);
+        look(&mut state_db, 26, [false, true]);
+        look(&mut state_db, 99, [false, true]);
+        let last = on_record(&state_db, "x", "op10").expect("it is out");
+        (state_db.request_came_back("x", "op10", hour(100))).expect("no answer");
+        let back = on_record(&state_db, "x", "op10");
+        assert_eq!(back.expect("a try").sent_after(), last.sent_after());
+        look(&mut state_db, 124, [false, true]);
+        look(&mut state_db, 125, [false, false]);
         assert!(!state_db.any_upload_asked().expect("read"));
     }
 
@@ -8678,31 +8702,57 @@ mod tests {
         assert!(asked(&state_db, "x") && !asked(&state_db, "y"));
         has_a_row(&mut state_db, file, Some("x"));
 
+        // The request is out. The device can sleep for some days before it goes out.
+        let look = |db: &mut DurableStateDb, id: &str, here: &Path, at: u64| {
+            (db.end_requests_that_an_object_outlived(id, here, hour(at))).expect("look");
+        };
+        look(&mut state_db, "x", file, 99);
+        (state_db.request_came_back("x", "op2", hour(2))).expect("another request");
+        look(&mut state_db, "x", file, 99);
+        assert!(asked(&state_db, "x"));
+
+        // Its job ended, and nobody heard the outcome.
+        (state_db.request_came_back("x", "op1", hour(2))).expect("the job ended");
         for (id, here, at, why) in [
-            ("x", file, 25, "too early"),
-            ("x", other, 26, "it is not where its row is"),
-            ("y", file, 26, "another object"),
+            ("x", file, 26, "too early"),
+            ("x", other, 27, "it is not where its row is"),
+            ("y", file, 27, "another object"),
         ] {
-            (state_db.end_requests_that_an_object_outlived(id, here, hour(at))).expect("look");
+            look(&mut state_db, id, here, at);
             assert!(asked(&state_db, "x"), "{why}");
         }
         (state_db.enqueue_intent(file, PendingIntentKind::Delete, hour(1))).expect("queue");
-        (state_db.end_requests_that_an_object_outlived("x", file, hour(26))).expect("look");
+        look(&mut state_db, "x", file, 27);
         assert!(asked(&state_db, "x"), "work waits at the file");
-
-        // The daemon stops with the removal in work. The request went out at the end of
-        // that run at the latest, so its day begins with the next start.
         let work = (state_db.lease_next_ready(hour(1)).expect("lease")).expect("the work");
-        (state_db.record_removal_asked("other", "op1", hour(1))).expect("record");
-        state_db.recover_leased(hour(30)).expect("the next start");
-        (state_db.lease_next_ready(hour(31)).expect("lease")).expect("the work");
         assert!(state_db.complete_leased(work.id).expect("done"));
-        (state_db.end_requests_that_an_object_outlived("x", file, hour(54))).expect("look");
+
+        // Each request has a time of its own. The daemon stops with the second one out,
+        // which went out at the end of that run at the latest.
+        (state_db.record_removal_asked("x", "op3", hour(20))).expect("record");
+        look(&mut state_db, "x", file, 27);
+        let left = state_db.on_record::<AskedRemoval>("x").expect("read");
+        assert_eq!(
+            left.expect("a record").requests.len(),
+            1,
+            "the old one ends"
+        );
+        (state_db.requests_came_back_at_a_start(hour(30))).expect("the next start");
+        look(&mut state_db, "x", file, 54);
         assert!(asked(&state_db, "x"));
-        (state_db.end_requests_that_an_object_outlived("other", other, hour(54))).expect("look");
-        assert!(!asked(&state_db, "other"), "nothing was in work for it");
-        (state_db.end_requests_that_an_object_outlived("x", file, hour(55))).expect("look");
+        look(&mut state_db, "x", file, 55);
         assert!(!asked(&state_db, "x"));
+
+        // An entry has a longest length. One of that length can come back.
+        let longest = (0..constants::state::MAX_STATE_VALUE_LENGTH)
+            .rev()
+            .find(|length| {
+                let id = "i".repeat(*length);
+                (state_db.record_removal_asked(&id, "op", hour(2))).is_ok()
+            });
+        let id = "i".repeat(longest.expect("a length"));
+        (state_db.request_came_back(&id, "op", hour(3))).expect("it fits");
+        (state_db.forget_removal_asked(&id)).expect("it goes");
 
         // After a month, one that no row names goes with the next record. The row can
         // name another object by then.
@@ -8714,6 +8764,27 @@ mod tests {
         has_a_row(&mut state_db, file, Some("x2"));
         (state_db.record_removal_asked("v", "op5", hour(31 * 24))).expect("record");
         assert!(!asked(&state_db, "x") && asked(&state_db, "w"));
+    }
+
+    /// Each try of an upload keeps its place while all of them are out, also on a
+    /// device with the longest name.
+    #[test]
+    fn a_full_record_of_uploads_that_are_out_fits() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut state_db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let prefix = crate::executor::own_op_id_prefix(&"d".repeat(32), "default");
+        let most = constants::state::UPLOADS_ON_RECORD_PER_OBJECT;
+        let op_id = |tried: usize| format!("{prefix}{}-a{}-t{}", i64::MAX, tried, i64::MAX);
+        let (object, hash) = ("i".repeat(64), "h".repeat(64));
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for tried in 0..most {
+            (state_db.record_upload_asked(&object, &op_id(tried), &hash, now)).expect("it fits");
+        }
+        for tried in 0..most {
+            let asked = state_db.upload_asked(&object, &op_id(tried));
+            assert!(asked.expect("read").is_some(), "{tried}");
+        }
     }
 
     /// The answers of moves of one object were lost, one after the other. Each of
@@ -8754,6 +8825,7 @@ mod tests {
             .expect("the second one landed");
         assert_eq!(asked(&state_db), Some(first), "the first one is open");
         assert!(took(&state_db, two, Some("y")), "the one of another object");
+        (state_db.request_came_back("y", "op2", hour(1))).expect("its job ended");
         // The row has the new path of the file, and the object is at the old one still.
         has_a_row(&mut state_db, one, Some("y"));
         (state_db.end_requests_that_an_object_outlived("y", two, hour(26))).expect("look");
@@ -8779,13 +8851,8 @@ mod tests {
                 .expect("record");
         };
         (state_db.record_move_asked("x", "op3", (file, two), hour(0))).expect("record");
-        // The daemon stops with that move in work, and starts a day later. The work is
-        // at the path that the file goes to, which has no row yet.
-        (state_db.enqueue_intent(two, PendingIntentKind::Rename, hour(0))).expect("queue");
-        let work = (state_db.lease_next_ready(hour(0)).expect("lease")).expect("the work");
-        state_db.recover_leased(hour(30)).expect("the next start");
-        (state_db.lease_next_ready(hour(30)).expect("lease")).expect("the work");
-        assert!(state_db.complete_leased(work.id).expect("done"));
+        // The daemon stops while that move is out, and starts a day later.
+        (state_db.requests_came_back_at_a_start(hour(30))).expect("the next start");
         has_a_row(&mut state_db, file, Some("x"));
         (state_db.end_requests_that_an_object_outlived("x", file, hour(54))).expect("look");
         assert!(asked(&state_db).is_some(), "it went out before the start");

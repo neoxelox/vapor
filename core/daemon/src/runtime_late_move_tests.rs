@@ -131,18 +131,6 @@ fn what_both_sides_hold(device: &mut Device, waker: &TickWaker) -> Vec<(String, 
     here
 }
 
-fn ask_for_a_scan(device: &mut Device) {
-    let scan = (
-        device.watch_root.clone(),
-        PendingIntentKind::ReconcileSubtree,
-        timestamp_ms(device.now_ms),
-    );
-    let state_db = device.running().runtime.state_db_mut();
-    state_db
-        .enqueue_intents_coalesced(&[scan], crate::safeguards::IntentSource::Fresh)
-        .expect("queue a scan");
-}
-
 fn files(expected: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
     let file = |(name, text): &(&str, &[u8])| (name.to_string(), text.to_vec());
     expected.iter().map(file).collect()
@@ -460,6 +448,47 @@ fn a_stop_with_a_move_on_its_way_takes_no_file_away() {
                 ("stays.txt", b"stays"),
             ]),
             "made before the stop: {made_before_the_stop}"
+        );
+    }
+}
+
+/// The daemon gives up the move while its job runs, so nobody reads the answer. The
+/// file comes back as it was, and the copy goes, so no work waits for the move. The
+/// device sleeps for a day, and a scan finds the object at the old name. The job goes
+/// on and gets no answer, and the request lands late.
+#[test]
+fn a_move_that_the_daemon_gave_up_takes_no_name_away() {
+    for gives_up in GivesUp::EACH {
+        let (mut device, waker, _) = device_with_a_licence();
+        device.cloud.book().no_answer_for_moves_to = Some("copy.txt".to_string());
+        let moving = OpenAtTheEnd(device.cloud.book().moving.clone());
+        moving.hold();
+        std::fs::rename(device.local("gone.txt"), aside(&device)).expect("it is away");
+        std::fs::write(device.local("copy.txt"), OLD_TEXT).expect("the old text");
+        tick_with_workers_until(&mut device, &waker, |_| moving.passes() > 0);
+        std::fs::rename(aside(&device), device.local("gone.txt")).expect("it is back");
+        std::fs::remove_file(device.local("copy.txt")).expect("the copy goes");
+        gives_up.its_work(&mut device, &waker);
+        nothing_is_queued(&mut device, &waker);
+        device.now_ms += 25 * 60 * 60 * 1_000;
+        ask_for_a_scan(&mut device);
+        nothing_is_queued(&mut device, &waker);
+        moving.release();
+        rest_and_scan(&mut device, &waker);
+        the_object_moves(
+            &device,
+            "copy.txt",
+            MovedBy::ThisDevice,
+            HeardBy::MoveInFeed,
+        );
+        assert_eq!(
+            what_both_sides_hold(&mut device, &waker),
+            files(&[
+                ("copy.txt", OLD_TEXT),
+                ("gone.txt", OLD_TEXT),
+                ("stays.txt", b"stays"),
+            ]),
+            "{gives_up:?}"
         );
     }
 }

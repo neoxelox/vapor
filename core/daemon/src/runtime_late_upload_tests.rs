@@ -350,6 +350,45 @@ fn a_scan_a_day_later_ends_the_record_of_a_save() {
     assert!(!has_a_record(&device), "the cloud makes it no more");
 }
 
+/// The lid closes in the middle of a save. The device sleeps for a day, and a scan
+/// finds the object as its row says. Then the last part goes out and gets no answer,
+/// and the cloud makes it late, over a newer save. The scan ended nothing: the save
+/// was out still.
+#[test]
+fn a_save_that_goes_out_after_a_sleep_goes_over_no_newer_one() {
+    let mut device = synced_device();
+    let waker = Arc::new(TickWaker::default());
+    (device.running().runtime).enable_transfer_workers(Some(waker.clone()));
+    let sends = OpenAtTheEnd(device.cloud.book().uploading.clone());
+    sends.hold();
+    let passes = sends.passes();
+    device.cloud.book().makes_an_upload_late_to = Some("in/note.txt".to_string());
+    std::fs::write(device.local("in/note.txt"), OLD_SAVE).expect("the old save");
+    tick_with_workers_until(&mut device, &waker, |_| sends.passes() > passes);
+
+    let listings = |device: &Device| device.cloud.book().listings.get("in").copied();
+    let before = listings(&device);
+    device.now_ms += 25 * 60 * 60 * 1_000;
+    ask_for_a_scan(&mut device);
+    tick_with_workers_until(&mut device, &waker, |device| listings(device) > before);
+    for _ in 0..4 {
+        device.tick(1_000);
+        waker.wait_timeout(Duration::from_millis(20));
+    }
+    sends.release();
+    tick_with_workers_until(&mut device, &waker, |device| {
+        !device.cloud.book().late_uploads.is_empty()
+    });
+    std::fs::write(device.local("in/note.txt"), NEW_SAVE).expect("the newer save");
+    rest_with_workers(&mut device, &waker, "the newer save is up");
+    assert_eq!(in_the_cloud(&device, "in/note.txt"), NEW_SAVE);
+    the_late_save_lands(&mut device, HeardBy::Feed);
+    rest_with_workers(&mut device, &waker, "the late save landed");
+    ask_for_a_scan(&mut device);
+    rest_with_workers(&mut device, &waker, "after a scan");
+    both_sides_hold(&device, Some(("in/note.txt", NEW_SAVE)), "a sleep");
+}
+
 /// Another Mac that got the data of this one has the same device id, and so the same
 /// kind of tag. What it saves is no late save of this device: only the record says
 /// that, and never the tag.

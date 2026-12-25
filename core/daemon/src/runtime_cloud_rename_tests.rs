@@ -162,6 +162,8 @@ struct CloudBook {
     turn: Arc<Mutex<()>>,
     /// An upload and a move pass this gate before the cloud works them.
     writes: Arc<CallGate>,
+    /// Each move passes this gate first, also one that gets no answer.
+    moving: Arc<CallGate>,
     /// The connection breaks at each move to this name.
     no_answer_for_moves_to: Option<String>,
     /// The tag that the last one of these moves would have written.
@@ -1032,6 +1034,8 @@ impl Provider for IdProvider {
         seen: Option<&RemoteEntry>,
     ) -> Result<(), ProviderError> {
         self.answers()?;
+        let moving = self.cloud.book().moving.clone();
+        moving.pass();
         let fault = self.cloud.book().next_move.take();
         let breaks = self.cloud.book().no_answer_for_moves_to.as_deref() == Some(to.as_str());
         if breaks {
@@ -5075,6 +5079,46 @@ impl Drop for OpenAtTheEnd {
     }
 }
 
+/// The two ways in which the daemon gives up a job that runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GivesUp {
+    /// Two devices made the same new cloud folder, and the work of the profile did
+    /// not end in time for the merge.
+    ForTheMergeOfTheRoot,
+    /// The user answers a question about the cloud folder.
+    ForAnAnswerAboutTheRoot,
+}
+
+impl GivesUp {
+    const EACH: [Self; 2] = [Self::ForTheMergeOfTheRoot, Self::ForAnAnswerAboutTheRoot];
+
+    fn its_work(self, device: &mut Device, waker: &TickWaker) {
+        if self == Self::ForTheMergeOfTheRoot {
+            let now = timestamp_ms(device.now_ms);
+            let runtime = &mut device.running().runtime;
+            runtime.abort_and_release();
+            (runtime.state_db_mut().recover_leased(now)).expect("the rows go back");
+            return;
+        }
+        let marker = constants::provider::ROOT_MARKER_FILE_NAME;
+        std::fs::remove_file(device.cloud.root.join(marker)).expect("no marker any more");
+        let question = |device: &Device| {
+            let state_db = device.runtime().state_db();
+            let kind = crate::root_identity::DECISION_KIND;
+            state_db.open_decision(kind, None).expect("read")
+        };
+        tick_with_workers_until(device, waker, |device| question(device).is_some());
+        let (asked, now) = (
+            question(device).expect("asked"),
+            timestamp_ms(device.now_ms),
+        );
+        (device.running().runtime.state_db_mut())
+            .resolve_decision(asked.id, "reattach", now)
+            .expect("the answer");
+        tick_with_workers_until(device, waker, |device| question(device).is_none());
+    }
+}
+
 /// Ticks one second at a time with transfers on worker threads, until
 /// `done` holds. Between two ticks it waits for a worker to end.
 fn tick_with_workers_until(
@@ -5090,6 +5134,27 @@ fn tick_with_workers_until(
         waker.wait_timeout(Duration::from_millis(100));
     }
     panic!("the device did not get there");
+}
+
+/// Queues a scan of everything, for a test that does the ticks itself.
+fn ask_for_a_scan(device: &mut Device) {
+    let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
+    (device.running().runtime.state_db_mut())
+        .enqueue_intents_coalesced(
+            &[(root, PendingIntentKind::ReconcileSubtree, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("queue a scan");
+}
+
+/// Ticks until nothing is queued or in work. A job that the daemon gave up can still
+/// run then.
+fn nothing_is_queued(device: &mut Device, waker: &TickWaker) {
+    tick_with_workers_until(device, waker, |device| {
+        let runtime = device.runtime();
+        runtime.state_db().queue_depth().expect("depth") == 0
+            && runtime.staged_executor.active_stages().is_empty()
+    });
 }
 
 /// Ticks until the device is at rest: nothing is queued or in work for ten ticks.

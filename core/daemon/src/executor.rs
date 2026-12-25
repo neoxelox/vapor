@@ -1662,6 +1662,11 @@ impl StagedExecutor {
     ) -> Result<(), StateDbError> {
         loop {
             let completed = self.jobs.harvest();
+            // The device can have slept since the tick read its time.
+            let ended = now.max(self.clock.now_system());
+            for request in self.jobs.take_requests_with_no_outcome() {
+                state_db.request_came_back(&request.object, &request.op_id, ended)?;
+            }
             if completed.is_empty() {
                 // After the outcomes: each asks whether its folder left
                 // this device while the download ran.
@@ -2305,21 +2310,19 @@ impl StagedExecutor {
                         stage_started_inst,
                     }));
                 }
-                self.jobs.dispatch(
-                    intent.id,
-                    JobContext {
-                        // The worker gives the session up: that can ask
-                        // the provider.
-                        rules_are_unknown: (!may_start)
-                            .then(|| -> Box<dyn Fn() -> bool + Send> { Box::new(|| true) }),
-                        ..job_context(app, env, &self.clock, &self.root_identity)
-                    },
-                    ProviderJobKind::ResumeTransfer {
-                        session,
-                        direction: TransferDirection::Upload,
-                        displaced: None,
-                    },
-                );
+                let context = JobContext {
+                    // The worker gives the session up: that can ask
+                    // the provider.
+                    rules_are_unknown: (!may_start)
+                        .then(|| -> Box<dyn Fn() -> bool + Send> { Box::new(|| true) }),
+                    ..job_context(app, env, &self.clock, &self.root_identity)
+                };
+                let part = ProviderJobKind::ResumeTransfer {
+                    session,
+                    direction: TransferDirection::Upload,
+                    displaced: None,
+                };
+                self.dispatch_an_upload(intent.id, context, part, &plan);
                 Ok(Some(ActiveExecution {
                     intent,
                     stage: ActiveStage::UploadRunning { permit, plan },
@@ -3098,7 +3101,7 @@ impl StagedExecutor {
                 source,
                 from,
                 ..
-            } => match the_answer_of_a_move(state_db, &source, &plan.op_id, outcome, now)? {
+            } => match the_answer_of_a_move(state_db, &source, &plan.op_id, outcome)? {
                 ProviderJobOutcome::Move(Ok(())) => {
                     app.release_work(permit);
                     let made_again = env.folder_waits.seen(&plan.local_path);
@@ -3668,7 +3671,7 @@ impl StagedExecutor {
                 ProviderJobOutcome::RemoteDelete(result) => {
                     app.release_work(permit);
                     if let Some(id) = file_to_remove(&plan) {
-                        the_answer_of_a_removal(state_db, id, &plan.op_id, &result, now)?;
+                        the_answer_of_a_removal(state_db, id, &plan.op_id, &result)?;
                     }
                     match result {
                         Ok(vapor_providers::DeleteOutcome::NotAsSeen) => {
@@ -4006,8 +4009,6 @@ impl StagedExecutor {
                         // nothing. Without it, the record keeps its room
                         // for an earlier upload of the path.
                         forget_upload_try(state_db, &plan);
-                    } else if let Some(id) = &plan.asked_to_write {
-                        state_db.renew_upload_asked(id, now)?;
                     }
                     if folder_gone {
                         app.release_work(permit);
@@ -5178,10 +5179,9 @@ impl StagedExecutor {
             // a record then tells this removal from one by somebody else, so the
             // request goes out when the record is saved.
             let recorded = match file_to_remove(&plan) {
-                Some(id) => state_db
-                    .record_removal_asked(id, &plan.op_id, now)
-                    .map(|()| true),
-                None => Ok(false),
+                Some(id) => (state_db.record_removal_asked(id, &plan.op_id, now))
+                    .map(|()| Some(request_out(id, &plan))),
+                None => Ok(None),
             };
             if let Err(error) = &recorded {
                 // The record only keeps a file here. With none, the removal goes
@@ -5194,10 +5194,9 @@ impl StagedExecutor {
                     ],
                 );
             }
-            if recorded.unwrap_or(false) {
-                self.jobs.dispatch_recorded(intent.id, context, request);
-            } else {
-                self.jobs.dispatch(intent.id, context, request);
+            match recorded.unwrap_or(None) {
+                Some(out) => (self.jobs).dispatch_recorded(intent.id, context, request, out),
+                None => self.jobs.dispatch(intent.id, context, request),
             }
             return Ok(Some(ActiveExecution {
                 intent,
@@ -5381,9 +5380,9 @@ impl StagedExecutor {
                     let paths = (source.path.as_path(), plan.local_path.as_path());
                     state_db
                         .record_move_asked(id, &plan.op_id, paths, now)
-                        .map(|()| true)
+                        .map(|()| Some(request_out(id, &plan)))
                 }
-                _ => Ok(false),
+                _ => Ok(None),
             };
             if let Err(error) = &recorded {
                 // The record only keeps a file here. With none, the move goes
@@ -5396,10 +5395,9 @@ impl StagedExecutor {
                     ],
                 );
             }
-            if recorded.unwrap_or(false) {
-                self.jobs.dispatch_recorded(intent.id, context, request);
-            } else {
-                self.jobs.dispatch(intent.id, context, request);
+            match recorded.unwrap_or(None) {
+                Some(out) => (self.jobs).dispatch_recorded(intent.id, context, request, out),
+                None => self.jobs.dispatch(intent.id, context, request),
             }
             return Ok(Some(ActiveExecution {
                 intent,
@@ -5688,24 +5686,39 @@ impl StagedExecutor {
             precondition: plan.precondition.clone(),
             planned_hash,
         };
-        self.jobs.dispatch(
-            intent.id,
-            context_of_a_change(
-                app,
-                env,
-                &self.clock,
-                &self.root_identity,
-                &intent,
-                &[],
-                false,
-            ),
-            ProviderJobKind::Upload(request),
+        let context = context_of_a_change(
+            app,
+            env,
+            &self.clock,
+            &self.root_identity,
+            &intent,
+            &[],
+            false,
         );
+        self.dispatch_an_upload(intent.id, context, ProviderJobKind::Upload(request), &plan);
         Ok(Some(ActiveExecution {
             intent,
             stage: ActiveStage::UploadRunning { permit, plan },
             stage_started_inst: now_inst,
         }))
+    }
+
+    /// Sends `job`, which is a part of the upload of `plan`, with the request that the
+    /// upload has on record.
+    fn dispatch_an_upload(
+        &mut self,
+        intent_id: i64,
+        context: JobContext,
+        job: ProviderJobKind,
+        plan: &TransferPlan,
+    ) {
+        match &plan.asked_to_write {
+            Some(id) => {
+                let request = request_out(id, plan);
+                (self.jobs).dispatch_recorded(intent_id, context, job, request);
+            }
+            None => self.jobs.dispatch(intent_id, context, job),
+        }
     }
 
     /// Download-slot admission: acquire the permit and dispatch the
@@ -6593,9 +6606,16 @@ impl StagedExecutor {
                 ActiveStage::UploadHeld {
                     permit,
                     mut session,
+                    plan,
                     ..
+                } => {
+                    session.abort();
+                    app.release_work(permit);
+                    if let Some(id) = &plan.asked_to_write {
+                        self.jobs.give_up_between_two_parts(request_out(id, &plan));
+                    }
                 }
-                | ActiveStage::DownloadHeld {
+                ActiveStage::DownloadHeld {
                     permit,
                     held: HeldDownload::Transfer { mut session, .. },
                     ..
@@ -13133,30 +13153,18 @@ fn write_sync_index_entry(
 
 /// The outcome of the move `op_id`, which asked for the object of `source`. The
 /// record of the move ends when the outcome is known: the cloud made the move,
-/// refused it, or took it back. With no answer, the cloud can still make it, within
-/// a day from now.
+/// refused it, or took it back. With no answer, the cloud can still make it.
 fn the_answer_of_a_move(
     state_db: &mut DurableStateDb,
     source: &crate::state_db::SyncIndexEntry,
     op_id: &str,
     outcome: ProviderJobOutcome,
-    now: SystemTime,
 ) -> Result<ProviderJobOutcome, StateDbError> {
-    use vapor_shared::ProviderErrorKind::{FolderGone, NotFound, Permanent, PreconditionFailed};
     let outcome = outcome.with_each_refusal_of_a_move_alike();
-    let is_known = match &outcome {
-        ProviderJobOutcome::Move(Ok(())) => true,
-        ProviderJobOutcome::Move(Err(error)) => matches!(
-            error.kind,
-            FolderGone | NotFound | PreconditionFailed | Permanent
-        ),
-        _ => false,
-    };
-    if let Some(id) = source.remote_id.as_deref() {
-        match is_known {
-            true => state_db.end_move_asked(id, op_id)?,
-            false => state_db.renew_move_asked(id, now)?,
-        }
+    if outcome.tells_what_a_request_did()
+        && let Some(id) = source.remote_id.as_deref()
+    {
+        state_db.end_move_asked(id, op_id)?;
     }
     Ok(outcome)
 }
@@ -13300,6 +13308,14 @@ fn send_as_a_new_file(
     Ok(())
 }
 
+/// The request of `plan` for the object `id`, as its record names it.
+fn request_out(id: &str, plan: &TransferPlan) -> crate::provider_jobs::RequestOut {
+    crate::provider_jobs::RequestOut {
+        object: id.to_string(),
+        op_id: plan.op_id.clone(),
+    }
+}
+
 /// The id of the cloud object that `plan` removes for a file of this device. A
 /// cloud with no id for its files gives none, and a folder needs none: it goes
 /// when nothing is left in it. A mirror compares nothing.
@@ -13310,22 +13326,21 @@ fn file_to_remove(plan: &TransferPlan) -> Option<&str> {
 
 /// Ends the record of the removal `op_id` of the object `id` when the answer says
 /// what became of the object. An error leaves the record, whatever its kind: the
-/// cloud can have made the removal before the step that failed, or make it within a
-/// day from now. The row of the file is where the removal looked for it: a move of its folder
+/// cloud can have made the removal before the step that failed, or make it later. The
+/// row of the file is where the removal looked for it: a move of its folder
 /// waits for the answer.
 fn the_answer_of_a_removal(
     state_db: &mut DurableStateDb,
     id: &str,
     op_id: &str,
     answer: &Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError>,
-    now: SystemTime,
 ) -> Result<(), StateDbError> {
     use vapor_providers::DeleteOutcome::{KeptFor, NotAsSeen, Removed};
     match answer {
         Ok(Removed) => state_db.forget_removal_asked(id),
         // The object is at its place, so this request took nothing out.
         Ok(NotAsSeen | KeptFor(_)) => state_db.end_removal_asked(id, op_id),
-        Err(_) => state_db.renew_removal_asked(id, now),
+        Err(_) => Ok(()),
     }
 }
 
@@ -20244,13 +20259,7 @@ mod tests {
                 Some(kind) => Err(ProviderError::new(kind, "no")),
                 None => Ok(()),
             });
-            // The device slept for two days before the request went out. A listing a
-            // moment after the answer is not a day younger than the request.
-            let answered = now + Duration::from_secs(48 * 3_600);
-            the_answer_of_a_move(state_db, &source, "op-move", answer, answered).expect("no error");
-            state_db
-                .end_requests_that_an_object_outlived("id-1", &file, answered)
-                .expect("a listing");
+            the_answer_of_a_move(state_db, &source, "op-move", answer).expect("no error");
             let left = state_db.move_asked("id-1").expect("read");
             assert_eq!(left.is_some(), stays, "{kind:?}");
         }
@@ -20466,15 +20475,7 @@ mod tests {
                     (state_db.record_removal_asked("id-1", "op-1", now)).expect("the record");
                 }
                 (state_db.record_removal_asked("id-1", "op-2", now)).expect("the record");
-                // The device slept for two days before the request went out.
-                let answered = now + Duration::from_secs(48 * 3_600);
-                the_answer_of_a_removal(state_db, "id-1", "op-2", &answer, answered)
-                    .expect("no error");
-                if stays {
-                    let here = Path::new("/file.txt");
-                    (state_db.end_requests_that_an_object_outlived("id-1", here, answered))
-                        .expect("a listing");
-                }
+                the_answer_of_a_removal(state_db, "id-1", "op-2", &answer).expect("no error");
                 let left = state_db.removal_is_asked("id-1").expect("read");
                 let wanted = stays || (an_earlier_one && the_earlier_stays);
                 assert_eq!(left, wanted, "{answer:?}, an earlier one: {an_earlier_one}");
@@ -32952,6 +32953,52 @@ mod tests {
 
         assert!(held.moves().is_empty(), "no move to the hidden name");
         assert!(!fixture.cloud_root.join("Pics").exists());
+    }
+
+    /// An upload that waits at a checkpoint is out: its next part can be the one that
+    /// lands. The daemon gives it up there, and nothing of it runs any more, so its day
+    /// begins.
+    #[test]
+    fn an_upload_that_waits_between_two_parts_is_out_until_it_is_given_up() {
+        let (mut fixture, noted) = fixture_that_owes_copies(0);
+        *fixture.bandwidth.shaper(TransferDirection::Upload) =
+            vapor_providers::BandwidthShaper::with_rate(constants::provider::TRANSFER_STEP_BYTES);
+        let file = fixture.local_root.join("large.bin");
+        seed_synced_file(&mut fixture, &file, b"synced");
+        *noted.id_in_stat.lock().expect("id") = Some("id-1".to_string());
+        (fixture.state_db.set_sync_index_remote_id(&file, "id-1")).expect("its id");
+        std::fs::copy(&file, fixture.cloud_root.join("large.bin")).expect("its object");
+        let payload = vec![7_u8; (constants::provider::TRANSFER_STEP_BYTES * 3) as usize];
+        std::fs::write(&file, &payload).expect("a large save");
+        let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+        start(&mut fixture, upload.clone());
+        let waits = |fixture: &Fixture| {
+            let active = fixture.executor.active.get(&upload.id);
+            active.is_some_and(|active| matches!(active.stage, ActiveStage::UploadHeld { .. }))
+        };
+        for _ in 0..16 {
+            fixture.tick_at(fixture_now(), |_| {});
+            if waits(&fixture) {
+                break;
+            }
+        }
+        assert!(waits(&fixture), "it waits between two parts");
+        let is_on_record = |fixture: &mut Fixture, hours: u64| {
+            let now = fixture_now().max(fixture.clock.now_system());
+            let listed_at = now + Duration::from_secs(hours * 3_600);
+            (fixture
+                .state_db
+                .end_uploads_that_are_not_in("id-1", listed_at))
+            .expect("a listing");
+            fixture.state_db.any_upload_asked().expect("read")
+        };
+        assert!(is_on_record(&mut fixture, 99), "it is out");
+
+        let root = fixture.local_root.clone();
+        fixture.executor.abort_all(&mut fixture.app, Some(&root));
+        fixture.tick_at(fixture_now(), |_| {});
+        assert!(is_on_record(&mut fixture, 23));
+        assert!(!is_on_record(&mut fixture, 99));
     }
 
     /// An upload waits at a checkpoint for its share of the link. A read of
