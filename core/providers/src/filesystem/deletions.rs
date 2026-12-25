@@ -348,8 +348,10 @@ impl FilesystemProvider {
     /// the budget of one poll, in the cloud root `cloud` that the poll
     /// read. A changes poll calls it, on a worker.
     pub(super) fn settle_deletion_checks(&self, cloud: &TakenRoot) {
+        // The answer of a call on a volume is not lost, so none lands later.
         deletion_checks::settle(&self.deletions, |record| {
             self.end_a_lost_comparison(record, cloud)
+                .map(|()| deletion_checks::Look::Ended)
         });
     }
 

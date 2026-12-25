@@ -3558,6 +3558,48 @@ impl GoogleDriveProvider {
         EndedPlace::Left(path)
     }
 
+    /// Sends the object `id` to the trash. The answer is the object as it went.
+    fn send_to_the_trash(&self, id: &str) -> Result<GdFile, NotInTheTrash> {
+        let can_land = |error| NotInTheTrash {
+            error,
+            lands_never: false,
+        };
+        let response = self
+            .execute_authed(
+                "PATCH",
+                format!("{API_BASE}/files/{id}?fields={FILE_FIELDS}"),
+                vec![("Content-Type".to_string(), "application/json".to_string())],
+                br#"{"trashed":true}"#.to_vec(),
+            )
+            .map_err(can_land)?;
+        if response.status >= 300 {
+            let code = extract_api_reason(&String::from_utf8_lossy(&response.body));
+            return Err(NotInTheTrash {
+                error: classify_api_failure(&response),
+                lands_never: response.status < 500 && code.is_some(),
+            });
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|error| can_land(unparsable("Drive API response", &error)))
+    }
+
+    /// The feed named the objects that `is_named` knows. A request whose answer was
+    /// lost can have landed on one of them now, so a check that waits for that
+    /// looks again. It looks before the engine hears of the change.
+    fn the_feed_named(&self, is_named: impl Fn(&str) -> bool) {
+        if self.look_again_at_deletions(is_named) {
+            self.settle_deletion_checks();
+        }
+    }
+
+    /// The feed starts again, and the changes before that point are not read.
+    /// Whatever waits for an entry of it ends, or looks again at the next poll.
+    fn the_feed_lost_its_place(&self) {
+        self.forget_what_the_trash_held();
+        self.forget_the_places_no_path_names();
+        self.look_again_at_deletions(|_| true);
+    }
+
     /// Drops each place that no path names. A look left it for an entry
     /// of the feed that moves or ends it, and the feed starts again
     /// after that entry.
@@ -5682,18 +5724,25 @@ impl Provider for GoogleDriveProvider {
         // went, which is what the caller's look is compared with: a
         // look before the request can be out of date when the request
         // lands.
-        let gone: GdFile = self.api_json(
-            "PATCH",
-            format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", file.id),
-            Some(serde_json::json!({ "trashed": true })),
-        )?;
+        let gone = match self.send_to_the_trash(&file.id) {
+            Ok(gone) => gone,
+            Err(failed) => {
+                if let Some(check) = check {
+                    failed.ends(check);
+                }
+                return Err(failed.error);
+            }
+        };
         self.evict_path(path.as_str());
         let (Some(seen), Some(check)) = (seen, check) else {
             // A mirror: the path goes with whatever it holds.
             return Ok(DeleteOutcome::Removed);
         };
         let outcome = self.end_the_comparison(path, seen, &gone, deletions::When::InTheDeletion)?;
-        check.done();
+        match outcome {
+            DeleteOutcome::Removed => check.done(),
+            DeleteOutcome::NotAsSeen | DeleteOutcome::KeptFor(_) => check.done_and_it_stays(),
+        }
         Ok(outcome)
     }
 
@@ -5749,26 +5798,23 @@ impl Provider for GoogleDriveProvider {
             let check = self.open_unlisted_check(folder, &home.id, named)?;
             // The answer is the object as it went: a look before the
             // request can be out of date when the request lands.
-            let trashed: Result<GdFile, ProviderError> = self.api_json(
-                "PATCH",
-                format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", named.id),
-                Some(serde_json::json!({ "trashed": true })),
-            );
-            let gone = match trashed {
+            let gone = match self.send_to_the_trash(&named.id) {
                 Ok(gone) => gone,
-                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                    check.done();
-                    removal.gone.push(named.clone());
+                Err(failed) => {
+                    failed.ends(check);
+                    match failed.error.kind {
+                        vapor_shared::ProviderErrorKind::NotFound => {
+                            removal.gone.push(named.clone());
+                        }
+                        // Drive refuses this object, for good: the others go
+                        // on.
+                        vapor_shared::ProviderErrorKind::Permanent => {
+                            removal.refused.push((named.clone(), failed.error.message));
+                        }
+                        _ => return Err(failed.error),
+                    }
                     continue;
                 }
-                // Drive refuses this object, for good: the others go
-                // on.
-                Err(error) if error.kind == vapor_shared::ProviderErrorKind::Permanent => {
-                    check.done();
-                    removal.refused.push((named.clone(), error.message));
-                    continue;
-                }
-                Err(error) => return Err(error),
             };
             if is_the_named_object(
                 &GdFile {
@@ -5791,7 +5837,7 @@ impl Provider for GoogleDriveProvider {
             );
             match back {
                 Ok(back) => {
-                    check.done();
+                    check.done_and_it_stays();
                     logging::info(
                         "Took an object back out of the trash of Google Drive: it changed after the question that named it",
                         &[
@@ -6098,8 +6144,7 @@ impl Provider for GoogleDriveProvider {
         let Some(cursor) = cursor else {
             // The feed starts again here, and the changes before this
             // point are not read.
-            self.forget_what_the_trash_held();
-            self.forget_the_places_no_path_names();
+            self.the_feed_lost_its_place();
             let start: GdStartPageToken =
                 self.api_json("GET", format!("{API_BASE}/changes/startPageToken"), None)?;
             return Ok(ChangesPoll::Page(RemoteChangesPage {
@@ -6119,8 +6164,7 @@ impl Provider for GoogleDriveProvider {
         if response.status == 410 {
             // The page token expired server-side: the engine reconciles
             // and re-baselines. The changes since the token are lost.
-            self.forget_what_the_trash_held();
-            self.forget_the_places_no_path_names();
+            self.the_feed_lost_its_place();
             return Ok(ChangesPoll::CursorExpired);
         }
         if response.status >= 300 {
@@ -6128,6 +6172,7 @@ impl Provider for GoogleDriveProvider {
         }
         let list: GdChangeList = serde_json::from_slice(&response.body)
             .map_err(|error| unparsable("changes response", &error))?;
+        self.the_feed_named(|id| list.changes.iter().any(|change| change.file_id == id));
         let owed_walks = self.forget_a_page_the_engine_did_not_take(cursor);
         // Remembered from its start, so that a read that ends anywhere
         // leaves its records and its walks to the next read.
@@ -7981,6 +8026,26 @@ fn cloud_root_segments(cloud_root: &str) -> Result<Vec<&str>, ProviderError> {
 // ---------------------------------------------------------------------
 // Failure classification + small helpers
 // ---------------------------------------------------------------------
+
+/// A request to put an object into the trash that has no answer to compare.
+struct NotInTheTrash {
+    error: ProviderError,
+    /// Drive refused the request and gave its reason. A status with no reason of Drive
+    /// can come from a proxy that sent the request on and took the answer away.
+    lands_never: bool,
+}
+
+impl NotInTheTrash {
+    /// Ends `check` when the request lands at no time. With the object gone for good,
+    /// no earlier request can land either.
+    fn ends(&self, check: crate::deletion_checks::OpenCheck<deletions::DriveDeletion>) {
+        match self.error.kind {
+            _ if !self.lands_never => {}
+            vapor_shared::ProviderErrorKind::NotFound => check.done(),
+            _ => check.done_and_it_stays(),
+        }
+    }
+}
 
 /// Maps a Drive API failure response onto the provider taxonomy
 /// (rate-limit-aware). A message names the status and the reason code

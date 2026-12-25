@@ -1030,7 +1030,7 @@ impl ProviderJobPool {
         }
     }
 
-    /// Keeps each upload, and each move with a record, dispatched from
+    /// Keeps each upload, and each move and removal with a record, dispatched from
     /// now on until [`Self::release_held`]. The runtime holds them while
     /// the writes of its tick are not saved, so each leaves only once
     /// the record written before it is on disk.
@@ -1057,8 +1057,9 @@ impl ProviderJobPool {
         self.send(intent_id, context, kind, has_a_record);
     }
 
-    /// [`Self::dispatch`] for a move that this tick wrote a record of.
-    pub fn dispatch_recorded_move(
+    /// [`Self::dispatch`] for a move or a removal that this tick wrote a record
+    /// of.
+    pub fn dispatch_recorded(
         &mut self,
         intent_id: i64,
         context: JobContext,
@@ -3024,7 +3025,7 @@ mod tests {
                 precondition: vapor_providers::RemotePrecondition::None,
             }),
         );
-        pool.dispatch_recorded_move(
+        pool.dispatch_recorded(
             2,
             context(provider.clone()),
             ProviderJobKind::Move {

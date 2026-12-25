@@ -4017,6 +4017,38 @@ fn a_lost_removal_takes_back_an_object_that_is_not_the_named_one() {
     );
 }
 
+/// The first look finds the object at its place. Somebody saves it, and then the
+/// request lands on that version. The feed names the object, so it comes back.
+#[test]
+fn a_lost_removal_that_lands_after_the_first_look_is_compared_too() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let record = a_removal_whose_answer_is_lost(&transport);
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    let plan = |time, gone| doc("g1", "Plan", "d1", time, gone);
+    transport.push_response(200, plan("2026-12-01T10:00:00.000Z", false));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(provider.take_follow_up_changes(), Vec::new(), "it waits");
+
+    let gone = plan("2026-12-01T11:00:00.000Z", true);
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"changes":[{{"fileId":"g1","removed":false,"file":{gone}}}],"newStartPageToken":"t3"}}"#
+        ),
+    );
+    transport.push_response(200, gone);
+    transport.push_response(200, FOLDER_OBJECT);
+    transport.push_response(200, NO_ENTRY);
+    transport.push_response(200, r#"{"id":"g1"}"#);
+    provider.poll_changes(Some("t2"), 100).expect("poll");
+    assert_eq!(trash_requests(&transport), vec![true, false]);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
 #[test]
 fn a_lost_removal_of_an_object_that_left_its_folder_takes_it_out_of_the_trash_where_it_is() {
     let transport = Arc::new(ScriptedHttpTransport::new());

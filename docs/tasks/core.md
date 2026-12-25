@@ -346,27 +346,6 @@ device and in a cloud folder on a disk, keeps one for 7 days by default
 (`trash.retentionDays`), and for less time when the disk is full. With
 Vapor's trash off, such a file is gone at once.
 
-- [ ] P-200 (fault) Keep a file that the user put back when a stop cut its
-      removal short. The first core task after the release. The user
-      removes a file or a folder, and puts it back from a copy. Three
-      things have to come together: Vapor stops (a quit, a restart, a
-      crash) in about the one second between the request of the removal
-      and its answer, the file is back before the next start, and the
-      cloud folder has another file with that name by then (a second one
-      that Google Drive already had, or a new one of another device). The
-      sync index still says that the removed object is the synced one. So
-      the file here reads as unchanged, and the other file goes over it
-      with no conflict copy. The old content is in the trash of Google
-      Drive for 30 days, and not in the trash of Vapor. The exact repair
-      is a mark in the queue that lasts over a stop: a removal whose
-      request went out is no proof any more of what the cloud holds. To
-      drop the index row for each removal that the file outlives is one
-      line, and wrong: an editor that saves by a removal and a new file
-      would get conflict copies. The red test is there and marked as a
-      known gap: `a_file_put_back_after_a_removal_with_no_record_stays` in
-      `core/daemon/src/runtime_drive_model_tests.rs`. Done when a test
-      stops the daemon at that moment and both files stay, and such an
-      editor gets no copy more than today. 2026-12-24.
 - [ ] P-139 (fault) Keep the cloud copy of a renamed file in the rare
       orders that are left (`docs/architecture/data-flow.md`, "Some cases
       are left"; `core/daemon/src/rule_marks.rs`). The user gives a file
@@ -491,6 +470,33 @@ Vapor's trash off, such a file is gone at once.
       there, and nothing tells a folder. Done when a test holds each of the
       five on a pretended share, and a run on a real SMB and a real NFS share
       shows no lost file. 2026-12-24.
+- [ ] P-225 (fault) Keep the record of a removal or a move also when nobody
+      waits for its answer any more. While a record is open, a file whose
+      object went by a request of this device goes up again. A record ends
+      too early when all of this comes together: the device sleeps for a
+      day between the record and the request, the request goes out after
+      that and its answer is lost, the file is back here, and a scan lists
+      the object before Google Drive carries the request out. Then the file
+      goes to the trash here, and its object is in the trash of Google
+      Drive for 30 days. Two orders lead there:
+      1. The daemon stops before the answer, and the file had no row in the
+         index, because the outcome of its upload was not known either. The
+         start finds the record of a removal by the row that names the
+         object, so it does not renew this one
+         (`renew_requests_of_leased_work` in `core/daemon/src/state_db.rs`).
+      2. The daemon gives up the job while it runs, for the answer to a
+         question about a root or for the merge of two new cloud folders
+         (`recover_leased` in `core/daemon/src/runtime.rs`). The pool drops
+         the answer, so it renews nothing. For the answer about a root, the
+         rows and the queue go before the records are renewed.
+
+      The idea: the record of a removal keeps the path of its file, and an
+      answer that comes after the job was given up still ends or renews the
+      record. Done when both orders have a test for a removal and for a
+      move that loses the file without the change. Found by the review of
+      the record of a removal, from reading the code, 2026-12-25. The limit
+      is in `docs/architecture/data-flow.md` (§A name or a place that the
+      cloud changed).
 
 ### A file or a folder comes back, stays, or gets a second copy
 

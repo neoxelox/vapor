@@ -10,6 +10,11 @@
 //! ([`crate::Provider::take_follow_up_changes`]), and a changes poll
 //! ends the comparison of each record that is left.
 //!
+//! A cloud can carry out a request after its answer was lost. So a
+//! look that finds the object still at its place ends nothing: the
+//! check waits with no look until the feed names the object
+//! ([`look_again_at`]), and [`LANDS_WITHIN`] at most.
+//!
 //! Every record ends: when its comparison is done, when its object is
 //! gone for good, after [`ATTEMPTS`] tries that failed for another
 //! reason than a cloud that cannot be reached, and at [`MAX_AGE`].
@@ -37,6 +42,10 @@ const ATTEMPTS: u32 = 20;
 /// in its trash after 30 days. A check that can never be made ends
 /// here too: a sign-in that never comes back spends no tries.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How long the cloud can still carry out a request whose answer was
+/// lost. The engine counts with the same time.
+const LANDS_WITHIN: Duration =
+    Duration::from_millis(vapor_shared::constants::state::REQUEST_LANDS_WITHIN_MILLIS);
 
 /// What a provider stores for one compared deletion.
 pub(crate) trait DeletionRecord: Clone + Serialize + DeserializeOwned {
@@ -49,6 +58,13 @@ pub(crate) trait DeletionRecord: Clone + Serialize + DeserializeOwned {
     fn path(&self) -> &str;
     /// When the deletion started, in milliseconds since the Unix epoch.
     fn noted_at_ms(&self) -> u64;
+    /// How many deletions of the object before this one got no answer: the cloud
+    /// can still carry out the request of each of them. The record holds the count,
+    /// so a stop keeps it.
+    fn earlier(&self) -> u32 {
+        0
+    }
+    fn set_earlier(&mut self, _earlier: u32) {}
 }
 
 #[derive(Debug)]
@@ -57,6 +73,22 @@ struct Open<R> {
     attempts: u32,
     /// A deletion or a poll works on the object at this moment.
     busy: bool,
+    /// The last look found the object at its place, so the request can
+    /// still land. No look is made until the feed names the object.
+    waits: bool,
+}
+
+/// What a look at the object of a check found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The comparison ended, or it has nothing to compare any more.
+    Ended,
+    /// The request of a deletion took out what nobody compared, and the comparison
+    /// put that back. The request of an earlier deletion can still land.
+    CameBack,
+    /// The object is not in the trash by a request. The request of the
+    /// deletion did not land, or it lands later.
+    CanStillLand,
 }
 
 /// The open checks of one provider, and what the daemon has not been
@@ -112,6 +144,10 @@ pub(crate) fn waits_for_the_cloud(error: &ProviderError) -> bool {
 }
 
 fn is_out_of_date(noted_at_ms: u64, now: SystemTime) -> bool {
+    is_older_than(MAX_AGE, noted_at_ms, now)
+}
+
+fn is_older_than(age: Duration, noted_at_ms: u64, now: SystemTime) -> bool {
     let Some(since) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(noted_at_ms)) else {
         return true;
     };
@@ -119,7 +155,7 @@ fn is_out_of_date(noted_at_ms: u64, now: SystemTime) -> bool {
         Ok(age) => age,
         Err(ahead) => ahead.duration(),
     };
-    apart > MAX_AGE
+    apart > age
 }
 
 impl<R: DeletionRecord> DeletionChecks<R> {
@@ -149,8 +185,9 @@ impl<R: DeletionRecord> DeletionChecks<R> {
         // The daemon stores a record that replaces another one and
         // removes the one before in two writes, and a stop can come
         // between them. The newer deletion found the object under its
-        // name, so the check of the older one has nothing left to do:
-        // its comparison would put back what the newer one removed.
+        // name, and its record counts the request of the older one. The
+        // comparison of the older one would put back what the newer one
+        // removed.
         if let Some(object) = record.object() {
             let same: Vec<(String, u64)> = self
                 .open
@@ -174,6 +211,7 @@ impl<R: DeletionRecord> DeletionChecks<R> {
             record,
             attempts: 0,
             busy: false,
+            waits: false,
         });
         Ok(())
     }
@@ -182,6 +220,23 @@ impl<R: DeletionRecord> DeletionChecks<R> {
         if self.open.remove(key).is_some() {
             self.changes.push(FollowUpChange::Finished(key.to_string()));
         }
+    }
+
+    /// One request of the record `key` is done, and the object is in the cloud.
+    /// The record ends, or it waits for the request of an earlier deletion.
+    fn one_is_done(&mut self, key: &str) {
+        let Some(mut open) = self.open.remove(key) else {
+            return;
+        };
+        if let Some(earlier) = open.record.earlier().checked_sub(1) {
+            open.record.set_earlier(earlier);
+            open.busy = false;
+            open.waits = true;
+            let left = text_of(&open.record);
+            self.changes.push(FollowUpChange::Started(left.clone()));
+            self.open.insert(left, open);
+        }
+        self.changes.push(FollowUpChange::Finished(key.to_string()));
     }
 
     fn release(&mut self, key: &str) {
@@ -205,11 +260,11 @@ impl<R: DeletionRecord> OpenCheck<R> {
     /// out. Refused while a poll works on the object, and when
     /// [`OPEN_MAX`] checks are open: the deletion then takes nothing
     /// out, and the engine tries it again later.
-    pub(crate) fn begin(checks: &SharedChecks<R>, record: R) -> Result<Self, ProviderError> {
-        let key = text_of(&record);
+    pub(crate) fn begin(checks: &SharedChecks<R>, mut record: R) -> Result<Self, ProviderError> {
+        let mut key = text_of(&record);
         let mut state = lock(checks);
         // The open checks of the object, and one of the same record.
-        let before: Vec<(String, bool)> = state
+        let before: Vec<(String, bool, u32)> = state
             .open
             .iter()
             .filter(|(open_key, open)| {
@@ -218,9 +273,9 @@ impl<R: DeletionRecord> OpenCheck<R> {
                         .object()
                         .is_some_and(|object| open.record.object() == Some(object))
             })
-            .map(|(open_key, open)| (open_key.clone(), open.busy))
+            .map(|(open_key, open)| (open_key.clone(), open.busy, open.record.earlier()))
             .collect();
-        if before.iter().any(|(_, busy)| *busy) {
+        if before.iter().any(|(_, busy, _)| *busy) {
             return Err(ProviderError::transient(
                 "the check of an earlier deletion of this object runs; the deletion waits",
             ));
@@ -231,14 +286,16 @@ impl<R: DeletionRecord> OpenCheck<R> {
             ));
         }
         // The deletion found the object under its name, so it is out
-        // of the trash: the check of a deletion before has nothing
-        // left to do. The new record is told first, so a stop between
-        // the two finds a record of the object. A record that is open
-        // already is stored already, and its entry stays.
-        if !before.iter().any(|(open_key, _)| *open_key == key) {
+        // of the trash: this check takes the place of the one of a
+        // deletion before, and counts its request. The new record is told
+        // first, so a stop between the two finds a record of the object. A
+        // record that is open already is stored already, and its entry stays.
+        record.set_earlier(before.iter().map(|(_, _, earlier)| earlier + 1).sum());
+        key = text_of(&record);
+        if !before.iter().any(|(open_key, _, _)| *open_key == key) {
             state.changes.push(FollowUpChange::Started(key.clone()));
         }
-        for (open_key, _) in before {
+        for (open_key, _, _) in before {
             if open_key != key {
                 state.end(&open_key);
             }
@@ -249,6 +306,7 @@ impl<R: DeletionRecord> OpenCheck<R> {
                 record: record.clone(),
                 attempts: 0,
                 busy: true,
+                waits: false,
             },
         );
         Ok(Self {
@@ -290,6 +348,12 @@ impl<R: DeletionRecord> OpenCheck<R> {
     pub(crate) fn done(self) {
         lock(&self.checks).end(&self.key);
     }
+
+    /// The request is done, and the object is in the cloud. The record ends, unless
+    /// the request of an earlier deletion can still land.
+    pub(crate) fn done_and_it_stays(self) {
+        lock(&self.checks).one_is_done(&self.key);
+    }
 }
 
 impl<R: DeletionRecord> Drop for OpenCheck<R> {
@@ -314,13 +378,29 @@ impl<R: DeletionRecord> Drop for Due<'_, R> {
     }
 }
 
+/// Makes each check that waits due again when `is_named` says so of its
+/// object: the feed named it, or lost what it had to say. Whether one is.
+pub(crate) fn look_again_at<R: DeletionRecord>(
+    checks: &SharedChecks<R>,
+    is_named: impl Fn(&str) -> bool,
+) -> bool {
+    let mut any = false;
+    for open in lock(checks).open.values_mut() {
+        if open.waits && open.record.object().is_some_and(&is_named) {
+            open.waits = false;
+            any = true;
+        }
+    }
+    any
+}
+
 /// Works on the checks that are due, at most [`PER_POLL`], from the
 /// one after the last check of the poll before: `check` ends the
-/// comparison of one record, and its `Ok` ends the record. A changes
-/// poll calls it, on a worker.
+/// comparison of one record, or finds that a request can still land
+/// ([`Look`]). A changes poll calls it, on a worker.
 pub(crate) fn settle<R: DeletionRecord>(
     checks: &SharedChecks<R>,
-    mut check: impl FnMut(&R) -> Result<(), ProviderError>,
+    mut check: impl FnMut(&R) -> Result<Look, ProviderError>,
 ) {
     let now = SystemTime::now();
     let due: Vec<(String, R)> = {
@@ -340,7 +420,10 @@ pub(crate) fn settle<R: DeletionRecord>(
         let mut free: Vec<String> = state
             .open
             .iter()
-            .filter(|(_, open)| !open.busy)
+            .filter(|(_, open)| {
+                let is_over = is_older_than(LANDS_WITHIN, open.record.noted_at_ms(), now);
+                !open.busy && (!open.waits || is_over)
+            })
             .map(|(key, _)| key.clone())
             .collect();
         if let Some(turn) = &state.turn {
@@ -369,7 +452,15 @@ pub(crate) fn settle<R: DeletionRecord>(
         working.left.pop();
         let mut state = lock(checks);
         match checked {
-            Ok(()) => state.end(&key),
+            Ok(Look::Ended) => state.end(&key),
+            Ok(_) if is_older_than(LANDS_WITHIN, record.noted_at_ms(), now) => state.end(&key),
+            Ok(Look::CameBack) => state.one_is_done(&key),
+            Ok(Look::CanStillLand) => {
+                if let Some(open) = state.open.get_mut(&key) {
+                    open.busy = false;
+                    open.waits = true;
+                }
+            }
             Err(error) => {
                 logging::debug(
                     "Could not end the comparison of a deletion; trying again at a later poll",
@@ -430,6 +521,7 @@ mod tests {
         object: Option<String>,
         number: usize,
         at: u64,
+        earlier: u32,
     }
 
     impl DeletionRecord for Note {
@@ -443,6 +535,14 @@ mod tests {
 
         fn noted_at_ms(&self) -> u64 {
             self.at
+        }
+
+        fn earlier(&self) -> u32 {
+            self.earlier
+        }
+
+        fn set_earlier(&mut self, earlier: u32) {
+            self.earlier = if self.object.is_some() { earlier } else { 0 };
         }
     }
 
@@ -458,15 +558,15 @@ mod tests {
             object: object.map(str::to_string),
             number,
             at: now_ms(),
+            earlier: 0,
         }
     }
 
     /// Opens the check of `record` and leaves it for a poll, as a
     /// deletion whose comparison failed does.
     fn leave(checks: &SharedChecks<Note>, record: Note) -> String {
-        let key = text_of(&record);
-        drop(OpenCheck::begin(checks, record).expect("open"));
-        key
+        let check = OpenCheck::begin(checks, record).expect("open");
+        check.key.clone()
     }
 
     fn open_keys(checks: &SharedChecks<Note>) -> Vec<String> {
@@ -515,7 +615,7 @@ mod tests {
     #[test]
     fn a_new_deletion_with_the_record_of_an_open_check_keeps_its_entry() {
         let checks = SharedChecks::<Note>::default();
-        let record = note(Some("x"), 1);
+        let record = note(None, 1);
         let key = leave(&checks, record.clone());
         let held = stored_after(Vec::new(), lock(&checks).take_changes());
         assert_eq!(held, vec![key.clone()]);
@@ -601,7 +701,7 @@ mod tests {
         let mut worked = 0;
         settle(&checks, |_| {
             worked += 1;
-            Ok(())
+            Ok(Look::Ended)
         });
         assert_eq!(worked, 3, "the poll after it works on every check");
     }
@@ -622,7 +722,7 @@ mod tests {
                 .err()
                 .expect("refused");
             assert!(waits_for_the_cloud(&refused), "{refused:?}");
-            Ok(())
+            Ok(Look::Ended)
         });
         assert!(open_keys(&checks).is_empty());
     }
@@ -658,12 +758,12 @@ mod tests {
         let mut worked = 0;
         settle(&checks, |_| {
             worked += 1;
-            Ok(())
+            Ok(Look::Ended)
         });
         assert_eq!(worked, PER_POLL);
         settle(&checks, |_| {
             worked += 1;
-            Ok(())
+            Ok(Look::Ended)
         });
         assert_eq!(worked, PER_POLL + 3);
         assert!(open_keys(&checks).is_empty());
