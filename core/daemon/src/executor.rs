@@ -2787,7 +2787,14 @@ impl StagedExecutor {
                     && match probe.stat.as_ref() {
                         Some(Ok(found)) => {
                             let there = found.as_ref().and_then(|entry| entry.id.as_deref());
-                            send_again_what_loses_its_object(state_db, &intent.path, there, now)?
+                            !(matches!(pending, PendingPlan::Upload { .. })
+                                && a_save_meets_another_object(state_db, &intent.path, there)?)
+                                && send_again_what_loses_its_object(
+                                    state_db,
+                                    &intent.path,
+                                    there,
+                                    now,
+                                )?
                         }
                         _ => false,
                     };
@@ -2941,7 +2948,22 @@ impl StagedExecutor {
                 Ok(None)
             }
             ActiveStage::UploadPreflight { permit, mut plan } => match outcome {
-                ProviderJobOutcome::Probe(probe) => {
+                ProviderJobOutcome::Probe(mut probe) => {
+                    let keep_both = match another_file_has_the_name(state_db, &plan, &mut probe)? {
+                        Ok(keep_both) => keep_both,
+                        Err(error) => {
+                            app.release_work(permit);
+                            self.resolve_provider_failure(
+                                app, state_db, &intent, error, now, report,
+                            )?;
+                            return Ok(None);
+                        }
+                    };
+                    if keep_both {
+                        app.release_work(permit);
+                        self.finish_as_conflict(app, state_db, env, &intent, now, report)?;
+                        return Ok(None);
+                    }
                     if let Some(Ok(Some(entry))) = &probe.stat
                         && entry.kind == vapor_providers::RemoteEntryKind::Directory
                     {
@@ -3967,7 +3989,12 @@ impl StagedExecutor {
                 }
                 ProviderJobOutcome::TransferCompleted { outcome, .. } => {
                     app.release_work(permit);
-                    the_upload_got_its_answer(state_db, &plan);
+                    match &plan.asked_to_write {
+                        Some(id) if outcome.left_its_name => {
+                            state_db.keep_upload_that_left_its_name(id, &plan.op_id, now)?;
+                        }
+                        _ => the_upload_got_its_answer(state_db, &plan),
+                    }
                     env.remote_echoes.record_write(
                         plan.remote_path.as_str(),
                         Some(plan.op_id.clone()),
@@ -4182,6 +4209,8 @@ impl StagedExecutor {
                             RemotePrecondition::HashEquals(replaced) => Some(replaced.clone()),
                             _ => None,
                         };
+                        let own_object = the_own_object_of(state_db, env, &plan)?;
+                        let plan = (plan, own_object);
                         return Ok(Some(self.dispatch_upload_preflight(
                             app, env, intent, permit, plan, now_inst,
                         )));
@@ -4371,6 +4400,23 @@ impl StagedExecutor {
                         .path_filter
                         .is_some_and(|filter| filter.is_ignore_file(&plan.local_path));
                     let changed_in_work = self.changed_in_work.remove(&intent.id);
+                    if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                        && looks_like_the_own_object(
+                            state_db,
+                            &plan.local_path,
+                            outcome.remote_id.as_deref(),
+                            &outcome.content_hash,
+                            displaced.as_ref(),
+                        )?
+                    {
+                        discard_staged_payload(env.local_root, &plan);
+                        state_db.enqueue_intents_coalesced(
+                            &[(plan.local_path.clone(), PendingIntentKind::Upload, now)],
+                            crate::safeguards::IntentSource::Fresh,
+                        )?;
+                        self.complete(state_db, &intent, report)?;
+                        return Ok(None);
+                    }
                     // With no row, the file here is no older version of what comes,
                     // and it gets a copy.
                     if env.sync_mode == vapor_shared::SyncMode::TwoWay
@@ -5546,6 +5592,8 @@ impl StagedExecutor {
             // identical content is silent convergence; divergent
             // content is a genuine conflict (deterministic resolution
             // for first-sync overlaps and index loss).
+            let own_object = the_own_object_of(state_db, env, &plan)?;
+            let plan = (plan, own_object);
             return Ok(Some(self.dispatch_upload_preflight(
                 app, env, intent, permit, plan, now_inst,
             )));
@@ -5556,14 +5604,15 @@ impl StagedExecutor {
     }
 
     /// Sends the look at the cloud object of an upload that the upload
-    /// gate judges: what the object holds, read on a worker.
+    /// gate judges: what the object holds, and with [`the_own_object_of`] whether
+    /// the one of the row is still there, read on a worker.
     fn dispatch_upload_preflight(
         &mut self,
         app: &DaemonApp,
         env: &ExecutionEnv<'_>,
         intent: DurableIntentRecord,
         permit: crate::workgate::WorkPermit,
-        plan: TransferPlan,
+        (plan, own_object): (TransferPlan, Option<crate::provider_jobs::OwnObject>),
         now_inst: Instant,
     ) -> ActiveExecution {
         self.jobs.dispatch(
@@ -5582,6 +5631,7 @@ impl StagedExecutor {
                 local_hashes_if_a_file: None,
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
+                own_object,
             }),
         );
         ActiveExecution {
@@ -8601,6 +8651,7 @@ fn plan_intent(
                         .flatten(),
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
+                    own_object: None,
                 }),
                 pending: Box::new(PendingPlan::Download { plan }),
             }
@@ -8702,6 +8753,7 @@ fn plan_intent(
                         local_hashes_if_a_file: None,
                         cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                         folder_if_absent: None,
+                        own_object: None,
                     }),
                     pending: Box::new(PendingPlan::ApplyRemoteDelete),
                 };
@@ -8726,6 +8778,7 @@ fn plan_intent(
                     local_hashes_if_a_file: None,
                     cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                     folder_if_absent: None,
+                    own_object: None,
                 }),
                 pending: Box::new(PendingPlan::MirrorRemoteDelete),
             }
@@ -8897,6 +8950,7 @@ fn plan_delete(
             local_hashes_if_a_file: None,
             cloud_root_identity_of: None,
             folder_if_absent: None,
+            own_object: None,
         }),
         pending: Box::new(PendingPlan::Delete {
             plan,
@@ -10104,6 +10158,7 @@ fn plan_upload(
         local_hashes_if_a_file: None,
         cloud_root_identity_of: None,
         folder_if_absent: None,
+        own_object: None,
     });
     let pending = if mirror {
         PendingPlan::MirrorUpload { plan, index }
@@ -10269,6 +10324,21 @@ fn continue_plan_upload(
                 .or_else(|| probe.content_hash_ok()),
         });
     }
+    // Another object that looks as synced can be another file, which somebody gave this
+    // name. The upload gate asks where the object of the row stands.
+    let there = plan
+        .object_id
+        .as_deref()
+        .filter(|_| matches!(stat, Ok(Some(_))));
+    let is_another_one = match a_save_meets_another_object(state_db, &plan.local_path, there) {
+        Ok(is_another_one) => is_another_one,
+        Err(error) => {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot read the index of an upload: {error}"),
+            };
+        }
+    };
     match stat {
         Ok(None) => {
             // Remote absent. With an index this is either a cloud
@@ -10309,7 +10379,7 @@ fn continue_plan_upload(
             PlanOutcome::Upload(plan)
         }
         Ok(Some(remote_entry)) => match index {
-            Some(index) if is_the_recorded_object(&index, remote_entry) => {
+            Some(index) if !is_another_one && is_the_recorded_object(&index, remote_entry) => {
                 // Remote unchanged since our last sync: overwrite,
                 // guarded against the tiny window between the probe and
                 // the upload landing. The op-id alone is not proof: an
@@ -10352,6 +10422,7 @@ fn continue_plan_upload(
                     .or_else(|| probe.content_hash_ok());
                 if known_hash(&index.content_hash).is_some()
                     && remote_hash.as_deref() == Some(index.content_hash.as_str())
+                    && !is_another_one
                 {
                     plan.precondition = RemotePrecondition::HashEquals(index.content_hash);
                     PlanOutcome::Upload(plan)
@@ -10937,6 +11008,7 @@ fn wait_for_the_file_above(
                             local_hashes_if_a_file: None,
                             cloud_root_identity_of: None,
                             folder_if_absent: None,
+                            own_object: None,
                         }),
                         pending: Box::new(PendingPlan::UnderAFile { file }),
                     },
@@ -11241,6 +11313,7 @@ fn continue_plan_download(
                         local_hashes_if_a_file: None,
                         cloud_root_identity_of: None,
                         folder_if_absent: None,
+                        own_object: None,
                     }),
                     pending: Box::new(PendingPlan::DownloadOwnWriteCheck { plan, index }),
                 };
@@ -11277,6 +11350,7 @@ fn continue_plan_download(
                     local_hashes_if_a_file: None,
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
+                    own_object: None,
                 }),
                 pending: Box::new(PendingPlan::DownloadUnchangedCheck { plan, index }),
             },
@@ -11318,6 +11392,7 @@ fn continue_plan_download(
                 local_hashes_if_a_file: None,
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
+                own_object: None,
             }),
             pending: Box::new(PendingPlan::DownloadMoveCheck { plan, candidate }),
         };
@@ -11667,11 +11742,18 @@ fn record_unchanged_remote(
     (remote_id, remote_op_id): (Option<&str>, Option<&str>),
     now: SystemTime,
 ) -> Result<(), String> {
-    state_db
-        .set_sync_index_remote_state(local_path, remote_modified_at, remote_op_id.unwrap_or(""))
-        // What landed in a folder that left is not in the cloud: both sides are as synced.
-        .and_then(|()| state_db.forget_what_landed(local_path))
-        .map_err(|error| format!("cannot record the state of an unchanged cloud copy: {error}"))?;
+    // Until the upload of a save asked for the object of the row, the row tells of that one.
+    let is_another_one = a_save_meets_another_object(state_db, local_path, remote_id)
+        .map_err(|error| format!("cannot read the index of a save: {error}"))?;
+    if !is_another_one {
+        state_db
+            .set_sync_index_remote_state(local_path, remote_modified_at, remote_op_id.unwrap_or(""))
+            // What landed in a folder that left is not in the cloud: both sides are as synced.
+            .and_then(|()| state_db.forget_what_landed(local_path))
+            .map_err(|error| {
+                format!("cannot record the state of an unchanged cloud copy: {error}")
+            })?;
+    }
     let local = fs::symlink_metadata(local_path);
     if local
         .as_ref()
@@ -11681,7 +11763,7 @@ fn record_unchanged_remote(
     }
     // The same bytes can be in another object, and the row takes the id of the one at
     // its name. Without a file here the row keeps the id of the one that was removed.
-    if remote_id.is_some() && crate::remote_move::is_at(local_path, false) {
+    if !is_another_one && remote_id.is_some() && crate::remote_move::is_at(local_path, false) {
         if send_again_what_loses_its_object(state_db, local_path, remote_id, now)
             .map_err(|error| format!("cannot read what this device removed: {error}"))?
         {
@@ -13692,7 +13774,8 @@ fn the_answer_of_a_removal(
 /// The same when an upload of another text into the object has no outcome. That text can
 /// be over the one of the row by now, and it leaves with the object: to another name, or
 /// into the trash. Nobody else has the newest text then. A file that somebody did remove
-/// comes back one time.
+/// comes back one time. An upload that landed after the object got another name is the
+/// same: that can be the backup of a program, which goes some seconds later.
 ///
 /// And the same when an open move of this device took the object, and the cloud has
 /// another one at the name. The file here is not the one of the row: the user put it
@@ -13775,6 +13858,107 @@ pub(crate) fn send_again_what_loses_its_object(
         send_again_what_lost_its_object(state_db, Some(id), path, now)?;
     }
     send_again_what_a_removal_took(state_db, path, there, now)
+}
+
+/// Whether the file at `path` is not as its row tells, because the user saved it or it got
+/// another date, and the cloud has the object `there` at the name, which is not the one of
+/// the row. Somebody gave the name to another file then, and what that one holds says
+/// nothing of the file here. So no scan and no download takes it for the file until the
+/// upload asked for the object of the row ([`another_file_has_the_name`]). That ends with
+/// the upload, or with the file here.
+///
+/// A row that names no object is one whose object another file of this device has now.
+pub(crate) fn a_save_meets_another_object(
+    state_db: &DurableStateDb,
+    path: &Path,
+    there: Option<&str>,
+) -> Result<bool, StateDbError> {
+    let (Some(row), Some(there)) = (state_db.synced_row(path)?, there) else {
+        return Ok(false);
+    };
+    Ok(row.remote_id.as_deref() != Some(there)
+        && fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && !row.is_the_file(&file)))
+}
+
+/// What the look before the upload of `plan` asks about the object of its row: nothing in
+/// a one-way mode, where one side is right, and nothing for a file that has the text of its
+/// row and only another date, because no text can get lost then.
+fn the_own_object_of(
+    state_db: &DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    plan: &TransferPlan,
+) -> Result<Option<crate::provider_jobs::OwnObject>, StateDbError> {
+    if env.sync_mode != vapor_shared::SyncMode::TwoWay {
+        return Ok(None);
+    }
+    let Some(row) = state_db.synced_row(&plan.local_path)? else {
+        return Ok(None);
+    };
+    if plan.content_hash.as_ref() == Some(&row.content_hash) {
+        return Ok(None);
+    }
+    let texts = [Some(row.content_hash), plan.content_hash.clone()];
+    let texts = texts.into_iter().flatten().filter(|text| !text.is_empty());
+    Ok(Some(crate::provider_jobs::OwnObject {
+        id: row.remote_id,
+        texts: texts.collect(),
+    }))
+}
+
+/// Whether both texts stay: another file has the name of the file of `plan` in the cloud,
+/// and it looks like the object of the row. That one is still there under another name, or
+/// an upload of this device is on its way into the object at the name for the other file,
+/// and would land over the save.
+fn another_file_has_the_name(
+    state_db: &DurableStateDb,
+    plan: &TransferPlan,
+    probe: &mut ProbeResult,
+) -> Result<Result<bool, ProviderError>, StateDbError> {
+    let there = (probe.stat.as_ref()).and_then(|stat| stat.as_ref().ok()?.as_ref());
+    let (Some(is_there), Some(there)) = (probe.own_object.take(), there) else {
+        return Ok(Ok(false));
+    };
+    let id = there.id.as_deref();
+    // An upload of the same file made it, and the answer was lost.
+    let is_its_own = (state_db.upload_record(&plan.local_path)?).is_some_and(|record| {
+        let mut uploads = record.uploads.iter();
+        uploads.any(|(op_id, _)| there.op_id.as_ref() == Some(op_id))
+    });
+    if is_its_own || !a_save_meets_another_object(state_db, &plan.local_path, id)? {
+        return Ok(Ok(false));
+    }
+    match is_there {
+        Ok(true) => Ok(Ok(true)),
+        Ok(false) => {
+            let other = id.map(|id| state_db.path_of_remote_id(id)).transpose()?;
+            Ok(Ok(match other.flatten() {
+                Some((other, _)) => state_db.upload_record(&other)?.is_some(),
+                None => false,
+            }))
+        }
+        Err(mut error) => {
+            error.message = format!("cannot stat remote before upload: {}", error.message);
+            Ok(Err(error))
+        }
+    }
+}
+
+/// Whether what a download brought to `path` looks like the object of its row, and is
+/// another one, while a save of the file waits: it holds the text that synced last, or
+/// the one of the save. Landing it would take it for the file.
+fn looks_like_the_own_object(
+    state_db: &DurableStateDb,
+    path: &Path,
+    there: Option<&str>,
+    incoming_hash: &str,
+    here: Option<&LocalFileHash>,
+) -> Result<bool, StateDbError> {
+    if !a_save_meets_another_object(state_db, path, there)? {
+        return Ok(false);
+    }
+    let row = state_db.synced_row(path)?;
+    Ok(row.is_some_and(|row| row.content_hash == incoming_hash)
+        || here.is_some_and(|hash| hash.was(incoming_hash)))
 }
 
 /// Records the id that the provider has for the cloud object of the
@@ -28753,6 +28937,7 @@ mod tests {
                     remote_modified_at: None,
                     remote_id: None,
                     folder_ids: Vec::new(),
+                    left_its_name: false,
                 },
             ))
         }
@@ -28910,6 +29095,10 @@ mod tests {
             directory: &RemotePath,
         ) -> Result<Vec<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
             self.inner.enumerate(directory)
+        }
+        fn has_object(&self, id: &str) -> Result<bool, vapor_providers::ProviderError> {
+            // The one that a look at the name finds is the only one.
+            Ok(self.noted.id_in_stat.lock().expect("id").as_deref() == Some(id))
         }
         fn stat(
             &self,

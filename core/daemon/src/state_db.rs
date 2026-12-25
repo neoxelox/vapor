@@ -2725,6 +2725,7 @@ impl DurableStateDb {
             op_id: op_id.to_string(),
             base_hash: Some(base_hash.to_string()),
             content_hash: content_hash.to_string(),
+            landed_elsewhere: None,
             sent_after_ms: system_time_to_millis(now)?,
         };
         self.put_on_record(id, asked, now)
@@ -2732,6 +2733,7 @@ impl DurableStateDb {
 
     /// The upload `op_id` into the cloud object `id`, when nobody knows its outcome.
     /// The object can get its content at any moment then, also after a newer upload.
+    /// One that landed under another name has the answer too, with no `content_hash`.
     pub fn upload_asked(&self, id: &str, op_id: &str) -> Result<Option<AskedUpload>, StateDbError> {
         let asked = self.on_record::<AskedUpload>(id)?;
         let uploads = asked.into_iter().flat_map(|asked| asked.requests);
@@ -2740,7 +2742,8 @@ impl DurableStateDb {
     }
 
     /// The upload `op_id` and the cloud object that it asked to write into, when nobody
-    /// knows its outcome. An upload that makes a new object is not on record here.
+    /// knows its outcome, or when it landed there under another name. An upload that makes
+    /// a new object is not on record here.
     pub fn upload_asked_anywhere(
         &self,
         op_id: &str,
@@ -2777,14 +2780,18 @@ impl DurableStateDb {
     }
 
     /// Whether an upload of another text than the one of `row` asked to write into its
-    /// object, and nobody knows the outcome.
+    /// object, and nobody knows the outcome. The same when the text of `row` landed there
+    /// under another name ([`Self::keep_upload_that_left_its_name`]).
     pub(crate) fn another_text_is_asked(&self, row: &SyncIndexEntry) -> Result<bool, StateDbError> {
         let Some(id) = row.remote_id.as_deref() else {
             return Ok(false);
         };
         let asked = self.on_record::<AskedUpload>(id)?;
         Ok(asked.is_some_and(|asked| {
-            (asked.requests.iter()).any(|sent| sent.request.content_hash != row.content_hash)
+            (asked.requests.iter()).any(|sent| match &sent.request.landed_elsewhere {
+                Some(landed) => *landed == row.content_hash,
+                None => sent.request.content_hash != row.content_hash,
+            })
         }))
     }
 
@@ -2798,7 +2805,8 @@ impl DurableStateDb {
         let entries = self.entries_before::<AskedUpload>(None)?.into_iter();
         let requests = entries
             .flat_map(|(_, record)| record)
-            .flat_map(|on| on.requests);
+            .flat_map(|on| on.requests)
+            .filter(|sent| sent.request.landed_elsewhere.is_none());
         Ok(requests.map(|sent| sent.request.op_id).collect())
     }
 
@@ -2820,6 +2828,27 @@ impl DurableStateDb {
     /// earlier one, whose answer was lost, stays on record.
     pub fn end_upload_asked(&mut self, id: &str, op_id: &str) -> Result<(), StateDbError> {
         self.end_on_record::<AskedUpload>(id, op_id)
+    }
+
+    /// The upload `op_id` landed in the cloud object `id` at `now`, and the object had
+    /// another name by then. That can be the new name of the file, or the backup of a
+    /// program that goes some seconds later, and the save with it. So the upload stays on
+    /// record with what it brought. Nothing of it can land late, and it ends as the others.
+    pub fn keep_upload_that_left_its_name(
+        &mut self,
+        id: &str,
+        op_id: &str,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let Some((mut record, _)) = self.entry_on_record::<AskedUpload>(id)? else {
+            return Ok(());
+        };
+        let its_own = |sent: &&mut Sent<AskedUpload>| sent.request.op_id == op_id;
+        if let Some(sent) = record.requests.iter_mut().find(its_own) {
+            (sent.at_ms, sent.is_out) = (system_time_to_millis(now)?, false);
+            sent.request.landed_elsewhere = Some(std::mem::take(&mut sent.request.content_hash));
+        }
+        self.write_on_record(&record, now)
     }
 
     /// Puts a request for the cloud object `id` on record, before it goes out. The
@@ -3204,7 +3233,8 @@ pub trait Request: serde::Serialize + serde::de::DeserializeOwned {
 /// The key of an entry, and its record when the value reads as one.
 type Entry<R> = (String, Option<OnRecord<R>>);
 
-/// The requests of one kind for one cloud object whose outcome nobody knows.
+/// The requests of one kind for one cloud object whose outcome nobody knows, and the
+/// uploads that landed in it after it got another name.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OnRecord<R> {
     id: String,
@@ -3377,6 +3407,9 @@ pub struct AskedUpload {
     /// The hash of the content that it sends.
     #[serde(rename = "sent")]
     pub content_hash: String,
+    /// The same, once it landed in the object under another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landed_elsewhere: Option<String>,
     sent_after_ms: i64,
 }
 
@@ -9100,6 +9133,34 @@ mod tests {
         look(&mut state_db, 124, [false, true]);
         look(&mut state_db, 125, [false, false]);
         assert!(!state_db.any_upload_asked().expect("read"));
+    }
+
+    /// An upload that landed after its object got another name counts for the text that it
+    /// brought, and for no other one. It can not land late, and it ends after a day.
+    #[test]
+    fn an_upload_that_left_its_name_counts_until_the_text_changes_or_a_day_ends() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let file = temp_dir.path().join("a.txt");
+        let mut state_db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        (state_db.record_upload_asked("x", "op1", "base", "hash", hour(1))).expect("it goes out");
+        (state_db.keep_upload_that_left_its_name("x", "op1", hour(2))).expect("it landed");
+        (state_db.keep_upload_that_left_its_name("y", "op1", hour(2))).expect("no record");
+
+        let is_asked = |state_db: &mut DurableStateDb, hash| {
+            (state_db.set_sync_index(&file, hash, 1, None, None, "op1", hour(2))).expect("a row");
+            (state_db.set_sync_index_remote_id(&file, "x")).expect("its id");
+            let row = state_db.synced_row(&file).expect("read").expect("a row");
+            state_db.another_text_is_asked(&row).expect("read")
+        };
+        assert!(!is_asked(&mut state_db, "a newer text"));
+        assert!(is_asked(&mut state_db, "hash"));
+        assert_eq!(state_db.uploads_asked().expect("read"), [""; 0]);
+        assert!((state_db.upload_asked_that_sent("x", "hash").expect("read")).is_none());
+        for (listed_at, stays) in [(25, true), (27, false)] {
+            (state_db.end_uploads_that_are_not_in("x", hour(listed_at))).expect("a listing");
+            assert_eq!(is_asked(&mut state_db, "hash"), stays, "hour {listed_at}");
+        }
     }
 
     /// A removal with no outcome counts for its object only, until its own outcome

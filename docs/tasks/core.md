@@ -583,34 +583,6 @@ Vapor's trash off, such a file is gone at once.
       that nobody needs. After the first release. Done when a test holds each of
       the four orders, and each text stays in a file, or is in the trash of this
       device with a line in the log that says so. 2026-12-25.
-- [ ] P-265 (fault) Keep both saves of the user when the other device lets the
-      two files trade their names. The user saves two files with a few seconds
-      between them, and before both saves are up the other device gives each of
-      the two files the name of the other one. The upload of a save takes the
-      cloud object by the name in one place and by its id in another one, so the
-      two saves do not go into the two objects.
-      What a user sees has two forms, and no word about either:
-      - The two saves have different texts: both go into one object, one over the
-        other. One text of the user is on no side. It is only in the versions
-        of that object in Google Drive.
-      - The two saves have the same text: the first one goes into its own object.
-        For the second file Vapor then finds that text at its name ("Upload
-        skipped: the cloud already holds these bytes"), so its own object keeps
-        the old text. That old text comes down over the save of the user. The
-        saved text still stands in the other file.
-      The order: save A, save B, the names trade, then the two uploads. The two
-      saves were 1 to 27 seconds apart, and the trade began at most 33 seconds
-      after the second one. A device that sleeps between the saves and the
-      uploads makes the time longer: hours in the log of 143073549.
-      Seen in 5 of 2 553 621 new random programs, which is 1 in 511 000, all five in
-      the form with one same text. A sixth program (143073549) lost a text in the
-      form with two texts, and it is the other fault P-282: there the first upload
-      was already running when the names traded.
-      No request to Google Drive has to fail for it.
-      Done when a forced test for each form ends with both saves of the user on
-      both sides: each save in its own object, or a conflict copy beside it. A
-      third test lets the names trade with only one save, and the save follows
-      its object as it does now. 2026-12-25.
 - [ ] P-282 (fault) Keep a save when the slow upload of another file still goes
       into the same object. Google Drive only. An upload that has begun goes by
       the id of its object, whatever name that object has by then. The order:
@@ -631,42 +603,42 @@ Vapor's trash off, such a file is gone at once.
       is up in about a second, so this needs a large file or a slow or broken
       connection.
       Forced in a test tool with a Google Drive in memory: 31 of 512 orders, all
-      of them red on `main` before the repair of the traded names too. Seen
-      in 1 of 2 553 621 new random programs (143073549), where the device slept
-      for 30 hours with both uploads under way.
+      of them red on `main` before the repair of the traded names too. Not
+      seen in 2 553 621 new random programs.
       An idea for the rule, not tested: no save goes into an object while an
-      upload of another file into it has no known outcome. `upload_record` keeps
-      each such upload by the path of its file and not by the object, so the
-      question needs the id of the object in that record. Then both texts stay,
+      upload of another file into it has no known outcome. `record_upload_asked`
+      keeps each upload into an object that exists by the id of that object, so
+      the question can ask it. Then both texts stay,
       one as a conflict copy. A wait for the slow upload would be
       the other way, and it needs an end. After the first release. Done when a
       test holds the first upload over these four steps, and both saves are in a
       file on both sides at the end. 2026-12-25.
-- [ ] P-281 (fault) Keep a save that lands in a file which another device just made
-      a backup. Google Drive only. A program on another device saves with a backup:
-      it gives the file another name (`notes.txt.bak`), puts a new file at the old
-      name, and removes the backup some seconds later. The user saves the same file
-      here in that moment. The upload goes to the cloud object by its id, so it
-      lands in the backup. This device records the save as synced. Then the new file
-      comes down over the text of the user, with no conflict copy, because nothing
-      here says that the save is somewhere else. The backup goes some seconds later,
-      and the save goes with it.
-      Where the text is then: in the trash of Google Drive, in the file with the
-      name of the backup, for 30 days, when the other program removes the backup
-      into the trash. A program that deletes for good leaves nothing. On this device
-      the text is not in the trash in any of the red orders: the file at the old
-      name got a newer version, and the backup went before it came down.
-      The window: from the last look of the upload at its object to the moment
-      when Google Drive makes the write. That is the time of one or two requests,
-      and as long as the write is on its way on a bad connection.
-      Seen with forced orders on the model of Google Drive: 80 of 504 orders of one
-      save and one backup are red, and all 80 have this shape. Not checked: if the random
-      search meets this order and counts it as a loss. A possible end: after the write, the answer or the
-      next look says which name the object has. When it is another one than the name
-      of the file, and another object has that name, the save goes up again next to
-      it, as a conflict copy does. Done when a table of
-      forced orders of one save and one backup leaves the save on both sides.
-      2026-12-25.
+- [ ] P-281 (fault) Keep a save that goes with a backup of another device in the two
+      orders that are left. Google Drive only. A save of one file next to a backup of
+      that file is repaired. Both orders are from reading the code, not from a run.
+      1. A backup of a whole folder. A program on another device gives a folder
+         another name (`src.old`), puts a new folder at the old name, and removes the
+         old one some seconds later. The user saves a file of that folder here in that
+         moment, and its upload is on its way. The upload goes to the cloud object by
+         its id, so it lands in the old folder. The answer of Google Drive names the
+         object and its folder, and both are as before: only the folder has another
+         name. This device records the save as synced, and the save goes with the old
+         folder into the trash of Google Drive.
+      2. A file whose row knows no local time. The row knows none after the user saved
+         the file again while its upload ran. The file follows to the name of a backup
+         then, when the save is not in the queue: in its first seconds, or after a crash
+         in these seconds, until a scan finds the save. The feed has to tell of the new
+         name first, or a scan has to compare the folder of the backup first. The save
+         goes with the backup into the trash of this device and of Google Drive. The
+         same with one save only, and very rare: the save is not in the queue yet, the
+         feed tells of the backup before the new file is there, and the removal of the
+         old name that waits then takes the time off the row
+         (`take_a_report_that_waits` in `core/daemon/src/executor.rs`).
+         The rename could refuse a row with no time too. That costs a download in place
+         of a rename in `a_file_that_the_cloud_renamed_in_the_folder_leaves_the_look_once_the_feed_says_so`,
+         so somebody has to read first when else a row has no time.
+      After the first release. Done when forced orders of both leave the save on both
+      sides. 2026-12-25.
 - [ ] P-280 (fault) Delete an upload of this device that was never recorded only
       when the user really removed its file. Vapor finds an object in the cloud
       at a path where this device has no file, and the object is exactly what an

@@ -8572,6 +8572,44 @@ fn overwrite_again(
         .step(u64::MAX)
 }
 
+/// Drive writes by the id of the object, so an upload also lands in one that somebody else
+/// just moved. The answer says where the object is.
+#[test]
+fn an_upload_says_when_its_object_got_another_name_or_folder() {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let md5 = md5_hex_of_bytes(b"payload");
+    for (place, left) in [
+        (r#""name":"doc.txt","parents":["root-folder"]"#, false),
+        (r#""name":"doc.txt.old","parents":["root-folder"]"#, true),
+        (r#""name":"doc.txt","parents":["id-old"]"#, true),
+        (r#""name":"doc.txt.old""#, false),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let file = r#"{"id":"doc-id","name":"doc.txt","mimeType":"text/plain","md5Checksum":"base-md5","size":"4","parents":["root-folder"]}"#;
+        transport.push_response(200, format!(r#"{{"files":[{file}]}}"#));
+        transport.push_response(200, file);
+        transport.push_response(
+            200,
+            format!(r#"{{"id":"doc-id","md5Checksum":"{md5}",{place}}}"#),
+        );
+        // Only a file in another folder needs a look at that folder.
+        transport.push_response(
+            200,
+            r#"{"id":"id-old","name":"old","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#,
+        );
+        let base = RemotePrecondition::HashEquals("base-md5".to_string());
+        let step = provider
+            .begin_upload(an_upload_into(&scratch, "doc.txt", None, base))
+            .expect("session")
+            .step(u64::MAX);
+        let Ok(TransferStep::Completed(outcome)) = step else {
+            panic!("{place}: {step:?}");
+        };
+        assert_eq!(outcome.left_its_name, left, "{place}");
+    }
+}
+
 #[test]
 fn the_next_saves_of_this_device_make_no_copies() {
     let transport = Arc::new(ScriptedHttpTransport::new());
@@ -12974,6 +13012,34 @@ fn a_look_for_a_removal_brings_back_a_file_that_drive_left_marked_under_a_live_f
     assert!(restore.url.contains("/files/kept-id?"), "{}", restore.url);
     let body: serde_json::Value = serde_json::from_slice(&restore.body).expect("a JSON body");
     assert_eq!(body, serde_json::json!({ "trashed": false }));
+}
+
+#[test]
+fn an_object_is_there_under_any_name_until_it_is_in_the_trash_or_gone() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let file = a_file("a-id", "another name.txt", "sub-id");
+    let folder = a_folder("sub-id", "another folder", "root-folder");
+
+    transport.push_response(200, a_file("b-id", "b.txt", "root-folder"));
+    assert!(provider.has_object("b-id").expect("an answer"));
+    let asked = transport.recorded_requests().pop().expect("the request");
+    assert_eq!(asked.method, "GET");
+    assert!(asked.url.contains("/files/b-id?"), "{}", asked.url);
+    transport.push_response(200, file.clone());
+    transport.push_response(200, folder.clone());
+    assert!(provider.has_object("a-id").expect("an answer"));
+    // The file says nothing of the trash when only its folder is there.
+    transport.push_response(200, file.clone());
+    transport.push_response(200, in_the_trash(&folder, true));
+    assert!(!provider.has_object("a-id").expect("an answer"));
+    transport.push_response(200, in_the_trash(&file, true));
+    assert!(!provider.has_object("a-id").expect("an answer"));
+    transport.push_response(404, r#"{"error":{"code":404,"message":"File not found"}}"#);
+    assert!(!provider.has_object("a-id").expect("an answer"));
+    // No answer is no "gone".
+    transport.push_response(500, "{}");
+    assert!(provider.has_object("a-id").is_err());
 }
 
 #[test]

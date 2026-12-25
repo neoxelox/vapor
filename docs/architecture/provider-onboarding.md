@@ -114,6 +114,17 @@ compare the two as text.
   entry by its id, so ids on some entries only would pair some renames
   and not others. The contract suite checks it.
 - There is no capability flag: an entry with an id is the signal.
+- A backend that gives ids to files answers `has_object(id)`: whether that object is still
+  under the root, whatever name it has. The engine asks before a save when another object has
+  the name of the file (`data-flow.md`, "Another file gets the name of a save that waits").
+  An object in the trash, alone or with its folder, is gone, and no answer from the cloud is
+  an error and never "gone". The default says that it is there, so a backend that forgets the
+  call costs a conflict copy and no text. The contract suite checks it.
+- A backend that writes into an object by its id says after an upload whether the object
+  had another name or folder by then than at the begin (`TransferOutcome::left_its_name`).
+  The engine keeps the save when that object goes (`data-flow.md`, "Another file gets the
+  name of a save that waits"). An answer that does not name the place is `false`, and so is
+  a backend that writes by path.
 - The outcome of a transfer also names the folders above the object
   that the transfer used, from the top down, each with its id
   (`TransferOutcome::folder_ids`): the folders that it found or made

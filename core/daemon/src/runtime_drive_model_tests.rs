@@ -6782,6 +6782,616 @@ fn a_late_save_of_this_device_gives_way_to_the_newer_one() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The user saves two files, and before both saves are up another device gives the name of
+/// one to the other one. What stands at a name then is no copy of the save, and no version
+/// before it, also when it holds the same text. So each save stays, next to the file where
+/// the two cannot be told apart. A file that is gone is no such case: its name is free, and
+/// the save goes there.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_stays_when_another_file_gets_its_name_first() {
+    let licences = ["lib/a/LICENSE", "lib/b/LICENSE"];
+    let sources = ["src/main.rs", "src/util.rs"];
+    let (one, two) = ("own h00001", "own h00002");
+    let mut wrong = String::new();
+    // The two files and their saves, the upload that is on its way then, whether it comes
+    // after everything else, what the other device does, and how many files each text has
+    // in the end. A save that was on its way has one file more: it went into its object
+    // under the other name, and it also stays next to its old one.
+    for (files, saves, begun, is_last, what, ends) in [
+        // Both old texts are equal, and so the save looks like an edit of the other file.
+        (licences, [one, two], Some(0), true, "trade", [2, 1]),
+        (licences, [one, two], None, false, "trade", [1, 1]),
+        // Both new texts are equal, and so the save looks as if it was up.
+        (licences, [one, one], Some(1), true, "trade", [3, 3]),
+        (sources, [one, one], Some(0), false, "stop", [3, 3]),
+        // The old file goes for good some seconds later, and no save goes with it.
+        (licences, [one, two], None, false, "backup", [1, 1]),
+        // The upload of the second file lands over what the first one puts there.
+        (licences, [one, two], Some(1), true, "removal", [1, 2]),
+        // The second file is the first one now, and its save is the one of both.
+        (licences, [one, one], Some(1), false, "removal", [2, 2]),
+    ] {
+        let case = format!("{files:?} {saves:?}, begun {begun:?}, last {is_last}, {what}");
+        let path = |name: &str| name.to_string();
+        let aside = format!("{}.swap", files[0]);
+        let mut run = Run::in_sync();
+        let first = begun.unwrap_or(0);
+        let object = run.drive.book().at(files[first]).expect("an object");
+        let upload = format!("PATCH files/{object}");
+        run.step(Who::Here, &write(files[first], saves[first]));
+        let held = begun.map(|_| {
+            run.reaches(&upload, None, 250);
+            run.waiting(&upload)
+        });
+        run.step(Who::Here, &write(files[1 - first], saves[1 - first]));
+        match what {
+            "removal" => run.step(Who::Cloud, &Step::Remove(path(files[0]))),
+            _ => run.step(Who::Cloud, &Step::Rename(path(files[0]), aside.clone())),
+        }
+        run.step(Who::Cloud, &Step::Rename(path(files[1]), path(files[0])));
+        if ["trade", "stop"].contains(&what) {
+            run.step(Who::Cloud, &Step::Rename(aside.clone(), path(files[1])));
+        }
+        if let Some(held) = held {
+            for _ in 0..if is_last { 60 } else { 0 } {
+                run.passes(250, &|ticket, _| ticket == held);
+            }
+            run.let_go(held, Fault::None);
+        }
+        match what {
+            "backup" => {
+                run.run_for(4_000);
+                run.step(Who::Cloud, &Step::Remove(aside));
+            }
+            "stop" => {
+                run.run_for(1_000);
+                run.restart();
+            }
+            _ => {}
+        }
+        let lines = run.judge();
+        // Two saves of one text and one file is the right end when the names became one.
+        let words = match what == "removal" && saves[0] == saves[1] {
+            true => vec!["LOST", "here", "cloud", "questions"],
+            false => Vec::new(),
+        };
+        let is_right = |line: &String| words.iter().any(|word| line.starts_with(word));
+        for line in lines.iter().filter(|line| !is_right(line)) {
+            wrong += &format!("\n{case}: {}", line.lines().next().unwrap_or_default());
+        }
+        let (here, there) = run.both_sides();
+        let has = saves.map(|text| here.iter().filter(|(_, body)| body == text).count());
+        if has != ends || here != there {
+            wrong += &format!("\n{case}: {has:?} here {here:?}, in the cloud {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The cloud has another file at the name, the object of the save is in the trash, and
+/// nobody else saves into that file: the save is an edit of what stands there, with no copy.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_goes_over_the_file_that_took_the_place_of_a_removed_one() {
+    let (file, other) = ("lib/a/LICENSE", "lib/b/LICENSE");
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.step(Who::Cloud, &Step::Remove(file.to_string()));
+    run.step(
+        Who::Cloud,
+        &Step::Rename(other.to_string(), file.to_string()),
+    );
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, there) = run.both_sides();
+    let licences: Vec<_> = (here.iter().filter(|(name, _)| name.contains("LICENSE"))).collect();
+    assert_eq!(licences, [&(file.to_string(), "own h00001".to_string())]);
+    assert_eq!(here, there);
+}
+
+/// The same, and the user had removed the file just before: the removal is on its way when
+/// the names change, and it does not take what stands under the other name. The save of the
+/// new file comes before Vapor hears of the names, and the upload of the other save lands
+/// last. Both texts stay.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_after_a_removal_stays_when_another_file_gets_its_name() {
+    let (file, other, aside) = ("lib/a/LICENSE", "lib/b/LICENSE", "lib/b/LICENSE.swap");
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    let [own, object] = [file, other].map(|name| run.drive.book().at(name).expect("an object"));
+    let removal = format!("PATCH files/{own} into the trash");
+    let upload = format!("PATCH files/{object}");
+    run.step(Who::Here, &Step::Remove(path(file)));
+    run.step(Who::Here, &write(other, "own h00002"));
+    let is_one = |words: &str| words.contains(&removal) || words.contains(&upload);
+    let both = |run: &Run| (run.all_waiting(&removal), run.all_waiting(&upload));
+    for _ in 0..80 {
+        let (one, other) = both(&run);
+        if !one.is_empty() && !other.is_empty() {
+            break;
+        }
+        run.passes(250, &|_, words| is_one(words));
+    }
+    let (removal, upload) = (run.waiting(&removal), run.waiting(&upload));
+    run.step(Who::Cloud, &Step::Rename(path(other), path(aside)));
+    run.step(Who::Cloud, &Step::Rename(path(file), path(other)));
+    run.let_go(removal, Fault::None);
+    run.step(Who::Cloud, &Step::Rename(path(aside), path(file)));
+    run.step(Who::Here, &write(file, "own h00001"));
+    for _ in 0..60 {
+        run.passes(250, &|ticket, _| ticket == upload);
+    }
+    run.let_go(upload, Fault::None);
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, there) = run.both_sides();
+    for text in ["own h00001", "own h00002"] {
+        assert!(
+            here.iter().any(|(_, body)| body == text),
+            "{text}: {here:?}"
+        );
+    }
+    assert_eq!(here, there);
+}
+
+/// The upload of the one save is on its way when the two names change. It goes into its own
+/// object, which has the other name by then, and the two files here follow. The save also
+/// stays next to the file that has its old name now: nobody can tell the trade from a
+/// backup, which goes some seconds later. A known file at the old name is no sign of a
+/// trade: a rule can hide the name of the backup, and then no file here has the save.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_on_its_way_follows_its_object_to_another_name() {
+    let (file, other, aside) = ("src/main.rs", "src/util.rs", "src/aside.rs");
+    let mut run = Run::in_sync();
+    let text = std::fs::read_to_string(run.device.local(other)).expect("the text");
+    let object = run.drive.book().at(file).expect("the object");
+    let upload = format!("PATCH files/{object}");
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.reaches(&upload, None, 250);
+    for (from, to) in [(file, aside), (other, file), (aside, other)] {
+        run.step(Who::Cloud, &Step::Rename(from.to_string(), to.to_string()));
+    }
+    run.let_go(run.waiting(&upload), Fault::None);
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, there) = run.both_sides();
+    let sources = here.iter().filter(|(name, _)| name.starts_with("src/"));
+    let sources: Vec<_> = sources
+        .map(|(name, body)| (name.split("~conflict-").next(), body.as_str()))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            (Some(file), text.as_str()),
+            (Some("src/main"), "own h00001"),
+            (Some("src/same.rs"), "the licence of all"),
+            (Some(other), "own h00001")
+        ]
+    );
+    assert_eq!(here, there);
+}
+
+/// Another program saves a file with a backup while a save of this device is on its way:
+/// the old file gets another name, a new one comes, and the old one goes some seconds
+/// later. The save lands in the backup, and it does not go with it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_that_lands_in_a_backup_does_not_go_with_it() {
+    let file = "src/main.rs";
+    let mut wrong = String::new();
+    // A default rule hides the second name, so that backup never comes down.
+    for aside in ["src/main.rs.old", "src/main.rs.bak", "lib/main.rs"] {
+        for new_one in [Some("before the save lands"), Some("after it"), None] {
+            for stops in [false, true] {
+                let case = format!("{aside}, a new file {new_one:?}, a stop {stops}");
+                let mut run = Run::in_sync();
+                let object = run.drive.book().at(file).expect("the object");
+                let upload = format!("PATCH files/{object}");
+                run.step(Who::Here, &write(file, "own h00001"));
+                run.reaches(&upload, None, 250);
+                let moves = Step::Rename(file.to_string(), aside.to_string());
+                run.step(Who::Cloud, &moves);
+                if new_one == Some("before the save lands") {
+                    run.step(Who::Cloud, &write(file, "own c00001"));
+                }
+                run.let_go(run.waiting(&upload), Fault::None);
+                if new_one == Some("after it") {
+                    run.step(Who::Cloud, &write(file, "own c00001"));
+                }
+                if stops {
+                    run.tick(250);
+                    run.restart();
+                }
+                run.run_for(20_000);
+                run.step(Who::Cloud, &Step::Remove(aside.to_string()));
+                let lines = run.judge();
+                let (here, there) = run.both_sides();
+                let has = |text: &str| here.iter().any(|(_, body)| body == text);
+                let all_are_here = has("own h00001") && (new_one.is_none() || has("own c00001"));
+                if !lines.is_empty() || here != there || !all_are_here {
+                    wrong += &format!("\n{case}: {lines:?}, here {here:?}, in the cloud {there:?}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Another device gives the file a new name for good while a save of it is on its way. The
+/// save is one file, under the new name, and it is no copy. When the user removes that
+/// file here, it does not come back.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_that_lands_under_a_new_name_is_one_file() {
+    let file = "src/main.rs";
+    for new in ["src/other.rs", "lib/main.rs"] {
+        for goes_here in [false, true] {
+            let case = format!("{new}, removed here {goes_here}");
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at(file).expect("the object");
+            let upload = format!("PATCH files/{object}");
+            run.step(Who::Here, &write(file, "own h00001"));
+            run.reaches(&upload, None, 250);
+            run.step(Who::Cloud, &Step::Rename(file.to_string(), new.to_string()));
+            run.let_go(run.waiting(&upload), Fault::None);
+            run.run_for(20_000);
+            if goes_here {
+                run.step(Who::Here, &Step::Remove(new.to_string()));
+            }
+            let lines = run.judge();
+            assert!(lines.is_empty(), "{case}: {lines:?}");
+            let (here, there) = run.both_sides();
+            let saves = here.iter().filter(|(_, body)| body == "own h00001");
+            let saves: Vec<&str> = saves.map(|(name, _)| name.as_str()).collect();
+            let wanted: &[&str] = if goes_here { &[] } else { &[new] };
+            assert_eq!(saves, wanted, "{case}");
+            assert_eq!(here, there, "{case}");
+        }
+    }
+}
+
+/// The user saves a file while no daemon runs, and in that time another device puts the old
+/// one aside and writes a new one. The scan of the start or the feed tells first of the new
+/// name of the old one. The save does not follow it there: that is a backup, and it goes
+/// some seconds later. The save stays next to the new file.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_from_before_the_start_does_not_follow_a_backup() {
+    let file = "lib/a/LICENSE";
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    // A name behind the one of the file, one before it, and one in a folder that the scan
+    // compares first.
+    for aside in ["lib/a/LICENSE.old", "lib/a/A-LICENSE", "src/LICENSE.old"] {
+        for lag_ms in [0, 60_000] {
+            let case = format!("{aside}, the feed after {lag_ms} ms");
+            let mut run = Run::in_sync();
+            run.drive.book().lag_ms = lag_ms;
+            run.drive.gate.set_open(true);
+            run.device.stop();
+            run.step(Who::Here, &write(file, "own h00001"));
+            run.step(Who::Cloud, &Step::Rename(path(file), path(aside)));
+            run.step(Who::Cloud, &write(file, "own c00001"));
+            run.start();
+            run.run_for(30_000);
+            run.step(Who::Cloud, &Step::Remove(path(aside)));
+            for line in run.judge() {
+                wrong += &format!("\n{case}: {line}");
+            }
+            wrong += &texts_that_are_missing(&run, &case, &["own h00001", "own c00001"]);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same with a daemon that runs: the feed tells of the backup while the save settles,
+/// and the queue does not have it yet.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_that_settles_does_not_follow_a_backup() {
+    let (file, aside) = ("lib/a/LICENSE", "lib/a/LICENSE.old");
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    run.step(Who::Cloud, &Step::Rename(path(file), path(aside)));
+    run.step(Who::Cloud, &write(file, "own c00001"));
+    run.reaches("GET changes", None, 250);
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.run_for(20_000);
+    run.step(Who::Cloud, &Step::Remove(path(aside)));
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let missing = texts_that_are_missing(&run, "a backup", &["own h00001", "own c00001"]);
+    assert!(missing.is_empty(), "{missing}");
+}
+
+/// Another device gives a file another name, and the user saves it here in that moment. The
+/// save keeps the old name, the old text comes down under the new one, and nothing gets a
+/// copy. A file that only got another date is no save, and it ends under the new name.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_and_a_new_name_at_one_moment_are_two_files() {
+    let (file, new) = ("src/main.rs", "src/other.rs");
+    for is_saved in [true, false] {
+        let mut run = Run::in_sync();
+        let old = std::fs::read_to_string(run.device.local(file)).expect("the text");
+        run.drive.gate.set_open(true);
+        run.device.stop();
+        let text = if is_saved { "own h00001" } else { &old };
+        run.step(Who::Here, &write(file, text));
+        run.step(Who::Cloud, &Step::Rename(file.to_string(), new.to_string()));
+        run.start();
+        let lines = run.judge();
+        assert!(lines.is_empty(), "saved {is_saved}: {lines:?}");
+        let (here, there) = run.both_sides();
+        let is_one = |(name, _): &&(String, String)| name.starts_with("src/main") || name == new;
+        let files: Vec<_> = (here.iter().filter(is_one))
+            .map(|(name, body)| (name.as_str(), body.as_str()))
+            .collect();
+        let wanted = match is_saved {
+            true => vec![(file, "own h00001"), (new, old.as_str())],
+            false => vec![(new, old.as_str())],
+        };
+        assert_eq!(files, wanted, "saved {is_saved}");
+        assert_eq!(here, there, "saved {is_saved}");
+    }
+}
+
+/// Each of `texts` that no file has, and what the two sides hold when they differ.
+fn texts_that_are_missing(run: &Run, case: &str, texts: &[&str]) -> String {
+    let (here, there) = run.both_sides();
+    let has = |text: &&&str| here.iter().any(|(_, body)| body == **text);
+    let missing: Vec<_> = texts.iter().filter(|text| !has(text)).collect();
+    match missing.is_empty() && here == there {
+        true => String::new(),
+        false => format!("\n{case}: {missing:?}: here {here:?}, in the cloud {there:?}"),
+    }
+}
+
+/// A program gives a file another date and leaves its text, and another device lets it
+/// trade its name with an equal one. That is no save, so nothing gets a copy. The next save
+/// goes into the object that has the name by then, also when a scan found the trade.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_with_only_another_date_gets_no_copy() {
+    let (file, other, aside) = ("lib/a/LICENSE", "lib/b/LICENSE", "lib/a/LICENSE.swap");
+    for is_stopped in [false, true] {
+        let mut run = Run::in_sync();
+        let text = std::fs::read_to_string(run.device.local(file)).expect("the text");
+        if is_stopped {
+            run.drive.gate.set_open(true);
+            run.device.stop();
+        }
+        run.step(Who::Here, &write(file, &text));
+        for (from, to) in [(file, aside), (other, file), (aside, other)] {
+            run.step(Who::Cloud, &Step::Rename(from.to_string(), to.to_string()));
+        }
+        if is_stopped {
+            run.start();
+        }
+        run.rest("the trade");
+        run.step(Who::Here, &write(file, "own h00001"));
+        let lines = run.judge();
+        assert!(lines.is_empty(), "{is_stopped}: {lines:?}");
+        let (here, there) = run.both_sides();
+        let licences = here.iter().filter(|(name, _)| name.contains("LICENSE"));
+        let licences: Vec<_> = licences
+            .map(|(name, body)| (name.as_str(), body.as_str()))
+            .collect();
+        let wanted = [(file, "own h00001"), (other, text.as_str())];
+        assert_eq!(licences, wanted, "{is_stopped}");
+        assert_eq!(here, there, "{is_stopped}");
+    }
+}
+
+/// A package tool gave two equal files one date. While no daemon runs, a program writes one
+/// of them again with its text and its date, and another device lets the two trade their
+/// names. The scan finds nothing to send, and the file takes the object that has the name
+/// now. So the next save goes into that one with no copy, also before the feed tells.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_scan_gives_a_file_written_again_the_object_at_its_name() {
+    let (file, other, aside) = ("lib/a/pack.js", "lib/b/pack.js", "lib/a/pack.swap");
+    let text = "own c00001";
+    let mut run = Run::in_sync();
+    for name in [file, other] {
+        let step = Step::Write {
+            path: name.to_string(),
+            body: text.to_string(),
+            at_one_time: true,
+        };
+        run.step(Who::Cloud, &step);
+    }
+    {
+        // Another device sends the date of the file with it.
+        let mut book = run.drive.book();
+        let ids = [file, other].map(|name| book.at(name).expect("an object"));
+        let date = book.objects[&ids[0]].changed_ms;
+        ids.iter()
+            .for_each(|id| book.objects.get_mut(id).expect("it").changed_ms = date);
+    }
+    run.rest("the package");
+    run.drive.book().lag_ms = 300_000;
+    run.drive.gate.set_open(true);
+    run.device.stop();
+    let again = Step::WriteInto {
+        path: file.to_string(),
+        body: text.to_string(),
+    };
+    run.step(Who::Here, &again);
+    for (from, to) in [(file, aside), (other, file), (aside, other)] {
+        run.step(Who::Cloud, &Step::Rename(from.to_string(), to.to_string()));
+    }
+    run.start();
+    run.run_for(30_000);
+    run.step(Who::Here, &write(file, "own h00001"));
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, there) = run.both_sides();
+    let packs = here.iter().filter(|(name, _)| name.contains("pack"));
+    let packs: Vec<_> = packs
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    assert_eq!(packs, [(file, "own h00001"), (other, text)]);
+    assert_eq!(here, there);
+}
+
+/// The save comes after the names changed, while a download of this device looks at the file
+/// that has the name now. That one holds the text that synced last, and the upload of its
+/// own save is still on its way. The save of the user goes over nothing that is about to
+/// change, and both saves stay.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_stays_when_a_download_looks_at_the_other_file() {
+    let (file, other, aside) = ("lib/a/LICENSE", "lib/b/LICENSE", "lib/a/LICENSE.swap");
+    let mut run = Run::in_sync();
+    let object = run.drive.book().at(other).expect("the object");
+    let upload = format!("PATCH files/{object}");
+    run.step(Who::Here, &write(other, "own h00002"));
+    run.reaches(&upload, None, 250);
+    let held = run.waiting(&upload);
+    for (from, to) in [(file, aside), (other, file), (aside, other)] {
+        run.step(Who::Cloud, &Step::Rename(from.to_string(), to.to_string()));
+    }
+    let look = format!("GET files/{object}");
+    let is_kept = |ticket: u64, words: &str| ticket == held || words.contains(&look);
+    let comes = (0..240).any(|_| {
+        run.passes(250, &is_kept);
+        !run.all_waiting(&look).is_empty()
+    });
+    assert!(comes, "no look at the other file");
+    let stage = run.stage_of_the_download(file);
+    assert_eq!(stage, Some(crate::executor::ExecutionStage::Planner));
+    run.step(Who::Here, &write(file, "own h00001"));
+    for _ in 0..60 {
+        run.passes(250, &|ticket, _| ticket == held);
+    }
+    run.let_go(held, Fault::None);
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+/// The answer of an upload is lost, and the file that it made is no other file: the next
+/// try finds the save there, and no copy of it comes up.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_upload_with_a_lost_answer_makes_no_copy_of_its_own_file() {
+    let (file, moved) = ("lib/a/LICENSE", "lib/a/LICENSE.old");
+    let mut run = Run::in_sync();
+    // The save goes up before the feed tells of the other name.
+    run.drive.book().lag_ms = 60_000;
+    run.step(
+        Who::Cloud,
+        &Step::Rename(file.to_string(), moved.to_string()),
+    );
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.reaches("POST files name LICENSE", None, 250);
+    run.let_go(run.waiting("POST files name LICENSE"), Fault::AnswerLost);
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, there) = run.both_sides();
+    let folder: Vec<_> = (here.iter().filter(|(name, _)| name.starts_with("lib/a/L")))
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    assert_eq!(
+        folder,
+        [(file, "own h00001"), (moved, "the licence of all")]
+    );
+    assert_eq!(here, there);
+}
+
+/// A device in sync where the user saved `file`, and another device put the old file aside
+/// and gave its name to `other`. Google Drive does not say for `ms` whether the old one is
+/// still there. The answer is the run and the number of looks that failed.
+fn a_save_with_no_word_of_its_object(file: &str, other: &str, ms: u64) -> (Run, usize) {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    let object = run.drive.book().at(file).expect("the object");
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.step(Who::Cloud, &Step::Rename(path(file), format!("{file}.old")));
+    run.step(Who::Cloud, &Step::Rename(path(other), path(file)));
+    let look = format!("GET files/{object}");
+    let until = run.device.now_ms + ms;
+    let mut failed = 0;
+    while run.device.now_ms < until {
+        for ticket in run.all_waiting(&look) {
+            failed += 1;
+            run.let_go(ticket, Fault::NotMade);
+        }
+        run.passes(10_000, &|_, words| words.contains(&look));
+    }
+    (run, failed)
+}
+
+/// Google Drive does not say for an hour whether the object of a saved file is still there,
+/// and another file has its name. The save waits, with that reason and few tries, and the
+/// file here stays. Then both texts stay.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_waits_while_nobody_says_whether_its_object_is_there() {
+    let file = "lib/a/LICENSE";
+    let (mut run, failed) =
+        a_save_with_no_word_of_its_object(file, "lib/b/LICENSE", 60 * 60 * 1_000);
+    let text = std::fs::read_to_string(run.device.local(file));
+    assert_eq!(text.expect("the text"), "own h00001");
+    let queue = run.device.runtime().state_db().list_queue_intents(8);
+    let waits: Vec<_> = (queue.expect("queue").into_iter())
+        .filter(|intent| intent.path == run.device.local(file))
+        .map(|intent| (intent.kind, intent.attempt_count, intent.last_error))
+        .collect();
+    let why = "cannot stat remote before upload: ";
+    let is_right = (waits.iter()).all(|(_, tries, last)| {
+        *tries <= 20 && last.as_ref().is_some_and(|last| last.starts_with(why))
+    });
+    // The save, and an upload that a scan or a download queued for it.
+    assert!(
+        (1..=3).contains(&waits.len()) && is_right && failed >= 5,
+        "{failed}: {waits:?}"
+    );
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, _) = run.both_sides();
+    let copy = |(name, body): &(String, String)| name.contains("~conflict") && body == "own h00001";
+    assert!(here.iter().any(copy), "{here:?}");
+}
+
+/// The user removes the file in that time. The wait ends with it: nothing goes up, no copy
+/// comes, and the two sides are the same.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_that_waits_for_that_word_ends_with_its_file() {
+    let file = "lib/a/LICENSE";
+    let (mut run, failed) = a_save_with_no_word_of_its_object(file, "lib/b/LICENSE", 60_000);
+    assert!(failed > 0, "it waited");
+    run.step(Who::Here, &Step::Remove(file.to_string()));
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, there) = run.both_sides();
+    assert!(
+        here.iter().all(|(_, body)| body != "own h00001"),
+        "{here:?}"
+    );
+    assert_eq!(here, there);
+}
+
+/// The question whether the object of a file is still there costs an ordinary save no
+/// request: the look of the plan, the one before the upload, and the one of the upload.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_ordinary_save_costs_three_looks_at_its_object() {
+    let file = "lib/a/LICENSE";
+    let mut run = Run::in_sync();
+    let object = run.drive.book().at(file).expect("the object");
+    run.told.lock().expect("lines").clear();
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.reaches(&format!("PATCH files/{object}"), None, 250);
+    let told = run.told.lock().expect("lines").join("\n");
+    let looks = told.matches(&format!("GET files/{object}")).count();
+    assert_eq!(looks, 3, "{told}");
+}
+
 /// Google Drive holds an older save of this device: its answer got lost and the user took
 /// it back, or it landed after the next one. The look right before the download says so.
 /// While that look fails, one time or for an hour, nothing comes down, whichever of its
@@ -7478,8 +8088,7 @@ fn a_save_at_the_name_of_another_file_in_the_cloud_is_no_late_save() {
             run.step(Who::Here, &Step::Remove(path(saved)));
             let feed = run.waiting("GET changes");
             for _ in 0..10 {
-                run.let_others_go(Some(feed), None);
-                run.tick(2_000);
+                run.passes(2_000, &|ticket, _| ticket == feed);
             }
             let state_db = run.device.runtime().state_db();
             let row = state_db.sync_index(&run.device.local(saved)).expect("read");
