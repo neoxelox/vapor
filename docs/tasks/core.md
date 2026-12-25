@@ -650,21 +650,23 @@ Vapor's trash off, such a file is gone at once.
 - [ ] P-276 (fault) Join two folders of one name also when the second one was
       made while a check ran. Google Drive only. Google Drive can hold two
       folders of one name, and Vapor joins them: the device that made the later
-      one moves its files into the first one. Sometimes nobody does. The files
-      of this device are then in the later folder, and the path stands for the
-      first one. So Vapor takes them for removed by another device, and puts
-      them into its trash here. The plain case: two devices make the same new
-      folder in the same seconds, as one script on both does, while this device
-      still checks other new files. The other case, with one device: the create
-      of a folder gets no answer, Google Drive makes it seconds later, and that
-      moment is between the look and the create of the next try.
+      one moves its files into the first one. In one rare order nobody does.
+      The files of this device are then in the later folder, and the path
+      stands for the first one. So Vapor takes them for removed by another
+      device, and puts them into its trash here.
+      The order: the create of a new folder gets no answer. The next try looks,
+      finds no folder, and makes one. Between that look and that create, some
+      tenths of a second, a folder of the name appears: the first create, which
+      Google Drive made seconds late, or the one of another device. And a check
+      of earlier creates began before the second create, and still sends
+      requests after it.
       The cause, from reading the code and one log: `check_names` in
       `core/providers/src/gdrive/twins.rs` reads the folder above one time, and
       then judges the records name by name, with more requests in between. It
-      takes the records of a name only when it comes to it. So it also finds
-      the record of a folder that was made after the read, and the old read
-      says "not there". The look by its id finds the folder, and the record
-      ends. Nothing joins the two any more.
+      takes the records of a name only when it comes to it. The name is on its
+      list for the first create, so it also finds the record of the second
+      folder, and the old read says "not there". The look by its id finds the
+      folder, and the record ends. Nothing joins the two any more.
       What a user sees: new files go from the folder here, with no question. No
       file is lost: they are in the trash of Vapor, and in the second folder in
       Google Drive. To get them back, restore them from the trash of Vapor, or
@@ -673,15 +675,13 @@ Vapor's trash off, such a file is gone at once.
       that, the next whole scan names the folder as one that cannot sync,
       because a second object has its name.
       Seen in 1 of about 2,400 runs of programs that were red before, all with
-      many lost answers (15007124, order 23187451). No number for two devices:
-      the random programs have one device with Vapor. The repair that fits is
+      many lost answers (15007124, order 23187451). The repair that fits is
       about five lines in `check_names`: note the keys of the records right
       before `read_names`, and let the list `records` in the loop take only
       these. A newer record stays, and the next poll checks it with a read of
-      its own. The first task after the first release. Done when a test makes
-      the second folder while a check runs, once next to another device and
-      once after a lost answer, and at the end one folder holds all files on
-      both sides. 2026-12-25.
+      its own. After the first release. Done when a test makes the second
+      folder while a check of the first create runs, and at the end one folder
+      holds all files on both sides. 2026-12-25.
 - [ ] P-253 (fault) Keep a file that the user renames and renames back while the
       answer of the move is lost, where the cloud gives files no id. The cloud
       folder on a disk is such a cloud. It needs one device, and nobody removes a
