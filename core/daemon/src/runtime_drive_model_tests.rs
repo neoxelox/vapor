@@ -30,8 +30,9 @@ const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/";
 
 /// Names a file with the words of one run on each line, to run each of them in
 /// [`ORDERS`] orders: `tests/drive_model_red_runs.txt` has each one that was red once.
-/// With `3/10` in the other variable, only the fourth of ten lines runs, the fourteenth,
-/// and so on.
+/// With `3/10` in the other variable, each line runs only in the fourth of ten orders, the
+/// fourteenth, and so on. So ten machines share the orders, and a slow one does fewer when
+/// [`SECONDS`] ends all of them together.
 const LIST: &str = "VAPOR_DRIVE_MODEL_LIST";
 const LIST_PART: &str = "VAPOR_DRIVE_MODEL_LIST_PART";
 /// The kinds of a fault of Vapor that is known and open: a move can take the cloud object of
@@ -42,7 +43,8 @@ const SWAPPED: &str = "SWAPPED";
 /// One of the two equal files is in the trash of this device, and the text of both stands
 /// on both sides.
 const TRASHED: &str = "TRASHED";
-/// How many red runs of one program with one kind of fault tell all that happened.
+/// How many red runs of one program with one kind of fault, and with one missing text, tell
+/// all that happened.
 const TOLD_IN_FULL: usize = 3;
 /// How many seeds run when no variable says it, as in Tier 1.
 const SEEDS_IN_TIER_1: u64 = 8;
@@ -73,6 +75,9 @@ const PARTS: &str = "VAPOR_DRIVE_MODEL_PARTS";
 /// In one of this many seeds the user also saves one file two or three times, and gives
 /// it another name, with other work, a stop, or an absence in between. Without it, in none.
 const AGAIN: &str = "VAPOR_DRIVE_MODEL_AGAIN";
+/// Of this many seeds only the programs in which the user saves a file that the other
+/// device saves with a backup.
+const BACKUPS: &str = "VAPOR_DRIVE_MODEL_BACKUPS";
 
 // -- Google Drive in memory ---------------------------------------------
 
@@ -126,6 +131,9 @@ struct Book {
     /// What the daemon asked for that changed something, for a report.
     writes: Vec<String>,
     unknown: Vec<String>,
+    /// The objects that another device made a backup: the id, the name, and the content
+    /// at that moment.
+    backups: Vec<(String, String, Vec<u8>)>,
     ledger: Ledger,
     /// How much of the feed the daemon has taken: it asks for what comes after.
     feed_taken: usize,
@@ -2742,6 +2750,33 @@ impl Plan {
         })
     }
 
+    /// Whether the user saves a file before the other device removes a backup of it.
+    fn saves_a_file_with_a_backup(&self) -> bool {
+        let steps = || self.script.iter().enumerate();
+        steps().any(|(_, (who, step))| {
+            let Step::Rename(file, backup) = step else {
+                return false;
+            };
+            if *who != Who::Cloud || !backup.contains(".bak-") {
+                return false;
+            }
+            let goes = |(_, (who, step)): &(usize, &(Who, Step))| {
+                *who == Who::Cloud && *step == Step::Remove(backup.clone())
+            };
+            let end = steps().find(goes).map_or(usize::MAX, |(at, _)| at);
+            steps()
+                .take_while(|(at, _)| *at < end)
+                .any(|(_, (who, step))| {
+                    *who == Who::Here
+                        && match step {
+                            Step::Write { path, .. } | Step::WriteInto { path, .. } => path == file,
+                            Step::Rename(_, to) => to == file,
+                            _ => false,
+                        }
+                })
+        })
+    }
+
     /// Whether both sides work, and not only with a step or two.
     fn is_busy(&self) -> bool {
         let of = |side: Who| self.script.iter().filter(|(who, _)| *who == side).count();
@@ -2811,6 +2846,9 @@ struct Run {
     written: u32,
     /// It counts the workers of the daemon that runs.
     waker: Arc<TickWaker>,
+    /// The last save of the user in each file, and what the daemon did at that moment.
+    saves: BTreeMap<String, (String, &'static str)>,
+    daemon: &'static str,
 }
 
 /// What happened, line by line. It outlasts a run that panics.
@@ -2847,6 +2885,8 @@ impl Run {
             strict: true,
             written: 0,
             waker: Arc::default(),
+            saves: BTreeMap::new(),
+            daemon: "running",
         };
         for (count, path) in FILES.iter().enumerate() {
             let shared = path.ends_with("LICENSE") || path.ends_with("same.rs");
@@ -3872,6 +3912,10 @@ impl Run {
                 book.ledger.carry(Who::Cloud, now, from, to);
                 let object = book.objects.get_mut(&id).expect("an object");
                 (object.parent, object.name) = (parent, name);
+                if to.contains(".bak-") {
+                    let body = object.body.clone();
+                    book.backups.push((id.clone(), to.clone(), body));
+                }
                 book.note(&id);
                 for each in book.tree(&id) {
                     let path = book.path_of(&each).unwrap_or_default();
@@ -3935,8 +3979,66 @@ impl Run {
         let changes = book.log.len();
         book.ledger.are_in_the_feed(changes);
         drop(book);
+        if made && who == Who::Here {
+            self.notes_a_save(step);
+        }
         let shown = if made { "" } else { " (not possible)" };
         self.tell(format!("{who:?} {step:?}{shown}"));
+    }
+
+    fn notes_a_save(&mut self, step: &Step) {
+        let under = |path: &str, of: &str| {
+            let rest = path.strip_prefix(of);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        match step {
+            Step::Write { path, body, .. } | Step::WriteInto { path, body } => {
+                let save = (body.clone(), self.daemon);
+                self.saves.insert(path.clone(), save);
+            }
+            Step::Remove(path) => self.saves.retain(|at, _| !under(at, path)),
+            Step::Rename(from, to) => {
+                let of_it = self.saves.keys().filter(|at| under(at, from));
+                let of_it: Vec<String> = of_it.cloned().collect();
+                for at in of_it {
+                    let (body, _) = self.saves.remove(&at).expect("a save");
+                    let new = format!("{to}{}", &at[from.len()..]);
+                    self.saves.insert(new, (body, self.daemon));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The saves of the user that landed in a file after another device made it a backup,
+    /// and that went to the trash with it. No file at their name has them.
+    fn saves_in_a_backup(&self, here: &Files, there: &Files, trash: &[Vec<u8>]) -> Vec<String> {
+        let book = self.drive.book();
+        let mut wrong = Vec::new();
+        for (id, backup, before) in &book.backups {
+            let body = &book.objects[id].body;
+            if body == before || !book.is_in_the_trash(id) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(body).into_owned();
+            for (at, (saved, daemon)) in &self.saves {
+                let stands = |(name, held): &(String, String)| {
+                    *held == text && (name == at || name.contains("~conflict-"))
+                };
+                if *saved != text || here.iter().chain(there).any(stands) {
+                    continue;
+                }
+                let count = |files: &Files| files.iter().filter(|(_, held)| *held == text).count();
+                let in_the_trash = trash.iter().filter(|held| *held == body).count();
+                wrong.push(format!(
+                    "BACKUP {text:?}: {at} saved with the daemon {daemon}, went with {backup}; \
+                     here {}, cloud {}, trash of the device {in_the_trash}",
+                    count(here),
+                    count(there)
+                ));
+            }
+        }
+        wrong
     }
 
     /// The work of the script, with requests and time between its steps.
@@ -4033,6 +4135,11 @@ impl Run {
             How::Asleep if self.rng.one_in(3) => {}
             How::Asleep | How::Offline => self.lose_what_waits(away.hours),
         }
+        self.daemon = match away.how {
+            How::Stopped => "stopped",
+            How::Asleep => "asleep",
+            How::Offline => "offline",
+        };
         let part_ms = away.hours * 3_600_000 / (count as u64 + 1);
         for part in 0..=count {
             match away.how {
@@ -4057,6 +4164,7 @@ impl Run {
             self.start();
         }
         self.tell("Back".to_string());
+        self.daemon = "running";
         // The end of the run waits for what is late.
         let soon = self.device.now_ms + 1_800_000;
         for (at, _) in self.drive.late.lock().expect("requests").iter_mut() {
@@ -4184,6 +4292,7 @@ impl Run {
         let (held_here, held_there) = (count(&here), count(&there));
         let trash = self.device.temp.path().join("trash/default");
         let trash = Self::bodies_at(&trash);
+        wrong.extend(self.saves_in_a_backup(&here, &there, &trash));
         let book = self.drive.book();
         for (body, made, must_stay) in book.ledger.what_must_stay() {
             let of = |count: &Count| count.get(&body).copied().unwrap_or_default();
@@ -10032,10 +10141,12 @@ fn red_runs_of(
     let late = std::env::var(LATE).is_ok();
     let red: Arc<Mutex<Red>> = Arc::default();
     let counts: Arc<[AtomicU64; 2]> = Arc::default();
+    let moves: Arc<[AtomicU64; 3]> = Arc::default();
     let (runs, next): (Arc<Runs>, _) = (Arc::default(), Arc::new(next));
     let (ended, ends) = std::sync::mpsc::channel();
     let starts = |worker: u64| {
         let (red, counts, runs) = (red.clone(), counts.clone(), runs.clone());
+        let moves = moves.clone();
         let (next, ended) = (next.clone(), ended.clone());
         std::thread::spawn(move || {
             while let Some(plan) = next(counts[0].fetch_add(1, Ordering::Relaxed)) {
@@ -10045,6 +10156,10 @@ fn red_runs_of(
                 let goes_on = (since, plan.to_string(), told.clone());
                 runs.lock().expect("runs").insert(worker, goes_on);
                 let (wrong, told) = run(&plan, told);
+                let moved = crate::executor::MOVED_BY_ITS_FILES.take();
+                for (count, is_one) in moves.iter().zip(folder_moves(&moved, &told)) {
+                    count.fetch_add(u64::from(is_one), Ordering::Relaxed);
+                }
                 if runs.lock().expect("runs").remove(&worker).is_none() {
                     // It came to an end after all, and is red already.
                     return;
@@ -10085,7 +10200,29 @@ fn red_runs_of(
     if !known.is_empty() {
         eprintln!("{} runs with a known fault", known.len());
     }
+    let [all, no_answer, stopped] = [0, 1, 2].map(|nth: usize| moves[nth].load(Ordering::Relaxed));
+    eprintln!(
+        "{all} runs moved a folder that only its files tell, {no_answer} got no answer, and \
+         {stopped} stopped after that"
+    );
     (counts[1].load(Ordering::Relaxed), red)
+}
+
+/// Whether a run moved a folder that has no id in the index, whether such a move got no
+/// answer, and whether the daemon stopped after that.
+fn folder_moves(moved: &[PathBuf], told: &[String]) -> [bool; 3] {
+    let names = moved.iter().filter_map(|folder| folder.file_name());
+    let names: Vec<String> = names
+        .map(|name| format!(" name {} (", name.to_string_lossy()))
+        .collect();
+    let at = told.iter().position(|line| {
+        line.trim_start().starts_with("PATCH ")
+            && (line.contains("(Late") || line.contains("(AnswerLost"))
+            && names.iter().any(|name| line.contains(name.as_str()))
+    });
+    let starts = |line: &String| line.contains("Initialized daemon app state");
+    let stopped = at.is_some_and(|at| told[at..].iter().any(starts));
+    [!moved.is_empty(), at.is_some(), stopped]
 }
 
 /// What each red run says, with its program and the kinds of its faults before it.
@@ -10095,14 +10232,17 @@ fn says_red(red: &Mutex<Red>, words: &str, wrong: &str, told: &[String]) {
     // One program can be red in hundreds of orders. Its order is the second word.
     let mut program: Vec<&str> = words.split(':').collect();
     program.remove(1);
-    let kinds = wrong
-        .lines()
-        .filter_map(|line| line.split([' ', ':']).find(|word| !word.is_empty()));
-    let is_a_kind =
-        |word: &&str| word.len() > 1 && word.chars().all(|one| one.is_ascii_uppercase());
-    let kinds: BTreeSet<&str> = kinds.filter(is_a_kind).collect();
-    let is_known = !kinds.is_empty() && kinds.is_subset(&BTreeSet::from([SWAPPED, TRASHED]));
-    let kind = format!("{program:?} {kinds:?}");
+    // Each fault, with the text that is missing: `LOST "own s00005"`.
+    let faults = wrong.lines().filter_map(|line| {
+        let line = line.trim_start();
+        let word = line.split([' ', ':']).next()?;
+        let is_a_fault = word.len() > 1 && word.chars().all(|one| one.is_ascii_uppercase());
+        is_a_fault.then(|| line.split(": ").next().unwrap_or(line))
+    });
+    let faults: BTreeSet<&str> = faults.collect();
+    let of_two_equal = |fault: &&str| fault.starts_with(SWAPPED) || fault.starts_with(TRASHED);
+    let is_known = !faults.is_empty() && faults.iter().all(of_two_equal);
+    let kind = format!("{program:?} {faults:?}");
     let mut red = red.lock().expect("reports");
     let known = red.iter().filter(|(known, _)| *known == kind).count();
     let told = match known < TOLD_IN_FULL {
@@ -10193,6 +10333,12 @@ fn the_work_of_real_tools_loses_no_file_on_google_drive() {
             .take(5_000)
             .collect(),
     };
+    let with_a_backup: Option<Vec<u64>> = number(BACKUPS).map(|of| {
+        let all = (first..first + of).filter(|seed| Plan::from(*seed).saves_a_file_with_a_backup());
+        let all: Vec<u64> = all.collect();
+        eprintln!("{} of {of} programs save a file with a backup", all.len());
+        all
+    });
     let nth_seed = move |nth: u64| match orders {
         1 => Some(first + nth),
         _ => busy.get(nth as usize).copied(),
@@ -10202,6 +10348,11 @@ fn the_work_of_real_tools_loses_no_file_on_google_drive() {
             Some(until) => std::time::Instant::now() < until,
             None => count < seeds * orders,
         };
+        if let Some(all) = &with_a_backup {
+            let nth = count % all.len() as u64;
+            let plan = goes_on.then(|| Plan::from(all[nth as usize]));
+            return plan.map(|plan| plan.in_order(count / all.len() as u64));
+        }
         let seed = nth_seed(count / orders).filter(|_| goes_on)?;
         Some(Plan::from(seed).in_order(count % orders))
     });
@@ -10227,26 +10378,24 @@ fn each_run_that_was_red_runs_again() {
     };
     let part = std::env::var(LIST_PART).unwrap_or("0/1".to_string());
     let part = part.split_once('/').and_then(|(nth, of)| {
-        let part: (usize, usize) = (nth.parse().ok()?, of.parse().ok()?);
+        let part: (u64, u64) = (nth.parse().ok()?, of.parse().ok()?);
         (part.0 < part.1).then_some(part)
     });
     let (nth, of) = part.expect("a part, as 3/10");
     let all = std::fs::read_to_string(&file).expect("the list");
     let all = all.lines().filter(|line| !line.starts_with('#'));
     // A line that nobody can read is red here, and not in a thread of the search.
-    let of_this_part: Vec<Plan> = all.skip(nth).step_by(of).map(Plan::read).collect();
-    let programs = of_this_part.len() as u64;
-    assert!(programs > 0, "no line of the list for the part {nth}/{of}");
+    let all: Vec<Plan> = all.map(Plan::read).collect();
+    let programs = all.len() as u64;
+    assert!(programs > 0, "the list has no line");
     let orders = number(ORDERS).unwrap_or(1);
     let began = std::time::Instant::now();
     let until = number(SECONDS).map(|seconds| began + Duration::from_secs(seconds));
     let (ran, red) = red_runs(number(THREADS).unwrap_or(2), move |count| {
         let is_over = until.is_some_and(|until| std::time::Instant::now() >= until);
-        let goes_on = !is_over && count < programs * orders;
-        goes_on.then(|| {
-            let plan = of_this_part[(count % programs) as usize].clone();
-            plan.in_order(count / programs)
-        })
+        let order = nth + count / programs * of;
+        let goes_on = !is_over && order < orders;
+        goes_on.then(|| all[(count % programs) as usize].clone().in_order(order))
     });
     eprintln!(
         "{ran} runs of {programs} programs, {} orders of each, in {:?}, {} red",
@@ -10259,8 +10408,8 @@ fn each_run_that_was_red_runs_again() {
     assert!(red.is_empty(), "{}", red.join("\n"));
 }
 
-/// The first red runs of a program tell all, for each kind of fault. So a loss that comes
-/// after three other faults has its trace too.
+/// The first red runs of a program tell all, for each kind of fault and each text that is
+/// missing. So a loss that comes after three other faults has its trace too.
 #[test]
 fn each_kind_of_fault_tells_all() {
     let red = Mutex::default();
@@ -10268,6 +10417,8 @@ fn each_kind_of_fault_tells_all() {
     let runs = [
         "DIFFERENT: only here",
         "DIFFERENT: only here\n  LOST \"x\": 1 made",
+        "LOST \"x\": 1 made",
+        "LOST \"y\": 1 made",
     ];
     for wrong in runs {
         for order in 0..5 {
@@ -10277,7 +10428,7 @@ fn each_kind_of_fault_tells_all() {
     says_red(&red, "7:9:0:false:0,1", runs[0], &told);
     let red = red.into_inner().expect("reports");
     let full = |said: &&(String, String)| said.1.contains(&told[0]);
-    assert_eq!(red.iter().filter(full).count(), 3 + 3 + 1);
+    assert_eq!(red.iter().filter(full).count(), 4 * 3 + 1);
     assert!(red.iter().all(|(_, said)| said.starts_with("RED ")));
 }
 
