@@ -30,8 +30,9 @@ const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/";
 
 /// Names a file with the words of one run on each line, to run each of them in
 /// [`ORDERS`] orders: `tests/drive_model_red_runs.txt` has each one that was red once.
-/// With `3/10` in the other variable, only the fourth of ten lines runs, the fourteenth,
-/// and so on.
+/// With `3/10` in the other variable, each line runs only in the fourth of ten orders, the
+/// fourteenth, and so on. So ten machines share the orders, and a slow one does fewer when
+/// [`SECONDS`] ends all of them together.
 const LIST: &str = "VAPOR_DRIVE_MODEL_LIST";
 const LIST_PART: &str = "VAPOR_DRIVE_MODEL_LIST_PART";
 /// The kinds of a fault of Vapor that is known and open: a move can take the cloud object of
@@ -42,7 +43,8 @@ const SWAPPED: &str = "SWAPPED";
 /// One of the two equal files is in the trash of this device, and the text of both stands
 /// on both sides.
 const TRASHED: &str = "TRASHED";
-/// How many red runs of one program with one kind of fault tell all that happened.
+/// How many red runs of one program with one kind of fault, and with one missing text, tell
+/// all that happened.
 const TOLD_IN_FULL: usize = 3;
 /// How many seeds run when no variable says it, as in Tier 1.
 const SEEDS_IN_TIER_1: u64 = 8;
@@ -9383,10 +9385,12 @@ fn red_runs_of(
     let late = std::env::var(LATE).is_ok();
     let red: Arc<Mutex<Red>> = Arc::default();
     let counts: Arc<[AtomicU64; 2]> = Arc::default();
+    let moves: Arc<[AtomicU64; 3]> = Arc::default();
     let (runs, next): (Arc<Runs>, _) = (Arc::default(), Arc::new(next));
     let (ended, ends) = std::sync::mpsc::channel();
     let starts = |worker: u64| {
         let (red, counts, runs) = (red.clone(), counts.clone(), runs.clone());
+        let moves = moves.clone();
         let (next, ended) = (next.clone(), ended.clone());
         std::thread::spawn(move || {
             while let Some(plan) = next(counts[0].fetch_add(1, Ordering::Relaxed)) {
@@ -9396,6 +9400,10 @@ fn red_runs_of(
                 let goes_on = (since, plan.to_string(), told.clone());
                 runs.lock().expect("runs").insert(worker, goes_on);
                 let (wrong, told) = run(&plan, told);
+                let moved = crate::executor::MOVED_BY_ITS_FILES.take();
+                for (count, is_one) in moves.iter().zip(folder_moves(&moved, &told)) {
+                    count.fetch_add(u64::from(is_one), Ordering::Relaxed);
+                }
                 if runs.lock().expect("runs").remove(&worker).is_none() {
                     // It came to an end after all, and is red already.
                     return;
@@ -9436,7 +9444,29 @@ fn red_runs_of(
     if !known.is_empty() {
         eprintln!("{} runs with a known fault", known.len());
     }
+    let [all, no_answer, stopped] = [0, 1, 2].map(|nth: usize| moves[nth].load(Ordering::Relaxed));
+    eprintln!(
+        "{all} runs moved a folder that only its files tell, {no_answer} got no answer, and \
+         {stopped} stopped after that"
+    );
     (counts[1].load(Ordering::Relaxed), red)
+}
+
+/// Whether a run moved a folder that has no id in the index, whether such a move got no
+/// answer, and whether the daemon stopped after that.
+fn folder_moves(moved: &[PathBuf], told: &[String]) -> [bool; 3] {
+    let names = moved.iter().filter_map(|folder| folder.file_name());
+    let names: Vec<String> = names
+        .map(|name| format!(" name {} (", name.to_string_lossy()))
+        .collect();
+    let at = told.iter().position(|line| {
+        line.trim_start().starts_with("PATCH ")
+            && (line.contains("(Late") || line.contains("(AnswerLost"))
+            && names.iter().any(|name| line.contains(name.as_str()))
+    });
+    let starts = |line: &String| line.contains("Initialized daemon app state");
+    let stopped = at.is_some_and(|at| told[at..].iter().any(starts));
+    [!moved.is_empty(), at.is_some(), stopped]
 }
 
 /// What each red run says, with its program and the kinds of its faults before it.
@@ -9446,14 +9476,17 @@ fn says_red(red: &Mutex<Red>, words: &str, wrong: &str, told: &[String]) {
     // One program can be red in hundreds of orders. Its order is the second word.
     let mut program: Vec<&str> = words.split(':').collect();
     program.remove(1);
-    let kinds = wrong
-        .lines()
-        .filter_map(|line| line.split([' ', ':']).find(|word| !word.is_empty()));
-    let is_a_kind =
-        |word: &&str| word.len() > 1 && word.chars().all(|one| one.is_ascii_uppercase());
-    let kinds: BTreeSet<&str> = kinds.filter(is_a_kind).collect();
-    let is_known = !kinds.is_empty() && kinds.is_subset(&BTreeSet::from([SWAPPED, TRASHED]));
-    let kind = format!("{program:?} {kinds:?}");
+    // Each fault, with the text that is missing: `LOST "own s00005"`.
+    let faults = wrong.lines().filter_map(|line| {
+        let line = line.trim_start();
+        let word = line.split([' ', ':']).next()?;
+        let is_a_fault = word.len() > 1 && word.chars().all(|one| one.is_ascii_uppercase());
+        is_a_fault.then(|| line.split(": ").next().unwrap_or(line))
+    });
+    let faults: BTreeSet<&str> = faults.collect();
+    let of_two_equal = |fault: &&str| fault.starts_with(SWAPPED) || fault.starts_with(TRASHED);
+    let is_known = !faults.is_empty() && faults.iter().all(of_two_equal);
+    let kind = format!("{program:?} {faults:?}");
     let mut red = red.lock().expect("reports");
     let known = red.iter().filter(|(known, _)| *known == kind).count();
     let told = match known < TOLD_IN_FULL {
@@ -9578,26 +9611,24 @@ fn each_run_that_was_red_runs_again() {
     };
     let part = std::env::var(LIST_PART).unwrap_or("0/1".to_string());
     let part = part.split_once('/').and_then(|(nth, of)| {
-        let part: (usize, usize) = (nth.parse().ok()?, of.parse().ok()?);
+        let part: (u64, u64) = (nth.parse().ok()?, of.parse().ok()?);
         (part.0 < part.1).then_some(part)
     });
     let (nth, of) = part.expect("a part, as 3/10");
     let all = std::fs::read_to_string(&file).expect("the list");
     let all = all.lines().filter(|line| !line.starts_with('#'));
     // A line that nobody can read is red here, and not in a thread of the search.
-    let of_this_part: Vec<Plan> = all.skip(nth).step_by(of).map(Plan::read).collect();
-    let programs = of_this_part.len() as u64;
-    assert!(programs > 0, "no line of the list for the part {nth}/{of}");
+    let all: Vec<Plan> = all.map(Plan::read).collect();
+    let programs = all.len() as u64;
+    assert!(programs > 0, "the list has no line");
     let orders = number(ORDERS).unwrap_or(1);
     let began = std::time::Instant::now();
     let until = number(SECONDS).map(|seconds| began + Duration::from_secs(seconds));
     let (ran, red) = red_runs(number(THREADS).unwrap_or(2), move |count| {
         let is_over = until.is_some_and(|until| std::time::Instant::now() >= until);
-        let goes_on = !is_over && count < programs * orders;
-        goes_on.then(|| {
-            let plan = of_this_part[(count % programs) as usize].clone();
-            plan.in_order(count / programs)
-        })
+        let order = nth + count / programs * of;
+        let goes_on = !is_over && order < orders;
+        goes_on.then(|| all[(count % programs) as usize].clone().in_order(order))
     });
     eprintln!(
         "{ran} runs of {programs} programs, {} orders of each, in {:?}, {} red",
@@ -9610,8 +9641,8 @@ fn each_run_that_was_red_runs_again() {
     assert!(red.is_empty(), "{}", red.join("\n"));
 }
 
-/// The first red runs of a program tell all, for each kind of fault. So a loss that comes
-/// after three other faults has its trace too.
+/// The first red runs of a program tell all, for each kind of fault and each text that is
+/// missing. So a loss that comes after three other faults has its trace too.
 #[test]
 fn each_kind_of_fault_tells_all() {
     let red = Mutex::default();
@@ -9619,6 +9650,8 @@ fn each_kind_of_fault_tells_all() {
     let runs = [
         "DIFFERENT: only here",
         "DIFFERENT: only here\n  LOST \"x\": 1 made",
+        "LOST \"x\": 1 made",
+        "LOST \"y\": 1 made",
     ];
     for wrong in runs {
         for order in 0..5 {
@@ -9628,7 +9661,7 @@ fn each_kind_of_fault_tells_all() {
     says_red(&red, "7:9:0:false:0,1", runs[0], &told);
     let red = red.into_inner().expect("reports");
     let full = |said: &&(String, String)| said.1.contains(&told[0]);
-    assert_eq!(red.iter().filter(full).count(), 3 + 3 + 1);
+    assert_eq!(red.iter().filter(full).count(), 4 * 3 + 1);
     assert!(red.iter().all(|(_, said)| said.starts_with("RED ")));
 }
 
