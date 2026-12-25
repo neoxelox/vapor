@@ -2645,6 +2645,14 @@ impl DurableStateDb {
         Ok(uploads.into_iter().find(|asked| asked.op_id == op_id))
     }
 
+    /// Whether the upload `op_id` asked to write into another cloud object than `id`, and
+    /// nobody knows its outcome. An upload that makes a new object is not on record here.
+    pub fn upload_went_into_another(&self, op_id: &str, id: &str) -> Result<bool, StateDbError> {
+        let entries = self.entries_before::<AskedUpload>(None)?;
+        let mut asked = entries.iter().filter_map(|(_, asked)| asked.as_ref());
+        Ok(asked.any(|asked| asked.id != id && asked.has_the_tag(op_id)))
+    }
+
     /// The last upload with no known outcome that sent the content with the hash
     /// `content_hash` into the cloud object `id`.
     pub fn upload_asked_that_sent(
@@ -5384,6 +5392,10 @@ impl DurableStateDb {
     /// the synced file `path`. An id names one object, so a row that
     /// held it for another path gives it up, and the time of the object with
     /// it: the object is here now, and what comes to the other path is another one.
+    /// With no file at that other path the row goes. A removal that waits for
+    /// the path has nothing to remove then, and an equal file there is one of
+    /// somebody else. A row that a scan marked, because the name left both sides,
+    /// stays: it is no row of its path already.
     /// Nothing is written when the row holds the id already, and
     /// nothing when the path has no row.
     pub fn set_sync_index_remote_id(
@@ -5399,12 +5411,30 @@ impl DurableStateDb {
                  WHERE path_text = ?2 AND remote_id IS NOT ?1",
             )?
             .execute(params![remote_id, path_text])?;
-        if changed > 0 {
-            self.connection.execute(
-                "UPDATE sync_index SET remote_id = NULL, remote_modified_at_ms = NULL
+        if changed == 0 {
+            return Ok(());
+        }
+        let before = self
+            .connection
+            .prepare_cached(
+                "SELECT path_text, hidden_by_rule = 2 FROM sync_index
                  WHERE remote_id = ?1 AND path_text <> ?2",
-                params![remote_id, path_text],
-            )?;
+            )?
+            .query_map(params![remote_id, path_text], |row| {
+                Ok((row.get(0).map(path_from_text)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<(PathBuf, bool)>, _>>()?;
+        for (before, left_both_sides) in before {
+            if left_both_sides || crate::remote_move::is_at(&before, false) {
+                self.connection
+                    .prepare_cached(
+                        "UPDATE sync_index SET remote_id = NULL, remote_modified_at_ms = NULL
+                         WHERE path_text = ?",
+                    )?
+                    .execute(params![path_to_text(&before)?])?;
+            } else {
+                self.remove_sync_index_of_file(&before)?;
+            }
         }
         Ok(())
     }
@@ -11439,20 +11469,27 @@ mod tests {
         );
 
         // An id names one object: the path that gets it takes it from
-        // the path that had it.
+        // the path that had it, and with no file there the row goes.
         seed(&mut database, "copy.txt", "id-report");
         assert_eq!(
             place_of(&database, "id-report"),
             Some(("copy.txt".to_string(), false))
         );
         assert_eq!(
-            database
-                .sync_index(&root.join("final.txt"))
-                .expect("read")
-                .expect("the row stays")
-                .remote_id,
+            database.sync_index(&root.join("final.txt")).expect("read"),
             None
         );
+        let folder = tempfile::tempdir().expect("a folder");
+        let here = folder.path().join("here.txt");
+        std::fs::write(&here, "a file").expect("a file at the other path");
+        for path in [&here, &folder.path().join("moved.txt")] {
+            (database.set_sync_index(path, "hash", 1, None, None, "op", timestamp_ms(1)))
+                .expect("row");
+            (database.set_sync_index_remote_id(path, "id-here")).expect("the id of the row");
+        }
+        let row = database.sync_index(&here).expect("read");
+        assert_eq!(row.expect("the row stays").remote_id, None);
+        (database.remove_sync_index(&folder.path().join("moved.txt"))).expect("remove");
         database
             .record_synced_folder(&root.join("Elsewhere"), "id-2026", timestamp_ms(2))
             .expect("folder row");

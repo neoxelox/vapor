@@ -3105,6 +3105,25 @@ impl Run {
         }
     }
 
+    /// Lets every request that waits go on, but those that have `label` in their
+    /// words. The answer is whether one of these waits.
+    fn let_all_go_but(&mut self, label: &str) -> bool {
+        loop {
+            let (is_held, other) = {
+                let state = self.drive.gate.state();
+                let is_it = |waiting: &Waiting| waiting.label.contains(label);
+                let mut others = state.waiting.iter().filter(|(_, one)| !is_it(one));
+                let other = others.next().map(|(at, one)| (*at, one.label.clone()));
+                (state.waiting.values().any(is_it), other)
+            };
+            let Some((ticket, words)) = other else {
+                return is_held;
+            };
+            self.tell(format!("    {words}"));
+            self.let_go(ticket, Fault::None);
+        }
+    }
+
     /// Lets every request that waits go on, but `held`, until one has `label` in
     /// its words, or none waits any more.
     fn let_others_go(&mut self, held: Option<u64>, label: Option<&str>) -> bool {
@@ -5232,8 +5251,10 @@ fn an_object_that_vapor_removed_before_takes_no_file_along() {
 
 /// The user edits one file, removes another one, and gives a third one another
 /// place. Before that goes up, the other device puts a copy of the folder in its
-/// place. The edit goes over the version that it began with, the removal takes
-/// the same file, and the move carries it. Nobody lost one.
+/// place. The edit goes over the version that it began with. The other files of the copy
+/// are not the ones that the user removed and moved, and nobody removed them: they come
+/// down under the old names, one time. The next removal takes one. With another name for
+/// the folder here, the whole copy stays under the old one. Nobody lost a file.
 #[test]
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn an_act_of_the_user_on_a_copy_of_the_folder_is_no_lost_file() {
@@ -5256,15 +5277,79 @@ fn an_act_of_the_user_on_a_copy_of_the_folder_is_no_lost_file() {
             run.step(Who::Here, &Step::Rename(path("src"), path(name)));
         }
         run.tick(step_ms);
+        run.rest("the copy");
+        let copy = run.device.local("src");
+        for file in ["util.rs", "same.rs"] {
+            assert!(copy.join(file).exists(), "{step_ms} ms, {name}: {file}");
+        }
+        run.step(Who::Here, &Step::Remove(path("src/util.rs")));
         for line in run.judge() {
             wrong += &format!("\n{step_ms} ms, {name}: {line}");
         }
-        let folder = run.device.local(name);
-        let left = std::fs::read(folder.join("main.rs")).expect("the file");
+        let left = std::fs::read(run.device.local(name).join("main.rs")).expect("the file");
         assert_eq!(left, b"own h00001");
-        assert!(!folder.join("util.rs").exists());
+        assert!(run.device.local("lib/x.txt").exists());
+        assert!(!copy.join("util.rs").exists());
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user gives a folder another name, and another device puts a copy at the old one.
+/// The copy comes down while the removal of the old folder still waits for its last list
+/// of the cloud folder. The rows of the new files are of the new folder, so the end of
+/// that removal leaves them, and the next removal of a file holds.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_comes_down_before_its_folder_removal_ends_is_removed_for_good() {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    for step in [
+        Step::Copy(path("src"), path("backup")),
+        Step::Remove(path("src")),
+        Step::Rename(path("backup"), path("src")),
+    ] {
+        run.step(Who::Cloud, &step);
+    }
+    run.step(Who::Here, &Step::Rename(path("src"), path("src-new")));
+    let copy = run.drive.book().at("src").expect("the copy");
+    let lists = format!("'{copy}' in parents and trashed = false");
+    let (folder, file) = (run.device.local("src"), run.device.local("src/util.rs"));
+    let files = ["main.rs", "same.rs", "util.rs"];
+    // Each list of the copy waits until the files are here. When none comes in 20
+    // seconds, they wait for what that list says about the files of the old folder.
+    let mut waits_for = 0;
+    for _ in 0..960 {
+        let is_held = run.let_all_go_but(&lists);
+        if files.iter().all(|name| folder.join(name).exists()) {
+            break;
+        }
+        waits_for = if is_held { waits_for + 1 } else { 0 };
+        if waits_for == 80 {
+            run.let_others_go(None, None);
+        }
+        run.tick(250);
+    }
+    let removal_waits = |run: &Run| {
+        let waits = run.device.runtime().state_db().deletion_is_queued(&folder);
+        waits.expect("read")
+    };
+    assert!(
+        file.exists() && removal_waits(&run),
+        "the copy is here first"
+    );
+    for _ in 0..240 {
+        if !removal_waits(&run) {
+            break;
+        }
+        run.let_others_go(None, None);
+        run.tick(250);
+    }
+    assert!(!removal_waits(&run), "the removal of the folder ended");
+    run.step(Who::Here, &Step::Remove(path("src/util.rs")));
+    let wrong = run.judge();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    assert!(!file.exists(), "it came back a second time");
+    assert!(folder.join("main.rs").exists());
 }
 
 /// The user saves a file and makes a copy of it. While the look at the cloud
@@ -7208,4 +7293,47 @@ fn number(name: &str) -> Option<u64> {
         said.parse()
             .unwrap_or_else(|_| panic!("{name}={said} is no number")),
     )
+}
+
+/// The user gives a folder another name, and the answer of that move is lost. Another
+/// device puts a copy of the folder at the old name after the move. Nobody removed what
+/// is in the copy, so both folders are on both sides at the end.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_folder_that_comes_to_the_old_name_of_a_renamed_one_stays() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    for fault in [Fault::None, Fault::AnswerLost, Fault::Late(6_000)] {
+        for (sleeps, wait_ms) in [(false, 0), (true, 0), (false, 20_000)] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at("lib/b").expect("the folder");
+            run.step(Who::Cloud, &Step::Copy(path("lib/b"), path("backup")));
+            run.step(Who::Here, &Step::Rename(path("lib/b"), path("lib/b-h0")));
+            let moves = format!("PATCH files/{object} name");
+            run.reaches(&moves, None, 250);
+            run.let_go(run.waiting(&moves), fault);
+            if matches!(fault, Fault::Late(_)) {
+                run.run_for(8_000);
+            }
+            let comes = Step::Rename(path("backup"), path("lib/b"));
+            run.run_for(wait_ms);
+            run.step(Who::Cloud, &comes);
+            if sleeps {
+                run.sleeps_for(3_600_000);
+            }
+            let mut lines = run.judge();
+            let (here, there) = run.both_sides();
+            for (side, files) in [("here", here), ("cloud", there)] {
+                for name in ["lib/b/index.js", "lib/b-h0/index.js"] {
+                    if !files.iter().any(|(path, _)| path == name) {
+                        lines.push(format!("{side}: no {name}"));
+                    }
+                }
+            }
+            for line in lines {
+                wrong += &format!("\n{fault:?}, sleeps {sleeps}, {wait_ms} ms: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }
