@@ -3317,6 +3317,44 @@ impl Run {
         }
     }
 
+    /// The stage of the download of `path`, when it is in work.
+    fn stage_of_the_download(&self, path: &str) -> Option<crate::executor::ExecutionStage> {
+        let here = self.device.local(path);
+        let stages = self.device.runtime().staged_executor.active_stages();
+        let mut downloads = stages
+            .iter()
+            .filter(|(_, at, kind, ..)| *at == here && *kind == PendingIntentKind::Download);
+        downloads.next().map(|(_, _, _, stage, ..)| *stage)
+    }
+
+    /// Lets every request go on, in steps of `step_ms`, and each look at the entry `id`
+    /// fails. `ends` gets the number of looks for the plan of the download of `path`
+    /// that failed.
+    fn looks_fail_until(
+        &mut self,
+        id: &str,
+        path: &str,
+        step_ms: u64,
+        ends: impl Fn(&Self, usize) -> bool,
+    ) {
+        let look = format!("GET files/{id}");
+        let mut failed = 0;
+        for _ in 0..10_000 {
+            if ends(self, failed) {
+                return;
+            }
+            if self.let_others_go(None, Some(&look)) {
+                let stage = self.stage_of_the_download(path);
+                failed += usize::from(stage == Some(crate::executor::ExecutionStage::Planner));
+                self.tell(format!("    {look} (NotMade)"));
+                self.let_go(self.waiting(&look), Fault::NotMade);
+            } else if !self.waits_for_a_worker(None) {
+                self.tick(step_ms);
+            }
+        }
+        panic!("the look at {path} does not come to its end");
+    }
+
     /// Lets every request that waits go on, but those that have `label` in their
     /// words. The answer is whether one of these waits.
     fn let_all_go_but(&mut self, label: &str) -> bool {
@@ -6621,6 +6659,65 @@ fn a_save_that_comes_back_with_its_folder_gives_way_to_the_newer_text() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Another device lets a new file and a synced one take the name of each other. Vapor finds
+/// that the object at the new name is the file that it has at the old one, and asks if the
+/// old name is free in the cloud. Before that answer, the new file comes down to the old
+/// name, and the folder of that name leaves the cloud. The file that is there is another
+/// one by then, so it does not get the new name, and no text is lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_came_after_the_comparison_does_not_get_the_name_of_the_other() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    let mut came_first = Vec::new();
+    for look in 0..4 {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &write("lib/new.js", "own c00001"));
+        for (from, to) in [
+            ("lib/new.js", "aside"),
+            ("src/same.rs", "lib/new.js"),
+            ("aside", "src/same.rs"),
+        ] {
+            run.step(Who::Cloud, &Step::Rename(path(from), path(to)));
+        }
+        let new = {
+            let mut book = run.drive.book();
+            // The feed names the file that came to the old name first.
+            let moved = book.at("lib/new.js").expect("the synced file");
+            book.note(&moved);
+            book.at("src/same.rs").expect("the new file")
+        };
+        let looks_at_it = format!("GET files/{new}");
+        for _ in 0..look {
+            run.reaches(&looks_at_it, None, 1_000);
+            run.let_go(run.waiting(&looks_at_it), Fault::None);
+        }
+        run.reaches(&looks_at_it, None, 1_000);
+        let held = run.waiting(&looks_at_it);
+        // Vapor trusts what it knows of a folder for a minute.
+        let until = run.device.now_ms + 75_000;
+        while run.device.now_ms < until {
+            run.let_others_go(Some(held), None);
+            if !run.waits_for_a_worker(Some(held)) {
+                run.tick(500);
+            }
+        }
+        run.let_go(held, Fault::None);
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        let here = std::fs::read_to_string(run.device.local("src/same.rs"));
+        if here.is_ok_and(|text| text == "own c00001") {
+            came_first.push(look);
+        }
+        for line in run.judge() {
+            wrong += &format!("\nlook {look}: {line}");
+        }
+        wrong += &not_on_both_sides(&run, &[("lib/new.js", "the licence of all")]);
+    }
+    // Without it, the answer finds no other file, and nothing could go wrong.
+    assert!(!came_first.is_empty(), "the new file never came first");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Google Drive does a save long after this device gave it up. The user saved the
 /// file again in that time, and the newer save is up. The late one goes over it in
 /// the cloud. It is a write of this device, so the newer save goes over it again.
@@ -6640,6 +6737,73 @@ fn a_late_save_of_this_device_gives_way_to_the_newer_one() {
         run.let_go(run.waiting(&save), Fault::None);
         for line in run.judge() {
             wrong += &format!("\n{step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Google Drive holds an older save of this device: its answer got lost and the user took
+/// it back, or it landed after the next one. The look right before the download says so.
+/// While that look fails, one time or for an hour, nothing comes down, whichever of its
+/// requests it is. Then the text that the file has here goes over the older save.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn no_older_save_comes_down_when_the_look_before_the_download_fails() {
+    const AN_HOUR_MS: u64 = 60 * 60 * 1_000;
+    let file = "src/main.rs";
+    let mut wrong = String::new();
+    for (is_taken_back, fails_at, ms) in [
+        (true, file, 0),
+        (true, "src", 0),
+        (false, file, 0),
+        (false, file, AN_HOUR_MS),
+    ] {
+        let case = format!("taken back {is_taken_back}, no look at {fails_at} for {ms} ms");
+        let mut run = Run::in_sync();
+        let mut newest = std::fs::read_to_string(run.device.local(file)).expect("the text");
+        let [object, fails] =
+            [file, fails_at].map(|path| run.drive.book().at(path).expect("an entry"));
+        let save = format!("PATCH files/{object}");
+        run.step(Who::Here, &write(file, "own h00001"));
+        run.reaches(&save, None, 250);
+        if is_taken_back {
+            let upload = run.waiting(&save);
+            run.step(Who::Here, &write(file, &newest));
+            run.let_go(upload, Fault::AnswerLost);
+        } else {
+            run.let_go(run.waiting(&save), Fault::Late(40_000));
+            newest = "own h00002".to_string();
+            run.step(Who::Here, &write(file, &newest));
+            run.reaches(&save, None, 250);
+            run.let_go(run.waiting(&save), Fault::None);
+        }
+        // The next try of the save looks too, and it would find the older one.
+        run.looks_fail_until(&fails, file, 250, |_, failed| failed > 0);
+        let until = run.device.now_ms + ms;
+        run.looks_fail_until(&fails, file, 2_000, |run, _| run.device.now_ms >= until);
+        if ms > 0 {
+            let queue = run.device.runtime().state_db().list_queue_intents(8);
+            let waits: Vec<_> = (queue.expect("queue").into_iter())
+                .map(|intent| (intent.kind, intent.attempt_count, intent.last_error))
+                .collect();
+            // The feed can name the file again while a try runs: that is a second row.
+            let is_right = (waits.iter()).all(|(kind, tries, why)| {
+                let look = "cannot stat remote before download: ";
+                *kind == PendingIntentKind::Download
+                    && (5..=20).contains(tries)
+                    && why.as_ref().is_some_and(|why| why.starts_with(look))
+            });
+            if !is_right || !(1..=2).contains(&waits.len()) {
+                wrong += &format!("\n{case}: {waits:?}");
+            }
+        }
+        for line in run.judge() {
+            wrong += &format!("\n{case}: {line}");
+        }
+        let copies = run.copies_of(file);
+        let other = not_on_both_sides(&run, &[(file, &newest)]);
+        if !other.is_empty() || !copies.is_empty() {
+            wrong += &format!("\n{case}: {other}copies {copies:?}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
@@ -8220,6 +8384,31 @@ fn a_late_move_into_a_folder_in_the_trash_takes_nothing_along() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// What moves, where to, and whether the index has its id.
+const WHAT_MOVES: [(&str, &str, bool); 4] = [
+    ("lib/a", "src/h0", true),
+    ("lib/a/index.js", "src/h0.js", true),
+    ("lib", "src/h0", true),
+    ("lib", "src/h0", false),
+];
+
+/// A device in sync. `lib` holds only folders, so some orders of the first sync leave it
+/// with no id in the index until the next scan. The engine knows it by its files then.
+fn in_sync_where_the_index_has(an_id: bool, name: &str) -> Run {
+    (1..=200)
+        .map(Run::in_sync_after)
+        .find(|run| the_index_has_an_id(run, name) == an_id)
+        .expect("a first sync that leaves it so")
+}
+
+fn the_index_has_an_id(run: &Run, name: &str) -> bool {
+    let state_db = run.device.runtime().state_db();
+    let here = run.device.local(name);
+    let folder = state_db.synced_folder_id(&here).expect("read");
+    let file = state_db.sync_index(&here).expect("read");
+    folder.is_some() || file.is_some_and(|row| row.remote_id.is_some())
+}
+
 /// The daemon ends in the moment when the request of a move went out, and Google Drive
 /// makes the move after the next start. By then another device saved something in what
 /// moves, and removed the folder that the move names. The start knows the move, and the
@@ -8229,13 +8418,14 @@ fn a_late_move_into_a_folder_in_the_trash_takes_nothing_along() {
 fn a_late_move_takes_no_save_along_when_the_daemon_ends_in_that_moment() {
     let mut wrong = String::new();
     let path = |name: &str| name.to_string();
-    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+    for (from, to, has_an_id) in WHAT_MOVES {
         for end in ["a crash", "a crash after one tick", "a quit"] {
-            let mut run = Run::in_sync();
+            let mut run = in_sync_where_the_index_has(has_an_id, from);
             let object = run.drive.book().at(from).expect("the object");
             run.step(Who::Here, &Step::Rename(path(from), path(to)));
             let moves = format!("PATCH files/{object} to");
             run.reaches(&moves, None, 250);
+            assert_eq!(the_index_has_an_id(&run, from), has_an_id, "{from}");
             run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
             run.step(Who::Cloud, &Step::Remove(path("src")));
             run.let_go(run.waiting(&moves), Fault::Late(6_000));
@@ -8246,7 +8436,7 @@ fn a_late_move_takes_no_save_along_when_the_daemon_ends_in_that_moment() {
             }
             run.restart();
             for line in run.judge() {
-                wrong += &format!("\n{from}, {end}: {line}");
+                wrong += &format!("\n{from}, has an id {has_an_id}, {end}: {line}");
             }
         }
     }
@@ -8259,8 +8449,8 @@ fn a_late_move_takes_no_save_along_when_the_daemon_ends_in_that_moment() {
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_move_leaves_only_when_a_tick_saved_its_record() {
     let path = |name: &str| name.to_string();
-    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
-        let mut run = Run::in_sync();
+    for (from, to, has_an_id) in WHAT_MOVES {
+        let mut run = in_sync_where_the_index_has(has_an_id, from);
         let object = run.drive.book().at(from).expect("the object");
         let prefix = constants::state::MOVE_ASKED_KEY_PREFIX;
         let record = constants::state::request_on_record_key(prefix, &object);

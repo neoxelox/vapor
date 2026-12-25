@@ -497,6 +497,29 @@ impl ProbeResult {
             .as_ref()
             .and_then(|result| result.as_ref().ok().cloned())
     }
+
+    /// What the look at the path found: the object, or `None` when it is not there. An
+    /// error says that a request of the look failed, and nobody knows then what the
+    /// object holds. An object whose hash the backend can never give comes without one.
+    pub fn look(&self) -> Result<Option<&RemoteEntry>, &ProviderError> {
+        let is_gone =
+            |error: &ProviderError| error.kind == vapor_shared::ProviderErrorKind::NotFound;
+        let entry = match self.stat.as_ref() {
+            Some(Ok(Some(entry))) => entry,
+            Some(Err(error)) if !is_gone(error) => return Err(error),
+            _ => return Ok(None),
+        };
+        match &self.content_hash {
+            Some(Err(error)) if entry.content_hash.is_none() => {
+                match error.kind.retry_classification() {
+                    _ if is_gone(error) => Ok(None),
+                    vapor_shared::RetryFailureKind::Permanent => Ok(Some(entry)),
+                    _ => Err(error),
+                }
+            }
+            _ => Ok(Some(entry)),
+        }
+    }
 }
 
 /// What tells that a cloud file is the one that the index holds.
@@ -552,9 +575,16 @@ impl FileMark {
 pub(crate) enum MoveSource {
     /// The id of the object.
     Id(String),
-    /// A folder whose id the index does not hold: each first file under
-    /// it that something tells, at its cloud path. Never empty.
-    Files(Vec<(RemotePath, FileMark)>),
+    /// A folder whose id the index does not hold.
+    Files {
+        /// Each first file under it that something tells, at its cloud path. Never
+        /// empty.
+        files: Vec<(RemotePath, FileMark)>,
+        /// In `two-way` a move goes on record by the id of its object before the request
+        /// leaves. So where the cloud can make a move late, the worker moves nothing and
+        /// answers with the id of the folder.
+        id_first: bool,
+    },
     /// A file on a backend that gives its files no id. It moves only as the
     /// last sync left it: with any other content it can be another file that
     /// has the name now. With `None` the index says too little about it, and
@@ -739,6 +769,11 @@ pub(crate) enum ProviderJobOutcome {
     /// something under the new one too.
     MoveNameIsThere {
         error: ProviderError,
+    },
+    /// Nothing moved. The folder that the engine named by its files has this id
+    /// ([`MoveSource::Files`]).
+    MoveSourceHasId {
+        id: String,
     },
     /// A move found no object under its old name, and its job asked
     /// for the identity of the cloud root in that case.
@@ -1404,26 +1439,32 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             folder_known,
             rests_on,
         } => match (
-            the_files_of_the_pair_are_the_synced_ones(
-                &context,
-                &from,
-                rests_on.as_deref(),
-                &may_hash,
-            )
-            .and_then(|()| {
-                move_unless_made(
-                    context.provider.as_ref(),
-                    &from,
-                    &to,
-                    &op_id,
-                    &source,
-                    folder_known.as_ref(),
-                )
-            }),
+            id_that_goes_on_record_first(context.provider.as_ref(), &from, &source).and_then(
+                |id| {
+                    if let Some(id) = id {
+                        return Ok(MoveDone::NotYet { id });
+                    }
+                    the_files_of_the_pair_are_the_synced_ones(
+                        &context,
+                        &from,
+                        rests_on.as_deref(),
+                        &may_hash,
+                    )?;
+                    move_unless_made(
+                        context.provider.as_ref(),
+                        &from,
+                        &to,
+                        &op_id,
+                        &source,
+                        folder_known.as_ref(),
+                    )
+                },
+            ),
             cloud_root_if_missing,
         ) {
             (Ok(MoveDone::Earlier { op_id }), _) => ProviderJobOutcome::MoveMadeEarlier { op_id },
             (Ok(MoveDone::NameIsThere(error)), _) => ProviderJobOutcome::MoveNameIsThere { error },
+            (Ok(MoveDone::NotYet { id }), _) => ProviderJobOutcome::MoveSourceHasId { id },
             (Err(error), Some(cloud_root))
                 if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
             {
@@ -1696,6 +1737,27 @@ enum MoveDone {
     Earlier { op_id: Option<String> },
     /// The object is at the old name, and the new name is taken.
     NameIsThere(ProviderError),
+    /// Nothing moved: the engine puts this id on record first.
+    NotYet { id: String },
+}
+
+/// Whether the move of the folder that `source` names by its files waits for a record of
+/// its id. A cloud folder on a disk of this device makes no move late.
+fn waits_for_a_record(provider: &dyn Provider, source: &MoveSource) -> bool {
+    matches!(source, MoveSource::Files { id_first: true, .. })
+        && !provider.capabilities().cloud_on_device
+}
+
+/// The id of the folder at `from`, when its move waits for a record of it.
+fn id_that_goes_on_record_first(
+    provider: &dyn Provider,
+    from: &RemotePath,
+    source: &MoveSource,
+) -> Result<Option<String>, ProviderError> {
+    if !waits_for_a_record(provider, source) {
+        return Ok(None);
+    }
+    Ok(source_at(provider, from, source)?.and_then(|folder| folder.id))
 }
 
 /// Refuses a move whose pair rests on a file that has the size and the time of
@@ -1763,6 +1825,12 @@ fn move_unless_made(
             "move source {from} does not exist"
         )));
     };
+    // The folder can be back since a first look that did not find it.
+    if waits_for_a_record(provider, source)
+        && let Some(id) = &found.id
+    {
+        return Ok(MoveDone::NotYet { id: id.clone() });
+    }
     match provider.move_object(from, to, op_id, folder_known, Some(&found)) {
         Ok(()) => Ok(MoveDone::Now),
         Err(error) if error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed => {
@@ -1790,7 +1858,7 @@ fn source_at(
         }
         MoveSource::NoId if found.id.is_none() => Ok(Some(found)),
         MoveSource::NoId => refused("the index holds no id to compare the cloud object with"),
-        MoveSource::Files(files) => {
+        MoveSource::Files { files, .. } => {
             for (path, mark) in files {
                 let file = provider.stat(path)?;
                 if !file.is_some_and(|file| mark.is_of(&file)) {
@@ -2427,6 +2495,63 @@ mod tests {
     use super::*;
     use crate::clock::SystemClock;
     use std::sync::atomic::AtomicUsize;
+
+    /// "Not there" is an answer, also of the read of the hash: the object left between the
+    /// two requests. So is "no hash, now or later".
+    #[test]
+    fn a_look_says_what_is_there_or_that_a_request_failed() {
+        use vapor_shared::ProviderErrorKind::{self, NotFound, Permanent, Transient};
+        #[derive(Debug, PartialEq)]
+        enum Look {
+            There,
+            NotThere,
+            Failed,
+        }
+        let error = |kind: ProviderErrorKind| ProviderError::new(kind, "an error");
+        let object = |content_hash: Option<&str>| {
+            Ok(Some(RemoteEntry {
+                path: RemotePath::new("a.txt").expect("path"),
+                kind: vapor_providers::RemoteEntryKind::File,
+                size_bytes: 1,
+                modified_at: std::time::SystemTime::UNIX_EPOCH,
+                content_hash: content_hash.map(str::to_string),
+                op_id: None,
+                tag_is_of_a_move: false,
+                id: None,
+            }))
+        };
+        let fails = |kind| Some(Err(error(kind)));
+        for (stat, content_hash, expected) in [
+            (object(None), Some(Ok("hash".to_string())), Look::There),
+            (object(None), None, Look::There),
+            (Ok(None), fails(Transient), Look::NotThere),
+            (Err(error(NotFound)), None, Look::NotThere),
+            (Err(error(Transient)), None, Look::Failed),
+            (Err(error(Permanent)), None, Look::Failed),
+            (object(None), fails(Transient), Look::Failed),
+            (object(None), fails(NotFound), Look::NotThere),
+            (object(None), fails(Permanent), Look::There),
+            (object(Some("hash")), fails(Transient), Look::There),
+        ] {
+            let case = format!("{stat:?}, {content_hash:?}");
+            let probe = ProbeResult {
+                stat: Some(stat),
+                found_hidden: false,
+                content_hash,
+                also_stat: None,
+                subtree: None,
+                local_hashes: crate::local_hash::LocalHashes::default(),
+                cloud_root_identity: None,
+                folder_gone: false,
+            };
+            let look = match probe.look() {
+                Ok(Some(_)) => Look::There,
+                Ok(None) => Look::NotThere,
+                Err(_) => Look::Failed,
+            };
+            assert_eq!(look, expected, "{case}");
+        }
+    }
 
     struct StubProvider {
         delete_calls: AtomicUsize,

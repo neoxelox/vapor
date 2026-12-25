@@ -2059,7 +2059,9 @@ reads one. The sync index holds the id of each synced file
 A file gets its id when a transfer of it ends. A folder gets its id
 when a scan compares a folder that is on both sides, and at the first
 transfer into it. The outcome of a transfer names the folders on its
-way that it found or made (`TransferOutcome::folder_ids`). The engine
+way that it found or made (`TransferOutcome::folder_ids`). An upload to
+Google Drive names only the folder of its file when another one walked
+there a moment before. The engine
 records the id of each one that the index knows nothing of: no id, and
 no row under it but the one of the transfer. A folder whose
 rows the index holds with no id for it keeps them to compare with: a
@@ -2668,8 +2670,10 @@ another id where it holds the entry, the cloud moved another object:
 one that took the old path after the entry left it. Nothing pairs,
 and the device works file by file. Nothing pairs either when the index
 holds no id there to compare. A folder that a transfer made or brought
-has its id at once (**Ids** above), so this holds for a folder whose rows came
-before its id, and for one that a move of a file made on its way:
+has its id at once (**Ids** above), but for a folder that holds only
+folders, which no transfer may have named in time. So this holds for a
+folder whose rows came before its id, and for one that a move of a file
+made on its way:
 until the next scan sees it on both sides, a cloud rename of it goes
 file by file. The folder here is a new one then, and the old folder,
 when it holds only files that the OS wrote, goes to the trash with them
@@ -3059,7 +3063,13 @@ holds under another name than its cloud name is left out. Another
 object, or nothing in the index to compare it with, means no move. The
 request names the folder that the look found, so another folder that
 takes the old name after the look does not move. A look that finds
-nothing ends the move, on every provider. Where the cloud has no id for
+nothing ends the move, on every provider. In a cloud that is no folder of
+this device, a folder with no id in the index moves in two steps in
+`two-way`. The look at its files moves nothing, and gives the id that the
+cloud has for the folder. The engine
+plans the move again at once, with that id, so the move is on record
+before its request goes out, like each other one. The id is kept in
+memory only, for this one move. Where the cloud has no id for
 a folder, as on a network share, nothing tells the two apart, and the
 cloud can change the folder in the time between the look and the move.
 While the move is owed, no
@@ -3103,7 +3113,10 @@ put in the queue, and its refusal is final. The files left need the
 same share as the pairing of a renamed folder (12 of 16, rounded up
 for fewer): with fewer, the look refuses, and the folder goes file by
 file. The first look leaves out no file: a removal in the queue is a
-reason to look again, not to move.
+reason to look again, not to move. When another folder is at the old
+name by the time of the second step, the refusal counts as one of the
+look: the files are asked one more time, and after that the folder goes
+file by file.
 After the last wait, or at once for a name that is taken, the executor
 removes the `name_carries` row and leaves the index rows where they
 are. In `two-way` and in `push-only` each file
@@ -3280,6 +3293,8 @@ When local and remote versions of the same path diverge (both sides modified, or
 - **A save of this device that the cloud makes late.** Google Drive can carry out an upload seconds after this device gave it up with no answer. The user can have saved again by then, and that newer save can be up. The object holds the older text again, with a tag of this device, and the record of the path is gone, because the newer upload had an outcome. So in `two-way` this device also records each upload that writes into an object by the id of that object: the op-id, the hash of what it sends, and the time (`upload.unanswered.<hash of the id>` in `state_entries`), in the tick that sends it. An upload ends on record when its answer comes, or when the provider says that nothing landed. The age alone ends none, because this device can hear of the write days later, after a sleep. The record of an object ends when a listing shows the object with the content of its row, and was asked for 24 hours after the last upload into it got no answer, or after a start that found that upload in work. The late save is not in the object then, and Google Drive makes it no more. Nothing else ends a record: no newer upload, no download, no conflict, no other name or place of the file, and no restart. An object has 16 uploads on record at most, because a device with no connection tries again and again, and none of these tries may push out the one that the cloud has in hand. An upload in pieces is the same case: an upload session is never taken up again, so only the request with its last piece can land late.
 
   An object holds such a late save when its tag and its hash are on record for its id, and the row of the path has that id and names another write into that object. When another object comes to the name of a file, as in a swap of two names in the cloud, the row gives up the time of its object until the two sides are compared, and it names no write into the new one. What that object holds is then the text of another file and no late save. A move of the object, here or by another device, puts its own tag in the place of the one of the save, and it writes no content. Google Drive has a mark of such a tag (`vaporMoved`), and the hash alone decides then. The tag of another upload is never passed over: another device can save the old text again on purpose. One order stays wrong. The object has the tag of a move, and somebody puts the text of an upload that is on record back into it: another device that renames the file at the same time, or a person or a program that leaves the tag as it is, up to a day after that upload. The newer save of this device goes over that text then. The text that lost is in the version history of the file in Google Drive. The id is the one that the last look at the path found, because another program can have put another object there since the row was written.
+
+  **A look that fails is no answer.** The look right before a download says what the object holds: an older save of this device, the content of the last sync, or a file that got another name. It has more than one request: for the object, for the folders above it, and for its hash where the first answer has none. When one of them fails for now, a `two-way` download ends that try, and the next try looks again after the wait of a retry. The status says "cannot stat remote before download" with the cause. A file that a program has open on a share, and a cloud root that is away, have a wait of their own. A download with no look could put an older save of this device over the text that the user has. "Not there" is an answer, and nothing comes down. When a provider can never give the hash of an object, the object comes down, unless it can be such a save. Then the download fails, and the file here stays. In `pull-only` the cloud decides, so a look that fails stops no download.
 
   **The object of a late save leaves its name.** The late text can be over the newest one when the object gets another name, or goes to the trash. Only this device has the newest text then, and nobody who gave the object the name, or who removed it, can have seen it. So a file asks one question before it follows such a change: does an upload of another text into its object still have no answer? When one does, the row of the file goes, and the file goes up as a new one, as after a removal of this device with no answer. With another file at the name in the cloud, both stay. The question comes before a scan, the feed, a landing download, or the look before an upload gives a row the id of another object, for the file that had the object as well. It also comes before this device follows a removal. The new file has an object of its own with nothing on record. So the question ends there, and the next removal is followed.
 

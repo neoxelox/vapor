@@ -583,29 +583,6 @@ Vapor's trash off, such a file is gone at once.
       that nobody needs. After the first release. Done when a test holds each of
       the four orders, and each text stays in a file, or is in the trash of this
       device with a line in the log that says so. 2026-12-25.
-- [ ] P-255 (fault) Do not give a file the new name of another one that was
-      compared before it came. Another device lets two files take the name of
-      each other, `src/same.rs` with the text T and a new file with the text C.
-      For the object with T at the new name, Vapor finds that it is the file at
-      `src/same.rs` here, and asks the cloud if that old name is free. Before the
-      answer, the download of C lands at `src/same.rs`, and the folder `src`
-      leaves the cloud. So the answer is "free", and Vapor gives the file with C
-      the new name and the row of T. Then it takes C for an edit of the user, and
-      C goes over T. T is on neither side, only in the version history of Google
-      Drive. The cause: `apply_local_move` in `core/daemon/src/executor.rs` reads
-      the row of the old name again right before the rename, but never asks if it
-      still holds the text that was compared. The question to the cloud has to
-      last longer than the minute for which Vapor trusts a folder. One random
-      plan showed it, in 1 of 1,000 orders. It is rarer than 1 in 130,000 plans. Forced
-      on the model of Google Drive: 4 red of 36 orders. The repair is one
-      comparison, `row.content_hash == source.content_hash`, next to the look at
-      the file. It is written with its test
-      (`a_file_that_came_after_the_comparison_does_not_get_the_name_of_the_other`)
-      and waits for the first pull request after the first release. A review of
-      the repair found no order that it makes worse. The review saw one weak
-      point of the test: on a slow machine the download of C can land too late,
-      and then the test is green and does not hold the fault. So the test has to
-      say that C came first. Done when that test is on `main`. 2026-12-25.
 - [ ] P-265 (fault) Send a save into its own file when another device lets two
       files change names, and the user saved the same text into both. Google
       Drive only. `lib/a/LICENSE` and `lib/b/LICENSE` are in sync. The user saves

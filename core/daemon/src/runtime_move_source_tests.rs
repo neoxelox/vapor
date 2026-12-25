@@ -141,8 +141,12 @@ fn a_move_takes_no_entry_that_came_to_the_old_name() {
                 if when == Leaves::AfterTheLook && nothing_tells {
                     continue;
                 }
-                // The looks are the same ones with each kind of ids.
-                let numbers = if ids == Ids::Each { 1..100 } else { 1..2 };
+                // Without an id for each object, the looks are the ones with it. A folder
+                // with no id in the index moves in two steps, with a look more.
+                let numbers = match ids {
+                    Ids::Each | Ids::EachAndNoFolderInTheIndex => 1..100,
+                    Ids::Folders | Ids::None => 1..2,
+                };
                 let mut looks = 0;
                 for look in numbers {
                     let Some(sides) = after_a_new_one_came(ids, moved, gone, came, when, look)

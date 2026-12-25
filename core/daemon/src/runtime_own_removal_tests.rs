@@ -509,10 +509,17 @@ fn after_an_equal_file_took_the_name(act: impl FnOnce(&mut Device)) -> Device {
     for _ in 0..40 {
         device.tick(250);
     }
-    let row = (device.runtime().state_db().sync_index(&device.local(FILE))).expect("read");
-    let its_object = device.cloud.book().ids.get(FILE).cloned();
-    let known = row.and_then(|row| row.remote_id);
-    assert_eq!(known, its_object, "the feed came in time");
+    let state_db = device.runtime().state_db();
+    let row = (state_db.sync_index(&device.local(FILE))).expect("read");
+    if let Some(row) = row {
+        let its_object = device.cloud.book().ids.get(FILE).cloned();
+        assert_eq!(row.remote_id, its_object, "the feed came in time");
+    } else {
+        // The object waits to come down, because each look at it fails.
+        let queued = (state_db.queued_kinds_at(&device.local(FILE))).expect("read");
+        let comes_down = queued.contains(&PendingIntentKind::Download);
+        assert!(comes_down, "the feed came in time: {queued:?}");
+    }
     device.cloud.book().stat_fails_at = None;
     device.converge_in_steps_of(250);
     device.scan();
