@@ -220,15 +220,27 @@ impl SelfWriteCache {
             (Some(recorded), Some(observed)) => recorded == observed && size_agrees && mtime_agrees,
             _ => false,
         };
-        let hash_match = match (record.content_hash.as_deref(), observed_content_hash) {
+        // Another hash is another text, also with the tag, the size, and the date
+        // of ours: a program can set them all.
+        let matched = match (record.content_hash.as_deref(), observed_content_hash) {
             (Some(recorded), Some(observed)) => recorded == observed,
-            _ => false,
+            _ => op_id_match,
         };
-        let matched = op_id_match || hash_match;
         if matched {
             self.suppressed_count += 1;
         }
         matched
+    }
+
+    /// Whether the row of the file at `key` holds the content that the daemon wrote
+    /// there. When it holds another one, another file or another version had the name
+    /// since, and the record says nothing about what is there now, also when it looks
+    /// the same. With a hash that is not known, in the record or in the row (an empty
+    /// one), the answer is no: the change gets a look, and that look records the hash.
+    pub fn is_of_the_row(&self, key: &str, content_hash_of_the_row: &str) -> bool {
+        let recorded = self.entries.get(key);
+        let hash = recorded.and_then(|record| record.content_hash.as_deref());
+        hash.is_some_and(|hash| !hash.is_empty() && hash == content_hash_of_the_row)
     }
 
     /// Whether the file at `key`, with `metadata`, is still what the daemon
@@ -551,7 +563,7 @@ mod tests {
         cache.record_write(
             "docs/a.txt",
             Some("op-1".into()),
-            None,
+            Some("hash-1".into()),
             Some(10),
             Some(ts(0)),
             ts(0),
@@ -584,6 +596,19 @@ mod tests {
         ));
         // A feed without metadata still matches on the op-id alone.
         assert!(cache.matches_write_checked("docs/a.txt", Some("op-1"), None, None, None, ts(100)));
+        // Another hash is another text, whatever else agrees.
+        for (hash, is_ours) in [("hash-1", true), ("hash-2", false)] {
+            let (size, date) = (Some(10), Some(ts(0)));
+            let found = cache.matches_write_checked(
+                "docs/a.txt",
+                Some("op-1"),
+                Some(hash),
+                size,
+                date,
+                ts(100),
+            );
+            assert_eq!(found, is_ours, "{hash}");
+        }
     }
 
     #[test]

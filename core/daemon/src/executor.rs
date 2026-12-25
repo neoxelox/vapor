@@ -2909,11 +2909,16 @@ impl StagedExecutor {
                     }
                     // The cloud can make a move whose answer was lost
                     // after another file took the object, or after a save
-                    // went into it.
-                    let own_tag = own_op_id_prefix(env.device_id, env.profile_id);
-                    if cloud_tag
-                        .op_id
-                        .is_some_and(|op_id| op_id.starts_with(&own_tag))
+                    // went into it, and the object can have the tag of the
+                    // save then. So any open move of the object counts,
+                    // whatever the tag says. The price: when somebody else
+                    // gave the object this name in that time, one copy too
+                    // many is left.
+                    let a_move_is_open = match cloud_tag.id {
+                        Some(id) => state_db.move_asked(id)?.is_some(),
+                        None => false,
+                    };
+                    if a_move_is_open || has_an_own_tag_that_no_row_knows(env, state_db, cloud_tag)?
                     {
                         send_again_what_lost_its_object(
                             state_db,
@@ -7469,6 +7474,8 @@ fn finish_respelling(
             to.as_str(),
         )?;
         env.remote_echoes.record_delete(from.as_str(), now);
+        // The entry can be back at a name that it left a moment ago.
+        env.remote_echoes.forget_delete(to.as_str());
     }
     // The index has a row for each synced file and none for a folder.
     let row_of_a_file = state_db.sync_index(&respelling.new)?;
@@ -13299,6 +13306,27 @@ fn the_answer_of_a_move(
         state_db.end_move_asked(id, op_id)?;
     }
     Ok(outcome)
+}
+
+/// Whether an own request that nobody knows the outcome of put its tag on the object:
+/// a tag of this device that is not the one in the row of the file with the object. A
+/// move to other capitals is not on record, and it can come late too. When somebody
+/// else gives the object another name, it keeps the tag of the row.
+fn has_an_own_tag_that_no_row_knows(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    object: CloudTag<'_>,
+) -> Result<bool, StateDbError> {
+    let own = own_op_id_prefix(env.device_id, env.profile_id);
+    let (Some(id), Some(tag)) = (object.id, object.op_id.filter(|tag| tag.starts_with(&own)))
+    else {
+        return Ok(false);
+    };
+    let row = match state_db.path_of_remote_id(id)? {
+        Some((path, false)) => state_db.sync_index(&path)?,
+        _ => None,
+    };
+    Ok(row.is_some_and(|row| !row.last_op_id.is_empty() && row.last_op_id != tag))
 }
 
 /// A move took the object `id` to `moved_to`. When the index has it at another

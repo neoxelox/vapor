@@ -4016,6 +4016,7 @@ fn the_whole_table_of_orders_on_google_drive() {
     a_list_and_a_rename_of_this_device(Part::All);
     a_save_with_no_answer_that_lands_in_the_trash(Part::All);
     each_of_two_equal_files_keeps_its_object(Part::All);
+    swap_two_names_and_swap_back(Part::All);
 }
 
 /// Three files have one content. Both sides remove the folder with two of them,
@@ -4231,6 +4232,161 @@ fn a_swap_of_two_equal_files_changes_nothing() {
             );
         }
     }
+}
+
+/// One side made a file, and the other one has it since some seconds. This device swaps
+/// the names of it and another file, or another device does, and swaps them back: when
+/// the other side followed, or while the first request for that is on its way. Each name
+/// has its own text again with no scan.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn two_names_that_swap_and_swap_back_have_their_own_texts() {
+    swap_two_names_and_swap_back(Part::TierOne);
+}
+
+/// Tier 1 runs the orders that were wrong.
+fn swap_two_names_and_swap_back(part: Part) {
+    let names = ["src/new.rs", "src/main.rs"];
+    let swap = |run: &mut Run, who: Who| {
+        for (from, to) in [
+            (names[0], "src/x"),
+            (names[1], names[0]),
+            ("src/x", names[1]),
+        ] {
+            run.step(who, &Step::Rename(from.to_string(), to.to_string()));
+        }
+        // A watcher says `Renamed` for each name, and that nobody wrote into a file.
+        let root = run.device.watch_root.clone();
+        run.device.running().watched = local_tree_state(&root);
+    };
+    let both_have = |run: &mut Run, is_it: &dyn Fn(&Files) -> bool| {
+        for _ in 0..25 {
+            run.run_for(1_000);
+            let (here, there) = run.both_sides();
+            if here == there && is_it(&here) {
+                return here;
+            }
+        }
+        panic!("the other side does not follow: {:?}", run.both_sides());
+    };
+    let mut wrong = String::new();
+    for (who, is_over) in [
+        (Who::Here, true),
+        (Who::Here, false),
+        (Who::Cloud, true),
+        (Who::Cloud, false),
+    ] {
+        if part == Part::TierOne && who == Who::Cloud && !is_over {
+            continue;
+        }
+        let mut run = Run::in_sync();
+        let maker = [Who::Cloud, Who::Here][usize::from(who == Who::Cloud)];
+        run.step(maker, &write(names[0], "own n00001"));
+        let before = both_have(&mut run, &|files| {
+            files.iter().any(|(name, _)| name == names[0])
+        });
+        swap(&mut run, who);
+        if is_over {
+            both_have(&mut run, &|files| *files != before);
+            swap(&mut run, who);
+        } else {
+            let writes = "PATCH |POST ";
+            let held = match who {
+                Who::Cloud => run.run_until_it_comes_down(names[0]),
+                Who::Here => {
+                    run.reaches(writes, None, 250);
+                    run.waiting(writes)
+                }
+            };
+            swap(&mut run, who);
+            for _ in 0..12 {
+                run.let_others_go(Some(held), None);
+                run.tick(500);
+            }
+            run.let_go(held, Fault::None);
+        }
+        run.rest("the names are back");
+        let (here, there) = run.both_sides();
+        for (side, files) in [("here", here), ("in the cloud", there)] {
+            if files != before {
+                wrong += &format!("\n{who:?} swaps, over {is_over}: {side} {files:?}");
+            }
+        }
+        for line in run.judge() {
+            wrong += &format!("\n{who:?} swaps, over {is_over}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// This device gave a folder another name some seconds ago, or removed it. Then a folder
+/// is at that name again, by this device or by another one, and the other device takes it
+/// away from there. This device follows each time, with no scan.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_folder_name_that_this_device_left_is_followed_when_another_device_uses_it() {
+    let renames = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+    let removes = |path: &str| Step::Remove(path.to_string());
+    let both_have = |run: &mut Run, is_it: &dyn Fn(&Files) -> bool| {
+        for _ in 0..25 {
+            run.run_for(1_000);
+            let (here, there) = run.both_sides();
+            if here == there && is_it(&here) {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "this device does not follow: {:?}",
+            run.both_sides()
+        ))
+    };
+    let (old, new) = ("lib/a", "lib/new");
+    let has_it = |files: &Files| files.iter().any(|(name, _)| name.starts_with("lib/a/"));
+    let mut wrong = String::new();
+    for (leaves, (who, comes), goes) in [
+        (
+            renames(old, new),
+            (Who::Cloud, renames(new, old)),
+            renames(old, "lib/third"),
+        ),
+        (
+            renames(old, new),
+            (Who::Cloud, renames(new, old)),
+            removes(old),
+        ),
+        (
+            removes(old),
+            (Who::Cloud, write("lib/a/x.js", "own c00001")),
+            removes(old),
+        ),
+        (
+            renames(old, new),
+            (Who::Here, renames(new, old)),
+            renames(old, "lib/third"),
+        ),
+    ] {
+        let case = format!("\n{leaves:?}, {who:?} {comes:?}, {goes:?}");
+        let mut run = Run::in_sync();
+        run.step(Who::Here, &leaves);
+        let mut found = both_have(&mut run, &|files| !has_it(files));
+        let left_at_ms = run.device.now_ms;
+        // A removed folder leaves the cloud some seconds after its files.
+        run.run_for(4_000);
+        run.step(who, &comes);
+        found = found.and_then(|()| both_have(&mut run, &has_it));
+        run.step(Who::Cloud, &goes);
+        // The next read of the feed, 5 seconds later at most, has to meet the record.
+        let after_ms = run.device.now_ms - left_at_ms;
+        assert!(after_ms < 25_000, "{case}: too late, {after_ms} ms");
+        found = found.and_then(|()| both_have(&mut run, &|files| !has_it(files)));
+        if let Err(found) = found {
+            wrong += &format!("{case}: {found}");
+        }
+        for line in run.judge() {
+            wrong += &format!("{case}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }
 
 /// One person swaps two files with one text, and the other one removes the file at the
