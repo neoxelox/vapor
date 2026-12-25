@@ -1000,8 +1000,8 @@ enum PendingPlan {
         /// show what they removed since, with no index row.
         queued_below: usize,
     },
-    /// Download planning: best-effort stat for the remote writer's
-    /// op-id.
+    /// Download planning: waiting on the remote stat, which says what the
+    /// download would bring.
     Download { plan: TransferPlan },
     /// A download whose remote object looks like a synced local file
     /// that moved: waiting on the remote hash to confirm before the
@@ -1045,6 +1045,16 @@ impl PendingPlan {
         matches!(
             self,
             Self::Upload { index: Some(_), .. } | Self::Delete { .. } | Self::Download { .. }
+        )
+    }
+
+    fn is_a_download(&self) -> bool {
+        matches!(
+            self,
+            Self::Download { .. }
+                | Self::DownloadMoveCheck { .. }
+                | Self::DownloadUnchangedCheck { .. }
+                | Self::DownloadOwnWriteCheck { .. }
         )
     }
 }
@@ -2772,6 +2782,24 @@ impl StagedExecutor {
                         }
                         _ => false,
                     };
+                // The object can hold an older save of this device. When the look
+                // failed nothing says so, and the download would put that save
+                // over the file here.
+                if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                    && !on_another_volume
+                    && pending.is_a_download()
+                    && let Err(error) = probe.look()
+                {
+                    let mut error = error.clone();
+                    // The wait for a program that has the file open has its own words.
+                    if error.kind != vapor_shared::ProviderErrorKind::SourceChanged {
+                        error.message =
+                            format!("cannot stat remote before download: {}", error.message);
+                    }
+                    app.release_work(permit);
+                    self.resolve_provider_failure(app, state_db, &intent, error, now, report)?;
+                    return Ok(None);
+                }
                 let plan_outcome = match pending {
                     // A disk was mounted at the path while the probe
                     // ran: nothing is written to it or recorded for it.
@@ -2780,6 +2808,15 @@ impl StagedExecutor {
                     _ if removed_by_this_device => PlanOutcome::Noop(
                         "a request of this device with no answer can have taken the object or its text; the file goes up again",
                     ),
+                    PendingPlan::Download { plan }
+                    | PendingPlan::DownloadMoveCheck { plan, .. }
+                    | PendingPlan::DownloadUnchangedCheck { plan, .. }
+                    | PendingPlan::DownloadOwnWriteCheck { plan, .. }
+                        if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                            && matches!(probe.look(), Ok(None)) =>
+                    {
+                        nothing_to_download(env, state_db, &plan, now)
+                    }
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(env, state_db, plan, index, &probe, now)
                     }
@@ -8473,13 +8510,14 @@ fn plan_intent(
                 compares_with: None,
                 folders_here: Vec::new(),
             };
-            // Best-effort: probe the remote object's op-id so the sync
-            // index records the writer's id, not this device's download
-            // id. A stat failure just leaves the op-id correlator
-            // disabled for this path (the hash comparison still
-            // converges). In `pull-only` the stat also says whether the
-            // cloud object is still the one of the row, and the worker
-            // reads the file here when only its content can say that.
+            // The stat gives the op-id, so the sync index records the
+            // writer's id and not this device's download id, and it says
+            // whether the object holds an upload of this device. In
+            // `two-way` a stat that fails ends the plan, and a retry
+            // looks again. In `pull-only` the cloud decides, and a stat
+            // that fails stops no download. There the stat also says
+            // whether the cloud object is still the one of the row, and the
+            // worker reads the file here when only its content can say that.
             PlanOutcome::Probe {
                 request: Box::new(ProbeRequest {
                     remote_path: plan.remote_path.clone(),
@@ -10975,9 +11013,26 @@ fn hash_of_any_object() -> ProbeHash {
     }
 }
 
+/// The object of a `two-way` download left the path after the change that
+/// asked for it: its removal or its new name is the next change. A
+/// download would make the folder of the file for nothing, and after the
+/// move of a renamed folder under its old name. `pull-only` goes on: its
+/// download reads the cloud root before it says that the object is gone.
+fn nothing_to_download(
+    env: &ExecutionEnv<'_>,
+    state_db: &mut DurableStateDb,
+    plan: &TransferPlan,
+    now: SystemTime,
+) -> PlanOutcome {
+    discard_staged_payload(env.local_root, plan);
+    ask_about_emptied_folder(env, state_db, &plan.local_path, now);
+    PlanOutcome::Noop("the cloud has no object at the path any more")
+}
+
 /// Continuation of the Download planner probe: record the remote
-/// writer's op-id (best-effort: a failed stat only disables the op-id
-/// correlator for this path).
+/// writer's op-id, and find out whether there is anything to download.
+/// A stat that failed, or that found nothing, comes here in `pull-only`
+/// alone.
 /// `approved`: an answer of the user, or the merge after an answer
 /// about a root, asked for the download. It restores a file that this
 /// device removed.
@@ -10994,17 +11049,6 @@ fn continue_plan_download(
         // No one removed the object, and the mirror does not write the
         // cloud to bring it back. The file here stays as it is.
         return PlanOutcome::Noop("the cloud hides the object, and no one removed it");
-    }
-    if env.sync_mode == vapor_shared::SyncMode::TwoWay && matches!(probe.stat, Some(Ok(None))) {
-        // The object left the path after the change that asked for it:
-        // its removal or its new name is the next change. A download
-        // would make the folder of the file for nothing, and after the
-        // move of a renamed folder under its old name. `pull-only` goes
-        // on: its download reads the cloud root before it says that the
-        // object is gone.
-        discard_staged_payload(env.local_root, &plan);
-        ask_about_emptied_folder(env, state_db, &plan.local_path, now);
-        return PlanOutcome::Noop("the cloud has no object at the path any more");
     }
     let remote_entry = probe
         .stat
@@ -11338,7 +11382,14 @@ fn continue_download_own_write_check(
         .clone()
         .or_else(|| probe.content_hash_ok())
     else {
-        return PlanOutcome::Download(plan);
+        // The object can be an upload of this device, and nothing can say that
+        // it is none. The file here stays.
+        let why = probe.content_hash.as_ref().map(|read| read.as_ref().err());
+        let why = why.flatten().map_or("no hash", |error| &error.message);
+        return PlanOutcome::Fail {
+            failure: RetryFailureKind::Permanent,
+            message: format!("cannot read the hash of the remote file before download: {why}"),
+        };
     };
     if holds_an_unrecorded_upload_of_this_install(
         state_db,
@@ -28500,6 +28551,8 @@ mod tests {
         deletions_fail: Arc<std::sync::atomic::AtomicBool>,
         /// Every read of a hash fails, as when the cloud does not answer.
         hash_reads_fail: Arc<std::sync::atomic::AtomicBool>,
+        /// One kind of request fails with an error of this kind.
+        failing: Arc<std::sync::Mutex<Option<(Request, vapor_shared::ProviderErrorKind)>>>,
         /// The next uploads land nothing, as when a program writes their
         /// file while it is read.
         source_changes_left: Arc<std::sync::atomic::AtomicUsize>,
@@ -28511,6 +28564,26 @@ mod tests {
         copies_done: Arc<std::sync::atomic::AtomicUsize>,
         /// Each step of a copy fails, and the copy is owed again.
         copies_fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// A request of the looks before a download.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Request {
+        Stat,
+        Hash,
+        /// The stat of `doc.txt` alone.
+        StatOfDoc,
+    }
+
+    impl Noted {
+        fn fails(&self, request: Request) -> Result<(), vapor_providers::ProviderError> {
+            match *self.failing.lock().expect("noted") {
+                Some((failing, kind)) if failing == request => Err(
+                    vapor_providers::ProviderError::new(kind, "the cloud did not answer"),
+                ),
+                _ => Ok(()),
+            }
+        }
     }
 
     /// The length of each [`OwedCopy`].
@@ -28717,6 +28790,10 @@ mod tests {
             &self,
             path: &RemotePath,
         ) -> Result<Option<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            self.noted.fails(Request::Stat)?;
+            if path.as_str() == "doc.txt" {
+                self.noted.fails(Request::StatOfDoc)?;
+            }
             let mut entry = self.inner.stat(path)?;
             if self
                 .noted
@@ -28764,6 +28841,7 @@ mod tests {
                     "the cloud did not answer",
                 ));
             }
+            self.noted.fails(Request::Hash)?;
             self.inner.content_hash(path)
         }
         fn begin_upload(
@@ -30212,6 +30290,200 @@ mod tests {
                 "{kind:?}"
             );
             assert_eq!(noted.uploads(), 1, "{kind:?}");
+        }
+    }
+
+    /// The looks before a download say whether the object holds an upload of this
+    /// device, the content of the last sync, or a file that got another name. When the
+    /// stat of the object or the read of its hash fails, nobody knows, and nothing comes
+    /// down before a look that ends well. No answer about the old name of a file stops
+    /// no download, and a mirror takes what the cloud has.
+    #[test]
+    fn a_download_waits_for_the_answer_of_each_look() {
+        use vapor_shared::ProviderErrorKind::{
+            Authentication, NotFound, Permanent, SourceChanged, Transient,
+        };
+        use vapor_shared::SyncMode::{PullOnly, TwoWay};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Holds {
+            OwnUpload,
+            /// Of the size of the last sync, so only its hash can say it.
+            AnotherText,
+            RenamedFile,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ends {
+            /// With so many tries spent, and with this reason.
+            Waits(u32, &'static str),
+            WithNothing,
+            WithADownload,
+            Failed,
+        }
+        let look = "cannot stat remote before download: the cloud did not answer";
+        let open_elsewhere = "waits for its file to stay the same: (1) the cloud did not answer";
+        for (holds, failing, mode, ends) in [
+            (
+                Holds::OwnUpload,
+                (Request::Stat, Transient),
+                TwoWay,
+                Ends::Waits(1, look),
+            ),
+            (
+                Holds::OwnUpload,
+                (Request::Stat, Authentication),
+                TwoWay,
+                Ends::Waits(0, look),
+            ),
+            (
+                Holds::OwnUpload,
+                (Request::Stat, NotFound),
+                TwoWay,
+                Ends::WithNothing,
+            ),
+            (
+                Holds::OwnUpload,
+                (Request::Hash, Transient),
+                TwoWay,
+                Ends::Waits(1, look),
+            ),
+            (
+                Holds::OwnUpload,
+                (Request::Hash, NotFound),
+                TwoWay,
+                Ends::WithNothing,
+            ),
+            (
+                Holds::OwnUpload,
+                (Request::Hash, Permanent),
+                TwoWay,
+                Ends::Failed,
+            ),
+            (
+                Holds::AnotherText,
+                (Request::Hash, Transient),
+                TwoWay,
+                Ends::Waits(1, look),
+            ),
+            (
+                Holds::AnotherText,
+                (Request::Hash, SourceChanged),
+                TwoWay,
+                Ends::Waits(0, open_elsewhere),
+            ),
+            (
+                Holds::AnotherText,
+                (Request::Hash, NotFound),
+                TwoWay,
+                Ends::WithNothing,
+            ),
+            (
+                Holds::AnotherText,
+                (Request::Hash, Permanent),
+                TwoWay,
+                Ends::WithADownload,
+            ),
+            (
+                Holds::RenamedFile,
+                (Request::Hash, Transient),
+                TwoWay,
+                Ends::Waits(1, look),
+            ),
+            (
+                Holds::RenamedFile,
+                (Request::Hash, NotFound),
+                TwoWay,
+                Ends::WithNothing,
+            ),
+            (
+                Holds::RenamedFile,
+                (Request::StatOfDoc, Transient),
+                TwoWay,
+                Ends::WithADownload,
+            ),
+            (
+                Holds::OwnUpload,
+                (Request::Stat, Transient),
+                PullOnly,
+                Ends::WithADownload,
+            ),
+        ] {
+            let case = format!("{holds:?}, {failing:?}, {mode:?}");
+            let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"base");
+            fixture.sync_mode = mode;
+            let object = fixture.cloud_root.join("doc.txt");
+            let mut target = local.clone();
+            match holds {
+                Holds::OwnUpload => {}
+                Holds::AnotherText => {
+                    fixture.tags.remove(&object).expect("its tag goes");
+                    std::fs::remove_file(&object).expect("the upload goes");
+                    std::fs::write(&object, b"BASE").expect("another object");
+                }
+                Holds::RenamedFile => {
+                    fixture.tags.remove(&object).expect("its tag goes");
+                    std::fs::remove_file(&object).expect("the old name goes");
+                    target = local.with_file_name("new.txt");
+                    let renamed = fixture.cloud_root.join("new.txt");
+                    std::fs::write(&renamed, b"base").expect("the new name");
+                    let time = |path: &Path| std::fs::metadata(path).and_then(|of| of.modified());
+                    let (here, there) = (time(&local).ok(), time(&renamed).ok());
+                    let hash = hash_hex_of_bytes(b"base");
+                    (fixture.state_db)
+                        .set_sync_index(&local, &hash, 4, here, there, "op-mine", timestamp_ms(1))
+                        .expect("the row");
+                }
+            }
+            *noted.failing.lock().expect("noted") = Some(failing);
+            let intent = fixture.enqueue_and_lease(&target, PendingIntentKind::Download);
+            let started = (fixture.executor).try_start(&mut fixture.app, intent, timestamp_ms(0));
+            assert_eq!(started, StartDecision::Started, "{case}");
+            let report = fixture.run_to_quiescence(16);
+            let downloads = || noted.downloads.load(std::sync::atomic::Ordering::SeqCst);
+            let expected = match ends {
+                Ends::Waits(..) => (1, 0, 0, 0),
+                Ends::WithNothing => (0, 1, 0, 0),
+                Ends::WithADownload => (0, 1, 0, 1),
+                Ends::Failed => (0, 0, 1, 0),
+            };
+            assert_eq!(
+                (report.retried, report.completed, report.failed, downloads()),
+                expected,
+                "{case}"
+            );
+            if ends != Ends::WithADownload {
+                assert_eq!(std::fs::read(&local).expect("the file"), b"base", "{case}");
+            }
+            let Ends::Waits(tries, why) = ends else {
+                continue;
+            };
+            let queue = fixture.state_db.list_queue_intents(8).expect("queue");
+            let [waits] = &queue[..] else {
+                panic!("{case}: {queue:?}");
+            };
+            assert_eq!(
+                (waits.kind, waits.attempt_count),
+                (PendingIntentKind::Download, tries)
+            );
+            assert_eq!(waits.last_error.as_deref(), Some(why), "{case}");
+
+            *noted.failing.lock().expect("noted") = None;
+            let later = timestamp_ms(3_600_000);
+            for _ in 0..4 {
+                let next = fixture.state_db.lease_next_ready(later).expect("lease");
+                let Some(next) = next else { break };
+                let started = (fixture.executor).try_start(&mut fixture.app, next, later);
+                assert_eq!(started, StartDecision::Started, "{case}");
+                fixture.run_to_quiescence_at(later, 16);
+            }
+            let (text, came_down): (&[u8], _) = match holds {
+                Holds::AnotherText => (b"BASE", 1),
+                _ => (b"base", 0),
+            };
+            let there = fixture.cloud_root.join(target.file_name().expect("a name"));
+            assert_eq!(std::fs::read(&target).expect("here"), text, "{case}");
+            assert_eq!(std::fs::read(&there).expect("there"), text, "{case}");
+            assert_eq!(downloads(), came_down, "{case}");
+            assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0, "{case}");
         }
     }
 
