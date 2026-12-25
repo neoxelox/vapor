@@ -629,6 +629,24 @@ Vapor's trash off, such a file is gone at once.
       release, because no text is lost and it is rare (coordinator,
       2026-12-25). Done when a test holds both saves while the names change,
       and both files have the new text on both sides. 2026-12-25.
+- [ ] P-269 (fault) Keep a file that gets its old name back while another
+      device makes a new one there. The user gives `src/main.rs` another
+      name, and gives it the old name back some seconds later. The first
+      rename reaches Google Drive, and its answer is lost. In that time the
+      other device sees no `src/main.rs` and makes a new one. Vapor puts the
+      new file over the file of the user, and the object with the text of
+      the user goes to the trash of Google Drive under the other name ("it
+      was deleted on this device"). The cause, as far as it is read: the
+      rename has no recorded end, so the row of `src/main.rs` still has the
+      text of the user. The file here has that text too and counts as
+      unchanged. The other object at the name counts as a change of the same
+      file, although the row names another object. Seen in 1 of 1,038,000
+      random runs of programs that were red before, and in none of 464,002
+      new programs with a Google Drive in memory. Nobody forced the order.
+      It waits for the time after the first release, because it is that rare
+      and the text is in the trash (coordinator, 2026-12-25). Done when a
+      test forces the order and both files stay, one of them as a conflict
+      copy. 2026-12-25.
 - [ ] P-253 (fault) Keep a file that the user renames and renames back while the
       answer of the move is lost, where the cloud gives files no id. The cloud
       folder on a disk is such a cloud. It needs one device, and nobody removes a
@@ -1327,16 +1345,15 @@ Vapor's trash off, such a file is gone at once.
       it. All files are right on both sides, and this device does not have
       the empty folder. A person sees it on the other device, and can delete
       it there. Seen in a round of a person with a cloud folder on a disk
-      (seed 49, round 16), with the upload that makes its folder at the
-      last step. The code before that change was not compared, and the log
-      shows no upload in it. The withdrawal is right for a removal
-      whose files came along with the folder. It is wrong for a folder that
-      is not on this device any more. No check of the rounds looks for such
-      a folder: an empty folder does not sync, and the driver was changed
-      for this run. Not checked with Google Drive. Done when the emptied
-      folder leaves the cloud after such a move, and a folder that the other
-      device made there in the meantime, or that holds a file, stays.
-      2026-12-25.
+      (seed 49, round 16), and in each of four more runs of it on `main` at
+      `8cb2ae2a5`, and in four with the upload that makes its folder at the
+      last step (#318). The withdrawal is right for a removal whose files
+      came along with the folder. It is wrong for a folder that is not on
+      this device any more. No check of the rounds looks for such a folder:
+      an empty folder does not sync, and the driver was changed for this
+      run. Not checked with Google Drive. Done when the emptied folder
+      leaves the cloud after such a move, and a folder that the other device
+      made there in the meantime, or that holds a file, stays. 2026-12-25.
 
 ### A change comes late, waits, or goes file by file
 
@@ -1628,6 +1645,26 @@ Vapor's trash off, such a file is gone at once.
       (`an_old_folder_that_comes_back_during_a_sleep_takes_no_name_away`)
       lets a request land 30 hours after it left, and Google Drive takes
       24 at most: let it land after one hour of the sleep. 2026-12-25.
+- [ ] P-271 (fault) Give a folder that holds only folders its id in the sync
+      index at the first sync. Google Drive only. An upload names the
+      folders on its way with their ids, so the index has them at once. But
+      when another upload walked into the same folder a moment ago, it names
+      only the folder right above its file (`only_the_folder` in
+      `ensure_folders`, `core/providers/src/gdrive/mod.rs`). When that one
+      ends first, the folder above, which holds only folders, has a row
+      under it and no id. The upload that names it comes later, and the
+      engine takes no id for a folder that has other rows by then
+      (`record_folder_ids` in `core/daemon/src/executor.rs`). So the id
+      comes with the next scan, a day later at most. Seen in 20 of 60
+      first syncs of the test tree, always at `lib`, which holds `lib/a`
+      and `lib/b` and no file. What a user sees: when somebody renames such
+      a folder in Google Drive before that scan, this device follows file by
+      file, and not with one rename. No file is lost. The count is measured,
+      and the cause is from reading the code. The smallest repair: an upload
+      that finds its folder in the cache names the folders above it too, from
+      the same cache. Done when each order of the first sync leaves an id at
+      each folder, and a rename of `lib` in the cloud is one rename here.
+      2026-12-25.
 
 ### A question, the status, or an ignore rule is not right
 
@@ -1711,15 +1748,26 @@ Vapor's trash off, such a file is gone at once.
 - [ ] P-237 (fault) End an upload whose file just left, and do not count it
       as failed. The user renames a file in the moment in which its upload
       opens it, and maybe writes a new one at the old name. The provider
-      answers "upload source ... disappeared", which counts as a failure
-      for good (`begin_upload` in `core/providers/src/gdrive/mod.rs` and in
+      answers "upload source ... disappeared", which counts as a failure for
+      good (`begin_upload` in `core/providers/src/gdrive/mod.rs` and in
       `core/providers/src/filesystem/mod.rs`). No file is lost, and a new
       file at the name goes up on its own. But the status shows one failure
-      until the next whole scan, a day at most. The right end is the one
-      that the plan of an upload has for this case: "local file vanished
-      before upload". Seen in 1 of 2,400 random runs with a Google Drive in
-      memory. Done when a test removes the file between the plan and the
-      opening, with both providers, and nothing counts as failed. 2026-12-25.
+      until the next whole scan, a day at most. The failure can also stay
+      over a whole scan (4 of 1,038 programs that were red before, 1 to 3 of
+      1,000 orders each). When the scan still finds work for that file, for
+      example because the new file at the name has no row in the sync index
+      yet, it leaves the failure (`end_failures_the_scan_settled` in
+      `core/daemon/src/runtime.rs`). The work then ends with "Upload
+      skipped: the cloud already holds these bytes", which does not clear a
+      failure either. So the user sees one failed file that is in sync on
+      both sides. From reading the code, it ends with the next save of that
+      file, or with the next scan that finds nothing to do: the one of the
+      day, Sync Now (`vapor reconcile`), or a new start of the daemon. The
+      right end is the one that the plan of an upload has for this case:
+      "local file vanished before upload". Seen in 1 of 2,400 random runs
+      with a Google Drive in memory. Done when a test removes the file
+      between the plan and the opening, with both providers, and nothing
+      counts as failed. 2026-12-25.
 
 ### Speed
 
@@ -1932,6 +1980,22 @@ Vapor's trash off, such a file is gone at once.
       the disk each second, and no request to the cloud. One look for the
       folder is enough. Done when a test counts the looks of such a wait, and
       they do not grow with the number of files. 2026-12-25.
+- [ ] P-270 (fault) Let one row of the queue try a file again, and not two.
+      A change that comes while a try of the same file runs makes a second row
+      in the queue, because the work in flight may have read an older file.
+      When that try then fails for now, as with no connection, its row waits
+      for its own next try, and the second row does the same. So one file has
+      two rows that each try on their own, until one of them ends well. In the
+      test of an hour with no look at one file on a Google Drive in memory, the
+      two rows had 12 and 13 tries, where one row has about 12. That test had
+      two downloads. From reading the code it is the same for each kind of
+      transfer. No file is lost, and the other row ends with nothing to do. A
+      user sees nothing of it but a file that counts two times as waiting. A
+      transfer that waits for room has the answer already: it hands its work
+      to the second row and ends (`hand_over_leased_to_queued` in
+      `core/daemon/src/state_db.rs`). After the first release. Done when a test
+      fails a try with a second row in the queue, for an upload and for a
+      download, and one row is left, with the longer wait. 2026-12-25.
 - [ ] P-267 Ask again soon which program has an old file open, also on a busy
       device. The old version of a file that the cloud replaced waits under a
       hidden name of Vapor in its folder until Vapor has asked that question.
@@ -2170,6 +2234,17 @@ Vapor's trash off, such a file is gone at once.
       about half of the seeds replay other work than before. Done when a
       test shows that two seeds next to each other, an even one and the odd
       one after it, give other numbers. 2026-12-25.
+- [ ] P-272 Keep a manual guest up after the session of the agent that
+      started it. The owner tried the installer in a guest with a window
+      (`./scripts/vm.sh --guest --window`), and the window disappeared after
+      10 minutes. The system log shows the end of the agent's process, and
+      the end of `tart` half a second later, with no crash report. The
+      harness gives `tart` its own process group, but the program that runs
+      the agent ends everything that its session started. The link is from
+      the times, and nobody forced it. `docs/development/vm-verification.md`
+      says that the end of the session does not close a guest. Done when a
+      guest that an agent started lives through the end of its session, or
+      when the document says how to start one that does. 2026-12-25.
 
 ## Backlog
 
