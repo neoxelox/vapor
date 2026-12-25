@@ -618,10 +618,10 @@ the time.
 
 A wait that runs out says in its failure that it depends on how fast
 Google Drive answers, and to run the scenario again by itself first
-(`--only S100 --jobs 1`). A run of the whole mode takes about 2
-minutes. The harness sends about 150 requests itself. The daemons
-under test send their own, which nothing counts; from what a daemon
-does, that is a few hundred more for a run.
+(`--only S100 --jobs 1`). A run of the whole mode takes 7 minutes on a
+fast link and about 20 on one of 4 to 10 Mbit/s. The harness sends about
+2 000 requests itself. The daemons under test send their own, which
+nothing counts.
 
 ### What it does not cover
 
@@ -835,6 +835,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S288 | with Google Drive, this device has another folder at the place of one that was moved in the cloud: a new folder, one with a file of an old name, one that came back from a backup, and one that the user makes while Vapor runs. Each keeps its files at its place on both sides, and the moved folder is on both sides with all that it held. A folder that a program saved as a whole, and that went up since, follows the cloud as one folder. Nothing goes to the trash of this device |
 | S294 | with Google Drive, five packages whose files all have the date that npm gives them, the same names and sizes, and two of three files with the same text: a tool gives four of them another name and puts new ones at the places of the first two, and a new version comes next to an old one that goes. Each file is there on both sides with its own content, none has that of another package, and no file loses its cloud object to another one with the same text |
 | S300 | with Google Drive, another device removes a synced folder while a large file that the user saved in it goes up: its other files leave this device and are in the trash, and the saved file stays and is in the cloud again, byte for byte |
+| S303 | with Google Drive, saves of synced files whose uploads a kill cut off reach the cloud after the restart; and while Vapor waits to hear whether Drive still makes one of the lost uploads, it asks for the versions of no file and looks up no name |
 | S282 | with Google Drive, a file takes the name of a synced folder here, and a folder in it holds a Google Docs file in the cloud: one question names the document, the daemon comes to rest while it waits, `remove` takes the document and the folders out of the cloud and sends the file up in their place, `keep` leaves them and asks at once whether the file or the folder stays, and when the user removes the document in Google Drive with no answer, a scan ends the question and sends the file up |
 | S179 | a synced folder that this device replaces with a file, while another device puts a new file in the cloud folder, opens one type-mismatch question that names the new file; both sides keep what they hold, nothing waits, and keep-both brings the cloud folder down and sends the file under a conflict name |
 | S180 | with Google Drive, a folder that the changes feed brought to this device, and that then gets another name in the cloud, is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash |
