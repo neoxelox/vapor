@@ -196,7 +196,6 @@ to scripts.
   - runner matrix: `macos-latest` with the host class `github-macos-arm64` (a platform joins when its class has measured budgets)
   - cell shape via env: `VAPOR_PERF_SOAK_DURATION` (default `12m`), `VAPOR_PERF_SOAK_SEED` (default `11`)
   - cases for each property via env: `VAPOR_PERF_PROPERTY_CASES` (default `4000`)
-  - seconds of random work of real tools via env: `VAPOR_PERF_DRIVE_MODEL_SECONDS` (default `240`)
   - input `rounds` (default `1`): more than one measures budgets and gates no latency figure
   - `./scripts/perf.sh --budgets <host class> --rounds <rounds>`, with `--supervisor` from the macOS entry of the matrix (the supervisor case installs a real service, which only a GitHub-hosted runner may do)
 - Soak workflow (`.github/workflows/soak.yml`)

@@ -404,10 +404,11 @@ random work on Google Drive).
 | `VAPOR_DRIVE_MODEL_STRICT` | Each file counts, also when its content is in another file or in the trash of this device |
 | `VAPOR_DRIVE_MODEL_LATE` | A file that is old until the next whole scan is red too |
 
-`scripts/perf.sh` runs seeds for four minutes from a new first seed each time
-(`VAPOR_PERF_DRIVE_MODEL_SECONDS`), and prints that seed. It counts strictly, and
-in one of four seeds the device is away, in one of four uploads go in parts, and in
-one of four the user saves one file again and again.
+Tier 1 runs the same 8 seeds each time. New seeds are the work of `search.yml`, which
+somebody starts by hand, and a release needs one run of it
+(`docs/operations/release-process.md`). No script judges that run. It counts strictly,
+and some acts of a person look like a loss to the strict count, so about one seed in
+16 000 is red with no file lost. Somebody reads each red run.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 
@@ -893,8 +894,7 @@ its log before you change the test. These differences come back:
   that reads a file outside its own crate has a rule in
   `scripts/parts.sh`, so a change of that file runs it.
 - **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each,
-  the whole table of both sides at one folder, four minutes of the work of
-  real tools on a Google Drive in memory, one soak cell with the SLO
+  the whole table of both sides at one folder, one soak cell with the SLO
   checks, and the latency suite with the budgets of the runner's class (`scripts/perf.sh`), and, in a job of
   its own, each fuzz target under libFuzzer (`scripts/fuzz.sh`). A
   release gate (`release.yml` calls it) and on demand, never a PR

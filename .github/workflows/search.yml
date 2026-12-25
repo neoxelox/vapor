@@ -1,10 +1,11 @@
 name: search
 
 # Hours of random work of real tools against a Google Drive in memory, on
-# many seeds: a search for an order in which Vapor loses a file. The release
-# gate runs four minutes of it (perf.yml). This one runs by hand only, never on
-# a schedule, and it is no gate: a red run is a trace to read
-# (docs/development/runbook.md, "A red run of the random work on Google Drive").
+# many seeds: a search for an order in which Vapor loses a file. It runs by
+# hand only, never on a schedule. A release needs one run of it
+# (docs/operations/release-process.md), but it is no gate: a red run is a trace
+# to read (docs/development/runbook.md, "A red run of the random work on Google
+# Drive").
 on:
   workflow_dispatch:
     inputs:
