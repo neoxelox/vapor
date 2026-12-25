@@ -16,11 +16,11 @@
 //! pressure but never below the documented floors:
 //! loop-prevention is a safety guarantee, not an opportunistic feature.
 
-use std::collections::BTreeMap;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use vapor_platform::fs_ops;
 use vapor_shared::constants;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +41,9 @@ struct SelfWriteRecord {
     /// When anything of the file changed last, as the daemon left it
     /// ([`SelfWriteCache::note_as_left`]).
     changed_at: Option<SystemTime>,
+    /// What tells the file from another one with its size and its date, from the
+    /// same look.
+    number: Option<u64>,
     expires_at: SystemTime,
 }
 
@@ -56,6 +59,9 @@ struct OwnRename {
     to: PathBuf,
     from_reported: bool,
     to_reported: bool,
+    /// The paths at and under `to` that were seen empty since. What is there
+    /// now came later, and the rename did not put it there.
+    left: BTreeSet<PathBuf>,
     ends_at: SystemTime,
 }
 
@@ -130,19 +136,22 @@ impl SelfWriteCache {
                 size_bytes,
                 modified_at,
                 changed_at: None,
+                number: None,
                 expires_at: now + self.ttl,
             },
         );
     }
 
     /// Adds to the record of a write on this device the time of the last change
-    /// of the file, for a write that is over. A program that writes into the
-    /// file right after it can set the old modification time, and not this one.
+    /// of the file and its number, for a write that is over. A program that
+    /// writes into the file right after it can set the old modification time,
+    /// and not this one. A program that puts another file there gives it
+    /// another number.
     pub fn note_as_left(&mut self, key: &str, file: &Path) {
         if let Some(record) = self.entries.get_mut(key) {
-            record.changed_at = std::fs::symlink_metadata(file)
-                .ok()
-                .and_then(|metadata| vapor_platform::fs_ops::change_time(&metadata));
+            let metadata = std::fs::symlink_metadata(file).ok();
+            record.changed_at = (metadata.as_ref()).and_then(fs_ops::change_time);
+            record.number = (metadata.as_ref()).and_then(fs_ops::number_of_a_file);
         }
     }
 
@@ -156,6 +165,7 @@ impl SelfWriteCache {
                 size_bytes: None,
                 modified_at: None,
                 changed_at: None,
+                number: None,
                 expires_at: now + self.ttl,
             },
         );
@@ -224,9 +234,11 @@ impl SelfWriteCache {
     /// Whether the file at `key`, with `metadata`, is still what the daemon
     /// wrote there: by the size and the modification time that the write
     /// recorded, and no read of the file. A record without a modification time
-    /// never matches. `was_written`: a report says that somebody wrote into the
-    /// file, so the time of the last change counts too. A tag changes that time
-    /// and no content.
+    /// never matches, and neither does another file. The number is known for
+    /// each volume here: one that keeps it for some seconds only is good enough.
+    /// `was_written`: a report says that somebody wrote into the file, so the
+    /// time of the last change counts too. A tag changes that time and no
+    /// content.
     pub fn is_as_written(
         &self,
         key: &str,
@@ -234,9 +246,13 @@ impl SelfWriteCache {
         was_written: bool,
         now: SystemTime,
     ) -> bool {
-        let changed_at = vapor_platform::fs_ops::change_time(metadata);
+        let changed_at = fs_ops::change_time(metadata);
+        let number = fs_ops::number_of_a_file(metadata);
         self.live_record(key, now).is_some_and(|record| {
+            let is_another_file =
+                (record.number.zip(number)).is_some_and(|(known, found)| known != found);
             record.kind == SelfWriteKind::Write
+                && !is_another_file
                 && record.size_bytes == Some(metadata.len())
                 && matches!(
                     (record.modified_at, metadata.modified().ok()),
@@ -300,11 +316,39 @@ impl SelfWriteCache {
     /// delete, so a later removal of it is a real one. A delete record
     /// that stayed would match that removal for the rest of its life.
     pub fn forget_delete(&mut self, key: &str) {
-        if self
-            .entries
-            .get(key)
-            .is_some_and(|record| record.kind == SelfWriteKind::Delete)
-        {
+        self.forget(key, SelfWriteKind::Delete);
+    }
+
+    /// The caller saw that nothing is at `path` any more, so nothing is under it
+    /// either. What comes there later is no write and no rename of the daemon,
+    /// also when it looks the same: a file that the user puts back from the trash
+    /// has its old size and date.
+    pub fn note_left(&mut self, path: &Path) {
+        let key = path.to_string_lossy();
+        self.forget(&key, SelfWriteKind::Write);
+        let under = format!("{key}{}", std::path::MAIN_SEPARATOR);
+        let writes: Vec<String> = (self.entries.range(under.clone()..))
+            .take_while(|(key, _)| key.starts_with(&under))
+            .filter(|(_, record)| record.kind == SelfWriteKind::Write)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !writes.is_empty() {
+            for key in &writes {
+                self.entries.remove(key);
+            }
+            (self.insertion_order).retain(|key| self.entries.contains_key(key));
+        }
+        for rename in &mut self.renames {
+            if path.starts_with(&rename.to) {
+                rename.left.insert(path.to_path_buf());
+            } else if rename.to.starts_with(path) {
+                rename.left.insert(rename.to.clone());
+            }
+        }
+    }
+
+    fn forget(&mut self, key: &str, kind: SelfWriteKind) {
+        if (self.entries.get(key)).is_some_and(|record| record.kind == kind) {
             self.entries.remove(key);
             self.insertion_order.retain(|recorded| recorded != key);
         }
@@ -322,6 +366,7 @@ impl SelfWriteCache {
             to: to.to_path_buf(),
             from_reported: false,
             to_reported: false,
+            left: BTreeSet::new(),
             ends_at: now
                 + Duration::from_millis(constants::self_write_cache::OWN_RENAME_MAX_MILLIS),
         });
@@ -368,13 +413,14 @@ impl SelfWriteCache {
     }
 
     /// The new path of a rename of the daemon that `path` is, or lies
-    /// under. The caller decides whether what is there now is still
-    /// what the rename put there.
+    /// under. `None` when that place was seen empty since. The caller decides
+    /// whether what is there now is still what the rename put there.
     pub fn own_rename_that_made(&self, path: &Path, now: SystemTime) -> Option<&Path> {
         self.renames
             .iter()
             .rev()
             .find(|rename| rename.ends_at > now && path.starts_with(&rename.to))
+            .filter(|rename| !path.ancestors().any(|above| rename.left.contains(above)))
             .map(|rename| rename.to.as_path())
     }
 
@@ -578,6 +624,28 @@ mod tests {
     }
 
     #[test]
+    fn a_write_record_goes_when_the_path_is_seen_empty_and_a_delete_record_stays() {
+        let mut cache = SelfWriteCache::new();
+        let folder = Path::new("in");
+        let key = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        for name in ["put-back.txt", &key("a.txt"), "in.txt"] {
+            cache.record_write(name, None, None, Some(4), Some(ts(1)), ts(0));
+        }
+        cache.record_delete("gone.txt", ts(0));
+        cache.record_delete(key("gone.txt"), ts(0));
+        for left in ["put-back.txt", "gone.txt", "in"] {
+            cache.note_left(Path::new(left));
+        }
+        assert!(!cache.has_write_record("put-back.txt", ts(1_000)));
+        assert!(cache.matches_delete("gone.txt", ts(1_000)));
+        // Nothing is under a folder that left, and a name that only starts like
+        // the folder is another entry.
+        assert!(!cache.has_write_record(&key("a.txt"), ts(1_000)));
+        assert!(cache.matches_delete(&key("gone.txt"), ts(1_000)));
+        assert!(cache.has_write_record("in.txt", ts(1_000)));
+    }
+
+    #[test]
     fn deletes_match_by_path_within_ttl() {
         let mut cache = SelfWriteCache::new();
         cache.record_delete("docs/gone.txt", ts(0));
@@ -694,6 +762,39 @@ mod tests {
         );
         cache.purge_expired(ts(late + window));
         assert!(cache.renames.is_empty());
+    }
+
+    #[test]
+    fn what_comes_to_a_place_that_was_seen_empty_is_no_rename_of_the_daemon() {
+        let folder = Path::new("/root/Pictures");
+        let (old_path, year) = (Path::new("/root/Photos"), folder.join("2026"));
+        for (left, still_the_daemons) in [
+            (
+                year.as_path(),
+                vec![folder.to_path_buf(), folder.join("b.jpg")],
+            ),
+            (folder, vec![]),
+            (Path::new("/root"), vec![]),
+        ] {
+            let mut cache = SelfWriteCache::new();
+            cache.record_rename(old_path, folder, ts(0));
+            cache.note_left(left);
+            for path in [folder, &folder.join("b.jpg"), &year, &year.join("a.jpg")] {
+                assert_eq!(
+                    cache.own_rename_that_made(path, ts(1)).is_some(),
+                    still_the_daemons.iter().any(|own| own == path),
+                    "{left:?} left: {path:?}"
+                );
+            }
+            // A late word about the old name still finds the new one.
+            assert_eq!(
+                cache.new_path_after_own_rename(old_path, ts(1)).as_deref(),
+                Some(folder)
+            );
+            // The next rename of the daemon to the same place is its own again.
+            cache.record_rename(Path::new("/root/Other"), folder, ts(2));
+            assert_eq!(cache.own_rename_that_made(&year, ts(3)), Some(folder));
+        }
     }
 
     #[test]

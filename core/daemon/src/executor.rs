@@ -3168,6 +3168,10 @@ impl StagedExecutor {
                         &source.path,
                         false,
                     )?;
+                    // The user can have taken the old name back in that time.
+                    if crate::name_collision::exactly_present(&source.path) {
+                        reconcile_local_directory_left_behind(state_db, &source.path, now);
+                    }
                     send_again_what_lost_its_object(
                         state_db,
                         source.remote_id.as_deref(),
@@ -7367,6 +7371,10 @@ fn finish_respelling(
             &[(left.to_path_buf(), PendingIntentKind::ReconcileSubtree, now)],
             crate::safeguards::IntentSource::Fresh,
         )?;
+    }
+    // The user can have taken the old name back while the cloud made the move.
+    if respelling.old != respelling.new && crate::name_collision::exactly_present(&respelling.old) {
+        reconcile_local_directory_left_behind(state_db, &respelling.old, now);
     }
     // The two sides are under one name again. What changed inside
     // while the names differed is found by a comparison now, and
@@ -13722,7 +13730,8 @@ fn cloud_path_of_a_deletion(stage: &ActiveStage) -> Option<&RemotePath> {
 /// A remote delete that completed while a directory stands at the
 /// local path (a type-mismatch answered in favour of the local folder)
 /// leaves that folder's content to upload; a subtree reconcile picks
-/// it up now that the remote name is free.
+/// it up now that the remote name is free. The same after a move that
+/// took the object from the name.
 fn reconcile_local_directory_left_behind(
     state_db: &mut DurableStateDb,
     local_path: &Path,

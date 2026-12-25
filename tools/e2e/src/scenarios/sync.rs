@@ -158,6 +158,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: another_file_of_the_same_size_and_time,
         },
         Scenario {
+            id: "S305",
+            name: "put-back-within-seconds",
+            proves: "with no scan: a folder that just came down, that the user removes, and that comes back from the trash with its old dates goes up again; a file that just came down keeps its place in the cloud when the user gives it another name and takes the old one back; and a file that this device just sent comes down again when another device removes it in the cloud and puts it back",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: put_back_within_seconds,
+        },
+        Scenario {
             id: "S302",
             name: "write-with-the-old-date-while-stopped",
             proves: "while Vapor does not run, a tool writes into two synced files and gives them their old size and date, and the folder of one of them gets another name; the next start sends both, and the renamed folder is still one move",
@@ -1447,6 +1455,65 @@ fn another_file_of_the_same_size_and_time(ctx: &mut Ctx) -> Result<(), Failure> 
         "a copy with the same content went to the cloud again"
     );
     Ok(())
+}
+
+fn put_back_within_seconds(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let trash = ctx.sandbox.root.join("a-trash-of-the-system");
+    fs::create_dir_all(&trash)?;
+    // Vapor remembers a write of its own for this long. A machine that is slower
+    // proves nothing, and that is no fault.
+    let life = Duration::from_millis(constants::self_write_cache::DEFAULT_TTL_MILLIS);
+    let in_time = |ctx: &mut Ctx, since: Instant, what: &str| {
+        if since.elapsed() >= life {
+            ctx.note(format!("{what} came back too late to prove anything"));
+        }
+    };
+
+    let photos = ["fresh/one.jpg", "fresh/two.jpg", "fresh/sub/three.jpg"];
+    for photo in photos {
+        write_file(&home.cloud.join(photo), photo)?;
+    }
+    for photo in photos {
+        ctx.wait_exists(&home.local.join(photo), CONVERGE_TIMEOUT)?;
+    }
+    let came = Instant::now();
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::rename(home.local.join("fresh"), trash.join("fresh"))?;
+    ctx.wait_absent(&home.cloud.join("fresh"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::rename(trash.join("fresh"), home.local.join("fresh"))?;
+    in_time(ctx, came, "the folder");
+    for photo in photos {
+        ctx.wait_exists(&home.cloud.join(photo), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    write_file(&home.cloud.join("note.txt"), "a note")?;
+    ctx.wait_exists(&home.local.join("note.txt"), CONVERGE_TIMEOUT)?;
+    let came = Instant::now();
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::rename(home.local.join("note.txt"), home.local.join("other.txt"))?;
+    ctx.wait_exists(&home.cloud.join("other.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::rename(home.local.join("other.txt"), home.local.join("note.txt"))?;
+    in_time(ctx, came, "the name of the file");
+    ctx.wait_exists(&home.cloud.join("note.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.cloud.join("other.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    write_file(&home.local.join("sent.txt"), "from this device")?;
+    ctx.wait_exists(&home.cloud.join("sent.txt"), CONVERGE_TIMEOUT)?;
+    let went = Instant::now();
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::rename(home.cloud.join("sent.txt"), trash.join("sent.txt"))?;
+    ctx.wait_absent(&home.local.join("sent.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::rename(trash.join("sent.txt"), home.cloud.join("sent.txt"))?;
+    in_time(ctx, went, "the file in the cloud");
+    ctx.wait_exists(&home.local.join("sent.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)
 }
 
 fn write_with_the_old_date_while_stopped(ctx: &mut Ctx) -> Result<(), Failure> {

@@ -1153,14 +1153,27 @@ impl RemotePoller {
                             // daemon made at this path is over, and a
                             // later removal is someone's real one.
                             remote_echoes.forget_delete(change.path.as_str());
-                            if remote_echoes.matches_write_checked(
-                                change.path.as_str(),
-                                change.op_id.as_deref(),
-                                change.content_hash.as_deref(),
-                                change.size_bytes,
-                                change.modified_at,
-                                now,
-                            ) || is_durable_self_write_echo(state_db, &local_target, change)
+                            // An echo names a file that both sides hold. With
+                            // no row it left the sync since, and somebody can
+                            // have put the same object back. A removal that
+                            // waits or runs here can have looked before that.
+                            let left_since = matches!(state_db.sync_index(&local_target), Ok(None))
+                                || state_db
+                                    .queued_kinds_at(&local_target)?
+                                    .contains(&PendingIntentKind::ApplyRemoteDelete);
+                            if !left_since
+                                && (remote_echoes.matches_write_checked(
+                                    change.path.as_str(),
+                                    change.op_id.as_deref(),
+                                    change.content_hash.as_deref(),
+                                    change.size_bytes,
+                                    change.modified_at,
+                                    now,
+                                ) || is_durable_self_write_echo(
+                                    state_db,
+                                    &local_target,
+                                    change,
+                                ))
                             {
                                 crate::logging::debug(
                                     "Suppressed remote change as an echo of the daemon's own write",
