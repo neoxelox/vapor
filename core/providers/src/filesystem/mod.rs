@@ -2705,7 +2705,13 @@ impl Provider for FilesystemProvider {
                         }
                         (true, None, UploadPhase::Streaming)
                     }
-                    RemotePrecondition::HashEquals(expected) => {
+                    // A file has no id here, so the engine names none. The content
+                    // tells the file.
+                    RemotePrecondition::HashEquals(expected)
+                    | RemotePrecondition::SameObject {
+                        content_hash: expected,
+                        ..
+                    } => {
                         // Through the open root, so a pipe that took the name
                         // does not hold the call.
                         let opened = taken

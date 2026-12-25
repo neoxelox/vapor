@@ -720,10 +720,11 @@ struct TransferPlan {
     /// second look of the upload gate compares both sides with. For a
     /// deletion, the row that its plan compared the cloud object with.
     last_synced_hash: Option<String>,
-    /// The hash in the index row that the planner of a two-way upload read. The guard
-    /// of the upload rests on it. When the row is gone before the upload goes out, or
-    /// holds another hash, the upload is planned again ([`its_row_changed`]).
-    goes_by_a_row: Option<String>,
+    /// The hash and the id in the index row that the planner of a two-way upload read.
+    /// The guard of the upload rests on it. When the row is gone before the upload goes
+    /// out, or tells of something else, the upload is planned again
+    /// ([`its_row_changed`]).
+    goes_by_a_row: Option<(String, Option<String>)>,
     /// The planner found no remote object where the index says one was
     /// synced. A local copy still equal to `last_synced_hash` then
     /// means the cloud deleted the file and this device has not
@@ -2885,6 +2886,24 @@ impl StagedExecutor {
                         .and_then(|entry| entry.as_ref())
                         .map(CloudTag::from)
                         .unwrap_or_default();
+                    // The removal can have landed since the look of the plan. In
+                    // another folder at the root, or under a disk, the file at the
+                    // path is no file of the row.
+                    if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                        && matches!(&probe.stat, Some(Ok(_)))
+                        && !local_root_is_in_doubt(env, state_db)
+                        && !is_on_another_volume(env, &intent.path)
+                        && send_again_what_a_removal_took(
+                            state_db,
+                            &plan.local_path,
+                            cloud_tag.id,
+                            now,
+                        )?
+                    {
+                        app.release_work(permit);
+                        self.complete(state_db, &intent, report)?;
+                        return Ok(None);
+                    }
                     if let Some(id) = cloud_tag.id {
                         plan.object_id = Some(id.to_string());
                     }
@@ -5698,7 +5717,7 @@ impl StagedExecutor {
             local_source: plan.local_path.clone(),
             remote_path: plan.remote_path.clone(),
             op_id: plan.op_id.clone(),
-            precondition: plan.precondition.clone(),
+            precondition: guard_of(&plan, env.sync_mode),
             planned_hash,
         };
         let context = context_of_a_change(
@@ -9910,7 +9929,8 @@ fn plan_upload(
     let pending = if mirror {
         PendingPlan::MirrorUpload { plan, index }
     } else {
-        let goes_by_a_row = index.as_ref().map(|row| row.content_hash.clone());
+        let goes_by_a_row =
+            (index.as_ref()).map(|row| (row.content_hash.clone(), row.remote_id.clone()));
         let plan = TransferPlan {
             goes_by_a_row,
             ..plan
@@ -12455,17 +12475,20 @@ fn waits_for_its_folder(
 }
 
 /// Whether the index row that the plan of an upload went by is gone, or holds another
-/// hash. At any moment a scan or the feed can find that the row tells of an object that
+/// hash or the id of another object. At any moment a scan or the feed can find that the row tells of an object that
 /// this device removed, and that another object is at the name
 /// ([`send_again_what_a_removal_took`]). The hash of the plan is no base for the two
-/// files then, and the plan would put one over the other. Another id with the same
-/// hash changes no plan.
+/// files then, and the plan would put one over the other. With another id, the guard of
+/// the upload names an object that is at the name no more ([`guard_of`]).
 fn its_row_changed(state_db: &DurableStateDb, plan: &TransferPlan) -> Result<bool, StateDbError> {
-    let Some(hash) = &plan.goes_by_a_row else {
+    let Some((hash, id)) = &plan.goes_by_a_row else {
         return Ok(false);
     };
     let row = state_db.synced_row(&plan.local_path)?;
-    Ok(row.is_none_or(|row| row.content_hash != *hash))
+    let is_of_another_object = |now: &Option<String>| {
+        (id.as_ref().zip(now.as_ref())).is_some_and(|(before, now)| before != now)
+    };
+    Ok(row.is_none_or(|row| row.content_hash != *hash || is_of_another_object(&row.remote_id)))
 }
 
 /// Puts the work `intent` back when one of `paths` is under a folder
@@ -15946,6 +15969,25 @@ fn fetched_a_late_upload(
     row.and_then(|row| row.remote_id)
         .and_then(|id| state_db.upload_asked_that_sent(&id, fetched).ok()?)
         .is_some()
+}
+
+/// The guard of the upload of `plan`. In `two-way` it names the object that the last look
+/// found. A guard that fails for that ends well: at the begin the upload is planned
+/// again, with the wait of a retry, and later it takes one more look. Both looks give the
+/// id of now, and ask [`send_again_what_a_removal_took`]. A guard that fails a second time
+/// after the begin ends in two files.
+fn guard_of(plan: &TransferPlan, sync_mode: vapor_shared::SyncMode) -> RemotePrecondition {
+    match (&plan.precondition, &plan.object_id) {
+        (RemotePrecondition::HashEquals(content_hash), Some(id))
+            if sync_mode == vapor_shared::SyncMode::TwoWay =>
+        {
+            RemotePrecondition::SameObject {
+                id: id.clone(),
+                content_hash: content_hash.clone(),
+            }
+        }
+        (guard, _) => guard.clone(),
+    }
 }
 
 /// Records which cloud object the upload of `plan` asks to write into. The record

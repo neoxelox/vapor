@@ -6033,8 +6033,21 @@ impl Provider for GoogleDriveProvider {
             }
             other => other,
         };
-        match &request.precondition {
-            RemotePrecondition::None => {}
+        let precondition = match &request.precondition {
+            // From here on the upload goes by the id of the object that it found.
+            RemotePrecondition::SameObject { id, content_hash } => {
+                if existing.as_ref().is_none_or(|file| file.id != *id) {
+                    return Err(ProviderError::precondition_failed(format!(
+                        "upload target {} is not the object that was looked at",
+                        request.remote_path
+                    )));
+                }
+                RemotePrecondition::HashEquals(content_hash.clone())
+            }
+            other => other.clone(),
+        };
+        match &precondition {
+            RemotePrecondition::None | RemotePrecondition::SameObject { .. } => {}
             RemotePrecondition::Absent => {
                 if existing.is_some() {
                     return Err(ProviderError::precondition_failed(format!(
@@ -6137,7 +6150,7 @@ impl Provider for GoogleDriveProvider {
             total_bytes,
             sent_bytes: 0,
             chunk_hint: self.chunk_hint.clone(),
-            precondition: request.precondition.clone(),
+            precondition,
             hasher: Md5::new(),
             read_bytes: 0,
             unacknowledged: None,

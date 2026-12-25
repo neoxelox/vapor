@@ -7864,6 +7864,46 @@ fn upload_precondition_absent_fails_when_the_target_exists() {
     assert_eq!(error.kind, ProviderErrorKind::PreconditionFailed);
 }
 
+/// The guard of an upload names the object that the engine looked at. Another device can
+/// have put an equal file of its own at the name since then. That one is another object,
+/// so the upload does not begin.
+#[test]
+fn an_upload_for_one_object_goes_into_no_equal_one() {
+    let holds = |id: &str, md5: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"a.txt","mimeType":"text/plain","md5Checksum":"{md5}"}}]}}"#
+        )
+    };
+    for (there, begins) in [
+        (holds("seen", "h"), true),
+        (holds("equal", "h"), false),
+        (holds("seen", "other"), false),
+        (r#"{"files":[]}"#.to_string(), false),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        transport.push_response(200, there.clone());
+        transport.push_response(200, r#"{"files":[]}"#);
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let source = scratch.path().join("s.txt");
+        std::fs::write(&source, b"x").expect("seed");
+        let begun = provider.begin_upload(UploadRequest {
+            folder_known: None,
+            planned_hash: planned_hash(&source),
+            local_source: source,
+            remote_path: RemotePath::new("a.txt").expect("path"),
+            op_id: "op".to_string(),
+            precondition: RemotePrecondition::SameObject {
+                id: "seen".to_string(),
+                content_hash: "h".to_string(),
+            },
+        });
+        let refused = begun.err().map(|error| error.kind);
+        let wanted = (!begins).then_some(ProviderErrorKind::PreconditionFailed);
+        assert_eq!(refused, wanted, "{there}");
+    }
+}
+
 #[test]
 fn rfc3339_parser_round_trips_drive_timestamps() {
     let parsed = parse_rfc3339_millis("2026-07-06T12:30:00.500Z").expect("parse");

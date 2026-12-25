@@ -888,6 +888,7 @@ impl Provider for IdProvider {
         let replaces = matches!(
             request.precondition,
             vapor_providers::RemotePrecondition::HashEquals(_)
+                | vapor_providers::RemotePrecondition::SameObject { .. }
         );
         let asks_after = (self.cloud.book().asks_after_uploads)
             .then(|| (request.folder_known.clone(), replaces));
@@ -895,6 +896,11 @@ impl Provider for IdProvider {
         writes.pass();
         let turn = self.cloud.book().turn.clone();
         let turn = turn.lock().expect("lock");
+        if let vapor_providers::RemotePrecondition::SameObject { id, .. } = &request.precondition
+            && self.cloud.book().ids.get(&path) != Some(id)
+        {
+            return Err(ProviderError::precondition_failed("another object"));
+        }
         let op_id = request.op_id.clone();
         let body = std::fs::read(&request.local_source).unwrap_or_default();
         let inner = self.inner.begin_upload(request)?;
