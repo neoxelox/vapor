@@ -2976,30 +2976,36 @@ impl SetAsideLogs {
     }
 
     /// Gives each file set aside a second name, which stays when the daemon
-    /// removes its own: the time of its first line. `false` when every file
-    /// is a new one: the daemon can have removed another before this look.
+    /// removes its own: the time of its first line. `false` when the daemon
+    /// can have removed one that no look saw: it holds as many as it keeps,
+    /// and an earlier look knows none of them.
     fn keep(&mut self, live: &Path) -> bool {
         let generations = vapor_shared::constants::runtime::LOG_FILE_GENERATIONS;
-        let mut new_ones = 0;
+        let mut found = 0;
+        let mut linked_now = Vec::new();
+        let mut knows_one = false;
         for generation in 1..=generations {
             let file = rotated_path(live, generation);
             let Some(began) = first_word(&file) else {
                 continue;
             };
+            found += 1;
             let kept = self.folder.join(format!("vapord-{began}.log"));
-            if fs::hard_link(&file, &kept).is_err() {
+            if let Err(error) = fs::hard_link(&file, &kept) {
+                knows_one |= error.kind() == std::io::ErrorKind::AlreadyExists
+                    && !linked_now.contains(&kept);
                 continue;
             }
             if first_word(&kept) == Some(began) {
-                self.unread.insert(kept);
-                new_ones += 1;
+                self.unread.insert(kept.clone());
+                linked_now.push(kept);
             } else {
                 // A rotation came in between, and this is the next file. It
                 // gets its own name at the next look.
                 let _ = fs::remove_file(&kept);
             }
         }
-        new_ones < generations
+        knows_one || found < generations
     }
 
     fn take_unread(&mut self) -> Vec<String> {

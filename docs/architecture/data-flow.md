@@ -1019,7 +1019,14 @@ the middle of one, the rules that it asked can be gone, and nobody knows
 which files they hid. So the first pass of the next start in `two-way` marks
 every row, and the scan of the start takes the mark away from each file that
 is on both sides. So a removal that waited in the queue is undone too, and a
-file that got another name before the stop can be here under both names. A
+file that got another name before the stop can be here under both names.
+
+The rows of a folder that moved get a pass too, because a rule can hide the
+new name. That pass asks the rules in force, and every other row has its mark
+already. So its note keeps the digest of these rules. A start under the same
+rules asks them about each row again, marks only what they hide, and carries
+the waiting removals over. A start under other rules marks every row, also
+when the other rule is in an ignore file of the folder that moved. A
 tick that panics after it wrote a row notes an open pass too, and an error
 of the state database keeps what is left for the next tick. A pass leaves
 out the rows that an answer of the user wrote: the question named those
