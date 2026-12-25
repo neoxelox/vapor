@@ -2,7 +2,11 @@
 //! outside the set a scenario declares it expects.
 
 use std::fs;
+use std::io;
 use std::path::Path;
+
+use vapor_shared::constants::runtime::LOG_FILE_GENERATIONS;
+use vapor_shared::logging::rotated_path;
 
 /// Warnings a healthy daemon may emit on routine transitions. Empty:
 /// a healthy run has a warning budget of zero. Never grows without a
@@ -35,21 +39,47 @@ const CAUSES_OF_A_LOST_ROOT: &[&str] = &[
     "The cloud folder cannot be checked",
 ];
 
-/// Scans one daemon log. `allowed` are substrings of warning lines the
+/// The text of the log at `path` and of each file that rotation set aside,
+/// the oldest first. The newest is read first: a rotation in between then
+/// gives a text two times and hides none.
+pub fn kept_texts(path: &Path) -> io::Result<Vec<String>> {
+    let set_aside = (1..=LOG_FILE_GENERATIONS).map(|generation| rotated_path(path, generation));
+    let mut texts = Vec::new();
+    for file in std::iter::once(path.to_path_buf()).chain(set_aside) {
+        texts.extend(text_of(&file)?);
+    }
+    texts.reverse();
+    Ok(texts)
+}
+
+/// The text of one log file. `None` when there is no such file.
+pub fn text_of(file: &Path) -> io::Result<Option<String>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Scans one daemon log, with the files that rotation set aside. `allowed` are substrings of warning lines the
 /// caller expects on top of [`ROUTINE_WARNINGS`]; `allowed_errors` the
 /// same for errors (only a scenario that provokes an error uses it).
 pub fn scan(path: &Path, allowed: &[String], allowed_errors: &[String]) -> LogReport {
+    let texts = kept_texts(path).unwrap_or_default();
+    scan_texts(&texts, allowed, allowed_errors)
+}
+
+/// [`scan`] for texts in hand, the oldest first.
+pub fn scan_texts(texts: &[String], allowed: &[String], allowed_errors: &[String]) -> LogReport {
     let mut report = LogReport::default();
-    let Ok(contents) = fs::read_to_string(path) else {
-        return report;
-    };
-    let has_a_cause = contents.lines().any(|line| {
+    let lines = || texts.iter().flat_map(|text| text.lines());
+    let has_a_cause = lines().any(|line| {
         line.contains("[WARNING]")
             && CAUSES_OF_A_LOST_ROOT
                 .iter()
                 .any(|cause| line.contains(cause))
     });
-    for line in contents.lines() {
+    for line in lines() {
         report.line_count += 1;
         if line.contains("[ERROR]") {
             if !allowed_errors
@@ -138,5 +168,19 @@ mod tests {
             fs::write(&log, &lines).expect("log");
             assert_eq!(scan(&log, &allowed, &[]).is_clean(), clean, "{lines}");
         }
+    }
+
+    #[test]
+    fn an_error_in_a_file_that_rotation_set_aside_is_an_error_of_the_run() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let log = dir.path().join("daemon.log");
+        let line = |number: u32| format!("{number} [ERROR] (vapord): Something failed.\n");
+        fs::write(&log, line(9)).expect("log");
+        for generation in 1..=LOG_FILE_GENERATIONS {
+            fs::write(rotated_path(&log, generation), line(generation)).expect("log");
+        }
+        let errors = scan(&log, &[], &[]).errors;
+        let expected: Vec<String> = [3, 2, 1, 9].map(|n| line(n).trim().to_string()).into();
+        assert_eq!(errors, expected, "the oldest first");
     }
 }

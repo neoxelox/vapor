@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{Write, stderr};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{constants, runtime_paths};
@@ -44,44 +45,64 @@ struct LogSink {
     written: u64,
 }
 
+type SharedSink = Arc<Mutex<LogSink>>;
+
+/// The log files that this process has open, by path. Each component of the
+/// daemon has a logger of its own, and they all write one file. With an open
+/// file each, a rotation by one of them would leave the others in the file
+/// that was set aside, and later in one that is removed.
+static SINKS: Mutex<BTreeMap<PathBuf, SharedSink>> = Mutex::new(BTreeMap::new());
+
+/// The sink of the log file at `path`, opened by the first logger that asks.
+fn shared_sink(path: PathBuf) -> std::io::Result<SharedSink> {
+    let mut sinks = SINKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(sink) = sinks.get(&path) {
+        return Ok(sink.clone());
+    }
+    let file = open_log_file(&path)?;
+    let written = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let sink = Arc::new(Mutex::new(LogSink {
+        file,
+        path: path.clone(),
+        written,
+    }));
+    sinks.insert(path, sink.clone());
+    Ok(sink)
+}
+
 pub struct StructuredLogger {
     component: &'static str,
     min_level: LogLevel,
-    sink: Mutex<Option<LogSink>>,
+    /// `None` when the file cannot be opened: the lines go to stderr.
+    sink: Option<SharedSink>,
 }
 
 impl StructuredLogger {
     pub fn new(component: &'static str, file_name: &str) -> Self {
+        Self::at(component, logs_directory().join(file_name))
+    }
+
+    fn at(component: &'static str, file_path: PathBuf) -> Self {
         let min_level = env::var(constants::env::VAPOR_LOG_LEVEL)
             .ok()
             .and_then(|value| LogLevel::parse(&value))
             .unwrap_or_else(build_default_level);
 
-        let file_path = logs_directory().join(file_name);
-        let sink = open_log_file(&file_path)
-            .map_err(|error| {
+        let sink = shared_sink(file_path.clone())
+            .inspect_err(|error| {
                 let _ = writeln!(
                     stderr(),
                     "vapor logging fallback: failed to open {}: {}",
                     file_path.display(),
                     error
                 );
-                error
             })
-            .ok()
-            .map(|file| {
-                let written = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-                LogSink {
-                    file,
-                    path: file_path,
-                    written,
-                }
-            });
+            .ok();
 
         Self {
             component,
             min_level,
-            sink: Mutex::new(sink),
+            sink,
         }
     }
 
@@ -119,17 +140,16 @@ impl StructuredLogger {
 
         line.push('\n');
 
-        if let Ok(mut guard) = self.sink.lock() {
-            if let Some(sink) = guard.as_mut() {
-                if sink.file.write_all(line.as_bytes()).is_ok() {
-                    let _ = sink.file.flush();
-                    sink.written += line.len() as u64;
-                    if sink.written >= constants::runtime::LOG_FILE_MAX_BYTES {
-                        rotate_sink(sink);
-                    }
-                }
-            } else {
-                let _ = stderr().write_all(line.as_bytes());
+        let Some(sink) = &self.sink else {
+            let _ = stderr().write_all(line.as_bytes());
+            return;
+        };
+        let mut sink = sink.lock().unwrap_or_else(PoisonError::into_inner);
+        if sink.file.write_all(line.as_bytes()).is_ok() {
+            let _ = sink.file.flush();
+            sink.written += line.len() as u64;
+            if sink.written >= constants::runtime::LOG_FILE_MAX_BYTES {
+                rotate_sink(&mut sink);
             }
         }
     }
@@ -137,15 +157,17 @@ impl StructuredLogger {
 
 /// Size-rotates a full log file: shifts `<name>.{N-1}` → `<name>.N`
 /// (dropping the oldest), moves the live file to `<name>.1`, and reopens
-/// a fresh live file. A failure to reopen drops the sink to stderr rather
-/// than losing the logger entirely.
+/// a fresh live file. When no fresh file opens, the lines go on in the file
+/// that is open.
 fn rotate_sink(sink: &mut LogSink) {
+    // Before a step can fail: a new try at each line would push the kept
+    // generations out one by one.
+    sink.written = 0;
     let generations = constants::runtime::LOG_FILE_GENERATIONS;
     if generations == 0 {
         // No generations kept: just truncate in place.
         if let Ok(file) = reopen_truncated(&sink.path) {
             sink.file = file;
-            sink.written = 0;
         }
         return;
     }
@@ -157,14 +179,10 @@ fn rotate_sink(sink: &mut LogSink) {
             rotated_path(&sink.path, generation + 1),
         );
     }
-    if std::fs::rename(&sink.path, rotated_path(&sink.path, 1)).is_err() {
-        return;
-    }
+    // It fails when somebody removed the live file. A new one opens then too.
+    let _ = std::fs::rename(&sink.path, rotated_path(&sink.path, 1));
     match open_log_file(&sink.path) {
-        Ok(file) => {
-            sink.file = file;
-            sink.written = 0;
-        }
+        Ok(file) => sink.file = file,
         Err(error) => {
             let _ = writeln!(
                 stderr(),
@@ -195,7 +213,7 @@ pub fn trim_redirect_log_if_oversized(path: &std::path::Path) {
 }
 
 /// `<path>.<generation>`: the rotated-generation file name.
-fn rotated_path(path: &std::path::Path, generation: u32) -> PathBuf {
+pub fn rotated_path(path: &std::path::Path, generation: u32) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".{generation}"));
     PathBuf::from(name)
@@ -527,5 +545,60 @@ mod tests {
             b"round 1\n",
             "oldest kept generation is round 1 (round 0 aged out)"
         );
+    }
+
+    /// A line that fills a log file, so that the file is set aside.
+    fn fill(logger: &StructuredLogger) {
+        let text = "x".repeat(constants::runtime::LOG_FILE_MAX_BYTES as usize);
+        logger.log(LogLevel::Error, &text, &[]);
+    }
+
+    #[test]
+    fn the_lines_of_two_components_stay_in_order_over_several_rotations() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("vapord.log");
+        let loggers = ["vapord", "providers"]
+            .map(|component| (component, StructuredLogger::at(component, path.clone())));
+        let mut said = Vec::new();
+        for round in 0..=constants::runtime::LOG_FILE_GENERATIONS {
+            if round > 0 {
+                // Each of the two sets the file aside in its turn.
+                fill(&loggers[round as usize % 2].1);
+            }
+            for (component, logger) in &loggers {
+                logger.log(LogLevel::Error, &format!("Line {round}"), &[]);
+                said.push(format!("({component}): Line {round}."));
+            }
+        }
+
+        let set_aside = (1..=constants::runtime::LOG_FILE_GENERATIONS).rev();
+        let kept: String = set_aside
+            .map(|generation| rotated_path(&path, generation))
+            .chain([path.clone()])
+            .map(|file| std::fs::read_to_string(file).expect("a kept file"))
+            .collect();
+        let kept: Vec<&str> = kept
+            .lines()
+            .filter_map(|line| line.split_once("[ERROR] "))
+            .map(|(_, line)| line)
+            .filter(|line| line.contains("Line"))
+            .collect();
+        assert_eq!(kept, said);
+    }
+
+    #[test]
+    fn a_log_file_that_somebody_removed_comes_back_and_pushes_no_older_one_out() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("vapord.log");
+        let logger = StructuredLogger::at("vapord", path.clone());
+        std::fs::write(rotated_path(&path, 1), "older").expect("older");
+        std::fs::remove_file(&path).expect("remove");
+        fill(&logger);
+        for _ in 0..=constants::runtime::LOG_FILE_GENERATIONS {
+            logger.log(LogLevel::Error, "Here again", &[]);
+        }
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        assert!(read(path.clone()).contains("Here again"));
+        assert_eq!(read(rotated_path(&path, 2)), "older");
     }
 }

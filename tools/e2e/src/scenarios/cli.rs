@@ -230,6 +230,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: service_status_with_a_broken_file,
         },
+        Scenario {
+            id: "S306",
+            name: "one-log-after-a-full-file",
+            proves: "when `vapord.log` is full, the daemon goes on in a new one with the lines of all its parts: after that, `vapor logs` shows a changed setting and the event of a new cloud file",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: one_log_after_a_full_file,
+        },
     ]
 }
 
@@ -2771,5 +2779,56 @@ fn service_status_with_a_broken_file(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.allow_warning("Configuration file changed but does not parse");
     ctx.allow_warning("Configuration file has keys Vapor cannot use");
+    Ok(())
+}
+
+/// The daemon and its provider write one log, and both have it open when it is
+/// full. The daemon says that it applied a setting, the provider names each
+/// file that the watcher of the cloud folder reports.
+fn one_log_after_a_full_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    let log = home.daemon_log();
+    // Almost full at the start, so that the lines of some files fill it.
+    let room = 64 * 1024;
+    let line = "1000000000000 [DEBUG] (vapord): An older line.\n";
+    let full = constants::runtime::LOG_FILE_MAX_BYTES as usize;
+    write_file(&log, line.repeat((full - room) / line.len()))?;
+    start_primary(ctx)?;
+
+    let set_aside = vapor_shared::logging::rotated_path(&log, 1);
+    for batch in 0..20 {
+        for number in 0..30 {
+            write_file(&home.cloud.join(format!("{batch}/{number}.txt")), "text\n")?;
+        }
+        ctx.wait_exists(
+            &home.local.join(format!("{batch}/29.txt")),
+            CONVERGE_TIMEOUT,
+        )?;
+        if set_aside.exists() {
+            break;
+        }
+    }
+    ensure!(set_aside.exists(), "the log was never full");
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 30}"#)?;
+    write_file(&home.cloud.join("after.txt"), "text\n")?;
+    ctx.wait_exists(&home.local.join("after.txt"), CONVERGE_TIMEOUT)?;
+    for (part, says) in [
+        ("(vapord)", "Applied a live configuration change"),
+        ("(providers)", "after.txt"),
+    ] {
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            &format!("vapor logs to show a line of {part} with `{says}`"),
+            || {
+                cli.ok(&["logs"]).is_ok_and(|shown| {
+                    let mut lines = shown.lines();
+                    lines.any(|line| line.contains(part) && line.contains(says))
+                })
+            },
+        )?;
+    }
     Ok(())
 }

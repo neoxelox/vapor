@@ -340,7 +340,10 @@ that matter live in the sandbox:
 | `soak-report.json` | at the end, or at the freeze | every phase's verdict, every fault, every violation, each removed path that came back by right, every storm, the operations by side and kind, the SLO checks, the health of the quiet phases, the daemon's error lines |
 | `ops.jsonl` | continuously | one line per operation, fault, and note, with the version and hash written |
 | `model.json` | after every phase | the model, for `--verify` |
-| `home/logs/vapord.log` | by the daemon | the daemon log |
+| `home/logs/vapord.log` | by the daemon | the daemon log, the newest part |
+| `daemon-logs/vapord-<ms>.log` | when the daemon sets a log file aside | each older part of the daemon log, by the time of its first line; the daemon itself keeps three |
+| `primary-daemon.out` | by the daemon | its stdout and stderr: a panic, or a daemon that ends before its log opens |
+| `daemon-threads.txt` | when the driver fails with a daemon that runs | what each thread of the daemon did then: on Linux its state and the kernel call that it waits in, on macOS its stack |
 
 A clean run deletes its sandbox (keep it with `--keep`) and leaves the
 report at `.vapor/e2e/soak-last-report.json`. The first violation
@@ -536,8 +539,8 @@ version, how many bytes, which hashes. The triage order:
 
 1. `ops.jsonl`, filtered on the path: which side wrote which version
    when, and which faults fired around it.
-2. `home/logs/vapord.log` around those timestamps: what the daemon
-   decided (a keep-both, a refused delete, a retry).
+2. `home/logs/vapord.log` and `daemon-logs/` around those timestamps:
+   what the daemon decided (a keep-both, a refused delete, a retry).
 3. The trees: the file's header line names its version.
 4. `vapor status --json` and `vapor diagnostics --json` against the
    frozen daemon (`export VAPOR_DIR=<sandbox>/home`).

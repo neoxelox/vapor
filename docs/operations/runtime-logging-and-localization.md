@@ -36,6 +36,15 @@ Runtime directory is not a `vapor.json` option and is resolved by precedence:
 - Runtime log level override: `VAPOR_LOG_LEVEL` (`debug`, `info`, `warning`, `error`).
 - Log line format: `{timestamp} [{level}] ({component}): {message}. key=value ...`
 - Logging must redact sensitive metadata keys and common inline auth/token patterns.
+- The components of one process share one open file and one count of
+  bytes for each log path. So when one of them sets the file aside, the
+  lines of all of them go on in the new file, in their order. A command of
+  the CLI that writes `vapord.log` (`vapor ignored`) is another process
+  with an open file of its own. When it sets the file aside, the daemon
+  writes on in `vapord.log.1`, for as many bytes as such commands wrote in
+  that file, and then sets it aside too. No line is lost.
+- When no new file can be opened, the lines go on in the old one. When
+  somebody removed the live file, the next rotation makes a new one.
 - Rust daemon logging falls back safely instead of panicking if the log file cannot be opened.
 - Default log level behavior:
   - `VAPOR_ENV=dev` -> `debug`

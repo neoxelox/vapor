@@ -73,8 +73,9 @@ line:
 It prints the state, the phase, the counts, elapsed over planned time,
 the latest memory and CPU, and the driver's last note. Stop the loop
 only when the state leaves `running`: `finished` (read the report),
-`frozen` (triage), `failed` (the driver itself broke; read its
-output). Nothing to report on a tick means nothing to say.
+`frozen` (triage), `failed` (the driver gave up; its message says
+whether the daemon ran then, and `daemon-threads.txt` what its threads
+did). Nothing to report on a tick means nothing to say.
 
 ## When it freezes
 
@@ -88,8 +89,9 @@ order and quote what you find:
 
 1. `grep '<path>' <sandbox>/ops.jsonl`: which side wrote which version
    when, and which faults fired around it.
-2. `<sandbox>/home/logs/vapord.log` around those timestamps: what the
-   daemon decided. Then `export VAPOR_DIR=<sandbox>/home` and
+2. `<sandbox>/home/logs/vapord.log`, and `<sandbox>/daemon-logs/` for
+   the older parts, around those timestamps: what the daemon decided.
+   Then `export VAPOR_DIR=<sandbox>/home` and
    `target/debug/vapor diagnostics --json` against the frozen daemon.
 3. The file's first line names its seed, path, version, and size.
    A path under a storm folder has one write for each pass: the
