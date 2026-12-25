@@ -262,6 +262,10 @@ thread_local! {
     /// between.
     static BEFORE_THE_FOLDERS_ARE_MADE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// The volume has no room at the last step of an upload: for the folder with this name,
+    /// for `the tag`, or for `the name`.
+    static NO_ROOM_FOR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
     /// Runs once in a move, after the last look at the source and before the
     /// rename.
     static BEFORE_THE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -2778,24 +2782,28 @@ impl Provider for FilesystemProvider {
                 // same bytes.
                 let room = self.make_room_for(&root, began_with.len, &request.remote_path)?;
 
-                // The folders and the temp file come last: a call that fails
-                // before them leaves nothing. They are made through the open
-                // folders, each on the volume of the root, so a disk that is
-                // mounted on the way never gets them. A full volume can refuse
-                // them before the first byte is written: that is the cloud
-                // being full too.
+                // The temp file comes last: a call that fails before it leaves
+                // nothing. It is made through the open folders, each on the
+                // volume of the root, so a disk that is mounted on the way never
+                // gets it. A full volume can refuse it before the first byte is
+                // written: that is the cloud being full too.
                 #[cfg(test)]
                 BEFORE_THE_FOLDERS_ARE_MADE
                     .with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-                let (known, below) = known_folder
-                    .as_ref()
-                    .and_then(|known| {
-                        let at = known.path.strip_prefix(&root).ok()?;
-                        Some((at, parent.strip_prefix(at).ok()?))
-                    })
-                    .unwrap_or((Path::new(""), &parent));
-                let mut staging = fs_ops::FolderOnOneVolume::open_or_make_below(
-                    &root, known, below,
+                // The bytes go to the nearest folder that is there. The rest of
+                // the way is made at the commit.
+                let must_be_there = (known_folder.as_ref())
+                    .map_or(root.as_path(), |known| known.path.as_path());
+                let near = folder
+                    .ancestors()
+                    .find(|place| *place == must_be_there || !nothing_is_at(place))
+                    .unwrap_or(&root);
+                let missing = folder.strip_prefix(near).unwrap_or(&parent).to_path_buf();
+                let near = near.strip_prefix(&root).unwrap_or(Path::new("")).to_path_buf();
+                let staging = fs_ops::FolderOnOneVolume::open_or_make_below(
+                    &root,
+                    &near,
+                    Path::new(""),
                 )
                 .map_err(|error| {
                     // The known folder went after the look above.
@@ -2809,48 +2817,44 @@ impl Provider for FilesystemProvider {
                             .err()
                             .unwrap_or(refusal);
                     }
-                    if fs_ops::is_on_another_volume(&error) {
-                        return self
-                        .still_in_scope(&request.remote_path, &root)
-                        .err()
-                        .unwrap_or_else(|| {
-                            ProviderError::transient(format!(
-                                "a folder on the way to {} is on another volume; the upload waits",
-                                request.remote_path
-                            ))
-                        });
-                    }
-                    if crate::has_no_room(&error) {
-                        return upload_write_error(&request.remote_path, "create", &error);
-                    }
-                    ProviderError::transient(format!(
-                        "cannot create remote parent directory for {}: {error}",
-                        request.remote_path
-                    ))
+                    (fs_ops::is_on_another_volume(&error))
+                        .then(|| self.still_in_scope(&request.remote_path, &root).err())
+                        .flatten()
+                        .unwrap_or_else(|| no_way_to(&request.remote_path, &error))
                 })?;
                 let temp_name = temp_file_name(&request.op_id);
+                if !missing.as_os_str().is_empty() {
+                    // A disk that refuses these folders, for a name that it does
+                    // not take or a right that the user does not have, says so
+                    // before the bytes are sent. No feed reports the hidden name.
+                    let way = Path::new(&format!("{temp_name}{WAY_SUFFIX}")).join(&missing);
+                    let mut way = fs_ops::FolderOnOneVolume::open_or_make_below(&root, &near, &way)
+                        .map_err(|error| no_way_to(&request.remote_path, &error))?;
+                    // One that stays is taken out with old staged files.
+                    let _ = way.remove_made_folders();
+                }
                 let temp = match staging.create_file(temp_name.as_ref()) {
                     Ok(temp) => temp,
                     Err(error) => {
-                        let _ = staging.remove_made_folders();
                         return Err(upload_write_error(&request.remote_path, "create", &error));
                     }
                 };
                 // A disk that was mounted over the folder since the look above
-                // would get the upload at the commit. The temp file and the
-                // folders made for it go, under the disk, and the upload waits
-                // for the disk to leave.
+                // would get the upload at the commit. The temp file goes, under
+                // the disk, and the upload waits for the disk to leave.
                 if let Err(refusal) = self.still_in_scope(&request.remote_path, &root) {
                     drop(temp);
                     let _ = staging.remove_file(temp_name.as_ref());
-                    let _ = staging.remove_made_folders();
                     return Err(refusal);
                 }
                 Ok(Box::new(FilesystemUploadSession {
                     source,
                     temp: Some(temp),
-                    temp_path: folder.join(&temp_name),
+                    temp_path: root.join(&near).join(&temp_name),
                     staging,
+                    near,
+                    missing,
+                    made: Vec::new(),
                     known_folder,
                     target,
                     remote_path: request.remote_path,
@@ -3378,11 +3382,30 @@ fn reap_internal_files(root: &OpenRoot, directory: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if is_internal_file_name(name) && entry.path().is_file() {
+        if !is_internal_file_name(name) {
+            continue;
+        }
+        if entry.path().is_file() {
             let _ = root.remove_file(&entry.path());
+        } else if name.ends_with(WAY_SUFFIX) && entry.file_type().is_ok_and(|is| is.is_dir()) {
+            remove_empty_folders(root, &entry.path());
         }
     }
 }
+
+/// Removes the folder at `path` with the folders in it, as long as they hold nothing else.
+/// A link counts as something else.
+fn remove_empty_folders(root: &OpenRoot, path: &Path) {
+    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|is| is.is_dir()) {
+            remove_empty_folders(root, &entry.path());
+        }
+    }
+    let _ = root.remove_folder(path);
+}
+
+/// The end of the hidden name under which an upload asks the disk for its new folders.
+const WAY_SUFFIX: &str = ".way";
 
 pub(crate) fn temp_file_name(op_id: &str) -> String {
     let sanitized: String = op_id
@@ -3746,9 +3769,15 @@ struct FilesystemUploadSession {
     source: fs::File,
     temp: Option<fs::File>,
     temp_path: PathBuf,
-    /// The folder of the temp file, held open since the file was made,
-    /// with the folders that were made for it.
+    /// The folder of the temp file, held open since the file was made.
     staging: fs_ops::FolderOnOneVolume,
+    /// The same folder, from the root: the nearest one to the target that
+    /// was there.
+    near: PathBuf,
+    /// The folders from there to the target.
+    missing: PathBuf,
+    /// These folders, from the top, once the commit opened or made them.
+    made: Vec<fs_ops::FolderOnOneVolume>,
     /// The folder that must stay at its path while the upload runs.
     known_folder: Option<KnownFolder>,
     target: PathBuf,
@@ -3958,6 +3987,32 @@ fn upload_write_error(remote_path: &RemotePath, action: &str, error: &io::Error)
     ))
 }
 
+/// A folder on the way to `remote_path` could not be opened or made.
+fn no_way_to(remote_path: &RemotePath, error: &io::Error) -> ProviderError {
+    if fs_ops::is_on_another_volume(error) {
+        return ProviderError::transient(format!(
+            "a folder on the way to {remote_path} is on another volume; the upload waits"
+        ));
+    }
+    if crate::has_no_room(error) {
+        return upload_write_error(remote_path, "create", error);
+    }
+    ProviderError::transient(format!(
+        "cannot create remote parent directory for {remote_path}: {error}"
+    ))
+}
+
+/// The staged file could not get the name `remote_path`. That can take room too: for the
+/// entry in the folder, or for the claim of the name on a share.
+fn no_place_at(remote_path: &RemotePath, error: &io::Error) -> ProviderError {
+    if crate::has_no_room(error) {
+        return cloud_full(remote_path);
+    }
+    ProviderError::transient(format!(
+        "cannot move upload into place at {remote_path}: {error}"
+    ))
+}
+
 /// The cloud folder has no room for an upload to `remote_path`.
 fn cloud_full(remote_path: &RemotePath) -> ProviderError {
     ProviderError::storage_full(format!(
@@ -3970,10 +4025,11 @@ impl FilesystemUploadSession {
     /// ends the session. A folder that holds anything else stays. A
     /// second call, and a call after `finished` is set, removes nothing:
     /// after the commit the temp name can hold the file of another
-    /// writer. Everything goes through the folders that were opened when
-    /// the file was made, so a disk that was mounted on the way to it
-    /// since neither hides what the upload left nor loses a file of its
-    /// own, which a removal by path does.
+    /// writer. The file goes through the folder that was opened when it
+    /// was made, and the folders through the ones that were opened when
+    /// they were. So a disk that was mounted on the way to it since
+    /// neither hides what the upload left nor loses a file of its own,
+    /// which a removal by path does.
     fn remove_staged_file(&mut self) {
         self.temp.take();
         if self.finished {
@@ -3983,7 +4039,62 @@ impl FilesystemUploadSession {
         if let Some(name) = self.temp_path.file_name() {
             let _ = self.staging.remove_file(name);
         }
-        let _ = self.staging.remove_made_folders();
+        for made in self.made.iter_mut().rev() {
+            let _ = made.remove_made_folders();
+        }
+    }
+
+    /// Makes what is missing of the way to the target. An upload that ends before this
+    /// leaves no trace. A folder that comes and goes would be one: the watcher of each
+    /// device reports it, and this one would read it as a removal by another device and
+    /// send its files again at once. So with no room the folders stay, and the next try
+    /// goes into them.
+    fn make_the_way(&mut self) -> Result<(), ProviderError> {
+        if self.missing.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let root = self.root.path().to_path_buf();
+        // Another device can have made the folder under another spelling. The look comes
+        // before the folders are made: HFS+ stores an accent in another form than it was
+        // asked for, and a folder of this upload would look like the one of another device.
+        if let Some(taken) = FilesystemProvider::taken_name(&root, &self.target, &self.remote_path)
+        {
+            return Err(ProviderError::name_taken(taken, &self.remote_path));
+        }
+        // The staged file is in the folder that was found at the begin. Another folder can
+        // have the path by now, also the one of the cloud root, and none is made in it.
+        if nothing_is_at(&self.temp_path) {
+            return Err(ProviderError::transient(format!(
+                "the folder for {} left its place while the file was sent",
+                self.remote_path
+            )));
+        }
+        #[cfg(test)]
+        BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        let mut at = self.near.clone();
+        for name in self.missing.clone().components() {
+            #[cfg(test)]
+            let refused = NO_ROOM_FOR.get() == name.as_os_str().to_str();
+            #[cfg(not(test))]
+            let refused = false;
+            let made = if refused {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                fs_ops::FolderOnOneVolume::open_or_make_below(&root, &at, Path::new(&name))
+            };
+            self.made
+                .push(made.map_err(|error| no_way_to(&self.remote_path, &error))?);
+            at.push(name);
+        }
+        Ok(())
+    }
+
+    /// With no room the folders of the way stay ([`Self::make_the_way`]).
+    fn as_no_room_asks(&mut self, error: ProviderError) -> ProviderError {
+        if error.kind == vapor_shared::ProviderErrorKind::StorageFull {
+            self.made.clear();
+        }
+        error
     }
 
     /// Commits the staged file, whose bytes have the hash `sent`.
@@ -3997,9 +4108,9 @@ impl FilesystemUploadSession {
         // sent hides the target and the temp file. The target then
         // looks gone, which is no conflict, and a commit would write
         // to the disk. Nothing on the disk is touched: the temp file
-        // and the folders made for it go through the open folders,
-        // under the disk, and the upload fails as one that can be
-        // tried again. The next plan finds its path out of sync.
+        // goes through the open folder, under the disk, and the upload
+        // fails as one that can be tried again. The next plan finds its
+        // path out of sync.
         if self.edge.path_is_beyond_now(&self.target) {
             self.remove_staged_file();
             return Err(ProviderError::transient(format!(
@@ -4049,6 +4160,12 @@ impl FilesystemUploadSession {
         // 0755 script into a 0644 file on the other replica.
         copy_permissions_from_handle(&self.source, &self.temp_path);
 
+        if let Err(refusal) = self.make_the_way() {
+            let refusal = self.as_no_room_asks(refusal);
+            self.remove_staged_file();
+            return Err(refusal);
+        }
+
         // Every write that can fail happens before the rename. An object
         // that lands must land tagged: a tag written after the commit
         // can fail on a full disk, and the retry then finds the bytes
@@ -4078,14 +4195,29 @@ impl FilesystemUploadSession {
                 self.remove_staged_file();
                 return Err(refusal);
             }
-            match self.tags.write_side_file(&self.target, &self.op_id) {
+            #[cfg(test)]
+            let refused = NO_ROOM_FOR.get() == Some("the tag");
+            #[cfg(not(test))]
+            let refused = false;
+            let written = if refused {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                self.tags.write_side_file(&self.target, &self.op_id)
+            };
+            match written {
                 Ok(replaced) => Some(replaced),
                 Err(error) => {
+                    let refusal = if crate::has_no_room(&error) {
+                        cloud_full(&self.remote_path)
+                    } else {
+                        ProviderError::transient(format!(
+                            "cannot record the op-id tag for {}: {error}",
+                            self.remote_path
+                        ))
+                    };
+                    let refusal = self.as_no_room_asks(refusal);
                     self.remove_staged_file();
-                    return Err(ProviderError::transient(format!(
-                        "cannot record the op-id tag for {}: {error}",
-                        self.remote_path
-                    )));
+                    return Err(refusal);
                 }
             }
         } else {
@@ -4102,7 +4234,7 @@ impl FilesystemUploadSession {
                     .tags
                     .undo_side_file(&self.target, &self.op_id, replaced);
             }
-            return Err(error);
+            return Err(self.as_no_room_asks(error));
         }
 
         self.finished = true;
@@ -4140,10 +4272,16 @@ impl FilesystemUploadSession {
     /// `rm` that never propagated).
     fn commit(&mut self) -> Result<(), ProviderError> {
         if self.require_absent {
-            let moved = self
-                .root
-                .open()
-                .and_then(|open| open.rename_to_a_free_name(&self.temp_path, &self.target));
+            #[cfg(test)]
+            let refused = NO_ROOM_FOR.get() == Some("the name");
+            #[cfg(not(test))]
+            let refused = false;
+            let moved = if refused {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                (self.root.open())
+                    .and_then(|open| open.rename_to_a_free_name(&self.temp_path, &self.target))
+            };
             match moved {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
@@ -4153,10 +4291,7 @@ impl FilesystemUploadSession {
                     let _ = fs::remove_file(&self.temp_path);
                     Err(self.name_is_taken())
                 }
-                Err(error) => Err(ProviderError::transient(format!(
-                    "cannot move upload into place at {}: {error}",
-                    self.remote_path
-                ))),
+                Err(error) => Err(no_place_at(&self.remote_path, &error)),
             }
         } else if self
             .hash_guard
@@ -4177,12 +4312,8 @@ impl FilesystemUploadSession {
     }
 
     fn rename_into_place(&self) -> Result<(), ProviderError> {
-        fs::rename(&self.temp_path, &self.target).map_err(|error| {
-            ProviderError::transient(format!(
-                "cannot move upload into place at {}: {error}",
-                self.remote_path
-            ))
-        })
+        fs::rename(&self.temp_path, &self.target)
+            .map_err(|error| no_place_at(&self.remote_path, &error))
     }
 
     /// The commit over the file that the guard verified, on a volume with no
@@ -4236,6 +4367,9 @@ impl FilesystemUploadSession {
             if taken_root::ON_A_SHARE.get() == Some(true) {
                 return Err(io::ErrorKind::Unsupported.into());
             }
+            if NO_ROOM_FOR.get() == Some("the name") {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             swap(a, b)
         };
         match exchange_into_place(
@@ -4264,10 +4398,7 @@ impl FilesystemUploadSession {
                     self.remote_path
                 )))
             }
-            Err(ExchangeError::Commit(error)) => Err(ProviderError::transient(format!(
-                "cannot move upload into place at {}: {error}",
-                self.remote_path
-            ))),
+            Err(ExchangeError::Commit(error)) => Err(no_place_at(&self.remote_path, &error)),
             Err(ExchangeError::LostTheRace) => {
                 // The two files are back as they were: the other
                 // writer's version under the name, this upload under
@@ -5725,6 +5856,72 @@ mod tests {
             )
             .expect_err("no such file");
         assert_eq!(gone.kind, vapor_shared::ProviderErrorKind::NotFound);
+    }
+
+    /// A stop left the hidden name under which an upload asked the disk for its folders. It
+    /// is no object, so it does not hold the removal of the folder around it.
+    #[test]
+    fn a_folder_goes_with_the_hidden_folders_that_an_upload_left() {
+        let (_dir, cloud, provider, _mounts) = provider_with_mounts();
+        let way = cloud.join(format!("docs/{}{WAY_SUFFIX}", temp_file_name("op-before")));
+        fs::create_dir_all(way.join("new/deeper")).expect("hidden folders");
+        let remove = |path: &str| provider.delete(&remote(path), "op-delete", None);
+        remove("docs/kept.txt").expect("the file goes");
+        remove("docs").expect("the folder goes");
+        assert_eq!(tree(&cloud), ["beside.txt"]);
+    }
+
+    /// A link with such a name leads out of the cloud folder. Nothing behind it goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_the_name_of_a_hidden_folder_is_not_followed() {
+        let (dir, cloud, provider, _mounts) = provider_with_mounts();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(elsewhere.join("empty")).expect("folders of the user");
+        let hidden = |name: &str| cloud.join(format!("docs/{}{name}", temp_file_name("op-")));
+        std::os::unix::fs::symlink(&elsewhere, hidden(WAY_SUFFIX)).expect("a link");
+        let way = hidden(&format!("2{WAY_SUFFIX}"));
+        fs::create_dir(&way).expect("a hidden folder");
+        std::os::unix::fs::symlink(&elsewhere, way.join("new")).expect("a link");
+        let remove = |path: &str| provider.delete(&remote(path), "op-delete", None);
+        remove("docs/kept.txt").expect("the file goes");
+        remove("docs").expect_err("the links stay");
+        assert!(elsewhere.join("empty").is_dir());
+    }
+
+    /// The exchange of an old file with the new one finds no room.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_version_that_finds_no_room_for_its_name_waits_for_room() {
+        let (dir, cloud, provider, _mounts) = provider_with_mounts();
+        let source = dir.path().join("edit.txt");
+        fs::write(&source, b"the edit").expect("source");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                folder_known: None,
+                planned_hash: planned_hash(&source),
+                local_source: source,
+                remote_path: remote("docs/kept.txt"),
+                op_id: "op-upload".to_string(),
+                precondition: RemotePrecondition::HashEquals(hash_hex_of_bytes(
+                    b"synced before the disk came",
+                )),
+            })
+            .expect("the upload begins");
+        NO_ROOM_FOR.set(Some("the name"));
+        let error = loop {
+            match session.step(8 * 1024) {
+                Ok(TransferStep::Progressed { .. }) => continue,
+                Ok(TransferStep::Completed(_)) => panic!("it landed"),
+                Err(error) => break error,
+            }
+        };
+        NO_ROOM_FOR.set(None);
+        drop(session);
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::StorageFull);
+        let kept = fs::read(cloud.join("docs/kept.txt")).expect("the old version");
+        assert_eq!(kept, b"synced before the disk came");
+        assert_eq!(tree(&cloud), ["beside.txt", "docs", "docs/kept.txt"]);
     }
 
     /// The cleanup before the removal of a folder waits for a move into
@@ -8885,12 +9082,12 @@ mod tests {
                 precondition: RemotePrecondition::Absent,
             })
             .expect("the upload begins");
-        let staged = cloud.join(format!("docs/new/deeper/{}", temp_file_name("op-upload")));
+        let staged = cloud.join(format!("docs/{}", temp_file_name("op-upload")));
         assert!(staged.is_file(), "the upload stages its file");
 
         // The disk comes at `docs` while the bytes are sent. The temp
-        // file and the folders made for it are under the disk; a
-        // removal by path would look for them on the disk.
+        // file is under the disk; a removal by path would look for it on
+        // the disk.
         mounts.mount(cloud.join("docs"));
         let error = loop {
             match session.step(8 * 1024) {
@@ -8915,10 +9112,10 @@ mod tests {
         assert_eq!(left, vec![std::ffi::OsString::from("kept.txt")]);
     }
 
-    /// An upload that lands nothing leaves nothing: no temp file, and
-    /// no folder that it made and that holds nothing else.
+    /// An upload that lands nothing leaves nothing: no temp file, and no
+    /// folder that came and went, which the watchers would report.
     #[test]
-    fn an_upload_that_ends_before_its_commit_takes_back_the_folders_it_made() {
+    fn an_upload_that_ends_before_its_commit_made_no_folder() {
         let (dir, cloud, provider, _mounts) = provider_with_mounts();
         let source = dir.path().join("new.txt");
         fs::write(&source, b"new").expect("source");
@@ -8935,24 +9132,388 @@ mod tests {
                 .expect("the upload begins")
         };
 
-        let mut session = begin("docs/new/deeper/new.txt");
-        assert!(cloud.join("docs/new/deeper").is_dir());
-        session.abort();
-        drop(session);
-        assert!(!cloud.join("docs/new").exists(), "aborted");
+        let before = tree(&cloud);
+        for aborts in [true, false] {
+            let mut session = begin("docs/new/deeper/new.txt");
+            assert!(!cloud.join("docs/new").exists(), "it runs");
+            if aborts {
+                session.abort();
+            }
+            drop(session);
+            assert_eq!(tree(&cloud), before, "aborts: {aborts}");
+        }
 
+        // Another writer makes the folder while the upload runs.
         let session = begin("docs/new/deeper/new.txt");
-        drop(session);
-        assert!(!cloud.join("docs/new").exists(), "dropped");
-
-        // Another writer put a file in a folder that the upload made:
-        // that folder stays, and only the one below it goes.
-        let session = begin("docs/new/deeper/new.txt");
+        fs::create_dir(cloud.join("docs/new")).expect("a folder");
         fs::write(cloud.join("docs/new/other.txt"), b"other").expect("another file");
         drop(session);
-        assert!(!cloud.join("docs/new/deeper").exists());
-        assert!(cloud.join("docs/new/other.txt").is_file());
-        assert!(cloud.join("docs/kept.txt").is_file());
+        assert_eq!(
+            tree(&cloud),
+            [
+                "beside.txt",
+                "docs",
+                "docs/kept.txt",
+                "docs/new",
+                "docs/new/other.txt"
+            ]
+        );
+    }
+
+    /// Everything under `root`, hidden files too.
+    fn tree(root: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).expect("a folder") {
+                let path = entry.expect("an entry").path();
+                let inside = path.strip_prefix(root).expect("inside");
+                let names: Vec<_> = (inside.components())
+                    .map(|name| name.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                found.push(names.join("/"));
+                if path.is_dir() {
+                    folders.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// The bytes go to the nearest folder that is there. The rest of the way comes at the
+    /// last step, and the staged file itself gets the name, so it is one rename: with a tag
+    /// in the file, with a tag next to it (exFAT), and on a network share.
+    #[test]
+    fn an_upload_makes_its_folders_right_before_the_last_rename() {
+        for (tag_in_the_file, on_a_share) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let case = format!("tag in the file: {tag_in_the_file}, on a share: {on_a_share}");
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            fs::create_dir_all(dir.path().join("cloud/docs")).expect("docs");
+            let cloud =
+                vapor_shared::paths::canonicalize(&dir.path().join("cloud")).expect("cloud");
+            let caps: Arc<dyn FilesystemCapabilities> = match tag_in_the_file {
+                true => Arc::new(NativeFilesystemCapabilities::for_current_host()),
+                false => Arc::new(InMemoryFilesystemCapabilities::new(
+                    false,
+                    CaseSensitivity::Sensitive,
+                )),
+            };
+            let (provider, _feed) =
+                FilesystemProvider::with_manual_feed(&cloud, caps).expect("provider");
+            let source = dir.path().join("new.txt");
+            fs::write(&source, b"the bytes of the file").expect("source");
+            for (near, new, target) in [
+                ("docs", "docs/new", "docs/new/deeper/a.txt"),
+                ("", "other", "other/a.txt"),
+            ] {
+                taken_root::ON_A_SHARE.set(Some(on_a_share));
+                let mut session = provider
+                    .begin_upload(UploadRequest {
+                        folder_known: None,
+                        planned_hash: planned_hash(&source),
+                        local_source: source.clone(),
+                        remote_path: remote(target),
+                        op_id: "op-upload".to_string(),
+                        precondition: RemotePrecondition::Absent,
+                    })
+                    .expect("the upload begins");
+                let staged = cloud.join(near).join(temp_file_name("op-upload"));
+                let node = file_node(&fs::metadata(&staged).expect("the staged file"));
+                while let TransferStep::Progressed { .. } = session.step(4).expect("a step") {
+                    assert!(!cloud.join(new).exists(), "{case}: {target}");
+                }
+                drop(session);
+                taken_root::ON_A_SHARE.set(None);
+
+                let landed = cloud.join(target);
+                assert_eq!(fs::read(&landed).expect("landed"), b"the bytes of the file");
+                let landed_node = file_node(&fs::metadata(&landed).expect("landed"));
+                assert_eq!(landed_node, node, "{case}: {target} is the staged file");
+                let op_id = provider.tag_store().read_op_id(&landed);
+                assert_eq!(op_id.as_deref(), Some("op-upload"), "{case}: {target}");
+            }
+            let hidden = |name: &String| name.contains(constants::provider::TEMP_FILE_PREFIX);
+            assert!(
+                !tree(&cloud).iter().any(hidden),
+                "{case}: {:?}",
+                tree(&cloud)
+            );
+        }
+    }
+
+    /// The way to the target changes while the upload runs. It lands nothing, leaves nothing
+    /// of its own, and makes no folder at a place that left.
+    #[test]
+    fn an_upload_whose_way_changes_while_it_runs_leaves_nothing_of_its_own() {
+        use vapor_shared::ProviderErrorKind::{
+            FolderGone, NameTaken, PreconditionFailed, Transient,
+        };
+        type Mounts = vapor_platform::InMemoryMountTable;
+        type Story = fn(&Path, &Mounts);
+        let new_folder: Story = |cloud, _| fs::create_dir(cloud.join("docs/new")).expect("new");
+        let stories: [(&str, Story, vapor_shared::ProviderErrorKind, &[&str]); 9] = [
+            (
+                "the staged file went",
+                |cloud, _| {
+                    let staged = cloud.join("docs").join(temp_file_name("op-upload"));
+                    fs::remove_file(staged).expect("the staged file");
+                },
+                Transient,
+                &["beside.txt", "docs", "docs/kept.txt"],
+            ),
+            (
+                "the staged file went as the folder came, so the rename fails",
+                |cloud, _| {
+                    let staged = cloud.join("docs").join(temp_file_name("op-upload"));
+                    BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            fs::remove_file(staged).expect("the staged file");
+                        }));
+                    });
+                },
+                Transient,
+                &["beside.txt", "docs", "docs/kept.txt"],
+            ),
+            (
+                "another device made the file",
+                |cloud, _| {
+                    fs::create_dir(cloud.join("docs/new")).expect("a folder");
+                    fs::write(cloud.join("docs/new/a.txt"), b"theirs").expect("a file");
+                },
+                PreconditionFailed,
+                &[
+                    "beside.txt",
+                    "docs",
+                    "docs/kept.txt",
+                    "docs/new",
+                    "docs/new/a.txt",
+                ],
+            ),
+            (
+                "a file has the name of the folder",
+                |cloud, _| fs::write(cloud.join("docs/new"), b"theirs").expect("a file"),
+                Transient,
+                &["beside.txt", "docs", "docs/kept.txt", "docs/new"],
+            ),
+            (
+                "the folder came under another spelling",
+                |cloud, _| fs::create_dir(cloud.join("docs/New")).expect("a folder"),
+                NameTaken,
+                &["beside.txt", "docs", "docs/New", "docs/kept.txt"],
+            ),
+            (
+                "a disk is mounted at the new folder",
+                |cloud, mounts| {
+                    fs::create_dir(cloud.join("docs/new")).expect("a folder");
+                    mounts.mount(cloud.join("docs/new"));
+                },
+                Transient,
+                &["beside.txt", "docs", "docs/kept.txt", "docs/new"],
+            ),
+            (
+                "the nearest folder got another name",
+                |cloud, _| fs::rename(cloud.join("docs"), cloud.join("papers")).expect("a name"),
+                Transient,
+                &["beside.txt", "papers", "papers/kept.txt"],
+            ),
+            (
+                "the known folder got another name",
+                |cloud, _| fs::rename(cloud.join("docs"), cloud.join("papers")).expect("a name"),
+                FolderGone,
+                &["beside.txt", "papers", "papers/kept.txt"],
+            ),
+            (
+                "the nearest folder went with all that is in it",
+                |cloud, _| fs::remove_dir_all(cloud.join("docs")).expect("gone"),
+                Transient,
+                &["beside.txt"],
+            ),
+        ];
+        for (story, happens, kind, left) in stories {
+            // Windows moves and removes no open file, and no folder with one in it.
+            let moves_the_file = story.contains("nearest") || story.contains("known folder");
+            if cfg!(windows) && (moves_the_file || story == "the staged file went") {
+                continue;
+            }
+            let (dir, cloud, provider, mounts) = provider_with_mounts();
+            let folds_names = fs::symlink_metadata(cloud.join("DOCS")).is_ok();
+            if kind == NameTaken && !folds_names {
+                continue;
+            }
+            let source = dir.path().join("a.txt");
+            fs::write(&source, b"the bytes of the file").expect("source");
+            let mut session = provider
+                .begin_upload(UploadRequest {
+                    folder_known: story.starts_with("the known").then(|| remote("docs")),
+                    planned_hash: planned_hash(&source),
+                    local_source: source,
+                    remote_path: remote("docs/new/a.txt"),
+                    op_id: "op-upload".to_string(),
+                    precondition: RemotePrecondition::Absent,
+                })
+                .expect("the upload begins");
+            session.step(4).expect("a step");
+            happens(&cloud, &mounts);
+            let changed = || {
+                let root = fs::metadata(&cloud).expect("the cloud root");
+                root.modified().expect("a time")
+            };
+            let at = changed();
+            let error = loop {
+                match session.step(4) {
+                    Ok(TransferStep::Progressed { .. }) => continue,
+                    Ok(TransferStep::Completed(_)) => panic!("{story}: it landed"),
+                    Err(error) => break error,
+                }
+            };
+            drop(session);
+            assert_eq!(error.kind, kind, "{story}: {error}");
+            assert_eq!(tree(&cloud), left, "{story}");
+            assert_eq!(changed(), at, "{story}: a folder came and went");
+        }
+
+        // Another device made the folder and nothing more: the file lands in it.
+        let (dir, cloud, provider, mounts) = provider_with_mounts();
+        let source = dir.path().join("a.txt");
+        fs::write(&source, b"the bytes of the file").expect("source");
+        let session = provider
+            .begin_upload(UploadRequest {
+                folder_known: None,
+                planned_hash: planned_hash(&source),
+                local_source: source,
+                remote_path: remote("docs/new/a.txt"),
+                op_id: "op-upload".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("the upload begins");
+        new_folder(&cloud, &mounts);
+        drive_to_completion(session);
+        assert!(cloud.join("docs/new/a.txt").is_file());
+    }
+
+    /// The volume has no room at the last step: for the second folder, for the tag next to the
+    /// object, or for the name. A folder that went again would be reported as removed, and that sends the
+    /// file up again at once. So what was made stays, and the next try goes into it.
+    #[test]
+    fn a_last_step_with_no_room_leaves_its_folders_for_the_next_try() {
+        for (refused, left) in [
+            ("new", vec!["docs", "fresh"]),
+            ("the tag", vec!["docs", "fresh", "fresh/new"]),
+            ("the name", vec!["docs", "fresh", "fresh/new"]),
+        ] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let cloud = dir.path().join("cloud");
+            fs::create_dir_all(cloud.join("docs")).expect("docs");
+            let caps = InMemoryFilesystemCapabilities::new(false, CaseSensitivity::Sensitive);
+            let (provider, _feed) =
+                FilesystemProvider::with_manual_feed(&cloud, Arc::new(caps)).expect("provider");
+            let source = dir.path().join("a.txt");
+            fs::write(&source, b"the bytes").expect("source");
+            let to_the_end = || {
+                let mut session = provider.begin_upload(UploadRequest {
+                    folder_known: None,
+                    planned_hash: planned_hash(&source),
+                    local_source: source.clone(),
+                    remote_path: remote("fresh/new/a.txt"),
+                    op_id: "op-upload".to_string(),
+                    precondition: RemotePrecondition::Absent,
+                })?;
+                while let TransferStep::Progressed { .. } = session.step(8 * 1024)? {}
+                Ok::<_, ProviderError>(())
+            };
+            for _ in 0..2 {
+                NO_ROOM_FOR.set(Some(refused));
+                let answer = to_the_end();
+                NO_ROOM_FOR.set(None);
+                let kind = answer.expect_err("no room").kind;
+                assert_eq!(
+                    kind,
+                    vapor_shared::ProviderErrorKind::StorageFull,
+                    "{refused}"
+                );
+                assert_eq!(tree(&cloud), left, "{refused}");
+            }
+            to_the_end().expect("there is room again");
+            assert!(cloud.join("fresh/new/a.txt").is_file(), "{refused}");
+        }
+    }
+
+    /// The user may add files to the folder, and no folders. The upload ends before a byte
+    /// is sent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_folder_that_the_disk_refuses_costs_no_bytes() {
+        let (dir, cloud, provider, _mounts) = provider_with_mounts();
+        let docs = cloud.join("docs");
+        let rights = |change: &[&str]| {
+            let done = std::process::Command::new("/bin/chmod")
+                .args(change)
+                .arg(&docs)
+                .status();
+            assert!(done.expect("chmod").success());
+        };
+        let source = dir.path().join("a.txt");
+        fs::write(&source, b"the bytes").expect("source");
+        rights(&["+a", "everyone deny add_subdirectory"]);
+        let answer = provider.begin_upload(UploadRequest {
+            folder_known: None,
+            planned_hash: planned_hash(&source),
+            local_source: source,
+            remote_path: remote("docs/new/a.txt"),
+            op_id: "op-upload".to_string(),
+            precondition: RemotePrecondition::Absent,
+        });
+        let kind = answer.err().map(|error| error.kind);
+        rights(&["-N"]);
+        assert_eq!(kind, Some(vapor_shared::ProviderErrorKind::Transient));
+        assert_eq!(tree(&cloud), ["beside.txt", "docs", "docs/kept.txt"]);
+    }
+
+    /// Vapor stops between the folder that an upload made and the last rename. The folder
+    /// stays empty, and the staged file stays hidden next to it. The next try lands, and the
+    /// first listing after a day takes the old staged file away.
+    #[test]
+    fn a_stop_before_the_last_rename_leaves_no_staged_file_for_long() {
+        let (dir, cloud, provider, _mounts) = provider_with_mounts();
+        fs::create_dir(cloud.join("docs/new")).expect("the folder that was made");
+        let staged = cloud.join("docs").join(temp_file_name("op-before"));
+        fs::write(&staged, b"the bytes").expect("the staged file");
+        let listed = || {
+            let entries = provider.enumerate(&remote("docs")).expect("a listing");
+            let names = entries.iter().map(|entry| entry.path.as_str().to_string());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(listed(), ["docs/kept.txt", "docs/new"]);
+        assert!(staged.is_file(), "an upload of now keeps its file");
+
+        let source = dir.path().join("a.txt");
+        fs::write(&source, b"the bytes").expect("source");
+        let next = provider
+            .begin_upload(UploadRequest {
+                folder_known: None,
+                planned_hash: planned_hash(&source),
+                local_source: source,
+                remote_path: remote("docs/new/a.txt"),
+                op_id: "op-next".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("the upload begins");
+        drive_to_completion(next);
+        assert!(cloud.join("docs/new/a.txt").is_file());
+
+        let a_day = constants::provider::STALE_TEMP_FILE_MAX_AGE_MILLIS + 60_000;
+        let file = fs::File::options()
+            .write(true)
+            .open(&staged)
+            .expect("the staged file");
+        file.set_modified(SystemTime::now() - Duration::from_millis(a_day))
+            .expect("an old file");
+        drop(file);
+        assert_eq!(listed(), ["docs/kept.txt", "docs/new"]);
+        assert!(!staged.exists(), "it went with the listing");
     }
 
     /// The folder of the object gets another name in the cloud while the
@@ -8987,6 +9548,10 @@ mod tests {
                 }
             };
             drop(session);
+            assert!(
+                !cloud.join("docs").exists(),
+                "{path}: no folder at the old name"
+            );
             let left: Vec<_> = fs::read_dir(cloud.join("renamed"))
                 .expect("the renamed folder")
                 .map(|entry| entry.expect("entry").file_name())
@@ -9012,6 +9577,12 @@ mod tests {
             ),
             (
                 "docs/new.txt",
+                RemotePrecondition::Absent,
+                Some("docs"),
+                vapor_shared::ProviderErrorKind::FolderGone,
+            ),
+            (
+                "docs/new/deeper/new.txt",
                 RemotePrecondition::Absent,
                 Some("docs"),
                 vapor_shared::ProviderErrorKind::FolderGone,

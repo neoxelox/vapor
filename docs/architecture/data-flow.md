@@ -1851,22 +1851,37 @@ never left to tell the two apart from a name that is missing.
   would have no end. A file of this device does not take the name of
   such a folder: `two-way` asks, and a `push-only` mirror waits for
   the disk to leave.
-- An upload makes the folders on the way to its object, and its
-  staged file, through open folders from the cloud root down, each on
-  the volume of the root (`fs_ops::FolderOnOneVolume`). A disk that is
-  mounted on the way gets nothing: the upload waits for it to leave,
-  and the folders that it made go again. An upload whose folder a
-  disk covers while its bytes are sent fails as transient. The object
-  under the mount is out of sight, which is no conflict, and nothing
-  is written on the disk. The staged file and the folders made for it
-  go through the open folders, under the disk, so nothing of the
-  upload is there when the disk leaves. An upload that ends before
-  its commit for another reason takes them back the same way. The
-  staged file goes also when its folder has another name in the cloud
-  by then. A folder made for the upload stays when it holds anything
-  else, or when it has another name itself. The trash of a
-  cloud folder takes a file by a rename only: a file on another volume
-  is never copied into it.
+- An upload writes its bytes to a staged file in the nearest folder
+  that the cloud has, through open folders from the cloud root down,
+  each on the volume of the root (`fs_ops::FolderOnOneVolume`). It
+  makes the folders that are missing at its last step, right before
+  the rename that gives the staged file its name. So an upload that
+  fails on the way, as on a disk with no room, makes no folder that
+  anyone sees. Before the bytes it asks the disk for these folders one
+  time, under a hidden name that no feed reports, so a disk that
+  refuses them costs no bytes. A folder that comes and goes would be
+  reported by the watcher of each device. This device would read it as
+  a removal by another device, and send the files of the folder up
+  again at once, for as long as there is no room. A disk that is
+  mounted on the way gets nothing: the upload waits for it to leave.
+  An upload whose folder a disk covers while its bytes are sent fails
+  as transient. The object under the mount is out of sight, which is
+  no conflict, and nothing is written on the disk. The staged file
+  goes through the open folder, under the disk, so nothing of the
+  upload is there when the disk leaves. It goes also when its folder
+  has another name in the cloud by then, and then no folder is made at
+  the old name. When the last step fails, the folders that it made go
+  again, each while it holds nothing else. Only when it fails for room
+  do they stay, for the next try. They stay empty in the cloud when
+  the user removes the file here before that. Another device can
+  remove the nearest folder while the upload runs, when it holds
+  nothing but the staged file. The upload then starts again. A stop
+  between that step and the rename leaves the empty folders, and the
+  staged file, which no listing shows. The first listing after a day
+  removes it. A folder with the hidden name that stayed goes in the
+  same listing, or with the folder around it. The trash of a cloud
+  folder takes a file by a rename only: a file on another volume is
+  never copied into it.
 
 When the disk leaves, a walk compares the folder again. The rows say
 what each side held. An edit made on this device meanwhile goes up as

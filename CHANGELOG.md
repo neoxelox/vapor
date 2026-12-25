@@ -162,6 +162,7 @@ in its pull request and in the documents under `docs/`.
 - A question about a file, such as which version of a conflict stays, no longer closes while the disk of the sync folder is away or another folder is in its place. It waits in the list, and you answer it when the disk is back.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
 - A file that you replace while its upload or download runs no longer leaves "uploads wait" or "downloads wait" in the status for 15 minutes after the new version lands, when the old version found no room.
+- With a cloud folder on a disk that is almost full, or with a quota that is used up, a file in a new folder waits 15 minutes for its next try, as every other file does. Vapor tried it again each few seconds before, and each try wrote until there was no room.
 - A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.
 - A file removed in a cloud folder on a disk leaves this device about 3 seconds sooner.
 - A file that gets another name in a cloud folder on a disk is renamed on this device, not downloaded again, and a change made in a folder while the cloud renames it syncs at once.

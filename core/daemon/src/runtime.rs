@@ -14696,23 +14696,32 @@ mod tests {
         /// A fixture whose provider refuses uploads, the way a full
         /// cloud does, while the returned switch is set.
         fn new_with_cloud_full_switch() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+            Self::new_in_a_mode_with_cloud_full_switch(vapor_shared::SyncMode::TwoWay)
+        }
+
+        /// [`Self::new_with_cloud_full_switch`] in `sync_mode` (a one-way mode confirmed).
+        fn new_in_a_mode_with_cloud_full_switch(
+            sync_mode: vapor_shared::SyncMode,
+        ) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
             let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let handle = flag.clone();
-            let fixture =
-                Self::new_with_provider(vapor_shared::SyncMode::TwoWay, move |provider| {
-                    Box::new(SwitchedProvider {
-                        inner: provider,
-                        signed_out: Arc::default(),
-                        downloads_fail: Arc::default(),
-                        device_full: Arc::default(),
-                        cloud_full: flag,
-                        offline: Arc::default(),
-                        listings_held: Arc::default(),
-                        root_calls: Arc::default(),
-                        owed_copies: Arc::default(),
-                        held_upload: Arc::default(),
-                    })
-                });
+            let mut fixture = Self::new_with_provider(sync_mode, move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: Arc::default(),
+                    downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
+                    cloud_full: flag,
+                    offline: Arc::default(),
+                    listings_held: Arc::default(),
+                    root_calls: Arc::default(),
+                    owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
+                })
+            });
+            if sync_mode != vapor_shared::SyncMode::TwoWay {
+                fixture.runtime.acknowledge_one_way_mode(timestamp_ms(0));
+            }
             (fixture, handle)
         }
 
@@ -15602,6 +15611,11 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// An upload that found no room had made a folder in the cloud root for its file.
+        static A_FOLDER_CAME_AND_WENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     impl Provider for SwitchedProvider {
         fn name(&self) -> &'static str {
             self.inner.name()
@@ -15768,6 +15782,20 @@ mod tests {
             if self.held_upload.wait_if_armed()
                 || self.cloud_full.load(std::sync::atomic::Ordering::SeqCst)
             {
+                // It begins, and finds no room for the bytes.
+                let folders = || {
+                    let root = vapor_providers::RemotePath::root();
+                    let entries = self.inner.enumerate(&root).unwrap_or_default();
+                    let folders = entries
+                        .iter()
+                        .filter(|entry| entry.kind == vapor_providers::RemoteEntryKind::Directory);
+                    folders.count()
+                };
+                let before = folders();
+                let upload = self.inner.begin_upload(request);
+                let shows = folders() > before;
+                A_FOLDER_CAME_AND_WENT.with(|went| went.set(went.get() || shows));
+                drop(upload);
                 return Err(vapor_providers::ProviderError::storage_full(
                     "the cloud storage is full; free space, then uploads resume",
                 ));
@@ -34659,6 +34687,59 @@ mod tests {
         fixture.tick(120_000);
         let snapshot = fixture.runtime.app().snapshot();
         assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
+    }
+
+    /// The cloud has no room, and the cloud folder of the file is new too. A folder that a
+    /// try makes and takes back is one that the watcher reports as removed, and that would
+    /// send the file up again at once. The next try is as far away as for a file in a folder
+    /// that is there.
+    #[test]
+    fn a_file_in_a_new_folder_waits_for_room_in_the_cloud_with_one_try_in_15_minutes() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PushOnly,
+        ] {
+            let (mut fixture, cloud_full) =
+                BidirectionalFixture::new_in_a_mode_with_cloud_full_switch(sync_mode);
+            fixture.tick(6_000);
+            cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
+            let local = fixture.watch_root.join("docs/new/movie.bin");
+            std::fs::create_dir_all(local.parent().expect("a folder")).expect("a new folder");
+            std::fs::write(&local, vec![1u8; 4_000]).expect("local file");
+            fixture.record_local_event(&local, FsEventKind::Created, fixture.now_ms);
+            // What a try writes changes the time of the cloud root.
+            let changed = |fixture: &BidirectionalFixture| {
+                let root = std::fs::metadata(&fixture.cloud_root).expect("the cloud root");
+                root.modified().expect("a time")
+            };
+            let mut seen = changed(&fixture);
+            let mut tries = Vec::new();
+            for second in 0..constants::engine::CLOUD_FULL_RETRY_SECONDS + 60 {
+                fixture.tick(1_000);
+                if changed(&fixture) != seen {
+                    seen = changed(&fixture);
+                    tries.push(second);
+                }
+                if A_FOLDER_CAME_AND_WENT.take() {
+                    for folder in ["docs", "docs/new"] {
+                        let folder = fixture.cloud_root.join(folder);
+                        let at = timestamp_ms(fixture.now_ms);
+                        fixture.feed.emit_created(folder.clone(), at);
+                        fixture.feed.emit_removed(folder, at);
+                    }
+                }
+            }
+            assert_eq!(
+                tries.len(),
+                2,
+                "{sync_mode:?}, tries after {tries:?} seconds"
+            );
+
+            cloud_full.store(false, std::sync::atomic::Ordering::SeqCst);
+            fixture.tick(constants::engine::CLOUD_FULL_RETRY_SECONDS * 1_000 + 1_000);
+            fixture.converge(4);
+            assert!(fixture.cloud_root.join("docs/new/movie.bin").is_file());
+        }
     }
 
     #[test]
