@@ -4069,9 +4069,10 @@ impl StagedExecutor {
                         && env.sync_mode == vapor_shared::SyncMode::TwoWay;
                     let folder_gone = error.kind == vapor_shared::ProviderErrorKind::FolderGone;
                     let taken = taken_on_the_way(env, &plan.local_path, &error);
+                    let found_no_folder = folder_gone && phase == TransferPhase::Begin;
                     if error.kind == vapor_shared::ProviderErrorKind::SourceChanged
                         || a_guard_failed
-                        || folder_gone
+                        || found_no_folder
                         || taken.is_some()
                     {
                         // The try landed nothing, so its op-id proves
@@ -4080,6 +4081,9 @@ impl StagedExecutor {
                         forget_upload_try(state_db, &plan);
                     }
                     if folder_gone {
+                        if !found_no_folder {
+                            keep_what_a_lost_folder_got(state_db, &plan)?;
+                        }
                         app.release_work(permit);
                         wait_for_news_of_the_folder(
                             state_db,
@@ -11284,12 +11288,17 @@ fn may_hold_an_unrecorded_upload(
     remote: &vapor_providers::RemoteEntry,
     a_removal_counts: bool,
 ) -> Option<Option<crate::state_db::SyncIndexEntry>> {
-    let op_id = remote.op_id.as_deref()?;
     let index = state_db.synced_row(target).ok()?;
     let hash = remote.content_hash.as_deref();
-    let is_on_record = upload_record(state_db, target)
-        .is_some_and(|record| record.uploads.iter().any(|(recorded, _)| recorded == op_id))
-        && index.as_ref().is_none_or(|index| index.last_op_id != op_id);
+    let is_on_record = upload_record(state_db, target).is_some_and(|record| {
+        let has_the_tag = remote.op_id.as_deref().is_some_and(|op_id| {
+            record.uploads.iter().any(|(recorded, _)| recorded == op_id)
+                && index.as_ref().is_none_or(|index| index.last_op_id != op_id)
+        });
+        has_the_tag
+            || (record.landed.iter()).any(|sent| hash.is_none_or(|hash| hash == sent))
+                && can_be_a_copy_of_an_upload(state_db, target, index.as_ref(), remote.into())
+    });
     ((is_on_record
         || upload_that_landed_late(state_db, index.as_ref(), remote.into(), hash).is_some())
         && a_download_may_leave(state_db, target, a_removal_counts))
@@ -11546,6 +11555,8 @@ fn record_unchanged_remote(
 ) -> Result<(), String> {
     state_db
         .set_sync_index_remote_state(local_path, remote_modified_at, remote_op_id.unwrap_or(""))
+        // What landed in a folder that left is not in the cloud: both sides are as synced.
+        .and_then(|()| state_db.forget_what_landed(local_path))
         .map_err(|error| format!("cannot record the state of an unchanged cloud copy: {error}"))?;
     let local = fs::symlink_metadata(local_path);
     if local
@@ -16119,6 +16130,19 @@ fn forget_upload_try(state_db: &mut DurableStateDb, plan: &TransferPlan) {
     }
 }
 
+/// The upload of `plan` landed, and then its folder was not in the cloud any more. It can
+/// come back, or a copy of it can take its place, with what this device sent. So the
+/// record of the path keeps that. The row gives up the time of its object: nobody knows
+/// which object is at the path next.
+fn keep_what_a_lost_folder_got(
+    state_db: &mut DurableStateDb,
+    plan: &TransferPlan,
+) -> Result<(), StateDbError> {
+    the_upload_got_its_answer(state_db, plan);
+    state_db.keep_what_an_upload_sent(&plan.local_path, &plan.op_id)?;
+    state_db.compare_another_cloud_object(&plan.local_path, "")
+}
+
 /// What a look at a cloud object says of who wrote it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CloudTag<'a> {
@@ -16143,7 +16167,7 @@ impl<'a> From<&'a vapor_providers::RemoteEntry> for CloudTag<'a> {
 /// upload before it went out: the object carries its op-id and holds
 /// the bytes that it sent. Every save of the local file after that
 /// upload is newer than what the cloud holds, since the upload read
-/// the file. There are two such cases:
+/// the file. There are three such cases:
 ///
 /// - The cloud made the upload long after this device gave it up
 ///   ([`upload_that_landed_late`]).
@@ -16152,8 +16176,11 @@ impl<'a> From<&'a vapor_providers::RemoteEntry> for CloudTag<'a> {
 ///   not written since the record. With none, the path had no row since
 ///   the record, the first upload of a new file: whatever removes or
 ///   moves a row removes or moves the record of its path with it.
+/// - The folder left the cloud right after the upload landed in it, and it is
+///   back, or a copy of it is in its place. A copy has another tag or none, so
+///   the content decides ([`can_be_a_copy_of_an_upload`]).
 ///
-/// A tag of another device, another install, or another path, content
+/// But for a copy, a tag of another device, another install, or another path, content
 /// that a program which keeps the tag wrote later, an older object that
 /// came back with its old tag, and an upload with no record are none
 /// of this.
@@ -16169,20 +16196,45 @@ fn holds_an_unrecorded_upload_of_this_install(
     {
         return true;
     }
-    let Some(cloud_op_id) = tag.op_id else {
-        return false;
-    };
-    if index.is_some_and(|index| index.last_op_id == cloud_op_id) {
-        return false;
-    }
     let Some(record) = upload_record(state_db, local_path) else {
         return false;
     };
-    index.is_none_or(|index| record.recorded_at >= index.updated_at)
-        && record
-            .uploads
-            .iter()
-            .any(|(op_id, hash)| op_id == cloud_op_id && hash == cloud_hash)
+    if index.is_some_and(|index| record.recorded_at < index.updated_at) {
+        return false;
+    }
+    let has_the_tag = tag.op_id.is_some_and(|cloud_op_id| {
+        index.is_none_or(|index| index.last_op_id != cloud_op_id)
+            && record
+                .uploads
+                .iter()
+                .any(|(op_id, hash)| op_id == cloud_op_id && hash == cloud_hash)
+    });
+    has_the_tag
+        || record.landed.iter().any(|sent| sent == cloud_hash)
+            && can_be_a_copy_of_an_upload(state_db, local_path, index, tag)
+}
+
+/// Whether the cloud object `tag` can be a copy of one that an upload of `local_path` went
+/// into, or that one after its folder was gone: the row names another object, or no time
+/// of its own. What is written into the object of the row is the write of whoever has the
+/// tag there, and an object that the index has at another path is that file under another
+/// name. With no file here there is no newer text that the copy could replace.
+fn can_be_a_copy_of_an_upload(
+    state_db: &DurableStateDb,
+    local_path: &Path,
+    index: Option<&crate::state_db::SyncIndexEntry>,
+    tag: CloudTag<'_>,
+) -> bool {
+    let (Some(index), Some(id)) = (index, tag.id) else {
+        return false;
+    };
+    let is_the_one_of_the_row =
+        index.remote_id.as_deref() == Some(id) && index.remote_modified_at.is_some();
+    !is_the_one_of_the_row
+        && state_db
+            .path_of_remote_id(id)
+            .is_ok_and(|known| known.is_none_or(|(path, _)| path == local_path))
+        && fs::symlink_metadata(local_path).is_ok_and(|file| file.is_file())
 }
 
 /// The upload that this device sent into the cloud object of `index` and gave up,
@@ -30682,6 +30734,76 @@ mod tests {
             ),
             "the object of the stale upload proves nothing"
         );
+    }
+
+    /// A copy of an object carries the tag of who made it, or none, so its content says
+    /// whether it holds what this device sent. In the object of the row, another tag or
+    /// none says that somebody else wrote that text, also when it is the same one.
+    #[test]
+    fn another_object_with_the_text_of_an_upload_is_a_copy_while_a_file_is_here() {
+        for landed in [true, false] {
+            let (mut fixture, _noted, local) = fixture_with_the_same_content_on_both_sides(None);
+            let (base, at) = (hash_hex_of_bytes(b"base"), timestamp_ms(1));
+            let db = &mut fixture.state_db;
+            (db.set_sync_index(&local, &base, 4, None, Some(at), "op-mine", at)).expect("the row");
+            (db.set_sync_index_remote_id(&local, "id-1")).expect("its object");
+            let op_id = lost_op_id();
+            record_the_upload(&mut fixture, &local, &op_id, b"our edit", timestamp_ms(2));
+            let db = &mut fixture.state_db;
+            if landed {
+                (db.keep_what_an_upload_sent(&local, &op_id)).expect("its folder left");
+                let record = upload_record(db, &local).expect("the record");
+                assert!(record.uploads.is_empty(), "no outcome is open");
+            }
+            // The next tries keep what landed, however many there are.
+            for number in 3..(if landed { 9 } else { 5 }) {
+                let op_id = format!("op-{number}");
+                record_the_upload(&mut fixture, &local, &op_id, b"next", timestamp_ms(number));
+            }
+            let (db, other) = (&mut fixture.state_db, local.with_file_name("other.txt"));
+            (db.set_sync_index(&other, &base, 4, None, Some(at), "op-mine", at)).expect("a row");
+            (db.set_sync_index_remote_id(&other, "id-3")).expect("the object of another file");
+            let db = &fixture.state_db;
+            let row = db.sync_index(&local).expect("read");
+            let holds = |row: Option<&crate::state_db::SyncIndexEntry>, id, op_id, text: &[u8]| {
+                let tag = CloudTag {
+                    id,
+                    op_id,
+                    ..CloudTag::default()
+                };
+                let hash = hash_hex_of_bytes(text);
+                holds_an_unrecorded_upload_of_this_install(db, &local, row, tag, &hash)
+            };
+            let (row, another) = (row.as_ref(), Some("id-2"));
+            for tag in [None, Some("op-of-another-device"), Some(op_id.as_str())] {
+                let ours = landed || tag == Some(op_id.as_str());
+                assert_eq!(
+                    holds(row, another, tag, b"our edit"),
+                    ours,
+                    "{landed}, {tag:?}"
+                );
+                assert!(
+                    !holds(row, another, tag, b"another edit"),
+                    "{landed}, {tag:?}"
+                );
+            }
+            for tag in [None, Some("op-of-another-device")] {
+                assert!(
+                    !holds(row, Some("id-1"), tag, b"our edit"),
+                    "{tag:?}: its own"
+                );
+                assert!(!holds(None, another, tag, b"our edit"), "{tag:?}: no row");
+                assert!(!holds(row, None, tag, b"our edit"), "{tag:?}: no ids");
+                assert!(
+                    !holds(row, Some("id-3"), tag, b"our edit"),
+                    "{tag:?}: another file"
+                );
+            }
+            std::fs::remove_file(&local).expect("the user removes the file");
+            assert!(!holds(row, another, None, b"our edit"), "no file here");
+            let ours = holds(row, another, Some(op_id.as_str()), b"our edit");
+            assert_eq!(ours, !landed, "a removal takes no copy of what landed");
+        }
     }
 
     #[test]

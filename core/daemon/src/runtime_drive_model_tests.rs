@@ -982,6 +982,15 @@ impl Book {
         id
     }
 
+    /// Another device wrote the object at `path`: it has the tag `op_id`, or none.
+    fn give_a_tag(&mut self, path: &str, op_id: &str) {
+        let id = self.at(path).expect("the object");
+        let object = self.objects.get_mut(&id).expect("an object");
+        if !op_id.is_empty() {
+            (object.properties).insert("vaporOpId".to_string(), op_id.to_string());
+        }
+    }
+
     fn write(&mut self, id: &str, body: Vec<u8>) {
         let now = self.time_of_a_change();
         let object = self.objects.get_mut(id).expect("an object");
@@ -6130,6 +6139,90 @@ impl Run {
         self.tell("the late save lands".to_string());
         true
     }
+}
+
+/// A save lands, and its folder leaves the cloud right after that. The user takes the save
+/// back, gives the name to another file, or saves again. Then the folder is back, or a
+/// copy of it is in its place, and it holds the save. No other device wrote that text, so
+/// the newer one of the user stays, with no copy. The daemon can start again in between.
+/// With no file here, the work ends all the same.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_that_comes_back_with_its_folder_gives_way_to_the_newer_text() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    let (no_tag, another_device) = (Some(""), Some("op-of-another-device"));
+    for (newer, copy, starts_again) in [
+        ("the old text", no_tag, false),
+        ("the old text", another_device, true),
+        ("the old text", None, true),
+        ("another file", another_device, false),
+        ("own h00002", no_tag, true),
+        ("own h00002", None, false),
+        ("no file", no_tag, true),
+    ] {
+        let mut run = Run::in_sync();
+        let folder = run.drive.book().at("src").expect("the folder");
+        let object = run.drive.book().at("src/main.rs").expect("the object");
+        let save = format!("PATCH files/{object}");
+        let old = std::fs::read_to_string(run.device.local("src/main.rs")).expect("its text");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        run.reaches(&save, None, 250);
+        run.let_go(run.waiting(&save), Fault::None);
+        if let Some(tag) = copy {
+            run.step(Who::Cloud, &Step::Copy(path("src"), path("backup")));
+            run.drive.book().give_a_tag("backup/main.rs", tag);
+        }
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        let text = match newer {
+            "the old text" => old,
+            "another file" => run.cloud_text("lib/a/index.js"),
+            _ => newer.to_string(),
+        };
+        match newer {
+            "another file" => {
+                let moves = Step::Rename(path("lib/a/index.js"), path("src/main.rs"));
+                run.step(Who::Here, &Step::Remove(path("src/main.rs")));
+                run.step(Who::Here, &moves);
+            }
+            "no file" => {}
+            _ => run.step(Who::Here, &write("src/main.rs", &text)),
+        }
+        for _ in 0..2 {
+            let any = "GET |POST |PATCH ";
+            run.reaches(any, None, 1_000);
+            run.let_go(run.waiting(any), Fault::None);
+        }
+        if starts_again {
+            run.run_for(3_000);
+            run.drive.gate.set_open(true);
+            run.device.stop();
+            if newer == "no file" {
+                run.step(Who::Here, &Step::Remove(path("src/main.rs")));
+            }
+            run.start();
+        }
+        if copy.is_some() {
+            run.step(Who::Cloud, &Step::Rename(path("backup"), path("src")));
+        } else {
+            let mut book = run.drive.book();
+            book.objects.get_mut(&folder).expect("the folder").trashed = false;
+            book.note(&folder);
+        }
+        let case = format!("{newer}, copy {copy:?}, starts again {starts_again}");
+        for line in run.judge() {
+            wrong += &format!("\n{case}: {line}");
+        }
+        let copies = run.copies_of("src/main.rs");
+        let other = match newer {
+            "no file" => String::new(),
+            _ => not_on_both_sides(&run, &[("src/main.rs", &text)]),
+        };
+        if !other.is_empty() || !copies.is_empty() {
+            wrong += &format!("\n{case}: {other} copies {copies:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }
 
 /// Google Drive does a save long after this device gave it up. The user saved the
