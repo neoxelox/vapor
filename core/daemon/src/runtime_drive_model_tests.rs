@@ -8019,6 +8019,72 @@ fn a_way_home_after_a_day_away_outlasts_a_read_that_fails() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The request of a move waits while the device sleeps for more than a day. It goes out
+/// after that and gets its answer, but its folder went to the trash in the meantime. The
+/// question about that folder fails, and so do the first reads of the way home.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_move_that_a_sleep_cut_off_takes_no_save_along() {
+    let mut run = Run::in_sync();
+    let path = |name: &str| name.to_string();
+    let object = run.drive.book().at("lib/a").expect("the folder");
+    let [old, home] = ["src", "lib"].map(|name| {
+        let id = run.drive.book().at(name).expect("the folder");
+        format!("GET files/{id}")
+    });
+    run.step(Who::Here, &Step::Rename(path("lib/a"), path("src/h0")));
+    let moves = format!("PATCH files/{object} to");
+    run.reaches(&moves, None, 250);
+    let ticket = run.waiting(&moves);
+    run.step(Who::Cloud, &write("src.new/package.json", "own c00002"));
+    run.step(Who::Cloud, &Step::Rename(path("src"), path("src.old")));
+    run.step(Who::Cloud, &Step::Rename(path("src.new"), path("src")));
+    run.step(Who::Cloud, &Step::Remove(path("src.old")));
+    run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
+    run.sleeps_for(30 * 3_600_000);
+    run.let_go(ticket, Fault::None);
+    run.reaches(&old, None, 250);
+    run.let_go(run.waiting(&old), Fault::NotMade);
+    for _ in 0..6 {
+        run.reaches(&home, None, 1_000);
+        run.let_go(run.waiting(&home), Fault::NotMade);
+    }
+    run.run_for(120_000);
+    assert_eq!(run.judge(), Vec::<String>::new());
+}
+
+/// A late move brings an old folder back while the device sleeps for more than a day. When
+/// it is back, the move to the name of a copy asks if that name is free, and gets no
+/// answer. The new folder keeps its name and its file.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_old_folder_that_comes_back_during_a_sleep_takes_no_name_away() {
+    let mut run = Run::in_sync();
+    let path = |name: &str| name.to_string();
+    let object = run.drive.book().at("lib/b").expect("the folder");
+    run.step(Who::Here, &Step::Rename(path("lib/b"), path("src/h0")));
+    let moves = format!("PATCH files/{object} to");
+    run.reaches(&moves, None, 250);
+    run.let_go(run.waiting(&moves), ON_ITS_WAY);
+    run.run_for(60_000);
+    run.step(Who::Here, &Step::Remove(path("src/h0")));
+    run.run_for(60_000);
+    run.step(Who::Here, &write("src/h0/new.txt", "own n00001"));
+    run.run_for(60_000);
+    run.sleeps_for(30 * 3_600_000);
+    what_was_late_lands(&mut run);
+    // The look asks first, and then the move to that name does.
+    let asks = "name = 'h0~conflict-replaced-";
+    for fault in [Fault::None, Fault::NotMade] {
+        run.reaches(asks, None, 1_000);
+        run.let_go(run.waiting(asks), fault);
+    }
+    run.run_for(120_000);
+    assert_eq!(run.judge(), Vec::<String>::new());
+    let wrong = not_on_both_sides(&run, &[("src/h0/new.txt", "own n00001")]);
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The first of many tries of a move is the one that Google Drive has in hand. It lands
 /// when the user has the folder at another place, in a folder that is in the trash.
 #[test]

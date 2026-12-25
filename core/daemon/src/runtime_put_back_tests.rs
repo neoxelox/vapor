@@ -1104,3 +1104,83 @@ fn what_vapor_wrote_here_is_still_no_change_of_the_user() {
         }
     }
 }
+
+/// The first download into a new folder cannot start, so Vapor takes the folders back that
+/// it made for it. Then something else brings the folders again. The report of a file is
+/// over after a second, and the one of a folder waits longer, so the user can remove the
+/// folder before its report. Vapor made no such removal, so it goes to the cloud.
+#[test]
+fn a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it() {
+    let (name, body) = CAME[0];
+    let mut wrong = String::new();
+    for came in [Came::Down, Came::ByARename, Came::InARenamedFolder] {
+        for leaves in ["in", "in/sub"] {
+            let before: &[(&str, &[u8])] = &[("x.txt", STAYS.1), ("was/sub/b.txt", CAME[1].1)];
+            let mut device = Device::synced_on(SyncMode::TwoWay, before, true);
+            device.cloud.book().folders_have_ids = true;
+            device.start();
+            device.converge_in_steps_of(1_000);
+            let waker = Arc::new(TickWaker::default());
+            (device.running().runtime).enable_transfer_workers(Some(waker.clone()));
+            device.cloud.book().download_fails = Some(name.to_string());
+            std::fs::create_dir_all(device.cloud.root.join("in/sub")).expect("a folder");
+            device.cloud.create(name, body);
+            wait_until(&mut device, &waker, |device| {
+                let retry = (device.runtime().state_db()).queued_kinds_at(&device.local(name));
+                let begins = device.cloud.book().download_begins.passes();
+                begins > 0 && !retry.expect("read").is_empty() && !device.local("in").exists()
+            });
+
+            let mut stays = vec![("was/sub/b.txt", CAME[1].1), ("x.txt", STAYS.1)];
+            let lands = match came {
+                Came::Down => {
+                    device.cloud.book().download_fails = None;
+                    name
+                }
+                Came::ByARename => {
+                    device.cloud.remove(name);
+                    device.cloud.rename("x.txt", "in/sub/x.txt");
+                    stays.pop();
+                    "in/sub/x.txt"
+                }
+                Came::InARenamedFolder => {
+                    device.cloud.remove(name);
+                    std::fs::remove_dir_all(device.cloud.root.join("in")).expect("empty");
+                    give_the_folder_another_name_in_the_cloud(
+                        &device,
+                        Ids::ForFolders,
+                        "was",
+                        "in",
+                    );
+                    stays.remove(0);
+                    "in/sub/b.txt"
+                }
+            };
+            wait_until(&mut device, &waker, |device| device.has_row(lands));
+            let echoes = device.running().suppressed_echoes;
+            for _ in 0..4 {
+                // A watcher tells of a folder again for each entry that comes into it.
+                for folder in ["in", "in/sub"] {
+                    let folder = device.local(folder);
+                    device.report_local_event(&folder, FsEventKind::Attributes);
+                }
+                device.tick(500);
+            }
+            // Without this the report of the file would take the removal along.
+            assert!(device.running().suppressed_echoes > echoes, "{came:?}");
+            let place = device.local(leaves);
+            assert!(place.is_dir(), "{came:?}");
+
+            let aside = device.watch_root.with_file_name("aside");
+            moved(&mut device, &place, &aside);
+            wait_until(&mut device, &waker, has_no_work);
+            let stays: Vec<_> = (stays.iter())
+                .map(|(name, body)| (name.to_string(), body.to_vec()))
+                .collect();
+            if let Err(found) = holds(&mut device, &waker, &stays) {
+                wrong += &format!("\n{came:?}, {leaves}: {found}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}

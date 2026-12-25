@@ -4444,6 +4444,7 @@ impl StagedExecutor {
                                 landed.version.map(|version| version.modified_at),
                                 now,
                             );
+                            env.local_echoes.note_put(&plan.local_path);
                             env.local_echoes
                                 .note_as_left(&path_key(&plan.local_path), &plan.local_path);
                             record_download_index(
@@ -11825,6 +11826,7 @@ fn apply_local_move(
         local.map(|local| local.modified_at),
         now,
     );
+    env.local_echoes.note_put(&plan.local_path);
     env.local_echoes
         .note_as_left(&path_key(&plan.local_path), &plan.local_path);
     // Something touched the file before, and nobody compared it: its row keeps
