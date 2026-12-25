@@ -457,6 +457,11 @@ impl IdCloud {
     /// [`Self::announce_file`] with the op-id of the object
     /// ([`Self::announce_with`]).
     fn announce_file_with(&self, path: &str, op_id: Option<&str>) {
+        let hash = op_id.map(|_| hash_of_a_file(&self.root.join(path)));
+        self.announce_version(path, op_id, hash);
+    }
+
+    fn announce_version(&self, path: &str, op_id: Option<&str>, hash: Option<String>) {
         let target = self.root.join(path);
         let metadata = std::fs::metadata(&target).expect("cloud file");
         let mut book = self.book();
@@ -467,7 +472,7 @@ impl IdCloud {
             kind: RemoteChangeKind::CreatedOrModified,
             observed_at: now,
             op_id: op_id.map(str::to_string),
-            content_hash: op_id.map(|_| hash_of_a_file(&target)),
+            content_hash: hash,
             size_bytes: Some(metadata.len()),
             modified_at: metadata.modified().ok(),
             id,
@@ -12983,10 +12988,16 @@ fn assert_the_copy_keeps_the_old_text(device: &Device) {
 }
 
 /// The connection breaks at the move for the copy, and the save goes into the
-/// object. The cloud makes the move after that. The file has no object then, and
-/// it goes up again: nobody removed it.
+/// object. The cloud makes the move too. The file has no object then, and it goes up
+/// again: nobody removed it. The tag of the object is the one of what the cloud made
+/// last, the move or the save.
 #[test]
 fn a_save_whose_object_a_late_move_took_goes_up_again() {
+    a_late_move_takes_the_object_of_a_save(true);
+    a_late_move_takes_the_object_of_a_save(false);
+}
+
+fn a_late_move_takes_the_object_of_a_save(the_move_comes_last: bool) {
     let (mut device, waker, _) = device_with_a_licence();
     device.cloud.book().no_answer_for_moves_to = Some("copy.txt".to_string());
     let file = device.local("gone.txt");
@@ -13007,11 +13018,9 @@ fn a_save_whose_object_a_late_move_took_goes_up_again() {
     device
         .cloud
         .rename_with_no_feed_entry("gone.txt", "copy.txt");
-    let tag = device.cloud.book().tag_with_no_answer.clone();
-    let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
-    vapor_providers::tags::OpIdTagStore::new(Arc::new(native))
-        .write_op_id(&device.cloud.root.join("copy.txt"), &tag.expect("a try"))
-        .expect("the tag of the move");
+    if the_move_comes_last {
+        has_the_tag_of_the_move_with_no_answer(&device, "copy.txt");
+    }
     device.cloud.book().no_answer_for_moves_to = None;
     device.cloud.book().stat_fails_at = None;
     rest_and_scan(&mut device, &waker);
@@ -13024,6 +13033,54 @@ fn a_save_whose_object_a_late_move_took_goes_up_again() {
     };
     assert!(holds("gone.txt", b"the new text"), "{here:?}");
     assert!(holds("copy", b"one licence"), "{here:?}");
+    assert!(device.trash_is_empty());
+}
+
+/// The late move writes its tag on the object, which is at `name` now.
+fn has_the_tag_of_the_move_with_no_answer(device: &Device, name: &str) {
+    let tag = device.cloud.book().tag_with_no_answer.clone();
+    let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
+    vapor_providers::tags::OpIdTagStore::new(Arc::new(native))
+        .write_op_id(&device.cloud.root.join(name), &tag.expect("a try"))
+        .expect("the tag of the move");
+}
+
+/// The move of a file to other capitals gets no answer, and the next try makes it. The
+/// file gets another name then, and the cloud makes the first move after all. A new file
+/// at that name finds the object of the other one. Both files stay, and what the object
+/// holds and the new file are two versions at one name, so both of these stay too.
+#[test]
+fn a_file_whose_object_a_late_move_to_other_capitals_took_goes_up_again() {
+    let (mut device, waker, _) = device_with_a_licence();
+    if !crate::name_collision::folds_case_at(&device.watch_root) {
+        return;
+    }
+    device.cloud.book().no_answer_for_moves_to = Some("Gone.txt".to_string());
+    the_user_renames(&device.local("gone.txt"), &device.local("Gone.txt"));
+    tick_with_workers_until(&mut device, &waker, |device| {
+        device.cloud.book().tag_with_no_answer.is_some()
+    });
+    device.cloud.book().no_answer_for_moves_to = None;
+    rest_with_workers(&mut device, &waker, "the next try makes the move");
+    assert!(files_under(&device.cloud.root).contains(&"Gone.txt".to_string()));
+    the_user_renames(&device.local("Gone.txt"), &device.local("two.txt"));
+    rest_with_workers(&mut device, &waker, "the other name is up");
+    assert!(device.cloud.root.join("two.txt").exists());
+    device
+        .cloud
+        .rename_with_no_feed_entry("two.txt", "Gone.txt");
+    has_the_tag_of_the_move_with_no_answer(&device, "Gone.txt");
+    std::fs::write(device.local("Gone.txt"), b"a new file").expect("a new file");
+    rest_and_scan(&mut device, &waker);
+
+    let here = names_and_bodies(&device.watch_root);
+    assert_eq!(here, names_and_bodies(&device.cloud.root));
+    let holds = |name: &str, text: &[u8]| {
+        here.iter()
+            .any(|(at, body)| at.starts_with(name) && body == text)
+    };
+    assert!(holds("two.txt", b"one licence"), "{here:?}");
+    assert!(holds("Gone", b"a new file"), "{here:?}");
     assert!(device.trash_is_empty());
 }
 

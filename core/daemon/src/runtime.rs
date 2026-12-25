@@ -13448,8 +13448,21 @@ fn is_local_self_write_echo(
     }
     // The daemon writes the row of a file in the tick that lands it. With no
     // row the file left the sync since, and the user can have put it back. A
-    // row that cannot be read says nothing.
-    if matches!(state_db.sync_index(&event.path), Ok(None)) {
+    // row with another content says that another file had the name since. A row
+    // that cannot be read says nothing.
+    let is_of_the_row = match state_db.sync_index(&event.path) {
+        Ok(row) => row.is_some_and(|row| local_echoes.is_of_the_row(&key, &row.content_hash)),
+        Err(_) => true,
+    };
+    // An upload that is queued or runs there can send what had the name for a
+    // moment. Only a look after it finds that the file of the daemon is back.
+    let goes_up = || {
+        let sends = |kind: &PendingIntentKind| {
+            matches!(kind, PendingIntentKind::Upload | PendingIntentKind::Rename)
+        };
+        (state_db.queued_kinds_at(&event.path)).is_ok_and(|queued| queued.iter().any(sends))
+    };
+    if !is_of_the_row || goes_up() {
         return false;
     }
     local_echoes.suppresses_a_report(&key, &metadata, event.flags.modified, now)
