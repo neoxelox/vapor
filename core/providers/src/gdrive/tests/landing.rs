@@ -747,3 +747,52 @@ fn a_write_has_no_answer_until_its_outcome_is_known() {
     };
     assert_eq!(a_write_with(holds_every_byte, true), (false, true));
 }
+
+/// The feed can tell of the removal of a new file before it told of the file, so the
+/// end of an upload notes the path: in the folder as it is named by then, and only when
+/// nothing newer is known.
+#[test]
+fn the_end_of_an_upload_notes_the_path_of_the_new_file() {
+    type Meanwhile = fn(&GoogleDriveProvider);
+    let cases: [(&str, Meanwhile, Option<&str>); 4] = [
+        ("nothing else", |_| {}, Some("t/p/f.txt")),
+        (
+            "its folder got another name",
+            |provider| provider.cache_mapping("t/other", "id-p"),
+            Some("t/other/f.txt"),
+        ),
+        (
+            "the feed told of it first, at another name",
+            |provider| provider.cache_mapping("t/p/later.txt", "new"),
+            Some("t/p/later.txt"),
+        ),
+        (
+            "another device made a file of the name first",
+            |provider| provider.cache_mapping("t/p/f.txt", "the-first"),
+            None,
+        ),
+    ];
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    for (what, meanwhile, place) in cases {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_asks(&transport);
+        transport.push_response(200, NONE);
+        let known = Some("t/p");
+        let upload = an_upload_into(&scratch, "t/p/f.txt", known, RemotePrecondition::Absent);
+        let mut session = provider.begin_upload(upload).expect("a session");
+        meanwhile(&provider);
+        transport.push_response(200, committed("new", false));
+        transport.push_response(200, BOTH_FOLDERS);
+        end_of(&mut session).expect("it lands");
+
+        assert_eq!(provider.place_of("new").as_deref(), place, "{what}");
+        let ended = provider.end_place("new", None);
+        match place {
+            Some(place) => assert!(
+                matches!(ended, EndedPlace::Left(at) if at == place),
+                "{what}"
+            ),
+            None => assert!(matches!(ended, EndedPlace::Taken), "{what}"),
+        }
+    }
+}

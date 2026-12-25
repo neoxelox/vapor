@@ -569,6 +569,10 @@ for the app and the daemon. For the moment of that command the client is
 an argument inside the guest. `--keep` is refused with `--drive`: a kept
 guest would keep the sign-in.
 
+**The daemon logs each request.** The same command sets the log level of the
+guest to `debug`. So the log of a scenario names each request with its time,
+and a run that took too long says which request it waited for.
+
 **The search for a leak.** After each scenario, and before the harness
 prints its result, it searches the evidence for the sign-in, for the
 secret of the OAuth client, for anything with the shape of a Google token,

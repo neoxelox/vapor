@@ -5601,6 +5601,45 @@ fn what_goes_into_a_cloud_folder_that_leaves(part: Part) {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// This device makes a file, and another device removes it, or gives it another name,
+/// before the feed has told of it. The feed names the file one time, with its last
+/// state. It goes here too, and no scan has to find it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_new_file_that_another_device_removes_at_once_goes_here_too() {
+    let mut wrong = String::new();
+    for name in ["src/new.rs", "new.rs", "src/deep/new.rs"] {
+        for after_ms in [0, 500, 3_000] {
+            for gets_a_name in [false, true] {
+                let to = "src/other.rs".to_string();
+                let act = match gets_a_name {
+                    true => Step::Rename(name.to_string(), to.clone()),
+                    false => Step::Remove(name.to_string()),
+                };
+                let mut run = Run::in_sync();
+                run.step(Who::Here, &write(name, "own h00001"));
+                run.reaches("POST files name new.rs", None, 250);
+                run.let_go(run.waiting("POST files name new.rs"), Fault::None);
+                run.run_for(after_ms);
+                run.step(Who::Cloud, &act);
+                run.run_for(20_000);
+                let mut lines = Vec::new();
+                if run.device.local(name).exists() {
+                    lines.push("it is still here".to_string());
+                }
+                if gets_a_name && !run.device.local(&to).exists() {
+                    lines.push("it is not at its new name".to_string());
+                }
+                lines.extend(run.judge());
+                for line in lines {
+                    wrong += &format!("\n{name}, {act:?} after {after_ms} ms: {line}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Another device saves a file, and gives the folder another name while the new
 /// version is on its way to this one. The folder gets that name here too, with
 /// the new version in it, and no scan has to find it.

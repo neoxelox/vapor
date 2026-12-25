@@ -2114,6 +2114,14 @@ withdraws every open question about a path, and every answer to one
 that was not applied yet: such an answer would act on a folder that
 its question was not about.
 
+Google Drive learns the path of a new file at the end of its upload too, from the
+answer. The feed alone does not tell it in time: it names an object one time in a
+page, with its last state. A file that another device removes before the next poll
+is in that page as removed only, and an id with no path is skipped. One gap stays.
+A removal that a poll reads after the cloud has the file, and before the engine has
+recorded the upload, is still found by the next full scan only. The same holds for
+an upload with no answer. No file is lost in either case.
+
 **The ids of a cloud folder on a disk.** The id of a folder is a digest of
 the mark of its volume and of its number there
 (`core/providers/src/filesystem/folder_ids.rs`). On Linux it is the number

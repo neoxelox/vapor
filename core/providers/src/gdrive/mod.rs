@@ -2338,8 +2338,9 @@ pub struct GoogleDriveProvider {
     /// ([`Provider::restore_remote_ids`]).
     id_by_path: Mutex<BTreeMap<String, String>>,
     /// File-id → path cache for changes mapping, filled the same way.
-    /// A call that holds both maps locks this one first.
-    path_by_id: Mutex<BTreeMap<String, String>>,
+    /// A call that holds both maps locks this one first. An upload that made a
+    /// file notes it here ([`GdriveUploadSession::note_the_place`]).
+    path_by_id: Arc<Mutex<BTreeMap<String, String>>>,
     /// The folders that the engine has, each with its place there:
     /// this device made or moved it, a feed entry gave it to the
     /// engine, or the index had it at the start. Only the entry of such
@@ -2455,7 +2456,7 @@ impl GoogleDriveProvider {
             root_chain: Mutex::new(RootChain::default()),
             root_walks: AtomicU64::new(0),
             id_by_path: Mutex::new(BTreeMap::new()),
-            path_by_id: Mutex::new(BTreeMap::new()),
+            path_by_id: Arc::default(),
             engine_has: Mutex::new(BTreeMap::new()),
             last_read: Mutex::new(None),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
@@ -3197,7 +3198,7 @@ impl GoogleDriveProvider {
         confirmed.clear();
         self.trust_changes.fetch_add(1, Ordering::SeqCst);
         drop(confirmed);
-        for cache in [&self.id_by_path, &self.path_by_id, &self.engine_has] {
+        for cache in [&self.id_by_path, &*self.path_by_id, &self.engine_has] {
             cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3739,7 +3740,7 @@ impl GoogleDriveProvider {
     /// Forgets where the file `id` lives, and leaves the path it had to
     /// the file that path is bound to.
     fn forget_file(&self, id: &str) {
-        for map in [&self.path_by_id, &self.engine_has] {
+        for map in [&*self.path_by_id, &self.engine_has] {
             map.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(id);
@@ -4006,9 +4007,11 @@ impl GoogleDriveProvider {
     }
 
     /// Where the cache last saw the object `id`. A place of an object is
-    /// bound to that object or to no object, never to another one. A
-    /// look that found the object under another name leaves its place
-    /// bound to no object, until an entry of the feed moves or ends it.
+    /// bound to that object or to no object. A look that found the object
+    /// under another name leaves its place bound to no object, until an entry
+    /// of the feed moves or ends it. Only a file that this device just made can
+    /// have a place that another object holds ([`GdriveUploadSession::note_the_place`]):
+    /// it has none then.
     fn place_of(&self, id: &str) -> Option<String> {
         let path = self
             .path_by_id
@@ -4146,7 +4149,7 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|known, _| !known.starts_with(&below));
-        for map in [&self.path_by_id, &self.engine_has] {
+        for map in [&*self.path_by_id, &self.engine_has] {
             map.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .retain(|_, known| !known.starts_with(&below));
@@ -4174,7 +4177,7 @@ impl GoogleDriveProvider {
             }
         }
         drop(id_by_path);
-        for map in [&self.path_by_id, &self.engine_has] {
+        for map in [&*self.path_by_id, &self.engine_has] {
             for known in map
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6170,6 +6173,7 @@ impl Provider for GoogleDriveProvider {
             folder_ids: folder_paths(folders),
             place,
             landings: self.landings.clone(),
+            path_by_id: self.path_by_id.clone(),
             _open: open,
             overwritten,
             tag_before,
@@ -6823,10 +6827,7 @@ impl Provider for GoogleDriveProvider {
                         // A deletion of a file we never mapped cannot be
                         // applied by path; reconcile owns that convergence.
                         self.count_a_change_of_an_unknown_object();
-                        logging::debug(
-                            "Skipping Drive deletion of an unmapped file id",
-                            &[("file_id", change.file_id.clone())],
-                        );
+                        logging::debug("Skipping Drive deletion of an unmapped file id", &[]);
                         continue;
                     }
                     // Another file has this name now. The path still
@@ -7558,6 +7559,8 @@ struct GdriveUploadSession {
     place: Option<landing::LandingPlace>,
     /// Shared with the provider ([`GoogleDriveProvider::landings`]).
     landings: Arc<landing::Landings>,
+    /// Shared with the provider ([`GoogleDriveProvider::path_by_id`]).
+    path_by_id: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 /// What became of a commit that Drive answered with success.
@@ -8167,6 +8170,7 @@ impl GdriveUploadSession {
         // nobody knows: the next try finds the object, or sends it again.
         counted?;
         self.landings.note_outcome(&self.op_id);
+        self.note_the_place(&file);
         Ok(TransferOutcome {
             bytes_total: stored_bytes,
             remote_modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
@@ -8174,6 +8178,27 @@ impl GdriveUploadSession {
             remote_id,
             folder_ids: self.folder_ids.clone(),
         })
+    }
+
+    /// Notes the path of a file that this upload made. The feed names an object one
+    /// time in a page, with its last state: a file that another device removes before
+    /// the next poll is in it as removed only, and the path has to be known by then.
+    /// The folder can have another path by now than when the upload began. The name can
+    /// stand for the file of another device, so the path stays bound to what it is.
+    fn note_the_place(&self, file: &GdFile) {
+        let (Some(above), None) = (file.parents.first(), &self.file_id) else {
+            return;
+        };
+        let mut path_by_id = self
+            .path_by_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = match path_by_id.get(above) {
+            Some(folder) => format!("{folder}/{}", file.name),
+            None if self.root_id.as_ref() == Some(above) => file.name.clone(),
+            None => return,
+        };
+        path_by_id.entry(file.id.clone()).or_insert(path);
     }
 
     /// Asks whether the object of a commit is still under the cloud root. Drive
