@@ -159,16 +159,6 @@ fn a_record_ends_with_no_request_that_changes_anything_when_the_object_needs_not
     let cases = [
         // The request landed, and the object is the one compared.
         (200, in_the_trash("aaa")),
-        // The request did not land, or someone took the object out.
-        (
-            200,
-            in_the_trash("bbb")
-                .replace(r#""trashed":true"#, r#""trashed":false"#)
-                .replace(
-                    r#""explicitlyTrashed":true"#,
-                    r#""explicitlyTrashed":false"#,
-                ),
-        ),
         // Gone for good: the trash was emptied.
         (
             404,
@@ -456,5 +446,253 @@ fn a_move_out_of_the_trash_that_names_a_folder_drive_does_not_find_keeps_the_rec
             .take_follow_up_changes()
             .contains(&FollowUpChange::Finished(record)),
         "the record stays for the next poll"
+    );
+}
+
+/// `victim` at its place, with the content `md5`.
+fn at_its_place(md5: &str) -> String {
+    in_the_trash(md5)
+        .replace(r#""trashed":true"#, r#""trashed":false"#)
+        .replace(
+            r#""explicitlyTrashed":true"#,
+            r#""explicitlyTrashed":false"#,
+        )
+}
+
+/// A page of the feed with a change of each object: its id and the object.
+fn feed_with(changes: &[(&str, String)]) -> String {
+    let changes: Vec<String> = (changes.iter())
+        .map(|(id, file)| format!(r#"{{"fileId":"{id}","removed":false,"file":{file}}}"#))
+        .collect();
+    format!(
+        r#"{{"changes":[{}],"newStartPageToken":"t2"}}"#,
+        changes.join(",")
+    )
+}
+
+/// Reads a page of the feed. How many requests that took.
+fn read_the_feed(transport: &ScriptedHttpTransport, provider: &GoogleDriveProvider) -> usize {
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    transport.recorded_requests().len() - before
+}
+
+/// The record of a deletion of `gone.txt`, made that long ago.
+fn made_before(record: &str, age: Duration) -> String {
+    let value: serde_json::Value = serde_json::from_str(record).expect("json");
+    let noted = value["deletionCheck"]["notedAtMs"].as_u64();
+    let noted = noted.expect("a time");
+    record.replace(
+        &format!(r#""notedAtMs":{noted}"#),
+        &format!(r#""notedAtMs":{}"#, noted - age.as_millis() as u64),
+    )
+}
+
+/// The first look finds the object at its place, and the request lands after it, on
+/// a version that nobody compared. The feed names the object, and the version comes
+/// back: under its name, or next to it when a new object has the name by then.
+#[test]
+fn a_removal_that_lands_after_the_first_look_is_compared_too() {
+    for name_is_taken in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let record = lose_the_answer(&transport, &provider);
+
+        transport.push_response(200, at_its_place("aaa"));
+        transport.push_response(200, feed_with(&[]));
+        assert_eq!(read_the_feed(&transport, &provider), 2, "the first look");
+        // Another device saves the file: the look finds it at its place still.
+        transport.push_response(200, feed_with(&[("victim", at_its_place("bbb"))]));
+        transport.push_response(200, at_its_place("bbb"));
+        assert_eq!(read_the_feed(&transport, &provider), 2, "the save");
+        transport.push_response(200, feed_with(&[]));
+        assert_eq!(read_the_feed(&transport, &provider), 1, "nothing named it");
+        assert_eq!(provider.take_follow_up_changes(), Vec::new());
+
+        transport.push_response(200, feed_with(&[("victim", in_the_trash("bbb"))]));
+        transport.push_response(200, in_the_trash("bbb"));
+        if name_is_taken {
+            transport.push_response(
+                200,
+                format!(r#"{{"files":[{}]}}"#, file_object("newer", "bbb")),
+            );
+        }
+        transport.push_response(200, NO_ENTRY);
+        transport.push_response(200, r#"{"id":"victim"}"#);
+        read_the_feed(&transport, &provider);
+
+        let name = name_is_taken.then(|| COPY_NAME.to_string());
+        assert_eq!(put_backs(&transport), [("victim".to_string(), name)]);
+        assert_eq!(
+            provider.take_follow_up_changes(),
+            [FollowUpChange::Finished(record)]
+        );
+    }
+}
+
+/// A check waits for a day after its deletion, also over a stop of the daemon. The
+/// engine keeps its record of the deletion for the same time.
+#[test]
+fn a_check_waits_for_a_day_also_over_a_stop() {
+    let hours = |hours: u64| Duration::from_secs(hours * 60 * 60);
+    for (age, waits) in [(hours(23), true), (hours(25), false)] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let record = made_before(&lose_the_answer(&transport, &provider), age);
+
+        let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+        transport.push_response(200, at_its_place("aaa"));
+        transport.push_response(200, feed_with(&[]));
+        assert_eq!(read_the_feed(&transport, &provider), 2, "one look");
+        let ended = provider.take_follow_up_changes();
+        assert_eq!(ended.is_empty(), waits, "{age:?}: {ended:?}");
+    }
+}
+
+/// Some hundred deletions got no answer, as on a bad link. Each check looks one
+/// time, a few in each poll. After that a poll reads the feed only.
+#[test]
+fn checks_that_wait_cost_no_request() {
+    const CHECKS: usize = 300;
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let record = lose_the_answer(&transport, &provider);
+    let records: Vec<String> = (0..CHECKS)
+        .map(|number| record.replace(r#""id":"victim""#, &format!(r#""id":"v{number}""#)))
+        .collect();
+    let provider = provider_after_a_stop(&transport, &records);
+    let mut looks = 0;
+    while looks < CHECKS {
+        let now = (CHECKS - looks).min(crate::deletion_checks::PER_POLL);
+        for _ in 0..now {
+            transport.push_response(200, at_its_place("aaa"));
+        }
+        transport.push_response(200, feed_with(&[]));
+        assert_eq!(read_the_feed(&transport, &provider), now + 1);
+        looks += now;
+    }
+    for _ in 0..3 {
+        transport.push_response(200, feed_with(&[]));
+        assert_eq!(read_the_feed(&transport, &provider), 1, "only the feed");
+    }
+    assert_eq!(provider.take_follow_up_changes(), Vec::new());
+}
+
+/// The answer to a deletion ends its check: Drive put the object back that nobody
+/// compared, or it refused the request. The request of an earlier deletion that got
+/// no answer can still land, so its check stays. It ends when the object is gone for
+/// good. An answer with no reason of Drive ends nothing: something between here and
+/// Drive can have made it.
+#[test]
+fn a_check_stays_for_each_deletion_that_drive_did_not_answer() {
+    let refused = r#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#;
+    let too_many = r#"{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}"#;
+    let gone = r#"{"error":{"errors":[{"reason":"notFound"}]}}"#;
+    for (answer, an_earlier_one, stay) in [
+        (None, false, 0),
+        (None, true, 1),
+        (Some((403, refused)), false, 0),
+        (Some((403, refused)), true, 1),
+        (Some((429, too_many)), false, 0),
+        (Some((404, gone)), true, 0),
+        (Some((404, "")), true, 1),
+        (Some((403, "<html>blocked</html>")), false, 1),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let mut provider = ensured_provider(transport.clone());
+        if an_earlier_one {
+            let record = lose_the_answer(&transport, &provider);
+            provider = provider_after_a_stop(&transport, &[record]);
+        }
+        let outcome = delete_what_was_seen(&transport, &provider, |transport| match answer {
+            Some((status, body)) => transport.push_response(status, body),
+            None => {
+                transport.push_response(200, in_the_trash("bbb"));
+                transport.push_response(200, NO_ENTRY);
+                transport.push_response(200, r#"{"id":"victim"}"#);
+            }
+        });
+        let case = format!("{answer:?}, an earlier one: {an_earlier_one}");
+        assert_eq!(outcome.is_err(), answer.is_some(), "{case}: {outcome:?}");
+        let open = started_records_of(provider.take_follow_up_changes());
+        assert_eq!(open.len(), stay, "{case}: {open:?}");
+    }
+}
+
+/// Two deletions of one object got no answer, and both requests land late, one after
+/// the other, on a version that nobody compared. It comes back each time, also when
+/// the daemon stops in between. After that nothing of this device is on its way, and
+/// a removal is one by somebody else.
+#[test]
+fn a_version_comes_back_from_each_request_that_lands_late() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let first = lose_the_answer(&transport, &provider);
+    let mut provider = provider_after_a_stop(&transport, &[first]);
+    let failed = delete_what_was_seen(&transport, &provider, |transport| {
+        transport.push_transport_error("connection reset");
+    });
+    assert!(failed.is_err(), "{failed:?}");
+    for requests_left in [1, 0] {
+        let open = started_records_of(provider.take_follow_up_changes());
+        assert_eq!(open.len(), 1, "{requests_left}: {open:?}");
+        provider = provider_after_a_stop(&transport, &open);
+        transport.push_response(200, at_its_place("bbb"));
+        transport.push_response(200, feed_with(&[]));
+        assert_eq!(read_the_feed(&transport, &provider), 2, "the first look");
+
+        transport.push_response(200, feed_with(&[("victim", in_the_trash("bbb"))]));
+        transport.push_response(200, in_the_trash("bbb"));
+        transport.push_response(200, NO_ENTRY);
+        transport.push_response(200, r#"{"id":"victim"}"#);
+        read_the_feed(&transport, &provider);
+        assert_eq!(put_backs(&transport).len(), 2 - requests_left);
+    }
+    let open = started_records_of(provider.take_follow_up_changes());
+    assert_eq!(open, Vec::<String>::new());
+    transport.push_response(200, feed_with(&[("victim", in_the_trash("bbb"))]));
+    read_the_feed(&transport, &provider);
+    assert_eq!(put_backs(&transport).len(), 2, "somebody else removed it");
+}
+
+/// The removal of an empty folder lands late, and another device put a file into the
+/// folder in that time. The file comes out of the folder in the trash.
+#[test]
+fn a_folder_that_goes_late_lets_out_what_came_in() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, NO_ENTRY);
+    transport.push_transport_error("connection reset");
+    let look = RemoteEntry {
+        path: RemotePath::new("Reports").expect("path"),
+        kind: RemoteEntryKind::Directory,
+        size_bytes: 0,
+        modified_at: SystemTime::UNIX_EPOCH,
+        content_hash: None,
+        op_id: None,
+        id: Some("d1".to_string()),
+    };
+    let reports = RemotePath::new("Reports").expect("path");
+    let failed = provider.delete(&reports, "op-del", Some(&look));
+    assert!(failed.is_err(), "{failed:?}");
+    transport.push_response(200, FOLDER_OBJECT);
+    transport.push_response(200, feed_with(&[]));
+    read_the_feed(&transport, &provider);
+
+    let gone = FOLDER_OBJECT.replace(
+        r#""parents""#,
+        r#""trashed":true,"explicitlyTrashed":true,"parents""#,
+    );
+    transport.push_response(200, feed_with(&[("d1", gone.clone())]));
+    transport.push_response(200, gone);
+    transport.push_response(200, entries(&[REMOVED_BEFORE, CAME_IN]));
+    transport.push_response(200, NO_ENTRY);
+    transport.push_response(200, r#"{"id":"d2"}"#);
+    transport.push_response(200, r#"{"id":"f2"}"#);
+    read_the_feed(&transport, &provider);
+    assert_eq!(
+        moves(&transport),
+        vec!["f2?fields=id&addParents=d2&removeParents=d1"]
     );
 }

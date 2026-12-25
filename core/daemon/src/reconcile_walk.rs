@@ -1297,6 +1297,8 @@ impl ReconcileWalker {
     ) -> Result<(), WalkError> {
         let mut moved = Vec::new();
         let a_move_can_be_late = sync_mode == SyncMode::TwoWay && state_db.any_move_asked()?;
+        let a_removal_can_be_open =
+            sync_mode == SyncMode::TwoWay && state_db.any_removal_asked()?;
         let another_folder_since = state_db.another_folder_in_a_list_since(directory, listed_at)?;
         for (name, pair) in pairs.iter() {
             let Some(remote) = pair.remote.as_ref() else {
@@ -1334,7 +1336,14 @@ impl ReconcileWalker {
                 Some(local) if local.is_dir == is_folder => {
                     if is_folder {
                         state_db.record_synced_folder(&here, id, now)?;
-                    } else {
+                    } else if !a_removal_can_be_open
+                        || !crate::executor::send_again_what_a_removal_took(
+                            state_db,
+                            &here,
+                            Some(id),
+                            now,
+                        )?
+                    {
                         state_db.compare_another_cloud_object(&here, id)?;
                         state_db.set_sync_index_remote_id(&here, id)?;
                     }
@@ -1357,6 +1366,9 @@ impl ReconcileWalker {
                         moved.push((name.clone(), known_at, is_folder, id.to_string()));
                     }
                 }
+            }
+            if (a_move_can_be_late || a_removal_can_be_open) && !is_folder {
+                state_db.end_requests_that_an_object_outlived(id, &here, listed_at)?;
             }
         }
         for (name, known_at, is_folder, id) in moved {

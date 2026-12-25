@@ -868,6 +868,79 @@ fn a_file_whose_content_is_not_on_the_disk_is_not_read() {
     }
 }
 
+/// The user takes every permission off a file, an ignore file too. That moves the
+/// time of its last change, and nobody can say if its content changed. It is no
+/// failure: nothing waits for a try, and nothing goes up. When the file can be read
+/// again, one look finds a write from before.
+#[cfg(unix)]
+#[test]
+fn a_file_that_vapor_may_not_read_is_no_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |file: &Path, mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(file, permissions).expect("permissions");
+    };
+    let mut wrong = Vec::new();
+    for name in ["pkg/0.js", "pkg/.gitignore"] {
+        for vapor_runs in [true, false] {
+            let case = format!("{name}, Vapor runs: {vapor_runs}");
+            let mut device = Device::new(SyncMode::TwoWay);
+            if !a_write_shows(&device) {
+                return;
+            }
+            let file = device.local(name);
+            write_with_the_old_date(&device.local("pkg/1.js"), SYNCED);
+            write_with_the_old_date(&file, "*.log # 1");
+            device.start();
+            device.converge();
+            device.scan();
+            if !vapor_runs {
+                device.stop();
+            }
+            write_with_the_old_date(&file, "*.log # 2");
+            mode(&file, 0o000);
+            if std::fs::read(&file).is_ok() {
+                return; // Permissions do not stop this user.
+            }
+            let before = device.cloud.traffic();
+            if vapor_runs {
+                // Nobody reported it, so the scan is the first to see it.
+                device.running().watched = local_tree_state(&device.watch_root);
+            } else {
+                device.start();
+            }
+            // The folder of an ignore file that nobody can read waits, and that is
+            // no try either.
+            for _ in 0..2 {
+                let root = device.watch_root.clone();
+                let now = timestamp_ms(device.now_ms);
+                let scan = [(root, PendingIntentKind::ReconcileSubtree, now)];
+                let state_db = device.running().runtime.state_db_mut();
+                state_db
+                    .enqueue_intents_coalesced(&scan, crate::safeguards::IntentSource::Fresh)
+                    .expect("queue a scan");
+                for _ in 0..12 {
+                    device.tick(1_000);
+                }
+                let state_db = device.runtime().state_db();
+                let queue = state_db.list_queue_intents(16).expect("queue").into_iter();
+                let tries = queue.filter(|intent| intent.attempt_count > 0);
+                wrong.extend(tries.map(|intent| format!("{case}: {:?}", intent.kind)));
+                assert_eq!(state_db.failed_depth().expect("failed"), 0, "{case}");
+            }
+            assert_eq!(device.cloud.traffic(), before, "{case}");
+
+            mode(&file, 0o644);
+            device.converge();
+            device.scan();
+            let there = std::fs::read_to_string(device.cloud.root.join(name));
+            assert_eq!(there.expect("the file"), "*.log # 2", "{case}");
+            assert_eq!(rows_that_say_another_time(&device), [] as [PathBuf; 0]);
+        }
+    }
+    assert!(wrong.is_empty(), "a try was counted: {wrong:#?}");
+}
+
 /// A program touches a file again and again. Each scan reads it one time, and no
 /// comparison asks for the next one.
 #[test]

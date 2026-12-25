@@ -2627,6 +2627,9 @@ impl StagedExecutor {
             match stage {
                 ActiveStage::UploadRunning { permit, plan } => {
                     app.release_work(permit);
+                    if let Some(id) = file_to_remove(&plan) {
+                        state_db.end_removal_asked(id, &plan.op_id)?;
+                    }
                     if intent.kind != PendingIntentKind::Delete {
                         forget_upload_try(state_db, &plan.local_path, &plan.op_id);
                     }
@@ -2704,13 +2707,30 @@ impl StagedExecutor {
                     put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
                     return Ok(None);
                 }
+                let on_another_volume = is_on_another_volume(env, &intent.path);
+                let follows_the_cloud = matches!(
+                    pending,
+                    PendingPlan::Upload { .. } | PendingPlan::ApplyRemoteDelete
+                );
+                let removed_by_this_device = follows_the_cloud
+                    && !on_another_volume
+                    && !probe.folder_gone
+                    && env.sync_mode == vapor_shared::SyncMode::TwoWay
+                    && match probe.stat.as_ref() {
+                        Some(Ok(found)) => {
+                            let there = found.as_ref().and_then(|entry| entry.id.as_deref());
+                            send_again_what_a_removal_took(state_db, &intent.path, there, now)?
+                        }
+                        _ => false,
+                    };
                 let plan_outcome = match pending {
                     // A disk was mounted at the path while the probe
                     // ran: nothing is written to it or recorded for it.
-                    _ if is_on_another_volume(env, &intent.path) => {
-                        PlanOutcome::Noop(ON_ANOTHER_VOLUME)
-                    }
+                    _ if on_another_volume => PlanOutcome::Noop(ON_ANOTHER_VOLUME),
                     _ if probe.folder_gone => PlanOutcome::FolderGone,
+                    _ if removed_by_this_device => PlanOutcome::Noop(
+                        "a removal of this device took the cloud object; the file goes up again",
+                    ),
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(env, state_db, plan, index, &probe, now)
                     }
@@ -3046,7 +3066,7 @@ impl StagedExecutor {
                 source,
                 from,
                 ..
-            } => match the_answer_of_a_move(state_db, &source, &plan.op_id, outcome)? {
+            } => match the_answer_of_a_move(state_db, &source, &plan.op_id, outcome, now)? {
                 ProviderJobOutcome::Move(Ok(())) => {
                     app.release_work(permit);
                     let made_again = env.folder_waits.seen(&plan.local_path);
@@ -3615,6 +3635,9 @@ impl StagedExecutor {
             ActiveStage::UploadRunning { permit, plan } => match outcome {
                 ProviderJobOutcome::RemoteDelete(result) => {
                     app.release_work(permit);
+                    if let Some(id) = file_to_remove(&plan) {
+                        the_answer_of_a_removal(state_db, id, &plan.op_id, &result, now)?;
+                    }
                     match result {
                         Ok(vapor_providers::DeleteOutcome::NotAsSeen) => {
                             // The object changed after the probe of
@@ -4167,6 +4190,13 @@ impl StagedExecutor {
                         .path_filter
                         .is_some_and(|filter| filter.is_ignore_file(&plan.local_path));
                     let changed_in_work = self.changed_in_work.remove(&intent.id);
+                    // With no row, the file here is no older version of what comes,
+                    // and it gets a copy.
+                    if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                        && let Some(id) = outcome.remote_id.as_deref()
+                    {
+                        send_again_what_a_removal_took(state_db, &plan.local_path, Some(id), now)?;
+                    }
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
                             env,
@@ -4752,6 +4782,21 @@ impl StagedExecutor {
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
+            // A change of permissions alone brings a file to its comparison too.
+            // Nobody can say if its content changed, and no try ends that. The
+            // row keeps its time, so the next scan asks again.
+            Err(error)
+                if plan.compares_with.is_some()
+                    && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                app.release_work(permit);
+                crate::logging::debug(
+                    "Could not compare a file that Vapor may not read; the next scan asks again",
+                    &[("path", intent.path.display().to_string())],
+                );
+                self.complete(state_db, &intent, report)?;
+                Ok(None)
+            }
             Err(error) => {
                 app.release_work(permit);
                 self.resolve_failure(
@@ -5064,23 +5109,45 @@ impl StagedExecutor {
                 .apply_plan_outcome(app, state_db, env, intent, outcome, now, now_inst, report);
         }
         if intent.kind == PendingIntentKind::Delete {
-            self.jobs.dispatch(
-                intent.id,
-                context_of_a_change(
-                    app,
-                    env,
-                    &self.clock,
-                    &self.root_identity,
-                    &intent,
-                    &[],
-                    true,
-                ),
-                ProviderJobKind::RemoteDelete {
-                    remote_path: plan.remote_path.clone(),
-                    op_id: plan.op_id.clone(),
-                    seen: plan.delete_only.clone(),
-                },
+            let context = context_of_a_change(
+                app,
+                env,
+                &self.clock,
+                &self.root_identity,
+                &intent,
+                &[],
+                true,
             );
+            let request = ProviderJobKind::RemoteDelete {
+                remote_path: plan.remote_path.clone(),
+                op_id: plan.op_id.clone(),
+                seen: plan.delete_only.clone(),
+            };
+            // The answer can be lost, and the file can be back here by then. Only
+            // a record then tells this removal from one by somebody else, so the
+            // request goes out when the record is saved.
+            let recorded = match file_to_remove(&plan) {
+                Some(id) => state_db
+                    .record_removal_asked(id, &plan.op_id, now)
+                    .map(|()| true),
+                None => Ok(false),
+            };
+            if let Err(error) = &recorded {
+                // The record only keeps a file here. With none, the removal goes
+                // all the same.
+                crate::logging::warning(
+                    "Could not record a removal before it went out",
+                    &[
+                        ("path", plan.local_path.display().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+            }
+            if recorded.unwrap_or(false) {
+                self.jobs.dispatch_recorded(intent.id, context, request);
+            } else {
+                self.jobs.dispatch(intent.id, context, request);
+            }
             return Ok(Some(ActiveExecution {
                 intent,
                 stage: ActiveStage::UploadRunning { permit, plan },
@@ -5279,8 +5346,7 @@ impl StagedExecutor {
                 );
             }
             if recorded.unwrap_or(false) {
-                self.jobs
-                    .dispatch_recorded_move(intent.id, context, request);
+                self.jobs.dispatch_recorded(intent.id, context, request);
             } else {
                 self.jobs.dispatch(intent.id, context, request);
             }
@@ -11468,12 +11534,20 @@ fn apply_local_move(
     // name.
     let object = (remote.id.as_deref(), remote.op_id.as_deref());
     if let (Some(id), Some(op_id)) = object
-        && state_db.move_asked(id, now).is_ok_and(|asked| {
+        && state_db.move_asked(id).is_ok_and(|asked| {
             asked.is_some_and(|asked| {
                 asked.has_the_tag(op_id) && asked.is_for_another_file_than(&source.path)
             })
         })
     {
+        return PlanOutcome::Download(plan);
+    }
+    // The same when the cloud has no object at the old name because this device
+    // removed it ([`send_again_what_a_removal_took`]).
+    if state_db.synced_row(&source.path).is_ok_and(|row| {
+        row.and_then(|row| row.remote_id)
+            .is_some_and(|id| state_db.removal_is_asked(&id).unwrap_or(false))
+    }) {
         return PlanOutcome::Download(plan);
     }
     if let Some(parent) = plan.local_path.parent()
@@ -12981,12 +13055,14 @@ fn write_sync_index_entry(
 
 /// The outcome of the move `op_id`, which asked for the object of `source`. The
 /// record of the move ends when the outcome is known: the cloud made the move,
-/// refused it, or took it back. With no answer, the cloud can still make it.
+/// refused it, or took it back. With no answer, the cloud can still make it, within
+/// a day from now.
 fn the_answer_of_a_move(
     state_db: &mut DurableStateDb,
     source: &crate::state_db::SyncIndexEntry,
     op_id: &str,
     outcome: ProviderJobOutcome,
+    now: SystemTime,
 ) -> Result<ProviderJobOutcome, StateDbError> {
     use vapor_shared::ProviderErrorKind::{FolderGone, NotFound, Permanent, PreconditionFailed};
     let outcome = outcome.with_each_refusal_of_a_move_alike();
@@ -12998,8 +13074,11 @@ fn the_answer_of_a_move(
         ),
         _ => false,
     };
-    if is_known && let Some(id) = source.remote_id.as_deref() {
-        state_db.end_move_asked(id, op_id)?;
+    if let Some(id) = source.remote_id.as_deref() {
+        match is_known {
+            true => state_db.end_move_asked(id, op_id)?,
+            false => state_db.renew_move_asked(id, now)?,
+        }
     }
     Ok(outcome)
 }
@@ -13064,7 +13143,7 @@ pub(crate) fn send_again_after_a_late_move(
     let (Some(id), Some(op_id)) = object else {
         return Ok(false);
     };
-    let Some(asked) = state_db.move_asked(id, now)? else {
+    let Some(asked) = state_db.move_asked(id)? else {
         return Ok(false);
     };
     let Some((from, false)) = state_db.path_of_remote_id(id)? else {
@@ -13115,7 +13194,7 @@ fn send_again_what_a_move_took(
     let Some(row) = state_db.synced_row(path)? else {
         return Ok(false);
     };
-    let taken = state_db.an_open_move_took_from(path, row.remote_id.as_deref(), now)?
+    let taken = state_db.an_open_move_took_from(path, row.remote_id.as_deref())?
         && crate::remote_move::is_at(path, false)
         && !state_db.row_is_of_an_entry_elsewhere(path)?;
     if taken {
@@ -13123,11 +13202,85 @@ fn send_again_what_a_move_took(
             "A move of this device took the cloud object of a file; the file goes up again",
             &[("path", path.display().to_string())],
         );
-        state_db.remove_sync_index(path)?;
-        state_db.enqueue_intents_coalesced(
-            &[(path.to_path_buf(), PendingIntentKind::Upload, now)],
-            crate::safeguards::IntentSource::Fresh,
-        )?;
+        send_as_a_new_file(state_db, path, now)?;
+    }
+    Ok(taken)
+}
+
+/// The row of `path` tells of an object that the file has no more. The row goes,
+/// and the file goes up as one that never synced.
+fn send_as_a_new_file(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    state_db.remove_sync_index(path)?;
+    state_db.enqueue_intents_coalesced(
+        &[(path.to_path_buf(), PendingIntentKind::Upload, now)],
+        crate::safeguards::IntentSource::Fresh,
+    )?;
+    Ok(())
+}
+
+/// The id of the cloud object that `plan` removes for a file of this device. A
+/// cloud with no id for its files gives none, and a folder needs none: it goes
+/// when nothing is left in it. A mirror compares nothing.
+fn file_to_remove(plan: &TransferPlan) -> Option<&str> {
+    let seen = plan.delete_only.as_ref().filter(|_| !plan.is_folder)?;
+    seen.id.as_deref()
+}
+
+/// Ends the record of the removal `op_id` of the object `id` when the answer says
+/// what became of the object. An error leaves the record, whatever its kind: the
+/// cloud can have made the removal before the step that failed, or make it within a
+/// day from now. The row of the file is where the removal looked for it: a move of its folder
+/// waits for the answer.
+fn the_answer_of_a_removal(
+    state_db: &mut DurableStateDb,
+    id: &str,
+    op_id: &str,
+    answer: &Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError>,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    use vapor_providers::DeleteOutcome::{KeptFor, NotAsSeen, Removed};
+    match answer {
+        Ok(Removed) => state_db.forget_removal_asked(id),
+        // The object is at its place, so this request took nothing out.
+        Ok(NotAsSeen | KeptFor(_)) => state_db.end_removal_asked(id, op_id),
+        Err(_) => state_db.renew_removal_asked(id, now),
+    }
+}
+
+/// The file at `path` is here, its row says that it synced with a cloud object,
+/// and that object is not at its place: `there` is the id of what the cloud has
+/// there. When this device asked for the removal of the object and never heard the
+/// outcome, nobody else removed the file. Its row goes, it goes up as a new file,
+/// and the answer is `true`. Another object at the name is a file of its own then,
+/// and both stay.
+///
+/// Whatever follows the cloud on the word of the row asks here first: an upload, a
+/// download when it lands over the file, a removal here, and a scan before it gives
+/// the row the id of the other object. The file can be back from a backup, or its folder got
+/// another name while the removal waited for its next try.
+pub(crate) fn send_again_what_a_removal_took(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    there: Option<&str>,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let id = state_db.synced_row(path)?.and_then(|row| row.remote_id);
+    let Some(id) = id.filter(|id| there != Some(id.as_str())) else {
+        return Ok(false);
+    };
+    let taken = state_db.removal_is_asked(&id)?
+        && crate::remote_move::is_at(path, false)
+        && !state_db.row_is_of_an_entry_elsewhere(path)?;
+    if taken {
+        crate::logging::info(
+            "A removal of this device took the cloud object of a file; the file goes up again",
+            &[("path", path.display().to_string())],
+        );
+        send_as_a_new_file(state_db, path, now)?;
     }
     Ok(taken)
 }
@@ -14720,6 +14873,10 @@ fn remove_dir_preserving_unsynced(
                 state_db
                     .mark_sync_index_hidden(&child, now)
                     .map_err(|error| format!("cannot mark the row of a hidden file: {error}"))?;
+            } else if send_again_what_a_removal_took(state_db, &child, None, now)
+                .map_err(|error| format!("cannot read the record of a removal: {error}"))?
+            {
+                kept = true;
             } else if !take_a_report_that_waits(env, state_db, &child, now)
                 .map_err(|error| format!("cannot note a changed file: {error}"))?
                 && child_delete_is_safe(state_db, &child, &metadata, local_hashes)?
@@ -19878,9 +20035,241 @@ mod tests {
                 Some(kind) => Err(ProviderError::new(kind, "no")),
                 None => Ok(()),
             });
-            the_answer_of_a_move(state_db, &source, "op-move", answer).expect("no error");
-            let left = state_db.move_asked("id-1", now).expect("read");
+            // The device slept for two days before the request went out. A listing a
+            // moment after the answer is not a day younger than the request.
+            let answered = now + Duration::from_secs(48 * 3_600);
+            the_answer_of_a_move(state_db, &source, "op-move", answer, answered).expect("no error");
+            state_db
+                .end_requests_that_an_object_outlived("id-1", &file, answered)
+                .expect("a listing");
+            let left = state_db.move_asked("id-1").expect("read");
             assert_eq!(left.is_some(), stays, "{kind:?}");
+        }
+    }
+
+    /// A synced file is here, and its object is not at its place. With a removal of
+    /// this device on record, the file stays whoever asks, and another object at the
+    /// name stays too. With no record, or with one for another object, everything
+    /// follows the cloud. So does a change of the object itself.
+    #[test]
+    fn a_file_whose_object_a_removal_of_this_device_took_stays() {
+        use PendingIntentKind::{ApplyRemoteDelete, Download, Upload};
+        const MINE: &str = "synced";
+        const THEIRS: &str = "of another device";
+        // The intent, whether it is for the folder, the object in the cloud with its
+        // name, whether the file is away until the transfer ends, and what this
+        // device holds with the record and with none.
+        type Object = Option<(&'static str, &'static str, &'static str)>;
+        type Row = (
+            PendingIntentKind,
+            &'static str,
+            Object,
+            bool,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let table: [Row; 8] = [
+            (
+                ApplyRemoteDelete,
+                "docs/file.txt",
+                None,
+                false,
+                &[MINE],
+                &[],
+            ),
+            (ApplyRemoteDelete, "docs", None, false, &[MINE], &[]),
+            (Upload, "docs/file.txt", None, false, &[MINE], &[]),
+            (
+                Upload,
+                "docs/file.txt",
+                Some(("docs/file.txt", "id-2", THEIRS)),
+                false,
+                &[THEIRS, MINE],
+                &[THEIRS],
+            ),
+            (
+                Download,
+                "docs/file.txt",
+                Some(("docs/file.txt", "id-2", THEIRS)),
+                false,
+                &[THEIRS, MINE],
+                &[THEIRS],
+            ),
+            // The user puts the file back while the download runs.
+            (
+                Download,
+                "docs/file.txt",
+                Some(("docs/file.txt", "id-2", THEIRS)),
+                true,
+                &[THEIRS, MINE],
+                &[THEIRS],
+            ),
+            // The object is at its place, and another device changed it.
+            (
+                Download,
+                "docs/file.txt",
+                Some(("docs/file.txt", "id-1", THEIRS)),
+                false,
+                &[THEIRS],
+                &[THEIRS],
+            ),
+            // A new file with the same content reads as the new name of this one.
+            (
+                Download,
+                "docs/new.txt",
+                Some(("docs/new.txt", "id-2", MINE)),
+                false,
+                &[MINE, MINE],
+                &[MINE],
+            ),
+        ];
+        for (kind, asked, object, is_away, with_the_record, with_none) in table {
+            // The record of another object says nothing about this one.
+            let another = (asked == "docs/file.txt" && object.is_none()).then_some(Some("id-3"));
+            for recorded in [Some("id-1"), None].into_iter().chain(another) {
+                let (mut fixture, noted) = fixture_that_owes_copies(0);
+                let docs = fixture.local_root.join("docs");
+                std::fs::create_dir(&docs).expect("a folder");
+                let file = docs.join("file.txt");
+                std::fs::write(&file, MINE).expect("a file");
+                let time = std::fs::metadata(&file)
+                    .and_then(|file| file.modified())
+                    .ok();
+                let now = timestamp_ms(0);
+                fixture
+                    .state_db
+                    .set_sync_index(
+                        &file,
+                        &hash_hex_of_bytes(MINE.as_bytes()),
+                        MINE.len() as u64,
+                        time,
+                        time,
+                        "op-past",
+                        now,
+                    )
+                    .and_then(|_| fixture.state_db.set_sync_index_remote_id(&file, "id-1"))
+                    .expect("its row");
+                if let Some(id) = recorded {
+                    (fixture.state_db.record_removal_asked(id, "op-gone", now)).expect("record");
+                }
+                if asked != "docs" {
+                    std::fs::create_dir(fixture.cloud_root.join("docs")).expect("its folder");
+                }
+                if let Some((name, id, body)) = object {
+                    let there = fixture.cloud_root.join(name);
+                    std::fs::write(&there, body).expect("an object");
+                    if body == MINE {
+                        let there = std::fs::File::options().write(true).open(&there);
+                        there
+                            .and_then(|there| there.set_modified(time.expect("a time")))
+                            .expect("the same time");
+                    }
+                    *noted.id_in_stat.lock().expect("id") = Some(id.to_string());
+                }
+                if is_away {
+                    let aside = fixture._temp.path().join("aside.txt");
+                    std::fs::rename(&file, &aside).expect("the user takes it away");
+                    let file = file.clone();
+                    let puts_it_back = one_time(move || {
+                        std::fs::rename(&aside, &file).expect("the user puts it back");
+                    });
+                    hooks::set(&hooks::AT_THE_END_OF_A_TRANSFER, puts_it_back);
+                }
+                (fixture.state_db)
+                    .enqueue_intent(&fixture.local_root.join(asked), kind, now)
+                    .expect("queue");
+                run_the_queue_to_its_end(&mut fixture);
+
+                let mut here: Vec<String> = std::fs::read_dir(&docs)
+                    .map(|entries| entries.flatten().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|entry| {
+                        let name = entry.file_name();
+                        let suffix = constants::provider::OP_ID_SIDE_FILE_SUFFIX;
+                        !name.to_string_lossy().ends_with(suffix)
+                    })
+                    .map(|entry| std::fs::read_to_string(entry.path()).expect("a text"))
+                    .collect();
+                here.sort();
+                let wanted = match recorded {
+                    Some("id-1") => with_the_record,
+                    _ => with_none,
+                };
+                let case = format!(
+                    "{kind:?} {asked}, {object:?}, away: {is_away}, on record: {recorded:?}"
+                );
+                assert_eq!(here, wanted, "{case}");
+            }
+        }
+    }
+
+    /// The ignore rules become unknown after the plan of a removal and before its
+    /// request. Nothing goes out, so no record says that something did.
+    #[test]
+    fn a_removal_that_never_went_out_leaves_no_record() {
+        let (mut fixture, noted) = fixture_that_owes_copies(0);
+        keep_vapor_files_out(&mut fixture);
+        let file = fixture.local_root.join("file.txt");
+        seed_synced_file(&mut fixture, &file, b"synced");
+        *noted.id_in_stat.lock().expect("id") = Some("id-1".to_string());
+        (fixture.state_db.set_sync_index_remote_id(&file, "id-1")).expect("its id");
+        std::fs::copy(&file, fixture.cloud_root.join("file.txt")).expect("its object");
+        std::fs::remove_file(&file).expect("the user removes it");
+        let removal = fixture.enqueue_and_lease(&file, PendingIntentKind::Delete);
+        start(&mut fixture, removal);
+        fixture.executor.jobs.hold_recorded();
+        let asked = |fixture: &Fixture| (fixture.state_db.removal_is_asked("id-1")).expect("read");
+        for _ in 0..8 {
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        assert!(asked(&fixture), "it is about to go out");
+        let filter = fixture.path_filter.clone().expect("rules");
+        filter.request_reload();
+        fixture.executor.jobs.release_held();
+        for _ in 0..8 {
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        assert!(fixture.cloud_root.join("file.txt").exists());
+        assert!(!asked(&fixture));
+    }
+
+    #[test]
+    fn the_answer_of_a_removal_ends_its_record() {
+        use vapor_providers::DeleteOutcome::{NotAsSeen, Removed};
+        use vapor_shared::ProviderErrorKind::{Authentication, NotFound, Permanent, Transient};
+        let refused = |kind| Err(ProviderError::new(kind, "no"));
+        // Whether the record of this request stays, and that of an earlier one
+        // whose answer was lost.
+        for (answer, stays, the_earlier_stays) in [
+            (Ok(Removed), false, false),
+            (Ok(NotAsSeen), false, true),
+            (refused(Transient), true, true),
+            // The step after the removal can fail with each kind of error.
+            (refused(NotFound), true, true),
+            (refused(Permanent), true, true),
+            (refused(Authentication), true, true),
+        ] {
+            for an_earlier_one in [false, true] {
+                let mut fixture = Fixture::new();
+                let (now, state_db) = (timestamp_ms(0), &mut fixture.state_db);
+                if an_earlier_one {
+                    (state_db.record_removal_asked("id-1", "op-1", now)).expect("the record");
+                }
+                (state_db.record_removal_asked("id-1", "op-2", now)).expect("the record");
+                // The device slept for two days before the request went out.
+                let answered = now + Duration::from_secs(48 * 3_600);
+                the_answer_of_a_removal(state_db, "id-1", "op-2", &answer, answered)
+                    .expect("no error");
+                if stays {
+                    let here = Path::new("/file.txt");
+                    (state_db.end_requests_that_an_object_outlived("id-1", here, answered))
+                        .expect("a listing");
+                }
+                let left = state_db.removal_is_asked("id-1").expect("read");
+                let wanted = stays || (an_earlier_one && the_earlier_stays);
+                assert_eq!(left, wanted, "{answer:?}, an earlier one: {an_earlier_one}");
+            }
         }
     }
 
@@ -27376,7 +27765,11 @@ mod tests {
             self.noted
                 .downloads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.begin_download(request)
+            Ok(Box::new(NamingSession {
+                inner: self.inner.begin_download(request)?,
+                object: self.noted.id_in_stat.lock().expect("id").clone(),
+                folder_ids: Vec::new(),
+            }))
         }
         fn delete(
             &self,
@@ -30607,6 +31000,7 @@ mod tests {
             };
             Ok(Box::new(NamingSession {
                 inner: self.inner.begin_upload(request)?,
+                object: None,
                 folder_ids,
             }))
         }
@@ -30691,10 +31085,11 @@ mod tests {
         }
     }
 
-    /// A transfer of a [`HoldingProvider`] that names the folders that
-    /// have an id there ([`HeldState::ids`]), as a backend with ids does.
+    /// A transfer that names its object, and for a [`HoldingProvider`] the folders
+    /// that have an id there ([`HeldState::ids`]), as a backend with ids does.
     struct NamingSession {
         inner: Box<dyn TransferSession>,
+        object: Option<String>,
         folder_ids: Vec<(RemotePath, String)>,
     }
 
@@ -30702,6 +31097,7 @@ mod tests {
         fn step(&mut self, max_bytes: u64) -> Result<vapor_providers::TransferStep, ProviderError> {
             Ok(match self.inner.step(max_bytes)? {
                 vapor_providers::TransferStep::Completed(mut outcome) => {
+                    outcome.remote_id = self.object.clone();
                     outcome.folder_ids = self.folder_ids.clone();
                     vapor_providers::TransferStep::Completed(outcome)
                 }

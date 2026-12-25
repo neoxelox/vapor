@@ -260,17 +260,27 @@ pub mod state {
     /// whose move has no known outcome: written in the tick that sends the move,
     /// removed when the outcome is known. One entry for each object.
     pub const MOVE_ASKED_KEY_PREFIX: &str = "move.unrecorded.";
-    /// How many moves of one object its entry keeps, newest first: the cloud can
-    /// make an earlier one, whose answer was lost, after a later one was sent.
-    pub const MOVES_ASKED_PER_OBJECT: usize = 4;
-    /// An entry older than this counts no more, and goes when the next one is
-    /// written: the cloud makes no move that late.
-    pub const MOVE_ASKED_KEPT_MILLIS: u64 = 24 * 60 * 60 * 1_000;
+    /// The cloud objects that this device asked the cloud to remove, and whose
+    /// removal has no known outcome. Written and removed as an entry of
+    /// [`MOVE_ASKED_KEY_PREFIX`].
+    pub const REMOVAL_ASKED_KEY_PREFIX: &str = "removal.unrecorded.";
+    /// How many requests for one object such an entry keeps when its kind says no
+    /// other number, newest first: the cloud can carry out an earlier one, whose
+    /// answer was lost, after a later one was sent.
+    pub const REQUESTS_ON_RECORD_PER_OBJECT: usize = 4;
+    /// The cloud carries out no request that is older than this. This device can hear
+    /// of it later, after a sleep of some days. So the age ends no entry. It ends when
+    /// a listing that is so much younger shows the object.
+    pub const REQUEST_LANDS_WITHIN_MILLIS: u64 = 24 * 60 * 60 * 1_000;
+    /// An entry that is older than this goes when no row names its object, and no file
+    /// that it names still needs it. Google Drive removes an object from its trash
+    /// after this time.
+    pub const REQUEST_WITH_NO_ROW_KEPT_MILLIS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
-    /// The key of the entry of the object `id`: a hash of the id, since a key is
-    /// short. The value holds the id itself.
-    pub fn move_asked_key(id: &str) -> String {
-        format!("{MOVE_ASKED_KEY_PREFIX}{:016x}", hash_of(id))
+    /// The key of the entry of the object `id` under the prefix of its kind: a hash
+    /// of the id, since a key is short. The value holds the id itself.
+    pub fn request_on_record_key(prefix: &str, id: &str) -> String {
+        format!("{prefix}{:016x}", hash_of(id))
     }
 
     /// The old files that wait for the question whether a program still has

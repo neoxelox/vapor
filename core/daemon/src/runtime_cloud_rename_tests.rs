@@ -37,6 +37,8 @@ mod file_numbers;
 mod late_moves;
 #[path = "runtime_move_source_tests.rs"]
 mod move_sources;
+#[path = "runtime_own_removal_tests.rs"]
+mod own_removals;
 #[path = "runtime_same_folder_tests.rs"]
 mod same_folder;
 #[path = "runtime_same_shape_tests.rs"]
@@ -132,6 +134,9 @@ struct CloudBook {
     /// The next deletion that a daemon asks for never reaches the
     /// cloud: its answer is a failure that a retry can end.
     next_delete_fails: bool,
+    /// The cloud makes the next deletion that a daemon asks for, and its
+    /// answer is lost.
+    next_delete_answer_is_lost: bool,
     /// The next deletion of this path fails, and no retry can end
     /// the failure.
     delete_fails_for_good: Option<String>,
@@ -169,6 +174,8 @@ struct CloudBook {
     /// A deletion passes this gate before the cloud looks for its
     /// object.
     deleting: Arc<CallGate>,
+    /// A deletion that the cloud made passes this gate before it answers.
+    deleted: Arc<CallGate>,
     /// An upload or a move that the cloud made passes this gate before
     /// it answers: a test that holds the gate holds the answer.
     landed: Arc<CallGate>,
@@ -942,14 +949,22 @@ impl Provider for IdProvider {
             std::fs::write(self.cloud.root.join(file), b"put there before the removal")
                 .expect("a file of another device");
         }
-        let turn = self.cloud.book().turn.clone();
-        let _turn = turn.lock().expect("lock");
+        let (turn, deleted) = {
+            let book = self.cloud.book();
+            (book.turn.clone(), book.deleted.clone())
+        };
+        let its_turn = turn.lock().expect("lock");
         let outcome = self.inner.delete(path, op_id, seen)?;
         if outcome == vapor_providers::DeleteOutcome::Removed {
             let mut book = self.cloud.book();
             book.forget(path.as_str());
             book.deletes += 1;
+            if std::mem::take(&mut book.next_delete_answer_is_lost) {
+                return Err(ProviderError::transient("the answer of the cloud was lost"));
+            }
         }
+        drop(its_turn);
+        deleted.pass();
         Ok(outcome)
     }
     fn remove_unlisted(

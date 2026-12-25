@@ -360,14 +360,7 @@ part. A run of `search.yml` gives each red one as a file of its own.
    `GET`, `POST`, and `PATCH` are the requests, in the order in which Google Drive
    did them, with the fault that a request had. `log:` is the log of the daemon,
    and `in work:` is what it had in hand.
-4. **Decide what it is.** One cause is known, and it is an open task in
-   `docs/tasks/core.md`: a file that the user put back gives way to another one of
-   its name. The trace must show each step of it, for one path, in this order:
-   the daemon stops, with no `Removed from the cloud` for the path before that.
-   Then come `Dropped a deletion: the file is on this device again` and `Remote
-   changed while the local copy stayed at the last sync; downloading instead of
-   uploading`. That a run looks like it is not enough.
-5. **Anything else is a new fault.** Keep the trace, and force its order in a test
+4. **Each red run is a new fault.** Keep the trace, and force its order in a test
    of its own in `core/daemon/src/runtime_drive_model_tests.rs`. The tests there
    show how: a request is held at the gate while the other steps happen.
    `./scripts/perf.sh --replay "<words>"` runs the same steps 100 times in other

@@ -4122,7 +4122,7 @@ fn a_write_that_keeps_the_date_stays_next_to_a_version_that_comes_down() {
 /// the removal and its record. The file that the user put back stays, next to
 /// the other one of the cloud.
 #[test]
-#[ignore = "a known gap: the queue does not say which removals went out before a stop"]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_file_put_back_after_a_removal_with_no_record_stays() {
     let mut wrong = String::new();
     for (twin, step_ms) in [(true, 250), (true, 1_000), (false, 250), (false, 1_000)] {
@@ -4149,6 +4149,28 @@ fn a_file_put_back_after_a_removal_with_no_record_stays() {
         }
         for line in run.judge() {
             wrong += &format!("\ntwin {twin}, {step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A removal of this device lands late. Before that, another device saved the file,
+/// and Vapor saw it and brought the new version down. The object is in the trash by
+/// the request of this device, so the new version stays on both sides.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_removal_takes_no_version_that_came_after_its_look() {
+    let mut wrong = String::new();
+    for step_ms in [250, 1_000] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("the object");
+        run.step(Who::Here, &Step::Remove("src/main.rs".to_string()));
+        let removal = format!("PATCH files/{object} into the trash");
+        assert!(run.run_up_to(&removal, None, step_ms), "no removal");
+        run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+        run.let_go(run.waiting(&removal), Fault::Late(40_000));
+        for line in run.judge() {
+            wrong += &format!("\n{step_ms} ms: {line}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
