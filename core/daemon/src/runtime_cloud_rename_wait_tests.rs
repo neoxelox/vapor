@@ -1257,7 +1257,7 @@ fn a_folder_that_takes_the_name_while_an_upload_from_the_old_one_runs_stays() {
     let mut device = device_with_docs(SyncMode::TwoWay);
     let waker = with_workers(&mut device);
     let landed = rename_that_waits(&mut device, &waker, "docs", "papers");
-    std::fs::rename(device.local("docs"), device.local("mine")).expect("the user moves it");
+    the_user_renames(&device.local("docs"), &device.local("mine"));
     std::fs::create_dir(device.local("docs")).expect("a new folder");
     std::fs::write(device.local("docs/new.txt"), b"a new page").expect("a new file");
     for _ in 0..10 {

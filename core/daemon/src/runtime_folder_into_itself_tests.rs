@@ -384,7 +384,7 @@ fn other_capitals_of_the_folder_do_not_let_its_work_go_before_the_first_move() {
             let owed = device.runtime().state_db().name_carries().expect("read");
             owed.iter().any(|carry| carry.new == rows_at)
         });
-        std::fs::rename(device.local("in"), device.local("In")).expect("other capitals");
+        the_user_renames(&device.local("in"), &device.local("In"));
         device.cloud.take_listings();
         device.cloud.book().stats.clear();
         for _ in 0..40 {

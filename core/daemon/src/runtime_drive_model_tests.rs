@@ -5013,6 +5013,62 @@ fn a_late_save_that_is_heard_of_later_gives_way_to_the_newer_one() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The same after a stop, and the text of the other computer comes down after the
+/// check for the late save has ended, at once or on a second try. Vapor finds the tag
+/// of the late save again then, which is no second save.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_save_that_is_found_again_gets_no_copy() {
+    let mut wrong = String::new();
+    for fault in [Fault::None, Fault::NotMade] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        let change = format!("PATCH files/{object}");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        assert!(run.run_up_to(&change, None, 250), "no upload");
+        let upload = run.waiting(&change);
+        run.let_go(upload, Fault::Late(60_000));
+        let lands_at = run.device.now_ms + 60_000;
+        run.step(Who::Here, &write("src/main.rs", "own h00002"));
+        run.run_for(50_000);
+        run.drive.gate.set_open(true);
+        run.device.stop();
+        run.drive.book().now_ms = lands_at;
+        run.drive.do_what_is_late();
+        run.drive.book().now_ms = lands_at + 30_000;
+        run.drive.book().write(&object, b"own c00001".to_vec());
+        run.device.now_ms = lands_at + 60_000;
+        run.start();
+        let download = run.run_until_it_comes_down("src/main.rs");
+        let until = run.device.now_ms + 80_000;
+        while run.device.now_ms < until {
+            run.let_others_go(Some(download), None);
+            if !run.waits_for_a_worker(Some(download)) {
+                run.tick(1_000);
+            }
+        }
+        run.let_go(download, fault);
+        run.run_past_the_check();
+        run.rest("the end");
+        let (here, there) = run.both_sides();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            let of_it = files.iter().filter(|(name, _)| name.contains("main"));
+            let of_it: Vec<(&str, &str)> = of_it
+                .map(|(name, body)| (name.as_str(), body.as_str()))
+                .collect();
+            let is_right = matches!(
+                of_it[..],
+                [("src/main.rs", "own c00001"), (copy, "own h00002")]
+                    if copy.starts_with("src/main~conflict-replaced-")
+            );
+            if !is_right {
+                wrong += &format!("\n{fault:?}, {side}: {of_it:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The user saves, closes the lid, and goes on at another computer. The late save has
 /// gone over the newer one by then, and the other computer builds on the older text.
 /// Both the newest text and the newer save of this device stay.

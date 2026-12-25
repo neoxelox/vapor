@@ -892,3 +892,115 @@ fn a_write_with_no_record_makes_no_copy_of_what_it_replaced() {
     assert_eq!(poll(&provider, &transport, &[listed], FEED), 2);
     assert_eq!(run_owed_copies(&provider), 0);
 }
+
+/// The daemon stopped, and the first check of a late save has ended. The engine sees
+/// the tag of that save one more time, because the program that saved over it left
+/// the tag. The text that this device gave up gets no copy.
+#[test]
+fn a_second_word_of_a_late_save_keeps_no_text_that_was_given_up() {
+    let (ours, newer) = (md5("our edit"), md5("newer edit"));
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_an_upload_with_no_answer(&transport);
+    a_save_lands(&provider, &transport, "base-md5", "newer edit", "own-v2");
+    let mut stored = stored_after(stored, &provider);
+    stored.retain(|record| check_of(record).late.is_some());
+
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(with_no_waits(provider_after_a_stop(&transport, &stored)));
+    poll(&provider, &transport, &[], FEED_WITH_THE_DOC);
+    let listed = versions(&[
+        BASE,
+        ("own-v2", &newer, "2026-11-23T10:00:20.000Z"),
+        ("r3", &ours, "2026-11-23T10:01:00.000Z"),
+        ("r4", "their-md5", "2026-11-23T10:01:30.000Z"),
+    ]);
+    let head = doc_under_the_name("r4", "their-md5", "dev-op-doc");
+    dated_versions(&transport, "10:03:00", &listed);
+    for answer in [
+        &head,
+        FEED,
+        r#"{"files":[]}"#,
+        "newer edit",
+        r#"{"id":"copy-id"}"#,
+    ] {
+        transport.push_response(200, answer);
+    }
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(run_owed_copies(&provider), 1, "the newer save");
+
+    let path = RemotePath::new("doc.txt").expect("path");
+    let sent_after = SystemTime::now() - Duration::from_secs(180);
+    provider.note_unrecorded_write(&path, &newer, &ours, "dev-op-doc", Some(sent_after));
+    dated_versions(&transport, "10:03:00", &listed);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let requests = transport.recorded_requests().len() - before;
+    assert_eq!(requests, 2, "the versions and the feed: the check ends");
+    assert_eq!(run_owed_copies(&provider), 0, "the text that was given up");
+}
+
+/// The versions of a file, with the time `at` of Drive in the answer.
+fn dated_versions(transport: &ScriptedHttpTransport, at: &str, listed: &str) {
+    let date = format!("Mon, 23 Nov 2026 {at} GMT");
+    transport.push_response_with_headers(200, listed.to_string(), vec![("Date".to_string(), date)]);
+}
+
+/// Another device saves the text of an upload with no answer on purpose, and the check
+/// of that upload takes its version for the late one. Then the late write comes over a
+/// third text of that device. The engine names the upload, and that text gets a copy,
+/// whichever of its two dates Drive gives the late write. With the early one, the text
+/// from before all of them can get a copy too: the list cannot tell it apart.
+#[test]
+fn a_late_write_after_the_same_text_by_another_device_keeps_what_it_went_over() {
+    let (ours, last, theirs) = (md5("our edit"), md5("last edit"), md5("their edit"));
+    let before = md5("the text before");
+    for (late_at, texts) in [
+        ("2026-11-23T10:15:20.000Z", vec!["their edit"]),
+        (
+            "2026-11-23T10:00:06.000Z",
+            vec!["the text before", "their edit"],
+        ),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, _) = after_an_upload_with_no_answer(&transport);
+        let the_same_text = ("r1", ours.as_str(), "2026-11-23T10:10:00.000Z");
+        poll(&provider, &transport, &[], FEED_WITH_THE_DOC);
+        let listed = versions(&[BASE, the_same_text]);
+        let requests = poll(&provider, &transport, &[listed], FEED);
+        assert_eq!(requests, 2, "the versions and the feed: the check ends");
+
+        a_save_lands(&provider, &transport, &ours, "last edit", "own-v2");
+        let own = ("own-v2", last.as_str(), "2026-11-23T10:11:00.000Z");
+        let listed = versions(&[BASE, the_same_text, own]);
+        let requests = poll(&provider, &transport, &[listed], FEED);
+        assert_eq!(requests, 2, "the check of that save");
+        provider.take_follow_up_changes();
+
+        // The upload left at 10:00:03, and the versions are read at 10:16:03.
+        let listed = by_their_times(vec![
+            (BASE.0, &before, BASE.2),
+            the_same_text,
+            own,
+            ("r3", &theirs, "2026-11-23T10:15:00.000Z"),
+            ("r4", &ours, late_at),
+        ]);
+        let path = RemotePath::new("doc.txt").expect("path");
+        let sent_after = SystemTime::now() - Duration::from_secs(16 * 60);
+        provider.note_unrecorded_write(&path, &last, &ours, "dev-op-doc", Some(sent_after));
+        let started = started_records(&provider).len();
+        assert_eq!(started, 1, "the upload has a check again");
+        dated_versions(&transport, "10:16:03", &versions(&listed));
+        transport.push_response(200, doc_under_the_name("r4", &ours, "dev-op-doc"));
+        transport.push_response(200, FEED);
+        for text in &texts {
+            transport.push_response(200, r#"{"files":[]}"#);
+            transport.push_response(200, *text);
+            transport.push_response(200, r#"{"id":"copy-id"}"#);
+        }
+        provider.poll_changes(Some("t1"), 100).expect("poll");
+        let copies = run_owed_copies(&provider);
+        assert_eq!(copies, texts.len(), "late at {late_at}");
+        assert_eq!(copies_of_their_edit(&transport), 1, "late at {late_at}");
+    }
+}
