@@ -1606,6 +1606,13 @@ impl StagedExecutor {
         ended
     }
 
+    /// Whether a transfer that the provider owes runs, or waits for its next try.
+    #[cfg(test)]
+    pub(crate) fn owes_a_transfer(&self) -> bool {
+        let waits = self.owed_transfer_waits_until;
+        self.owed_transfer.is_some() || waits.is_some_and(|until| self.clock.now() < until)
+    }
+
     /// Whether a transfer that the provider owes waits for room in the
     /// cloud: it has no queue row that says so.
     pub fn owed_transfer_waits_for_cloud_room(&self) -> bool {

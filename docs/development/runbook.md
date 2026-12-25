@@ -339,7 +339,8 @@ part. A run of `search.yml` gives each red one as a file of its own.
 
 1. **Find the red run in the log.** It begins with `RED <words>` and ends with
    `END <words>`. The words are the seed, the order, the delay of the feed,
-   whether requests fail and uploads go in parts, and the steps. When the device was away, they end with
+   whether requests fail (`true4`: one in four writes gets no answer) and uploads go in
+   parts, and the steps. When the device was away, they end with
    the step before which it left, the hours, how, and whether the feed knew its
    old place. The first seed of the whole run is in
    the line `<n> seeds from <first>`.
@@ -351,6 +352,12 @@ part. A run of `search.yml` gives each red one as a file of its own.
      explains it` marks the moment.
    - `DIFFERENT`: the two sides do not hold the same after a whole scan, and
      Vapor asks nothing about it.
+   - `SWAPPED` and `TRASHED`: a move of Vapor took the cloud object of an equal file. That
+     fault is known and open, so a run with nothing else begins with `KNOWN` in place of
+     `RED`, and counts on its own. After `SWAPPED` a file has the object of the other
+     one: no text is lost, but the versions and the sharing go to the wrong file. After
+     `TRASHED` one of the two is in the trash of this device, and the text of both stands
+     on both sides. When one of these does not hold, it is `LOST`.
    - `RESTLESS`: the work does not end.
    - `NO END`: the run itself did not come to an end in two minutes. The lines below
      say for each thread of the process whether it runs (`R`) or waits (`S`), and where
@@ -369,9 +376,10 @@ part. A run of `search.yml` gives each red one as a file of its own.
    of its own in `core/daemon/src/runtime_drive_model_tests.rs`. The tests there
    show how: a request is held at the gate while the other steps happen.
    `./scripts/perf.sh --replay "<words>"` runs the same steps 100 times in other
-   orders, prints the trace of each red one, and says how many were red. Give it the
-   `VAPOR_DRIVE_MODEL_FAULTS` and `VAPOR_DRIVE_MODEL_STRICT` of the search, or other
-   requests fail.
+   orders, prints the trace of the first three red ones, and says how many were red.
+   Give it the `VAPOR_DRIVE_MODEL_STRICT` of the search.
+5. **Put the words into `core/daemon/tests/drive_model_red_runs.txt`,** with `all` for
+   the steps. A search with `red_again` runs each line of it again in many orders.
 
 A green run says that no content was lost and that both sides hold the same. It
 does not say that each file is at the right place. When a trace shows a `PATCH`

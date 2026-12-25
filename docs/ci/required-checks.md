@@ -205,8 +205,8 @@ to scripts.
   - `./scripts/soak.sh`, one cell per matrix entry
 - Search workflow (`.github/workflows/search.yml`)
   - trigger: `workflow_dispatch` only; no gate
-  - up to ten `ubuntu-latest` machines at the same time, up to 300 minutes each
-  - inputs: `minutes`, `machines`, `seed`, `orders` (for each seed), `faults` (one in this many writes gets no answer), `strict`
+  - up to 18 `ubuntu-latest` machines at the same time, up to 300 minutes each
+  - inputs: `minutes`, `machines`, `seed`, `orders` (for each seed), `red_again` (each program that was ever red, and no new seeds), `faults` (one in this many writes gets no answer), `strict`
   - `./scripts/perf.sh --search`
 - Release workflow (`.github/workflows/release.yml`)
   - trigger: pushed `v*` tags
