@@ -563,9 +563,10 @@ pub struct StagedExecutor {
     /// What the look for a folder that this device renamed found so
     /// far, so that the files of one folder do not ask one by one.
     folder_pairs: crate::remote_move::FolderPairs,
-    /// The moves of folders that wait for the changes feed, each by the
-    /// path on this device. Memory only: a daemon that starts again
-    /// tries the move again, and gives the feed the same waits.
+    /// The moves of folders that wait for the changes feed, or that go out next with
+    /// the id that the files of the folder gave, each by the path on this device.
+    /// Memory only: a daemon that starts again tries the move again, and gives the
+    /// feed the same waits.
     folder_moves_waiting: BTreeMap<PathBuf, FolderMoveWait>,
     /// The reads of the cloud root's identity, shared by the workers.
     root_identity: Arc<crate::provider_jobs::RootIdentityReads>,
@@ -650,6 +651,10 @@ struct FolderMoveWait {
     /// file whose removal from the cloud the feed reported. A second
     /// refusal is final.
     refused_look: Option<u64>,
+    /// The id that the last look at the files of the folder gave
+    /// ([`MoveSource::Files`]). The move goes out with it. When another folder is at the
+    /// old name by then, the id goes and the files are asked again.
+    id: Option<String>,
 }
 
 /// What is in work at the two names of a folder whose move in the
@@ -906,8 +911,8 @@ enum ActiveStage {
         op_id: String,
         /// The id of the folder, when a record says that its move is out.
         on_record: Option<String>,
-        /// Whether the worker looked at the files of the folder by
-        /// their ids before the move.
+        /// Whether the files of the folder said which one it is: the index has no id
+        /// for it.
         looked_at_its_files: bool,
     },
     /// A worker copies a discarded item to the trash on another
@@ -2144,7 +2149,11 @@ impl StagedExecutor {
                         report.retried += 1;
                         return Ok(None);
                     }
-                    let looked_at_its_files = matches!(source, MoveSource::Files(_));
+                    let looked_at_its_files = matches!(source, MoveSource::Files { .. });
+                    let source = match self.id_that_its_files_gave(&respelling) {
+                        Some(id) if looked_at_its_files => MoveSource::Id(id),
+                        _ => source,
+                    };
                     self.respells_running
                         .insert(respelling.old.clone(), respelling.new.clone());
                     let op_id = allocate_op_id(env, &intent, now);
@@ -3365,6 +3374,12 @@ impl StagedExecutor {
                 // The provider's own record of the move is saved with this tick.
                 if let Some(id) = &on_record {
                     state_db.end_move_asked(id, &op_id)?;
+                }
+                if let ProviderJobOutcome::MoveSourceHasId { id } = outcome {
+                    self.keep_the_id_that_its_files_gave(state_db, respelling, id, now);
+                    state_db.requeue_leased(intent.id, now, None)?;
+                    report.retried += 1;
+                    return Ok(None);
                 }
                 let waits = self
                     .folder_moves_waiting
@@ -6200,6 +6215,10 @@ impl StagedExecutor {
     ) {
         self.folder_moves_waiting
             .retain(|_, wait| move_is_still_owed(state_db, &wait.respelling));
+        // After a refused look, the files say again which folder it is.
+        let id = self
+            .id_that_its_files_gave(&respelling)
+            .filter(|_| refused_look.is_none());
         self.folder_moves_waiting.insert(
             respelling.new.clone(),
             FolderMoveWait {
@@ -6207,8 +6226,41 @@ impl StagedExecutor {
                 until,
                 waits,
                 refused_look,
+                id,
             },
         );
+    }
+
+    /// Keeps the id of the folder of `respelling`, so that its move can go on record.
+    /// The waits of the move so far stay.
+    fn keep_the_id_that_its_files_gave(
+        &mut self,
+        state_db: &DurableStateDb,
+        respelling: Respelling,
+        id: String,
+        now: SystemTime,
+    ) {
+        let waits = &mut self.folder_moves_waiting;
+        waits.retain(|_, wait| move_is_still_owed(state_db, &wait.respelling));
+        let before = waits.remove(&respelling.new);
+        let before = before.filter(|wait| wait.respelling == respelling);
+        waits.insert(
+            respelling.new.clone(),
+            FolderMoveWait {
+                respelling,
+                until: now,
+                waits: before.as_ref().map_or(0, |wait| wait.waits),
+                refused_look: before.and_then(|wait| wait.refused_look),
+                id: Some(id),
+            },
+        );
+    }
+
+    fn id_that_its_files_gave(&self, respelling: &Respelling) -> Option<String> {
+        self.folder_moves_waiting
+            .get(&respelling.new)
+            .filter(|wait| wait.respelling == *respelling)
+            .and_then(|wait| wait.id.clone())
     }
 
     /// Whether the move of `respelling` waited for the feed after a look
@@ -6856,6 +6908,7 @@ fn a_job_that_sent_requests_ended(outcome: &ProviderJobOutcome) -> bool {
             | ProviderJobOutcome::Move(_)
             | ProviderJobOutcome::MoveMadeEarlier { .. }
             | ProviderJobOutcome::MoveNameIsThere { .. }
+            | ProviderJobOutcome::MoveSourceHasId { .. }
             | ProviderJobOutcome::MoveSourceMissing { .. }
             | ProviderJobOutcome::TransferCompleted { .. }
             | ProviderJobOutcome::LandingHeld { .. }
@@ -7232,7 +7285,10 @@ fn what_the_index_holds_for(
     Ok(Some(if files.is_empty() {
         MoveSource::NoId
     } else {
-        MoveSource::Files(files)
+        MoveSource::Files {
+            files,
+            id_first: env.sync_mode == vapor_shared::SyncMode::TwoWay,
+        }
     }))
 }
 

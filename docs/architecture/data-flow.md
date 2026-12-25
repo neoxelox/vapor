@@ -2059,7 +2059,9 @@ reads one. The sync index holds the id of each synced file
 A file gets its id when a transfer of it ends. A folder gets its id
 when a scan compares a folder that is on both sides, and at the first
 transfer into it. The outcome of a transfer names the folders on its
-way that it found or made (`TransferOutcome::folder_ids`). The engine
+way that it found or made (`TransferOutcome::folder_ids`). An upload to
+Google Drive names only the folder of its file when another one walked
+there a moment before. The engine
 records the id of each one that the index knows nothing of: no id, and
 no row under it but the one of the transfer. A folder whose
 rows the index holds with no id for it keeps them to compare with: a
@@ -2668,8 +2670,10 @@ another id where it holds the entry, the cloud moved another object:
 one that took the old path after the entry left it. Nothing pairs,
 and the device works file by file. Nothing pairs either when the index
 holds no id there to compare. A folder that a transfer made or brought
-has its id at once (**Ids** above), so this holds for a folder whose rows came
-before its id, and for one that a move of a file made on its way:
+has its id at once (**Ids** above), but for a folder that holds only
+folders, which no transfer may have named in time. So this holds for a
+folder whose rows came before its id, and for one that a move of a file
+made on its way:
 until the next scan sees it on both sides, a cloud rename of it goes
 file by file. The folder here is a new one then, and the old folder,
 when it holds only files that the OS wrote, goes to the trash with them
@@ -3059,7 +3063,13 @@ holds under another name than its cloud name is left out. Another
 object, or nothing in the index to compare it with, means no move. The
 request names the folder that the look found, so another folder that
 takes the old name after the look does not move. A look that finds
-nothing ends the move, on every provider. Where the cloud has no id for
+nothing ends the move, on every provider. In a cloud that is no folder of
+this device, a folder with no id in the index moves in two steps in
+`two-way`. The look at its files moves nothing, and gives the id that the
+cloud has for the folder. The engine
+plans the move again at once, with that id, so the move is on record
+before its request goes out, like each other one. The id is kept in
+memory only, for this one move. Where the cloud has no id for
 a folder, as on a network share, nothing tells the two apart, and the
 cloud can change the folder in the time between the look and the move.
 While the move is owed, no
@@ -3103,7 +3113,10 @@ put in the queue, and its refusal is final. The files left need the
 same share as the pairing of a renamed folder (12 of 16, rounded up
 for fewer): with fewer, the look refuses, and the folder goes file by
 file. The first look leaves out no file: a removal in the queue is a
-reason to look again, not to move.
+reason to look again, not to move. When another folder is at the old
+name by the time of the second step, the refusal counts as one of the
+look: the files are asked one more time, and after that the folder goes
+file by file.
 After the last wait, or at once for a name that is taken, the executor
 removes the `name_carries` row and leaves the index rows where they
 are. In `two-way` and in `push-only` each file

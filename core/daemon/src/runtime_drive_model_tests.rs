@@ -8325,6 +8325,31 @@ fn a_late_move_into_a_folder_in_the_trash_takes_nothing_along() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// What moves, where to, and whether the index has its id.
+const WHAT_MOVES: [(&str, &str, bool); 4] = [
+    ("lib/a", "src/h0", true),
+    ("lib/a/index.js", "src/h0.js", true),
+    ("lib", "src/h0", true),
+    ("lib", "src/h0", false),
+];
+
+/// A device in sync. `lib` holds only folders, so some orders of the first sync leave it
+/// with no id in the index until the next scan. The engine knows it by its files then.
+fn in_sync_where_the_index_has(an_id: bool, name: &str) -> Run {
+    (1..=200)
+        .map(Run::in_sync_after)
+        .find(|run| the_index_has_an_id(run, name) == an_id)
+        .expect("a first sync that leaves it so")
+}
+
+fn the_index_has_an_id(run: &Run, name: &str) -> bool {
+    let state_db = run.device.runtime().state_db();
+    let here = run.device.local(name);
+    let folder = state_db.synced_folder_id(&here).expect("read");
+    let file = state_db.sync_index(&here).expect("read");
+    folder.is_some() || file.is_some_and(|row| row.remote_id.is_some())
+}
+
 /// The daemon ends in the moment when the request of a move went out, and Google Drive
 /// makes the move after the next start. By then another device saved something in what
 /// moves, and removed the folder that the move names. The start knows the move, and the
@@ -8334,13 +8359,14 @@ fn a_late_move_into_a_folder_in_the_trash_takes_nothing_along() {
 fn a_late_move_takes_no_save_along_when_the_daemon_ends_in_that_moment() {
     let mut wrong = String::new();
     let path = |name: &str| name.to_string();
-    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
+    for (from, to, has_an_id) in WHAT_MOVES {
         for end in ["a crash", "a crash after one tick", "a quit"] {
-            let mut run = Run::in_sync();
+            let mut run = in_sync_where_the_index_has(has_an_id, from);
             let object = run.drive.book().at(from).expect("the object");
             run.step(Who::Here, &Step::Rename(path(from), path(to)));
             let moves = format!("PATCH files/{object} to");
             run.reaches(&moves, None, 250);
+            assert_eq!(the_index_has_an_id(&run, from), has_an_id, "{from}");
             run.step(Who::Cloud, &write("lib/a/index.js", "own c00001"));
             run.step(Who::Cloud, &Step::Remove(path("src")));
             run.let_go(run.waiting(&moves), Fault::Late(6_000));
@@ -8351,7 +8377,7 @@ fn a_late_move_takes_no_save_along_when_the_daemon_ends_in_that_moment() {
             }
             run.restart();
             for line in run.judge() {
-                wrong += &format!("\n{from}, {end}: {line}");
+                wrong += &format!("\n{from}, has an id {has_an_id}, {end}: {line}");
             }
         }
     }
@@ -8364,8 +8390,8 @@ fn a_late_move_takes_no_save_along_when_the_daemon_ends_in_that_moment() {
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_move_leaves_only_when_a_tick_saved_its_record() {
     let path = |name: &str| name.to_string();
-    for (from, to) in [("lib/a", "src/h0"), ("lib/a/index.js", "src/h0.js")] {
-        let mut run = Run::in_sync();
+    for (from, to, has_an_id) in WHAT_MOVES {
+        let mut run = in_sync_where_the_index_has(has_an_id, from);
         let object = run.drive.book().at(from).expect("the object");
         let prefix = constants::state::MOVE_ASKED_KEY_PREFIX;
         let record = constants::state::request_on_record_key(prefix, &object);

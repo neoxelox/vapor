@@ -759,7 +759,11 @@ impl Provider for IdProvider {
         self.inner.name()
     }
     fn capabilities(&self) -> ProviderCapabilities {
-        self.inner.capabilities()
+        ProviderCapabilities {
+            // One that gives each file an id stands for a cloud service.
+            cloud_on_device: self.cloud.book().without_ids,
+            ..self.inner.capabilities()
+        }
     }
     fn content_hash_algorithm(&self) -> vapor_providers::HashAlgorithm {
         self.inner.content_hash_algorithm()
@@ -4541,6 +4545,158 @@ fn another_folder_at_the_old_name_is_not_moved_after_the_feed_says_what_left() {
             .is_empty()
     );
     assert_eq!(device.runtime().conflict_count(), 0);
+}
+
+/// Calls `change` right after the next look at the files of `Photos` read the last one.
+fn after_the_next_look_at_the_files(
+    device: &IdCloud,
+    change: impl FnOnce(&IdCloud) + Send + 'static,
+) {
+    let last = "Photos/a.jpg";
+    let mut book = device.book();
+    let next = book.stats.get(last).copied().unwrap_or_default() + 1;
+    book.after_stat = Some((last.to_string(), next, Box::new(change)));
+}
+
+/// The files of a folder with no id in the index say which folder it is, and then its
+/// move goes out with the id that they gave. Another device puts another folder there
+/// between the two.
+#[test]
+fn another_folder_that_comes_between_the_look_and_the_move_is_not_moved() {
+    let mut device = device_whose_folders_have_no_id(PHOTOS);
+    let before = device.cloud.traffic();
+    let removed = Arc::new(Mutex::new(Vec::new()));
+    let told = removed.clone();
+    after_the_next_look_at_the_files(&device.cloud, move |cloud| {
+        for file in ["Photos/a.jpg", "Photos/2026/b.jpg"] {
+            let id = cloud.remove_with_no_feed_entry(file);
+            told.lock().expect("lock").push((file, id));
+        }
+        std::fs::remove_dir_all(cloud.root.join("Photos")).expect("cloud folder");
+        cloud.book().forget("Photos");
+        std::fs::create_dir_all(cloud.root.join("Photos")).expect("another folder");
+    });
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    // The refusal counts as one after a look at the files.
+    tick_until_the_folder_move_waits_for_the_feed(&mut device);
+    assert!(device.cloud.book().after_stat.is_none(), "it looked");
+
+    for (file, id) in std::mem::take(&mut *removed.lock().expect("lock")) {
+        device.cloud.announce_removal(file, id, device.cloud.now());
+    }
+    device
+        .cloud
+        .create("Photos/c.jpg", b"a photo of the other device");
+    device.converge();
+    assert_eq!(traffic_since(&device, &before), (2, 1, 0, Vec::new()));
+    let files: Vec<String> = assert_both_sides_agree(&device)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(
+        files,
+        vec![
+            "Photos/c.jpg",
+            "Pics/2026/b.jpg",
+            "Pics/a.jpg",
+            "report.txt"
+        ]
+    );
+    let state_db = device.runtime().state_db();
+    assert!(state_db.name_carries().expect("read").is_empty());
+    assert_eq!(device.runtime().conflict_count(), 0);
+}
+
+/// The folder is away at the first look, under another name of another device, and it is
+/// back at the next one. That look gives the id too, and the move goes out after a third.
+#[test]
+fn a_folder_that_comes_back_after_the_first_look_gives_its_id_first() {
+    let mut device = device_whose_folders_have_no_id(PHOTOS);
+    let before = device.cloud.traffic();
+    let aside = device.temp.path().join("another-name");
+    std::fs::rename(device.cloud.root.join("Photos"), &aside).expect("away");
+    let looks = |device: &Device| device.cloud.book().stats.get("Photos").copied();
+    let first = looks(&device).unwrap_or_default() + 1;
+    device.cloud.book().after_stat = Some((
+        "Photos".to_string(),
+        first,
+        Box::new(move |cloud| {
+            std::fs::rename(&aside, cloud.root.join("Photos")).expect("back");
+        }),
+    ));
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.converge();
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Pics"))
+    );
+    assert!(
+        looks(&device).unwrap_or_default() >= first + 2,
+        "it moved at the second look"
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 3);
+}
+
+/// The answer of the move is lost, and the feed does not tell of it yet. The next try
+/// finds the folder at its new name, by the id that its files gave.
+#[test]
+fn a_move_with_a_lost_answer_is_found_by_the_id_that_the_files_gave() {
+    let mut device = device_whose_folders_have_no_id(PHOTOS);
+    let before = device.cloud.traffic();
+    device.cloud.book().next_move = Some(MoveFault::MadeAndTheAnswerLost);
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    for _ in 0..40 {
+        if device.cloud.book().next_move.is_none() {
+            break;
+        }
+        device.tick(1_000);
+    }
+    let late = device.cloud.book().feed.pop().expect("the feed has it");
+    assert!(matches!(late.kind, RemoteChangeKind::Moved { .. }));
+    let hashes = device.cloud.book().hashes;
+    device.converge();
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Pics"))
+    );
+    assert_eq!(device.cloud.book().hashes, hashes, "no file was compared");
+    assert!(device.has_row("Pics/a.jpg") && !device.has_row("Photos/a.jpg"));
+    device.cloud.book().feed.push(late);
+    device.converge();
+    assert_eq!(assert_both_sides_agree(&device).len(), 3);
+    let state_db = device.runtime().state_db();
+    assert!(state_db.name_carries().expect("read").is_empty());
+}
+
+/// Another folder has the same files each time. After the first refusal the files are
+/// asked one more time, and after a second one they go one by one.
+#[test]
+fn a_folder_that_is_another_one_after_each_look_goes_file_by_file() {
+    for refusals in [1, 2] {
+        let mut device = device_whose_folders_have_no_id(PHOTOS);
+        let before = device.cloud.traffic();
+        after_the_next_look_at_the_files(&device.cloud, move |cloud| {
+            cloud.book().ids.remove("Photos");
+            if refusals == 2 {
+                after_the_next_look_at_the_files(cloud, |cloud| {
+                    cloud.book().ids.remove("Photos");
+                });
+            }
+        });
+        std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+        device.converge();
+        assert!(device.cloud.book().after_stat.is_none(), "it looked");
+        let (_, _, _, moves) = traffic_since(&device, &before);
+        let as_one = moves == one_move("Photos", "Pics");
+        assert_eq!(as_one, refusals == 1, "{refusals}: {moves:?}");
+        let files = assert_both_sides_agree(&device);
+        let names: Vec<&str> = files.iter().map(|(file, _)| file.as_str()).collect();
+        assert_eq!(names, vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]);
+        let state_db = device.runtime().state_db();
+        assert!(state_db.name_carries().expect("read").is_empty());
+        assert_eq!(state_db.failed_depth().expect("failed"), 0);
+        assert_eq!(device.runtime().conflict_count(), 0);
+    }
 }
 
 #[test]

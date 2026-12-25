@@ -575,9 +575,16 @@ impl FileMark {
 pub(crate) enum MoveSource {
     /// The id of the object.
     Id(String),
-    /// A folder whose id the index does not hold: each first file under
-    /// it that something tells, at its cloud path. Never empty.
-    Files(Vec<(RemotePath, FileMark)>),
+    /// A folder whose id the index does not hold.
+    Files {
+        /// Each first file under it that something tells, at its cloud path. Never
+        /// empty.
+        files: Vec<(RemotePath, FileMark)>,
+        /// In `two-way` a move goes on record by the id of its object before the request
+        /// leaves. So where the cloud can make a move late, the worker moves nothing and
+        /// answers with the id of the folder.
+        id_first: bool,
+    },
     /// A file on a backend that gives its files no id. It moves only as the
     /// last sync left it: with any other content it can be another file that
     /// has the name now. With `None` the index says too little about it, and
@@ -762,6 +769,11 @@ pub(crate) enum ProviderJobOutcome {
     /// something under the new one too.
     MoveNameIsThere {
         error: ProviderError,
+    },
+    /// Nothing moved. The folder that the engine named by its files has this id
+    /// ([`MoveSource::Files`]).
+    MoveSourceHasId {
+        id: String,
     },
     /// A move found no object under its old name, and its job asked
     /// for the identity of the cloud root in that case.
@@ -1427,26 +1439,32 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             folder_known,
             rests_on,
         } => match (
-            the_files_of_the_pair_are_the_synced_ones(
-                &context,
-                &from,
-                rests_on.as_deref(),
-                &may_hash,
-            )
-            .and_then(|()| {
-                move_unless_made(
-                    context.provider.as_ref(),
-                    &from,
-                    &to,
-                    &op_id,
-                    &source,
-                    folder_known.as_ref(),
-                )
-            }),
+            id_that_goes_on_record_first(context.provider.as_ref(), &from, &source).and_then(
+                |id| {
+                    if let Some(id) = id {
+                        return Ok(MoveDone::NotYet { id });
+                    }
+                    the_files_of_the_pair_are_the_synced_ones(
+                        &context,
+                        &from,
+                        rests_on.as_deref(),
+                        &may_hash,
+                    )?;
+                    move_unless_made(
+                        context.provider.as_ref(),
+                        &from,
+                        &to,
+                        &op_id,
+                        &source,
+                        folder_known.as_ref(),
+                    )
+                },
+            ),
             cloud_root_if_missing,
         ) {
             (Ok(MoveDone::Earlier { op_id }), _) => ProviderJobOutcome::MoveMadeEarlier { op_id },
             (Ok(MoveDone::NameIsThere(error)), _) => ProviderJobOutcome::MoveNameIsThere { error },
+            (Ok(MoveDone::NotYet { id }), _) => ProviderJobOutcome::MoveSourceHasId { id },
             (Err(error), Some(cloud_root))
                 if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
             {
@@ -1719,6 +1737,27 @@ enum MoveDone {
     Earlier { op_id: Option<String> },
     /// The object is at the old name, and the new name is taken.
     NameIsThere(ProviderError),
+    /// Nothing moved: the engine puts this id on record first.
+    NotYet { id: String },
+}
+
+/// Whether the move of the folder that `source` names by its files waits for a record of
+/// its id. A cloud folder on a disk of this device makes no move late.
+fn waits_for_a_record(provider: &dyn Provider, source: &MoveSource) -> bool {
+    matches!(source, MoveSource::Files { id_first: true, .. })
+        && !provider.capabilities().cloud_on_device
+}
+
+/// The id of the folder at `from`, when its move waits for a record of it.
+fn id_that_goes_on_record_first(
+    provider: &dyn Provider,
+    from: &RemotePath,
+    source: &MoveSource,
+) -> Result<Option<String>, ProviderError> {
+    if !waits_for_a_record(provider, source) {
+        return Ok(None);
+    }
+    Ok(source_at(provider, from, source)?.and_then(|folder| folder.id))
 }
 
 /// Refuses a move whose pair rests on a file that has the size and the time of
@@ -1786,6 +1825,12 @@ fn move_unless_made(
             "move source {from} does not exist"
         )));
     };
+    // The folder can be back since a first look that did not find it.
+    if waits_for_a_record(provider, source)
+        && let Some(id) = &found.id
+    {
+        return Ok(MoveDone::NotYet { id: id.clone() });
+    }
     match provider.move_object(from, to, op_id, folder_known, Some(&found)) {
         Ok(()) => Ok(MoveDone::Now),
         Err(error) if error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed => {
@@ -1813,7 +1858,7 @@ fn source_at(
         }
         MoveSource::NoId if found.id.is_none() => Ok(Some(found)),
         MoveSource::NoId => refused("the index holds no id to compare the cloud object with"),
-        MoveSource::Files(files) => {
+        MoveSource::Files { files, .. } => {
             for (path, mark) in files {
                 let file = provider.stat(path)?;
                 if !file.is_some_and(|file| mark.is_of(&file)) {
