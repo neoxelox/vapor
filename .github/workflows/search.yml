@@ -32,6 +32,14 @@ on:
         description: "In one of this many seeds the device is away for hours (0 = none)"
         type: string
         default: "2"
+      parts:
+        description: "In one of this many seeds each upload goes in parts (0 = none)"
+        type: string
+        default: "4"
+      again:
+        description: "In one of this many seeds one file is saved again and again (0 = none)"
+        type: string
+        default: "4"
       strict:
         description: "Count a file as lost also when it is in the trash of the device"
         type: boolean
@@ -63,9 +71,11 @@ jobs:
           ORDERS: ${{ inputs.orders }}
           FAULTS: ${{ inputs.faults }}
           AWAY: ${{ inputs.away }}
+          PARTS: ${{ inputs.parts }}
+          AGAIN: ${{ inputs.again }}
         run: |
           set -euo pipefail
-          for name in MINUTES MACHINES SEED ORDERS FAULTS AWAY; do
+          for name in MINUTES MACHINES SEED ORDERS FAULTS AWAY PARTS AGAIN; do
             if [[ ! "${!name}" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
               echo "$name is no number: ${!name}" >&2
               exit 1
@@ -107,6 +117,8 @@ jobs:
           SEED: ${{ inputs.seed }}
           FAULTS: ${{ inputs.faults }}
           AWAY: ${{ inputs.away }}
+          PARTS: ${{ inputs.parts }}
+          AGAIN: ${{ inputs.again }}
           STRICT: ${{ inputs.strict }}
           MACHINE: ${{ matrix.machine }}
           VAPOR_DRIVE_MODEL_ORDERS: ${{ inputs.orders }}
@@ -120,6 +132,12 @@ jobs:
           fi
           if [[ "$AWAY" != "0" ]]; then
             export VAPOR_DRIVE_MODEL_AWAY="$AWAY"
+          fi
+          if [[ "$PARTS" != "0" ]]; then
+            export VAPOR_DRIVE_MODEL_PARTS="$PARTS"
+          fi
+          if [[ "$AGAIN" != "0" ]]; then
+            export VAPOR_DRIVE_MODEL_AGAIN="$AGAIN"
           fi
           if [[ "$STRICT" == "true" ]]; then
             export VAPOR_DRIVE_MODEL_STRICT=1

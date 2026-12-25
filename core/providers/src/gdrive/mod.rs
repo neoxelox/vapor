@@ -2409,6 +2409,8 @@ pub struct GoogleDriveProvider {
     own_version_listed_within: Duration,
     /// [`ENGINE_REPAIRS_WITHIN`], as a value that a test can set.
     engine_repairs_within: Duration,
+    /// [`SIMPLE_UPLOAD_MAX_BYTES`], as a value that a test can set.
+    simple_upload_max_bytes: u64,
     /// The creates of this provider whose checks are owed, and what
     /// its uploads write into at this moment ([`twins`]). An upload
     /// and the creation of a folder add to it, and the changes poll
@@ -2470,11 +2472,19 @@ impl GoogleDriveProvider {
             own_moves: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             own_version_listed_within: OWN_VERSION_LISTED_WITHIN,
             engine_repairs_within: ENGINE_REPAIRS_WITHIN,
+            simple_upload_max_bytes: SIMPLE_UPLOAD_MAX_BYTES,
             twins: Arc::default(),
             twins_running: Mutex::new(()),
             deletions: Arc::default(),
             landings: Arc::default(),
         }
+    }
+
+    /// Sends each file of more than `bytes` in parts, so that a test needs no large one.
+    #[cfg(any(test, feature = "scripted-transport"))]
+    pub fn sends_in_parts_above(mut self, bytes: u64) -> Self {
+        self.simple_upload_max_bytes = bytes;
+        self
     }
 
     /// A provider for one look into an account, with a sign-in that the
@@ -6109,6 +6119,7 @@ impl Provider for GoogleDriveProvider {
             .transpose()?;
         Ok(Box::new(GdriveUploadSession {
             state: UploadState::NotStarted,
+            simple_upload_max_bytes: self.simple_upload_max_bytes,
             tokens: self.tokens.clone(),
             twins: self.twins.clone(),
             new_in,
@@ -7410,6 +7421,8 @@ enum UploadState {
 
 struct GdriveUploadSession {
     state: UploadState,
+    /// A larger file goes in parts.
+    simple_upload_max_bytes: u64,
     tokens: Arc<TokenManager>,
     /// The folders that the upload found or made on its way
     /// ([`TransferOutcome::folder_ids`]).
@@ -8231,7 +8244,7 @@ impl TransferSession for GdriveUploadSession {
         match &self.state {
             UploadState::Done => unreachable!("step called after completion"),
             UploadState::NotStarted => {
-                if self.total_bytes <= SIMPLE_UPLOAD_MAX_BYTES {
+                if self.total_bytes <= self.simple_upload_max_bytes {
                     return Ok(TransferStep::Completed(self.simple_multipart()?));
                 }
                 self.stop_if_the_file_is_another_version()?;

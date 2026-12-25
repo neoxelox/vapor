@@ -378,15 +378,18 @@ random work on Google Drive).
 |---|---|
 | `VAPOR_DRIVE_MODEL_SECONDS`, `VAPOR_DRIVE_MODEL_SEEDS` | Runs seeds for that long, or that many. Without both, 8 seeds run |
 | `VAPOR_DRIVE_MODEL_SEED`, `VAPOR_DRIVE_MODEL_THREADS` | The first seed, and how many runs go on at the same time |
-| `VAPOR_DRIVE_MODEL_ORDERS` | In how many orders the requests of each seed run |
+| `VAPOR_DRIVE_MODEL_ORDERS` | In how many orders the requests of each seed run. With more than one, only seeds with work on both sides and at least 12 steps run |
 | `VAPOR_DRIVE_MODEL_FAULTS` | Each seed has requests that fail, and one in this many writes loses its answer or lands late. Without it, a third of the seeds has such requests, and there one in 12 fails in some way |
 | `VAPOR_DRIVE_MODEL_AWAY` | In one of this many seeds this device is away for 1, 30, or 72 hours: stopped, asleep, or with no connection. It mostly leaves with a write on its way. The other device works on, and in one of four such seeds the old place in the feed is lost |
+| `VAPOR_DRIVE_MODEL_PARTS` | In one of this many seeds each upload goes in two requests, as a large file does: one opens it, and one brings the content |
+| `VAPOR_DRIVE_MODEL_AGAIN` | In one of this many seeds the user also saves one file two or three times and then gives it another name, with other work, and maybe a stop or an absence, in between |
 | `VAPOR_DRIVE_MODEL_STRICT` | Each file counts, also when its content is in another file or in the trash of this device |
 | `VAPOR_DRIVE_MODEL_LATE` | A file that is old until the next whole scan is red too |
 
 `scripts/perf.sh` runs seeds for four minutes from a new first seed each time
 (`VAPOR_PERF_DRIVE_MODEL_SECONDS`), and prints that seed. It counts strictly, and
-in one of four seeds the device is away.
+in one of four seeds the device is away, in one of four uploads go in parts, and in
+one of four the user saves one file again and again.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 
