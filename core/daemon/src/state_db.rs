@@ -2282,7 +2282,14 @@ impl DurableStateDb {
             .iter()
             .map(|(op_id, hash)| (op_id.clone(), hash.clone(), recorded_at(op_id)))
             .collect();
+        let stored = (stored.as_ref())
+            .and_then(|record| constants::state::parse_upload_record(&record.value));
+        let landed = (stored.into_iter().flat_map(|(_, stored)| stored))
+            .filter(|(op_id, _, _)| op_id.is_empty())
+            .max_by_key(|(_, _, at_ms)| *at_ms);
         uploads.truncate(constants::state::UPLOAD_RECORDS_PER_PATH);
+        // What landed last has a place of its own: no number of tries pushes it out.
+        uploads.extend(landed.map(|(_, hash, at_ms)| (String::new(), hash.to_string(), at_ms)));
         let mut value = constants::state::upload_record_value(&path_text, &uploads);
         while value.len() > constants::state::MAX_STATE_VALUE_LENGTH && uploads.len() > 1 {
             uploads.pop();
@@ -2307,20 +2314,47 @@ impl DurableStateDb {
         path: &Path,
         op_id: &str,
     ) -> Result<(), StateDbError> {
+        self.end_upload_of_record(path, op_id, false)
+    }
+
+    /// The upload `op_id` of `path` landed, and its folder left the cloud after that.
+    /// The record keeps only what it sent, with no op-id: its outcome is known, so it is
+    /// no evidence for a removal, and the provider has nothing to look for.
+    pub fn keep_what_an_upload_sent(
+        &mut self,
+        path: &Path,
+        op_id: &str,
+    ) -> Result<(), StateDbError> {
+        self.end_upload_of_record(path, op_id, true)
+    }
+
+    /// Ends what [`Self::keep_what_an_upload_sent`] kept.
+    pub fn forget_what_landed(&mut self, path: &Path) -> Result<(), StateDbError> {
+        self.end_upload_of_record(path, "", false)
+    }
+
+    fn end_upload_of_record(
+        &mut self,
+        path: &Path,
+        op_id: &str,
+        keeps_the_hash: bool,
+    ) -> Result<(), StateDbError> {
         let Some(record) = upload_record_of(&self.connection, &path_to_text(path)?)? else {
             return Ok(());
         };
         let Some((_, uploads)) = constants::state::parse_upload_record(&record.value) else {
             return Ok(());
         };
-        let kept: Vec<(String, String, i64)> = uploads
-            .iter()
-            .filter(|(recorded, _, _)| *recorded != op_id)
-            .map(|(recorded, hash, at_ms)| (recorded.to_string(), hash.to_string(), *at_ms))
-            .collect();
-        if kept.len() == uploads.len() {
+        if !uploads.iter().any(|(recorded, _, _)| *recorded == op_id) {
             return Ok(());
         }
+        let kept: Vec<(String, String, i64)> = (uploads.iter())
+            .filter(|(recorded, _, _)| keeps_the_hash || *recorded != op_id)
+            .map(|(recorded, hash, at_ms)| {
+                let op_id = if *recorded == op_id { "" } else { recorded };
+                (op_id.to_string(), hash.to_string(), *at_ms)
+            })
+            .collect();
         if kept.is_empty() {
             return delete_upload_records(&self.connection, std::slice::from_ref(&record));
         }
@@ -3373,6 +3407,9 @@ pub struct UploadRecord {
     /// Newest first: the op-id of each upload and the content hash of
     /// what it sent.
     pub uploads: Vec<(String, String)>,
+    /// The content hash of each upload that landed in a folder which left the cloud after
+    /// that ([`DurableStateDb::keep_what_an_upload_sent`]).
+    pub landed: Vec<String>,
     /// When the last of them was recorded.
     pub recorded_at: SystemTime,
     /// When each upload was recorded, in the order of `uploads`.
@@ -3386,10 +3423,15 @@ impl UploadRecord {
     ) -> Result<Self, StateDbError> {
         let mut record = Self {
             uploads: Vec::with_capacity(uploads.len()),
+            landed: Vec::new(),
             recorded_at,
             recorded_times: Vec::with_capacity(uploads.len()),
         };
         for (op_id, hash, at_ms) in uploads {
+            if op_id.is_empty() {
+                record.landed.push(hash.to_string());
+                continue;
+            }
             record.uploads.push((op_id.to_string(), hash.to_string()));
             record.recorded_times.push(millis_to_system_time(at_ms)?);
         }
@@ -11912,6 +11954,34 @@ mod tests {
             let op_ids = record.uploads.into_iter().map(|(op_id, _)| op_id).collect();
             (op_ids, record.recorded_at)
         })
+    }
+
+    /// A save that landed in a folder which left stays on record however many tries come
+    /// after it, and it takes no place of theirs. Of two such saves the last one counts.
+    #[test]
+    fn what_landed_last_stays_on_record_next_to_the_tries() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let file = PathBuf::from("/tmp/vapor-root/a.txt");
+        for number in 1..=8 {
+            let op_id = format!("op-{number}");
+            let mut uploads = vec![(op_id.clone(), format!("hash-{number}"))];
+            let earlier = database.upload_record(&file).expect("read");
+            uploads.extend(earlier.into_iter().flat_map(|record| record.uploads));
+            (database.set_upload_record(&file, &uploads, timestamp_ms(number))).expect("a try");
+            if number <= 2 {
+                (database.keep_what_an_upload_sent(&file, &op_id)).expect("its folder left");
+            }
+        }
+        let tries = ["op-8", "op-7", "op-6", "op-5"].map(str::to_string);
+        let on_record = |database: &DurableStateDb| {
+            let record = database.upload_record(&file).expect("read");
+            record.expect("a record").landed
+        };
+        assert_eq!(recorded(&database, &file).expect("a record").0, tries);
+        assert_eq!(on_record(&database), ["hash-2"]);
+        database.forget_what_landed(&file).expect("it ends");
+        assert_eq!(recorded(&database, &file).expect("a record").0, tries);
+        assert!(on_record(&database).is_empty());
     }
 
     #[test]

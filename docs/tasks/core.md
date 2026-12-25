@@ -561,6 +561,36 @@ Vapor's trash off, such a file is gone at once.
       sleep of 30 hours, and the cause is from reading the code. Done
       when a test forces the order, with an answer and with none, and the
       save is on both sides. 2026-12-25.
+- [ ] P-256 (fault) Keep the text of now in four rare orders after a save
+      whose folder left the cloud. Google Drive only. The user saves a file, the
+      save lands, and another device removes its folder or replaces it right
+      after that. The user takes the save back, so the file has its older text
+      again. When the folder or a copy of it comes back in its place, Vapor
+      knows the save by its text and keeps the text of now
+      (`can_be_a_copy_of_an_upload` in `core/daemon/src/executor.rs`). Four
+      orders are left. In the first three the save replaces the text of now:
+      1. The other device takes the folder out of the trash and gives it another
+         name, before this device followed the removal. The rename here gives the
+         index row a new time, and what Vapor kept of the save is then older than
+         the row (`touch_sync_index_tree`, which `core/daemon/src/remote_move.rs`
+         calls). From reading the code.
+      2. The save itself got no answer, and a copy with no tag of this device
+         takes the place of the folder. Vapor knows a save with no answer only by
+         its tag. It is so on purpose: by its text alone, another synced file that
+         gets this name would count as the save. From reading the code.
+      3. This device followed the removal of the folder first, so the text of now
+         is in the trash of this device. Then the folder comes back with the save.
+         Forced on the model of Google Drive: 3 of 135 orders in which the folder
+         comes out of the trash.
+      4. The user has the text of the save in a second synced file too, and
+         another device moves that file to the name in the same seconds. A scan
+         gives the row the id of the moved file, so the file here goes over it.
+         The text stays in the version history of Google Drive, and the second
+         file probably goes to the trash of this device. From reading the code.
+      A new file that is saved again in that moment can also get a conflict copy
+      that nobody needs. After the first release. Done when a test holds each of
+      the four orders, and each text stays in a file, or is in the trash of this
+      device with a line in the log that says so. 2026-12-25.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
