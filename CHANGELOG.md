@@ -280,6 +280,7 @@ in its pull request and in the documents under `docs/`.
 - The daemon log keeps every line after a file of it is full. From then on, lines of the daemon could go to an older file, and they were gone when that file was removed: `vapor logs` did not show them, and an error could be missing in a support report.
 - Google Drive: a save stays when the connection drops while it goes up, and another device removes or replaces its folder in the same seconds. Google Drive could store that save in the folder in the trash. Vapor counted it as synced, and the removal or the old text then came to this device.
 - When Vapor is stopped or crashes in the moment after you renamed a folder, a file that you had just deleted, on this device or in the cloud, stays deleted. It came back on both sides before.
+- Google Drive: a new file of this device that another device removes within seconds goes here too, right away. Vapor did not know yet that the removal was about that file. It stayed until the next full scan, and went back to the cloud when its folder got a new name first.
 
 ### Docs
 

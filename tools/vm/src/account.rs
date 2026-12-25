@@ -101,7 +101,8 @@ impl TestAccount {
     /// Gives each program that launchd starts in the guest from now on
     /// the OAuth client of this checkout: the installer of a build in CI
     /// has none. In the guest, and for the moment of that command, the
-    /// client is an argument of `launchctl`.
+    /// client is an argument of `launchctl`. The programs also get the log
+    /// level `debug` ([`take_client`]).
     pub(crate) fn give_client(&self, guest: &Guest) -> Result<(), Failure> {
         let client = self.run.client();
         let secret = client.client_secret.as_deref().unwrap_or_default();
@@ -135,13 +136,15 @@ impl TestAccount {
     }
 }
 
-/// The script that reads the client, one value on a line.
+/// The script that reads the client, one value on a line. The daemon logs each
+/// request here: without them nobody can say afterwards which one took long.
 fn take_client() -> String {
     format!(
         "IFS= read -r id && IFS= read -r secret && launchctl setenv {} \"$id\" \
-         && launchctl setenv {} \"$secret\"",
+         && launchctl setenv {} \"$secret\" && launchctl setenv {} debug",
         env::VAPOR_GDRIVE_CLIENT_ID,
-        env::VAPOR_GDRIVE_CLIENT_SECRET
+        env::VAPOR_GDRIVE_CLIENT_SECRET,
+        env::VAPOR_LOG_LEVEL
     )
 }
 
