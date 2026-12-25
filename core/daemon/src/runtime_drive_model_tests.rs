@@ -5078,6 +5078,131 @@ fn a_late_save_that_is_found_again_gets_no_copy() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Another program puts a new object with the same text in the place of a file. The
+/// user saves the file, gets no answer, and puts the old text back. The save lands
+/// late, in the new object, and it is one that the user took back.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_that_the_user_took_back_does_not_come_late_into_a_new_object() {
+    let (file, text) = ("src/util.rs", "own s00005");
+    let mut run = Run::in_sync();
+    run.step(Who::Cloud, &Step::Remove(file.to_string()));
+    run.step(Who::Cloud, &write(file, text));
+    run.run_for(30_000);
+    let object = run.drive.book().at(file).expect("the new object");
+    let save = format!("PATCH files/{object}");
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.reaches(&save, None, 250);
+    run.let_go(run.waiting(&save), Fault::Late(u64::MAX / 4));
+    run.step(Who::Here, &write(file, text));
+    run.run_for(60_000);
+    let late = std::mem::take(&mut *run.drive.late.lock().expect("requests"));
+    assert_eq!(late.len(), 1, "the save is still out");
+    for (_, request) in &late {
+        run.drive.answer(request);
+    }
+    run.rest("the late save");
+    let (here, there) = run.both_sides();
+    let wanted = (file.to_string(), text.to_string());
+    for (side, files) in [("here", here), ("cloud", there)] {
+        assert!(
+            files.contains(&wanted),
+            "{side}: {files:?}\n{:#?}",
+            run.told
+        );
+    }
+}
+
+/// A save lost its answer and landed. Then another device gives that file the name of
+/// another one. The object of the save is at the name of the other file now, and what it
+/// holds is no late save there: it is the newest text of its own file. A scan finds the
+/// two files under other names after a stop. The feed tells of the new name when the
+/// user removed the saved file here in the meantime.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_at_the_name_of_another_file_in_the_cloud_is_no_late_save() {
+    let mut wrong = String::new();
+    let path = |name: &str| name.to_string();
+    let renames = |from: &str, to: &str| Step::Rename(path(from), path(to));
+    let [main, util, index] = ["src/main.rs", "src/util.rs", "lib/a/index.js"];
+    for (saved, other, text_of_the_other, stops) in [
+        (main, util, Some("own s00005"), true),
+        (util, main, Some("own s00004"), true),
+        (main, util, None, true),
+        (main, index, None, false),
+    ] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at(saved).expect("an object");
+        let save = format!("PATCH files/{object}");
+        run.step(Who::Here, &write(saved, "own h00001"));
+        run.reaches(&save, None, 250);
+        run.let_go(run.waiting(&save), Fault::AnswerLost);
+        // Without the word that the save landed, both sides changed since the last sync,
+        // and the save gets a copy.
+        let knows_it = saved == main;
+        if knows_it {
+            run.run_for(30_000);
+        }
+        if stops {
+            run.drive.gate.set_open(true);
+            run.device.stop();
+        } else {
+            run.reaches("GET changes", None, 250);
+        }
+        if text_of_the_other.is_some() {
+            run.step(Who::Cloud, &renames(other, "src/swap"));
+            run.step(Who::Cloud, &renames(saved, other));
+            run.step(Who::Cloud, &renames("src/swap", saved));
+        } else {
+            run.step(Who::Cloud, &Step::Remove(path(other)));
+            run.step(Who::Cloud, &renames(saved, other));
+        }
+        if stops {
+            let mut book = run.drive.book();
+            book.feed_from = book.log.len();
+            drop(book);
+            run.start();
+        } else {
+            run.step(Who::Here, &Step::Remove(path(saved)));
+            let feed = run.waiting("GET changes");
+            for _ in 0..10 {
+                run.let_others_go(Some(feed), None);
+                run.tick(2_000);
+            }
+            let state_db = run.device.runtime().state_db();
+            let row = state_db.sync_index(&run.device.local(saved)).expect("read");
+            assert!(row.is_none(), "the feed comes after the removal");
+            run.let_go(feed, Fault::None);
+        }
+        run.run_past_the_check();
+        run.rest("the end");
+        let mut faults = run.judge();
+        if knows_it {
+            faults.extend([saved, other].iter().flat_map(|name| run.copies_of(name)));
+        }
+        let mut wanted = vec![(other, "own h00001")];
+        wanted.extend(text_of_the_other.map(|text| (saved, text)));
+        let (here, there) = run.both_sides();
+        for (side, files) in [("here", here), ("cloud", there)] {
+            for (name, body) in &wanted {
+                if !files.contains(&(name.to_string(), body.to_string())) {
+                    faults.push(format!("{side}: no {body:?} at {name}: {files:?}"));
+                }
+            }
+        }
+        if !faults.is_empty() {
+            for line in run.told.lock().expect("lines").iter() {
+                println!("{line}");
+            }
+            wrong += &format!(
+                "\n{saved} saved, {other}, swaps {}, stops {stops}: {faults:#?}",
+                text_of_the_other.is_some()
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The user saves, closes the lid, and goes on at another computer. The late save has
 /// gone over the newer one by then, and the other computer builds on the older text.
 /// Both the newest text and the newer save of this device stay.
