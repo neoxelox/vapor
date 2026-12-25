@@ -2394,7 +2394,7 @@ While it is, no listing ends it: the device can sleep before the request goes ou
 for an answer that does not say it, for a job that ended in a panic, and for one that
 the daemon gave up, for the merge of two new cloud folders or for the answer to a
 question about a root. A start does the same for each request that was out at the
-stop. Each request has a time of its own. The records of moves and of saves (§Conflict
+stop; for a removal, the first tick with a ready cloud root does it. Each request has a time of its own. The records of moves and of saves (§Conflict
 handling, "A save of this device that the cloud makes late") say the same of each
 request, and an upload is out over all its parts, also while it waits between two of
 them. The age alone ends nothing: a
@@ -2414,8 +2414,21 @@ The record is asked before a file here follows the cloud on the word of its row:
 
 When the object of the row is not at the path and its removal is on record, the
 file loses its row and goes up as a new one. Another object at the name is a file
-of another device then, and both stay. The record only keeps a file: with none,
-everything goes as for a removal by somebody else.
+of another device then, and both stay. That is so too when the file here is a new one
+in a new folder and the row is of the file that went: a save on the word of that row
+would go over the other object. With no file here, the removal is tried again. When
+the row names the object that the first try was for, another object at the name came
+after it. So that one stays and comes down, also when it holds the same. When the row
+names no object, or one that somebody replaced by an equal one before the first try,
+the content decides, as for each removal. A folder that somebody made again goes when
+nothing is in it. The record only keeps a file:
+with none, everything goes as for a removal by somebody else.
+
+The row can go at any moment, also while an upload of the file is on its way. The
+guard of a `two-way` upload rests on the row that its plan read. So the upload asks for
+the row again right before it sends. When the row is gone or holds another hash, the
+upload is planned again with what is there now. A removal asks for its row again in the
+same way.
 
 When the removal lands on a version that nobody compared, the Google Drive
 provider takes the object out of the trash again (§The end of a compared
@@ -2429,12 +2442,29 @@ request that takes one out fails.
 the record is open, the file goes up again one time. With a rename both names stay,
 and each further rename of the object leaves one more copy.
 
-*A limit.* Another device saves the file between the look of the provider at the object
-and the request that follows it at once, and the answer of the request is lost. When the
-daemon crashes in that moment, before its next tick, the check of the provider is not on
-the disk. When the device sleeps for a day between the look and the request, the check
-is too old. Then the new version can stay in the trash of Google Drive for 30 days, and
-the user can take it out there.
+*A stop with a removal out.* Another device can save the file between the look of the
+provider at the object and the request that follows it. The record of the provider for
+that is on the disk with the next save of a tick, and a crash can come first. The record
+of the engine is there before the request goes out. While the request is out, it holds
+what the look saw too: the cloud path, the kind, the size, and the hash. The first tick
+with a ready cloud root after the start tells the provider of each removal that was out
+(`note_unrecorded_deletion`), and the provider opens its check, or goes on with the one
+that it stored. A removed folder has such a record too, because a new file of another
+device can go with it. That one ends with its job: a folder keeps no file here. A
+profile that takes another cloud folder before that tick tells nothing: the object was
+in the folder before. When two removals of one object were out, the check can count one
+too many. It then waits up to a day longer. A path that is too long for an entry leaves
+the record of a file with no look, and gives a folder none.
+
+A removal can end, or be put off to the next start, in the moment of a stop. No tick
+hears of it then, so its record says that it is out, and the provider is told. It keeps
+a check for up to a day, and in that time it can undo one removal of that object by a
+person or another device, as after a lost answer.
+
+*A limit.* An object that a `cloud-only-files` answer names has no record of the engine.
+When the daemon crashes right after the request for it, before the next save of a tick,
+and another device changed the object between the look and the request, the new version
+stays in the trash of Google Drive for 30 days. The user can take it out there.
 
 *A cloud with no ids for its files* (a cloud folder on a disk) has no such record.
 The removal is a call on the volume there, and its answer is not lost. After a stop
@@ -3462,17 +3492,18 @@ The engine stores the record with the tick, and the record says which folder mer
 
 A deletion in the cloud that compares (§Local to remote, item 13) takes the object out of its name first, into the trash of the provider (for a cloud folder on a disk: the comparing area of its trash, below), and then compares what it took with what the engine saw. While the object is in that trash, no listing shows it. When the deletion cannot end the comparison, nothing else brings back a version that it was not meant to remove. So both providers keep a record:
 
-1. The deletion reports a follow-up record before it takes anything out (`provider-onboarding.md`, `take_follow_up_changes`). The record holds the cloud folder of the profile, the path, what the engine saw, and the time. Google Drive adds the id of the object. The filesystem provider adds the identity in the root marker of the cloud folder, and the place of the file in its trash when the file is there.
+1. The deletion reports a follow-up record before it takes anything out (`provider-onboarding.md`, `take_follow_up_changes`). The record holds the cloud folder of the profile, the path, what the engine saw, and the time. Google Drive adds the id of the object and the op-id of the deletion. The filesystem provider adds the identity in the root marker of the cloud folder, and the place of the file in its trash when the file is there.
 2. The deletion ends the record when the comparison ends: the object was the one compared, or it went back to its name.
 3. A record that is still open goes to the next changes poll. The poll runs on a worker, under the throttle and the retry rules of the poll, and never on the tick thread. One poll reads 8 records at most, from the one after the last record of the poll before, so a record that keeps failing does not keep the others waiting. When the page of the feed names an object of a record that waits, the poll reads up to 8 more.
 
-A record stays open when the answer of the trash request is lost, when the request that puts the object back fails, and when the daemon stops between the two. The engine stores the record with the tick, and the next start hands it back, as for the checks above. The poll reads the object again (Drive by its id, the filesystem provider at its place in the comparing area), and each answer but the first one ends the record. When another version went back and an earlier request for the object can still land, the record stays for that one:
+A record stays open when the answer of the trash request is lost, when the request that puts the object back fails, and when the daemon stops between the two. The engine stores the record with the tick, and the next start hands it back, as for the checks above. After a crash before that tick, the engine tells Google Drive of the deletion by its own record (§A name or a place that the cloud changed, "A stop with a removal out"). The poll reads the object again (Drive by its id, the filesystem provider at its place in the comparing area), and each answer but the first one ends the record. When another version went back and an earlier request for the object can still land, the record stays for that one:
 
-- **Not in the trash.** Drive does not mark the object `explicitlyTrashed`: the request did not land yet, or a person took the object out. Drive can carry out a request seconds after its answer was lost, on a version that nobody compared. So the record stays for 24 hours after the last deletion of the object, also over a stop of the daemon, and it costs no request: the provider reads the object again only when the changes feed names it, one time after a start or after a feed that lost its place, and one time at the end. A later deletion of the same object takes the place of the record and counts the requests before it that got no answer. The record stays until each of them landed one time, or until the object is gone for good. A deletion that Drive refuses, with a reason in the answer, leaves no record of its own, because its request never lands. What a user can see in these 24 hours, one time for each request with no answer:
+- **Not in the trash.** Drive does not mark the object `explicitlyTrashed`: the request did not land yet, or a person took the object out. Drive can carry out a request seconds after its answer was lost, on a version that nobody compared. So the record stays for 24 hours after the end of the last request for the object, also over a stop of the daemon, and it costs no request: the provider reads the object again only when the changes feed names it, one time after a start or after a feed that lost its place, and one time at the end. A later deletion of the same object takes the place of the record and counts the requests before it that got no answer. The record stays until each of them landed one time, or until the object is gone for good. A deletion that Drive refuses, with a reason in the answer, leaves no record of its own, because its request never lands. What a user can see in these 24 hours, one time for each request with no answer:
   - Another device removes a newer version on purpose, and it comes back.
   - The removal of an empty folder never landed, the folder got files again, and a person puts it in the trash of Google Drive. All that is in it comes back. When the folder has another name by then, its files come back under the old one.
   - The user changes the profile to `push-only`, and the mirror removes such a version. It comes back, and the mirror removes it again.
 - **The version that the deletion compared.** The object stays in the trash. The filesystem provider moves it into the day of the trash of that moment, and with the trash off it removes the file now.
+- **Another place.** On Google Drive the request goes by the id of the object. So it also takes an object that got another name or another folder after the look: by another device, or by a move of this device that the cloud makes late. The answer holds the name and the folder of the object as it went. When one of them is not what the look found, the object comes out of the trash where it is, with one INFO line. The path does not name it any more, so the removal is over. The file stays in the cloud under its new name and comes down here, as it does when the new name comes before the removal. The user removes it again when it should go. A folder above it with another name changes neither the name nor the folder of the file, so then the removal holds. After a crash the provider takes the id of the folder from the ids that the engine gives back at a start, and with none the name alone decides. When a move of this device landed late and a second object has the name by then, both can stay in the cloud, with the same content, and the user is asked about the name (§Conflict handling). When the request got no answer and never landed, and another device moves the file in the next 24 hours and then removes it there, the file comes back one time.
 - **Another version.** The object goes back to its name, with one INFO line. When another object has the name, the version comes back as a `~conflict-replaced-<ms>` copy next to it, named like the copy after an overwrite. The user sees it the same way: a `conflict` decision in `vapor decisions` and on `vapor timeline`. Nothing is replaced. Drive takes the object out of its trash and gives it the new name in one request, so the folder never holds two live objects under one name. The filesystem provider makes the copy with a rename that replaces no file. A deletion that compares in its own run puts back the same way. Drive takes an object out of the trash into the folder it was in, also when that folder went to the trash since or left the cloud folder, where no device sees it. When the folder of the object is not under the cloud root, the same request moves the object into the folder of its path, which Drive makes again when the path has none.
 - **A folder.** Drive takes a folder with what it holds. An entry that came in after the deletion listed the folder moves out of the trash, as in the deletion. When it cannot move, the folder comes back whole under a free name, with one WARNING.
 - **Gone for good.** Drive answers 404, or the file left its place in the comparing area. The record ends with one WARNING: if that object was not the version that the deletion compared, that version is lost. For the filesystem provider, a missing file is that answer only in the cloud folder of the deletion: a folder at the path that carries the root marker it had then. A disk that is not mounted takes the folder away, or leaves an empty folder at its mount point, and the check of the root can make a folder at a path that is gone. Such a folder is no answer: the record waits, and spends no try.
@@ -3541,8 +3572,8 @@ The last save ends at about 4 seconds and a tick, before each bound. The wait fo
 
 **What the record cannot do.**
 
-- A daemon that is killed (a crash, SIGKILL, a power loss) before the end of the tick that stores a record loses that record. On Google Drive the version stays in the trash of Drive, and the user can restore it by hand for 30 days. In a cloud folder on a disk the version stays in the comparing area, and the first poll of the next run puts it back at its path (**The comparing area**, above).
-- A deletion that reports its record after the wait of a stop, after the last save, leaves no record on this device. When its request goes out and the process ends before the comparison, the version stays where it is, as after a kill.
+- A daemon that is killed (a crash, SIGKILL, a power loss) before the end of the tick that stores a record loses that record. On Google Drive the engine has a record of its own for a removal that was out, and tells the provider at the next start (§A name or a place that the cloud changed, "A stop with a removal out"). A `cloud-only-files` answer has none: there the version stays in the trash of Drive, and the user can restore it by hand for 30 days. In a cloud folder on a disk the version stays in the comparing area, and the first poll of the next run puts it back at its path (**The comparing area**, above).
+- A deletion that reports its record after the wait of a stop, after the last save, leaves no record of the provider on this device. When its request goes out and the process ends before the comparison, the next start goes on as after a kill.
 - A mirror deletion compares nothing and leaves no record (§Sync modes).
 
 ## Decisions

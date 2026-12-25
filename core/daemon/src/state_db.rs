@@ -2399,17 +2399,67 @@ impl DurableStateDb {
     }
 
     /// Records that this device asks the cloud to remove the object `id`, by the
-    /// request `op_id`. The requests that were recorded before stay, up to a few.
+    /// request `op_id`, and what it saw of the object. The requests that were recorded
+    /// before stay, up to a few.
     pub fn record_removal_asked(
         &mut self,
         id: &str,
         op_id: &str,
+        seen: SeenObject,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
-        let asked = AskedRemoval {
+        let is_folder = seen.is_folder;
+        let asked = |seen| AskedRemoval {
             op_id: op_id.to_string(),
+            seen,
         };
-        self.put_on_record(id, asked, now)
+        match self.put_on_record(id, asked(Some(seen)), now) {
+            // An entry has a longest length, and a path can be longer. What was seen
+            // only helps after a stop, and the rest keeps a file here in any case.
+            Err(StateDbError::InvalidStateValue(_)) if !is_folder => {
+                self.put_on_record(id, asked(None), now)
+            }
+            recorded => recorded,
+        }
+    }
+
+    /// The removals that were out when the daemon stopped, the oldest first: the id of
+    /// the object, the tag of the request, and what this device saw of the object. They
+    /// count as back from now on, so the caller tells the provider of them in the same
+    /// write.
+    pub fn removals_that_a_stop_cut_off(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<Vec<(String, String, SeenObject)>, StateDbError> {
+        let mut cut_off = Vec::new();
+        for (_, record) in self.entries_before::<AskedRemoval>(None)? {
+            let Some(record) = record else {
+                continue;
+            };
+            for sent in record.requests.iter().rev().filter(|sent| sent.is_out) {
+                if let Some(seen) = sent.request.seen.clone() {
+                    cut_off.push((record.id.clone(), sent.request.op_id.clone(), seen));
+                }
+            }
+            self.came_back::<AskedRemoval>(&record.id, None, now)?;
+        }
+        Ok(cut_off)
+    }
+
+    /// The profile takes another cloud folder, and what this device saw of an object is
+    /// about the one before: the provider hears of no removal there. A removal of a file
+    /// whose job still runs stays out, and nothing asks for the one of a folder.
+    pub fn forget_what_removals_saw(&mut self) -> Result<(), StateDbError> {
+        for (_, record) in self.entries_before::<AskedRemoval>(None)? {
+            let Some(record) = record else {
+                continue;
+            };
+            if let Some((mut record, at)) = self.entry_on_record::<AskedRemoval>(&record.id)? {
+                (record.requests).retain_mut(|sent| sent.request.keeps_a_file_without_its_look());
+                self.write_on_record(&record, at)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether this device asked the cloud to remove the object `id`, and nobody
@@ -2524,11 +2574,11 @@ impl DurableStateDb {
     }
 
     /// The same for each request that was out when the daemon stopped. Asked at the
-    /// start, before any job runs.
+    /// start, before any job runs. The provider hears of a removal first
+    /// ([`Self::removals_that_a_stop_cut_off`]).
     pub fn requests_came_back_at_a_start(&mut self, now: SystemTime) -> Result<(), StateDbError> {
         self.all_came_back::<AskedMove>(now)?;
-        self.all_came_back::<AskedUpload>(now)?;
-        self.all_came_back::<AskedRemoval>(now)
+        self.all_came_back::<AskedUpload>(now)
     }
 
     fn all_came_back<R: Request>(&mut self, now: SystemTime) -> Result<(), StateDbError> {
@@ -2553,11 +2603,13 @@ impl DurableStateDb {
         };
         let at_ms = system_time_to_millis(now)?;
         let mut any = false;
-        for sent in &mut record.requests {
-            if sent.is_out && op_id.is_none_or(|op_id| op_id == sent.request.op_id()) {
-                (sent.is_out, sent.at_ms, any) = (false, at_ms, true);
+        record.requests.retain_mut(|sent| {
+            if !sent.is_out || op_id.is_some_and(|op_id| op_id != sent.request.op_id()) {
+                return true;
             }
-        }
+            (sent.is_out, sent.at_ms, any) = (false, at_ms, true);
+            sent.request.comes_back()
+        });
         match any {
             true => self.write_on_record(&record, now),
             false => Ok(()),
@@ -2996,6 +3048,12 @@ pub trait Request: serde::Serialize + serde::de::DeserializeOwned {
     fn paths(&self) -> Vec<&str> {
         Vec::new()
     }
+
+    /// The job of the request ended, and nobody heard the outcome. The request drops
+    /// what only one that is out needs. Whether the rest stays on record.
+    fn comes_back(&mut self) -> bool {
+        true
+    }
 }
 
 /// The key of an entry, and its record when the value reads as one.
@@ -3069,10 +3127,49 @@ impl MoveAsked {
     }
 }
 
+/// What this device saw of a cloud object when it asked for the removal.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SeenObject {
+    /// The sync path in the cloud.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_folder: bool,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+}
+
+#[cfg(test)]
+impl SeenObject {
+    pub(crate) fn file(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            is_folder: false,
+            size: 3,
+            content_hash: Some("a hash".to_string()),
+        }
+    }
+}
+
+impl From<&vapor_providers::RemoteEntry> for SeenObject {
+    fn from(seen: &vapor_providers::RemoteEntry) -> Self {
+        Self {
+            path: seen.path.as_str().to_string(),
+            is_folder: seen.kind == vapor_providers::RemoteEntryKind::Directory,
+            size: seen.size_bytes,
+            content_hash: seen.content_hash.clone(),
+        }
+    }
+}
+
 /// A request to remove a cloud object.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AskedRemoval {
     op_id: String,
+    /// Kept while the request is out. The record that the provider keeps of a removal
+    /// is on the disk only a tick after the request, and a crash can come before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen: Option<SeenObject>,
 }
 
 impl Request for AskedRemoval {
@@ -3080,6 +3177,19 @@ impl Request for AskedRemoval {
 
     fn op_id(&self) -> &str {
         &self.op_id
+    }
+
+    /// The provider has a record of its own by now. This one keeps a file here, and no
+    /// folder needs that: a folder goes when nothing is left in it.
+    fn comes_back(&mut self) -> bool {
+        self.keeps_a_file_without_its_look()
+    }
+}
+
+impl AskedRemoval {
+    /// Drops what was seen of the object. Whether the rest can keep a file here.
+    fn keeps_a_file_without_its_look(&mut self) -> bool {
+        self.seen.take().is_none_or(|seen| !seen.is_folder)
     }
 }
 
@@ -8694,8 +8804,10 @@ mod tests {
         let asked = |db: &DurableStateDb, id| db.removal_is_asked(id).expect("read");
         let [file, other] = ["/root/a.txt", "/root/b.txt"].map(Path::new);
         assert!(!asked(&state_db, "x"));
-        (state_db.record_removal_asked("x", "op1", hour(0)))
-            .and_then(|()| state_db.record_removal_asked("x", "op2", hour(1)))
+        (state_db.record_removal_asked("x", "op1", SeenObject::file("a.txt"), hour(0)))
+            .and_then(|()| {
+                state_db.record_removal_asked("x", "op2", SeenObject::file("a.txt"), hour(1))
+            })
             .and_then(|()| state_db.end_removal_asked("y", "op2"))
             .and_then(|()| state_db.end_removal_asked("x", "op2"))
             .expect("the first one stays");
@@ -8729,7 +8841,8 @@ mod tests {
 
         // Each request has a time of its own. The daemon stops with the second one out,
         // which went out at the end of that run at the latest.
-        (state_db.record_removal_asked("x", "op3", hour(20))).expect("record");
+        (state_db.record_removal_asked("x", "op3", SeenObject::file("a.txt"), hour(20)))
+            .expect("record");
         look(&mut state_db, "x", file, 27);
         let left = state_db.on_record::<AskedRemoval>("x").expect("read");
         assert_eq!(
@@ -8737,7 +8850,11 @@ mod tests {
             1,
             "the old one ends"
         );
-        (state_db.requests_came_back_at_a_start(hour(30))).expect("the next start");
+        let seen = SeenObject::file("a.txt");
+        for wanted in [vec![("x".to_string(), "op3".to_string(), seen)], Vec::new()] {
+            let cut_off = state_db.removals_that_a_stop_cut_off(hour(30));
+            assert_eq!(cut_off.expect("the next start"), wanted);
+        }
         look(&mut state_db, "x", file, 54);
         assert!(asked(&state_db, "x"));
         look(&mut state_db, "x", file, 55);
@@ -8748,7 +8865,8 @@ mod tests {
             .rev()
             .find(|length| {
                 let id = "i".repeat(*length);
-                (state_db.record_removal_asked(&id, "op", hour(2))).is_ok()
+                (state_db.record_removal_asked(&id, "op", SeenObject::file("a.txt"), hour(2)))
+                    .is_ok()
             });
         let id = "i".repeat(longest.expect("a length"));
         (state_db.request_came_back(&id, "op", hour(3))).expect("it fits");
@@ -8756,14 +8874,54 @@ mod tests {
 
         // After a month, one that no row names goes with the next record. The row can
         // name another object by then.
-        (state_db.record_removal_asked("x", "op3", hour(0)))
-            .and_then(|()| state_db.record_removal_asked("z", "op3", hour(0)))
-            .and_then(|()| state_db.record_removal_asked("w", "op4", hour(31 * 24)))
+        (state_db.record_removal_asked("x", "op3", SeenObject::file("a.txt"), hour(0)))
+            .and_then(|()| {
+                state_db.record_removal_asked("z", "op3", SeenObject::file("a.txt"), hour(0))
+            })
+            .and_then(|()| {
+                state_db.record_removal_asked("w", "op4", SeenObject::file("a.txt"), hour(31 * 24))
+            })
             .expect("record");
         assert!(asked(&state_db, "x") && !asked(&state_db, "z"));
         has_a_row(&mut state_db, file, Some("x2"));
-        (state_db.record_removal_asked("v", "op5", hour(31 * 24))).expect("record");
+        (state_db.record_removal_asked("v", "op5", SeenObject::file("a.txt"), hour(31 * 24)))
+            .expect("record");
         assert!(!asked(&state_db, "x") && asked(&state_db, "w"));
+    }
+
+    /// What this device saw of an object is on record while the request is out. The
+    /// record of a folder ends with the job. A path that is too long for an entry
+    /// leaves the record of a file, and gives a folder none.
+    #[test]
+    fn a_removal_keeps_what_was_seen_while_it_is_out() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut state_db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let folder = |path: &str| SeenObject {
+            is_folder: true,
+            ..SeenObject::file(path)
+        };
+        (state_db.record_removal_asked("x", "op1", SeenObject::file("a.txt"), hour(0)))
+            .and_then(|()| state_db.request_came_back("x", "op1", hour(1)))
+            .and_then(|()| state_db.record_removal_asked("x", "op2", folder("a"), hour(2)))
+            .and_then(|()| state_db.record_removal_asked("x", "op3", folder("b"), hour(3)))
+            .expect("record");
+        let cut_off = (state_db.removals_that_a_stop_cut_off(hour(4))).expect("the next start");
+        let wanted = [("op2", "a"), ("op3", "b")]
+            .map(|(op_id, path)| ("x".to_string(), op_id.to_string(), folder(path)));
+        assert_eq!(cut_off, wanted);
+        assert!(state_db.removal_is_asked("x").expect("read"), "the file");
+        state_db.end_removal_asked("x", "op1").expect("its outcome");
+        assert!(!state_db.any_removal_asked().expect("read"), "no folder");
+
+        let long = "p".repeat(constants::state::MAX_STATE_VALUE_LENGTH);
+        (state_db.record_removal_asked("y", "op4", folder(&long), hour(5))).expect_err("a folder");
+        assert!(!state_db.any_removal_asked().expect("read"));
+        (state_db.record_removal_asked("y", "op4", SeenObject::file(&long), hour(5)))
+            .expect("a file");
+        assert!(state_db.removal_is_asked("y").expect("read"));
+        let cut_off = state_db.removals_that_a_stop_cut_off(hour(6));
+        assert_eq!(cut_off.expect("the next start"), []);
     }
 
     /// Each try of an upload keeps its place while all of them are out, also on a

@@ -2118,6 +2118,7 @@ impl DaemonRuntime {
                 self.app.provider(),
                 self.sync_scope.local_root.as_deref(),
             )?;
+            crate::follow_ups::note_lost_removals(&mut self.state_db, self.app.provider(), now)?;
             self.remote_ids_restored = true;
         }
         let mut report = RuntimeTickReport {

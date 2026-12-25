@@ -90,6 +90,12 @@ pub(super) struct Trashed {
     size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     md5: Option<String>,
+    /// The folder that held the object at the look of the deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_id: Option<String>,
+    /// The tag of the deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    op_id: Option<String>,
     noted_at_ms: u64,
     #[serde(default, skip_serializing_if = "is_none_of_them")]
     earlier: u32,
@@ -111,6 +117,8 @@ pub(super) fn records_of_each_kind(noted_at_ms: u64) -> Vec<String> {
             folder: false,
             size: 5,
             md5: Some("5d41402abc4b2a76b9719d911017c592".to_string()),
+            folder_id: Some("folder-docs".to_string()),
+            op_id: Some("op-1".to_string()),
             noted_at_ms,
             earlier: 1,
         }),
@@ -167,6 +175,22 @@ impl DeletionRecord for DriveDeletion {
             Self::UnlistedCheck(trashed) => trashed.earlier = earlier,
         }
     }
+
+    fn is_of_the_deletion_of(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DeletionCheck(one), Self::DeletionCheck(other)) => {
+                one.op_id.is_some() && one.op_id == other.op_id
+            }
+            _ => false,
+        }
+    }
+
+    fn set_noted_at_ms(&mut self, noted_at_ms: u64) {
+        match self {
+            Self::DeletionCheck(trashed) => trashed.noted_at_ms = noted_at_ms,
+            Self::UnlistedCheck(trashed) => trashed.noted_at_ms = noted_at_ms,
+        }
+    }
 }
 
 impl Trashed {
@@ -210,25 +234,71 @@ enum PutBack {
 const COPY_NAMES: u64 = 8;
 
 impl GoogleDriveProvider {
-    /// Opens the check of the compared deletion of `file` at `path`,
+    /// Opens the check of the compared deletion `op_id` of `file` at `path`,
     /// before its request goes out.
     pub(super) fn open_deletion_check(
         &self,
         path: &RemotePath,
         file: &GdFile,
+        op_id: &str,
         seen: &RemoteEntry,
     ) -> Result<OpenCheck<DriveDeletion>, ProviderError> {
-        let record = DriveDeletion::DeletionCheck(Trashed {
+        let folder_id = file.parents.first().map(String::as_str);
+        let record = self.deletion_record(path, (&file.id, folder_id), op_id, seen)?;
+        OpenCheck::begin(&self.deletions, record)
+    }
+
+    /// The daemon stopped while the deletion `op_id` of `seen` was out, maybe before
+    /// it stored the record of its check.
+    pub(super) fn check_a_deletion_after_a_stop(
+        &self,
+        seen: &RemoteEntry,
+        op_id: &str,
+    ) -> Result<(), ProviderError> {
+        let Some(id) = seen.id.as_deref() else {
+            return Ok(());
+        };
+        let folder_id = self.folder_that_the_engine_knows(&seen.path)?;
+        let record = self.deletion_record(&seen.path, (id, folder_id.as_deref()), op_id, seen)?;
+        deletion_checks::begin_after_a_stop(&self.deletions, record)
+    }
+
+    /// The id of the folder of `path`, from the ids that the engine gave back at the
+    /// start. No request.
+    fn folder_that_the_engine_knows(
+        &self,
+        path: &RemotePath,
+    ) -> Result<Option<String>, ProviderError> {
+        let folder = folder_of(path);
+        if folder.is_root() {
+            return self.require_root_id().map(Some);
+        }
+        let id_by_path = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(id_by_path.get(folder.as_str()).cloned())
+    }
+
+    fn deletion_record(
+        &self,
+        path: &RemotePath,
+        (id, folder_id): (&str, Option<&str>),
+        op_id: &str,
+        seen: &RemoteEntry,
+    ) -> Result<DriveDeletion, ProviderError> {
+        Ok(DriveDeletion::DeletionCheck(Trashed {
             root_id: self.require_root_id()?,
-            id: file.id.clone(),
+            id: id.to_string(),
             path: path.as_str().to_string(),
             folder: seen.kind == RemoteEntryKind::Directory,
             size: seen.size_bytes,
             md5: seen.content_hash.clone(),
+            folder_id: folder_id.map(str::to_string),
+            op_id: (!op_id.is_empty()).then(|| op_id.to_string()),
             noted_at_ms: super::epoch_millis_now(),
             earlier: 0,
-        });
-        OpenCheck::begin(&self.deletions, record)
+        }))
     }
 
     /// Opens the check of the removal of `named`, an object that no
@@ -256,14 +326,33 @@ impl GoogleDriveProvider {
     }
 
     /// Ends the comparison of a deletion: `gone` is the object as it
-    /// went to the trash, and `seen` is what the engine saw.
+    /// went to the trash, and `seen` is what the engine saw. `folder_id` is the
+    /// folder that held the object then, when that is known.
+    ///
+    /// The request goes by the id, so it also takes an object that got another name
+    /// or another folder since the look: from another device, or by a move of this one
+    /// that lands late. The path does not name that object, so it comes back where it
+    /// is.
     pub(super) fn end_the_comparison(
         &self,
         path: &RemotePath,
-        seen: &RemoteEntry,
+        (seen, folder_id): (&RemoteEntry, Option<&str>),
         gone: &GdFile,
         when: When,
     ) -> Result<DeleteOutcome, ProviderError> {
+        let is_at_its_place = path.file_name() == Some(gone.name.as_str())
+            && folder_id.is_none_or(|folder_id| gone.parents.iter().any(|id| id == folder_id));
+        if !is_at_its_place {
+            self.take_out_where_it_is(&gone.id)?;
+            logging::info(
+                "Took an object back out of the trash of Google Drive: it got another name or folder after the look of the deletion",
+                &[
+                    ("path", path.as_str().to_string()),
+                    ("name", gone.name.clone()),
+                ],
+            );
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
         if gone.mime_type == FOLDER_MIME {
             // Drive takes a folder with everything in it. An entry
             // that came in after the listing of the deletion went with
@@ -445,6 +534,17 @@ impl GoogleDriveProvider {
         ))
     }
 
+    /// Takes the object `id` out of the trash in the folder where it is: Vapor does not
+    /// move an object that another act moved.
+    fn take_out_where_it_is(&self, id: &str) -> Result<(), ProviderError> {
+        let _: GdFile = self.api_json(
+            "PATCH",
+            format!("{API_BASE}/files/{id}?fields=id"),
+            Some(serde_json::json!({ "trashed": false })),
+        )?;
+        Ok(())
+    }
+
     /// Whether Drive still has the object `id`, in its trash or not.
     fn object_is_there(&self, id: &str) -> Result<bool, ProviderError> {
         let read: Result<GdFile, ProviderError> =
@@ -505,8 +605,12 @@ impl GoogleDriveProvider {
         // The path does not name an object in the trash, and the
         // way out of the trash looks it up.
         self.evict_path(path.as_str());
-        let outcome =
-            self.end_the_comparison(&path, &trashed.seen(&path), &object, When::AfterALostEnd)?;
+        let outcome = self.end_the_comparison(
+            &path,
+            (&trashed.seen(&path), trashed.folder_id.as_deref()),
+            &object,
+            When::AfterALostEnd,
+        )?;
         // A poll has no way to ask the user. The folder is back at its
         // path with what no listing shows, and the next removal of it
         // asks.
@@ -567,11 +671,7 @@ impl GoogleDriveProvider {
         // the trash in the folder where it is now: Vapor does not move an
         // object that another act moved.
         if !object.parents.contains(&trashed.folder_id) {
-            let _: GdFile = self.api_json(
-                "PATCH",
-                format!("{API_BASE}/files/{}?fields=id", trashed.id),
-                Some(serde_json::json!({ "trashed": false })),
-            )?;
+            self.take_out_where_it_is(&trashed.id)?;
             logging::info(
                 "Took an object back out of the trash of Google Drive after a removal whose comparison did not end: it left the folder that the question named, and it stays in its folder",
                 &[("path", trashed.path.clone())],

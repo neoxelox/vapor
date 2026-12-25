@@ -1377,6 +1377,25 @@ pub trait Provider: Send + Sync {
         let _ = (path, base_hash, content_hash, op_id, sent_after);
     }
 
+    /// Tells the provider about a deletion of this device that was out when the
+    /// daemon stopped: a [`Self::delete`] of `seen`, tagged `op_id`. The request can
+    /// have removed the object, or remove it later.
+    ///
+    /// The follow-up of that deletion can be missing
+    /// ([`Self::take_follow_up_changes`]). A backend that compares after the request
+    /// what it took out takes this call as that deletion. A second call for one
+    /// deletion starts no second piece of work. `seen` has no modification time and no
+    /// tag of its own.
+    ///
+    /// The engine calls this on its tick thread, as [`Self::note_unrecorded_write`]:
+    /// memory only, no request, no file.
+    ///
+    /// The default is for a backend whose requests do not land after a stop, and that
+    /// finds by itself what a stopped deletion took out.
+    fn note_unrecorded_deletion(&self, seen: &RemoteEntry, op_id: &str) {
+        let _ = (seen, op_id);
+    }
+
     /// Tells the provider about an upload of this device to `path`
     /// whose outcome the engine never recorded, for a path that has no
     /// index row: the upload was to make the object. The engine wrote
