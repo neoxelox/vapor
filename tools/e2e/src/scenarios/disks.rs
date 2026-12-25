@@ -202,11 +202,9 @@ pub fn scenarios() -> Vec<Scenario> {
 
 const MIB: usize = 1024 * 1024;
 
-/// Fills the volume of `filler` with that file, which is outside the
-/// sync scope, and gives back all but `left` bytes of it. With `left` at
-/// zero, files next to it (`filler.1`, `filler.2`, ...) take the last
-/// room too.
-fn fill_volume_but(filler: &Path, left: u64) -> Result<(), Failure> {
+/// Fills the volume of `filler` with that file, which is outside the sync scope, and with
+/// files next to it (`filler.1`, `filler.2`, ...), so that nothing fits any more.
+fn fill_volume(filler: &Path) -> Result<(), Failure> {
     use std::io::Write;
 
     let mut file = fs::File::create(filler)?;
@@ -216,46 +214,65 @@ fn fill_volume_but(filler: &Path, left: u64) -> Result<(), Failure> {
         filled += 1;
         ensure!(filled < 128, "a 64 MiB volume took more than 128 MiB");
     }
-    if left > 0 {
-        // Before the last blocks go: with no free block, APFS refuses even
-        // to make a file shorter.
-        let full = file.metadata()?.len();
-        file.set_len(full.saturating_sub(left))?;
-    } else {
-        // The last blocks too, so that no small file fits either. The
-        // volume holds blocks back for writes that are not on the disk
-        // yet, and gives them back at a sync.
-        for _ in 0..2 {
-            file.sync_all()?;
-            for _ in 0..MIB / 4096 {
-                if file.write_all(&chunk[..4096]).is_err() {
-                    break;
-                }
+    // The last blocks too, so that no small file fits either. The
+    // volume holds blocks back for writes that are not on the disk
+    // yet, and gives them back at a sync.
+    for _ in 0..2 {
+        file.sync_all()?;
+        for _ in 0..MIB / 4096 {
+            if file.write_all(&chunk[..4096]).is_err() {
+                break;
             }
         }
-        // FAT32 on macOS refuses every write to a file after one that
-        // did not fit, with room left: more files next to it take that
-        // room, in smaller writes, until a new file takes nothing.
-        let mut part = 0;
-        for size in [64 * 1024, 4096, 512] {
-            loop {
-                part += 1;
-                let Ok(mut more) = fs::File::create(filler.with_extension(part.to_string())) else {
-                    break;
-                };
-                let mut took = 0;
-                while more.write_all(&chunk[..size]).is_ok() {
-                    took += size;
-                }
-                more.sync_all()?;
-                if took == 0 {
-                    break;
-                }
+    }
+    // FAT32 on macOS refuses every write to a file after one that
+    // did not fit, with room left: more files next to it take that
+    // room, in smaller writes, until a new file takes nothing.
+    let mut part = 0;
+    for size in [64 * 1024, 4096, 512] {
+        loop {
+            part += 1;
+            let Ok(mut more) = fs::File::create(filler.with_extension(part.to_string())) else {
+                break;
+            };
+            let mut took = 0;
+            while more.write_all(&chunk[..size]).is_ok() {
+                took += size;
+            }
+            more.sync_all()?;
+            if took == 0 {
+                break;
             }
         }
     }
     file.sync_all()?;
     Ok(())
+}
+
+/// Fills the volume of `filler` with that file until about `left` bytes are free. The file
+/// is never made shorter for that: a small APFS volume that was full once can keep the room
+/// of what was cut for minutes.
+fn fill_volume_but(filler: &Path, left: u64) -> Result<(), Failure> {
+    use std::io::Write;
+    use vapor_platform::VolumeSpace;
+
+    let mut file = fs::File::create(filler)?;
+    let chunk = vec![0xA5u8; MIB];
+    for _ in 0..128 {
+        let free = vapor_platform::NativeVolumeSpace
+            .reading(filler)
+            .map_err(|error| Failure::new(format!("cannot read the free room: {error}")))?
+            .available_bytes;
+        let more = usize::try_from(free.saturating_sub(left))
+            .unwrap_or(MIB)
+            .min(MIB);
+        if more < MIB / 4 {
+            return Ok(());
+        }
+        file.write_all(&chunk[..more])?;
+        file.sync_all()?;
+    }
+    Err(Failure::new("a 64 MiB volume took more than 128 MiB"))
 }
 
 /// Waits until no question of the profile is open.
@@ -927,7 +944,7 @@ fn local_root_on_a_full_card(ctx: &mut Ctx) -> Result<(), Failure> {
         .join(constants::runtime::VAPOR_DIRECTORY_NAME)
         .join("filler.bin");
     fs::create_dir_all(filler.parent().expect("the filler has a folder"))?;
-    fill_volume_but(&filler, 0)?;
+    fill_volume(&filler)?;
     // A write that fails can leave an empty file.
     let probe = home.local.join("probe.txt");
     let fits = fs::write(&probe, "probe\n").is_ok();
@@ -1338,7 +1355,7 @@ fn held_local_root_ejected(ctx: &mut Ctx) -> Result<(), Failure> {
         .join(constants::runtime::VAPOR_DIRECTORY_NAME)
         .join("filler.bin");
     fs::create_dir_all(filler.parent().expect("the filler has a folder"))?;
-    fill_volume_but(&filler, 0)?;
+    fill_volume(&filler)?;
     ctx.register_home(home.clone());
     ctx.allow_warning("A one-way mode needs the user's confirmation");
     ctx.allow_warning("Nothing tells the local root from another folder");
@@ -1406,7 +1423,7 @@ fn local_root_on_a_full_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.register_home(home.clone());
     let filler = image.mount_point.join("filler.bin");
-    fill_volume_but(&filler, 0)?;
+    fill_volume(&filler)?;
     let probe = image.mount_point.join("probe.txt");
     if fs::write(&probe, "probe\n").is_ok() {
         let _ = fs::remove_file(&probe);
@@ -1950,7 +1967,7 @@ fn download_takes_room_from_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
         "expected one trash entry, got {listed}"
     );
 
-    // At most 6 MiB stay free (APFS can show less): a 12 MiB download
+    // About 6 MiB stay free: a 12 MiB download
     // with its reserve fits only with the room of the trash.
     fill_volume_but(&image.mount_point.join("filler.bin"), 6 * MIB as u64)?;
     let new_cloud = home.cloud.join("docs/new.bin");
@@ -2155,7 +2172,7 @@ fn upload_takes_room_from_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> 
         days()
     );
 
-    // At most 6 MiB stay free (APFS can show less): a 12 MiB upload
+    // About 6 MiB stay free: a 12 MiB upload
     // fits only with the room of the trash.
     fill_volume_but(&image.mount_point.join("filler.bin"), 6 * MIB as u64)?;
     let new = home.local.join("docs/new.bin");
