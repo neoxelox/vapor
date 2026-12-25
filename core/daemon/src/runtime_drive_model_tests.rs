@@ -6659,6 +6659,65 @@ fn a_save_that_comes_back_with_its_folder_gives_way_to_the_newer_text() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Another device lets a new file and a synced one take the name of each other. Vapor finds
+/// that the object at the new name is the file that it has at the old one, and asks if the
+/// old name is free in the cloud. Before that answer, the new file comes down to the old
+/// name, and the folder of that name leaves the cloud. The file that is there is another
+/// one by then, so it does not get the new name, and no text is lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_came_after_the_comparison_does_not_get_the_name_of_the_other() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    let mut came_first = Vec::new();
+    for look in 0..4 {
+        let mut run = Run::in_sync();
+        run.step(Who::Cloud, &write("lib/new.js", "own c00001"));
+        for (from, to) in [
+            ("lib/new.js", "aside"),
+            ("src/same.rs", "lib/new.js"),
+            ("aside", "src/same.rs"),
+        ] {
+            run.step(Who::Cloud, &Step::Rename(path(from), path(to)));
+        }
+        let new = {
+            let mut book = run.drive.book();
+            // The feed names the file that came to the old name first.
+            let moved = book.at("lib/new.js").expect("the synced file");
+            book.note(&moved);
+            book.at("src/same.rs").expect("the new file")
+        };
+        let looks_at_it = format!("GET files/{new}");
+        for _ in 0..look {
+            run.reaches(&looks_at_it, None, 1_000);
+            run.let_go(run.waiting(&looks_at_it), Fault::None);
+        }
+        run.reaches(&looks_at_it, None, 1_000);
+        let held = run.waiting(&looks_at_it);
+        // Vapor trusts what it knows of a folder for a minute.
+        let until = run.device.now_ms + 75_000;
+        while run.device.now_ms < until {
+            run.let_others_go(Some(held), None);
+            if !run.waits_for_a_worker(Some(held)) {
+                run.tick(500);
+            }
+        }
+        run.let_go(held, Fault::None);
+        run.step(Who::Cloud, &Step::Remove(path("src")));
+        let here = std::fs::read_to_string(run.device.local("src/same.rs"));
+        if here.is_ok_and(|text| text == "own c00001") {
+            came_first.push(look);
+        }
+        for line in run.judge() {
+            wrong += &format!("\nlook {look}: {line}");
+        }
+        wrong += &not_on_both_sides(&run, &[("lib/new.js", "the licence of all")]);
+    }
+    // Without it, the answer finds no other file, and nothing could go wrong.
+    assert!(!came_first.is_empty(), "the new file never came first");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Google Drive does a save long after this device gave it up. The user saved the
 /// file again in that time, and the newer save is up. The late one goes over it in
 /// the cloud. It is a write of this device, so the newer save goes over it again.

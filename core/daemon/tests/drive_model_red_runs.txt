@@ -1047,7 +1047,9 @@
 57000152:57000152:8000:false+again+parts:all:22-72-Asleep-kept
 57004243:57004243:8000:true+again:all:10-30-Asleep-lost
 57004997:57004997:2000:false+again:all
+57004997:59966703:2000:false+again:all
 57007297:57007297:0:true:all:11-1-Offline-kept
 57010891:57010891:0:true:all
 57021495:57021495:2000:false:all:7-30-Asleep-kept
 57022350:57022350:8000:true+parts:all:17-30-Asleep-kept
+123002558:123002558:0:false+again+parts:all:12-1-Stopped-lost

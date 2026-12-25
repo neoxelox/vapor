@@ -11911,7 +11911,8 @@ fn apply_local_move(
     // more, and a file that appeared at the target must not be
     // replaced: the download takes over, and it keeps both.
     // The watcher can have said since that the source changed, and it looks the
-    // same: its row says it, and a report that waits.
+    // same: its row says it, and a report that waits. The row can also be the one of
+    // another file, which came down to that name since: then the text is another one.
     let row_now = match take_a_report_that_waits(env, state_db, &source.path, now) {
         Ok(false) => state_db.sync_index(&source.path).ok().flatten(),
         Ok(true) | Err(_) => None,
@@ -11920,7 +11921,10 @@ fn apply_local_move(
         .ok()
         .filter(fs::Metadata::is_file)
         .zip(row_now)
-        .filter(|(file, row)| row.is_the_same_file(file.len(), LocalVersion::of(file)));
+        .filter(|(file, row)| {
+            row.content_hash == source.content_hash
+                && row.is_the_same_file(file.len(), LocalVersion::of(file))
+        });
     #[cfg(test)]
     hooks::run(&hooks::BEFORE_A_LOCAL_MOVE);
     // The time of the file that was compared. A program can save the file
@@ -25449,6 +25453,71 @@ mod tests {
         assert_eq!((report.completed, report.failed), (1, 0));
         assert!(!source.exists(), "the file moved, it was not downloaded");
         assert!(target.is_file());
+    }
+
+    /// Vapor asks the cloud if the old name of a renamed file is free. Before the answer,
+    /// another synced file gets that name here: Vapor followed a rename of it, as when
+    /// two files trade their names in three steps. The object is not that file, so it
+    /// comes down, and each file keeps its own text and its own row.
+    #[test]
+    fn a_file_that_took_the_old_name_since_the_look_is_not_the_renamed_one() {
+        let mut fixture = Fixture::new();
+        let (source, target) = start_download_of_a_file_renamed_in_the_cloud(&mut fixture);
+        let (renamed, another) = (
+            b"the synced body of the file",
+            b"the other file of that size",
+        );
+        assert_eq!(renamed.len(), another.len());
+        let asks_for_the_old_name = |fixture: &Fixture| {
+            fixture.executor.active.values().any(|execution| {
+                matches!(
+                    &execution.stage,
+                    ActiveStage::PlannerProbe { pending, .. }
+                        if matches!(pending, PendingPlan::DownloadMoveCheck { .. })
+                )
+            })
+        };
+        for _ in 0..8 {
+            if asks_for_the_old_name(&fixture) {
+                break;
+            }
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        assert!(asks_for_the_old_name(&fixture), "no look at the old name");
+
+        let aside = fixture.local_root.join("aside.txt");
+        std::fs::write(&aside, another).expect("the other synced file");
+        std::fs::write(fixture.cloud_root.join("old-name.txt"), another).expect("its object");
+        std::fs::remove_file(&source).expect("the user removes the first file");
+        std::fs::rename(&aside, &source).expect("the other one gets its name");
+        let time = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|file| file.modified())
+                .ok()
+        };
+        let object = fixture.cloud_root.join("old-name.txt");
+        let (size, here, there) = (another.len() as u64, time(&source), time(&object));
+        (fixture.state_db)
+            .set_sync_index(
+                &aside,
+                &hash_hex_of_bytes(another),
+                size,
+                here,
+                there,
+                "op-past",
+                timestamp_ms(0),
+            )
+            .expect("its row");
+        (fixture.state_db.rekey_sync_index(&aside, &source)).expect("its row goes along");
+
+        fixture.run_to_quiescence(12);
+
+        for (path, body) in [(&source, another), (&target, renamed)] {
+            assert_eq!(std::fs::read(path).expect("the file"), body, "{path:?}");
+            let row = fixture.state_db.sync_index(path).expect("index");
+            let hash = row.expect("its row").content_hash;
+            assert_eq!(hash, hash_hex_of_bytes(body), "the row of {path:?}");
+        }
     }
 
     /// A cloud object has the size, the time, and the content of a file
