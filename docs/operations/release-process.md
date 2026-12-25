@@ -305,13 +305,16 @@ tests is the tree that merges, and the tag step checks it.
      `maintainer-mac-gdrive`, fails the gate
      (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
      The cases need a link of 60 Mbit/s in each direction, and no other
-     leg does, so they run first: the link has to be good for a quarter
-     of an hour and not for the whole gate. The leg measures the link
+     leg does, so they run first. The leg measures the link
      before its cases. On a slower one it stops the gate and says so, and
      `--resume` starts there again on a faster link.
-     Then the gate runs the format check (it changes no file), `lint`,
-     `test`, and the e2e suite once per provider the harness knows
-     (`./scripts/e2e.sh --providers`). The
+     The legs after it, up to the stories of a person, also run against
+     Google Drive. They need a steady link of 5 Mbit/s up, better 10: a
+     scenario sends 24 MiB within its limit, and a stall of some seconds
+     can make one red.
+     The first of them is the e2e suite for each provider that the harness
+     knows (`./scripts/e2e.sh --providers`), except for the cloud folder on
+     the disk: that one needs no link and comes later. The
      Google Drive leg runs only here and by hand, never in CI. It
      needs the sign-in of the test account (`VAPOR_E2E_GDRIVE_TOKEN`)
      and the OAuth client in the environment or in `.env`, and a
@@ -324,10 +327,6 @@ tests is the tree that merges, and the tag step checks it.
      Then the installed app runs against the same account in a macOS
      guest (`./scripts/vm.sh --drive`,
      `docs/development/vm-verification.md`, "Google Drive").
-     Then the scenarios that attach a disk image run in a macOS guest
-     (`./scripts/vm.sh --e2e`), because the e2e legs before it skip them
-     on a contributor's Mac. A scenario that is skipped in the guest
-     fails the gate.
      Then one soak cell runs against a folder of the same test
      account: two-way mode, steady load, seed 7, 30 minutes, the
      throttle inputs on a walk (`--throttle walk`), and the faults
@@ -347,6 +346,24 @@ tests is the tree that merges, and the tag step checks it.
      (`docs/development/soak-testing.md`, "Rounds of a person"). A story
      that ends wrong fails the gate and prints what the person did, line
      by line. A fault that has a task is named and fails nothing.
+     **From here on no leg needs a good link, and the gate says so.** It can
+     stop there (Ctrl-C), and `./scripts/release.sh --resume` goes on at
+     another place, on the same tree and within 12 hours of the time that
+     the line names, which is the one of the oldest pass.
+     Any link is enough there: the checks before the first leg ask GitHub
+     and Google, and `lint` asks for known faults of the dependencies.
+     The gate says that it must not stop there when `--resume` would run a
+     leg before that line again: a file of the checkout changed, a pass got
+     too old, or a tool has another version now.
+     The price of this order is that a red `lint` or `test` shows late, and
+     its repair is another tree, so the legs before it run again. Run them
+     by hand on the release commit first.
+     Then the gate runs the format check (it changes no file), `lint`,
+     `test`, and the e2e suite with a cloud folder on the disk.
+     Then the scenarios that attach a disk image run in a macOS guest
+     (`./scripts/vm.sh --e2e`), because the e2e legs before it skip them
+     on a contributor's Mac. A scenario that is skipped in the guest
+     fails the gate.
      The gate runs the latency cases and both soak legs with
      `--no-skip`: a host that cannot run one of them fails the gate,
      where a run by hand reports a skip.

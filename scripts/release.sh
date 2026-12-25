@@ -4,13 +4,15 @@
 # made, before its branch is pushed, so the tree that it tests is the
 # tree that merges. The immutable releases setting of the repository
 # and the last release with an installer (both read with the
-# maintainer's gh), the latency cases against Google Drive, format,
-# lint, the Tier 1 suite, the e2e suite once per provider the harness
-# knows, the app against Google Drive in a macOS guest, the e2e
-# scenarios that attach a disk image in a macOS guest, one soak cell of
-# 30 minutes against Google Drive, 15 minutes of what a person does with
-# files there, and the Tier VM suite, which installs the release's
-# installer in a macOS guest. The Google Drive legs need the
+# maintainer's gh). Then the legs that need a good link: the latency
+# cases against Google Drive, the e2e suite there, the app against it in
+# a macOS guest, one soak cell of 30 minutes, and 15 minutes of what a
+# person does with files. Then the legs that need none: format, lint,
+# the Tier 1 suite, the e2e suite with a cloud folder on the disk, the
+# e2e scenarios that attach a disk image in a macOS guest, and the Tier
+# VM suite, which installs the release's installer in a macOS guest. The
+# gate can stop between the two parts and go on at another place
+# (--resume). The Google Drive legs need the
 # dedicated test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the
 # OAuth client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET),
 # exported or in .env. They never run in CI and never against a personal
@@ -87,6 +89,8 @@ step() {
 RECORDS="$ROOT_DIR/.vapor/release/passed"
 KEPT_SECONDS=$((12 * 60 * 60))
 not_run=()
+# The command of each leg so far. A red leg ends the gate.
+so_far=()
 
 # The tree that is checked out. Nothing when a file differs from it, when
 # git does not know a file, or when git gives no answer: then no record is
@@ -119,12 +123,31 @@ look_for_a_record() {
     END { print at }' "$RECORDS")"
 }
 
+# Sets `oldest_at` to the time in words of the oldest pass so far, or to
+# nothing when --resume would run one of these legs again. A leg cannot
+# know that at its own end: a pass gets too old while the gate runs, and a
+# tool can get another version.
+look_for_every_record() {
+  local tools what
+  oldest_at=""
+  tools="$(tools_now)"
+  for what in "${so_far[@]}"; do
+    look_for_a_record "$what"
+    if [[ -z "$passed_at" ]]; then
+      oldest_at=""
+      return 0
+    fi
+    [[ -n "$oldest_at" && "$oldest_at" < "$passed_at" ]] || oldest_at="$passed_at"
+  done
+}
+
 # leg <name> <command> [<argument>...]: runs one leg, or says that it
 # passed already.
 leg() {
   local name="$1" what="${of_the_leg:-}" before
   shift
   what="$*$what"
+  so_far+=("$what")
   look_for_a_record "$what"
   if [[ -n "$passed_at" ]]; then
     echo
@@ -208,32 +231,26 @@ fi
 # What a user waits for with a cloud folder in Google Drive, gated by
 # the budgets that rounds on the maintainer's Mac measured. A figure
 # over its budget names the rate-limited answers of its run. This is the
-# one leg that needs a fast link, so it runs first: the link has to be
-# good for a quarter of an hour and not for the whole gate. The leg
-# measures the link before its cases, and a slow one ends it with that
-# reason.
+# one leg that needs a fast link, so it runs first. The leg measures the
+# link before its cases, and a slow one ends it with that reason. The
+# legs after it need a link that is steady: a scenario sends 24 MiB
+# within its limit, and a stall of some seconds can make one red.
 leg "perf --provider gdrive (the Google Drive cases)" \
   "$ROOT_DIR/scripts/perf.sh" --provider gdrive --budgets maintainer-mac-gdrive --no-skip
 
-# check, not apply: a gate that reformats would pass on a tree that is
-# not the release commit, which is the tree that merges.
-leg "format (check)" "$ROOT_DIR/scripts/format.sh" check
-leg "lint" "$ROOT_DIR/scripts/lint.sh"
-leg "test (Tier 1)" "$ROOT_DIR/scripts/test.sh"
-
+# The provider that needs no link. Each other one that the harness knows
+# runs here, and this one runs below.
+ON_THE_DISK="filesystem"
 providers="$("$ROOT_DIR/scripts/e2e.sh" --providers)"
-
 for provider in $providers; do
-  leg "e2e --provider $provider" "$ROOT_DIR/scripts/e2e.sh" --provider "$provider"
+  if [[ "$provider" != "$ON_THE_DISK" ]]; then
+    leg "e2e --provider $provider" "$ROOT_DIR/scripts/e2e.sh" --provider "$provider"
+  fi
 done
 
 # The installed app with the account of the leg above: the setup, sync in
 # both directions, a sign-out, and a sign-in that Google refuses.
 leg "vm --drive (the app against Google Drive, in a guest)" "$ROOT_DIR/scripts/vm.sh" --drive
-
-# The e2e legs skip these by name: no Mac of a contributor attaches a
-# disk image for a test. A skip in the guest fails the gate.
-leg "e2e in a guest (each scenario that attaches a disk image)" "$ROOT_DIR/scripts/vm.sh" --e2e
 
 # The same cell each release, so a change in what it costs or finds is
 # the change of the release: two-way, steady load, every fault that
@@ -253,6 +270,29 @@ leg "soak --provider gdrive (30 minutes)" \
 leg "soak --load person --provider gdrive (15 minutes)" \
   "$ROOT_DIR/scripts/soak.sh" --load person --people 2 --provider gdrive \
   --duration 15m --seed 7 --no-skip
+
+look_for_every_record
+if [[ -n "$oldest_at" ]]; then
+  step "from here on no leg needs a good link. The gate can stop now (Ctrl-C) and go on at another place with --resume, on this tree and within 12 hours of $oldest_at"
+else
+  step "from here on no leg needs a good link, but do not stop the gate here: --resume would run a leg before this line again"
+fi
+
+# check, not apply: a gate that reformats would pass on a tree that is
+# not the release commit, which is the tree that merges.
+leg "format (check)" "$ROOT_DIR/scripts/format.sh" check
+leg "lint" "$ROOT_DIR/scripts/lint.sh"
+leg "test (Tier 1)" "$ROOT_DIR/scripts/test.sh"
+
+for provider in $providers; do
+  if [[ "$provider" == "$ON_THE_DISK" ]]; then
+    leg "e2e --provider $provider" "$ROOT_DIR/scripts/e2e.sh" --provider "$provider"
+  fi
+done
+
+# The e2e legs skip these by name: no Mac of a contributor attaches a
+# disk image for a test. A skip in the guest fails the gate.
+leg "e2e in a guest (each scenario that attaches a disk image)" "$ROOT_DIR/scripts/vm.sh" --e2e
 
 # Another installer under the same path is another test.
 if [[ ${#previous[@]} -gt 0 ]]; then

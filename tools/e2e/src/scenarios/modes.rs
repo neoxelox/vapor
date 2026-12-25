@@ -4145,6 +4145,9 @@ fn trash_keeps_cloud_deletions(ctx: &mut Ctx) -> Result<(), Failure> {
 /// each process of the user.
 fn a_program_keeps_the_old_version_open(ctx: &mut Ctx) -> Result<(), Failure> {
     use std::io::Write as _;
+    /// The daemon waits 50 times as long as its last question took before it
+    /// asks again, and on a full host one question takes seconds.
+    const NEXT_QUESTION: Duration = Duration::from_secs(150);
     let home = ctx.primary.clone();
     start_primary(ctx)?;
     let names = ["open.txt", "closed.txt"];
@@ -4178,11 +4181,7 @@ fn a_program_keeps_the_old_version_open(ctx: &mut Ctx) -> Result<(), Failure> {
             &home.cloud.join(name),
             Duration::from_secs(90),
         )?;
-        ctx.wait_until(
-            CONVERGE_TIMEOUT,
-            "the end of the old version",
-            nothing_waits,
-        )
+        ctx.wait_until(NEXT_QUESTION, "the end of the old version", nothing_waits)
     };
 
     let mut program = open_to_write()?;

@@ -24,15 +24,20 @@ form; the runbook wins on any disagreement.
    stops with "CHANGELOG.md missing section" when it does not.
 4. `./scripts/release.sh` green on the release commit, on its branch,
    before the push: the immutable releases setting of the repository,
-   the installer of the last release, the latency cases against Google
-   Drive, the format check, lint, Tier 1, the e2e suite once per
-   provider, the app against Google Drive in a guest, the e2e scenarios
-   with a disk image in a guest, one soak cell of 30 minutes against
-   Google Drive, 15 minutes of what a person does with files there, and
-   the Tier VM suite.
-   The latency cases need a link of 60 Mbit/s in each direction, and no
-   other leg does. They run first, so the link has to be good for a
-   quarter of an hour. On a slower link the gate stops there and says so.
+   the installer of the last release, then the legs against Google Drive
+   (the latency cases, the e2e suite, the app in a guest, one soak cell
+   of 30 minutes, and 15 minutes of what a person does with files), then
+   the format check, lint, Tier 1, the e2e suite with a cloud folder on
+   the disk, the e2e scenarios with a disk image in a guest, and the
+   Tier VM suite.
+   The latency cases need a link of 60 Mbit/s in each direction. They run
+   first, and on a slower link the gate stops there and says so. The
+   other legs against Google Drive need a steady link of 5 Mbit/s up,
+   better 10. After them the gate says whether it can stop (Ctrl-C) and
+   go on at another place with `./scripts/release.sh --resume`, and until
+   when.
+   A red `lint` or `test` shows only after the legs with a link, and its
+   repair is another tree. Run both by hand on the release commit first.
    The setting comes first and needs the `gh` sign-in of an admin. When
    it is off, stop and tell the owner: only the owner asks for a change
    of a setting. When a published release holds an installer, the gate
