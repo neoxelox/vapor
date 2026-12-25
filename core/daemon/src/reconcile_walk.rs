@@ -1630,7 +1630,7 @@ impl ReconcileWalker {
                         ],
                     );
                     // Another spelling of the old path is the same folder here, and
-                    // it follows when the work under it is over.
+                    // it follows in this scan, or after the work that runs under it.
                     let spelled = crate::name_collision::local_spelling(&here);
                     let is_the_same_folder = matches!(spelled,
                         crate::name_collision::LocalSpelling::Other(stored) if stored == known_at);

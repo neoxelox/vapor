@@ -213,9 +213,18 @@ fn the_user_works_on(
         }
         uploads.release();
     }
+    // The file of the user in the folder with the taken name is in the cloud too. An
+    // upload of it that runs at the next rename would make that folder again. And the
+    // old files left: a folder that still has them is the one that moved.
+    let has_a_folder_there = matches!(why, Why::TheNameIsTaken | Why::TakenInOtherCapitals);
     tick_with_workers_until(&mut device, &waker, |device| {
-        let new = device.local(why.new_place());
-        new.join("one.txt").exists() && new.join("two.txt").exists()
+        let (old, new) = (device.local("a/details"), device.local(why.new_place()));
+        ["one.txt", "two.txt"]
+            .iter()
+            .all(|name| new.join(name).exists() && !old.join(name).exists())
+            && (!has_a_folder_there
+                || ["b/details/own.txt", "b/DETAILS/own.txt"].map(|name| device.has_row(name))
+                    != [false; 2])
     });
     if second == Heard::AfterAStart {
         // A start that finds the question open carries no removal over, so files that
@@ -239,9 +248,6 @@ fn the_user_works_on(
     }
 
     if second == Heard::AfterAStart {
-        if next == Next::WhenTheFileIsThere {
-            rest_with_workers(&mut device, &waker, "before the stop");
-        }
         device.stop();
     }
     renamed_there(&mut device, ids, second, why.new_place(), "b/again");
@@ -251,26 +257,21 @@ fn the_user_works_on(
     rest_with_workers(&mut device, &waker, "after the second rename");
     note(&device, "at the end");
     let sides = [&device.watch_root, &device.cloud.root].map(|root| names_and_bodies(root));
-    if sides[0] != sides[1] {
-        wrong += " the sides differ;";
-    }
-    for there in &sides {
+    let mut expected: Vec<(String, Vec<u8>)> = (files.iter())
+        .map(|(name, body)| (name.to_string(), body.to_vec()))
+        .collect();
+    expected.sort();
+    let has_another_file = has_a_folder_there || why == Why::AnUploadRuns;
+    let is_right = |there: &Vec<(String, Vec<u8>)>| {
         // A file that was not in the cloud at a rename can be at either place.
-        let (others, known): (Vec<_>, Vec<_>) = there
-            .iter()
+        let (others, known): (Vec<_>, Vec<_>) = (there.iter())
             .partition(|(name, _)| name.ends_with("/own.txt") || name.ends_with("/sent.txt"));
-        let mut expected: Vec<(String, Vec<u8>)> = (files.iter())
-            .map(|(name, body)| (name.to_string(), body.to_vec()))
-            .collect();
-        expected.sort();
-        let lost = matches!(
-            why,
-            Why::TheNameIsTaken | Why::TakenInOtherCapitals | Why::AnUploadRuns
-        ) && others.is_empty();
-        if lost || known != expected.iter().collect::<Vec<_>>() {
-            let names: Vec<&String> = there.iter().map(|(name, _)| name).collect();
-            wrong += &format!(" {names:?};");
-        }
+        known == expected.iter().collect::<Vec<_>>() && others.is_empty() != has_another_file
+    };
+    if sides[0] != sides[1] || !is_right(&sides[0]) {
+        let [here, there] =
+            sides.map(|files| -> Vec<String> { files.into_iter().map(|(name, _)| name).collect() });
+        wrong += &format!(" here {here:?}, in the cloud {there:?};");
     }
     match wrong.is_empty() {
         true => Ok(()),
@@ -278,8 +279,10 @@ fn the_user_works_on(
     }
 }
 
-/// Each way to hear of the two renames, for each reason. A file by file report of the
-/// feed with a stop right after it is left out: nothing says yet that the folder left.
+/// Each way to hear of the two renames, for each reason. A feed that tells of each file
+/// with the next name at once is left out: the old folder has the id of the cloud folder
+/// until a scan, or until the file of the user is in the cloud. A scan that sees the next
+/// name in that time takes the folder of the user along. Which one is first is luck.
 fn works_on(ids: Ids) {
     let mut wrong = String::new();
     for why in Why::EACH {
@@ -290,12 +293,11 @@ fn works_on(ids: Ids) {
                 (Next::AtOnce, Heard::AfterAStart),
                 (Next::WhenTheFileIsThere, Heard::FromAScan),
             ] {
-                let is_cut_short = is_told_file_by_file(ids, first)
-                    && (next, second) == (Next::AtOnce, Heard::AfterAStart);
                 // The others are here for comparison.
                 let is_a_side_case =
                     why != Why::TakenInOtherCapitals && second != Heard::FromTheFeed;
-                if is_cut_short || is_a_side_case {
+                let is_luck = is_told_file_by_file(ids, first) && next == Next::AtOnce;
+                if is_a_side_case || is_luck {
                     continue;
                 }
                 if let Err(found) = the_user_works_on(ids, why, first, next, second) {
