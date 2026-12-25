@@ -4015,6 +4015,7 @@ fn the_whole_table_of_orders_on_google_drive() {
     a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
     a_list_and_a_rename_of_this_device(Part::All);
     a_save_with_no_answer_that_lands_in_the_trash(Part::All);
+    each_of_two_equal_files_keeps_its_object(Part::All);
 }
 
 /// Three files have one content. Both sides remove the folder with two of them,
@@ -7818,6 +7819,97 @@ fn a_folder_that_comes_to_the_old_name_of_a_renamed_one_stays() {
             }
             for line in lines {
                 wrong += &format!("\n{fault:?}, sleeps {sleeps}, {wait_ms} ms: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Two files have the same text. The user gives the folder of one of them another name
+/// while Vapor plans the new name of the other one, or the folder of both while it plans
+/// other work in there. Each file has its own cloud object after that. With the object of
+/// the other one, a file that nobody removed would have none, and a stop or a lost
+/// answer in that moment would read as its removal.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn each_of_two_equal_files_keeps_its_object_when_a_folder_gets_another_name() {
+    each_of_two_equal_files_keeps_its_object(Part::TierOne);
+}
+
+fn each_of_two_equal_files_keeps_its_object(part: Part) {
+    let path = |name: &str| name.to_string();
+    let rename = |from: &str, to: &str| Step::Rename(path(from), path(to));
+    // What the user does first, the request that waits then, the rename of the folder,
+    // where the two files are at the end, and the runs of Tier 1: the order of the work,
+    // and the writes before a stop.
+    let cases = [
+        (
+            vec![rename("lib/b/LICENSE", "lib/b/h0.txt")],
+            "and name = 'h0.txt'",
+            rename("lib/a", "src/h1"),
+            ["src/h1/LICENSE", "lib/b/h0.txt"],
+            vec![(1, None), (1, Some(0))],
+        ),
+        (
+            vec![
+                Step::Copy(path("lib/b/index.js"), path("lib/b/copy.js")),
+                Step::Remove(path("lib/b/index.js")),
+            ],
+            "GET files",
+            rename("lib", "lib-h1"),
+            ["lib-h1/a/LICENSE", "lib-h1/b/LICENSE"],
+            vec![(4, None)],
+        ),
+    ];
+    let mut wrong = String::new();
+    for (first, held, moves, now_at, in_tier_one) in &cases {
+        for order in 1..=6 {
+            // The daemon goes on, or it starts again with a write out whose answer is lost.
+            for writes_before_a_stop in [None, Some(0), Some(1)] {
+                let is_in_tier_one = in_tier_one.contains(&(order, writes_before_a_stop));
+                if part == Part::TierOne && !is_in_tier_one {
+                    continue;
+                }
+                let mut run = Run::in_sync_after(order);
+                let files = ["lib/a/LICENSE", "lib/b/LICENSE"];
+                let objects = files.map(|name| run.drive.book().at(name));
+                for step in first {
+                    run.step(Who::Here, step);
+                }
+                run.reaches(held, None, 250);
+                run.step(Who::Here, moves);
+                let writes = "PATCH |POST ";
+                for write in 0..=writes_before_a_stop.unwrap_or_default() {
+                    let Some(last) = writes_before_a_stop else {
+                        break;
+                    };
+                    if !run.run_up_to(writes, None, 250) {
+                        break;
+                    }
+                    let lost = if write == last {
+                        Fault::AnswerLost
+                    } else {
+                        Fault::None
+                    };
+                    run.let_go(run.waiting(writes), lost);
+                }
+                if writes_before_a_stop.is_some() {
+                    run.restart();
+                }
+                let mut lines = run.judge();
+                let (here, _) = run.both_sides();
+                for (name, object) in now_at.iter().zip(&objects) {
+                    if !here.iter().any(|(path, _)| path == name) {
+                        lines.push(format!("{name} is gone here"));
+                    }
+                    if run.drive.book().at(name) != *object {
+                        lines.push(format!("{name} has another object"));
+                    }
+                }
+                for line in lines {
+                    let stop = format!("stops after {writes_before_a_stop:?} writes");
+                    wrong += &format!("\n{}, order {order}, {stop}: {line}", now_at[0]);
+                }
             }
         }
     }

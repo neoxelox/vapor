@@ -38,7 +38,7 @@ const TWIN_EVIDENCE_ROWS: usize = vapor_shared::constants::engine::SAME_FOLDER_E
 /// The most entries of one folder that the look for a renamed entry
 /// reads. A folder with more gets no pairing: the look runs on the
 /// tick thread.
-const TWIN_SEARCH_ENTRIES: usize = 4_096;
+pub(crate) const TWIN_SEARCH_ENTRIES: usize = 4_096;
 
 /// What became of a move that the cloud made.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -13745,6 +13745,11 @@ fn move_source_for(
 /// whose path has a restore queued. Each candidate comes with the cloud
 /// path that a move takes its object from, and the first that `usable`
 /// accepts is the source.
+///
+/// Several files can have one content. When one of the rows is of this very file, it
+/// comes first. The file of another row can still be here under a new name of its
+/// folder. So while the row of this file cannot be the source, another one can only when
+/// its folder is at its place.
 fn renamed_from(
     state_db: &DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -13771,7 +13776,9 @@ fn renamed_from(
         return None;
     }
     let content_hash = plan.content_hash.as_deref()?;
-    let (size_bytes, _) = plan.hashed_local_state?;
+    let (size_bytes, version) = plan.hashed_local_state?;
+    let is_this_file =
+        |entry: &crate::state_db::SyncIndexEntry| entry.is_the_same_file(size_bytes, version);
     if state_db.sync_index(&intent.path).ok().flatten().is_some() {
         return None;
     }
@@ -13781,12 +13788,21 @@ fn renamed_from(
     // somewhere else) would leave a row that follows the folder with no
     // object behind it.
     let owed = state_db.name_carries().ok()?;
-    state_db
-        .sync_index_by_content(content_hash, size_bytes)
-        .ok()?
-        .into_iter()
+    let rows_to_read = crate::remote_move::TWIN_SEARCH_ENTRIES;
+    let rows = state_db
+        .sync_index_by_content(content_hash, size_bytes, version, rows_to_read)
+        .ok()?;
+    let has_its_own = rows.iter().any(is_this_file);
+    rows.into_iter()
         .filter(|entry| {
             entry.path != intent.path
+                && (!has_its_own
+                    || is_this_file(entry)
+                    || entry.path.parent().is_some_and(|folder| {
+                        folder.is_dir() && crate::name_collision::exactly_present(folder)
+                    }) && !state_db
+                            .row_is_of_an_entry_elsewhere(&entry.path)
+                            .unwrap_or(true))
                 && !owed
                     .iter()
                     .any(|carry| entry.path.starts_with(&carry.rows_at))
@@ -20972,6 +20988,95 @@ mod tests {
         for side in [&fixture.local_root, &fixture.cloud_root] {
             assert_eq!(bodies_in(side), ["a new text", "synced"], "{side:?}");
         }
+    }
+
+    /// Two synced files have one text, and both get a new name: by the rename of the
+    /// folder of the first one, or each for itself. The second one takes its own cloud
+    /// object and never the one of the first, also when many more files have that text.
+    /// While its own is busy and the folder of the first is not at its place, it goes up
+    /// as a new file: the folder can have other capitals, or another one is there now.
+    #[test]
+    fn a_renamed_file_leaves_the_object_of_an_equal_file_that_is_still_here() {
+        for (its_folder_is_at, made_again) in [
+            (None, false),
+            (Some("c"), false),
+            (Some("A"), false),
+            (Some("c"), true),
+        ] {
+            // The number of a folder tells another one at its name.
+            if made_again && cfg!(windows) {
+                continue;
+            }
+            let its_folder_moves = its_folder_is_at.is_some();
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let at = |name: &str| root.join(name);
+            let (first, second, new) = (at("a/same.txt"), at("b/same.txt"), at("b/new.txt"));
+            let moves = match its_folder_is_at {
+                Some(name) => (at("a"), at(name)),
+                None => (first.clone(), at("a/other.txt")),
+            };
+            for (file, age) in [(&first, 60), (&second, 30)] {
+                if file == &second {
+                    for more in 0..20 {
+                        seed_synced_file(&mut fixture, &at(&format!("{more}.txt")), b"one text");
+                    }
+                }
+                seed_a_file_and_its_object(&mut fixture, file, b"one text", age);
+            }
+            if its_folder_moves {
+                let (op_id, at) = (lost_op_id(), timestamp_ms(1));
+                record_the_upload(&mut fixture, &second, &op_id, b"another text", at);
+            }
+            (fixture.state_db)
+                .record_synced_folder(&at("a"), "id-a", timestamp_ms(1))
+                .expect("the row of the folder");
+            std::fs::rename(&moves.0, &moves.1).expect("the first gets another name");
+            std::fs::rename(&second, &new).expect("and the second");
+            if made_again {
+                std::fs::create_dir(at("a")).expect("another folder");
+            }
+            let intent = fixture.enqueue_and_lease(&new, PendingIntentKind::Rename);
+            start(&mut fixture, intent);
+            fixture.run_to_quiescence(32);
+            let there = |name: &str| fixture.cloud_root.join(name).exists();
+            let case = format!("its folder is at {its_folder_is_at:?}, made again: {made_again}");
+            assert!(there("b/new.txt"), "{case}");
+            assert!(there("a/same.txt"), "{case}: the object of the first");
+            assert_eq!(there("b/same.txt"), its_folder_moves, "{case}: its own");
+        }
+    }
+
+    /// A move brings an object to a file, its answer is lost, and a retry succeeds. The
+    /// user gives the file another name, and the object goes along. Then the cloud makes
+    /// the first move late, so the object is back at the name before. The record of that
+    /// move still says which name it asked for. With the new one there, the late move
+    /// would read as a rename by somebody else, and undo the one of the user.
+    #[test]
+    fn a_late_move_to_the_name_before_does_not_undo_a_rename_of_the_user() {
+        let mut fixture = Fixture::new();
+        let [gone, before, renamed] =
+            ["gone.txt", "before.txt", "renamed.txt"].map(|name| fixture.local_root.join(name));
+        seed_a_file_and_its_object(&mut fixture, &before, b"one text", 30);
+        (fixture.state_db)
+            .record_move_asked("id-1", "op-1", (&gone, &before), timestamp_ms(1))
+            .expect("the move with no answer");
+        std::fs::rename(&before, &renamed).expect("the user renames it");
+        let intent = fixture.enqueue_and_lease(&renamed, PendingIntentKind::Rename);
+        start(&mut fixture, intent);
+        fixture.run_to_quiescence(32);
+        assert!(!fixture.cloud_root.join("before.txt").exists(), "one move");
+        let db = &mut fixture.state_db;
+        (db.set_sync_index_remote_id(&renamed, "id-1")).expect("it has the object");
+        let late = (Some("id-1"), Some("op-1"));
+        let is_ours = send_again_after_a_late_move(db, None, late, &before, timestamp_ms(9));
+        assert!(is_ours.expect("a scan finds the object at the name before"));
+        let queued = fixture.state_db.queued_kinds_at(&renamed).expect("read");
+        assert_eq!(
+            queued,
+            [PendingIntentKind::Upload],
+            "the file goes up again"
+        );
     }
 
     /// The ignore rules become unknown after the plan of a removal and before its
@@ -39854,6 +39959,28 @@ mod tests {
                 timestamp_ms(0),
             )
             .expect("seed index");
+    }
+
+    /// [`seed_synced_file`] with its object in the cloud. The file was saved `age` seconds
+    /// ago, and the row knows the version of both.
+    fn seed_a_file_and_its_object(fixture: &mut Fixture, path: &Path, body: &[u8], age: u64) {
+        let below = path.strip_prefix(&fixture.local_root).expect("in the root");
+        let object = fixture.cloud_root.join(below);
+        for folder in [path.parent(), object.parent()] {
+            std::fs::create_dir_all(folder.expect("a folder")).expect("it is made");
+        }
+        seed_synced_file(fixture, path, body);
+        let file = std::fs::File::options().write(true).open(path);
+        file.and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(age)))
+            .expect("its time");
+        std::fs::copy(path, &object).expect("its object");
+        let version = LocalVersion::of(&path.metadata().expect("the file"));
+        let sent_at = object.metadata().and_then(|object| object.modified());
+        let state_db = &mut fixture.state_db;
+        (state_db.set_sync_index_local_version(path, version.expect("its version")))
+            .expect("the row knows the file");
+        (state_db.set_sync_index_remote_state(path, sent_at.expect("a time"), "op-past"))
+            .expect("the row knows the object");
     }
 
     /// The content of each file of the user in `folder`, sorted.

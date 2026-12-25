@@ -3789,20 +3789,37 @@ impl DurableStateDb {
         .transpose()
     }
 
-    /// Every synced path whose last transfer had this content, for move
-    /// detection (a file that vanished at one path and appeared at
-    /// another with the same bytes).
+    /// The synced paths whose last transfer had this content, at most 16, for
+    /// move detection (a file that vanished at one path and appeared at
+    /// another with the same bytes). A tree can hold one content many times (a
+    /// licence, empty files), so the rows that can be of `file` itself come first
+    /// ([`SyncIndexEntry::is_the_same_file`]). At most `rows_to_read` rows of the
+    /// content are read: the query runs on the tick thread.
     pub fn sync_index_by_content(
         &self,
         content_hash: &str,
         size_bytes: u64,
+        file: Option<LocalVersion>,
+        rows_to_read: usize,
     ) -> Result<Vec<SyncIndexEntry>, StateDbError> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT path_text FROM sync_index WHERE content_hash = ? AND size_bytes = ? LIMIT 16",
+            "SELECT path_text FROM (
+                 SELECT rowid AS written, path_text, local_modified_at_ms, local_number
+                 FROM sync_index WHERE content_hash = ?1 AND size_bytes = ?2 LIMIT ?5)
+             ORDER BY local_modified_at_ms IS NOT ?3, local_number IS NOT ?4, written
+             LIMIT 16",
         )?;
+        // A time that no row can hold finds no row of the file.
+        let saved_at = file.and_then(|file| system_time_to_millis(file.modified_at).ok());
         let paths: Vec<String> = statement
             .query_map(
-                params![content_hash, i64::try_from(size_bytes).unwrap_or(i64::MAX)],
+                params![
+                    content_hash,
+                    i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                    saved_at,
+                    file.and_then(|file| file.number).map(u64::cast_signed),
+                    i64::try_from(rows_to_read).unwrap_or(i64::MAX)
+                ],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<Result<_, _>>()?;
