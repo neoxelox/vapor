@@ -81,8 +81,9 @@ Target modules with heavy coverage expected in `core/daemon`:
   one of another folder, and right after the write a folder above moves,
   another folder takes the path, or it leaves and comes back. The watcher
   reports the write, nobody does, or Vapor is stopped. The write goes up in
-  each case. A file that the user only opened is read one time, and it goes
-  when another device removes it.
+  each case. Tier 1 runs a part, and the release gate runs every case. A file
+  that the user only opened is read one time, and it goes when another device
+  removes it.
 - `runtime_file_number_tests.rs`: another file with the size and the
   time of the synced one is an edit in each mode, a thousand equal
   copies ask the cloud nothing, a restore and a first number read no
@@ -312,12 +313,74 @@ form, so for a copy it asks for less: each content is on a side or in a trash.
 One form names its known gaps (`is_a_known_gap`): 16 of the 406 without ids. A
 named gap that is none any more makes the table red.
 
-Two more tables work the same way. `runtime_folder_into_itself_tests.rs` has
-seven small ones of a folder that a move would put into itself, with 142 cases,
-45 of them in Tier 1. The table of another folder at the old place, where only
-the files tell the two apart, has 80 and 20 (`runtime_cloud_rename_tests.rs`).
-In both, Tier 1 runs each kind of each choice at least one time. A test counts
-the cases of each table, and it is red when Tier 1 leaves out a kind.
+More tables work the same way. `runtime_folder_into_itself_tests.rs` has seven
+small ones of a folder that a move would put into itself, with 142 cases, 45 of
+them in Tier 1. `runtime_cloud_rename_tests.rs` has two. The one of another
+folder at the old place, where only the files tell the two apart, has 80 cases,
+20 of them in Tier 1. The one of what the user does after both sides moved an
+entry back has 72, and Tier 1 runs 20 of them too. In all of these, Tier 1 runs
+each kind of each choice at least one time. A test counts the cases of each
+table, and it is red when Tier 1 leaves out a kind.
+
+### The work of real tools on Google Drive (Tier 1 a few seeds; release gate minutes)
+
+`core/daemon/src/runtime_drive_model_tests.rs`. The daemon runs with the real
+Google Drive provider and its worker threads, against a Google Drive in memory
+(`HttpTransport`). A seed chooses what 17 kinds of tools do on this device and
+on another one (a package tool, a switch of a branch, an archive, a backup that
+comes back, a swap of two names, an edit in place that keeps the date), and
+which of the waiting requests goes on next. So requests overlap as they do on a
+network. In a third of the seeds requests fail, lose their answer, or are done
+seconds later. The feed can be late, and the daemon can stop.
+
+At the end both sides come to rest, and a whole scan runs. Then these hold:
+
+- No content is gone that nobody removed or replaced: it is on a side, or in the
+  trash of this device.
+- Both sides hold the same files.
+- The work ends, none of it stays failed, and no thread of the daemon panicked.
+
+The test keeps a ledger of each file, and not only of the contents. A file is gone
+only when a person removed or replaced it, and never while it still stands
+somewhere. An act of a person stays open until Vapor has carried it to the other
+side. In that time an edit can go over a copy of the version that it began with,
+and a removal can take an equal copy along. Both are what the user asked for. A
+move is no removal: it never excuses the loss of the file that moved.
+
+Next to the seeds, the file forces the orders in which a file was once lost. Tier 1
+runs a part of its longer tables, and the release gate all of them.
+
+**What it does not see.** It does not ask if a file is at the right place: a move
+that takes the wrong cloud object is silent as long as each content is still
+somewhere. When several files have one content, only their number counts. After a
+person removed or replaced a file, an equal file at the same path counts as that
+one for 30 seconds more, and as long as Vapor has work there. When another device
+removes a folder, a file that Vapor put into the trash from there less than a
+minute ago goes along. A file that is old until the next whole scan is told and
+not red (`VAPOR_DRIVE_MODEL_LATE`).
+
+**What the stand-in copies from the real service** (measured, see
+`provider-onboarding.md`): what a folder in the trash holds reads as live for
+2.5 seconds, two objects can have one name, no write is conditional, and each
+write gets its own time.
+
+**A red seed.** The threads of the daemon take part, so the same seed can have
+another order the next time and be green. The run that was red prints all of it:
+each step, each request, the log of the daemon, and the work in hand. How to read
+it, and which causes are known: `docs/development/runbook.md` (A red run of the
+random work on Google Drive).
+
+| Variable | What it does |
+|---|---|
+| `VAPOR_DRIVE_MODEL_SECONDS`, `VAPOR_DRIVE_MODEL_SEEDS` | Runs seeds for that long, or that many. Without both, 8 seeds run |
+| `VAPOR_DRIVE_MODEL_SEED`, `VAPOR_DRIVE_MODEL_THREADS` | The first seed, and how many runs go on at the same time |
+| `VAPOR_DRIVE_MODEL_ORDERS` | In how many orders the requests of each seed run |
+| `VAPOR_DRIVE_MODEL_FAULTS` | Each seed has requests that fail, and one in this many writes loses its answer or lands late. Without it, a third of the seeds has such requests, and there one in 12 fails in some way |
+| `VAPOR_DRIVE_MODEL_STRICT` | Each file counts, also when its content is in another file or in the trash of this device |
+| `VAPOR_DRIVE_MODEL_LATE` | A file that is old until the next whole scan is red too |
+
+`scripts/perf.sh` runs seeds for four minutes from a new first seed each time
+(`VAPOR_PERF_DRIVE_MODEL_SECONDS`), and prints that seed.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 
@@ -798,8 +861,9 @@ its log before you change the test. These differences come back:
   that reads a file outside its own crate has a rule in
   `scripts/parts.sh`, so a change of that file runs it.
 - **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each,
-  the whole table of both sides at one folder, one soak cell with the SLO checks, and the latency suite with the
-  budgets of the runner's class (`scripts/perf.sh`), and, in a job of
+  the whole table of both sides at one folder, four minutes of the work of
+  real tools on a Google Drive in memory, one soak cell with the SLO
+  checks, and the latency suite with the budgets of the runner's class (`scripts/perf.sh`), and, in a job of
   its own, each fuzz target under libFuzzer (`scripts/fuzz.sh`). A
   release gate (`release.yml` calls it) and on demand, never a PR
   gate.

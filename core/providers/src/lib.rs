@@ -27,6 +27,8 @@ mod paths;
 pub mod requests;
 pub mod root_marker;
 pub mod tags;
+#[cfg_attr(not(any(test, feature = "scripted-transport")), allow(unreachable_pub))]
+pub mod time;
 
 pub use bandwidth::BandwidthShaper;
 pub use paths::{RemotePath, RemotePathError};

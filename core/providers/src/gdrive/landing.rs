@@ -262,7 +262,7 @@ impl Landings {
         place: &LandingPlace,
     ) -> Result<bool, ProviderError> {
         let (places, folders) = self.state().take_those_that_fit(place);
-        let asked_at = Instant::now();
+        let asked_at = crate::time::instant();
         match the_list_shows(handle, &folders) {
             Ok(shown) => {
                 let mut state = self.state();

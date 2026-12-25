@@ -367,7 +367,7 @@ struct TokenManager {
 
 impl TokenManager {
     fn now_ms() -> u64 {
-        SystemTime::now()
+        crate::time::wall()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or(0)
@@ -388,7 +388,7 @@ impl TokenManager {
             .look
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        look.due = Some(std::time::Instant::now() + look.check);
+        look.due = Some(crate::time::instant() + look.check);
         look.missing_since = None;
     }
 
@@ -400,7 +400,7 @@ impl TokenManager {
         let Some(held) = self.held() else {
             return Ok(None);
         };
-        let now = std::time::Instant::now();
+        let now = crate::time::instant();
         let mut look = self
             .look
             .lock()
@@ -411,12 +411,12 @@ impl TokenManager {
         let answer = self.secrets.get(&self.config.token_secret_name());
         // The next look counts from the answer. A store that took its
         // whole time limit to fail is not asked again at once.
-        let answered = std::time::Instant::now();
+        let answered = crate::time::instant();
         match answer {
             Err(vapor_platform::SecretStoreError::NotFound(_)) => match look.missing_since {
                 // The store said so before, and says so still: the user
                 // signed this profile out.
-                Some(since) if since.elapsed() >= look.confirm => {
+                Some(since) if crate::time::since(since) >= look.confirm => {
                     drop(look);
                     self.forget_the_sign_in();
                     Err(self.signed_out())
@@ -1597,7 +1597,7 @@ fn is_a_path_segment(name: &str) -> bool {
 
 /// The time of the clock in milliseconds since the Unix epoch.
 fn epoch_millis_now() -> u64 {
-    SystemTime::now()
+    crate::time::wall()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
@@ -2427,7 +2427,7 @@ impl GoogleDriveProvider {
         max_bytes: u64,
     ) -> Result<Advance, ProviderError> {
         let check = &origin.check;
-        if check.is_out_of_date(SystemTime::now()) {
+        if check.is_out_of_date(crate::time::wall()) {
             self.log_no_verdict(check, "Google Drive keeps no version that long");
             return Ok(Advance::done());
         }
@@ -2511,10 +2511,10 @@ impl GoogleDriveProvider {
                     let Some(first) = origin.first_read_without_the_upload.get() else {
                         let _ = origin
                             .first_read_without_the_upload
-                            .set(std::time::Instant::now());
+                            .set(crate::time::instant());
                         return Ok(Advance::Later);
                     };
-                    if first.elapsed() < self.own_version_listed_within {
+                    if crate::time::since(*first) < self.own_version_listed_within {
                         return Ok(Advance::Later);
                     }
                     if check.sent_after_ms.is_some() {
@@ -3364,7 +3364,7 @@ impl GoogleDriveProvider {
             Ok(Some(kept)) if kept.id != file.id => {
                 self.cache_mapping(path, &kept.id);
                 self.forget_file(&file.id);
-                if !twins::is_a_young_pair(&kept, file, SystemTime::now()) {
+                if !twins::is_a_young_pair(&kept, file, crate::time::wall()) {
                     self.report_duplicate(path, &kept, file);
                 }
                 Binding::Another
@@ -3688,7 +3688,7 @@ impl GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(path)
             .cloned()?;
-        if confirmed_at.elapsed() > trust {
+        if crate::time::since(confirmed_at) > trust {
             return None;
         }
         // A time that the path kept from a folder that left it confirms
@@ -3798,7 +3798,7 @@ impl GoogleDriveProvider {
         // which object has it.
         let mut left_out = Vec::new();
         let mut page_token: Option<String> = None;
-        let now = SystemTime::now();
+        let now = crate::time::wall();
         loop {
             let list = self.page_of_children(&folder.id, page_token.as_deref())?;
             let mut page = Vec::new();
@@ -4084,7 +4084,7 @@ impl GoogleDriveProvider {
                 Some(confirmed) => confirmed,
                 None => return Ok(None),
             },
-            _ => (root_id.to_string(), std::time::Instant::now()),
+            _ => (root_id.to_string(), crate::time::instant()),
         };
         Ok(file
             .parents
@@ -4220,7 +4220,7 @@ impl GoogleDriveProvider {
             }
         }
         if by_request && marked.is_empty() {
-            self.note_trashed_by_request(key, TrashNote::Looked(std::time::Instant::now()));
+            self.note_trashed_by_request(key, TrashNote::Looked(crate::time::instant()));
         }
         Ok(marked
             .into_iter()
@@ -4237,7 +4237,7 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match notes.get(key) {
-            Some(TrashNote::Looked(at)) => at.elapsed() <= TRASHED_BY_REQUEST_TRUST,
+            Some(TrashNote::Looked(at)) => crate::time::since(*at) <= TRASHED_BY_REQUEST_TRUST,
             Some(TrashNote::Reported) => {
                 notes.remove(key);
                 true
@@ -4253,7 +4253,7 @@ impl GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let TrashNote::Looked(_) = note {
             notes.retain(|_, kept| match kept {
-                TrashNote::Looked(at) => at.elapsed() <= TRASHED_BY_REQUEST_TRUST,
+                TrashNote::Looked(at) => crate::time::since(*at) <= TRASHED_BY_REQUEST_TRUST,
                 TrashNote::Reported => true,
             });
         }
@@ -4295,7 +4295,7 @@ impl GoogleDriveProvider {
             .hidden_paths
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        hidden.retain(|_, found| found.found_at.elapsed() <= HIDDEN_PATH_TRUST);
+        hidden.retain(|_, found| crate::time::since(found.found_at) <= HIDDEN_PATH_TRUST);
         hidden.insert(path.as_str().to_string(), found);
     }
 
@@ -4304,7 +4304,7 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(path.as_str())
-            .filter(|found| found.found_at.elapsed() <= HIDDEN_PATH_TRUST)
+            .filter(|found| crate::time::since(found.found_at) <= HIDDEN_PATH_TRUST)
     }
 
     /// The lookup behind [`Self::resolve`]. A listing asks for the
@@ -4338,7 +4338,7 @@ impl GoogleDriveProvider {
                 joining: Vec::new(),
                 missing: None,
                 folders: Vec::new(),
-                confirmed_at: std::time::Instant::now(),
+                confirmed_at: crate::time::instant(),
                 seen,
             });
         }
@@ -4350,7 +4350,7 @@ impl GoogleDriveProvider {
             .cloned()
             .filter(|_| !for_a_listing || !self.owes_a_folder_check());
         if let Some(id) = cached_id {
-            let asked_at = std::time::Instant::now();
+            let asked_at = crate::time::instant();
             let url = format!("{API_BASE}/files/{id}?fields={FILE_FIELDS}");
             match self.api_json::<GdFile>("GET", url, None) {
                 Ok(file) if !file.trashed => {
@@ -4412,7 +4412,7 @@ impl GoogleDriveProvider {
         // After the read by id above: what that read dropped is no
         // change for the walk.
         let mut seen = self.trust_changes_so_far();
-        let walk_began = std::time::Instant::now();
+        let walk_began = crate::time::instant();
         let (start, mut parent_id, confirmed_at) = match from {
             WalkFrom::Confirmed(trust) => self.confirmed_start(&segments, first_owed, trust),
             WalkFrom::Root => None,
@@ -4598,7 +4598,7 @@ impl GoogleDriveProvider {
         let mut parent_id = root_id;
         // A folder that the walk finds or makes stands from the time of
         // the folder that it is in.
-        let mut confirmed_at = std::time::Instant::now();
+        let mut confirmed_at = crate::time::instant();
         let mut walked = String::new();
         let mut folders = Vec::new();
         // Past a file that keeps the name of a folder on the way, the
@@ -5042,9 +5042,8 @@ impl GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.get(&file.id).is_some_and(|verdict| {
             verdict.parent.as_ref() == file.parents.first()
-                && verdict
-                    .recorded
-                    .elapsed()
+                && crate::time::wall()
+                    .duration_since(verdict.recorded)
                     .map(|age| age < OUT_OF_SCOPE_TTL)
                     .unwrap_or(false)
         })
@@ -5075,15 +5074,14 @@ impl GoogleDriveProvider {
     /// Records `file` as outside the sync root, pruning expired entries
     /// (and, if still over the cap, the oldest) so the cache stays bounded.
     fn mark_out_of_scope(&self, file: &GdFile) {
-        let now = SystemTime::now();
+        let now = crate::time::wall();
         let mut cache = self
             .out_of_scope
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.retain(|_, verdict| {
-            verdict
-                .recorded
-                .elapsed()
+            crate::time::wall()
+                .duration_since(verdict.recorded)
                 .map(|age| age < OUT_OF_SCOPE_TTL)
                 .unwrap_or(false)
         });
@@ -5189,7 +5187,7 @@ impl Provider for GoogleDriveProvider {
             }
         }
         let _: GdFile = self.api_json("PATCH", url, Some(body))?;
-        let landed_at = std::time::Instant::now();
+        let landed_at = crate::time::instant();
         self.evict_path(from.as_str());
         if !self
             .landings
@@ -5363,7 +5361,7 @@ impl Provider for GoogleDriveProvider {
                     marked,
                     marks_a_folder,
                     entry: entry.clone(),
-                    found_at: std::time::Instant::now(),
+                    found_at: crate::time::instant(),
                 },
             );
             return Ok(RemovalLook::Hidden(entry));
@@ -5841,7 +5839,7 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn resume_follow_ups(&self, records: Vec<String>) -> Vec<String> {
-        let now = SystemTime::now();
+        let now = crate::time::wall();
         let mut not_taken = Vec::new();
         let mut resumed = Vec::new();
         for record in records {
@@ -6139,7 +6137,7 @@ impl Provider for GoogleDriveProvider {
             twin_walks: owed_walks,
         }));
 
-        let now = SystemTime::now();
+        let now = crate::time::wall();
         // Set when the place of a changed file or folder could not be
         // read. The feed does not report it again, so the engine is
         // told to compare everything.
@@ -6951,7 +6949,7 @@ impl GdriveUploadSession {
         let Some(file_id) = &self.file_id else {
             return Ok(());
         };
-        self.reverified_at = Some((std::time::Instant::now(), SystemTime::now()));
+        self.reverified_at = Some((crate::time::instant(), crate::time::wall()));
         let url = format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS_WITH_THE_VERSION}");
         let response = self
             .handle()
@@ -7149,7 +7147,10 @@ impl GdriveUploadSession {
     fn check_for_a_replaced_version(&mut self, own_md5: &str, own_revision_id: Option<&str>) {
         let commit_took = self
             .reverified_at
-            .map(|(at, wall)| at.elapsed().max(wall.elapsed().unwrap_or_default()))
+            .map(|(at, wall)| {
+                let by_the_wall = crate::time::wall().duration_since(wall);
+                crate::time::since(at).max(by_the_wall.unwrap_or_default())
+            })
             .unwrap_or_default();
         let check = self.replaced_check(own_md5, own_revision_id, commit_took, None);
         if let Some(check) = &check {
@@ -7511,7 +7512,7 @@ impl GdriveUploadSession {
     /// Asks whether the object of a commit is still under the cloud root. Drive
     /// takes a commit also for an object in the trash ([`landing`]).
     fn what_became_of(&self, answer: &GdFile) -> Landed {
-        let landed_at = std::time::Instant::now();
+        let landed_at = crate::time::instant();
         let went_to_the_trash = || match (&self.file_id, &self.precondition) {
             (Some(_), RemotePrecondition::HashEquals(_)) => ProviderError::precondition_failed(
                 "upload target went to the trash during the transfer; keeping both",

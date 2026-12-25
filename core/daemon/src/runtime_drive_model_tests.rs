@@ -1,0 +1,4239 @@
+//! What real tools do with many files, against a Google Drive in memory.
+//!
+//! The daemon runs with the real provider and with its worker threads. Each
+//! request of a worker waits at a gate, and a seed says which one goes on
+//! next, when the clock moves, and what the user and another device change in
+//! between. So two requests overlap as they do on a network, and a seed gives
+//! the same order again.
+//!
+//! After the work both sides come to rest. Then no content is gone that nobody
+//! removed or replaced, and both sides hold the same.
+
+use super::*;
+use md5::Digest;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Condvar;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::ThreadId;
+use vapor_providers::GoogleDriveProvider;
+use vapor_providers::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
+
+const FOLDER: &str = "application/vnd.google-apps.folder";
+const MY_DRIVE: &str = "my-drive";
+const ROOT: &str = "id-vapor";
+const API: &str = "https://www.googleapis.com/drive/v3/";
+const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/";
+
+/// How many seeds run when no variable says it, as in Tier 1.
+const SEEDS_IN_TIER_1: u64 = 8;
+const SEEDS: &str = "VAPOR_DRIVE_MODEL_SEEDS";
+/// Runs seeds for that many seconds, from [`SEED`] on, on [`THREADS`] threads.
+const SECONDS: &str = "VAPOR_DRIVE_MODEL_SECONDS";
+const SEED: &str = "VAPOR_DRIVE_MODEL_SEED";
+/// In how many orders the requests of each seed run. Without it, in one.
+const ORDERS: &str = "VAPOR_DRIVE_MODEL_ORDERS";
+const THREADS: &str = "VAPOR_DRIVE_MODEL_THREADS";
+/// The words of a report, to run [`RUNS`] times.
+const REPLAY: &str = "VAPOR_DRIVE_MODEL_REPLAY";
+const RUNS: &str = "VAPOR_DRIVE_MODEL_RUNS";
+/// Each file counts, also when its content is in another file or in the trash
+/// of Vapor.
+const STRICT: &str = "VAPOR_DRIVE_MODEL_STRICT";
+/// A file that is old until the next whole scan is a finding too.
+const LATE: &str = "VAPOR_DRIVE_MODEL_LATE";
+/// Each seed has requests that fail, and one in this many writes loses its answer
+/// or lands late. Without it, a third of the seeds has such requests, and there one
+/// in 12 of all requests fails in some way.
+const FAULTS: &str = "VAPOR_DRIVE_MODEL_FAULTS";
+
+// -- Google Drive in memory ---------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Object {
+    id: String,
+    name: String,
+    parent: String,
+    folder: bool,
+    body: Vec<u8>,
+    properties: BTreeMap<String, String>,
+    made_ms: u64,
+    changed_ms: u64,
+    /// In the trash by a request for this object.
+    trashed: bool,
+    /// The versions, the oldest first: id, content, time.
+    versions: Vec<(String, Vec<u8>, u64)>,
+}
+
+#[derive(Default)]
+struct Book {
+    now_ms: u64,
+    began_ms: u64,
+    next_id: u64,
+    /// The last time that an object got: no two get the same one.
+    last_ms: u64,
+    objects: BTreeMap<String, Object>,
+    /// Each change: the time from which the feed shows it, and the object.
+    log: Vec<(u64, String)>,
+    /// How long the feed can take to show a change.
+    lag_ms: u64,
+    lags: Rng,
+    /// How long what a folder in the trash holds still reads as live.
+    marks_after_ms: u64,
+    /// When each object went to the trash by a request for it.
+    gone_at: BTreeMap<String, u64>,
+    /// When Vapor put an object into the trash.
+    put_away: BTreeMap<String, u64>,
+    /// What the daemon asked for that changed something, for a report.
+    writes: Vec<String>,
+    unknown: Vec<String>,
+    ledger: Ledger,
+    /// How much of the feed the daemon has taken: it asks for what comes after.
+    feed_taken: usize,
+}
+
+pub(super) struct Drive {
+    book: Mutex<Book>,
+    gate: Gate,
+    /// What it does later: the time, and the request.
+    late: Mutex<Vec<(u64, HttpRequest)>>,
+}
+
+fn md5_of(body: &[u8]) -> String {
+    let digest = md5::Md5::digest(body);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A time as Google Drive writes it.
+fn rfc3339(ms: u64) -> String {
+    let (days, rest) = ((ms / 86_400_000) as i64, ms % 86_400_000);
+    // The civil date of a count of days, for the proleptic calendar.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rest / 3_600_000,
+        rest / 60_000 % 60,
+        rest / 1_000 % 60,
+        rest % 1_000
+    )
+}
+
+impl Book {
+    fn is_in_the_trash(&self, id: &str) -> bool {
+        let mut at = self.objects.get(id);
+        while let Some(object) = at {
+            if object.trashed {
+                return true;
+            }
+            at = self.objects.get(&object.parent);
+        }
+        false
+    }
+
+    /// Whether Vapor put the object, or a folder above it, into the trash less than
+    /// a minute ago.
+    fn vapor_can_take_it_out(&self, id: &str) -> bool {
+        let mut at = Some(id);
+        while let Some(object) = at.and_then(|id| self.objects.get(id)) {
+            if object.trashed {
+                let put_away = self.put_away.get(&object.id);
+                return put_away.is_some_and(|at_ms| self.now_ms < at_ms + 60_000);
+            }
+            at = Some(&object.parent);
+        }
+        false
+    }
+
+    /// What a read says, which is behind for what a folder in the trash holds.
+    fn reads_as_trashed(&self, id: &str) -> bool {
+        if self.marks_after_ms == 0 || self.objects[id].trashed {
+            return self.is_in_the_trash(id);
+        }
+        let mut at = self.objects.get(id);
+        while let Some(object) = at {
+            let gone_at = self.gone_at.get(&object.id).copied().unwrap_or_default();
+            if object.trashed && self.now_ms >= gone_at + self.marks_after_ms {
+                return true;
+            }
+            at = self.objects.get(&object.parent);
+        }
+        false
+    }
+
+    /// The path of an object under the cloud folder, also of one in the trash.
+    fn path_of(&self, id: &str) -> Option<String> {
+        let mut names = Vec::new();
+        let mut at = id;
+        while at != ROOT {
+            let object = self.objects.get(at)?;
+            names.push(object.name.as_str());
+            at = &object.parent;
+        }
+        names.reverse();
+        Some(names.join("/"))
+    }
+
+    /// The file of the ledger that the user has at `path` with the content `body`.
+    fn file_at(&self, path: &str, body: &[u8]) -> Option<usize> {
+        let object = self.at(path);
+        let there = object.and_then(|id| self.ledger.there.get(&id));
+        let here = self.ledger.here.get(path);
+        let [here, there] = [here, there].map(|file| self.ledger.known(file, body));
+        // A file that came from the cloud stands in no step of the user.
+        here.or(there).or_else(|| self.ledger.last_at(path, body))
+    }
+
+    /// Notes which file each object holds at its place now.
+    fn note_the_places(&mut self) {
+        let files = self.ledger.there.iter();
+        let places: Vec<(String, usize)> = files
+            .filter(|(id, _)| !self.is_in_the_trash(id))
+            .filter_map(|(id, file)| Some((self.path_of(id)?, *file)))
+            .collect();
+        for (path, file) in places {
+            let body = self.ledger.files[file].0.clone();
+            self.ledger.was_at.insert((path, body), file);
+        }
+    }
+
+    /// Two files with one content stand at one path on the two sides. Vapor holds
+    /// them as one from then on, so a file that is gone gives its place to the one
+    /// that is not. Two that are not gone become one, but only when neither has
+    /// another place. Otherwise the two only change their names.
+    fn joins(&mut self, path: &str) {
+        let Some(id) = self.at(path) else { return };
+        let ledger = &self.ledger;
+        let (Some(&here), Some(&there)) = (ledger.here.get(path), ledger.there.get(&id)) else {
+            return;
+        };
+        if here == there || ledger.files[here].0 != ledger.files[there].0 {
+            return;
+        }
+        let gone = (ledger.files[here].1, ledger.files[there].1);
+        let user_has_the_other = self.is_here(there, Some(path));
+        let user_has_it_twice = self.is_here(here, Some(path));
+        let other_object = self.object_with(here, Some(&id));
+        let other_object_of_there = self.object_with(there, Some(&id)).is_some();
+        let ledger = &mut self.ledger;
+        match (gone, user_has_the_other, other_object) {
+            ((true, true), ..) => {}
+            ((true, false), ..) | ((false, false), false, Some(_)) => {
+                ledger.here.insert(path.to_string(), there);
+                ledger.says(there, format!("{path} here has it, and not file {here}"));
+            }
+            ((false, true), ..) => {
+                ledger.says(here, format!("{id} at {path} has it, and not file {there}"));
+                ledger.there.insert(id, here);
+            }
+            (_, true, other) => {
+                ledger.says(here, format!("{id} at {path} has it, and not file {there}"));
+                ledger.there.insert(id, here);
+                if let Some(other) = other {
+                    ledger.says(there, format!("{other} has it, and not file {here}"));
+                    ledger.there.insert(other, there);
+                }
+            }
+            (_, false, None) if other_object_of_there => {
+                ledger.says(here, format!("{id} at {path} has it, and not file {there}"));
+                ledger.there.insert(id, here);
+            }
+            (_, false, None) if user_has_it_twice => {
+                ledger.here.insert(path.to_string(), there);
+                ledger.says(there, format!("{path} here has it, and not file {here}"));
+            }
+            (_, false, None) => {
+                ledger.is_gone(Some(there), &format!("one with file {here} at {path}"));
+                ledger.there.insert(id, here);
+            }
+        }
+    }
+
+    /// Whether the user has the file at a path other than `path`, or an object
+    /// other than `id` holds it. A file that stands somewhere is not gone.
+    fn stands(&self, file: usize, path: Option<&str>, id: Option<&str>) -> bool {
+        self.is_here(file, path) || self.object_with(file, id).is_some()
+    }
+
+    /// Whether the user has the file at another path than `path`. A path from which
+    /// the other device took this file counts no more: Vapor still has to empty it.
+    fn is_here(&self, file: usize, path: Option<&str>) -> bool {
+        let body = &self.ledger.files[file].0;
+        let is_left = |at: &String| {
+            let now = self.at(at);
+            let is_back = now.is_some_and(|id| self.objects[&id].body == *body);
+            let act = self.ledger.left_there.get(&(at.clone(), body.clone()));
+            !is_back && act.is_some_and(|act| act.file == Some(file) && !act.copied)
+        };
+        let mut here = self.ledger.here.iter();
+        here.any(|(at, held)| *held == file && Some(at.as_str()) != path && !is_left(at))
+    }
+
+    /// Another object than `id` that holds the file. An object at a place from
+    /// which the user took this file counts no more: Vapor still has to empty it.
+    fn object_with(&self, file: usize, id: Option<&str>) -> Option<String> {
+        let body = &self.ledger.files[file].0;
+        let is_left = |object: &str| {
+            let path = self.path_of(object).unwrap_or_default();
+            let is_back = self
+                .ledger
+                .known(self.ledger.here.get(&path), body)
+                .is_some();
+            let act = self.ledger.left_here.get(&(path, body.clone()));
+            !is_back && act.is_some_and(|act| act.file == Some(file) && !act.copied)
+        };
+        let mut there = self.ledger.there.iter();
+        let found = there.find(|(object, held)| {
+            **held == file
+                && Some(object.as_str()) != id
+                && !self.is_in_the_trash(object)
+                && !is_left(object)
+        });
+        found.map(|(object, _)| object.clone())
+    }
+
+    /// The user takes the content `body` away from `path` on this device.
+    fn user_takes(&mut self, path: &str, body: &[u8]) {
+        self.joins(path);
+        let file = self.file_at(path, body);
+        self.ledger.here.remove(path);
+        // As long as the cloud has the file, it is gone only when Vapor takes it
+        // there too. The other device can have given it another place.
+        let gone = file.filter(|file| !self.stands(*file, None, None));
+        self.ledger
+            .is_gone(gone, &format!("the user took it at {path}"));
+        self.user_acts(path, body, Act::of_the_user(self.now_ms, file));
+    }
+
+    /// The user took `file` away from `path`. Vapor does the same in the cloud,
+    /// at the path that the folder has there.
+    fn user_acts(&mut self, path: &str, body: &[u8], act: Act) {
+        for at in self.ledger.also_at(Who::Cloud, path, self.now_ms) {
+            let copied = at != path;
+            let act = Act { copied, ..act };
+            copy_an_act(&mut self.ledger.left_here, (at, body.to_vec()), act);
+        }
+    }
+
+    fn user_makes(&mut self, path: &str, body: &[u8]) {
+        let file = self.ledger.makes(body);
+        self.user_has(path, file);
+    }
+
+    fn user_has(&mut self, path: &str, file: usize) {
+        let body = self.ledger.files[file].0.clone();
+        self.ledger.here.insert(path.to_string(), file);
+        self.ledger.says(file, format!("the user has it at {path}"));
+        self.ledger.was_at.insert((path.to_string(), body), file);
+    }
+
+    fn user_moves(&mut self, from: &str, to: &str, body: &[u8]) {
+        self.joins(from);
+        let file = self.file_at(from, body);
+        self.ledger.here.remove(from);
+        self.user_acts(from, body, Act::of_the_user(self.now_ms, file).a_move());
+        if let Some(file) = file {
+            // The other device can have taken the old place just before. The user
+            // has the file, so it is gone only when Vapor takes it too.
+            self.ledger.is_back(file);
+            self.user_has(to, file);
+        }
+    }
+
+    /// The other device takes the content of the object `id` away.
+    fn other_takes(&mut self, id: &str) {
+        // It went to the trash before. A person took it then, or Vapor put it there.
+        // For a moment Vapor can still take it out again.
+        if self.is_in_the_trash(id) && !self.vapor_can_take_it_out(id) {
+            return;
+        }
+        let path = self.path_of(id).unwrap_or_default();
+        if self.at(&path).as_deref() == Some(id) {
+            self.joins(&path);
+        }
+        let body = self.objects[id].body.clone();
+        let there = self.ledger.known(self.ledger.there.get(id), &body);
+        // As long as the user has the file, it is gone only when Vapor takes it
+        // there too. The user can have given it another place.
+        let stands = there.is_some_and(|file| self.stands(file, None, Some(id)));
+        if self.objects[id].trashed && stands {
+            return;
+        }
+        let act = Act::of_the_other_device(there);
+        let why = format!("the other device took {id} at {path}");
+        self.ledger.is_gone(there.filter(|_| !stands), &why);
+        // An act on the object before this one goes on with it.
+        for ((of, _), before) in &mut self.ledger.left_in {
+            if of == id {
+                *before = Act::of_the_other_device(before.file);
+            }
+        }
+        self.ledger
+            .left_in
+            .insert((id.to_string(), body.clone()), act);
+        let before = self.ledger.before.get(id).into_iter().flatten();
+        let before = before.filter(|(at_ms, ..)| self.now_ms < at_ms + 60_000);
+        let before = before.map(|(_, path, body)| (path.clone(), body.clone()));
+        let left: Vec<_> = before.chain([(path.clone(), body.clone())]).collect();
+        for (old_path, old_body) in left {
+            for at in self.ledger.also_at(Who::Here, &old_path, self.now_ms) {
+                let copied = at != path || old_body != body;
+                let act = Act { copied, ..act };
+                copy_an_act(&mut self.ledger.left_there, (at, old_body.clone()), act);
+            }
+        }
+    }
+
+    /// The other device gives the object `id`, and what is in it, another place.
+    fn other_moves(&mut self, id: &str) {
+        for each in self.tree(id) {
+            let path = self.path_of(&each).unwrap_or_default();
+            if self.at(&path).as_deref() == Some(&each) {
+                self.joins(&path);
+            }
+            let object = &self.objects[&each];
+            if !object.folder && !self.is_in_the_trash(&each) {
+                let file = self.ledger.there.get(&each).copied();
+                // The user can have taken the old place just before. The cloud has
+                // the file, so it is gone only when Vapor takes it too.
+                if let Some(file) = file {
+                    self.ledger.is_back(file);
+                    self.ledger
+                        .says(file, format!("the other device moves {each}"));
+                }
+                let act = Act::of_the_other_device(file).a_move();
+                let left = (self.path_of(&each).unwrap_or_default(), object.body.clone());
+                self.ledger.left_there.insert(left, act);
+            }
+        }
+    }
+
+    fn other_makes(&mut self, id: &str) {
+        let body = self.objects[id].body.clone();
+        let file = self.ledger.makes(&body);
+        self.ledger.there.insert(id.to_string(), file);
+        let path = self.path_of(id).unwrap_or_default();
+        self.ledger
+            .says(file, format!("the other device has it as {id} at {path}"));
+        self.note_the_places();
+    }
+
+    /// Vapor put the object `id` into the trash. The user took that content away
+    /// from that path, so the removal takes an equal copy along.
+    fn vapor_removed(&mut self, id: &str) {
+        let body = self.objects[id].body.clone();
+        let path = self.path_of(id).unwrap_or_default();
+        self.follows_the_user(id, path, body);
+    }
+
+    /// Vapor replaced or removed the content `body` of the object `id` at `path`.
+    /// When the user took that content away from there, that was the act of the
+    /// user, also when an equal copy stood there by then.
+    fn follows_the_user(&mut self, id: &str, path: String, body: Vec<u8>) {
+        let Some(file) = self.ledger.known(self.ledger.there.get(id), &body) else {
+            return;
+        };
+        if self.stands(file, None, Some(id)) {
+            return;
+        }
+        let acts = &self.ledger.left_here;
+        let act = acts.get(&(path.clone(), body));
+        let of_the_path = act.is_some_and(|act| act.takes(file));
+        // The user removed it at another place, and this was its last one.
+        let mut removals = acts.values().filter(|act| !act.moved);
+        let why = format!("Vapor took {id} at {path}");
+        match of_the_path || removals.any(|act| act.file == Some(file)) {
+            true => self.ledger.is_gone(Some(file), &why),
+            false => self
+                .ledger
+                .says(file, format!("{why}, and no act explains it")),
+        }
+    }
+
+    /// Which files stand in the cloud now.
+    fn files_in_the_cloud(&self) -> BTreeSet<usize> {
+        let held = self.ledger.there.iter();
+        held.filter(|(id, _)| !self.is_in_the_trash(id))
+            .map(|(_, file)| *file)
+            .collect()
+    }
+
+    /// Vapor wrote the object `id`, or gave it another name or place. `before` is
+    /// the content that it replaced, and `from` the path that the object had.
+    fn vapor_wrote(&mut self, id: &str, before: Option<Vec<u8>>, from: Option<String>) {
+        let body = self.objects[id].body.clone();
+        let path = self.path_of(id).unwrap_or_default();
+        if before.is_some() || from.is_some() {
+            let old_path = from.clone().unwrap_or(path.clone());
+            let old_body = before.clone().unwrap_or(body.clone());
+            let all = self.ledger.before.entry(id.to_string()).or_default();
+            all.push((self.now_ms, old_path, old_body));
+        }
+        if let Some(before) = before.filter(|before| *before != body) {
+            self.follows_the_user(id, path.clone(), before);
+        }
+        // What another device did with the object goes to the new name too.
+        if from.is_some_and(|from| from != path) {
+            for ((of, _), act) in &mut self.ledger.left_in {
+                act.carried &= of != id;
+            }
+        }
+        let ledger = &self.ledger;
+        let same = ledger.known(ledger.there.get(id), &body);
+        let file = {
+            let stays = |file: &usize| ledger.files[*file] == (body.clone(), false);
+            // The user had it at this path, and took it away before it was up.
+            let act = ledger.left_here.get(&(path.clone(), body.clone()));
+            let of_the_act = act.and_then(|act| act.file).filter(|file| stays(file));
+            // It is in a copy that the user did not make, and nowhere else.
+            let has_no_place = |file: &usize| !self.stands(*file, None, Some(id));
+            let in_a_copy =
+                || (0..ledger.files.len()).find(|file| stays(file) && has_no_place(file));
+            // The folder can have another name on one of the sides.
+            let at_that_place = || {
+                let mut here = ledger.here.iter().filter(|(_, file)| stays(file));
+                here.find(|(at, _)| {
+                    ledger.also_at(Who::Cloud, at, self.now_ms).contains(&path)
+                        || ledger.also_at(Who::Here, &path, self.now_ms).contains(*at)
+                })
+            };
+            let of_the_user = || ledger.here.values().copied().find(|file| stays(file));
+            // An object that only got another name keeps its file.
+            same.filter(|file| stays(file))
+                .or_else(|| ledger.known(ledger.here.get(&path), &body))
+                .or_else(|| at_that_place().map(|(_, file)| *file))
+                .or(of_the_act)
+                .or_else(in_a_copy)
+                .or_else(of_the_user)
+                .or(same)
+                .or_else(|| ledger.some_file_with(&body))
+        };
+        if let Some(file) = file {
+            self.ledger.there.insert(id.to_string(), file);
+            self.ledger
+                .says(file, format!("Vapor has it as {id} at {path}"));
+        }
+        self.joins(&path);
+        self.note_the_places();
+    }
+
+    fn children(&self, parent: &str) -> Vec<&Object> {
+        let of = |object: &&Object| object.parent == parent;
+        self.objects.values().filter(of).collect()
+    }
+
+    /// The object and everything below it.
+    fn tree(&self, id: &str) -> Vec<String> {
+        let mut found = vec![id.to_string()];
+        let mut at = 0;
+        while at < found.len() {
+            let below: Vec<String> = self
+                .children(&found[at])
+                .into_iter()
+                .map(|object| object.id.clone())
+                .collect();
+            found.extend(below);
+            at += 1;
+        }
+        found
+    }
+
+    fn note(&mut self, id: &str) {
+        let lag = match self.lag_ms {
+            0 => 0,
+            most => self.lags.below(most as usize) as u64,
+        };
+        let shown = (self.now_ms + lag).max(self.log.last().map_or(0, |(at, _)| *at));
+        self.log.push((shown, id.to_string()));
+        // The mark that comes later is a change of its own.
+        if self.is_in_the_trash(id) && !self.reads_as_trashed(id) {
+            let marked = shown + self.marks_after_ms;
+            self.log.push((marked, id.to_string()));
+        }
+    }
+
+    fn note_tree(&mut self, id: &str) {
+        for each in self.tree(id) {
+            self.note(&each);
+        }
+    }
+
+    fn time_of_a_change(&mut self) -> u64 {
+        self.last_ms = self.now_ms.max(self.last_ms + 1);
+        self.last_ms
+    }
+
+    fn make(
+        &mut self,
+        parent: &str,
+        name: &str,
+        folder: bool,
+        body: Vec<u8>,
+        properties: BTreeMap<String, String>,
+    ) -> String {
+        self.next_id += 1;
+        let id = format!("id-{:04}", self.next_id);
+        let now = self.time_of_a_change();
+        self.objects.insert(
+            id.clone(),
+            Object {
+                id: id.clone(),
+                name: name.to_string(),
+                parent: parent.to_string(),
+                folder,
+                versions: vec![(format!("{id}-v0"), body.clone(), now)],
+                body,
+                properties,
+                made_ms: now,
+                changed_ms: now,
+                trashed: false,
+            },
+        );
+        self.note(&id);
+        id
+    }
+
+    fn write(&mut self, id: &str, body: Vec<u8>) {
+        let now = self.time_of_a_change();
+        let object = self.objects.get_mut(id).expect("an object");
+        let version = format!("{id}-v{}", object.versions.len());
+        object.versions.push((version, body.clone(), now));
+        object.body = body;
+        object.changed_ms = now;
+        self.note(id);
+    }
+
+    fn describe(&self, object: &Object) -> Value {
+        let mut said = json!({
+            "id": object.id,
+            "name": object.name,
+            "mimeType": if object.folder { FOLDER } else { "text/plain" },
+            "parents": [object.parent],
+            "trashed": self.reads_as_trashed(&object.id),
+            "explicitlyTrashed": object.trashed,
+            "appProperties": object.properties,
+            "createdTime": rfc3339(object.made_ms),
+            "modifiedTime": rfc3339(object.changed_ms),
+        });
+        if !object.folder {
+            said["size"] = json!(object.body.len().to_string());
+            said["md5Checksum"] = json!(md5_of(&object.body));
+            let version = object.versions.last().expect("a version");
+            said["headRevisionId"] = json!(version.0);
+        }
+        said
+    }
+
+    /// The object that a path stands for, as the provider and the page of
+    /// Google Drive find it: of two with one name, the older one.
+    fn at(&self, path: &str) -> Option<String> {
+        let mut at = ROOT.to_string();
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            at = self
+                .children(&at)
+                .into_iter()
+                .filter(|object| !object.trashed && object.name == name)
+                .min_by_key(|object| (object.made_ms, object.id.clone()))?
+                .id
+                .clone();
+        }
+        Some(at)
+    }
+
+    /// Every live file by its path. Of two with one name each has an entry.
+    fn files(&self) -> Vec<(String, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut folders = vec![(String::new(), ROOT.to_string())];
+        while let Some((path, id)) = folders.pop() {
+            for object in self.children(&id) {
+                if object.trashed {
+                    continue;
+                }
+                let below = match path.is_empty() {
+                    true => object.name.clone(),
+                    false => format!("{path}/{}", object.name),
+                };
+                match object.folder {
+                    true => folders.push((below, object.id.clone())),
+                    false => found.push((below, object.body.clone())),
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
+/// The value of `key` in the query of an address.
+fn parameter(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| percent_decode(value))
+    })
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = (bytes[at] == b'%')
+            .then(|| raw.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        decoded.push(byte.unwrap_or(if bytes[at] == b'+' { b' ' } else { bytes[at] }));
+        at += if byte.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(decoded).expect("a query in UTF-8")
+}
+
+/// The conditions of a search: the folder, the name, the trash, the kind.
+#[derive(Default)]
+struct Search {
+    parent: String,
+    name: Option<String>,
+    trashed: Option<bool>,
+    folders_only: bool,
+    /// A condition that the stand-in does not know.
+    unknown: Option<String>,
+}
+
+/// The searches of a list: one, or one for each group of `(... or ...)`.
+fn read_searches(search: &str) -> Vec<Search> {
+    let Some((shared, groups)) = search.split_once(" and ((") else {
+        return vec![read_search(search)];
+    };
+    let groups = groups.strip_suffix("))").expect("the end of the groups");
+    groups
+        .split(") or (")
+        .map(|group| read_search(&format!("{shared} and {group}")))
+        .collect()
+}
+
+fn read_search(search: &str) -> Search {
+    let mut quoted = Vec::new();
+    let mut plain = String::new();
+    let mut letters = search.chars();
+    while let Some(letter) = letters.next() {
+        if letter != '\'' {
+            plain.push(letter);
+            continue;
+        }
+        let mut text = String::new();
+        while let Some(letter) = letters.next() {
+            match letter {
+                '\\' => text.extend(letters.next()),
+                '\'' => break,
+                letter => text.push(letter),
+            }
+        }
+        plain.push_str(&format!("#{}", quoted.len()));
+        quoted.push(text);
+    }
+    let mut read = Search::default();
+    for condition in plain.split(" and ") {
+        let text = || {
+            let at = condition.split_once('#').expect("a text").1;
+            let digits: String = at.chars().take_while(char::is_ascii_digit).collect();
+            quoted[digits.parse::<usize>().expect("a number")].clone()
+        };
+        match condition.trim() {
+            "trashed = true" => read.trashed = Some(true),
+            "trashed = false" => read.trashed = Some(false),
+            said if said.ends_with("in parents") => read.parent = text(),
+            said if said.starts_with("name = ") => read.name = Some(text()),
+            said if said.starts_with("mimeType = ") => read.folders_only = text() == FOLDER,
+            said => read.unknown = Some(said.to_string()),
+        }
+    }
+    if read.parent == "root" {
+        read.parent = MY_DRIVE.to_string();
+    }
+    read
+}
+
+/// The JSON and the content of a multipart upload.
+fn read_multipart(request: &HttpRequest) -> (Value, Vec<u8>) {
+    let kind = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .expect("a kind");
+    let boundary = kind.split_once("boundary=").expect("a boundary").1;
+    let (body, mark) = (&request.body[..], format!("\r\n--{boundary}").into_bytes());
+    let find = |from: usize, what: &[u8]| {
+        body[from..]
+            .windows(what.len())
+            .position(|window| window == what)
+            .map(|at| from + at)
+            .expect("a part")
+    };
+    let first = find(0, b"\r\n\r\n") + 4;
+    let first_ends = find(first, &mark);
+    let second = find(first_ends + mark.len(), b"\r\n\r\n") + 4;
+    let second_ends = find(second, &mark);
+    let said = serde_json::from_slice(&body[first..first_ends]).expect("JSON");
+    (said, body[second..second_ends].to_vec())
+}
+
+fn properties_of(said: &Value) -> BTreeMap<String, String> {
+    said["appProperties"]
+        .as_object()
+        .map(|all| {
+            all.iter()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn json_answer(status: u16, body: &Value) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: body.to_string().into_bytes(),
+    }
+}
+
+impl Drive {
+    pub(super) fn new(began_ms: u64, lag_ms: u64, seed: u64) -> Arc<Self> {
+        let folder = |id: &str, name: &str, parent: &str| Object {
+            id: id.to_string(),
+            name: name.to_string(),
+            parent: parent.to_string(),
+            folder: true,
+            body: Vec::new(),
+            properties: BTreeMap::new(),
+            made_ms: began_ms,
+            changed_ms: began_ms,
+            trashed: false,
+            versions: Vec::new(),
+        };
+        let book = Book {
+            now_ms: began_ms,
+            began_ms,
+            lag_ms,
+            lags: Rng(seed ^ 0x5ca1_ab1e),
+            objects: BTreeMap::from([(ROOT.to_string(), folder(ROOT, "Vapor", MY_DRIVE))]),
+            ..Book::default()
+        };
+        Arc::new(Self {
+            book: Mutex::new(book),
+            gate: Gate {
+                owner: std::thread::current().id(),
+                state: Mutex::default(),
+                changed: Condvar::new(),
+            },
+            late: Mutex::default(),
+        })
+    }
+
+    fn book(&self) -> std::sync::MutexGuard<'_, Book> {
+        self.book
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The real provider, signed in, with this Drive on the other end.
+    pub(super) fn provider(self: &Arc<Self>) -> GoogleDriveProvider {
+        let config = vapor_providers::gdrive::GdriveConfig {
+            client_id: "client".to_string(),
+            client_secret: None,
+            profile_id: "default".to_string(),
+        };
+        let secrets = vapor_platform::InMemorySecretStore::new();
+        let tokens = json!({
+            "accessToken": "ya29.test",
+            "refreshToken": "1//rt",
+            "expiresAtMs": u64::MAX / 2,
+        });
+        let name = config.token_secret_name();
+        vapor_platform::SecretStore::set(&secrets, &name, &tokens.to_string()).expect("the tokens");
+        GoogleDriveProvider::new(config, Arc::new(secrets), self.clone())
+    }
+
+    /// Does what is due of the requests that had no answer.
+    fn do_what_is_late(&self) {
+        let now = self.book().now_ms;
+        let mut late = self.late.lock().expect("requests");
+        let (due, rest) = late.drain(..).partition(|(at, _)| *at <= now);
+        *late = rest;
+        let due: Vec<(u64, HttpRequest)> = due;
+        for (_, request) in due {
+            self.answer(&request);
+        }
+    }
+
+    fn answer(&self, request: &HttpRequest) -> HttpResponse {
+        let mut book = self.book();
+        let ahead = book.now_ms - book.began_ms;
+        vapor_providers::time::run_ahead_by(Duration::from_millis(ahead));
+        let (address, query) = request.url.split_once('?').unwrap_or((&request.url, ""));
+        let uploads = address.starts_with(UPLOAD);
+        let endpoint = address
+            .trim_start_matches(UPLOAD)
+            .trim_start_matches(API)
+            .to_string();
+        let parts: Vec<&str> = endpoint.split('/').collect();
+        let missing = || json_answer(404, &json!({"error": {"code": 404}}));
+        match (request.method, parts.as_slice()) {
+            ("GET", ["about"]) => {
+                json_answer(200, &json!({"user": {"permissionId": "the-account"}}))
+            }
+            ("GET", ["changes", "startPageToken"]) => {
+                json_answer(200, &json!({"startPageToken": book.log.len().to_string()}))
+            }
+            ("GET", ["changes"]) => {
+                let from: usize = parameter(query, "pageToken")
+                    .and_then(|token| token.parse().ok())
+                    .expect("a token");
+                let now = book.now_ms;
+                let shown = book.log[from..]
+                    .iter()
+                    .take_while(|(at, _)| *at <= now)
+                    .count();
+                let mut ids: Vec<&String> = Vec::new();
+                for (_, id) in &book.log[from..from + shown] {
+                    ids.retain(|known| *known != id);
+                    ids.push(id);
+                }
+                let changes: Vec<Value> = ids
+                    .into_iter()
+                    .map(|id| json!({"fileId": id, "file": book.describe(&book.objects[id])}))
+                    .collect();
+                book.feed_taken = book.feed_taken.max(from);
+                let next = (from + shown).to_string();
+                json_answer(200, &json!({"newStartPageToken": next, "changes": changes}))
+            }
+            ("GET", ["files"]) => {
+                let searches = read_searches(&parameter(query, "q").expect("a search"));
+                let unknown = searches.iter().filter_map(|search| search.unknown.clone());
+                book.unknown.extend(unknown);
+                let files: Vec<Value> = searches
+                    .iter()
+                    .flat_map(|search| {
+                        book.children(&search.parent)
+                            .into_iter()
+                            .filter(|object| {
+                                let gone = book.reads_as_trashed(&object.id);
+                                search.name.as_ref().is_none_or(|name| *name == object.name)
+                                    && search.trashed.is_none_or(|trashed| trashed == gone)
+                                    && (!search.folders_only || object.folder)
+                            })
+                            .map(|object| book.describe(object))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                json_answer(200, &json!({"files": files}))
+            }
+            ("GET", ["files", "root"]) => json_answer(
+                200,
+                &json!({"id": MY_DRIVE, "name": "My Drive", "mimeType": FOLDER}),
+            ),
+            ("GET", ["files", id]) => {
+                let Some(object) = book.objects.get(*id) else {
+                    return missing();
+                };
+                if parameter(query, "alt").as_deref() != Some("media") {
+                    return json_answer(200, &book.describe(object));
+                }
+                part_of(request, &object.body)
+            }
+            ("GET", ["files", id, "revisions"]) => {
+                let Some(object) = book.objects.get(*id) else {
+                    return missing();
+                };
+                let versions: Vec<Value> = object
+                    .versions
+                    .iter()
+                    .map(|(id, body, at)| {
+                        json!({
+                            "id": id,
+                            "md5Checksum": md5_of(body),
+                            "size": body.len().to_string(),
+                            "modifiedTime": rfc3339(*at),
+                        })
+                    })
+                    .collect();
+                json_answer(200, &json!({"revisions": versions}))
+            }
+            ("GET", ["files", id, "revisions", version]) => {
+                let body = book.objects.get(*id).and_then(|object| {
+                    let of = |(known, _, _): &&(String, Vec<u8>, u64)| known == version;
+                    object.versions.iter().find(of).map(|(_, body, _)| body)
+                });
+                match body {
+                    Some(body) => part_of(request, body),
+                    None => missing(),
+                }
+            }
+            ("POST", ["files"]) => {
+                let (said, body) = match uploads {
+                    true => read_multipart(request),
+                    false => (
+                        serde_json::from_slice(&request.body).expect("JSON"),
+                        Vec::new(),
+                    ),
+                };
+                let parent = said["parents"][0].as_str().expect("a parent").to_string();
+                let name = said["name"].as_str().expect("a name").to_string();
+                let folder = said["mimeType"].as_str() == Some(FOLDER);
+                let id = book.make(&parent, &name, folder, body, properties_of(&said));
+                if !folder {
+                    book.vapor_wrote(&id, None, None);
+                }
+                let line = format!("make {id} {name} in {parent}");
+                book.writes.push(line);
+                let made = book.describe(&book.objects[&id]);
+                json_answer(200, &made)
+            }
+            ("PATCH", ["files", id]) => {
+                let id = id.to_string();
+                if !book.objects.contains_key(&id) {
+                    return missing();
+                }
+                let (said, body) = match uploads {
+                    true => {
+                        let (said, body) = read_multipart(request);
+                        (said, Some(body))
+                    }
+                    false => (
+                        serde_json::from_slice(&request.body).expect("JSON"),
+                        None::<Vec<u8>>,
+                    ),
+                };
+                let was_gone = book.objects[&id].trashed;
+                let from = book.path_of(&id);
+                let object = book.objects.get_mut(&id).expect("the object");
+                let old = object.name.clone();
+                if let Some(name) = said["name"].as_str() {
+                    object.name = name.to_string();
+                }
+                if let Some(parent) = parameter(query, "addParents") {
+                    object.parent = parent;
+                }
+                if let Some(trashed) = said["trashed"].as_bool() {
+                    object.trashed = trashed;
+                }
+                if let Some(all) = said["appProperties"].as_object() {
+                    for (key, value) in all {
+                        match value.as_str() {
+                            Some(value) => {
+                                object.properties.insert(key.clone(), value.to_string());
+                            }
+                            None => {
+                                object.properties.remove(key);
+                            }
+                        }
+                    }
+                }
+                let line = format!(
+                    "change {id}: {old} is {} in {}, trashed {}, content {}",
+                    object.name,
+                    object.parent,
+                    object.trashed,
+                    body.is_some()
+                );
+                let (is_gone, folder) = (object.trashed, object.folder);
+                let before = body.is_some().then(|| object.body.clone());
+                if is_gone && !was_gone {
+                    let now = book.now_ms;
+                    book.put_away.insert(id.clone(), now);
+                }
+                book.writes.push(line);
+                match body {
+                    Some(body) => book.write(&id, body),
+                    None if was_gone != is_gone => book.note_tree(&id),
+                    None => book.note(&id),
+                }
+                match (folder, is_gone) {
+                    (false, false) => book.vapor_wrote(&id, before, from),
+                    (false, true) => book.vapor_removed(&id),
+                    (true, _) => {}
+                }
+                let now = book.describe(&book.objects[&id]);
+                json_answer(200, &now)
+            }
+            (method, _) => {
+                book.unknown.push(format!("{method} {}", request.url));
+                missing()
+            }
+        }
+    }
+}
+
+/// The bytes that a request with a range asks for.
+fn part_of(request: &HttpRequest, body: &[u8]) -> HttpResponse {
+    let range = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+        .and_then(|(_, value)| value.strip_prefix("bytes=")?.split_once('-'))
+        .and_then(|(from, to)| Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()?)));
+    let (status, part) = match range {
+        Some((from, to)) => (206, &body[from.min(body.len())..(to + 1).min(body.len())]),
+        None => (200, body),
+    };
+    HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: part.to_vec(),
+    }
+}
+
+// -- The gate ------------------------------------------------------------
+
+/// How a request that a worker sends goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    None,
+    /// It never reached Google Drive.
+    NotMade,
+    /// Google Drive did it, and the answer did not come.
+    AnswerLost,
+    /// No answer came, and Google Drive does it so many milliseconds later.
+    Late(u64),
+    /// Google Drive says that it is busy, and did nothing.
+    Busy,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// Every request goes on: the daemon ends.
+    open: bool,
+    next: u64,
+    arrived: u64,
+    done: u64,
+    waiting: BTreeMap<u64, Waiting>,
+    granted: BTreeMap<u64, Fault>,
+}
+
+#[derive(Clone, Debug)]
+struct Waiting {
+    /// What it asks for, in words that a second run gives again.
+    label: String,
+    /// It changes something.
+    writes: bool,
+    /// A worker of the pool sent it, and not a thread for one call.
+    of_the_pool: bool,
+}
+
+struct Gate {
+    /// The thread of the test, which waits for nobody.
+    owner: ThreadId,
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn pass(&self, waiting: Waiting) -> Fault {
+        let mut state = self.state();
+        state.arrived += 1;
+        if std::thread::current().id() == self.owner || state.open {
+            return Fault::None;
+        }
+        let ticket = state.next;
+        state.next += 1;
+        state.waiting.insert(ticket, waiting);
+        self.changed.notify_all();
+        loop {
+            if let Some(fault) = state.granted.remove(&ticket) {
+                state.waiting.remove(&ticket);
+                return fault;
+            }
+            if state.open {
+                state.waiting.remove(&ticket);
+                return Fault::None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn is_done(&self) {
+        self.state().done += 1;
+        self.changed.notify_all();
+    }
+
+    fn set_open(&self, open: bool) {
+        self.state().open = open;
+        self.changed.notify_all();
+    }
+}
+
+fn label_of(request: &HttpRequest) -> Waiting {
+    let (address, query) = request.url.split_once('?').unwrap_or((&request.url, ""));
+    let endpoint = address.trim_start_matches(UPLOAD).trim_start_matches(API);
+    let mut label = format!("{} {endpoint}", request.method);
+    if let Some(search) = parameter(query, "q") {
+        label += &format!(" {search}");
+    }
+    if let Some(parent) = parameter(query, "addParents") {
+        label += &format!(" to {parent}");
+    }
+    let text = String::from_utf8_lossy(&request.body);
+    if let Some((_, rest)) = text.split_once("\"name\":\"") {
+        label += &format!(" name {}", rest.split('"').next().unwrap_or_default());
+    }
+    if text.contains("\"trashed\":true") {
+        label += " into the trash";
+    }
+    Waiting {
+        label,
+        writes: request.method != "GET",
+        of_the_pool: std::thread::current().name().is_none(),
+    }
+}
+
+impl HttpTransport for Drive {
+    fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+        let lost = || HttpTransportError {
+            message: "the connection ended".to_string(),
+            class: "connection".to_string(),
+            lasting: false,
+        };
+        let fault = self.gate.pass(label_of(&request));
+        let answer = match fault {
+            Fault::None => Ok(self.answer(&request)),
+            Fault::NotMade => Err(lost()),
+            Fault::AnswerLost => {
+                self.answer(&request);
+                Err(lost())
+            }
+            Fault::Late(delay_ms) => {
+                let at = self.book().now_ms + delay_ms;
+                self.late.lock().expect("requests").push((at, request));
+                Err(lost())
+            }
+            Fault::Busy => Ok(json_answer(503, &json!({"error": {"code": 503}}))),
+        };
+        self.gate.is_done();
+        answer
+    }
+}
+
+// -- What the user and another device do ---------------------------------
+
+/// Numbers from a seed.
+#[derive(Clone, Default)]
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, most: usize) -> usize {
+        (self.next() % most.max(1) as u64) as usize
+    }
+
+    fn one_in(&mut self, of: usize) -> bool {
+        self.below(of) == 0
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())].clone()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Who {
+    Here,
+    Cloud,
+}
+
+/// One step of a tool. A path that is not there any more ends the step, as it
+/// ends the call of a tool.
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    /// Writes a file, over the one that is there. `at_one_time`: with the
+    /// date that a package tool gives each file.
+    Write {
+        path: String,
+        body: String,
+        at_one_time: bool,
+    },
+    /// Writes into the file itself and sets the old date again, as `rsync
+    /// --inplace --times` does. Only the event tells Vapor of it.
+    WriteInto {
+        path: String,
+        body: String,
+    },
+    /// A second object with the name, when the cloud has one already.
+    WriteNextTo {
+        path: String,
+        body: String,
+    },
+    Remove(String),
+    Rename(String, String),
+    MakeFolder(String),
+    /// A copy with the times, as a backup tool makes it.
+    Copy(String, String),
+    /// The daemon stops and starts.
+    Restart,
+}
+
+type Script = Vec<(Who, Step)>;
+
+struct Author {
+    who: Who,
+    rng: Rng,
+    /// The next number of a content of its own.
+    next: u32,
+}
+
+impl Author {
+    fn mark(&self) -> &'static str {
+        match self.who {
+            Who::Here => "h",
+            Who::Cloud => "c",
+        }
+    }
+
+    /// A content that no other file has. Each has the same length.
+    fn new_body(&mut self) -> String {
+        self.next += 1;
+        format!("own {}{:05}", self.mark(), self.next)
+    }
+
+    /// A content that many files of this author have.
+    fn shared_body(&mut self) -> String {
+        format!("the licence of {}{}", self.mark(), self.rng.below(2))
+    }
+
+    fn body(&mut self) -> String {
+        match self.rng.one_in(3) {
+            true => self.shared_body(),
+            false => self.new_body(),
+        }
+    }
+
+    fn write(&mut self, path: String, at_one_time: bool) -> Step {
+        Step::Write {
+            path,
+            body: self.body(),
+            at_one_time,
+        }
+    }
+
+    /// The files of a package.
+    fn package(&mut self, folder: &str) -> Vec<Step> {
+        let mut steps = vec![Step::MakeFolder(folder.to_string())];
+        for name in ["package.json", "index.js", "LICENSE"] {
+            let body = match name {
+                "LICENSE" => self.shared_body(),
+                _ => self.new_body(),
+            };
+            steps.push(Step::Write {
+                path: format!("{folder}/{name}"),
+                body,
+                at_one_time: true,
+            });
+        }
+        steps
+    }
+
+    /// What one tool does.
+    fn tool(&mut self) -> Vec<Step> {
+        let mark = self.mark();
+        let folder = self.rng.pick(&FOLDERS).to_string();
+        let file = self.rng.pick(&FILES).to_string();
+        let other = self.rng.pick(&FILES).to_string();
+        let new = format!("{mark}{}", self.next);
+        self.next += 1;
+        match self.rng.below(17) {
+            // A package tool: the new folder next to the old one, then two
+            // renames, and the old one goes.
+            0 => {
+                let (fresh, old) = (format!("{folder}.new-{new}"), format!("{folder}.old-{new}"));
+                let mut steps = self.package(&fresh);
+                steps.push(Step::Rename(folder.clone(), old.clone()));
+                steps.push(Step::Rename(fresh, folder));
+                steps.push(Step::Remove(old));
+                steps
+            }
+            // The same, and the old one goes first.
+            1 => {
+                let mut steps = vec![Step::Remove(folder.clone())];
+                steps.extend(self.package(&folder));
+                steps
+            }
+            // A new version under a new name.
+            2 => {
+                let fresh = format!("{folder}-{new}");
+                let mut steps = self.package(&fresh);
+                steps.push(Step::Remove(folder));
+                steps
+            }
+            // A switch of a branch: many files at one time.
+            3 | 4 => {
+                let mut steps = Vec::new();
+                for path in FILES {
+                    match self.rng.below(4) {
+                        0 => steps.push(Step::Remove(path.to_string())),
+                        1 | 2 => steps.push(self.write(path.to_string(), false)),
+                        _ => {}
+                    }
+                }
+                for count in 0..self.rng.below(4) {
+                    steps.push(self.write(format!("src/{new}-{count}.rs"), false));
+                }
+                steps
+            }
+            // A save by a new file and a rename over the old one.
+            5 => {
+                let fresh = format!("{file}.save-{new}");
+                vec![self.write(fresh.clone(), false), Step::Rename(fresh, file)]
+            }
+            // A save that keeps the old file until the new one is there.
+            6 => {
+                let old = format!("{file}.bak-{new}");
+                vec![
+                    Step::Rename(file.clone(), old.clone()),
+                    self.write(file, false),
+                    Step::Remove(old),
+                ]
+            }
+            // An archive: a folder with many files of one time.
+            7 => {
+                let top = format!("unzip-{new}");
+                let mut steps = vec![Step::MakeFolder(top.clone())];
+                for count in 0..2 + self.rng.below(6) {
+                    steps.push(self.write(format!("{top}/f{count}.txt"), true));
+                }
+                steps
+            }
+            // Photos come in, and then go into a folder.
+            8 => {
+                let mut steps = Vec::new();
+                let count = 2 + self.rng.below(4);
+                for photo in 0..count {
+                    steps.push(self.write(format!("IMG-{new}-{photo}.jpg"), false));
+                }
+                steps.push(Step::MakeFolder(format!("trip-{new}")));
+                for photo in 0..count {
+                    let name = format!("IMG-{new}-{photo}.jpg");
+                    steps.push(Step::Rename(name.clone(), format!("trip-{new}/{name}")));
+                }
+                steps
+            }
+            // A folder comes back from a backup.
+            9 => {
+                let backup = format!("backup-{new}");
+                vec![
+                    Step::Copy(folder.clone(), backup.clone()),
+                    Step::Remove(folder.clone()),
+                    Step::Rename(backup, folder),
+                ]
+            }
+            // A folder gets another name while its files go up.
+            10 => {
+                let (first, last) = (format!("draft-{new}"), format!("final-{new}"));
+                let mut steps = vec![Step::MakeFolder(first.clone())];
+                for count in 0..2 + self.rng.below(5) {
+                    steps.push(self.write(format!("{first}/p{count}.txt"), false));
+                }
+                steps.push(Step::Rename(first, last.clone()));
+                steps.push(self.write(format!("{last}/late.txt"), false));
+                steps
+            }
+            // Two files take the name of each other.
+            11 => {
+                let aside = format!("{file}.swap-{new}");
+                vec![
+                    Step::Rename(file.clone(), aside.clone()),
+                    Step::Rename(other.clone(), file),
+                    Step::Rename(aside, other),
+                ]
+            }
+            // A copy under new names, and the first one goes.
+            12 => vec![
+                Step::Copy(file.clone(), format!("{file}.copy-{new}")),
+                Step::Copy(file.clone(), format!("src/copy-{new}.rs")),
+                Step::Remove(file),
+            ],
+            13 => {
+                let target = match self.rng.one_in(2) {
+                    true => format!("{folder}-{new}"),
+                    false => format!("{}/{new}", self.rng.pick(&FOLDERS)),
+                };
+                vec![Step::Rename(folder, target)]
+            }
+            14 => vec![Step::Rename(
+                file,
+                format!("{}/{new}.txt", self.rng.pick(&FOLDERS)),
+            )],
+            // A tool brings files up to date in place, and the folder can get
+            // another name right after it.
+            15 if self.who == Who::Here => {
+                let mut steps = Vec::new();
+                for path in [file, other] {
+                    let body = self.new_body();
+                    steps.push(Step::WriteInto { path, body });
+                }
+                if self.rng.one_in(2) {
+                    steps.push(Step::Rename(folder.clone(), format!("{folder}-{new}")));
+                }
+                steps
+            }
+            _ => match self.who {
+                Who::Here => vec![Step::Remove(self.rng.pick(&[file, folder]))],
+                Who::Cloud => vec![Step::WriteNextTo {
+                    path: file,
+                    body: self.new_body(),
+                }],
+            },
+        }
+    }
+}
+
+const FOLDERS: [&str; 4] = ["lib/a", "lib/b", "src", "lib"];
+const FILES: [&str; 8] = [
+    "lib/a/index.js",
+    "lib/a/LICENSE",
+    "lib/b/index.js",
+    "lib/b/LICENSE",
+    "src/main.rs",
+    "src/util.rs",
+    "src/same.rs",
+    "notes.txt",
+];
+
+/// The name and the content of each file of a side.
+type Files = Vec<(String, String)>;
+
+/// How many files hold a content, for each content.
+type Count = BTreeMap<String, usize>;
+
+/// Each file that somebody made. A file that both sides remove is removed one
+/// time, and a copy is a file of its own.
+#[derive(Default)]
+struct Ledger {
+    /// The content, and whether somebody removed or replaced the file.
+    files: Vec<(Vec<u8>, bool)>,
+    /// Which file the user has at a path of this device, and which one a cloud
+    /// object holds.
+    here: BTreeMap<String, usize>,
+    there: BTreeMap<String, usize>,
+    /// Which file was the last one with a content at a path, on either side.
+    was_at: BTreeMap<(String, Vec<u8>), usize>,
+    /// What the user, or the other device, took away from a path, until Vapor has
+    /// done the same on the other side. In that time an edit can go over a copy of
+    /// the version that it began with, and a removal can take an equal copy along.
+    /// Then the copy counts as replaced or removed.
+    left_here: Acts,
+    left_there: Acts,
+    /// The same for a cloud object, by its id. Vapor carries a copy of a file that
+    /// goes as a rename, so an edit of the object follows it to the new name.
+    left_in: Acts,
+    /// The path and the content that each cloud object had before a write of
+    /// Vapor, and when. The answer can be lost, or the user can change the file in
+    /// that moment. Then Vapor still knows the object as it was before.
+    before: BTreeMap<String, Vec<(u64, String, Vec<u8>)>>,
+    /// The names that a person gave a file or a folder: who, when, the old one,
+    /// and the new one.
+    renames: Vec<(Who, u64, String, String)>,
+    /// What happened to each file, for a report: the file, when, and what.
+    story: Vec<(usize, u64, String)>,
+    at_ms: u64,
+}
+
+/// An act of a person that Vapor has to carry to the other side.
+#[derive(Clone, Copy, Debug)]
+struct Act {
+    /// When Vapor heard of it.
+    heard_ms: Option<u64>,
+    /// How long the feed is with each change of the act in it.
+    changes: Option<usize>,
+    /// The file that the person took away from its place.
+    file: Option<usize>,
+    /// The person only gave the file another place.
+    moved: bool,
+    /// The act was at another path. The folder of that path, or the file itself,
+    /// has this one on the other side, or got it later.
+    copied: bool,
+    /// The two sides were alike at the path: the content was gone from the other
+    /// side, or it was back on the side of the act.
+    carried: bool,
+}
+
+impl Act {
+    fn of_the_user(now_ms: u64, file: Option<usize>) -> Self {
+        Self {
+            heard_ms: Some(now_ms),
+            ..Self::of_the_other_device(file)
+        }
+    }
+
+    fn of_the_other_device(file: Option<usize>) -> Self {
+        Self {
+            heard_ms: None,
+            changes: None,
+            file,
+            moved: false,
+            copied: false,
+            carried: false,
+        }
+    }
+
+    /// The same for an act that only gave the file another place.
+    fn a_move(self) -> Self {
+        Self {
+            moved: true,
+            ..self
+        }
+    }
+
+    /// Whether `file` goes when Vapor carries this act. A move takes an equal
+    /// copy along that came to the old place, and never the file that moved.
+    fn takes(&self, file: usize) -> bool {
+        !self.moved || self.file != Some(file)
+    }
+}
+
+type Acts = BTreeMap<(String, Vec<u8>), Act>;
+
+/// Puts an act at a path. One that was copied from another path does not replace
+/// the one that a person did at this path.
+fn copy_an_act(acts: &mut Acts, at: (String, Vec<u8>), act: Act) {
+    let is_of_its_own = |known: &Act| !known.copied;
+    if !act.copied || !acts.get(&at).is_some_and(is_of_its_own) {
+        acts.insert(at, act);
+    }
+}
+
+impl Ledger {
+    /// A person gave the folder or the file `from` the name `to`: what is open for
+    /// a path under it is open for the new path too.
+    fn carry(&mut self, who: Who, now_ms: u64, from: &str, to: &str) {
+        let rename = (who, now_ms, from.to_string(), to.to_string());
+        self.renames.push(rename);
+        for acts in [&mut self.left_here, &mut self.left_there] {
+            let of_it = |path: &str| {
+                let rest = path.strip_prefix(from);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            let of_the_folder = acts.iter().filter(|((path, _), _)| of_it(path));
+            let carried: Vec<_> = of_the_folder
+                .map(|((path, body), act)| {
+                    let new = format!("{to}{}", &path[from.len()..]);
+                    let copied = true;
+                    ((new, body.clone()), Act { copied, ..*act })
+                })
+                .collect();
+            for (at, act) in carried {
+                copy_an_act(acts, at, act);
+            }
+        }
+    }
+
+    /// `path`, and where it is after the names that the side `whose` gave a short
+    /// time ago. The other side can hear of them later.
+    fn also_at(&self, whose: Who, path: &str, now_ms: u64) -> BTreeSet<String> {
+        let mut all = BTreeSet::from([path.to_string()]);
+        for (who, at_ms, from, to) in &self.renames {
+            if *who != whose || now_ms >= at_ms + 120_000 {
+                continue;
+            }
+            let of_it = |path: &String| {
+                let rest = path.strip_prefix(from.as_str())?;
+                (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
+            };
+            let new: Vec<String> = all.iter().filter_map(of_it).collect();
+            all.extend(new);
+        }
+        all
+    }
+
+    /// The feed has each change of the acts of the other device by now.
+    fn are_in_the_feed(&mut self, changes: usize) {
+        for act in self
+            .left_there
+            .values_mut()
+            .chain(self.left_in.values_mut())
+        {
+            act.changes.get_or_insert(changes);
+        }
+    }
+
+    /// Ends the acts that Vapor has done: it heard of them some time ago, the two
+    /// sides are alike at the path, and no work waits at the path, above it, or
+    /// under it. `places` has the path of each object that an act names. The two
+    /// sets have the contents that are at the path of an act on each side, and
+    /// `kept` the files that stand in the cloud. `only_there` has those of them
+    /// that are not at that path on this device.
+    fn end_acts(
+        &mut self,
+        now_ms: u64,
+        feed_taken: usize,
+        busy: &[String],
+        places: &BTreeMap<String, String>,
+        [on_this_device, in_the_cloud]: [&BTreeSet<(String, Vec<u8>)>; 2],
+        [kept, only_there]: [&BTreeSet<usize>; 2],
+    ) {
+        let is_busy = |path: &str| {
+            let above = |one: &str, other: &str| {
+                one.is_empty() || other == one || other.starts_with(&format!("{one}/"))
+            };
+            busy.iter()
+                .any(|busy| above(busy, path) || above(path, busy))
+        };
+        let is_open = |act: &mut Act| {
+            if act.changes.is_some_and(|changes| feed_taken >= changes) {
+                act.heard_ms.get_or_insert(now_ms);
+            }
+            act.heard_ms.is_none_or(|heard| now_ms < heard + 30_000)
+        };
+        // An equal file that comes there after that is another one.
+        let waits = |act: &mut Act, is_there: bool, is_back: bool| {
+            act.carried |= !is_there || is_back;
+            !act.carried
+        };
+        self.left_here.retain(|(path, body), act| {
+            let at = (path.clone(), body.clone());
+            let (is_there, is_back) = (in_the_cloud.contains(&at), on_this_device.contains(&at));
+            let (open, waits) = (is_open(act), waits(act, is_there, is_back));
+            // The other device gave the file another place, and Vapor did not
+            // decide yet.
+            let is_elsewhere =
+                !act.moved && act.file.is_some_and(|file| only_there.contains(&file));
+            open || waits || is_elsewhere || is_busy(path)
+        });
+        self.left_there.retain(|(path, body), act| {
+            let at = (path.clone(), body.clone());
+            let (is_there, is_back) = (on_this_device.contains(&at), in_the_cloud.contains(&at));
+            let (open, waits) = (is_open(act), waits(act, is_there, is_back));
+            open || waits || is_busy(path)
+        });
+        let held: BTreeSet<usize> = self.here.values().copied().collect();
+        self.left_in.retain(|(id, body), act| {
+            let path = places.get(id).cloned().unwrap_or_default();
+            let at = (path.clone(), body.clone());
+            let (is_there, is_back) = (on_this_device.contains(&at), in_the_cloud.contains(&at));
+            let (open, waits) = (is_open(act), waits(act, is_there, is_back));
+            // The user gave the file another place, and Vapor did not decide yet.
+            let is_here = act
+                .file
+                .is_some_and(|file| held.contains(&file) && !kept.contains(&file));
+            open || waits || is_here || is_busy(&path)
+        });
+    }
+
+    fn makes(&mut self, body: &[u8]) -> usize {
+        self.files.push((body.to_vec(), false));
+        self.files.len() - 1
+    }
+
+    /// The file of `at` when it still has the content `body`.
+    fn known(&self, at: Option<&usize>, body: &[u8]) -> Option<usize> {
+        at.copied().filter(|file| self.files[*file].0 == body)
+    }
+
+    /// Which file with the content `body` was the last one at `path`.
+    fn last_at(&self, path: &str, body: &[u8]) -> Option<usize> {
+        let was = self.was_at.get(&(path.to_string(), body.to_vec()));
+        was.copied().or_else(|| self.some_file_with(body))
+    }
+
+    /// Which file has the content `body`, when no path says it. One that nobody
+    /// removed comes first, and of those one that no cloud object holds.
+    fn some_file_with(&self, body: &[u8]) -> Option<usize> {
+        let held: BTreeSet<&usize> = self.there.values().collect();
+        let files = self.files.iter().enumerate();
+        files
+            .filter(|(_, (content, _))| content == body)
+            .min_by_key(|(file, (_, gone))| (*gone, held.contains(file)))
+            .map(|(file, _)| file)
+    }
+
+    /// For each content: how many files had it, and how many of them nobody
+    /// removed or replaced.
+    fn what_must_stay(&self) -> Vec<(String, usize, usize)> {
+        let mut count: BTreeMap<&[u8], (usize, usize)> = BTreeMap::new();
+        for (body, gone) in &self.files {
+            let (made, must_stay) = count.entry(body).or_default();
+            *made += 1;
+            *must_stay += usize::from(!gone);
+        }
+        let text = |body: &[u8]| String::from_utf8_lossy(body).into_owned();
+        let count = count.into_iter();
+        count
+            .map(|(body, (made, must_stay))| (text(body), made, must_stay))
+            .collect()
+    }
+
+    /// Vapor took the file at `path` away on this device. When the other device
+    /// took it away before, wherever the user has it since then, that was its act.
+    /// The same holds for an equal copy at that path, or at the path of the object
+    /// that it took it out of. A file that still `stands` somewhere is not gone.
+    fn vapor_took(&mut self, path: &str, places: &BTreeMap<String, String>, stands: bool) {
+        let Some(file) = self.here.remove(path) else {
+            return;
+        };
+        if stands {
+            return;
+        }
+        let body = self.files[file].0.clone();
+        let of_the_file = self.left_in.values().any(|act| act.file == Some(file));
+        let mut acts = self.left_in.keys();
+        let of_the_object =
+            acts.any(|(id, left)| *left == body && places.get(id).is_some_and(|at| at == path));
+        let act = self.left_there.get(&(path.to_string(), body));
+        let of_the_path = act.is_some_and(|act| act.takes(file));
+        let why = format!("Vapor took it here at {path}");
+        match of_the_file || of_the_object || of_the_path {
+            true => self.is_gone(Some(file), &why),
+            false => self.says(file, format!("{why}, and no act explains it")),
+        }
+    }
+
+    /// A person removed or replaced the file.
+    fn is_gone(&mut self, file: Option<usize>, why: &str) {
+        if let Some(file) = file {
+            self.files[file].1 = true;
+            self.says(file, format!("gone: {why}"));
+        }
+    }
+
+    /// A person moved a file that was gone. It is gone only when Vapor takes it.
+    fn is_back(&mut self, file: usize) {
+        if std::mem::take(&mut self.files[file].1) {
+            self.says(file, "not gone: a person moved it".to_string());
+        }
+    }
+
+    fn says(&mut self, file: usize, what: String) {
+        self.story.push((file, self.at_ms, what));
+    }
+
+    /// The story of each file that had the content `body`.
+    fn story_of(&self, body: &str) -> String {
+        let all = self.files.iter().enumerate();
+        let of_it = all.filter(|(_, (content, _))| content == body.as_bytes());
+        let tell = |(file, _): (usize, &(Vec<u8>, bool))| {
+            let of_the_file = self.story.iter().filter(|(of, ..)| *of == file);
+            let lines: String = of_the_file
+                .map(|(_, at, what)| format!("\n      {}.{:03} s {what}", at / 1_000, at % 1_000))
+                .collect();
+            format!("\n    file {file}:{lines}")
+        };
+        of_it.map(tell).collect()
+    }
+}
+
+// -- One run ---------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Plan {
+    /// Where the steps come from, and which of them are left.
+    from: u64,
+    kept: Vec<usize>,
+    /// The order of the requests.
+    seed: u64,
+    script: Script,
+    /// How long the feed can take.
+    lag_ms: u64,
+    faults: bool,
+}
+
+impl Plan {
+    fn from(seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let mut here = Author {
+            who: Who::Here,
+            rng: Rng(rng.next()),
+            next: 0,
+        };
+        let mut cloud = Author {
+            who: Who::Cloud,
+            rng: Rng(rng.next()),
+            next: 0,
+        };
+        // Some seeds have work on this device only.
+        let cloud_works = !rng.one_in(3);
+        let mut queues: [VecDeque<Step>; 2] = Default::default();
+        for _ in 0..1 + rng.below(3) {
+            queues[0].extend(here.tool());
+        }
+        if cloud_works {
+            for _ in 0..1 + rng.below(3) {
+                queues[1].extend(cloud.tool());
+            }
+        }
+        // After a stop, nothing says that a file with the old date was written.
+        let only_the_event_tells = |step: &Step| matches!(step, Step::WriteInto { .. });
+        if rng.one_in(6) && !queues[0].iter().any(only_the_event_tells) {
+            let at = rng.below(queues[0].len() + 1);
+            queues[0].insert(at, Step::Restart);
+        }
+        let mut script = Vec::new();
+        while !queues[0].is_empty() || !queues[1].is_empty() {
+            let side = rng.below(2);
+            if let Some(step) = queues[side].pop_front() {
+                script.push(([Who::Here, Who::Cloud][side], step));
+            }
+        }
+        Self {
+            from: seed,
+            kept: (0..script.len()).collect(),
+            seed,
+            script,
+            lag_ms: rng.pick(&[0, 0, 2_000, 8_000]),
+            faults: rng.one_in(3) || number(FAULTS).is_some(),
+        }
+    }
+}
+
+impl Plan {
+    /// The same steps, with the requests in another order.
+    fn in_order(mut self, count: u64) -> Self {
+        self.seed += count * 7_919;
+        self
+    }
+}
+
+impl std::fmt::Display for Plan {
+    /// The words that [`Plan::read`] reads.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kept: Vec<String> = self.kept.iter().map(usize::to_string).collect();
+        let (from, order, lag_ms, faults) = (self.from, self.seed, self.lag_ms, self.faults);
+        write!(f, "{from}:{order}:{lag_ms}:{faults}:{}", kept.join(","))
+    }
+}
+
+impl Plan {
+    fn read(said: &str) -> Self {
+        let parts: Vec<&str> = said.split(':').collect();
+        let mut plan = Self::from(parts[0].parse().expect("a seed"));
+        plan.seed = parts[1].parse().expect("an order");
+        plan.lag_ms = parts[2].parse().expect("a time");
+        plan.faults = parts[3] == "true";
+        if parts[4] != "all" {
+            let steps = parts[4].split(',');
+            plan.kept = steps.map(|at| at.parse().expect("a step")).collect();
+        }
+        let all = std::mem::take(&mut plan.script);
+        plan.script = plan.kept.iter().map(|at| all[*at].clone()).collect();
+        plan
+    }
+}
+
+struct Run {
+    device: Device,
+    drive: Arc<Drive>,
+    rng: Rng,
+    faults: bool,
+    told: Told,
+    /// See [`STRICT`].
+    strict: bool,
+    /// How many files the user wrote: no two have the same time.
+    written: u32,
+}
+
+/// What happened, line by line. It outlasts a run that panics.
+type Told = Arc<Mutex<Vec<String>>>;
+
+impl Drop for Run {
+    /// A worker that waits at the gate would hold the end of the daemon.
+    fn drop(&mut self) {
+        self.drive.gate.set_open(true);
+        self.device.stop();
+    }
+}
+
+const ONE_TIME: Duration = Duration::from_secs(499_162_500);
+
+impl Run {
+    fn new(plan: &Plan, told: Told) -> Self {
+        let began_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("a time")
+            .as_millis() as u64;
+        let drive = Drive::new(began_ms, 0, plan.seed);
+        let mut device = Device::new(SyncMode::TwoWay);
+        device.now_ms = began_ms;
+        device.drive = Some(drive.clone());
+        let mut run = Self {
+            device,
+            drive,
+            rng: Rng(plan.seed ^ 0x0bad_cafe),
+            faults: false,
+            told,
+            strict: true,
+            written: 0,
+        };
+        for (count, path) in FILES.iter().enumerate() {
+            let shared = path.ends_with("LICENSE") || path.ends_with("same.rs");
+            let body = match shared {
+                true => "the licence of all".to_string(),
+                false => format!("own s{count:05}"),
+            };
+            run.here(&Step::Write {
+                path: path.to_string(),
+                body,
+                at_one_time: path.starts_with("lib/"),
+            });
+        }
+        crate::logging::kept::begin();
+        run.start();
+        run.rest("the first sync");
+        run.told.lock().expect("lines").clear();
+        run.drive.book().writes.clear();
+        run.drive.book().lag_ms = plan.lag_ms;
+        // Measured: 2 to 3 seconds.
+        run.drive.book().marks_after_ms = 2_500;
+        run.faults = plan.faults;
+        run
+    }
+
+    fn tell(&self, line: String) {
+        self.told.lock().expect("lines").push(line);
+    }
+
+    fn start(&mut self) {
+        self.drive.gate.set_open(false);
+        self.device.start();
+        self.device.running().runtime.enable_transfer_workers(None);
+    }
+
+    fn restart(&mut self) {
+        self.drive.gate.set_open(true);
+        self.device.stop();
+        self.start();
+    }
+
+    fn tick(&mut self, advance_ms: u64) -> bool {
+        let mut book = self.drive.book();
+        book.now_ms = self.device.now_ms + advance_ms;
+        book.ledger.at_ms = book.now_ms - book.began_ms;
+        drop(book);
+        self.drive.do_what_is_late();
+        let ahead = self.device.now_ms + advance_ms - self.drive.book().began_ms;
+        vapor_providers::time::run_ahead_by(Duration::from_millis(ahead));
+        let report = self.device.tick(advance_ms);
+        let at = self.device.now_ms - self.drive.book().began_ms;
+        self.tell(format!("  -- {}.{:03} s", at / 1_000, at % 1_000));
+        for line in crate::logging::kept::take() {
+            self.tell(format!("       log: {line}"));
+        }
+        for (_, path, kind, stage, ..) in self.device.runtime().staged_executor.active_stages() {
+            let name = self.name_of(&path);
+            self.tell(format!("       in work: {name} {kind:?} {stage:?}"));
+        }
+        self.keep_the_ledger();
+        self.settle();
+        report.staged_executor.active_total == 0
+    }
+
+    /// Tells the ledger which files Vapor took away on this device, and which
+    /// acts of a person it has done.
+    fn keep_the_ledger(&self) {
+        let runtime = self.device.runtime();
+        let waits = runtime
+            .state_db()
+            .list_queue_intents(1_000)
+            .expect("the queue");
+        let works = runtime.staged_executor.active_stages();
+        let busy: Vec<String> = waits
+            .iter()
+            .map(|intent| self.name_of(&intent.path))
+            .chain(works.iter().map(|(_, path, ..)| self.name_of(path)))
+            .collect();
+        let mut book = self.drive.book();
+        let places: Vec<String> = book.ledger.here.keys().cloned().collect();
+        for path in &places {
+            book.joins(path);
+        }
+        let took: Vec<String> = book
+            .ledger
+            .here
+            .iter()
+            .filter(|(path, file)| {
+                let now = std::fs::read(self.device.local(path));
+                now.ok().as_ref() != Some(&book.ledger.files[**file].0)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let ids = book.ledger.left_in.keys().map(|(id, _)| id);
+        let places = ids
+            .filter_map(|id| Some((id.clone(), book.path_of(id)?)))
+            .collect();
+        for path in took {
+            let file = book.ledger.here[&path];
+            // Vapor can have given the file, or a folder above it, the name that
+            // the other device gave it.
+            let body = &book.ledger.files[file].0;
+            let has_it = |at: &String| {
+                let now = std::fs::read(self.device.local(at));
+                !book.ledger.here.contains_key(at) && now.is_ok_and(|now| now == *body)
+            };
+            let now_ms = book.now_ms;
+            let mut new = book.ledger.also_at(Who::Cloud, &path, now_ms);
+            // Or it is in a conflict copy next to its old path.
+            let copies: Vec<String> = new.iter().flat_map(|at| self.copies_of(at)).collect();
+            new.extend(copies);
+            if let Some(new) = new.into_iter().find(has_it) {
+                book.ledger.here.remove(&path);
+                book.ledger
+                    .says(file, format!("Vapor has it here at {new}"));
+                book.ledger.here.insert(new, file);
+                continue;
+            }
+            let stands = book.stands(file, Some(&path), None);
+            book.ledger.vapor_took(&path, &places, stands);
+        }
+        let (now_ms, feed_taken) = (book.now_ms, book.feed_taken);
+        let ledger = &book.ledger;
+        let of_paths = ledger.left_here.iter().chain(&ledger.left_there);
+        let of_objects = ledger.left_in.iter().filter_map(|((id, body), act)| {
+            let at = (places.get(id)?.clone(), body.clone());
+            (!act.carried).then_some(at)
+        });
+        let asked: BTreeSet<(String, Vec<u8>)> = of_paths
+            .filter(|(_, act)| !act.carried)
+            .map(|(at, _)| at.clone())
+            .chain(of_objects)
+            .collect();
+        let is_here = |(path, body): &&(String, Vec<u8>)| {
+            std::fs::read(self.device.local(path)).is_ok_and(|now| now == *body)
+        };
+        let is_there = |(path, body): &&(String, Vec<u8>)| {
+            book.at(path)
+                .is_some_and(|id| book.objects[&id].body == *body)
+        };
+        let on_this_device = asked.iter().filter(is_here).cloned().collect();
+        let in_the_cloud = asked.iter().filter(is_there).cloned().collect();
+        let sides = [&on_this_device, &in_the_cloud];
+        let kept = book.files_in_the_cloud();
+        let removed = ledger.left_here.values().filter(|act| !act.moved);
+        let removed: BTreeSet<usize> = removed.filter_map(|act| act.file).collect();
+        let of_the_removed = ledger
+            .there
+            .iter()
+            .filter(|(_, file)| removed.contains(file));
+        let only_there = of_the_removed
+            .filter(|(id, _)| !book.is_in_the_trash(id))
+            .filter(|(id, file)| {
+                let path = book.path_of(id).unwrap_or_default();
+                !is_here(&&(path, ledger.files[**file].0.clone()))
+            })
+            .map(|(_, file)| *file)
+            .collect();
+        let ledger = &mut book.ledger;
+        ledger.end_acts(
+            now_ms,
+            feed_taken,
+            &busy,
+            &places,
+            sides,
+            [&kept, &only_there],
+        );
+    }
+
+    /// Waits until each worker waits at the gate or has nothing to do. The
+    /// threads for one call have no count, so nothing may change for a moment
+    /// either. A worker can wait for a lock that another one holds at the
+    /// gate: then nothing changes for longer.
+    fn settle(&self) {
+        let work = self.device.running.as_ref().expect("the daemon runs");
+        let work = work.runtime.staged_executor.work_in_flight();
+        let look = || {
+            let state = self.drive.gate.state();
+            let pool = state
+                .waiting
+                .values()
+                .filter(|waiting| waiting.of_the_pool)
+                .count();
+            (state.arrived, state.done, pool, work.jobs())
+        };
+        let mut last = look();
+        let mut since = std::time::Instant::now();
+        let limit = since + Duration::from_millis(200);
+        loop {
+            std::thread::yield_now();
+            let now = look();
+            let instant = std::time::Instant::now();
+            if now != last {
+                (last, since) = (now, instant);
+            }
+            let quiet = instant.duration_since(since);
+            let all_wait = now.2 == now.3 && quiet > Duration::from_micros(150);
+            if all_wait || quiet > Duration::from_millis(2) || instant > limit {
+                return;
+            }
+        }
+    }
+
+    /// Lets one request that waits go on. `false` when none waits.
+    fn grant(&mut self, any_fault: bool) -> bool {
+        let (ticket, waiting) = {
+            let state = self.drive.gate.state();
+            if state.waiting.is_empty() {
+                return false;
+            }
+            // By their words, so that the order in which the threads came
+            // counts for nothing.
+            let mut all: Vec<(&u64, &Waiting)> = state.waiting.iter().collect();
+            all.sort_by(|left, right| (&left.1.label, left.0).cmp(&(&right.1.label, right.0)));
+            let (ticket, waiting) = all[self.rng.below(all.len())];
+            (*ticket, waiting.clone())
+        };
+        let many = number(FAULTS).filter(|_| waiting.writes);
+        let one_in = many.unwrap_or(12) as usize;
+        let fault = match any_fault && self.faults && self.rng.one_in(one_in) {
+            true if many.is_some() => {
+                let unanswered = [Fault::AnswerLost, Fault::Late(200), Fault::Late(6_000)];
+                self.rng.pick(&unanswered)
+            }
+            true if waiting.writes => self.rng.pick(&[
+                Fault::NotMade,
+                Fault::AnswerLost,
+                Fault::Late(200),
+                Fault::Late(6_000),
+                Fault::Busy,
+            ]),
+            true => self.rng.pick(&[Fault::NotMade, Fault::Busy]),
+            false => Fault::None,
+        };
+        let shown = match fault {
+            Fault::None => waiting.label.clone(),
+            fault => format!("{} ({fault:?})", waiting.label),
+        };
+        self.tell(format!("    {shown}"));
+        self.let_go(ticket, fault);
+        true
+    }
+
+    fn let_go(&mut self, ticket: u64, fault: Fault) {
+        let mut state = self.drive.gate.state();
+        let done = state.done;
+        state.granted.insert(ticket, fault);
+        self.drive.gate.changed.notify_all();
+        let ended = self
+            .drive
+            .gate
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(20), |state| state.done == done)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(ended);
+        self.settle();
+    }
+
+    /// A device in sync, with no faults, for steps that a test gives.
+    fn in_sync() -> Self {
+        Self::in_sync_after(1)
+    }
+
+    /// The same, with the requests of the first sync in the order `order`.
+    fn in_sync_after(order: u64) -> Self {
+        let plan = Plan {
+            from: 0,
+            kept: Vec::new(),
+            seed: order,
+            script: Vec::new(),
+            lag_ms: 0,
+            faults: false,
+        };
+        Self::new(&plan, Told::default())
+    }
+
+    /// The one request that waits now and has `label` in its words.
+    fn waiting(&self, label: &str) -> u64 {
+        let state = self.drive.gate.state();
+        let mut waiting = state.waiting.iter();
+        let found = waiting.find(|(_, waiting)| is_one_of(&waiting.label, label));
+        *found.expect("a request that waits").0
+    }
+
+    /// Lets every request but `held` go on, in steps of `step_ms`, until one
+    /// waits whose words have `label` in them. That one waits on. `false` when
+    /// none comes in 240 steps.
+    fn run_up_to(&mut self, label: &str, held: Option<u64>, step_ms: u64) -> bool {
+        for _ in 0..240 {
+            if self.let_others_go(held, Some(label)) {
+                return true;
+            }
+            if held.is_none() && self.waits_for_a_worker() {
+                continue;
+            }
+            self.tick(step_ms);
+        }
+        false
+    }
+
+    /// Whether a request came from a worker that was busy with something else,
+    /// with no request at the gate. The worker gets some real time for it: a slow
+    /// disk must not let the clock of the test run ahead.
+    fn waits_for_a_worker(&self) -> bool {
+        let work = self.device.running.as_ref().expect("the daemon runs");
+        let work = work.runtime.staged_executor.work_in_flight();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while work.jobs() > 0 && std::time::Instant::now() < until {
+            if !self.drive.gate.state().waiting.is_empty() {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        false
+    }
+
+    /// Runs until the download of `path` is in work, and gives its request that
+    /// waits.
+    fn run_until_it_comes_down(&mut self, path: &str) -> u64 {
+        let object = self.drive.book().at(path).expect("an object");
+        let look = format!("GET files/{object}");
+        let here = self.device.local(path);
+        loop {
+            assert!(self.run_up_to(&look, None, 250), "no look at {path}");
+            let ticket = self.waiting(&look);
+            let stages = self.device.runtime().staged_executor.active_stages();
+            let comes_down = stages.iter().any(|(_, at, kind, stage, ..)| {
+                *at == here
+                    && *kind == PendingIntentKind::Download
+                    && *stage == crate::executor::ExecutionStage::Download
+            });
+            if comes_down {
+                return ticket;
+            }
+            self.let_go(ticket, Fault::None);
+            self.tick(250);
+        }
+    }
+
+    /// Lets every request that waits go on, but `held`, until one has `label` in
+    /// its words, or none waits any more.
+    fn let_others_go(&mut self, held: Option<u64>, label: Option<&str>) -> bool {
+        loop {
+            let other = {
+                let state = self.drive.gate.state();
+                let others = || {
+                    let all = state.waiting.iter();
+                    all.filter(|(ticket, _)| Some(**ticket) != held)
+                };
+                let is_it =
+                    |waiting: &Waiting| label.is_some_and(|label| is_one_of(&waiting.label, label));
+                if others().any(|(_, waiting)| is_it(waiting)) {
+                    return true;
+                }
+                others()
+                    .map(|(ticket, waiting)| (*ticket, waiting.label.clone()))
+                    .next()
+            };
+            match other {
+                Some((ticket, label)) => {
+                    self.tell(format!("    {label}"));
+                    self.let_go(ticket, Fault::None);
+                }
+                None => return false,
+            }
+        }
+    }
+
+    /// Lets everything end, and gives why it does not.
+    fn come_to_rest(&mut self) -> Result<(), String> {
+        let mut quiet = 0;
+        for round in 0..900 {
+            let step = if round < 40 { 1_000 } else { 6_000 };
+            let written = self.drive.book().writes.len();
+            let nothing_active = self.tick(step);
+            // A poll of the feed comes in most rounds. It is no work.
+            while self.grant(false) {}
+            let runtime = self.device.runtime();
+            let depth = runtime.state_db().queue_depth().expect("depth");
+            let walks = runtime.running_reconcile_intent_id.is_some();
+            let (unread, wrote) = {
+                let book = self.drive.book();
+                let unread = book.log.last().is_some_and(|(at, _)| *at > book.now_ms);
+                (unread, book.writes.len() > written)
+            };
+            let owes = !self.drive.late.lock().expect("requests").is_empty();
+            let is_quiet = nothing_active && depth == 0 && !unread && !walks && !wrote && !owes;
+            quiet = if is_quiet { quiet + 1 } else { 0 };
+            if quiet >= 14 {
+                return Ok(());
+            }
+        }
+        let queue: Vec<String> = self
+            .device
+            .runtime()
+            .state_db()
+            .list_queue_intents(8)
+            .expect("queue")
+            .into_iter()
+            .map(|intent| {
+                format!(
+                    "{:?} {} tried {} times: {:?}",
+                    intent.kind,
+                    self.name_of(&intent.path),
+                    intent.attempt_count,
+                    intent.last_error
+                )
+            })
+            .collect();
+        let runtime = self.device.runtime();
+        let active: Vec<_> = runtime.staged_executor.active_stages();
+        let scan = runtime.running_reconcile_intent_id;
+        Err(format!(
+            "it does not come to rest: queue {queue:?}, in work {active:?}, scan {scan:?}"
+        ))
+    }
+
+    fn rest(&mut self, what: &str) {
+        if let Err(why) = self.come_to_rest() {
+            panic!("{what}: {why}");
+        }
+    }
+
+    /// Whether each act of a person ends in the ledger. It waits for that.
+    fn waits_until_each_act_ends(&mut self) -> bool {
+        (0..60).any(|_| {
+            self.let_others_go(None, None);
+            self.tick(6_000);
+            let book = self.drive.book();
+            let ledger = &book.ledger;
+            ledger.left_here.is_empty() && ledger.left_there.is_empty() && ledger.left_in.is_empty()
+        })
+    }
+
+    /// The conflict copies that are next to the file `name` on this device.
+    fn copies_of(&self, name: &str) -> Vec<String> {
+        let path = self.device.local(name);
+        let (Some(folder), Some(file)) = (path.parent(), path.file_name()) else {
+            return Vec::new();
+        };
+        let all = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        let is_a_copy = |other: &PathBuf| {
+            let other = other.file_name().and_then(|other| other.to_str());
+            let copy = other.and_then(crate::conflict::parse_conflict_copy_name);
+            copy.is_some_and(|copy| *copy.canonical_file_name == *file)
+        };
+        all.map(|entry| entry.path())
+            .filter(is_a_copy)
+            .map(|copy| self.name_of(&copy))
+            .collect()
+    }
+
+    fn name_of(&self, path: &Path) -> String {
+        path.strip_prefix(&self.device.watch_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn now(&self) -> SystemTime {
+        timestamp_ms(self.device.now_ms)
+    }
+
+    /// The name and the content of each file at or under `path` on this device.
+    fn files_at(&self, path: &Path) -> Vec<(String, Vec<u8>)> {
+        let files = match path.is_file() {
+            true => vec![path.to_path_buf()],
+            false => files_under(path)
+                .iter()
+                .map(|name| path.join(name))
+                .collect(),
+        };
+        let read = |file: PathBuf| Some((self.name_of(&file), std::fs::read(&file).ok()?));
+        files.into_iter().filter_map(read).collect()
+    }
+
+    fn bodies_at(path: &Path) -> Vec<Vec<u8>> {
+        if path.is_file() {
+            return std::fs::read(path).into_iter().collect();
+        }
+        files_under(path)
+            .iter()
+            .filter_map(|name| std::fs::read(path.join(name)).ok())
+            .collect()
+    }
+
+    /// The watcher reports each path that a tool touched, also one that is gone
+    /// again when the daemon looks.
+    fn touched(&mut self, path: &Path, kind: FsEventKind) {
+        if self.device.running.is_some() {
+            self.device.report_local_event(path, kind);
+        }
+    }
+
+    /// One step of the user. `false` when it could not be made.
+    fn here(&mut self, step: &Step) -> bool {
+        let now = self.now();
+        let set_time = |path: &Path, at: SystemTime| {
+            let file = std::fs::File::options().write(true).open(path);
+            file.and_then(|file| file.set_modified(at)).expect("time");
+        };
+        match step {
+            Step::Write {
+                path,
+                body,
+                at_one_time,
+            } => {
+                let target = self.device.local(path);
+                if target.is_dir() {
+                    return false;
+                }
+                let parent = target.parent().expect("a folder");
+                if std::fs::create_dir_all(parent).is_err() {
+                    return false;
+                }
+                let old = std::fs::read(&target).ok();
+                // `tar` and the package tools put another file there. An edit
+                // that sets the old date back is nothing that Vapor can see.
+                if *at_one_time && old.is_some() {
+                    std::fs::remove_file(&target).expect("the old file goes");
+                }
+                if std::fs::write(&target, body).is_err() {
+                    return false;
+                }
+                let mut book = self.drive.book();
+                if let Some(old) = old {
+                    book.user_takes(path, &old);
+                }
+                book.user_makes(path, body.as_bytes());
+                drop(book);
+                self.written += 1;
+                let at = match at_one_time {
+                    true => SystemTime::UNIX_EPOCH + ONE_TIME,
+                    false => now + Duration::from_micros(self.written.into()),
+                };
+                set_time(&target, at);
+                self.touched(&target, FsEventKind::Modified);
+                true
+            }
+            Step::WriteInto { path, body } => {
+                let target = self.device.local(path);
+                let Ok(old) = std::fs::read(&target) else {
+                    return false;
+                };
+                let date = std::fs::metadata(&target).and_then(|file| file.modified());
+                std::fs::write(&target, body).expect("the new content");
+                set_time(&target, date.expect("a date"));
+                let mut book = self.drive.book();
+                book.user_takes(path, &old);
+                book.user_makes(path, body.as_bytes());
+                drop(book);
+                self.touched(&target, FsEventKind::Modified);
+                true
+            }
+            Step::WriteNextTo { .. } => false,
+            Step::Remove(path) => {
+                let target = self.device.local(path);
+                let gone = self.files_at(&target);
+                let mut paths = vec![target.clone()];
+                paths.extend(local_tree_state(&target).into_keys());
+                let removed = match target.is_dir() {
+                    true => std::fs::remove_dir_all(&target).is_ok(),
+                    false => std::fs::remove_file(&target).is_ok(),
+                };
+                if removed {
+                    let mut book = self.drive.book();
+                    gone.iter()
+                        .for_each(|(name, body)| book.user_takes(name, body));
+                    drop(book);
+                    for path in paths.iter().rev() {
+                        self.touched(path, FsEventKind::Removed);
+                    }
+                }
+                removed
+            }
+            Step::Rename(from, to) => {
+                let (from, to) = (self.device.local(from), self.device.local(to));
+                if to.is_dir() || to.starts_with(&from) || !from.exists() {
+                    return false;
+                }
+                let parent = to.parent().expect("a folder");
+                if std::fs::create_dir_all(parent).is_err() || from.is_dir() && to.exists() {
+                    return false;
+                }
+                let old = std::fs::read(&to).ok();
+                let files = self.files_at(&from);
+                let renamed = std::fs::rename(&from, &to).is_ok();
+                if renamed {
+                    let (old_name, new_name) = (self.name_of(&from), self.name_of(&to));
+                    let mut book = self.drive.book();
+                    if let Some(old) = old {
+                        book.user_takes(&new_name, &old);
+                    }
+                    for (name, body) in &files {
+                        let new = format!("{new_name}{}", &name[old_name.len()..]);
+                        book.user_moves(name, &new, body);
+                    }
+                    let now = book.now_ms;
+                    let ledger = &mut book.ledger;
+                    ledger.carry(Who::Here, now, &old_name, &new_name);
+                    drop(book);
+                    self.touched(&from, FsEventKind::Renamed);
+                    self.touched(&to, FsEventKind::Renamed);
+                }
+                renamed
+            }
+            Step::MakeFolder(path) => std::fs::create_dir_all(self.device.local(path)).is_ok(),
+            Step::Copy(from, to) => {
+                let (from, to) = (self.device.local(from), self.device.local(to));
+                if !from.exists() || to.exists() {
+                    return false;
+                }
+                let names = match from.is_dir() {
+                    true => files_under(&from),
+                    false => vec![String::new()],
+                };
+                for name in names {
+                    let (from, to) = match name.is_empty() {
+                        true => (from.clone(), to.clone()),
+                        false => (from.join(&name), to.join(&name)),
+                    };
+                    std::fs::create_dir_all(to.parent().expect("a folder")).expect("folder");
+                    let body = std::fs::read(&from).expect("a file to copy");
+                    std::fs::write(&to, &body).expect("the copy");
+                    let time = std::fs::metadata(&from).and_then(|file| file.modified());
+                    set_time(&to, time.expect("time"));
+                    self.drive.book().user_makes(&self.name_of(&to), &body);
+                }
+                true
+            }
+            Step::Restart => {
+                self.restart();
+                true
+            }
+        }
+    }
+
+    /// The same step of another device, which works in Google Drive itself.
+    fn there(&mut self, step: &Step) -> bool {
+        let mut book = self.drive.book();
+        let split = |path: &str| match path.rsplit_once('/') {
+            Some((folder, name)) => (folder.to_string(), name.to_string()),
+            None => (String::new(), path.to_string()),
+        };
+        fn folder(book: &mut Book, path: &str) -> String {
+            let mut at = ROOT.to_string();
+            let mut walked = String::new();
+            for name in path.split('/').filter(|name| !name.is_empty()) {
+                walked = match walked.is_empty() {
+                    true => name.to_string(),
+                    false => format!("{walked}/{name}"),
+                };
+                at = match book.at(&walked) {
+                    Some(id) => id,
+                    None => book.make(&at, name, true, Vec::new(), BTreeMap::new()),
+                };
+            }
+            at
+        }
+        match step {
+            Step::Write { path, body, .. } | Step::WriteNextTo { path, body } => {
+                let (parent, name) = split(path);
+                let there = match step {
+                    Step::Write { .. } => book.at(path),
+                    _ => None,
+                };
+                let body = body.clone();
+                match there {
+                    Some(id) if book.objects[&id].folder => return false,
+                    Some(id) => {
+                        book.other_takes(&id);
+                        book.write(&id, body.into_bytes());
+                        book.other_makes(&id);
+                    }
+                    None => {
+                        let parent = folder(&mut book, &parent);
+                        if !book.objects[&parent].folder {
+                            return false;
+                        }
+                        let id =
+                            book.make(&parent, &name, false, body.into_bytes(), BTreeMap::new());
+                        book.other_makes(&id);
+                    }
+                }
+                true
+            }
+            Step::Remove(path) => {
+                let Some(id) = book.at(path) else {
+                    return false;
+                };
+                // Vapor can have a file of it in the trash for a moment, until it
+                // sees that the file has a newer version.
+                let mut taken = Vec::new();
+                for each in book.tree(&id) {
+                    if !book.objects[&each].folder && !book.is_in_the_trash(&each) {
+                        taken.extend(book.ledger.there.get(&each).copied());
+                    }
+                    if !book.objects[&each].folder {
+                        book.other_takes(&each);
+                    }
+                }
+                book.objects.get_mut(&id).expect("an object").trashed = true;
+                // Two objects of the folder can hold one file.
+                for file in taken {
+                    let is_here = book.ledger.here.values().any(|held| *held == file);
+                    let gone = !is_here && book.object_with(file, None).is_none();
+                    let why = format!("the other device removed {path} with it");
+                    book.ledger.is_gone(gone.then_some(file), &why);
+                }
+                let now = book.now_ms;
+                book.gone_at.insert(id.clone(), now);
+                book.note_tree(&id);
+                true
+            }
+            Step::Rename(from, to) => {
+                let (Some(id), None) = (book.at(from), book.at(to)) else {
+                    return false;
+                };
+                let (parent, name) = split(to);
+                let parent = folder(&mut book, &parent);
+                if book.tree(&id).contains(&parent) || !book.objects[&parent].folder {
+                    return false;
+                }
+                book.other_moves(&id);
+                let now = book.now_ms;
+                book.ledger.carry(Who::Cloud, now, from, to);
+                let object = book.objects.get_mut(&id).expect("an object");
+                (object.parent, object.name) = (parent, name);
+                book.note(&id);
+                book.note_the_places();
+                true
+            }
+            Step::MakeFolder(path) => {
+                folder(&mut book, path);
+                true
+            }
+            Step::Copy(from, to) => {
+                let (Some(id), None) = (book.at(from), book.at(to)) else {
+                    return false;
+                };
+                let (parent, name) = split(to);
+                let parent = folder(&mut book, &parent);
+                let mut copies = VecDeque::from([(id, parent, name)]);
+                while let Some((id, parent, name)) = copies.pop_front() {
+                    let object = book.objects[&id].clone();
+                    let new = book.make(
+                        &parent,
+                        &name,
+                        object.folder,
+                        object.body.clone(),
+                        BTreeMap::new(),
+                    );
+                    if !object.folder {
+                        book.other_makes(&new);
+                    }
+                    for child in book.children(&id) {
+                        if !child.trashed && child.id != new {
+                            copies.push_back((child.id.clone(), new.clone(), child.name.clone()));
+                        }
+                    }
+                }
+                true
+            }
+            Step::WriteInto { .. } | Step::Restart => false,
+        }
+    }
+
+    fn step(&mut self, who: Who, step: &Step) {
+        let made = match who {
+            Who::Here => self.here(step),
+            Who::Cloud => self.there(step),
+        };
+        let mut book = self.drive.book();
+        let changes = book.log.len();
+        book.ledger.are_in_the_feed(changes);
+        drop(book);
+        let shown = if made { "" } else { " (not possible)" };
+        self.tell(format!("{who:?} {step:?}{shown}"));
+    }
+
+    /// The work of the script, with requests and time between its steps.
+    fn work(&mut self, script: &Script) {
+        for (who, step) in script {
+            self.step(*who, step);
+            // Most steps of a tool follow each other at once.
+            let moves = match self.rng.below(6) {
+                0 => self.rng.below(60),
+                1 | 2 => self.rng.below(8),
+                _ => 0,
+            };
+            for _ in 0..moves {
+                if self.rng.one_in(3) || !self.grant(true) {
+                    let step = self.rng.pick(&[20, 100, 250, 250, 1_000, 2_000, 6_000]);
+                    self.tick(step);
+                }
+            }
+        }
+        // The end of the work comes with everything in flight.
+        for _ in 0..self.rng.below(200) {
+            if self.rng.one_in(4) || !self.grant(true) {
+                let step = self.rng.pick(&[20, 100, 250, 250, 1_000, 2_000]);
+                self.tick(step);
+            }
+        }
+        self.faults = false;
+    }
+
+    /// The name and the content of each file, here and in the cloud.
+    fn both_sides(&self) -> (Files, Files) {
+        let text = |body: Vec<u8>| String::from_utf8_lossy(&body).into_owned();
+        let read = |name: &String| std::fs::read(self.device.local(name)).expect("file");
+        let names = files_under(&self.device.watch_root);
+        let here = names.into_iter().map(|name| (text(read(&name)), name));
+        let there = self.drive.book().files();
+        let there = there.into_iter().map(|(name, body)| (name, text(body)));
+        let mut here: Vec<_> = here.map(|(body, name)| (name, body)).collect();
+        let mut there: Vec<_> = there.collect();
+        here.sort();
+        there.sort();
+        (here, there)
+    }
+
+    /// What is wrong at the end.
+    fn judge(&mut self) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for pass in ["at rest", "after a scan"] {
+            if let Err(why) = self.come_to_rest() {
+                wrong.push(format!("RESTLESS {pass}: {why}"));
+                return wrong;
+            }
+            let failed = self.device.runtime().state_db().failed_depth();
+            let failed = failed.expect("failed");
+            if failed > 0 {
+                wrong.push(format!("FAILED {pass}: {failed} pieces of work"));
+            }
+            if pass == "at rest" {
+                // The next scan is up to a day away. A file that is old until
+                // then is no lost file, so it is only told.
+                // The feed may not have been asked since the last change.
+                if std::env::var(LATE).is_ok() {
+                    for _ in 0..40 {
+                        self.tick(6_000);
+                        while self.grant(false) {}
+                    }
+                }
+                let (here, there) = self.both_sides();
+                let names: BTreeSet<&String> = there.iter().map(|(name, _)| name).collect();
+                let asks = names.len() != there.len() || !open_questions(&self.device).is_empty();
+                if here != there && !asks {
+                    self.tell(format!("LATE: here {here:?}, in the cloud {there:?}"));
+                }
+                let (root, now) = (self.device.watch_root.clone(), self.now());
+                self.device
+                    .running()
+                    .runtime
+                    .state_db_mut()
+                    .enqueue_intents_coalesced(
+                        &[(root, PendingIntentKind::ReconcileSubtree, now)],
+                        crate::safeguards::IntentSource::Fresh,
+                    )
+                    .expect("queue a scan");
+            }
+        }
+        let (here, there) = self.both_sides();
+        let count = |files: &Files| {
+            let mut count = Count::new();
+            for (_, body) in files {
+                *count.entry(body.clone()).or_default() += 1;
+            }
+            count
+        };
+        let (held_here, held_there) = (count(&here), count(&there));
+        let trash = self.device.temp.path().join("trash/default");
+        let trash: BTreeSet<Vec<u8>> = Self::bodies_at(&trash).into_iter().collect();
+        let book = self.drive.book();
+        for (body, made, must_stay) in book.ledger.what_must_stay() {
+            let of = |count: &Count| count.get(&body).copied().unwrap_or_default();
+            let held = of(&held_here).max(of(&held_there));
+            let is_somewhere = held > 0 || trash.contains(body.as_bytes());
+            if held < must_stay && (self.strict || !is_somewhere) {
+                let gone = made - must_stay;
+                let story = book.ledger.story_of(&body);
+                wrong.push(format!(
+                    "LOST {body:?}: {made} made, {gone} removed or replaced, {held} left{story}"
+                ));
+            }
+        }
+        drop(book);
+        let asked: Vec<String> = open_questions(&self.device)
+            .into_iter()
+            .map(|question| {
+                let path = question.path.map(|path| self.name_of(&path));
+                format!("{} {}", question.kind, path.unwrap_or_default())
+            })
+            .collect();
+        let (one, other): (BTreeSet<_>, BTreeSet<_>) =
+            (here.iter().collect(), there.iter().collect());
+        let only_here: Vec<_> = one.difference(&other).collect();
+        let only_there: Vec<_> = other.difference(&one).collect();
+        let names: BTreeSet<&String> = there.iter().map(|(name, _)| name).collect();
+        let has_twins = names.len() != there.len();
+        if asked.is_empty() && !has_twins && (!only_here.is_empty() || !only_there.is_empty()) {
+            wrong.push(format!(
+                "DIFFERENT: only here {only_here:?}, only in the cloud {only_there:?}"
+            ));
+        }
+        // The daemon catches a panic in one of its threads and goes on.
+        let told = self.told.lock().expect("lines");
+        let panics = told
+            .iter()
+            .filter(|line| line.contains(" log: ") && line.contains("panicked"));
+        wrong.extend(panics.map(|line| format!("PANIC: {}", line.trim())));
+        drop(told);
+        let book = self.drive.book();
+        if !book.unknown.is_empty() {
+            wrong.push(format!("UNKNOWN: {:?}", book.unknown));
+        }
+        if !wrong.is_empty() {
+            wrong.push(format!("here {here:?}"));
+            wrong.push(format!("cloud {there:?}"));
+            wrong.push(format!("questions {asked:?}"));
+        }
+        wrong
+    }
+}
+
+/// Whether the words of a request hold one of `labels`, which `|` keeps apart.
+fn is_one_of(words: &str, labels: &str) -> bool {
+    labels.split('|').any(|label| words.contains(label))
+}
+
+/// What is wrong after the plan, and what happened.
+fn run(plan: &Plan) -> (Vec<String>, Vec<String>) {
+    let told: Told = Arc::default();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut run = Run::new(plan, told.clone());
+        run.strict = std::env::var(STRICT).is_ok();
+        run.work(&plan.script);
+        run.judge()
+    }));
+    let wrong = result.unwrap_or_else(|panic| {
+        let said = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|said| said.to_string()));
+        vec![format!("PANIC: {}", said.unwrap_or_default())]
+    });
+    let told = told.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    (wrong, told.clone())
+}
+
+fn write(path: &str, body: &str) -> Step {
+    Step::Write {
+        path: path.to_string(),
+        body: body.to_string(),
+        at_one_time: false,
+    }
+}
+
+/// Loses a file of both sides, with no step of a person: as if Vapor removed it.
+fn lose(run: &Run, path: &str) {
+    std::fs::remove_file(run.device.local(path)).expect("the file here");
+    let mut book = run.drive.book();
+    let object = book.at(path).expect("the object");
+    book.objects.get_mut(&object).expect("the object").trashed = true;
+    book.vapor_removed(&object);
+}
+
+/// How much of a table of orders runs. The release gate runs all of it
+/// (`scripts/perf.sh`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    TierOne,
+    All,
+}
+
+impl Part {
+    /// Whether Tier 1 runs the case too, when it runs one in `one_in`.
+    fn takes(self, case: usize, one_in: usize) -> bool {
+        self == Self::All || case.is_multiple_of(one_in)
+    }
+}
+
+/// The cases of the tables here that Tier 1 leaves out, and the others.
+#[test]
+#[ignore = "the release gate runs it (scripts/perf.sh)"]
+fn the_whole_table_of_orders_on_google_drive() {
+    a_file_that_nobody_removed_counts(Part::All);
+    what_goes_into_a_cloud_folder_that_leaves(Part::All);
+    two_files_stay_when_a_move_has_no_answer(Part::All);
+    a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
+}
+
+/// Three files have one content. Both sides remove the folder with two of them,
+/// and the third one is lost. Two removals of one file must not hide it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_both_sides_remove_hides_no_lost_one() {
+    let mut run = Run::in_sync();
+    let folder = "lib".to_string();
+    run.step(Who::Here, &Step::Remove(folder.clone()));
+    run.step(Who::Cloud, &Step::Remove(folder));
+    lose(&run, "src/same.rs");
+    let wrong = run.judge();
+    let lost = "LOST \"the licence of all\"";
+    assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+}
+
+/// The user gives a file another name and writes a new one at the old name, or
+/// moves the folder. The cloud object of the old name is written over or removed
+/// then. When the file that the user moved is lost after that, it counts.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_with_another_name_counts_when_it_is_lost() {
+    let path = |name: &str| name.to_string();
+    let moves = [
+        vec![
+            Step::Rename(path("src/main.rs"), path("src/old.rs")),
+            write("src/main.rs", "own h00001"),
+        ],
+        vec![
+            Step::Copy(path("src"), path("backup")),
+            Step::Remove(path("src")),
+            Step::Rename(path("backup"), path("src")),
+            Step::Rename(path("src/main.rs"), path("src/old.rs")),
+        ],
+    ];
+    for steps in moves {
+        let mut run = Run::in_sync();
+        for step in &steps {
+            run.step(Who::Here, step);
+            run.rest("the step");
+        }
+        assert_eq!(run.judge(), Vec::<String>::new());
+        lose(&run, "src/old.rs");
+        let wrong = run.judge();
+        let lost = "LOST \"own s00004\"";
+        assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+    }
+}
+
+/// The same with the act of the other device. It edits a file here, and by a
+/// rename and a new file there. This device has an equal copy at the place, or
+/// carries the file to another name. The feed can tell it much later.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_act_of_the_other_device_on_an_equal_copy_is_no_lost_file() {
+    let path = |name: &str| name.to_string();
+    let folder_again = vec![
+        Step::Copy(path("src"), path("backup")),
+        Step::Remove(path("src")),
+        Step::Rename(path("backup"), path("src")),
+    ];
+    let other_name = vec![
+        Step::Copy(path("src/main.rs"), path("src/copy.rs")),
+        Step::Remove(path("src/main.rs")),
+    ];
+    let edit = vec![write("src/main.rs", "own c00001")];
+    let by_a_new_file = vec![
+        Step::Rename(path("src/main.rs"), path("src/main.rs.bak")),
+        write("src/main.rs", "own c00001"),
+        Step::Remove(path("src/main.rs.bak")),
+    ];
+    let folder_with_another_name = vec![Step::Rename(path("src"), path("source"))];
+    let removal = vec![Step::Remove(path("src/main.rs"))];
+    let edit_and_removal = vec![
+        write("src/main.rs", "own c00001"),
+        Step::Remove(path("src")),
+    ];
+    let mut wrong = String::new();
+    for (user, other, lag_ms) in [
+        (&other_name, &edit_and_removal, 0),
+        (&folder_again, &edit, 0),
+        (&folder_again, &by_a_new_file, 0),
+        (&other_name, &edit, 0),
+        (&folder_with_another_name, &removal, 0),
+        (&folder_with_another_name, &edit, 0),
+        (&Vec::new(), &removal, 100_000),
+    ] {
+        let mut run = Run::in_sync();
+        run.drive.book().lag_ms = lag_ms;
+        user.iter().for_each(|step| run.step(Who::Here, step));
+        other.iter().for_each(|step| run.step(Who::Cloud, step));
+        for line in run.judge() {
+            wrong += &format!("\n{user:?}, {other:?}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Both sides write one file, so Vapor keeps the one of the user in a conflict
+/// copy. Another file of the user has the same content. The other device removes
+/// the folder with the copy in it, and that is its act on the copy.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_conflict_copy_that_the_other_device_removes_is_no_lost_file() {
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write("lib/x.txt", "own h00001"));
+    run.rest("the first of the two");
+    run.step(Who::Here, &write("src/main.rs", "own h00001"));
+    run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+    run.rest("the conflict");
+    run.step(Who::Cloud, &Step::Remove("src".to_string()));
+    assert_eq!(run.judge(), Vec::<String>::new());
+    lose(&run, "lib/x.txt");
+    let wrong = run.judge();
+    let lost = "LOST \"own h00001\"";
+    assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+}
+
+/// Vapor can take long to carry an act, until the next whole scan. The act stays
+/// open as long as the other side has that very file. When the file is gone
+/// there, the act ends, and an equal file that comes later is another one.
+#[test]
+fn an_act_stays_open_until_vapor_has_carried_it() {
+    let (path, body) = ("a.txt".to_string(), b"one".to_vec());
+    let mut ledger = Ledger::default();
+    let file = ledger.makes(&body);
+    ledger.here.insert(path.clone(), file);
+    let act = Act::of_the_other_device(Some(file));
+    ledger.left_in.insert(("id".to_string(), body.clone()), act);
+    ledger.left_there.insert((path.clone(), body.clone()), act);
+    ledger.are_in_the_feed(5);
+    let at = BTreeSet::from([(path.clone(), body.clone())]);
+    let ticks = |ledger: &mut Ledger, now_ms, taken, here: &BTreeSet<_>| {
+        let places = BTreeMap::from([("id".to_string(), "a.txt".to_string())]);
+        let sides = [here, &BTreeSet::new()];
+        let none = BTreeSet::new();
+        ledger.end_acts(now_ms, taken, &[], &places, sides, [&none, &none]);
+    };
+    for (now_ms, taken) in [(1_000_000, 4), (2_000_000, 5), (3_000_000, 5)] {
+        ticks(&mut ledger, now_ms, taken, &at);
+        assert_eq!((ledger.left_in.len(), ledger.left_there.len()), (1, 1));
+    }
+    ledger.vapor_took(&path, &BTreeMap::new(), false);
+    assert!(ledger.files[file].1, "the act took it");
+
+    ticks(&mut ledger, 4_000_000, 5, &BTreeSet::new());
+    assert!(ledger.left_in.is_empty() && ledger.left_there.is_empty());
+    let later = ledger.makes(&body);
+    ledger.here.insert(path.clone(), later);
+    ledger.vapor_took(&path, &BTreeMap::new(), false);
+    assert!(!ledger.files[later].1, "nobody took the later one");
+}
+
+/// Each side swaps two files at the same time, and two files with one content
+/// come to stand at one path. Vapor holds them as one, so none is lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn two_equal_files_at_one_path_are_one() {
+    let swap = |one: &str, other: &str| {
+        let aside = format!("{one}.swap");
+        [
+            Step::Rename(one.to_string(), aside.clone()),
+            Step::Rename(other.to_string(), one.to_string()),
+            Step::Rename(aside, other.to_string()),
+        ]
+    };
+    let mut run = Run::in_sync();
+    for step in swap("lib/b/LICENSE", "lib/b/index.js") {
+        run.step(Who::Cloud, &step);
+    }
+    for step in swap("src/same.rs", "lib/b/index.js") {
+        run.step(Who::Here, &step);
+    }
+    assert_eq!(run.judge(), Vec::<String>::new());
+}
+
+/// The other device made two files with one content. Both sides remove one of
+/// them, and the other one is lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_of_the_other_device_that_both_sides_remove_hides_no_lost_one() {
+    let mut run = Run::in_sync();
+    for path in ["src/util.rs", "src/same.rs"] {
+        run.step(Who::Cloud, &write(path, "the licence of c0"));
+    }
+    run.rest("both files");
+    for who in [Who::Cloud, Who::Here] {
+        run.step(who, &Step::Remove("src/util.rs".to_string()));
+    }
+    lose(&run, "src/same.rs");
+    let wrong = run.judge();
+    let lost = "LOST \"the licence of c0\"";
+    assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+}
+
+/// One side takes the file away, and Vapor carries that over. After that, a copy
+/// of the old folder takes its place. That is a new act, so the file in it counts
+/// when it is lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_comes_back_later_counts_when_it_is_lost() {
+    let path = |name: &str| name.to_string();
+    let acts = [
+        (Who::Here, Step::Remove(path("src/main.rs")), Who::Cloud),
+        (Who::Cloud, write("src/main.rs", "own c00001"), Who::Here),
+    ];
+    for (first, act, then) in acts {
+        let mut run = Run::in_sync();
+        run.step(then, &Step::Copy(path("src"), path("backup")));
+        run.rest("the copy");
+        run.step(first, &act);
+        run.rest("the first act");
+        assert!(run.waits_until_each_act_ends(), "{first:?}");
+        run.step(then, &Step::Remove(path("src")));
+        run.step(then, &Step::Rename(path("backup"), path("src")));
+        run.rest("the folder that comes back");
+        assert!(run.waits_until_each_act_ends(), "{first:?}");
+        assert_eq!(run.judge(), Vec::<String>::new());
+        lose(&run, "src/main.rs");
+        let wrong = run.judge();
+        let lost = "LOST \"own s00004\"";
+        assert!(
+            wrong.iter().any(|line| line.starts_with(lost)),
+            "{first:?}: {wrong:?}"
+        );
+    }
+}
+
+/// The other device gives a file another place. This device follows, and nobody
+/// removed the file. So it counts when it is lost after that.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_the_other_device_moved_counts_when_it_is_lost() {
+    let mut run = Run::in_sync();
+    let (from, to) = ("src/main.rs".to_string(), "lib/x.txt".to_string());
+    run.step(Who::Cloud, &Step::Rename(from, to));
+    run.rest("the other place");
+    assert_eq!(run.judge(), Vec::<String>::new());
+    lose(&run, "lib/x.txt");
+    let wrong = run.judge();
+    let lost = "LOST \"own s00004\"";
+    assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+}
+
+/// Orders in which nobody removed the last file, although an equal file or an
+/// old place of the same file is gone. The file counts when it is lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_nobody_removed_counts_after_each_of_these_orders() {
+    a_file_that_nobody_removed_counts(Part::TierOne);
+}
+
+fn a_file_that_nobody_removed_counts(part: Part) {
+    let path = |name: &str| name.to_string();
+    let moves = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+    let here = |step: Step| (Who::Here, step);
+    let cloud = |step: Step| (Who::Cloud, step);
+    let from_a_copy = |folder: &str| {
+        [
+            cloud(Step::Copy(folder.to_string(), path("backup"))),
+            cloud(Step::Remove(folder.to_string())),
+            cloud(moves("backup", folder)),
+        ]
+    };
+    let swap = |who: Who| {
+        [
+            (who, moves("lib/a/LICENSE", "lib/a/swap")),
+            (who, moves("lib/b/LICENSE", "lib/a/LICENSE")),
+            (who, moves("lib/a/swap", "lib/b/LICENSE")),
+        ]
+    };
+    let (moved, again) = (
+        here(moves("src/main.rs", "lib/x.txt")),
+        here(write("src/main.rs", "own s00004")),
+    );
+    let removed = here(Step::Remove(path("src/main.rs")));
+    // The steps, with a rest between two parts, the file, its content, and the
+    // folder that the other device removes after the loss.
+    type Parts = Vec<Vec<(Who, Step)>>;
+    let orders: Vec<(Parts, &str, &str, &str)> = vec![
+        (
+            vec![
+                from_a_copy("lib/a").to_vec(),
+                vec![
+                    cloud(moves("lib/a/index.js", "src/c5.txt")),
+                    cloud(Step::Remove(path("lib"))),
+                ],
+            ],
+            "src/c5.txt",
+            "own s00000",
+            "lib",
+        ),
+        (
+            vec![
+                from_a_copy("lib/a").to_vec(),
+                vec![cloud(moves("lib/a/index.js", "src/c5.txt"))],
+            ],
+            "src/c5.txt",
+            "own s00000",
+            "lib",
+        ),
+        (
+            vec![
+                swap(Who::Cloud).to_vec(),
+                vec![
+                    here(Step::Remove(path("src"))),
+                    here(Step::Remove(path("lib/b"))),
+                ],
+            ],
+            "lib/a/LICENSE",
+            "the licence of all",
+            "",
+        ),
+        (
+            vec![
+                swap(Who::Here).to_vec(),
+                vec![
+                    cloud(Step::Remove(path("src"))),
+                    cloud(Step::Remove(path("lib/b"))),
+                ],
+            ],
+            "lib/a/LICENSE",
+            "the licence of all",
+            "",
+        ),
+        (
+            vec![vec![moved.clone(), again.clone(), removed.clone()]],
+            "lib/x.txt",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![vec![moved.clone(), again.clone()], vec![removed]],
+            "lib/x.txt",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![vec![moved.clone(), cloud(Step::Remove(path("src")))]],
+            "lib/x.txt",
+            "own s00004",
+            "",
+        ),
+        (vec![vec![again]], "src/main.rs", "own s00004", ""),
+        (
+            vec![from_a_copy("src").to_vec()],
+            "src/main.rs",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![
+                vec![
+                    cloud(write("src/util.rs", "own c00001")),
+                    cloud(moves("src/util.rs", "lib/c1.txt")),
+                    cloud(write("src/util.rs", "own c00001")),
+                ],
+                vec![here(Step::Remove(path("src/util.rs")))],
+            ],
+            "lib/c1.txt",
+            "own c00001",
+            "",
+        ),
+        (
+            vec![
+                vec![
+                    here(moves("notes.txt", "src/h1.txt")),
+                    here(write("notes.txt", "own s00007")),
+                ],
+                vec![cloud(Step::Remove(path("src")))],
+            ],
+            "notes.txt",
+            "own s00007",
+            "",
+        ),
+        (
+            vec![
+                vec![here(Step::Copy(path("src"), path("backup")))],
+                vec![
+                    here(Step::Remove(path("src"))),
+                    here(moves("backup", "src")),
+                ],
+            ],
+            "src/main.rs",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![
+                vec![here(write("lib/n.txt", "own s00004"))],
+                vec![here(moves("lib/n.txt", "src/main.rs"))],
+            ],
+            "src/main.rs",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![swap(Who::Here)[..1].to_vec(), swap(Who::Here)[1..].to_vec()],
+            "lib/a/LICENSE",
+            "the licence of all",
+            "",
+        ),
+        (
+            vec![vec![
+                cloud(Step::Remove(path("src/same.rs"))),
+                cloud(moves("lib/a/LICENSE", "src/same.rs")),
+            ]],
+            "src/same.rs",
+            "the licence of all",
+            "",
+        ),
+        (
+            vec![vec![
+                cloud(Step::Remove(path("src"))),
+                here(moves("src/main.rs", "lib/x.txt")),
+            ]],
+            "lib/x.txt",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![vec![
+                here(Step::Remove(path("src/main.rs"))),
+                cloud(moves("src/main.rs", "lib/x.txt")),
+            ]],
+            "lib/x.txt",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![vec![
+                cloud(moves("src/main.rs", "lib/x.txt")),
+                here(Step::Remove(path("src/main.rs"))),
+            ]],
+            "lib/x.txt",
+            "own s00004",
+            "",
+        ),
+        (
+            vec![vec![
+                here(moves("notes.txt", "src/h1.txt")),
+                cloud(moves("notes.txt", "lib/c1.txt")),
+                here(Step::Remove(path("src"))),
+            ]],
+            "lib/c1.txt",
+            "own s00007",
+            "",
+        ),
+        (
+            vec![
+                vec![
+                    here(write("src/main.rs.save", "own h00001")),
+                    here(moves("src/main.rs.save", "src/main.rs")),
+                ],
+                vec![
+                    cloud(moves("src/main.rs", "lib/c1.txt")),
+                    here(Step::Remove(path("src/main.rs"))),
+                ],
+            ],
+            "lib/c1.txt",
+            "own h00001",
+            "",
+        ),
+        (
+            vec![
+                vec![
+                    cloud(Step::Remove(path("src/same.rs"))),
+                    cloud(moves("lib/a/LICENSE", "src/same.rs")),
+                    here(Step::Remove(path("src/same.rs"))),
+                ],
+                vec![here(Step::Remove(path("lib/b")))],
+            ],
+            "src/main.rs",
+            "own s00004",
+            "",
+        ),
+        // In these the file is another one. They have an equal copy, and a file that
+        // a person removed must not count as lost.
+        (
+            vec![
+                vec![here(Step::Copy(path("src"), path("backup")))],
+                vec![
+                    cloud(write("src/main.rs", "own c00001")),
+                    here(Step::Remove(path("src"))),
+                    here(moves("backup", "src")),
+                ],
+            ],
+            "src/util.rs",
+            "own s00005",
+            "",
+        ),
+        (
+            vec![vec![
+                here(Step::Copy(path("src/main.rs"), path("src/copy.rs"))),
+                here(Step::Remove(path("src/main.rs"))),
+                cloud(moves("src", "src-new")),
+            ]],
+            "src-new/util.rs",
+            "own s00005",
+            "",
+        ),
+        (
+            vec![vec![
+                here(Step::Remove(path("lib"))),
+                cloud(moves("src/same.rs", "lib/a/LICENSE.old")),
+            ]],
+            "src/util.rs",
+            "own s00005",
+            "",
+        ),
+        (
+            vec![vec![
+                cloud(moves("src", "src-new")),
+                here(Step::Remove(path("src/main.rs"))),
+            ]],
+            "src-new/util.rs",
+            "own s00005",
+            "",
+        ),
+        (
+            vec![vec![
+                cloud(moves("src/main.rs", "lib/x.txt")),
+                here(write("src/main.rs", "own h00001")),
+            ]],
+            "src/util.rs",
+            "own s00005",
+            "",
+        ),
+        (
+            vec![
+                vec![here(write("src/main.rs.save", "own h00001"))],
+                vec![here(moves("src/main.rs.save", "src/main.rs"))],
+                vec![cloud(moves("src/main.rs", "lib/c1.txt"))],
+            ],
+            "lib/c1.txt",
+            "own h00001",
+            "src",
+        ),
+        (
+            vec![
+                vec![
+                    here(write("src/a.txt", "own h00001")),
+                    here(write("src/b.txt", "own h00001")),
+                ],
+                vec![
+                    here(moves("src/a.txt", "src/b.txt")),
+                    cloud(moves("src/b.txt", "lib/c1.txt")),
+                    here(write("src/a.txt", "own h00001")),
+                ],
+                vec![here(Step::Remove(path("src/a.txt")))],
+            ],
+            "lib/c1.txt",
+            "own h00001",
+            "",
+        ),
+    ];
+    let mut wrong = String::new();
+    let orders = orders.into_iter().enumerate();
+    let orders = orders.filter(|(case, _)| part.takes(*case, 4));
+    for (_, (parts, file, body, folder)) in orders {
+        let mut run = Run::in_sync();
+        for part in &parts {
+            part.iter().for_each(|(who, step)| run.step(*who, step));
+            run.rest("the steps");
+        }
+        if !run.waits_until_each_act_ends() {
+            let book = run.drive.book();
+            let ledger = &book.ledger;
+            let acts = (&ledger.left_here, &ledger.left_there, &ledger.left_in);
+            let read = (book.feed_taken, book.log.len(), book.now_ms);
+            wrong += &format!("\n{parts:?}: an act never ends: {acts:?}, {read:?}");
+            continue;
+        }
+        let before = run.judge();
+        if !before.is_empty() {
+            wrong += &format!("\n{parts:?}: before the loss: {before:?}");
+            continue;
+        }
+        if !run.device.local(file).exists() {
+            wrong += &format!("\n{parts:?}: Vapor took {file}");
+            continue;
+        }
+        lose(&run, file);
+        if !folder.is_empty() {
+            run.step(Who::Cloud, &Step::Remove(path(folder)));
+        }
+        let lost = format!("LOST {body:?}");
+        if !run.judge().iter().any(|line| line.starts_with(&lost)) {
+            wrong += &format!("\n{parts:?}: nobody says that {file} is lost");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user moves a file and writes another one at its place, so for a while two
+/// cloud objects hold the file. The other device removes the folder with both.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_removal_takes_a_file_that_two_objects_hold() {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    let bak = Step::Rename(path("src/main.rs"), path("src/main.rs.bak"));
+    run.step(Who::Here, &bak);
+    run.step(Who::Here, &write("src/main.rs", "own h00001"));
+    let mut book = run.drive.book();
+    let first = book.at("src/main.rs").expect("the object");
+    let folder = book.objects[&first].parent.clone();
+    let body = book.objects[&first].body.clone();
+    let second = book.make(&folder, "main.rs.bak", false, body, BTreeMap::new());
+    book.vapor_wrote(&second, None, None);
+    drop(book);
+    run.step(Who::Here, &Step::Remove(path("src/main.rs.bak")));
+    run.step(Who::Cloud, &Step::Remove(path("src")));
+    assert_eq!(run.judge(), Vec::<String>::new());
+}
+
+/// A person moves a file, and it is lost while Vapor carries the move. The move
+/// is no removal, so the file counts.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_is_lost_while_vapor_carries_its_move_counts() {
+    let mut wrong = String::new();
+    for who in [Who::Here, Who::Cloud] {
+        for wait_ms in [0, 250, 3_000, 40_000] {
+            let mut run = Run::in_sync();
+            let (from, to) = ("src/main.rs".to_string(), "lib/x.txt".to_string());
+            run.step(who, &Step::Rename(from, to));
+            if wait_ms > 0 {
+                run.tick(wait_ms);
+            }
+            match who {
+                Who::Here => {
+                    let new = run.device.local("lib/x.txt");
+                    std::fs::remove_file(&new).expect("the file here");
+                    run.touched(&new, FsEventKind::Removed);
+                }
+                Who::Cloud => {
+                    let mut book = run.drive.book();
+                    let object = book.at("lib/x.txt").expect("the object");
+                    book.objects.get_mut(&object).expect("the object").trashed = true;
+                    book.vapor_removed(&object);
+                    book.note(&object);
+                }
+            }
+            let lines = run.judge();
+            if !lines
+                .iter()
+                .any(|line| line.starts_with("LOST \"own s00004\""))
+            {
+                wrong += &format!("\n{who:?}, {wait_ms} ms: {lines:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A second object for one file is in the trash of a folder, because an upload
+/// was made two times. The other device removes that folder, and the file is
+/// somewhere else by then.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_object_that_vapor_removed_before_takes_no_file_along() {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    let mut book = run.drive.book();
+    let first = book.at("src/main.rs").expect("the object");
+    let folder = book.objects[&first].parent.clone();
+    let body = book.objects[&first].body.clone();
+    let second = book.make(&folder, "main.rs", false, body, BTreeMap::new());
+    let file = book.ledger.there[&first];
+    book.ledger.there.insert(second.clone(), file);
+    book.objects.get_mut(&second).expect("the object").trashed = true;
+    drop(book);
+    run.step(
+        Who::Here,
+        &Step::Rename(path("src/main.rs"), path("lib/x.txt")),
+    );
+    run.rest("the other place");
+    run.step(Who::Cloud, &Step::Remove(path("src")));
+    run.rest("the removal");
+    lose(&run, "lib/x.txt");
+    let wrong = run.judge();
+    let lost = "LOST \"own s00004\"";
+    assert!(wrong.iter().any(|line| line.starts_with(lost)), "{wrong:?}");
+}
+
+/// The user edits one file, removes another one, and gives a third one another
+/// place. Before that goes up, the other device puts a copy of the folder in its
+/// place. The edit goes over the version that it began with, the removal takes
+/// the same file, and the move carries it. Nobody lost one.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_act_of_the_user_on_a_copy_of_the_folder_is_no_lost_file() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for (step_ms, name) in [(250, "src"), (6_000, "src"), (250, "src-new")] {
+        let mut run = Run::in_sync();
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        run.step(Who::Here, &Step::Remove(path("src/util.rs")));
+        let moves = Step::Rename(path("src/same.rs"), path("lib/x.txt"));
+        run.step(Who::Here, &moves);
+        for step in [
+            Step::Copy(path("src"), path("backup")),
+            Step::Remove(path("src")),
+            Step::Rename(path("backup"), path("src")),
+        ] {
+            run.step(Who::Cloud, &step);
+        }
+        if name != "src" {
+            run.step(Who::Here, &Step::Rename(path("src"), path(name)));
+        }
+        run.tick(step_ms);
+        for line in run.judge() {
+            wrong += &format!("\n{step_ms} ms, {name}: {line}");
+        }
+        let folder = run.device.local(name);
+        let left = std::fs::read(folder.join("main.rs")).expect("the file");
+        assert_eq!(left, b"own h00001");
+        assert!(!folder.join("util.rs").exists());
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user saves a file and makes a copy of it. While the look at the cloud
+/// for the save waits, the file goes, and the copy takes its cloud object. Then
+/// a tool writes a new file with the old name, as a switch of a branch does.
+/// The last look before the save goes out comes before the move lands. Both
+/// files keep their own content.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_that_was_planned_first_leaves_the_object_that_a_move_takes() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for order in 1..=3 {
+        let mut run = Run::in_sync_after(order);
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        // A path that the provider does not hold any more is looked up by name.
+        let look = format!("GET files/{object}|and name = 'main.rs'");
+        let change = format!("PATCH files/{object}");
+        let synced = Run::bodies_at(&run.device.local("src/main.rs")).remove(0);
+        let synced = String::from_utf8(synced).expect("text");
+        run.step(Who::Here, &write("src/main.rs", &synced));
+        assert!(run.run_up_to(&look, None, 250), "no look at the file");
+        let save = run.waiting(&look);
+        let copy = Step::Copy(path("src/main.rs"), path("src/copy.rs"));
+        run.step(Who::Here, &copy);
+        run.step(Who::Here, &Step::Remove(path("src/main.rs")));
+        let moves = run.run_up_to(&change, Some(save), 250);
+        let held = moves.then(|| run.waiting(&change));
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        if let Some(the_move) = held {
+            run.run_up_to(&change, Some(the_move), 250);
+            run.let_go(the_move, Fault::None);
+        }
+        for line in run.judge() {
+            wrong += &format!("\norder {order}, moves {moves}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user renames a file and makes a copy of it. Both new names can take the
+/// cloud object by a move, and the answer of the first move does not come.
+/// Google Drive made that move, or makes it later. Each of the two files stays.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn two_files_stay_when_the_answer_of_the_first_move_is_lost() {
+    two_files_stay_when_a_move_has_no_answer(Part::TierOne);
+}
+
+fn two_files_stay_when_a_move_has_no_answer(part: Part) {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    let losses = [
+        Fault::AnswerLost,
+        Fault::NotMade,
+        Fault::Late(200),
+        Fault::Late(2_000),
+        Fault::Late(6_000),
+        Fault::Late(20_000),
+    ];
+    for (case, fault) in losses.into_iter().enumerate() {
+        for (speed, step_ms) in [250, 6_000].into_iter().enumerate() {
+            if !part.takes(2 * case + speed, 4) {
+                continue;
+            }
+            for order in 1..2 {
+                let mut run = Run::in_sync();
+                run.rng = Rng(order);
+                let object = run.drive.book().at("src/util.rs").expect("an object");
+                run.step(
+                    Who::Here,
+                    &Step::Copy(path("src/util.rs"), path("lib/copy.rs")),
+                );
+                run.step(
+                    Who::Here,
+                    &Step::Rename(path("src/util.rs"), path("src/new.rs")),
+                );
+                let change = format!("PATCH files/{object}");
+                assert!(run.run_up_to(&change, None, step_ms), "no move");
+                let first = run.waiting(&change);
+                run.let_go(first, fault);
+                for line in run.judge() {
+                    wrong += &format!("\n{fault:?}, {step_ms} ms, order {order}: {line}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user gives a file another place. Vapor looks for its object at the old
+/// path and finds none, because another device removed it. That device makes a
+/// new file with the old name right after the look. The new file stays where it
+/// is, and the file of the user keeps its content.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_move_takes_no_file_that_came_after_its_look() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for step_ms in [20, 250, 1_000] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        let rename = Step::Rename(path("src/main.rs"), path("lib/x.rs"));
+        run.step(Who::Here, &rename);
+        let new_name = run.device.local("lib/x.rs");
+        let moves = |run: &mut Run| {
+            let stages = run.device.runtime().staged_executor.active_stages();
+            let mut stages = stages.iter();
+            stages.any(|(_, at, _, stage, ..)| {
+                *at == new_name && *stage == crate::executor::ExecutionStage::Upload
+            })
+        };
+        // The look of the move itself, and not the one of its plan.
+        let look = format!("GET files/{object}|and name = 'main.rs'");
+        assert!(run.run_up_to(&look, None, step_ms), "no look");
+        while !moves(&mut run) {
+            let ticket = run.waiting(&look);
+            run.let_go(ticket, Fault::None);
+            run.tick(step_ms);
+            assert!(run.run_up_to(&look, None, step_ms), "no look of the move");
+        }
+        run.step(Who::Cloud, &Step::Remove(path("src/main.rs")));
+        assert!(run.run_up_to("and name = 'main.rs'", None, step_ms));
+        let last = run.waiting("and name = 'main.rs'");
+        run.let_go(last, Fault::None);
+        run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+        for line in run.judge() {
+            wrong += &format!("\n{step_ms} ms: {line}");
+        }
+        let (here, _) = run.both_sides();
+        for (name, body) in [("src/main.rs", "own c00001"), ("lib/x.rs", "own s00004")] {
+            if !here.contains(&(path(name), path(body))) {
+                wrong += &format!("\n{step_ms} ms: {name} has not {body:?}: {here:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Another device removes a folder in the moment in which something goes into
+/// it. Google Drive takes a new file, a new version, a file or a folder that
+/// moves there, and a new folder, all into the trash. Nobody removed that
+/// content.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn what_goes_into_a_cloud_folder_that_leaves_in_that_moment_is_not_lost() {
+    what_goes_into_a_cloud_folder_that_leaves(Part::TierOne);
+}
+
+fn what_goes_into_a_cloud_folder_that_leaves(part: Part) {
+    let mut wrong = String::new();
+    let rename = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+    let kinds = [
+        (
+            "a new file",
+            vec![write("src/new.rs", "own h00001")],
+            "POST files name new.rs",
+            "src",
+        ),
+        (
+            "an edit",
+            vec![write("src/main.rs", "own h00001")],
+            "PATCH files/id-",
+            "src",
+        ),
+        (
+            "an edit of the one",
+            vec![write("src/main.rs", "own h00001")],
+            "PATCH files/id-",
+            "src/main.rs",
+        ),
+        (
+            "a deeper file",
+            vec![write("lib/a/new.rs", "own h00001")],
+            "POST files name new.rs",
+            "lib",
+        ),
+        (
+            "a new folder",
+            vec![write("src/deep/new.rs", "own h00001")],
+            "POST files name new.rs",
+            "src",
+        ),
+        (
+            "a moved file",
+            vec![rename("notes.txt", "src/notes.txt")],
+            " to id-",
+            "src",
+        ),
+        (
+            "a moved folder",
+            vec![rename("lib", "src/lib")],
+            " to id-",
+            "src",
+        ),
+        (
+            "a moved folder in it",
+            vec![rename("lib/a", "src/a")],
+            " to id-",
+            "src",
+        ),
+        (
+            "three files",
+            vec![
+                write("src/one.rs", "own h00001"),
+                write("src/two.rs", "own h00002"),
+                write("src/three.rs", "own h00003"),
+            ],
+            "POST files name three.rs",
+            "src",
+        ),
+    ];
+    for (kind, (what, steps, request, removed)) in kinds.into_iter().enumerate() {
+        for (speed, (step_ms, marks_after_ms)) in [(250, 0), (1_000, 3_000)].iter().enumerate() {
+            if !part.takes(kind + speed, 2) {
+                continue;
+            }
+            let (step_ms, marks_after_ms) = (*step_ms, *marks_after_ms);
+            let mut run = Run::in_sync();
+            run.drive.book().marks_after_ms = marks_after_ms;
+            for step in &steps {
+                run.step(Who::Here, step);
+            }
+            assert!(run.run_up_to(request, None, step_ms), "{what}: no request");
+            run.step(Who::Cloud, &Step::Remove(removed.to_string()));
+            for line in run.judge() {
+                wrong +=
+                    &format!("\n{what}, {step_ms} ms, marks after {marks_after_ms} ms: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Another device saves a file, and gives the folder another name while the new
+/// version is on its way to this one. The folder gets that name here too, with
+/// the new version in it, and no scan has to find it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_new_version_comes_down_when_its_folder_gets_another_name_in_the_cloud() {
+    let mut run = Run::in_sync();
+    run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+    let held = Some(run.run_until_it_comes_down("src/main.rs"));
+    let rename = Step::Rename("src".to_string(), "src-new".to_string());
+    run.step(Who::Cloud, &rename);
+    assert!(run.run_up_to("name = 'src-new'", held, 250));
+    for _ in 0..8 {
+        run.let_others_go(held, None);
+        run.tick(250);
+    }
+    let wrong = run.judge();
+    let told = run.told.lock().expect("lines");
+    let late: Vec<_> = told
+        .iter()
+        .filter(|line| line.starts_with("LATE"))
+        .collect();
+    assert!(wrong.is_empty() && late.is_empty(), "{wrong:?} {late:?}");
+}
+
+/// Both sides save one file in the same moment, and the upload from here goes
+/// over the version of the other device. That device then puts a copy of the
+/// folder in its place, before Vapor asks what became of the upload. The version
+/// that was replaced comes back as a file of its own.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_version_that_an_upload_replaced_comes_back_when_its_folder_leaves() {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for step_ms in [20, 1_000] {
+        let mut run = Run::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        run.step(Who::Here, &write("src/main.rs", "own h00001"));
+        let change = format!("PATCH files/{object}");
+        assert!(run.run_up_to(&change, None, step_ms), "no upload");
+        // After the last look of the upload, and before its write.
+        run.step(Who::Cloud, &write("src/main.rs", "own c00001"));
+        let upload = run.waiting(&change);
+        run.let_go(upload, Fault::None);
+        let swap = [
+            Step::Copy(path("src"), path("backup")),
+            Step::Remove(path("src")),
+            Step::Rename(path("backup"), path("src")),
+        ];
+        for step in &swap {
+            run.step(Who::Cloud, step);
+        }
+        for line in run.judge() {
+            wrong += &format!("\n{step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A package tool gives each file one date. One file takes the place of another
+/// one of the same size, and the folder above gets another name before Vapor
+/// looks. The cloud gets the content that is there now.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_of_the_same_size_and_date_goes_up_when_its_folder_gets_another_name() {
+    let mut wrong = String::new();
+    for step_ms in [20, 1_000] {
+        let mut run = Run::in_sync();
+        let rename = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+        run.step(Who::Here, &rename("lib/a/index.js", "lib/b/index.js"));
+        run.step(Who::Here, &rename("lib", "lib-new"));
+        run.tick(step_ms);
+        for line in run.judge() {
+            wrong += &format!("\nfirst tick after {step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A tool writes into a file and gives it its old date again, and the folder
+/// gets another name before Vapor looks at the file. Only the event of the write
+/// says that the content is another one.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_write_that_keeps_the_date_goes_up_when_its_folder_gets_another_name() {
+    let mut wrong = String::new();
+    for between_ms in [0, 6_000] {
+        for step_ms in [20, 1_000] {
+            let mut run = Run::in_sync();
+            let (path, body) = ("src/util.rs".to_string(), "own h00001".to_string());
+            run.step(Who::Here, &Step::WriteInto { path, body });
+            if between_ms > 0 {
+                run.tick(between_ms);
+            }
+            let rename = Step::Rename("src".to_string(), "src-new".to_string());
+            run.step(Who::Here, &rename);
+            run.tick(step_ms);
+            for line in run.judge() {
+                wrong += &format!("\n{between_ms} ms, then {step_ms} ms: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same write in a folder that took the name of another one, as a package
+/// tool does it, and then the folder above gets another name. The row of the
+/// file is where its folder was when it went up, and it moves along with that
+/// folder. Nothing at the path of the write says where the row is.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_write_that_keeps_the_date_goes_up_when_its_folder_took_a_name() {
+    a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::TierOne);
+}
+
+fn a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(part: Part) {
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for old_stays in [true, false] {
+        let times = [(0, 0), (250, 0), (0, 250), (3_000, 0), (0, 3_000)];
+        for (case, (before_ms, after_ms)) in times.into_iter().enumerate() {
+            if !part.takes(case, 2) {
+                continue;
+            }
+            let mut run = Run::in_sync();
+            for name in ["index.js", "package.json"] {
+                let new = Step::Write {
+                    path: format!("lib/b.new/{name}"),
+                    body: path("own h00001"),
+                    at_one_time: true,
+                };
+                run.step(Who::Here, &new);
+            }
+            run.rest("the new folder");
+            run.step(Who::Here, &Step::Rename(path("lib/b"), path("lib/b.old")));
+            run.rest("the old folder");
+            let swap = Step::Rename(path("lib/b.new"), path("lib/b"));
+            run.step(Who::Here, &swap);
+            if !old_stays {
+                run.step(Who::Here, &Step::Remove(path("lib/b.old")));
+            }
+            if before_ms > 0 {
+                run.tick(before_ms);
+            }
+            let (file, body) = (path("lib/b/index.js"), path("own h00002"));
+            run.step(Who::Here, &Step::WriteInto { path: file, body });
+            if after_ms > 0 {
+                run.tick(after_ms);
+            }
+            let above = Step::Rename(path("lib"), path("lib-new"));
+            run.step(Who::Here, &above);
+            run.tick(1_000);
+            for line in run.judge() {
+                wrong += &format!("\n{old_stays}, {before_ms} ms, {after_ms} ms: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same write, and another device saved the file: its version is on its way
+/// down. Both versions stay.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_write_that_keeps_the_date_stays_next_to_a_version_that_comes_down() {
+    let mut wrong = String::new();
+    for ticks in [0, 3] {
+        for step_ms in [20, 1_000] {
+            let mut run = Run::in_sync();
+            run.step(Who::Cloud, &write("src/util.rs", "own c00001"));
+            let held = run.run_until_it_comes_down("src/util.rs");
+            let (path, body) = ("src/util.rs".to_string(), "own h00001".to_string());
+            run.step(Who::Here, &Step::WriteInto { path, body });
+            for _ in 0..ticks {
+                run.let_others_go(Some(held), None);
+                run.tick(step_ms);
+            }
+            for line in run.judge() {
+                wrong += &format!("\n{ticks} ticks of {step_ms} ms: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Google Drive has two files with one name. The user removes the folder and
+/// puts a copy of it in its place, and the daemon stops between the request of
+/// the removal and its record. The file that the user put back stays, next to
+/// the other one of the cloud.
+#[test]
+#[ignore = "a known gap: the queue does not say which removals went out before a stop"]
+fn a_file_put_back_after_a_removal_with_no_record_stays() {
+    let mut wrong = String::new();
+    for (twin, step_ms) in [(true, 250), (true, 1_000), (false, 250), (false, 1_000)] {
+        let mut run = Run::in_sync();
+        let (path, body) = ("src/main.rs".to_string(), "own c00001".to_string());
+        if twin {
+            let (path, body) = (path.clone(), body.clone());
+            run.step(Who::Cloud, &Step::WriteNextTo { path, body });
+        }
+        let copy = Step::Copy("src".to_string(), "backup".to_string());
+        run.step(Who::Here, &copy);
+        run.rest("the copy");
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        run.step(Who::Here, &Step::Remove("src".to_string()));
+        let removal = format!("PATCH files/{object} into the trash");
+        assert!(run.run_up_to(&removal, None, step_ms), "no removal");
+        // The stop lets the request go, and nothing reads its answer.
+        run.step(Who::Here, &Step::Restart);
+        let back = Step::Rename("backup".to_string(), "src".to_string());
+        run.step(Who::Here, &back);
+        if !twin {
+            // Another device makes a file with that name in that moment.
+            run.step(Who::Cloud, &write(&path, &body));
+        }
+        for line in run.judge() {
+            wrong += &format!("\ntwin {twin}, {step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Runs the plans of `next` on some threads until it has no more. Gives how many
+/// ran, and the red ones: the words of the plan, and all that happened in it. A
+/// second run of the same words can have another order, because the threads of
+/// the daemon take part.
+fn red_runs(threads: u64, next: impl Fn(u64) -> Option<Plan> + Sync) -> (u64, Vec<String>) {
+    let late = std::env::var(LATE).is_ok();
+    let red = Mutex::new(Vec::new());
+    let (count, ran) = (AtomicU64::new(0), AtomicU64::new(0));
+    let one_more = |count: &AtomicU64| count.fetch_add(1, Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(plan) = next(one_more(&count)) {
+                    one_more(&ran);
+                    let (wrong, told) = run(&plan);
+                    let is_late = told.iter().any(|line| line.starts_with("LATE"));
+                    if !wrong.is_empty() || late && is_late {
+                        let (wrong, told) = (wrong.join("\n  "), told.join("\n"));
+                        let said = format!("RED {plan}\n  {wrong}\n{told}\nEND {plan}\n");
+                        eprintln!("{said}");
+                        red.lock().expect("reports").push(said);
+                    }
+                }
+            });
+        }
+    });
+    (ran.into_inner(), red.into_inner().expect("reports"))
+}
+
+/// Runs the words of a report some times, each time in another order.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_report_runs_again() {
+    let Ok(words) = std::env::var(REPLAY) else {
+        return;
+    };
+    let runs = number(RUNS).unwrap_or(100);
+    let (ran, red) = red_runs(number(THREADS).unwrap_or(4), |count| {
+        (count < runs).then(|| Plan::read(&words).in_order(count))
+    });
+    eprintln!("{} of {ran} red", red.len());
+    assert!(ran > 0 && red.is_empty(), "{} of {ran} red", red.len());
+}
+
+/// Tools work on both sides, with requests that fail, get lost, or come late.
+/// Tier 1 runs a few seeds. The release gate runs seeds for minutes
+/// (`scripts/perf.sh`).
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_work_of_real_tools_loses_no_file_on_google_drive() {
+    let first = number(SEED).unwrap_or(1);
+    let began = std::time::Instant::now();
+    let until = number(SECONDS).map(|seconds| began + Duration::from_secs(seconds));
+    let seeds = number(SEEDS).unwrap_or(SEEDS_IN_TIER_1);
+    let orders = number(ORDERS).unwrap_or(1);
+    let (ran, red) = red_runs(number(THREADS).unwrap_or(2), |count| {
+        let goes_on = match until {
+            Some(until) => std::time::Instant::now() < until,
+            None => count < seeds * orders,
+        };
+        goes_on.then(|| Plan::from(first + count / orders).in_order(count % orders))
+    });
+    let took = began.elapsed();
+    let of_each = match orders {
+        1 => String::new(),
+        orders => format!(", {orders} orders of each"),
+    };
+    eprintln!(
+        "{ran} seeds from {first}{of_each} in {took:?}, {} red",
+        red.len()
+    );
+    assert!(ran > 0, "no seed ran");
+    assert!(red.is_empty(), "{}", red.join("\n"));
+}
+
+/// The number in a variable. A value that is no number must not pass for none.
+fn number(name: &str) -> Option<u64> {
+    let said = std::env::var(name).ok()?;
+    Some(
+        said.parse()
+            .unwrap_or_else(|_| panic!("{name}={said} is no number")),
+    )
+}

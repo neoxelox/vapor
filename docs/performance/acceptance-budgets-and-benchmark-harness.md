@@ -135,7 +135,8 @@ The resource-ceiling integration tests (`core/daemon/tests/resource_ceilings.rs`
 
 `scripts/perf.sh` runs three parts, all against the release profile:
 
-1. The property tests at 4 000 cases each.
+1. The property tests at 4 000 cases each, and four minutes of random work
+   against a Google Drive in memory (`testing-strategy.md`).
 2. One soak cell.
 3. The latency suite: what a user waits for.
 

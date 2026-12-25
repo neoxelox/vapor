@@ -146,12 +146,53 @@ pub struct StormThresholds {
     pub absorbed_busy_event_threshold: usize,
 }
 
+/// How many files of one folder that change at once are a burst.
+#[cfg(not(test))]
+fn files_of_a_burst() -> usize {
+    constants::engine::STORM_DIRECTORY_UNIQUE_PATHS_THRESHOLD
+}
+
+#[cfg(test)]
+fn files_of_a_burst() -> usize {
+    match SMALL_BURSTS.get() {
+        true => 20,
+        false => constants::engine::STORM_DIRECTORY_UNIQUE_PATHS_THRESHOLD,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SMALL_BURSTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, a few files are a burst for each runtime that this thread
+/// builds. A test of what follows a burst needs no hundreds of files then.
+#[cfg(test)]
+pub(crate) struct SmallBursts;
+
+#[cfg(test)]
+impl SmallBursts {
+    /// More files than a burst needs.
+    pub(crate) const FILES: usize = 25;
+
+    pub(crate) fn from_now_on() -> Self {
+        SMALL_BURSTS.set(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SmallBursts {
+    fn drop(&mut self) {
+        SMALL_BURSTS.set(false);
+    }
+}
+
 impl Default for StormThresholds {
     fn default() -> Self {
         Self {
             window: Duration::from_millis(constants::engine::STORM_WINDOW_MILLIS),
-            directory_unique_paths_threshold:
-                constants::engine::STORM_DIRECTORY_UNIQUE_PATHS_THRESHOLD,
+            directory_unique_paths_threshold: files_of_a_burst(),
             directory_event_count_threshold:
                 constants::engine::STORM_DIRECTORY_EVENT_COUNT_THRESHOLD,
             global_pending_event_count_threshold:

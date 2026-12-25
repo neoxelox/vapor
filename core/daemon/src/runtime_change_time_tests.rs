@@ -3,6 +3,7 @@
 //! the same, and no program can set it back. So the file itself says that somebody
 //! wrote into it, wherever its folder is by then and whoever reported it.
 
+use super::same_folder::{Part, cases};
 use super::*;
 
 /// The date that npm gives each file of a package.
@@ -117,9 +118,10 @@ fn device_in_sync(before: Before) -> Device {
 /// What is wrong at the end of one case, after a rest and a scan of everything.
 fn what_is_wrong(before: Before, told: Told, after: After, pace: Pace) -> Option<String> {
     let mut device = device_in_sync(before);
+    // Each change here is told as it is made ([`tell`]), or nobody tells it.
     let wait = |device: &mut Device, looks: usize| {
         for _ in 0..looks {
-            device.tick(250);
+            device.tick_right_after_another(250);
         }
     };
     device.cloud.book().away = pace.with_no_cloud && !pace.the_other_folder_rests;
@@ -173,9 +175,10 @@ fn what_is_wrong(before: Before, told: Told, after: After, pace: Pace) -> Option
         wait(&mut device, 12);
         device.cloud.book().away = false;
     }
-    device.converge_in_steps_of(250);
+    // Short looks for as long as a removal waits for the other half of a rename.
+    wait(&mut device, 8);
+    device.converge_in_steps_of(1_000);
     device.scan();
-    device.converge();
     let [here, there] = [&device.watch_root, &device.cloud.root].map(|root| {
         let files = names_and_bodies(root).into_iter();
         files
@@ -188,42 +191,58 @@ fn what_is_wrong(before: Before, told: Told, after: After, pace: Pace) -> Option
     (here != there).then(|| format!("only in the cloud {only_there:?}"))
 }
 
-fn all_wrong(before: &[Before], told: &[Told], after: &[After]) -> Vec<String> {
-    let mut cases = Vec::new();
-    for &before in before {
-        for &told in told {
-            for &after in after {
-                for (before_the_write, after_the_write) in
-                    [(0, 0), (1, 0), (0, 1), (4, 4), (12, 0), (0, 12)]
-                {
-                    for (with_no_cloud, the_other_folder_rests) in
-                        [(false, false), (true, false), (true, true)]
-                    {
-                        let has_another_folder = matches!(
-                            before,
-                            Before::ItTookTheNameOfAnotherOne | Before::ItReplacedAnotherOne
-                        );
-                        let says_the_same = (before == Before::Nothing && before_the_write > 0)
-                            || (told == Told::VaporIsStopped && after_the_write > 0)
-                            || (the_other_folder_rests && !has_another_folder);
-                        if !says_the_same {
-                            let pace = Pace {
-                                before_the_write,
-                                after_the_write,
-                                with_no_cloud,
-                                the_other_folder_rests,
-                            };
-                            cases.push((before, told, after, pace));
-                        }
-                    }
-                }
-            }
-        }
-    }
+type Case = (Before, Told, After, Pace);
+
+const ALL_BEFORE: [Before; 4] = [
+    Before::Nothing,
+    Before::ItGotAnotherName,
+    Before::ItTookTheNameOfAnotherOne,
+    Before::ItReplacedAnotherOne,
+];
+/// The looks before the write, and those after it.
+const LOOKS: [(usize, usize); 6] = [(0, 0), (1, 0), (0, 1), (4, 4), (12, 0), (0, 12)];
+/// Whether the cloud is away, and whether the other folder rests.
+const CLOUDS: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+
+/// The cases of a table. Tier 1 runs one in `every` of them, and the release gate
+/// runs all (`scripts/perf.sh`).
+fn cases_of(part: Part, told: &[Told], after: &[After], every: usize) -> Vec<Case> {
+    let kinds = [
+        LOOKS.len(),
+        CLOUDS.len(),
+        told.len(),
+        ALL_BEFORE.len(),
+        after.len(),
+    ];
+    let cases = cases(part, kinds, every).into_iter();
+    let cases = cases.map(|[looks, cloud, by, before, then]| {
+        let (before_the_write, after_the_write) = LOOKS[looks];
+        let (with_no_cloud, the_other_folder_rests) = CLOUDS[cloud];
+        let pace = Pace {
+            before_the_write,
+            after_the_write,
+            with_no_cloud,
+            the_other_folder_rests,
+        };
+        (ALL_BEFORE[before], told[by], after[then], pace)
+    });
+    let says_the_same = |(before, told, _, pace): &Case| {
+        let has_another_folder = matches!(
+            before,
+            Before::ItTookTheNameOfAnotherOne | Before::ItReplacedAnotherOne
+        );
+        (*before == Before::Nothing && pace.before_the_write > 0)
+            || (*told == Told::VaporIsStopped && pace.after_the_write > 0)
+            || (pace.the_other_folder_rests && !has_another_folder)
+    };
+    cases.filter(|case| !says_the_same(case)).collect()
+}
+
+fn all_wrong(cases: &[Case]) -> Vec<String> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let wrong = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..8 {
+        for _ in 0..4 {
             scope.spawn(|| {
                 while let Some(&(before, told, after, pace)) =
                     cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
@@ -245,48 +264,101 @@ fn all_wrong(before: &[Before], told: &[Told], after: &[After]) -> Vec<String> {
     wrong
 }
 
-fn assert_that_the_write_goes_up(before: &[Before], told: &[Told], after: &[After]) {
+fn assert_that_the_write_goes_up(cases: &[Case]) {
     if !a_write_shows(&Device::new(SyncMode::TwoWay)) {
         return;
     }
-    let wrong = all_wrong(before, told, after);
+    let wrong = all_wrong(cases);
     assert!(wrong.len() == 1, "\n{}\n", wrong.join("\n"));
 }
 
-const ALL_BEFORE: [Before; 4] = [
-    Before::Nothing,
-    Before::ItGotAnotherName,
-    Before::ItTookTheNameOfAnotherOne,
-    Before::ItReplacedAnotherOne,
+/// A table in which the watcher tells of the write.
+fn told_by_the_watcher(part: Part, after: After) -> Vec<Case> {
+    cases_of(part, &[Told::ByTheWatcher], &[after], 3)
+}
+
+fn told_by_nobody(part: Part) -> Vec<Case> {
+    let after = [After::Nothing, After::TheFolderAboveGetsAnotherName];
+    cases_of(part, &[Told::ByNobody, Told::VaporIsStopped], &after, 5)
+}
+
+const ALL_AFTER: [After; 4] = [
+    After::Nothing,
+    After::TheFolderAboveGetsAnotherName,
+    After::AnotherFolderTakesItsPlace,
+    After::ItLeavesAndComesBack,
 ];
 
+/// Tier 1 leaves out no kind, and the release gate no case.
+#[test]
+fn tier_one_runs_each_kind_of_the_write_tables() {
+    let assert_each_kind = |part: Vec<Case>, all: Vec<Case>| {
+        for (before, told, after, pace) in all {
+            let looks = |pace: Pace| (pace.before_the_write, pace.after_the_write);
+            let cloud = |pace: Pace| (pace.with_no_cloud, pace.the_other_folder_rests);
+            let has = |is_it: &dyn Fn(&Case) -> bool| part.iter().any(is_it);
+            assert!(has(&|case| (case.1, case.2) == (told, after)));
+            assert!(has(&|case| (case.0, cloud(case.3)) == (before, cloud(pace))));
+            assert!(has(&|case| looks(case.3) == looks(pace)));
+        }
+    };
+    for after in ALL_AFTER {
+        let [part, all] = [Part::TierOne, Part::All].map(|part| told_by_the_watcher(part, after));
+        assert_eq!((part.len(), all.len()), (19, 54));
+        assert_each_kind(part, all);
+    }
+    let [part, all] = [Part::TierOne, Part::All].map(told_by_nobody);
+    assert_eq!((part.len(), all.len()), (32, 160));
+    assert_each_kind(part, all);
+}
+
+#[test]
+#[ignore = "376 cases: the release gate runs them (scripts/perf.sh)"]
+fn the_whole_table_of_writes_with_the_old_date() {
+    let watched = ALL_AFTER.map(|after| told_by_the_watcher(Part::All, after));
+    let all: Vec<_> = (watched.into_iter().flatten())
+        .chain(told_by_nobody(Part::All))
+        .collect();
+    assert_eq!(all.len(), 376);
+    assert_that_the_write_goes_up(&all);
+}
+
+/// 19 of the 54 cases, with each kind. The release gate runs all of them
+/// ([`the_whole_table_of_writes_with_the_old_date`]).
 #[test]
 fn a_write_in_a_folder_that_took_the_name_of_another_one_goes_up() {
-    assert_that_the_write_goes_up(&ALL_BEFORE, &[Told::ByTheWatcher], &[After::Nothing]);
+    assert_that_the_write_goes_up(&told_by_the_watcher(Part::TierOne, After::Nothing));
 }
 
+/// 19 of the 54 cases, with each kind. The release gate runs all of them
+/// ([`the_whole_table_of_writes_with_the_old_date`]).
 #[test]
 fn a_write_goes_up_when_the_folder_above_gets_another_name_right_after() {
-    let after = [After::TheFolderAboveGetsAnotherName];
-    assert_that_the_write_goes_up(&ALL_BEFORE, &[Told::ByTheWatcher], &after);
+    let after = After::TheFolderAboveGetsAnotherName;
+    assert_that_the_write_goes_up(&told_by_the_watcher(Part::TierOne, after));
 }
 
+/// 19 of the 54 cases, with each kind. The release gate runs all of them
+/// ([`the_whole_table_of_writes_with_the_old_date`]).
 #[test]
 fn a_write_goes_up_when_another_folder_takes_the_path_right_after() {
-    let after = [After::AnotherFolderTakesItsPlace];
-    assert_that_the_write_goes_up(&ALL_BEFORE, &[Told::ByTheWatcher], &after);
+    let after = After::AnotherFolderTakesItsPlace;
+    assert_that_the_write_goes_up(&told_by_the_watcher(Part::TierOne, after));
 }
 
+/// 19 of the 54 cases, with each kind. The release gate runs all of them
+/// ([`the_whole_table_of_writes_with_the_old_date`]).
 #[test]
 fn a_write_goes_up_when_its_folder_leaves_and_comes_back() {
-    let after = [After::ItLeavesAndComesBack];
-    assert_that_the_write_goes_up(&ALL_BEFORE, &[Told::ByTheWatcher], &after);
+    let after = After::ItLeavesAndComesBack;
+    assert_that_the_write_goes_up(&told_by_the_watcher(Part::TierOne, after));
 }
 
+/// 32 of the 160 cases, with each kind. The release gate runs all of them
+/// ([`the_whole_table_of_writes_with_the_old_date`]).
 #[test]
 fn a_write_that_nobody_reports_goes_up_with_the_next_scan() {
-    let after = [After::Nothing, After::TheFolderAboveGetsAnotherName];
-    assert_that_the_write_goes_up(&ALL_BEFORE, &[Told::ByNobody, Told::VaporIsStopped], &after);
+    assert_that_the_write_goes_up(&told_by_nobody(Part::TierOne));
 }
 
 /// Moves the time of the last change of the file and nothing else, as the Finder
@@ -313,21 +385,23 @@ pub(super) fn rows_that_say_another_time(device: &Device) -> Vec<PathBuf> {
     rows.filter(says_another).map(|row| row.path).collect()
 }
 
-/// What the cloud was asked: the looks at an object and the reads of its hash.
+/// What the cloud was asked about the files of `pkg`: the looks at an object and the
+/// reads of its hash.
 fn asked_of_the_cloud(device: &Device) -> (usize, usize) {
     let book = device.cloud.book();
-    (
-        book.stats.values().sum::<usize>(),
-        book.hash_reads.values().sum::<usize>(),
-    )
+    let of_the_files = |asked: &BTreeMap<String, usize>| {
+        let asked = asked.iter().filter(|(path, _)| path.starts_with("pkg/"));
+        asked.map(|(_, count)| count).sum()
+    };
+    (of_the_files(&book.stats), of_the_files(&book.hash_reads))
 }
 
 /// The user opens many files, or a tool changes the permissions of a folder, while
 /// Vapor does not run. The next scan reads each of these files here one time, and
-/// asks the cloud nothing. After that they rest. A file that the user saves in the
-/// meantime does not wait for the others.
+/// asks the cloud nothing. After that they rest. The reads stop in the state that
+/// stops each read, and wait behind what the user does.
 #[test]
-fn many_files_that_something_touched_are_read_one_time() {
+fn many_files_that_something_touched_are_read_one_time_and_a_save_goes_first() {
     let Some(mut device) = file_numbers::device_with(1, SyncMode::TwoWay, false) else {
         return;
     };
@@ -345,45 +419,18 @@ fn many_files_that_something_touched_are_read_one_time() {
         open_in_the_finder(&device.local(&file));
     }
     let (traffic, asked) = (device.cloud.traffic(), asked_of_the_cloud(&device));
-    let reads = crate::local_hash::content_reads_on_this_thread;
-    let before = reads();
-    device.start();
-    device.converge_in_steps_of(1_000);
-    assert_eq!(reads() - before, FILES, "each file is read one time");
-    assert_eq!(rows_that_say_another_time(&device), none);
-    assert_eq!(device.cloud.traffic(), traffic);
-    assert_eq!(asked_of_the_cloud(&device), asked);
-
-    let before = reads();
-    device.scan();
-    assert_eq!(reads(), before, "a second scan reads nothing");
-}
-
-/// The reads of such files wait behind what the user does, and stop in the state
-/// that stops each read.
-#[test]
-fn a_save_does_not_wait_for_the_files_that_something_touched() {
-    let Some(mut device) = file_numbers::device_with(1, SyncMode::TwoWay, false) else {
-        return;
-    };
-    if !a_write_shows(&device) {
-        return;
-    }
-    file_numbers::add_synced_files(&device, 299);
-    device.start();
-    device.converge();
-    device.stop();
-    for (file, _) in names_and_bodies(&device.watch_root) {
-        open_in_the_finder(&device.local(&file));
-    }
     device.host.thermal_pressure = crate::throttle::ThermalPressure::Critical;
     device.start();
-    let before = crate::local_hash::content_reads_on_this_thread();
+    let reads = crate::local_hash::content_reads_on_this_thread;
+    let before = reads();
     for _ in 0..40 {
         device.tick(1_000);
     }
-    let reads = crate::local_hash::content_reads_on_this_thread() - before;
-    assert_eq!(reads, 0, "nothing is read while the device is too hot");
+    assert_eq!(
+        reads(),
+        before,
+        "nothing is read while the device is too hot"
+    );
 
     // The user is at the device: one file is read at a time.
     device.host = ThrottleInputs::default();
@@ -409,12 +456,20 @@ fn a_save_does_not_wait_for_the_files_that_something_touched() {
         device.tick(100);
         there.exists().then(|| waiting(&device))
     });
-    assert!(
-        left.expect("the save goes up") > 0,
-        "the save waited for all of them"
-    );
-    device.converge();
-    assert_eq!(rows_that_say_another_time(&device), [] as [PathBuf; 0]);
+    let left = left.expect("the save goes up");
+    assert!(left > 0, "the save waited for all of them");
+    device.host = ThrottleInputs::default();
+    device.converge_in_steps_of(1_000);
+    // The save is read one time too, before it goes up.
+    assert_eq!(reads() - before, FILES + 1, "each file is read one time");
+    assert_eq!(rows_that_say_another_time(&device), none);
+    let (uploads, downloads, deletes, moves) = device.cloud.traffic();
+    assert_eq!((uploads - 1, downloads, deletes, moves), traffic);
+    assert_eq!(asked_of_the_cloud(&device), asked);
+
+    let before = reads();
+    device.scan();
+    assert_eq!(reads(), before, "a second scan reads nothing");
 }
 
 /// The user opened the files, and another device removes them. A look at the
@@ -422,47 +477,56 @@ fn a_save_does_not_wait_for_the_files_that_something_touched() {
 /// do not come back. A mirror to the cloud puts them there again.
 #[test]
 fn files_that_the_user_only_opened_go_when_another_device_removes_them() {
+    const ALL: [&str; 6] = [
+        "gone/0.js",
+        "gone/1.js",
+        "gone/2.js",
+        "one-left/0.js",
+        "one-left/1.js",
+        "one-left/2.js",
+    ];
     let mut wrong = Vec::new();
     for mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
-        for the_whole_folder in [false, true] {
-            for (vapor_runs, the_feed_tells_it) in [(true, true), (false, true), (false, false)] {
-                let Some(mut device) = file_numbers::device_with(3, mode, false) else {
-                    return;
-                };
-                if !a_write_shows(&device) {
-                    return;
-                }
-                if vapor_runs {
-                    device.start();
-                    device.converge();
-                }
-                for file in ["pkg/0.js", "pkg/1.js", "pkg/2.js"] {
-                    open_in_the_finder(&device.local(file));
-                }
-                match the_whole_folder {
-                    true => device.cloud.remove_folder("pkg"),
-                    false => device.cloud.remove("pkg/0.js"),
-                }
-                if !the_feed_tells_it {
-                    device.cloud.lose_the_feed_history();
-                }
-                if !vapor_runs {
-                    device.start();
-                }
+        for (vapor_runs, the_feed_tells_it) in [(true, true), (false, true), (false, false)] {
+            let mut device = Device::new(SyncMode::TwoWay);
+            if !a_write_shows(&device) {
+                return;
+            }
+            for file in ALL {
+                write_with_the_old_date(&device.local(file), SYNCED);
+            }
+            device.start();
+            device.converge();
+            device.scan();
+            device.stop();
+            device.sync_mode = mode;
+            if vapor_runs {
+                device.start();
                 device.converge();
-                device.scan();
-                let left = match (mode, the_whole_folder) {
-                    (SyncMode::PushOnly, _) => vec!["pkg/0.js", "pkg/1.js", "pkg/2.js"],
-                    (_, true) => Vec::new(),
-                    (_, false) => vec!["pkg/1.js", "pkg/2.js"],
-                };
-                for root in [&device.watch_root, &device.cloud.root] {
-                    let there = files_under(root);
-                    if there != left {
-                        wrong.push(format!(
-                            "{mode:?}, folder {the_whole_folder}, runs {vapor_runs}, feed {the_feed_tells_it}: {there:?}"
-                        ));
-                    }
+            }
+            for file in ALL {
+                open_in_the_finder(&device.local(file));
+            }
+            device.cloud.remove_folder("gone");
+            device.cloud.remove("one-left/0.js");
+            if !the_feed_tells_it {
+                device.cloud.lose_the_feed_history();
+            }
+            if !vapor_runs {
+                device.start();
+            }
+            device.converge();
+            device.scan();
+            let left = match mode {
+                SyncMode::PushOnly => &ALL[..],
+                _ => &ALL[4..],
+            };
+            for root in [&device.watch_root, &device.cloud.root] {
+                let there = files_under(root);
+                if there != left {
+                    wrong.push(format!(
+                        "{mode:?}, runs {vapor_runs}, feed {the_feed_tells_it}: {there:?}"
+                    ));
                 }
             }
         }
@@ -480,46 +544,58 @@ fn a_large_file_that_the_user_only_opened_is_no_version_of_its_own() {
         let size = constants::engine::HASH_STAGE_STEP_BYTES as usize + 1;
         format!("{mark}{}", ".".repeat(size))
     };
+    // One file for each case, with a content of its own: none is taken for another.
+    const FILES: [(&str, bool, bool); 4] = [
+        ("opened, changed there", false, false),
+        ("opened, removed there", false, true),
+        ("written, changed there", true, false),
+        ("written, removed there", true, true),
+    ];
     for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
-        for (is_written, is_removed) in [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let case = format!("{mode:?}, written {is_written}, removed {is_removed}");
-            let mut device = Device::new(SyncMode::TwoWay);
-            if !a_write_shows(&device) {
-                return;
-            }
-            let file = device.local("movie.bin");
-            write_with_the_old_date(&file, &large("one"));
-            device.start();
-            device.converge();
-            device.scan();
-            device.stop();
-            device.sync_mode = mode;
+        let mut device = Device::new(SyncMode::TwoWay);
+        if !a_write_shows(&device) {
+            return;
+        }
+        for (name, ..) in FILES {
+            write_with_the_old_date(&device.local(name).join("movie.bin"), &large(name));
+        }
+        device.start();
+        device.converge();
+        device.scan();
+        device.stop();
+        device.sync_mode = mode;
+        for (name, is_written, is_removed) in FILES {
+            let file = device.local(name).join("movie.bin");
             match is_written {
-                true => write_with_the_old_date(&file, &large("two")),
+                true => write_with_the_old_date(&file, &large(&name.to_uppercase())),
                 false => open_in_the_finder(&file),
             }
+            let there = format!("{name}/movie.bin");
             match is_removed {
-                true => device.cloud.remove("movie.bin"),
-                false => theirs(&device, "movie.bin", b"another version"),
+                true => device.cloud.remove(&there),
+                false => theirs(&device, &there, format!("another {name}").as_bytes()),
             }
-            device.start();
-            device.converge();
-            device.scan();
+        }
+        device.start();
+        device.converge();
+        device.scan();
 
-            let mine_stays = is_written && mode == SyncMode::TwoWay;
+        for (name, is_written, is_removed) in FILES {
             let mut wanted = Vec::new();
-            if mine_stays {
-                wanted.push(large("two").into_bytes());
+            if is_written && mode == SyncMode::TwoWay {
+                wanted.push(large(&name.to_uppercase()).into_bytes());
             }
             if !is_removed {
-                wanted.push(b"another version".to_vec());
+                wanted.push(format!("another {name}").into_bytes());
             }
             for root in [&device.watch_root, &device.cloud.root] {
                 let there = names_and_bodies(root).into_iter();
-                let mut there: Vec<_> = there.map(|(_, body)| body).collect();
+                let mut there: Vec<_> = there
+                    .filter(|(file, _)| file.starts_with(name))
+                    .map(|(_, body)| body)
+                    .collect();
                 there.sort_by_key(|body| std::cmp::Reverse(body.len()));
-                assert!(there == wanted, "{case}: {:?}", files_under(root));
+                assert!(there == wanted, "{mode:?}, {name}: {:?}", files_under(root));
             }
         }
     }
@@ -705,34 +781,37 @@ fn a_file_that_the_user_only_opened_takes_its_new_name_with_no_download() {
 /// a large file as on a disk that keeps no such time.
 #[test]
 fn a_rename_from_the_cloud_reads_no_more_for_the_new_time() {
-    for (from, to) in [
+    const RENAMES: [(&str, &str); 3] = [
         ("pkg/movie.bin", "pkg/film.bin"),
-        ("pkg/movie.bin", "movie.bin"),
         ("pkg", "package"),
-    ] {
-        let mut reads = Vec::new();
-        for no_time in [true, false] {
-            let Some(mut device) = file_numbers::device_with(3, SyncMode::TwoWay, false) else {
-                return;
-            };
-            if !a_write_shows(&device) {
-                return;
-            }
-            let large = ".".repeat(constants::engine::HASH_STAGE_STEP_BYTES as usize + 1);
-            std::fs::write(device.local("pkg/movie.bin"), large).expect("a large file");
-            crate::root_identity::NO_CHANGE_TIMES.set(no_time);
-            device.start();
-            device.converge();
-            device.scan();
+        ("package/film.bin", "film.bin"),
+    ];
+    let mut reads = Vec::new();
+    for no_time in [true, false] {
+        let Some(mut device) = file_numbers::device_with(3, SyncMode::TwoWay, false) else {
+            return;
+        };
+        if !a_write_shows(&device) {
+            return;
+        }
+        let large = ".".repeat(constants::engine::HASH_STAGE_STEP_BYTES as usize + 1);
+        std::fs::write(device.local("pkg/movie.bin"), large).expect("a large file");
+        crate::root_identity::NO_CHANGE_TIMES.set(no_time);
+        device.start();
+        device.converge();
+        device.scan();
+        for (from, to) in RENAMES {
             let before = crate::local_hash::content_reads_on_this_thread();
             device.cloud.rename(from, to);
             device.converge();
             device.scan();
-            reads.push(crate::local_hash::content_reads_on_this_thread() - before);
+            let read = crate::local_hash::content_reads_on_this_thread() - before;
+            reads.push((from, read));
             assert!(device.local(to).exists(), "{from} to {to}");
         }
-        assert_eq!(reads[1], reads[0], "{from} to {to}");
     }
+    let (with_no_time, with_the_time) = reads.split_at(RENAMES.len());
+    assert_eq!(with_the_time, with_no_time);
 }
 
 /// iCloud takes the content of a file off the disk to save room, and that moves

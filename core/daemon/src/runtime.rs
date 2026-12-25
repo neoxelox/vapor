@@ -12541,7 +12541,7 @@ impl DaemonRuntime {
             &self.provider_call_mode,
             self.sync_scope.sync_mode,
             &mut self.state_db,
-            constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE,
+            folders_in_a_slice(),
             now,
             &should_continue,
         );
@@ -13460,6 +13460,46 @@ fn memory_share_percent(resident: Option<u64>, device: Option<u64>) -> Option<u8
         return None;
     }
     Some((resident.saturating_mul(100)).div_ceil(device).min(100) as u8)
+}
+
+/// How many folders one slice of a scan compares at most.
+#[cfg(not(test))]
+fn folders_in_a_slice() -> usize {
+    constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE
+}
+
+#[cfg(test)]
+fn folders_in_a_slice() -> usize {
+    match SMALL_SLICES.get() {
+        true => 4,
+        false => constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SMALL_SLICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, a scan on this thread has small slices. A test of a scan that
+/// takes many slices needs few folders then, and as many ticks as with the slice
+/// of a daemon.
+#[cfg(test)]
+struct SmallSlices;
+
+#[cfg(test)]
+impl SmallSlices {
+    fn from_now_on() -> Self {
+        SMALL_SLICES.set(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SmallSlices {
+    fn drop(&mut self) {
+        SMALL_SLICES.set(false);
+    }
 }
 
 #[cfg(test)]
@@ -16868,8 +16908,9 @@ mod tests {
 
             // The cloud answers again.
             *root_calls.root_fails.lock().expect("fails") = None;
+            let check = constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000;
             assert!(
-                fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                fixture.tick_until(check, |fixture| fixture.runtime.app().snapshot().run_state
                     == RunState::Running),
                 "{message}: the next check of the root runs the profile: {}",
                 fixture.runtime.app().snapshot().reason
@@ -29420,8 +29461,9 @@ mod tests {
     }
 
     /// The user removes `name`, a folder or a file. The watcher reports each entry
-    /// that the rules of now do not hide, and the removals reach the queue.
-    fn remove_here(fixture: &mut BidirectionalFixture, name: &str) {
+    /// that the rules of now do not hide, and the removals reach the queue. True
+    /// when Vapor took them as a burst, which is one walk of a folder.
+    fn remove_here(fixture: &mut BidirectionalFixture, name: &str) -> bool {
         let folder = fixture.watch_root.join(name);
         let mut gone: Vec<PathBuf> = local_tree_state(&folder).into_keys().collect();
         gone.push(folder.clone());
@@ -29434,9 +29476,12 @@ mod tests {
         for path in gone.iter().filter(|path| !filter.should_ignore(path)) {
             fixture.record_local_event(path, FsEventKind::Removed, fixture.now_ms);
         }
+        let recorder = fixture.runtime.recorder.as_ref().expect("recorder");
+        let is_a_burst = recorder.with_state(|maps| maps.deferred_reconcile_count() > 0);
         for _ in 0..30 {
             fixture.tick(1_000);
         }
+        is_a_burst
     }
 
     /// Which of the names are in the cloud, and which are here.
@@ -29503,6 +29548,7 @@ mod tests {
     /// ignore file is in the folder that goes.
     #[test]
     fn a_rule_that_went_before_a_scan_still_keeps_what_left_under_it() {
+        let _bursts = crate::storm::SmallBursts::from_now_on();
         for (rules, removed, more) in [
             ("renders/", "photos/renders", 0),
             ("renders/", "photos/renders/out.png", 0),
@@ -29510,7 +29556,7 @@ mod tests {
             ("*.png", "photos/renders", 0),
             ("*.png", "photos/renders/out.png", 0),
             ("renders/", "photos", 0),
-            ("*.png", "photos", 400),
+            ("*.png", "photos", crate::storm::SmallBursts::FILES),
         ] {
             for the_rule_is_first in [true, false] {
                 for stopped in [false, true] {
@@ -29520,13 +29566,15 @@ mod tests {
                     );
                     let (mut fixture, offline) =
                         synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, more);
-                    if the_rule_is_first {
+                    let was_a_burst = if the_rule_is_first {
                         change_the_rules(&mut fixture, Some(rules));
-                        remove_here(&mut fixture, removed);
+                        remove_here(&mut fixture, removed)
                     } else {
-                        remove_here(&mut fixture, removed);
+                        let was_a_burst = remove_here(&mut fixture, removed);
                         change_the_rules(&mut fixture, Some(rules));
-                    }
+                        was_a_burst
+                    };
+                    assert_eq!(was_a_burst, more > 0, "{case}");
                     change_the_rules(&mut fixture, None);
                     if stopped {
                         fixture = fixture.restarted(|provider| cloud_behind(provider, &offline));
@@ -29534,7 +29582,7 @@ mod tests {
 
                     offline.store(false, std::sync::atomic::Ordering::SeqCst);
                     // How many removals one tick makes follows the processor
-                    // cores of the host, and the burst has some hundreds.
+                    // cores of the host.
                     fixture.converge(200);
                     settle(&mut fixture);
 
@@ -29579,15 +29627,19 @@ mod tests {
     /// rule goes before the pause ends.
     #[test]
     fn a_burst_during_a_pause_takes_no_hidden_file_out_of_the_cloud() {
-        let (mut fixture, offline) =
-            synced_renders_and_the_cloud_away(vapor_shared::SyncMode::TwoWay, 400);
+        let _bursts = crate::storm::SmallBursts::from_now_on();
+        let (mut fixture, offline) = synced_renders_and_the_cloud_away(
+            vapor_shared::SyncMode::TwoWay,
+            crate::storm::SmallBursts::FILES,
+        );
         let control = Arc::new(crate::runtime_control::RuntimeControl::new());
         fixture.runtime.attach_control(control.clone());
         control.request_pause();
         fixture.tick(100);
         offline.store(false, std::sync::atomic::Ordering::SeqCst);
         change_the_rules(&mut fixture, Some("renders/\n"));
-        remove_here(&mut fixture, "photos");
+        let was_a_burst = remove_here(&mut fixture, "photos");
+        assert!(was_a_burst);
         change_the_rules(&mut fixture, None);
         control.request_resume();
         fixture.converge(200);
@@ -33596,6 +33648,7 @@ mod tests {
     #[test]
     fn a_change_in_a_folder_during_its_long_scan_always_reaches_the_cloud() {
         use ScanMeets::*;
+        let _slices = SmallSlices::from_now_on();
         let scan = PendingIntentKind::ReconcileSubtree;
         let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut lost = Vec::new();
@@ -33623,7 +33676,7 @@ mod tests {
                 fixture.runtime.attach_control(control.clone());
                 fixture.converge(20);
                 let folder = fixture.watch_root.join("big");
-                for number in 0..6 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+                for number in 0..6 * folders_in_a_slice() {
                     for root in [&fixture.watch_root, &fixture.cloud_root] {
                         std::fs::create_dir_all(root.join(format!("big/{number}")))
                             .expect("folder");
@@ -33785,9 +33838,10 @@ mod tests {
         changes: impl Fn(u64) -> bool,
         other_asks: u64,
     ) -> NextToTheOther {
+        let _slices = SmallSlices::from_now_on();
         let scan = PendingIntentKind::ReconcileSubtree;
         let (mut fixture, [a, b]) = two_folders_at_rest();
-        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+        for number in 0..4 * folders_in_a_slice() {
             for root in [&fixture.watch_root, &fixture.cloud_root] {
                 std::fs::create_dir_all(root.join(format!("a/{number}"))).expect("folder");
             }
@@ -34916,6 +34970,13 @@ mod tests {
         fixture
             .feed
             .emit_removed(huge, timestamp_ms(fixture.now_ms));
+        // The download of the file that went leaves the queue at its next try.
+        // Only the checks of the roots are due before that, so the ticks go from
+        // check to check, and by the second in the last minute.
+        let check = constants::engine::ROOT_CHECK_INTERVAL_SECONDS;
+        for _ in 4..constants::engine::DEVICE_FULL_RETRY_SECONDS / check {
+            fixture.tick(check * 1_000);
+        }
         assert!(
             fixture.tick_until(1_000, |fixture| {
                 let snapshot = fixture.runtime.app().snapshot();

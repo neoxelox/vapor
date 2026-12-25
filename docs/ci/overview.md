@@ -35,7 +35,8 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   the size check reads the binaries that ship. Lint and the tests
   compile the other crates.
 - `perf.yml`: Tier 2, a release gate and on demand, never a PR gate:
-  the property tests at 4 000 cases each, then one soak cell against
+  the property tests at 4 000 cases each and four minutes of random work
+  against a Google Drive in memory, then one soak cell against
   the release profile with the SLO checks
   asserted on its report, then the latency suite with each figure
   against the budget of the runner's class (`scripts/perf.sh`), on a
@@ -75,6 +76,13 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   Mac, and the gate must not pass with a cell that did not run.
   `release.yml` calls it through `workflow_call`;
   `workflow_dispatch` takes a duration and a seed for a run by hand.
+- `search.yml`: hours of random work of real tools against a Google Drive in
+  memory (`./scripts/perf.sh --search`), on up to ten `ubuntu-latest` machines
+  with other seeds each. It starts by hand only (`workflow_dispatch`) and is no
+  gate. A red run goes on. Each red one comes out as a file of the
+  `search-<machine>` artifact, with a line in the summary of the job. How to read
+  one: `docs/development/runbook.md`. It has no build cache, which would push out
+  the ones of the pull requests.
 - `release.yml`: the tag-driven pipeline: preflight, the four gates,
   one `package (<platform>)` job per shipping platform under that
   platform's environment, then one `publish` job that assembles the

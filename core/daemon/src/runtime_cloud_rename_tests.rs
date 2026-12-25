@@ -27,6 +27,8 @@ use vapor_shared::SyncMode;
 mod change_times;
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
+#[path = "runtime_drive_model_tests.rs"]
+mod drive_model;
 #[path = "runtime_file_moved_over_tests.rs"]
 mod file_moved_over;
 #[path = "runtime_file_number_tests.rs"]
@@ -1100,6 +1102,9 @@ struct Device {
     temp: TempDir,
     watch_root: PathBuf,
     cloud: IdCloud,
+    /// The device syncs with this Google Drive, through the real provider,
+    /// and not with [`Self::cloud`].
+    drive: Option<Arc<drive_model::Drive>>,
     sync_mode: SyncMode,
     now_ms: u64,
     /// What the host says of itself in each tick.
@@ -1135,6 +1140,7 @@ impl Device {
                 root: cloud_root,
                 book: Arc::default(),
             },
+            drive: None,
             sync_mode,
             now_ms: 0,
             host: ThrottleInputs::default(),
@@ -1183,20 +1189,27 @@ impl Device {
         let (inner, _feed) = FilesystemProvider::with_manual_feed(&self.cloud.root, caps)
             .expect("manual-feed provider");
         let restored = Arc::new(Mutex::new(Vec::new()));
+        let (cloud_root, provider): (String, Box<dyn Provider>) = match &self.drive {
+            Some(drive) => ("/Vapor".to_string(), Box::new(drive.provider())),
+            None => (
+                self.cloud.root.to_string_lossy().into_owned(),
+                Box::new(IdProvider {
+                    inner,
+                    cloud: self.cloud.clone(),
+                    restored: restored.clone(),
+                    bound: Mutex::default(),
+                }),
+            ),
+        };
         let mut runtime = DaemonRuntime::build(
             SyncScope {
                 local_root: Some(self.watch_root.clone()),
-                cloud_root: self.cloud.root.to_string_lossy().into_owned(),
+                cloud_root,
                 sync_mode: self.sync_mode,
             },
             EventPathFilterOptions::default(),
             state_db,
-            Box::new(IdProvider {
-                inner,
-                cloud: self.cloud.clone(),
-                restored: restored.clone(),
-                bound: Mutex::default(),
-            }),
+            provider,
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
             false,
@@ -1306,6 +1319,12 @@ impl Device {
 
     fn tick(&mut self, advance_ms: u64) -> RuntimeTickReport {
         self.deliver_local_tree_changes();
+        self.tick_right_after_another(advance_ms)
+    }
+
+    /// [`Self::tick`], when nothing changed a file since the last one. That one
+    /// looked at the tree at its end, so there is no look at the beginning.
+    fn tick_right_after_another(&mut self, advance_ms: u64) -> RuntimeTickReport {
         self.now_ms += advance_ms;
         self.cloud.book().now_ms = self.now_ms;
         let (now, host) = (timestamp_ms(self.now_ms), self.host);
@@ -1350,8 +1369,9 @@ impl Device {
     /// daemon does.
     fn converge_in_steps_of(&mut self, step_ms: u64) {
         let mut quiet_ticks = 0;
+        self.deliver_local_tree_changes();
         for _ in 0..(1_200_000 / step_ms) {
-            let report = self.tick(step_ms);
+            let report = self.tick_right_after_another(step_ms);
             let quiet = report.staged_executor.active_total == 0
                 && self.runtime().state_db().queue_depth().expect("depth") == 0
                 && !self.runtime().remote_poller.more_changes_expected();
@@ -2288,14 +2308,17 @@ fn the_scan_pairs_a_folder_moved_here_and_renamed_in_the_cloud_while_the_daemon_
 }
 
 /// Empty folders on both sides, enough for the scan of the start to
-/// take several ticks: it compares at most
-/// `RECONCILE_DIRS_PER_SLICE_IDLE` folders in one.
-fn pad_with_folders(device: &Device) {
-    for index in 0..constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE * 8 {
+/// take several ticks: it compares at most [`super::folders_in_a_slice`]
+/// folders in one, which are few while the result lives.
+#[must_use]
+fn pad_with_folders(device: &Device) -> super::SmallSlices {
+    let slices = super::SmallSlices::from_now_on();
+    for index in 0..super::folders_in_a_slice() * 8 {
         let name = format!("pad{index:04}");
         std::fs::create_dir(device.local(&name)).expect("local folder");
         std::fs::create_dir(device.cloud.root.join(&name)).expect("cloud folder");
     }
+    slices
 }
 
 /// Ticks until the scan of the start has compared the root folder,
@@ -2323,7 +2346,7 @@ fn a_scan_that_stops_before_its_end_leaves_the_rows_for_the_next_scan() {
     // it, and forgets them at its end when this device removed it.
     for moved_here in [true, false] {
         let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
-        pad_with_folders(&device);
+        let _slices = pad_with_folders(&device);
         if moved_here {
             std::fs::create_dir(device.local("Albums")).expect("folder");
             std::fs::rename(device.local("Photos"), device.local("Albums/Pics"))
@@ -2381,7 +2404,7 @@ fn a_file_put_back_while_the_scan_holds_its_row_takes_the_new_name_of_the_cloud_
     // runs. The cloud copy at its new name then pairs with the file
     // here, which this device renames with no transfer.
     let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
-    pad_with_folders(&device);
+    let _slices = pad_with_folders(&device);
     let synced_at = std::fs::metadata(device.local("report.txt"))
         .and_then(|metadata| metadata.modified())
         .expect("time");
@@ -3171,7 +3194,7 @@ fn rows_that_a_rename_in_the_cloud_brings_to_a_held_name_stay_at_the_end_of_the_
     let mut device = Device::synced(SyncMode::TwoWay, &files);
     let other_id = device.cloud.book().ids.get("Other").cloned();
     assert!(other_id.is_some());
-    pad_with_folders(&device);
+    let _slices = pad_with_folders(&device);
     std::fs::remove_dir_all(device.local("Photos")).expect("local removal");
     device.cloud.rename_with_no_feed_entry("Photos", "Pictures");
     device.cloud.lose_the_feed_history();
@@ -4790,7 +4813,7 @@ fn a_folder_moved_into_another_folder_is_one_move_when_a_new_file_in_it_goes_fir
 #[test]
 fn a_file_moved_into_another_folder_while_no_daemon_runs_is_one_move() {
     let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
-    pad_with_folders(&device);
+    let _slices = pad_with_folders(&device);
     // After a stop in order no work waits for the scan of the start.
     device.start();
     device.converge();
@@ -4803,10 +4826,7 @@ fn a_file_moved_into_another_folder_while_no_daemon_runs_is_one_move() {
     device.stop();
     // The scan of the start finds the file gone from the top in its
     // first tick, and the folder that holds it now in a later one.
-    let last = format!(
-        "pad{:04}/report.txt",
-        constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE * 8 - 1
-    );
+    let last = format!("pad{:04}/report.txt", super::folders_in_a_slice() * 8 - 1);
     std::fs::rename(device.local("report.txt"), device.local(&last)).expect("move");
     let before = device.cloud.traffic();
     device.start();
@@ -4826,7 +4846,7 @@ fn a_file_moved_into_another_folder_while_no_daemon_runs_is_one_move() {
 /// `step_ms` long. The file is one rename on this device.
 fn a_file_moved_in_a_cloud_folder_on_a_disk_while_no_daemon_runs(in_order: bool, step_ms: u64) {
     let mut device = Device::synced_on(SyncMode::TwoWay, PHOTOS, true);
-    pad_with_folders(&device);
+    let _slices = pad_with_folders(&device);
     device.start();
     device.converge();
     if in_order {
@@ -4841,10 +4861,7 @@ fn a_file_moved_in_a_cloud_folder_on_a_disk_while_no_daemon_runs(in_order: bool,
     // The scan of the start finds the file gone from the top of the
     // cloud in its first tick, and the folder that holds it now in a
     // later one.
-    let last = format!(
-        "pad{:04}/report.txt",
-        constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE * 8 - 1
-    );
+    let last = format!("pad{:04}/report.txt", super::folders_in_a_slice() * 8 - 1);
     device.cloud.rename_with_no_feed_entry("report.txt", &last);
     let before = device.cloud.traffic();
     device.start();
@@ -4907,7 +4924,7 @@ fn a_file_removed_in_the_cloud_with_no_scan_running_leaves_this_device_as_soon_a
 #[test]
 fn a_file_deleted_while_no_daemon_runs_leaves_the_cloud_when_the_scan_of_the_start_ends() {
     let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
-    pad_with_folders(&device);
+    let _slices = pad_with_folders(&device);
     device.start();
     device.converge();
     let running = device.running();
@@ -13137,8 +13154,25 @@ fn tier_one_runs_each_kind_of_another_folder_at_the_old_place() {
     }
 }
 
-#[test]
-fn what_the_user_does_after_both_sides_moved_an_entry_back_stands() {
+/// The kinds of the table: what the user does, after which act a tick runs, and
+/// the step. Tier 1 runs one case in four, and the release gate all
+/// (`scripts/perf.sh`).
+const BOTH_MOVED_IT_BACK: ([usize; 3], usize) = ([9, 4, 2], 4);
+
+/// Tier 1 runs these too: a case that found a fault, and one where the file that
+/// the user removes comes back.
+const BOTH_MOVED_IT_BACK_ALWAYS: [[usize; 3]; 2] = [[6, 0, 1], [6, 2, 1]];
+
+fn cases_where_both_moved_it_back(part: same_folder::Part) -> Vec<[usize; 3]> {
+    let (kinds, every) = BOTH_MOVED_IT_BACK;
+    let mut cases = same_folder::cases(part, kinds, every);
+    if part == same_folder::Part::TierOne {
+        cases.extend(BOTH_MOVED_IT_BACK_ALWAYS);
+    }
+    cases
+}
+
+fn what_the_user_does_after_both_moved_it_back(part: same_folder::Part) {
     use Then::*;
     type Files = &'static [(&'static str, &'static str)];
     let folder: Files = &[("one.doc", "the third"), ("pics/p.txt", "the fourth")];
@@ -13180,51 +13214,69 @@ fn what_the_user_does_after_both_sides_moved_an_entry_back_stands() {
         ),
     ];
     let mut wrong = Vec::new();
-    for (first, then, stays) in cases {
+    for [acts, ticks, step] in cases_where_both_moved_it_back(part) {
+        let (first, then, stays) = cases[acts];
+        let ticks = [(false, false), (false, true), (true, false), (true, true)][ticks];
+        let step_ms = [1_000, 6_000][step];
         let others = if first == "in" { folder } else { file };
         let mut wanted: Vec<(String, String)> = stays
             .iter()
             .chain(others)
             .map(|(name, body)| (name.to_string(), body.to_string()))
             .collect();
+        // A single file is compared by its content first, and it has no
+        // row in that time. With steps this long the removal of the user
+        // comes before the comparison. It is no removal of a synced file
+        // then, so the file comes back.
+        let before_the_comparison =
+            first == "one.doc" && matches!(then, RemovesTheFile) && ticks.0 && step_ms == 6_000;
+        if before_the_comparison {
+            wanted.push((first.to_string(), "the third".to_string()));
+        }
         wanted.sort();
-        for ticks in [(false, false), (false, true), (true, false), (true, true)] {
-            for step_ms in [1_000, 6_000] {
-                let ended = after_both_sides_moved_it_back(first, then, ticks, step_ms);
-                let ended = ended.map(|files| {
-                    let mut files: Vec<(String, String)> = files
-                        .into_iter()
-                        .map(|(name, body)| {
-                            let name = match name.split_once("~conflict") {
-                                Some((before, _)) => format!("{before}~conflict"),
-                                None => name,
-                            };
-                            (name, String::from_utf8(body).expect("text"))
-                        })
-                        .collect();
-                    files.sort();
-                    files
-                });
-                // A single file is compared by its content first, and it has no
-                // row in that time. With steps this long the removal of the user
-                // comes before the comparison. It is no removal of a synced file
-                // then, so the file comes back.
-                let before_the_comparison = first == "one.doc"
-                    && matches!(then, RemovesTheFile)
-                    && ticks.0
-                    && step_ms == 6_000;
-                let mut expected = wanted.clone();
-                if before_the_comparison {
-                    expected.push((first.to_string(), "the third".to_string()));
-                    expected.sort();
-                }
-                if ended != Ok(expected) {
-                    wrong.push(format!("{first} {then:?} {ticks:?} {step_ms}: {ended:?}"));
-                }
-            }
+        let ended = after_both_sides_moved_it_back(first, then, ticks, step_ms);
+        let ended = ended.map(|files| {
+            let mut files: Vec<(String, String)> = files
+                .into_iter()
+                .map(|(name, body)| {
+                    let name = match name.split_once("~conflict") {
+                        Some((before, _)) => format!("{before}~conflict"),
+                        None => name,
+                    };
+                    (name, String::from_utf8(body).expect("text"))
+                })
+                .collect();
+            files.sort();
+            files
+        });
+        if ended != Ok(wanted) {
+            wrong.push(format!("{first} {then:?} {ticks:?} {step_ms}: {ended:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn what_the_user_does_after_both_sides_moved_an_entry_back_stands() {
+    what_the_user_does_after_both_moved_it_back(same_folder::Part::TierOne);
+}
+
+#[test]
+#[ignore = "72 cases: the release gate runs them (scripts/perf.sh)"]
+fn the_whole_table_of_what_the_user_does_after_both_sides_moved_an_entry_back() {
+    what_the_user_does_after_both_moved_it_back(same_folder::Part::All);
+}
+
+/// Tier 1 leaves out no kind, and the release gate no case.
+#[test]
+fn tier_one_runs_each_kind_of_act_after_both_sides_moved_an_entry_back() {
+    use same_folder::Part;
+    let (kinds, every) = BOTH_MOVED_IT_BACK;
+    assert_eq!(same_folder::count_of(kinds, every), (72, 18));
+    let [all, mut tier_one] = [Part::All, Part::TierOne].map(cases_where_both_moved_it_back);
+    tier_one.sort();
+    tier_one.dedup();
+    assert_eq!((all.len(), tier_one.len()), (72, 20));
 }
 
 /// The watcher reports that `folder` went, and nothing of what it held: it

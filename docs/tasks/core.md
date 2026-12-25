@@ -362,9 +362,11 @@ Vapor's trash off, such a file is gone at once.
       request went out is no proof any more of what the cloud holds. To
       drop the index row for each removal that the file outlives is one
       line, and wrong: an editor that saves by a removal and a new file
-      would get conflict copies. Done when a test stops the daemon at that
-      moment and both files stay, and such an editor gets no copy more
-      than today. 2026-12-24.
+      would get conflict copies. The red test is there and marked as a
+      known gap: `a_file_put_back_after_a_removal_with_no_record_stays` in
+      `core/daemon/src/runtime_drive_model_tests.rs`. Done when a test
+      stops the daemon at that moment and both files stay, and such an
+      editor gets no copy more than today. 2026-12-24.
 - [ ] P-139 (fault) Keep the cloud copy of a renamed file in the rare
       orders that are left (`docs/architecture/data-flow.md`, "Some cases
       are left"; `core/daemon/src/rule_marks.rs`). The user gives a file
@@ -456,6 +458,39 @@ Vapor's trash off, such a file is gone at once.
       in the trash of Drive, and the file goes to the trash here. Repair:
       the provider says that the way back failed, and the record stays
       then. Done when a test holds each order. 2026-12-24.
+- [ ] P-221 (fault) Move only the object that was seen in a cloud folder on
+      a network share, exFAT, FAT32, and Windows too. The order: the user
+      gives a file another name here, and Vapor looks at the old name.
+      Another device removes that file and puts a new one there before the
+      rename. The rename goes by the name, so the new file goes over the
+      file of the user. A folder has the same gap. The time is short,
+      because both are calls on one volume. A disk that keeps the numbers
+      of its files compares before and after the rename and puts back what
+      came in between (`move_in` in `core/providers/src/filesystem/mod.rs`).
+      On a share that was tried and taken out again, because each repair
+      brought a new fault, from reading and with pretended shares:
+      1. The system remembers the size and the time of a file for up to a
+         minute, so both looks can miss the new file. A look has to ask the
+         server (`look_at_file`).
+      2. That look asks for a lock. A program that keeps the file open to
+         write refuses it, and the move waits for as long. The listing of
+         the folder tells the size and the time then (`listed`).
+      3. The rename can take the claim of another device for a new file. At
+         the new name that claim holds up each upload for a day.
+      4. When the claim goes back, it can replace the new file of its
+         device, because no rename on a share refuses a taken name. Removed,
+         it does not, but a device that stalls right before its rename can
+         then replace a third file at the old name.
+      5. An SMB server with no such lock answers "busy" also when the opened
+         file and the listing differ. So "busy" does not prove that the other
+         device still writes its claim, and fault 4 comes back there.
+      A way that was not tried: take the object to a name that no other
+      device draws, compare it there, and give it the new name after that.
+      exFAT and FAT32 make up the number of a file at each mount, and
+      Windows gives none yet, so only the size and the time tell a file
+      there, and nothing tells a folder. Done when a test holds each of the
+      five on a pretended share, and a run on a real SMB and a real NFS share
+      shows no lost file. 2026-12-24.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
@@ -771,6 +806,16 @@ Vapor's trash off, such a file is gone at once.
       Nothing is lost. The repair for case 2: end the moves of a path when
       the path alone decided (`send_again_what_a_move_took`). Done when a
       test holds both cases. 2026-12-24.
+- [ ] P-222 (fault) Make no conflict copy of a large file that something
+      only tagged while Vapor compares it after a download. Another device
+      changes a file of more than 8 MiB, and the user only opened the file
+      here. The worker of the download reads the file here in steps
+      (`DisplacedFileCheck::run` in `core/daemon/src/local_hash.rs`). When a
+      program tags the file during that read, the time of its last change
+      moves, so the hash is of no use and the file here becomes a conflict
+      copy. No content is lost. Found by reading, not reproduced. Done when
+      a test tags the file in the middle of the read, and the new version
+      lands with no conflict copy. 2026-12-24.
 
 ### A change comes late, waits, or goes file by file
 
@@ -994,6 +1039,22 @@ Vapor's trash off, such a file is gone at once.
       stays with the old object. No content is lost. A review found it by
       reading, and nobody ran it. Done when a test with that order makes
       one move and no upload. 2026-12-24.
+- [ ] P-219 (fault) Take the old copy of a hidden file along when its
+      folder leaves the place where a rule hides it. `pics/.vaporignore`
+      has the rule `*.raw`, and `pics/in/x.raw` is on both sides. The user
+      saves that file here, so the save does not go up. Then the user
+      moves the folder `pics/in` to `in`, where no rule hides the file.
+      With no save, the folder is one move in the cloud, with the hidden
+      file in it. With the save, it goes file by file: the cloud has the
+      new text at `in/x.raw`, and the old text stays at `pics/in/x.raw`
+      for good. No content is lost, and a device with the rule does not
+      show the old copy. Seen in a daemon test with a cloud in memory,
+      before #268 and after it. A save made before the folder came
+      under the rule is right since #268
+      (`a_save_follows_its_folder_out_of_a_rule` in
+      `core/daemon/src/runtime_rule_order_tests.rs`). Done when the same
+      test holds the save under the rule too: one move in the cloud, and
+      the new text in the place of the old one. 2026-12-24.
 
 ### A question, the status, or an ignore rule is not right
 
@@ -1062,6 +1123,18 @@ Vapor's trash off, such a file is gone at once.
       same gap in a cloud folder on a disk; one way for the name of the
       original can serve both. Done when the conflict opens its question,
       and a rule for the original hides the copy. 2026-12-24.
+- [ ] P-217 (fault) Count no failed file when another file takes the name
+      of one whose upload starts. The user renames a file in the moment in
+      which its upload starts, and gives its old name to another file, as a
+      swap of two files does. Vapor then writes an ERROR ("Intent failed
+      terminally", "upload source … disappeared"), and the status and the
+      app say that a file cannot sync. The next event of the file or the
+      next scan clears it, and both files sync. When no file takes the old
+      name, Vapor ends such an upload with no error (`executor.rs`, "Local
+      file vanished before its upload could start"). Seen in the trace of
+      one random run, 1 of 100 orders. Done when a test forces the swap at
+      that moment, and there is no failed file and no ERROR line.
+      2026-12-24.
 
 ### Speed
 
@@ -1227,6 +1300,29 @@ Vapor's trash off, such a file is gone at once.
       the oldest days of Vapor's trash first, and then waits with "no
       room", although the file is in sync. Done when such a file costs a
       read of the cloud object and no download. 2026-12-24.
+- [ ] P-223 (speed) Go on with the read of a large file after a throttle
+      stop. After the download of a large file, a worker reads the file here
+      in steps of 8 MiB, and asks the throttle state before each one
+      (`DisplacedFileCheck::run` in `core/daemon/src/local_hash.rs`). When
+      the throttle says stop, the new version stays staged, and the next
+      read starts at the first byte of the file. On a device that stops
+      often, a large file is read again and again before its download lands.
+      Done when a test stops the read after some steps, and the next one
+      reads only the rest of a file that did not change. 2026-12-24.
+- [ ] P-220 (speed) Do not fetch a file back from iCloud because the system
+      took its content off the disk. The local folder is in iCloud Drive,
+      and macOS takes the content of a file away to save room. When the
+      watcher reports that as a change of the file, Vapor plans an upload
+      and reads the file, so iCloud downloads it again. A scan leaves such a
+      file alone already (`fs_ops::content_is_away`); a report that comes
+      while Vapor runs does not. The content of the file is not at risk, but
+      the room on the disk is used again, and on a full disk iCloud can take
+      the file away once more. Found by reading, not measured: no program
+      can set the flag of the system, and no test used a real folder of
+      iCloud. Done when a report for a file whose content is away, with the
+      size and the date of its row, reads nothing, a test with the hook of
+      the flag proves it, and an edit that iCloud brings from another Mac
+      still goes up. 2026-12-24.
 
 ### Tests, and what no user should meet
 
@@ -1283,6 +1379,31 @@ Vapor's trash off, such a file is gone at once.
       that gets it. Done when a run on a commit from before the repair
       stops with `wrong-content`, and the same seed is green after it.
       2026-12-24.
+- [ ] P-216 (test) Let the latency run against Google Drive measure the link
+      first, and say when it is too slow. The run (`./scripts/perf.sh
+      --provider gdrive`, a leg of the release gate) compares each figure
+      with a budget, and a 5 MB file needs a fast link for that. On
+      2026-12-24 a weak Wi-Fi gave 1 to 8 Mbit/s: the 5 MB file took 11 to
+      21 s up in the median of three rounds, against a budget of 5.18 s, and
+      nothing in the report said why. The tool sends and reads a small file
+      and one of 5 MB, three times each, with no limit of a daemon, before
+      it starts the daemon. The difference is the speed of each direction.
+      60 Mbit/s are enough: the daemon takes 80 percent of the link there,
+      so the file costs it about 0.8 s, half of the room between the median
+      and the budget. A patch of the tool does this (about 60 lines in
+      `tools/soak/src/perf/cases.rs`). Done when the report holds both
+      speeds, and a run on a slow link stops with that reason and not with a
+      figure over its budget. 2026-12-24.
+- [ ] P-218 (test) Let the random test of real tools on Google Drive ask if
+      each file is at its place
+      (`core/daemon/src/runtime_drive_model_tests.rs`). It checks that no
+      content is lost and that both sides hold the same. So a move that
+      takes the wrong cloud object is silent as long as each content is
+      still somewhere. The place of a file is where the last act of a
+      person put it. When both sides gave it another place at the same
+      time, the rule for names decides. Done when a wrong move that loses
+      no content is red, each forced order is as before, and 10 000 seeds
+      show no place that is right and counts as wrong. 2026-12-24.
 - [ ] P-168 (fault) Check an id of a folder on a volume that was set back
       to an older snapshot. The volume can then give a new folder the
       number that a later folder had, and the index can still know that
@@ -1326,19 +1447,39 @@ Vapor's trash off, such a file is gone at once.
       `a_write_between_any_two_steps_of_a_change_of_the_cloud_stays` in
       `core/daemon/src/runtime_file_moved_over_tests.rs` has no exception
       for Windows. 2026-12-24.
-- [ ] P-214 (system) Find what made a folder test red on Windows one time.
+- [ ] P-214 (system) Find what made the folder test red on Windows, two times.
       `the_first_move_and_the_work_in_the_folder_do_not_wait_for_each_other`
-      (`core/daemon/src/runtime_folder_into_itself_tests.rs`) was red on
-      the Windows runner, for `ADownloadThatFails` with no file numbers.
-      Both sides held the same files, and no content was lost. The two
-      files of `in` were there two times, in `in/in` and in `pics/in`, the
-      two files of `pics` were conflict copies in `in`, and `in/a.txt` was
-      missing. On a Mac, 1,500 runs with no file numbers, random delays,
-      and refused moves were green. With a cloud that stands still for 310
-      ticks the test is red in 1 to 4 of 42 runs, and with another end
-      (`two moves: never there`): the clock of the test runs ahead of the
-      workers there. Done when a forced order gives the end of the Windows
-      run, and the product or the test is repaired. 2026-12-24.
+      (`core/daemon/src/runtime_folder_into_itself_tests.rs`), the case
+      `ADownloadThatFails`.
+      - The first end, the same on both sides: `in/a~conflict-….txt` and
+        `in/x~conflict-….raw` (the files of pics), `in/in/a.txt` and
+        `in/in/x.raw` (of in), and `pics/in/` with `a.txt`, `x.raw` (the same
+        two again), and `large.bin`. No content was lost.
+      - The second end: the same, but only `a.txt` is a conflict copy.
+        `in/x.raw` is right, and `pics/in/` holds `a.txt` and `large.bin`.
+        So the files that became a conflict copy are the files that are at two
+        places. This fits a plan for them that was made before the first move
+        of the folder landed.
+      - Forced on a Mac, each request of the cloud: one of them late by up to 45
+        ticks, all of them late at random with moves that the cloud refuses for a
+        moment (316 runs), one folder move that the cloud refuses for up to 140
+        ticks, and the time between a move on the disk and its ids held open. All
+        green, the long refusal also with no file numbers.
+      - A move that the cloud makes and answers with an error, when the test
+        cloud keeps the old ids: `pics/in/` stays with the three files, as in the
+        first end, but with no conflict copy.
+      - **A weak spot in the code for Windows, forced too.** The move of a folder
+        makes an empty folder at the new name, removes it, and renames
+        (`folder_noclobber` in `core/platform/src/fs_ops.rs`). When Windows does not
+        let that empty folder go at once, the next try finds the name taken, and
+        Vapor goes file by file. With the empty folder there for two seconds of
+        the test clock or more, the files of pics become conflict copies: nearly
+        each run is red. The rest of the end is another one than on the runner, so
+        it is not shown to be the cause. The repair of P-109 for Windows
+        (`MoveFileExW`, one call) makes no empty folder, so it ends this too.
+      - The case does not run on Windows until then. The two other cases do.
+      - Done when a forced order gives the end of the Windows run, the product or
+        the test is repaired, and the case runs on Windows again. 2026-12-24.
 - [ ] P-215 (system) Ask for a report also for a file with no row at the
       landing of a download. A new file comes down, and the same content
       is here with no row. A worker reads the file here. Another file with
