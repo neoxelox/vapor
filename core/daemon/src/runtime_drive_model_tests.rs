@@ -3355,6 +3355,41 @@ impl Run {
         panic!("the look at {path} does not come to its end");
     }
 
+    /// Lets every request go on but those that `is_kept` names by their ticket and their
+    /// words, and then the clock. The clock waits until each worker is done or waits at
+    /// the gate, however slow the machine is.
+    fn passes(&mut self, step_ms: u64, is_kept: &dyn Fn(u64, &str) -> bool) {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (other, at_the_gate) = {
+                let state = self.drive.gate.state();
+                let mut waiting = state.waiting.iter();
+                let other = waiting.find(|(ticket, one)| !is_kept(**ticket, &one.label));
+                let other = other.map(|(ticket, one)| (*ticket, one.label.clone()));
+                (other, state.waiting.len())
+            };
+            if let Some((ticket, words)) = other {
+                self.tell(format!("    {words}"));
+                self.let_go(ticket, Fault::None);
+            } else if self.waker.workers_at_work() <= at_the_gate
+                || std::time::Instant::now() > limit
+            {
+                break;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        self.tick(step_ms);
+    }
+
+    /// The requests that wait now and have `label` in their words.
+    fn all_waiting(&self, label: &str) -> BTreeSet<u64> {
+        let state = self.drive.gate.state();
+        let waiting = state.waiting.iter();
+        let these = waiting.filter(|(_, one)| is_one_of(&one.label, label));
+        these.map(|(ticket, _)| *ticket).collect()
+    }
+
     /// Lets every request that waits go on, but those that have `label` in their
     /// words. The answer is whether one of these waits.
     fn let_all_go_but(&mut self, label: &str) -> bool {
@@ -6668,53 +6703,58 @@ fn a_save_that_comes_back_with_its_folder_gives_way_to_the_newer_text() {
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_file_that_came_after_the_comparison_does_not_get_the_name_of_the_other() {
     let path = |name: &str| name.to_string();
-    let mut wrong = String::new();
-    let mut came_first = Vec::new();
-    for look in 0..4 {
-        let mut run = Run::in_sync();
-        run.step(Who::Cloud, &write("lib/new.js", "own c00001"));
-        for (from, to) in [
-            ("lib/new.js", "aside"),
-            ("src/same.rs", "lib/new.js"),
-            ("aside", "src/same.rs"),
-        ] {
-            run.step(Who::Cloud, &Step::Rename(path(from), path(to)));
-        }
-        let new = {
-            let mut book = run.drive.book();
-            // The feed names the file that came to the old name first.
-            let moved = book.at("lib/new.js").expect("the synced file");
-            book.note(&moved);
-            book.at("src/same.rs").expect("the new file")
-        };
-        let looks_at_it = format!("GET files/{new}");
-        for _ in 0..look {
-            run.reaches(&looks_at_it, None, 1_000);
-            run.let_go(run.waiting(&looks_at_it), Fault::None);
-        }
-        run.reaches(&looks_at_it, None, 1_000);
-        let held = run.waiting(&looks_at_it);
-        // Vapor trusts what it knows of a folder for a minute.
-        let until = run.device.now_ms + 75_000;
-        while run.device.now_ms < until {
-            run.let_others_go(Some(held), None);
-            if !run.waits_for_a_worker(Some(held)) {
-                run.tick(500);
-            }
-        }
-        run.let_go(held, Fault::None);
-        run.step(Who::Cloud, &Step::Remove(path("src")));
-        let here = std::fs::read_to_string(run.device.local("src/same.rs"));
-        if here.is_ok_and(|text| text == "own c00001") {
-            came_first.push(look);
-        }
-        for line in run.judge() {
-            wrong += &format!("\nlook {look}: {line}");
-        }
-        wrong += &not_on_both_sides(&run, &[("lib/new.js", "the licence of all")]);
+    let mut run = Run::in_sync();
+    run.step(Who::Cloud, &write("lib/new.js", "own c00001"));
+    for (from, to) in [
+        ("lib/new.js", "aside"),
+        ("src/same.rs", "lib/new.js"),
+        ("aside", "src/same.rs"),
+    ] {
+        run.step(Who::Cloud, &Step::Rename(path(from), path(to)));
     }
-    // Without it, the answer finds no other file, and nothing could go wrong.
-    assert!(!came_first.is_empty(), "the new file never came first");
+    let [moved, new] = {
+        let mut book = run.drive.book();
+        // The feed names the file that came to the old name first.
+        let moved = book.at("lib/new.js").expect("the synced file");
+        book.note(&moved);
+        let new = book.at("src/same.rs").expect("the new file");
+        [moved, new].map(|id| format!("GET files/{id}"))
+    };
+    // The first look of each of the two downloads waits.
+    let both = format!("{moved}|{new}");
+    let first_looks = (0..1_000).find_map(|_| {
+        let comes_down = |run: &Run, name: &str| run.stage_of_the_download(name).is_some();
+        let has_begun = comes_down(&run, "lib/new.js") || comes_down(&run, "src/same.rs");
+        run.passes(250, &|_, words| has_begun && is_one_of(words, &both));
+        let looks = run.all_waiting(&new);
+        (!looks.is_empty() && !run.all_waiting(&moved).is_empty()).then_some(looks)
+    });
+    let first_looks = first_looks.expect("the looks of both downloads");
+    // The next look at the new file is the one for the old name of the synced one.
+    let for_the_old_name = (0..1_000).find_map(|_| {
+        run.passes(250, &|_, words| words.contains(&new));
+        let looks = run.all_waiting(&new);
+        looks.difference(&first_looks).next().copied()
+    });
+    let held = for_the_old_name.expect("the look for the old name");
+    let is_here = |run: &Run| {
+        let text = std::fs::read_to_string(run.device.local("src/same.rs"));
+        text.is_ok_and(|text| text == "own c00001")
+    };
+    let comes = (0..1_000).any(|_| {
+        run.passes(250, &|ticket, _| ticket == held);
+        is_here(&run)
+    });
+    assert!(comes, "the new file does not come down");
+    // Vapor trusts what it knows of a folder for a minute.
+    for _ in 0..150 {
+        run.passes(500, &|ticket, _| ticket == held);
+    }
+    assert!(is_here(&run), "the new file is not at the old name");
+    run.let_go(held, Fault::None);
+    run.step(Who::Cloud, &Step::Remove(path("src")));
+    let mut wrong = run.judge().join("\n");
+    wrong += &not_on_both_sides(&run, &[("lib/new.js", "the licence of all")]);
     assert!(wrong.is_empty(), "{wrong}");
 }
 
