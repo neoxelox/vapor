@@ -4385,18 +4385,13 @@ fn device_whose_folders_have_no_id(files: &[(&str, &[u8])]) -> Device {
     device.start();
     device.converge();
     let state_db = device.runtime().state_db();
-    assert_eq!(
-        state_db
-            .synced_folder_id(&device.local("Photos"))
-            .expect("read"),
-        None
-    );
-    assert!(
-        state_db
-            .sync_index(&device.local("Photos/a.jpg"))
-            .expect("read")
-            .is_some_and(|row| row.remote_id.is_some())
-    );
+    for (name, _) in files {
+        let file = device.local(name);
+        let row = state_db.sync_index(&file).expect("read");
+        assert!(row.is_some_and(|row| row.remote_id.is_some()), "{name}");
+        let folder = file.parent().expect("parent");
+        assert_eq!(state_db.synced_folder_id(folder).expect("read"), None);
+    }
     device
 }
 
@@ -4608,33 +4603,34 @@ fn another_folder_that_comes_between_the_look_and_the_move_is_not_moved() {
 }
 
 /// The folder is away at the first look, under another name of another device, and it is
-/// back at the next one. That look gives the id too, and the move goes out after a third.
+/// back right after it. Its move goes out only when it is on record all the same.
 #[test]
-fn a_folder_that_comes_back_after_the_first_look_gives_its_id_first() {
+fn a_folder_that_comes_back_after_the_first_look_moves_only_on_record() {
     let mut device = device_whose_folders_have_no_id(PHOTOS);
-    let before = device.cloud.traffic();
+    let waker = Arc::new(TickWaker::default());
+    (device.running().runtime).enable_transfer_workers(Some(waker.clone()));
+    let moving = OpenAtTheEnd(device.cloud.book().moving.clone());
+    moving.hold();
+    let requests = moving.passes();
     let aside = device.temp.path().join("another-name");
     std::fs::rename(device.cloud.root.join("Photos"), &aside).expect("away");
-    let looks = |device: &Device| device.cloud.book().stats.get("Photos").copied();
-    let first = looks(&device).unwrap_or_default() + 1;
+    let looks = device.cloud.book().stats.get("Photos").copied();
     device.cloud.book().after_stat = Some((
         "Photos".to_string(),
-        first,
+        looks.unwrap_or_default() + 1,
         Box::new(move |cloud| {
             std::fs::rename(&aside, cloud.root.join("Photos")).expect("back");
         }),
     ));
     std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
-    device.converge();
-    assert_eq!(
-        traffic_since(&device, &before),
-        (0, 0, 0, one_move("Photos", "Pics"))
-    );
-    assert!(
-        looks(&device).unwrap_or_default() >= first + 2,
-        "it moved at the second look"
-    );
+    tick_with_workers_until(&mut device, &waker, |_| moving.passes() > requests);
+    assert!(device.cloud.book().after_stat.is_none(), "it looked");
+    let on_record = device.runtime().state_db().any_move_asked().expect("read");
+    assert!(on_record, "the move is out with no record");
+    moving.release();
+    rest_with_workers(&mut device, &waker, "the folder moved");
     assert_eq!(assert_both_sides_agree(&device).len(), 3);
+    assert!(device.has_row("Pics/a.jpg") && !device.has_row("Photos/a.jpg"));
 }
 
 /// The answer of the move is lost, and the feed does not tell of it yet. The next try
