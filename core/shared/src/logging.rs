@@ -159,7 +159,12 @@ impl StructuredLogger {
 /// (dropping the oldest), moves the live file to `<name>.1`, and reopens
 /// a fresh live file. When no fresh file opens, the lines go on in the file
 /// that is open.
+///
+/// A live file with less in it than this process knows of is not the full
+/// one: somebody removed that, or another process set it aside. Then nothing
+/// is shifted, and the lines go on in the live file.
 fn rotate_sink(sink: &mut LogSink) {
+    let is_full = std::fs::metadata(&sink.path).is_ok_and(|live| live.len() >= sink.written);
     // Before a step can fail: a new try at each line would push the kept
     // generations out one by one.
     sink.written = 0;
@@ -171,19 +176,25 @@ fn rotate_sink(sink: &mut LogSink) {
         }
         return;
     }
-    // Drop the oldest kept generation, then cascade the rest down.
-    let _ = std::fs::remove_file(rotated_path(&sink.path, generations));
-    for generation in (1..generations).rev() {
-        let _ = std::fs::rename(
-            rotated_path(&sink.path, generation),
-            rotated_path(&sink.path, generation + 1),
-        );
+    let mut is_aside = false;
+    if is_full {
+        // Drop the oldest kept generation, then cascade the rest down.
+        let _ = std::fs::remove_file(rotated_path(&sink.path, generations));
+        for generation in (1..generations).rev() {
+            let _ = std::fs::rename(
+                rotated_path(&sink.path, generation),
+                rotated_path(&sink.path, generation + 1),
+            );
+        }
+        is_aside = std::fs::rename(&sink.path, rotated_path(&sink.path, 1)).is_ok();
     }
-    // It fails when somebody removed the live file. A new one opens then too.
-    let _ = std::fs::rename(&sink.path, rotated_path(&sink.path, 1));
     match open_log_file(&sink.path) {
         Ok(file) => sink.file = file,
         Err(error) => {
+            if is_aside {
+                // The lines go on in it, and a reader looks for the live name.
+                let _ = std::fs::rename(rotated_path(&sink.path, 1), &sink.path);
+            }
             let _ = writeln!(
                 stderr(),
                 "vapor logging: failed to reopen {} after rotation: {error}",
@@ -586,19 +597,53 @@ mod tests {
         assert_eq!(kept, said);
     }
 
+    /// The older files with a text each, and what is in them now.
+    fn older_files(path: &std::path::Path) -> impl Fn() -> bool {
+        let files: Vec<PathBuf> = (1..=constants::runtime::LOG_FILE_GENERATIONS)
+            .map(|generation| rotated_path(path, generation))
+            .collect();
+        let text = |file: &PathBuf| format!("older: {}", file.display());
+        for file in &files {
+            std::fs::write(file, text(file)).expect("older");
+        }
+        move || {
+            files
+                .iter()
+                .all(|file| std::fs::read_to_string(file).is_ok_and(|found| found == text(file)))
+        }
+    }
+
     #[test]
     fn a_log_file_that_somebody_removed_comes_back_and_pushes_no_older_one_out() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let path = dir.path().join("vapord.log");
         let logger = StructuredLogger::at("vapord", path.clone());
-        std::fs::write(rotated_path(&path, 1), "older").expect("older");
+        let older_ones_stay = older_files(&path);
         std::fs::remove_file(&path).expect("remove");
         fill(&logger);
         for _ in 0..=constants::runtime::LOG_FILE_GENERATIONS {
             logger.log(LogLevel::Error, "Here again", &[]);
         }
-        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-        assert!(read(path.clone()).contains("Here again"));
-        assert_eq!(read(rotated_path(&path, 2)), "older");
+        let live = std::fs::read_to_string(&path).expect("live");
+        assert!(live.contains("Here again"));
+        assert!(older_ones_stay());
+    }
+
+    #[test]
+    fn a_file_that_another_process_set_aside_is_not_set_aside_again() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("vapord.log");
+        let logger = StructuredLogger::at("vapord", path.clone());
+        // The full file of this process got another name, and the other
+        // process wrote in a new one.
+        std::fs::rename(&path, dir.path().join("aside")).expect("aside");
+        std::fs::write(&path, "The other process.\n").expect("live");
+        let older_ones_stay = older_files(&path);
+        fill(&logger);
+        logger.log(LogLevel::Error, "In the same file", &[]);
+        let live = std::fs::read_to_string(&path).expect("live");
+        assert!(live.starts_with("The other process.\n"));
+        assert!(live.contains("In the same file"));
+        assert!(older_ones_stay());
     }
 }

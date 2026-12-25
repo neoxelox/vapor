@@ -61,9 +61,10 @@ pub fn text_of(file: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Scans one daemon log, with the files that rotation set aside. `allowed` are substrings of warning lines the
-/// caller expects on top of [`ROUTINE_WARNINGS`]; `allowed_errors` the
-/// same for errors (only a scenario that provokes an error uses it).
+/// Scans one daemon log, with the files that rotation set aside. `allowed`
+/// are substrings of warning lines the caller expects on top of
+/// [`ROUTINE_WARNINGS`]; `allowed_errors` the same for errors (only a
+/// scenario that provokes an error uses it).
 pub fn scan(path: &Path, allowed: &[String], allowed_errors: &[String]) -> LogReport {
     let texts = kept_texts(path).unwrap_or_default();
     scan_texts(&texts, allowed, allowed_errors)

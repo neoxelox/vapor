@@ -745,7 +745,7 @@ impl Driver {
             }
             self.last_health_sample = Instant::now();
         }
-        self.set_aside_logs.keep(&self.home.daemon_log());
+        self.keep_set_aside_logs();
         if self.request_minutes.due(Instant::now())
             && let Some(read) = self.request_read()?
         {
@@ -2236,12 +2236,21 @@ impl Driver {
         Ok(())
     }
 
+    fn keep_set_aside_logs(&mut self) {
+        if !self.set_aside_logs.keep(&self.home.daemon_log()) {
+            self.note(
+                "every log file set aside is new since the last look: an older part of the \
+                 daemon log can be missing",
+            );
+        }
+    }
+
     fn scan_daemon_log(&mut self) -> (Vec<String>, Vec<String>) {
         let live = self.home.daemon_log();
         // Before the files set aside: a rotation in between then gives a text
         // two times and hides none.
         let text = logs::text_of(&live).ok().flatten();
-        self.set_aside_logs.keep(&live);
+        self.keep_set_aside_logs();
         let mut texts = self.set_aside_logs.take_unread();
         texts.extend(text);
         let report = logs::scan_texts(
@@ -2929,18 +2938,30 @@ impl SetAsideLogs {
     }
 
     /// Gives each file set aside a second name, which stays when the daemon
-    /// removes its own: the time of its first line.
-    fn keep(&mut self, live: &Path) {
-        for generation in 1..=vapor_shared::constants::runtime::LOG_FILE_GENERATIONS {
+    /// removes its own: the time of its first line. `false` when every file
+    /// is a new one: the daemon can have removed another before this look.
+    fn keep(&mut self, live: &Path) -> bool {
+        let generations = vapor_shared::constants::runtime::LOG_FILE_GENERATIONS;
+        let mut new_ones = 0;
+        for generation in 1..=generations {
             let file = rotated_path(live, generation);
             let Some(began) = first_word(&file) else {
                 continue;
             };
             let kept = self.folder.join(format!("vapord-{began}.log"));
-            if fs::hard_link(&file, &kept).is_ok() {
+            if fs::hard_link(&file, &kept).is_err() {
+                continue;
+            }
+            if first_word(&kept) == Some(began) {
                 self.unread.insert(kept);
+                new_ones += 1;
+            } else {
+                // A rotation came in between, and this is the next file. It
+                // gets its own name at the next look.
+                let _ = fs::remove_file(&kept);
             }
         }
+        new_ones < generations
     }
 
     fn take_unread(&mut self) -> Vec<String> {
@@ -2972,7 +2993,7 @@ mod tests {
         let text = |at: u64| format!("{at} [ERROR] (vapord): Something failed.\n");
         let (first, second) = (text(1_798_165_161_235), text(1_798_165_193_000));
         fs::write(rotated_path(&live, 1), &first).expect("log");
-        logs.keep(&live);
+        assert!(logs.keep(&live));
         // The next rotation, and one that drops the oldest file.
         fs::write(rotated_path(&live, 2), &first).expect("log");
         fs::write(dir.path().join("new"), &second).expect("log");
@@ -2985,6 +3006,12 @@ mod tests {
         assert_eq!(logs.take_unread(), [""; 0], "searched already");
         let kept = fs::read_dir(dir.path().join("kept")).expect("kept").count();
         assert_eq!(kept, 2);
+        for generation in 1..=vapor_shared::constants::runtime::LOG_FILE_GENERATIONS {
+            let began = 1_798_165_200_000 + u64::from(generation);
+            fs::write(dir.path().join("new"), text(began)).expect("log");
+            fs::rename(dir.path().join("new"), rotated_path(&live, generation)).expect("log");
+        }
+        assert!(!logs.keep(&live), "one more can have come and gone");
     }
 
     #[test]
