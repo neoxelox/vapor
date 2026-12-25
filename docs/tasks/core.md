@@ -470,25 +470,20 @@ Vapor's trash off, such a file is gone at once.
       there, and nothing tells a folder. Done when a test holds each of the
       five on a pretended share, and a run on a real SMB and a real NFS share
       shows no lost file. 2026-12-24.
-- [ ] P-227 (fault) Find a version again that a late removal took, also
-      when the daemon crashes right after the request. Google Drive only.
-      Vapor looks at an object and asks for its removal. Another device
-      saves a new version into it between the two, and the answer is lost.
-      The provider keeps a check for that, and takes such a version out of
-      the trash again. The check is on the disk with the next save of a
-      tick, so a crash, a kill, or a power cut before that loses it. The
-      same end comes when the device sleeps for a day between the look and
-      the request: the check is too old then. The version is in the trash
-      of Google Drive for 30 days, and on no device. A quit is safe: it
-      waits for a removal that runs. The idea: the record of the engine is
-      on the disk before the request. When it also keeps what the look
-      saw, the start tells the provider of each removal that was out, as it
-      does for an upload with no known outcome
-      (`Provider::note_unrecorded_write`). A removed folder has no record
-      today, and a new file of another device can go with it. Done when a
-      test with a crash in that moment, for a file and for a folder, leaves
-      no version in the trash. A random run found it (seed 1200939),
-      2026-12-25.
+
+- [ ] P-229 (fault) Find a version again that a `cloud-only-files` answer
+      took, also when the daemon crashes right after the request. Google
+      Drive only. The user says that the files which no listing shows go,
+      and Vapor asks for their removal. Another device changes such a file
+      between the look and the request, and the daemon crashes before the
+      next save of a tick. The check of the provider is lost then. The new
+      version is in the trash of Google Drive for 30 days, and on no
+      device. The user sees a file that is gone, and can take it out there.
+      A removal of a file or a folder that syncs has a record of the engine
+      for that (`removals_that_a_stop_cut_off` in
+      `core/daemon/src/state_db.rs`), and this answer has none. Done when a
+      test with a crash in that moment leaves no version in the trash. From
+      reading the code. 2026-12-25.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
@@ -814,6 +809,20 @@ Vapor's trash off, such a file is gone at once.
       copy. No content is lost. Found by reading, not reproduced. Done when
       a test tags the file in the middle of the read, and the new version
       lands with no conflict copy. 2026-12-24.
+
+- [ ] P-228 (fault) Leave no record of a removal that sent nothing. The
+      provider looks at the path first, and when the object is not there it
+      answers with an error before any request. The engine cannot tell that
+      error from one after the request, so the record of the removal stays
+      for 24 to 48 hours. When another device removes the file in that time,
+      this device takes the removal for its own and sends the file up again,
+      one time. No file is lost. The idea: the answer of `Provider::delete`
+      says that nothing went out, and the engine ends the record of that
+      request. The end of a stop can do the same for a removal whose answer
+      came after the last tick, or that the stop put off: today its record
+      says that it is still out. Done when a removal whose look finds no object leaves no
+      record. A run with Google Drive found it: a folder that the user
+      replaced while another device moved the old one (S288). 2026-12-25.
 
 ### A change comes late, waits, or goes file by file
 

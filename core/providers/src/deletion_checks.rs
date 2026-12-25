@@ -46,6 +46,10 @@ const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// lost. The engine counts with the same time.
 const LANDS_WITHIN: Duration =
     Duration::from_millis(vapor_shared::constants::state::REQUEST_LANDS_WITHIN_MILLIS);
+/// A request with no answer that took longer than this gets the time of its end: the
+/// device slept before it went out. A shorter one keeps its time, which costs some
+/// minutes of its day, and no second record.
+const TOOK_LONG: Duration = Duration::from_secs(5 * 60);
 
 /// What a provider stores for one compared deletion.
 pub(crate) trait DeletionRecord: Clone + Serialize + DeserializeOwned {
@@ -56,7 +60,8 @@ pub(crate) trait DeletionRecord: Clone + Serialize + DeserializeOwned {
     fn object(&self) -> Option<&str>;
     /// The sync path, for the log.
     fn path(&self) -> &str;
-    /// When the deletion started, in milliseconds since the Unix epoch.
+    /// When the deletion started, in milliseconds since the Unix epoch. For one with no
+    /// answer it can be the end of its request, or the start after a stop.
     fn noted_at_ms(&self) -> u64;
     /// How many deletions of the object before this one got no answer: the cloud
     /// can still carry out the request of each of them. The record holds the count,
@@ -65,6 +70,11 @@ pub(crate) trait DeletionRecord: Clone + Serialize + DeserializeOwned {
         0
     }
     fn set_earlier(&mut self, _earlier: u32) {}
+    /// Whether both records are of one deletion.
+    fn is_of_the_deletion_of(&self, _other: &Self) -> bool {
+        false
+    }
+    fn set_noted_at_ms(&mut self, _noted_at_ms: u64) {}
 }
 
 #[derive(Debug)]
@@ -143,6 +153,12 @@ pub(crate) fn waits_for_the_cloud(error: &ProviderError) -> bool {
     )
 }
 
+pub(crate) fn millis_of(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
 fn is_out_of_date(noted_at_ms: u64, now: SystemTime) -> bool {
     is_older_than(MAX_AGE, noted_at_ms, now)
 }
@@ -175,7 +191,7 @@ impl<R: DeletionRecord> DeletionChecks<R> {
         let Ok(record) = serde_json::from_str::<R>(&text) else {
             return Err(text);
         };
-        if is_out_of_date(record.noted_at_ms(), SystemTime::now()) {
+        if is_out_of_date(record.noted_at_ms(), crate::time::wall()) {
             log_out_of_date(&record);
             return Err(text);
         }
@@ -273,7 +289,12 @@ impl<R: DeletionRecord> OpenCheck<R> {
                         .object()
                         .is_some_and(|object| open.record.object() == Some(object))
             })
-            .map(|(open_key, open)| (open_key.clone(), open.busy, open.record.earlier()))
+            .map(|(open_key, open)| {
+                // The one of this deletion itself is no earlier one.
+                let is_another = !open.record.is_of_the_deletion_of(&record);
+                let counted = open.record.earlier() + u32::from(is_another);
+                (open_key.clone(), open.busy, counted)
+            })
             .collect();
         if before.iter().any(|(_, busy, _)| *busy) {
             return Err(ProviderError::transient(
@@ -290,7 +311,7 @@ impl<R: DeletionRecord> OpenCheck<R> {
         // deletion before, and counts its request. The new record is told
         // first, so a stop between the two finds a record of the object. A
         // record that is open already is stored already, and its entry stays.
-        record.set_earlier(before.iter().map(|(_, _, earlier)| earlier + 1).sum());
+        record.set_earlier(before.iter().map(|(_, _, counted)| counted).sum());
         key = text_of(&record);
         if !before.iter().any(|(open_key, _, _)| *open_key == key) {
             state.changes.push(FollowUpChange::Started(key.clone()));
@@ -344,6 +365,17 @@ impl<R: DeletionRecord> OpenCheck<R> {
         state.open.insert(key, open);
     }
 
+    /// The request got no answer, so the check stays. The request went out at this
+    /// moment at the latest.
+    pub(crate) fn has_no_answer(mut self) {
+        let now = crate::time::wall();
+        if is_older_than(TOOK_LONG, self.record.noted_at_ms(), now) {
+            let mut record = self.record.clone();
+            record.set_noted_at_ms(millis_of(now));
+            self.update(record);
+        }
+    }
+
     /// The comparison ended: the record ends.
     pub(crate) fn done(self) {
         lock(&self.checks).end(&self.key);
@@ -378,6 +410,24 @@ impl<R: DeletionRecord> Drop for Due<'_, R> {
     }
 }
 
+/// Opens the check of a deletion that was out when the daemon stopped. Its request
+/// went out at this moment at the latest. A record of it that was stored already knows
+/// more of the look than `record`, so that one goes on with the new time. Called before
+/// the first poll, so nothing works on a check.
+pub(crate) fn begin_after_a_stop<R: DeletionRecord>(
+    checks: &SharedChecks<R>,
+    mut record: R,
+) -> Result<(), ProviderError> {
+    let stored = (lock(checks).records())
+        .find(|stored| stored.is_of_the_deletion_of(&record))
+        .cloned();
+    if let Some(mut stored) = stored {
+        stored.set_noted_at_ms(record.noted_at_ms());
+        record = stored;
+    }
+    OpenCheck::begin(checks, record).map(drop)
+}
+
 /// Makes each check that waits due again when `is_named` says so of its
 /// object: the feed named it, or lost what it had to say. Whether one is.
 pub(crate) fn look_again_at<R: DeletionRecord>(
@@ -402,7 +452,7 @@ pub(crate) fn settle<R: DeletionRecord>(
     checks: &SharedChecks<R>,
     mut check: impl FnMut(&R) -> Result<Look, ProviderError>,
 ) {
-    let now = SystemTime::now();
+    let now = crate::time::wall();
     let due: Vec<(String, R)> = {
         let mut state = lock(checks);
         let out_of_date: Vec<String> = state

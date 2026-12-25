@@ -2,6 +2,7 @@
 //! deletion.
 
 use super::*;
+use crate::time::Ahead;
 
 fn gone_txt() -> RemotePath {
     RemotePath::new("gone.txt").expect("path")
@@ -53,7 +54,9 @@ fn delete_what_was_seen(
         format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
     );
     answers(transport);
-    provider.delete(&gone_txt(), "op-del", Some(&seen_file("victim", "aaa")))
+    // Each try of the engine has a tag of its own.
+    let op_id = format!("op-{}", transport.recorded_requests().len());
+    provider.delete(&gone_txt(), &op_id, Some(&seen_file("victim", "aaa")))
 }
 
 /// Deletes `gone.txt` as [`delete_what_was_seen`] does, and loses the
@@ -697,4 +700,194 @@ fn a_folder_that_goes_late_lets_out_what_came_in() {
         moves(&transport),
         vec!["f2?fields=id&addParents=d2&removeParents=d1"]
     );
+}
+
+/// The tag of the deletion that left `record`.
+fn tag_in(record: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(record).expect("json");
+    let tag = value["deletionCheck"]["opId"].as_str();
+    tag.expect("a tag").to_string()
+}
+
+/// The daemon stopped with a deletion out. The engine tells the provider of it, whether
+/// or not the check of it was stored, and the version that nobody compared comes back.
+/// An earlier deletion with no answer counts too, and a second word of one deletion
+/// counts nothing.
+#[test]
+fn a_deletion_that_was_out_at_a_stop_gets_one_check() {
+    // How many deletions left their check, the last one in the place of the one before,
+    // whether the word is of the last one, and how often a version comes back.
+    for (stored, is_the_same, puts_back) in
+        [(0, true, 1), (1, true, 1), (1, false, 2), (2, true, 2)]
+    {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let mut provider = ensured_provider(transport.clone());
+        let mut records = vec![lose_the_answer(&transport, &provider)];
+        if stored == 2 {
+            provider = provider_after_a_stop(&transport, &records);
+            let failed = delete_what_was_seen(&transport, &provider, |transport| {
+                transport.push_transport_error("connection reset");
+            });
+            assert!(failed.is_err(), "{failed:?}");
+            records = started_records_of(provider.take_follow_up_changes());
+        }
+        let op_id = match is_the_same {
+            true => tag_in(&records[0]),
+            false => "op-other".to_string(),
+        };
+        if stored == 0 {
+            records.clear();
+        }
+        let provider = provider_after_a_stop(&transport, &records);
+        for _ in 0..2 {
+            provider.note_unrecorded_deletion(&seen_file("victim", "aaa"), &op_id);
+        }
+        let case = format!("stored: {stored}, the same: {is_the_same}");
+        let open = |before: Vec<String>, provider: &GoogleDriveProvider| {
+            let before = before.into_iter().map(FollowUpChange::Started);
+            started_records_of(before.chain(provider.take_follow_up_changes()).collect())
+        };
+        let records = open(records, &provider);
+        assert_eq!(records.len(), 1, "{case}: {records:?}");
+        for landed in 1..=puts_back {
+            transport.push_response(200, in_the_trash("bbb"));
+            transport.push_response(200, NO_ENTRY);
+            transport.push_response(200, r#"{"id":"victim"}"#);
+            transport.push_response(200, feed_with(&[("victim", in_the_trash("bbb"))]));
+            read_the_feed(&transport, &provider);
+            assert_eq!(put_backs(&transport).len(), landed, "{case}");
+        }
+        assert_eq!(open(records, &provider), Vec::<String>::new(), "{case}");
+    }
+}
+
+/// The device sleeps for more than a day between the look of a deletion and its
+/// request. The cloud has its day from the request on, so the check waits for that long.
+#[test]
+fn a_check_counts_from_the_end_of_a_request_that_waited_through_a_sleep() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let asleep = Duration::from_secs(30 * 60 * 60);
+    // The second request is the one that removes.
+    transport.while_request_runs(2, move || {
+        crate::time::run_ahead_by(Ahead { by: asleep, asleep });
+    });
+    let record = lose_the_answer(&transport, &provider);
+    transport.push_response(200, at_its_place("aaa"));
+    transport.push_response(200, feed_with(&[]));
+    assert_eq!(read_the_feed(&transport, &provider), 2, "the first look");
+    assert_eq!(provider.take_follow_up_changes(), Vec::new(), "{record}");
+    crate::time::run_ahead_by(Ahead::default());
+}
+
+/// How a deletion hears what its request took.
+#[derive(Clone, Copy, Debug)]
+enum Hears {
+    TheAnswer,
+    APoll,
+    /// A poll after a stop, with the stored record of its check, and with none.
+    APollAfterAStop {
+        is_stored: bool,
+    },
+}
+
+/// The object gets another name, or another folder, after the look of a deletion: from
+/// another device, or by a move of this one that lands late. The request goes by the id
+/// and takes the object there. The path did not name it any more, so it comes back
+/// where it is, also when the answer is lost, and also when it is a folder.
+#[test]
+fn an_object_that_moved_since_the_look_comes_back_where_it_is() {
+    let file = in_the_trash("aaa");
+    let moved = [("gone.txt", "kept.txt"), ("root-folder", "folder-2")];
+    for (before, after) in moved {
+        for hears in [
+            Hears::TheAnswer,
+            Hears::APoll,
+            Hears::APollAfterAStop { is_stored: true },
+            Hears::APollAfterAStop { is_stored: false },
+        ] {
+            let transport = Arc::new(ScriptedHttpTransport::new());
+            let mut provider = ensured_provider(transport.clone());
+            let puts_back = |transport: &ScriptedHttpTransport| {
+                transport.push_response(200, file.replace(before, after));
+                transport.push_response(200, r#"{"id":"victim"}"#);
+            };
+            if matches!(hears, Hears::TheAnswer) {
+                let outcome = delete_what_was_seen(&transport, &provider, puts_back);
+                assert_eq!(outcome.expect("an answer"), DeleteOutcome::NotAsSeen);
+            } else {
+                let record = lose_the_answer(&transport, &provider);
+                if let Hears::APollAfterAStop { is_stored } = hears {
+                    let stored = is_stored.then(|| record.clone());
+                    provider = provider_after_a_stop(&transport, stored.as_slice());
+                    let seen = seen_file("victim", "aaa");
+                    provider.note_unrecorded_deletion(&seen, &tag_in(&record));
+                }
+                puts_back(&transport);
+                transport.push_response(200, feed_with(&[]));
+                read_the_feed(&transport, &provider);
+            }
+            let back = [("victim".to_string(), None)];
+            assert_eq!(put_backs(&transport), back, "{after}, {hears:?}");
+        }
+    }
+
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, NO_ENTRY);
+    transport.push_response(200, FOLDER_OBJECT.replace("Reports", "Kept"));
+    transport.push_response(200, r#"{"id":"d1"}"#);
+    let look = RemoteEntry {
+        path: RemotePath::new("Reports").expect("path"),
+        kind: RemoteEntryKind::Directory,
+        content_hash: None,
+        ..seen_file("d1", "")
+    };
+    let outcome = provider.delete(&look.path, "op-del", Some(&look));
+    assert_eq!(outcome.expect("an answer"), DeleteOutcome::NotAsSeen);
+    assert_eq!(put_backs(&transport), [("d1".to_string(), None)]);
+}
+
+/// The daemon stopped with a deletion in a folder out. The stored check knows the
+/// folder of the look. With none, the engine gives the ids of the folders back at the
+/// start. So a file that another folder holds now comes back, and one at its place
+/// stays in the trash.
+#[test]
+fn a_deletion_in_a_folder_knows_its_folder_after_a_stop() {
+    for (is_stored, folder_id, comes_back) in [
+        (false, "d1", false),
+        (false, "d2", true),
+        (true, "d1", false),
+        (true, "d2", true),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let stored = record_in_reports().replace(
+            r#""notedAtMs""#,
+            r#""folderId":"d1","opId":"op-1","notedAtMs""#,
+        );
+        let stored = is_stored.then_some(stored);
+        let provider = provider_after_a_stop(&transport, stored.as_slice());
+        if !is_stored {
+            let folder = identity("Reports", RemoteEntryKind::Directory, "d1");
+            provider.restore_remote_ids(vec![folder]);
+        }
+        let seen = RemoteEntry {
+            path: RemotePath::new("Reports/gone.txt").expect("path"),
+            ..seen_file("victim", "aaa")
+        };
+        provider.note_unrecorded_deletion(&seen, "op-1");
+        transport.push_response(200, in_the_trash("aaa").replace("root-folder", folder_id));
+        if comes_back {
+            transport.push_response(200, r#"{"id":"victim"}"#);
+        }
+        transport.push_response(200, feed_with(&[]));
+        read_the_feed(&transport, &provider);
+        let back = put_backs(&transport).len();
+        assert_eq!(
+            back,
+            usize::from(comes_back),
+            "stored: {is_stored}, {folder_id}"
+        );
+    }
 }

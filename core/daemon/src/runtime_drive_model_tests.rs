@@ -5239,11 +5239,133 @@ fn a_late_removal_takes_no_version_that_came_after_its_look() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// A file with two objects under one name, after a late move, and the two requests that
+/// clean up: the removal at the old name, which has looked, and the check for doubles.
+struct TwoObjects {
+    run: Run,
+    removal: u64,
+    check: u64,
+    objects: [String; 2],
+}
+
+/// The user moves a file to another folder. The answer of the move is lost, and the
+/// device sleeps until each wait is over. The removal at the old name looks at the
+/// object there, and the upload at the new name makes a second one. Then Google Drive
+/// makes the move after all. `None` when the threads go in another order.
+fn two_objects_after_a_late_move(order: u64) -> Option<TwoObjects> {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync_after(order);
+    run.step(Who::Here, &write("new/package.json", "own h00001"));
+    run.rest("the file");
+    let first = run.drive.book().at("new/package.json").expect("the object");
+    let to = Step::Rename(path("new/package.json"), path("lib/package.json"));
+    run.step(Who::Here, &to);
+    let moves = format!("PATCH files/{first} to");
+    run.reaches(&moves, None, 250);
+    // It lands only when the test says so.
+    run.let_go(run.waiting(&moves), Fault::Late(u64::MAX / 4));
+    run.sleeps_for(600_000);
+    // The removal holds the old name, so the upload passes over the object there.
+    let look = format!("GET files/{first}");
+    if !run.run_up_to(&look, None, 250) {
+        return None;
+    }
+    let held = run.waiting(&look);
+    if !run.run_up_to("POST files name package.json", Some(held), 250) {
+        return None;
+    }
+    run.let_go(held, Fault::None);
+    let removal = format!("PATCH files/{first} into the trash");
+    if !run.run_up_to(&removal, None, 250) {
+        return None;
+    }
+    let removal = run.waiting(&removal);
+    // The next poll of the feed looks for doubles. It is no worker of the pool.
+    let by_name = "and name = 'package.json' and trashed = false";
+    let check = (0..20).find_map(|_| {
+        if !run.run_up_to(by_name, Some(removal), 250) {
+            return None;
+        }
+        let (ticket, is_the_check) = {
+            let state = run.drive.gate.state();
+            let asks = |(ticket, one): &(&u64, &Waiting)| {
+                **ticket != removal && is_one_of(&one.label, by_name)
+            };
+            let one = state.waiting.iter().find(asks);
+            one.map(|(ticket, one)| (*ticket, !one.of_the_pool))?
+        };
+        if !is_the_check {
+            run.let_go(ticket, Fault::None);
+        }
+        is_the_check.then_some(ticket)
+    })?;
+    let second = run.drive.book().at("lib/package.json")?;
+    let late = std::mem::take(&mut *run.drive.late.lock().expect("requests"));
+    late.iter()
+        .for_each(|(_, request)| _ = run.drive.answer(request));
+    Some(TwoObjects {
+        run,
+        removal,
+        check,
+        objects: [first, second],
+    })
+}
+
+/// The removal at the old name and the check for doubles each take one of the two
+/// objects. One of them stays, whichever goes first, also when the answer of the removal
+/// is lost, or the daemon ends right after it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_with_two_objects_after_a_late_move_keeps_one() {
+    let mut wrong = String::new();
+    for clean_up_first in [false, true] {
+        for (fault, crashes) in [
+            (Fault::None, false),
+            (Fault::AnswerLost, false),
+            (Fault::None, true),
+        ] {
+            let mut orders = 1..=20;
+            let found = orders.find_map(two_objects_after_a_late_move);
+            let found = found.expect("an order with two objects");
+            let (mut run, removal, check) = (found.run, found.removal, found.check);
+            if clean_up_first {
+                run.let_go(check, Fault::None);
+                for _ in 0..80 {
+                    run.let_others_go(Some(removal), None);
+                    let is_gone = |id: &String| run.drive.book().is_in_the_trash(id);
+                    if found.objects.iter().any(is_gone) {
+                        break;
+                    }
+                    run.tick(250);
+                }
+            }
+            run.let_go(removal, fault);
+            if crashes {
+                run.restart();
+            }
+            let mut lines = run.judge();
+            // Two objects with one name and the same text lose nothing.
+            let (here, there) = run.both_sides();
+            for (side, files) in [("here", here), ("cloud", there)] {
+                let file = ("lib/package.json".to_string(), "own h00001".to_string());
+                if !files.contains(&file) {
+                    lines.push(format!("{side}: {files:?}"));
+                }
+            }
+            for line in lines {
+                let case = format!("clean-up first: {clean_up_first}, {fault:?}, crash: {crashes}");
+                wrong += &format!("\n{case}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The same late removal, and the daemon ends in the moment when its request went out.
 /// After the start, Vapor knows that it asked for the removal, and the new version of
 /// the other device stays.
 #[test]
-#[ignore = "a known gap: the check of a removal is lost when the daemon ends in that moment"]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_late_removal_takes_no_new_version_when_the_daemon_ends_in_that_moment() {
     let mut wrong = String::new();
     for end in ["a crash", "a crash after one tick", "a quit"] {
@@ -5374,6 +5496,76 @@ fn a_file_put_back_after_a_removal_with_no_record_stays() {
         }
         for line in run.judge() {
             wrong += &format!("\ntwin {twin}, {step_ms} ms: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same crash when a folder goes, and another device puts a file into the folder in
+/// that moment. Nobody removed that file.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_removal_of_a_folder_takes_no_new_file_when_the_daemon_ends_in_that_moment() {
+    let mut wrong = String::new();
+    for end in ["a crash", "a crash after one tick", "no end"] {
+        for late_ms in [None, Some(6_000)] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at("lib/a").expect("the folder");
+            run.step(Who::Here, &Step::Remove("lib/a".to_string()));
+            let removal = format!("PATCH files/{object} into the trash");
+            run.reaches(&removal, None, 250);
+            run.step(Who::Cloud, &write("lib/a/new.txt", "own c00001"));
+            let fault = late_ms.map_or(Fault::AnswerLost, Fault::Late);
+            run.let_go(run.waiting(&removal), fault);
+            if end == "a crash after one tick" {
+                run.tick(20);
+            }
+            if end != "no end" {
+                run.restart();
+            }
+            for line in run.judge() {
+                wrong += &format!("\n{end}, {late_ms:?}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user removes a file, and another device gives it another name or folder between
+/// the look of the removal and its request. The file stays in the cloud under its new
+/// name and comes down here, as it does when the new name comes first. A folder above
+/// it with another name keeps its files in the same folder, so the removal holds.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_removal_takes_no_file_that_got_another_name_since_its_look() {
+    let mut wrong = String::new();
+    for (from, to, now_at, stays) in [
+        ("src/main.rs", "src/kept.rs", "src/kept.rs", true),
+        ("src/main.rs", "lib/kept.rs", "lib/kept.rs", true),
+        ("src", "src-new", "src-new/main.rs", false),
+    ] {
+        for is_lost in [false, true] {
+            let mut run = Run::in_sync();
+            let object = run.drive.book().at("src/main.rs").expect("the object");
+            run.step(Who::Here, &Step::Remove("src/main.rs".to_string()));
+            let removal = format!("PATCH files/{object} into the trash");
+            run.reaches(&removal, None, 250);
+            run.step(Who::Cloud, &Step::Rename(from.to_string(), to.to_string()));
+            let fault = match is_lost {
+                true => Fault::AnswerLost,
+                false => Fault::None,
+            };
+            run.let_go(run.waiting(&removal), fault);
+            let mut lines = run.judge();
+            let (here, there) = run.both_sides();
+            for (side, files) in [("here", here), ("cloud", there)] {
+                if files.iter().any(|(name, _)| name == now_at) != stays {
+                    lines.push(format!("{side}: {files:?}"));
+                }
+            }
+            for line in lines {
+                wrong += &format!("\n{to}, lost: {is_lost}: {line}");
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

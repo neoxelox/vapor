@@ -1896,10 +1896,7 @@ fn is_a_path_segment(name: &str) -> bool {
 
 /// The time of the clock in milliseconds since the Unix epoch.
 fn epoch_millis_now() -> u64 {
-    crate::time::wall()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
+    crate::deletion_checks::millis_of(crate::time::wall())
 }
 
 /// How many uploads this provider remembers as its own
@@ -6178,7 +6175,7 @@ impl Provider for GoogleDriveProvider {
     fn delete(
         &self,
         path: &RemotePath,
-        _op_id: &str,
+        op_id: &str,
         seen: Option<&RemoteEntry>,
     ) -> Result<DeleteOutcome, ProviderError> {
         self.no_merge_is_under_way_at(path.as_str())?;
@@ -6212,7 +6209,7 @@ impl Provider for GoogleDriveProvider {
         // compared deletion leaves a record before it goes out. A
         // mirror compares nothing and leaves none.
         let check = seen
-            .map(|seen| self.open_deletion_check(path, &file, seen))
+            .map(|seen| self.open_deletion_check(path, &file, op_id, seen))
             .transpose()?;
         // Trash, don't purge: recoverable removal fits the
         // data-preservation posture. The answer is the object as it
@@ -6233,7 +6230,13 @@ impl Provider for GoogleDriveProvider {
             // A mirror: the path goes with whatever it holds.
             return Ok(DeleteOutcome::Removed);
         };
-        let outcome = self.end_the_comparison(path, seen, &gone, deletions::When::InTheDeletion)?;
+        let folder_id = file.parents.first().map(String::as_str);
+        let outcome = self.end_the_comparison(
+            path,
+            (seen, folder_id),
+            &gone,
+            deletions::When::InTheDeletion,
+        )?;
         match outcome {
             DeleteOutcome::Removed => check.done(),
             DeleteOutcome::NotAsSeen | DeleteOutcome::KeptFor(_) => check.done_and_it_stays(),
@@ -6466,6 +6469,12 @@ impl Provider for GoogleDriveProvider {
                 attempts: 0,
             }));
         not_taken
+    }
+
+    fn note_unrecorded_deletion(&self, seen: &RemoteEntry, op_id: &str) {
+        if let Err(error) = self.check_a_deletion_after_a_stop(seen, op_id) {
+            crate::deletion_checks::log_left_in_the_trash(seen.path.as_str(), &error.message);
+        }
     }
 
     fn note_unrecorded_write(
@@ -8575,7 +8584,7 @@ impl NotInTheTrash {
     /// no earlier request can land either.
     fn ends(&self, check: crate::deletion_checks::OpenCheck<deletions::DriveDeletion>) {
         match self.error.kind {
-            _ if !self.lands_never => {}
+            _ if !self.lands_never => check.has_no_answer(),
             vapor_shared::ProviderErrorKind::NotFound => check.done(),
             _ => check.done_and_it_stays(),
         }

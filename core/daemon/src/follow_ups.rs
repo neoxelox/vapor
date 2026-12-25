@@ -21,7 +21,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
-use vapor_providers::{FollowUpChange, Provider, RemotePath};
+use vapor_providers::{FollowUpChange, Provider, RemoteEntry, RemoteEntryKind, RemotePath};
 use vapor_shared::constants;
 
 use crate::state_db::{DurableStateDb, StateDbError};
@@ -153,6 +153,45 @@ pub(crate) fn note_lost_uploads(
         crate::logging::info(
             "Told the provider of uploads whose outcome no run stored",
             &[("uploads", told.to_string())],
+        );
+    }
+    Ok(())
+}
+
+/// Tells `provider` of each removal that was out when the daemon stopped
+/// (`Provider::note_unrecorded_deletion`). Called one time in a run, at its first
+/// tick with a ready cloud root. What the provider reports then is saved with that
+/// tick, and so is that each of them is told.
+pub(crate) fn note_lost_removals(
+    state_db: &mut DurableStateDb,
+    provider: &dyn Provider,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let mut told = 0_usize;
+    for (id, op_id, seen) in state_db.removals_that_a_stop_cut_off(now)? {
+        let Ok(path) = RemotePath::new(&seen.path) else {
+            continue;
+        };
+        let seen = RemoteEntry {
+            path,
+            kind: match seen.is_folder {
+                true => RemoteEntryKind::Directory,
+                false => RemoteEntryKind::File,
+            },
+            size_bytes: seen.size,
+            modified_at: SystemTime::UNIX_EPOCH,
+            content_hash: seen.content_hash,
+            op_id: None,
+            tag_is_of_a_move: false,
+            id: Some(id),
+        };
+        provider.note_unrecorded_deletion(&seen, &op_id);
+        told += 1;
+    }
+    if told > 0 {
+        crate::logging::info(
+            "Told the provider of removals that a stop of the daemon cut off",
+            &[("removals", told.to_string())],
         );
     }
     Ok(())

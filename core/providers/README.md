@@ -33,7 +33,8 @@ Google Drive serves My Drive (`src/gdrive/folders.rs`).
   left no record of the check: at the next start the engine knows that
   write by its own record of the upload, or by the op-id on the file,
   and says so (`note_unrecorded_write`), and the provider owes the
-  check from there. The copy of a replaced version is a transfer that
+  check from there. The same holds for a deletion that was out at a
+  stop (`note_unrecorded_deletion`). The copy of a replaced version is a transfer that
   the engine runs under its slots and its bandwidth ceilings
   (`take_owed_transfer`). It
   reports the Drive id of each object, also of the folders that a

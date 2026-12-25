@@ -1253,6 +1253,7 @@ pub fn adopt_cloud_on(
             }
             state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
             dropped = Some((rows, state_db.withdraw_path_questions(now)?));
+            state_db.forget_what_removals_saw()?;
         }
         crate::left_cloud_folders::note_the_one_before(
             state_db, provider, cloud_root, identity, now,
@@ -4683,6 +4684,29 @@ mod tests {
             assert_eq!(dropped.expect("note"), root == "/one", "{root}");
             let kept = state_db.sync_index(&file).expect("read").is_some();
             assert_eq!(kept, root != "/one", "{root}");
+        }
+    }
+
+    /// A removal that was out when the daemon stopped was in the cloud folder of that
+    /// time. The provider hears of it, unless the profile takes another folder.
+    #[test]
+    fn a_removal_in_the_cloud_folder_before_is_told_to_nobody() {
+        for (takes_another, told) in [(false, 1), (true, 0)] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            let adopt = |state_db: &mut DurableStateDb, root: &str| {
+                let names = DiskNames::default();
+                adopt_cloud_on(state_db, "gdrive", root, root, &names, None, at(1)).expect("adopt")
+            };
+            adopt(&mut state_db, "/one");
+            let seen = crate::state_db::SeenObject::file("a.txt");
+            (state_db.record_removal_asked("id-1", "op-1", seen, at(2))).expect("record");
+            if takes_another {
+                adopt(&mut state_db, "/two");
+            }
+            let cut_off = state_db.removals_that_a_stop_cut_off(at(3)).expect("read");
+            assert_eq!(cut_off.len(), told, "another folder: {takes_another}");
+            assert!(state_db.removal_is_asked("id-1").expect("read"));
         }
     }
 
