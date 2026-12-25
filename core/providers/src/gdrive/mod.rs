@@ -33,6 +33,7 @@ mod account;
 mod deletions;
 mod folders;
 mod landing;
+mod moves;
 pub mod oauth;
 mod twins;
 
@@ -1154,7 +1155,9 @@ pub(crate) fn follow_up_records_of_each_kind(now_ms: u64) -> Vec<String> {
             sent_after_ms: Some(now_ms),
         }),
     ];
-    deletions::records_of_each_kind(now_ms)
+    let mut records = deletions::records_of_each_kind(now_ms);
+    records.push(moves::a_record(now_ms));
+    records
         .into_iter()
         .chain(twins::records_of_each_kind(now_ms))
         .chain(
@@ -2423,6 +2426,9 @@ pub struct GoogleDriveProvider {
     /// ([`deletions`]). A deletion adds to it, and the changes poll
     /// works it off.
     deletions: crate::deletion_checks::SharedChecks<deletions::DriveDeletion>,
+    /// The moves whose outcome nobody heard ([`moves`]). A move adds to it, and the
+    /// changes poll works it off.
+    moves: crate::deletion_checks::SharedChecks<moves::DriveMove>,
     /// Whether the folders above the last writes are still there
     /// ([`landing`]).
     landings: Arc<landing::Landings>,
@@ -2477,6 +2483,7 @@ impl GoogleDriveProvider {
             twins: Arc::default(),
             twins_running: Mutex::new(()),
             deletions: Arc::default(),
+            moves: Arc::default(),
             landings: Arc::default(),
         }
     }
@@ -2571,13 +2578,64 @@ impl GoogleDriveProvider {
         self.handle().api_json(method, url, body)
     }
 
+    /// Asks Drive to move `file` into the folder `into`, as `name`, with `check` as the
+    /// record of the move. The answer does not say if the folder was still there, so the
+    /// caller asks for that and ends the check.
+    fn send_the_move(
+        &self,
+        file: &GdFile,
+        (into, name): (&str, &str),
+        op_id: &str,
+        check: Option<moves::OpenMove>,
+    ) -> Result<Option<moves::OpenMove>, ProviderError> {
+        let was_in = file.parents.first().map_or("", String::as_str);
+        let mut url = format!("{API_BASE}/files/{}?fields=id", file.id);
+        if into != was_in {
+            url.push_str(&format!(
+                "&addParents={}&removeParents={}",
+                oauth::url_encode(into),
+                oauth::url_encode(was_in)
+            ));
+        }
+        let mut body = out_of_the_trash();
+        body["name"] = serde_json::json!(name);
+        body["appProperties"] = serde_json::json!({
+            OP_ID_PROPERTY: op_id,
+            OP_MOVED_PROPERTY: moved_mark(op_id),
+        });
+        {
+            let mut own_moves = self
+                .own_moves
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            own_moves.push_back(op_id.to_string());
+            while own_moves.len() > OWN_MOVES_MAX {
+                own_moves.pop_front();
+            }
+        }
+        self.landings.note_no_answer(op_id);
+        let Err(error) = self.api_json::<GdFile>("PATCH", url, Some(body)) else {
+            return Ok(check);
+        };
+        let can_land = GdriveUploadSession::commit_can_have_landed(&error);
+        if !can_land {
+            self.landings.note_outcome(op_id);
+        }
+        match check {
+            Some(check) if can_land => check.has_no_answer(),
+            Some(check) => check.left_it_at_home(),
+            None => {}
+        }
+        Err(error)
+    }
+
     /// The folder that `file` moved into left in that moment, with the object in
     /// it. The object goes back to where the move found it: a folder can hold
-    /// what this device does not, and nobody removed that. When this fails, the
-    /// object stays in the trash, and the files of this device go up again.
-    fn take_back_out(&self, file: &GdFile, from: &str, to: &str) {
+    /// what this device does not, and nobody removed that. Whether it is back: with no
+    /// answer, the record of the move brings it back later ([`moves`]).
+    fn take_back_out(&self, file: &GdFile, from: &str, to: &str) -> bool {
         if from == to {
-            return;
+            return true;
         }
         let property = |name: &str| file.app_properties.as_ref().and_then(|all| all.get(name));
         let mut body = out_of_the_trash();
@@ -2592,12 +2650,14 @@ impl GoogleDriveProvider {
             oauth::url_encode(to),
             oauth::url_encode(from)
         );
-        if let Err(error) = self.api_json::<GdFile>("PATCH", url, Some(body)) {
+        let back = self.api_json::<GdFile>("PATCH", url, Some(body));
+        if let Err(error) = &back {
             crate::logging::info(
-                "An object that moved into a folder in the trash of Google Drive could not go back; it stays there",
-                &[("error", error.message)],
+                "An object that moved into a folder in the trash of Google Drive could not go back yet; Vapor looks for it again",
+                &[("error", error.message.clone())],
             );
         }
+        back.is_ok()
     }
 
     // -- Versions that uploads replaced --------------------------------
@@ -4112,6 +4172,7 @@ impl GoogleDriveProvider {
         self.forget_what_the_trash_held();
         self.forget_the_places_no_path_names();
         self.look_again_at_deletions(|_| true);
+        crate::deletion_checks::look_again_at(&self.moves, |_| true);
         self.replaced
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5752,39 +5813,28 @@ impl Provider for GoogleDriveProvider {
         // while this request runs.
         let _open = twins::OpenUpload::begin(&self.twins, Some(&file.id), Some(&new_parent))?;
         let old_parent = file.parents.first().cloned().unwrap_or_default();
-        let mut url = format!("{API_BASE}/files/{}?fields=id", file.id);
-        if new_parent != old_parent {
-            url.push_str(&format!(
-                "&addParents={}&removeParents={}",
-                oauth::url_encode(&new_parent),
-                oauth::url_encode(&old_parent)
-            ));
-        }
-        let mut body = out_of_the_trash();
-        body["name"] = serde_json::json!(to.file_name().unwrap_or_default());
-        body["appProperties"] = serde_json::json!({
-            OP_ID_PROPERTY: op_id,
-            OP_MOVED_PROPERTY: moved_mark(op_id),
-        });
-        {
-            let mut own_moves = self
-                .own_moves
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            own_moves.push_back(op_id.to_string());
-            while own_moves.len() > OWN_MOVES_MAX {
-                own_moves.pop_front();
-            }
-        }
-        let _: GdFile = self.api_json("PATCH", url, Some(body))?;
+        let check = self.open_move_check((from, &file), &new_parent, op_id)?;
+        let name = to.file_name().unwrap_or_default();
+        let check = self.send_the_move(&file, (&new_parent, name), op_id, check)?;
         let landed_at = crate::time::instant();
         self.evict_path(from.as_str());
+        // With no answer to this, the record stays, and so it does when the object
+        // cannot go back.
         if !self
             .landings
             .is_still_there(&self.handle(), &place, landed_at)?
         {
-            self.take_back_out(&file, &new_parent, &old_parent);
+            if self.take_back_out(&file, &new_parent, &old_parent) {
+                self.landings.note_outcome(op_id);
+                if let Some(check) = check {
+                    check.left_it_at_home();
+                }
+            }
             return Err(place.left());
+        }
+        self.landings.note_outcome(op_id);
+        if let Some(check) = check {
+            check.landed(to, &new_parent, None);
         }
         self.cache_mapping(to.as_str(), &file.id);
         if file.mime_type == FOLDER_MIME {
@@ -6450,6 +6500,7 @@ impl Provider for GoogleDriveProvider {
                 .changes,
         );
         changes.append(&mut crate::deletion_checks::lock(&self.deletions).take_changes());
+        changes.append(&mut crate::deletion_checks::lock(&self.moves).take_changes());
         changes
     }
 
@@ -6458,9 +6509,13 @@ impl Provider for GoogleDriveProvider {
         let mut not_taken = Vec::new();
         let mut resumed = Vec::new();
         for record in records {
-            // The record of a create, of a deletion, and of an
-            // overwrite are of three kinds, and none reads as another.
+            // The record of a create, of a deletion, of a move, and of an
+            // overwrite are of four kinds, and none reads as another.
             let record = match crate::deletion_checks::lock(&self.deletions).resume(record) {
+                Ok(()) => continue,
+                Err(record) => record,
+            };
+            let record = match crate::deletion_checks::lock(&self.moves).resume(record) {
                 Ok(()) => continue,
                 Err(record) => record,
             };
@@ -6540,6 +6595,18 @@ impl Provider for GoogleDriveProvider {
                 attempts: 0,
             }));
         not_taken
+    }
+
+    fn note_unrecorded_move(&self, id: &str, from: &RemotePath, to: &RemotePath, op_id: &str) {
+        if let Err(error) = self.check_a_move_after_a_stop(id, (from, to), op_id) {
+            logging::warning(
+                "Could not start the look for an object that a move can have taken",
+                &[
+                    ("path", from.as_str().to_string()),
+                    ("error", error.message),
+                ],
+            );
+        }
     }
 
     fn note_unrecorded_deletion(&self, seen: &RemoteEntry, op_id: &str) {
@@ -6741,6 +6808,7 @@ impl Provider for GoogleDriveProvider {
         self.keep_replaced_versions();
         self.settle_twins();
         self.settle_deletion_checks();
+        self.settle_move_checks();
         // A merge of a cloud root that two devices made at the same
         // moment waits for the engine, which hears of it as a change of
         // the root.
@@ -6776,6 +6844,7 @@ impl Provider for GoogleDriveProvider {
         }
         let list: GdChangeList = serde_json::from_slice(&response.body)
             .map_err(|error| unparsable("changes response", &error))?;
+        let put_right = self.look_at_moves_that_landed(&list.changes);
         self.the_feed_named(|id| list.changes.iter().any(|change| change.file_id == id));
         let owed_walks = self.forget_a_page_the_engine_did_not_take(cursor);
         // Remembered from its start, so that a read that ends anywhere
@@ -6794,6 +6863,11 @@ impl Provider for GoogleDriveProvider {
         let mut root_changed = root_in_question;
         let mut changes = Vec::new();
         for change in &list.changes {
+            // The entry tells where the object was before that, and the feed has a newer
+            // one.
+            if put_right.contains(&change.file_id) {
+                continue;
+            }
             if let Some(file) = &change.file {
                 self.forget_trash_answers_of(file);
                 self.arm_root_checks_for(file);
@@ -7234,31 +7308,60 @@ impl ProviderHandle {
         folder_id: &str,
         root_id: &str,
     ) -> Result<bool, ProviderError> {
+        self.place_of_folder(folder_id, root_id)
+            .map(|place| matches!(place, FolderPlace::UnderTheRoot(_)))
+    }
+
+    /// [`Self::folder_is_under_the_root`], with the sync path of the folder, and with
+    /// what keeps it from having one.
+    fn place_of_folder(
+        &self,
+        folder_id: &str,
+        root_id: &str,
+    ) -> Result<FolderPlace, ProviderError> {
         let mut current = folder_id.to_string();
+        let mut names: Vec<String> = Vec::new();
         for _ in 0..64 {
             if current == root_id {
-                return Ok(true);
+                names.reverse();
+                return Ok(FolderPlace::UnderTheRoot(names.join("/")));
             }
             let url = format!("{API_BASE}/files/{current}?fields=id,name,parents,trashed");
             let folder: GdFile = match self.api_json("GET", url, None) {
                 Ok(folder) => folder,
                 Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                    return Ok(false);
+                    return Ok(FolderPlace::Elsewhere);
                 }
                 Err(error) => return Err(error),
             };
+            if folder.trashed {
+                return Ok(FolderPlace::InTheTrash);
+            }
             // Nothing under a folder whose name cannot be a part of a
             // sync path reaches a device.
-            if folder.trashed || !is_a_path_segment(&folder.name) {
-                return Ok(false);
+            if !is_a_path_segment(&folder.name) {
+                return Ok(FolderPlace::Elsewhere);
             }
             let Some(above) = folder.parents.first() else {
-                return Ok(false);
+                return Ok(FolderPlace::Elsewhere);
             };
             current = above.clone();
+            names.push(folder.name);
         }
-        Ok(false)
+        Ok(FolderPlace::Elsewhere)
     }
+}
+
+/// Where a folder is, read by the ids on its way up.
+#[derive(Debug, PartialEq, Eq)]
+enum FolderPlace {
+    /// Under the cloud root, at this sync path. The root itself has the empty one.
+    UnderTheRoot(String),
+    /// It, or a folder above it, is in the trash.
+    InTheTrash,
+    /// Where no device sees it, and not in the trash: somewhere else in the account, or
+    /// gone for good.
+    Elsewhere,
 }
 
 /// The one authenticated-request path, shared by the provider and every

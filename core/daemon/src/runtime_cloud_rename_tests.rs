@@ -200,6 +200,11 @@ struct CloudBook {
     in_the_feed: Arc<CallGate>,
     /// The feed gives a move of the daemon with its op-id, as Google Drive does.
     names_own_moves: bool,
+    /// Where the feed has a move of the daemon that no poll came to yet. The pool of
+    /// these tests hands the answer of a move over in the next tick, after the poll of
+    /// that tick. With threads the answer comes before a poll that starts after it. So
+    /// the first poll after the move ends there.
+    own_move_at: Option<usize>,
     /// A download passes this gate before the cloud looks for its
     /// object.
     download_begins: Arc<CallGate>,
@@ -1107,7 +1112,14 @@ impl Provider for IdProvider {
         // A cloud with ids has the move in its feed, also when this
         // daemon made it.
         if with_ids {
-            let op_id = self.cloud.book().names_own_moves.then_some(op_id);
+            let op_id = {
+                let mut book = self.cloud.book();
+                if !book.names_own_moves {
+                    let at = book.feed.len();
+                    book.own_move_at.get_or_insert(at);
+                }
+                book.names_own_moves.then_some(op_id)
+            };
             self.cloud.announce_with(from.as_str(), to.as_str(), op_id);
         }
         let in_the_feed = self.cloud.book().in_the_feed.clone();
@@ -1125,10 +1137,11 @@ impl Provider for IdProvider {
         self.answers()?;
         let polling = self.cloud.book().polling.clone();
         polling.pass();
-        let book = self.cloud.book();
+        let mut book = self.cloud.book();
         if book.feed_is_down {
             return Err(ProviderError::transient("the feed does not answer"));
         }
+        let shown = book.own_move_at.take().unwrap_or(book.feed.len());
         let head = |book: &CloudBook| format!("{}:{}", book.feed_epoch, book.feed.len());
         let Some(cursor) = cursor else {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
@@ -1146,9 +1159,10 @@ impl Provider for IdProvider {
         let Some(seen) = seen else {
             return Ok(ChangesPoll::CursorExpired);
         };
+        let shown = shown.max(seen);
         let end = book
             .page_size
-            .map_or(book.feed.len(), |size| (seen + size).min(book.feed.len()));
+            .map_or(shown, |size| (seen + size).min(shown));
         // A folder that is where this provider knows it to be says
         // nothing new. One that it never saw there is bound now.
         let mut bound = self.bound.lock().expect("bound");
@@ -1170,7 +1184,7 @@ impl Provider for IdProvider {
             changes,
             next_cursor: format!("{}:{end}", book.feed_epoch),
             root_changed: false,
-            has_more: end < book.feed.len(),
+            has_more: end < shown,
         }))
     }
     fn note_unrecorded_write(
@@ -7145,6 +7159,7 @@ fn the_comparison_of_the_folder_is_queued_in_the_write_that_withdraws_its_files(
         traffic_since(&device, &before).3,
         one_move("Album", "Shots")
     );
+    device.tick(1_000);
 
     // The tick that recorded the move: the files of the folder no
     // longer wait one by one, and the comparison that stands for them
@@ -7245,9 +7260,11 @@ fn a_move_whose_record_is_not_saved_is_not_half_recorded() {
     }
     assert!(traffic_since(&device, &before).3.is_empty());
     let waiting = queued(&device);
+    device.tick(1_000);
 
-    // The tick that makes the move cannot save what it wrote, as on a
-    // full drive, and the daemon dies. The cloud made the move.
+    // The tick that takes the answer of the move in cannot save what it
+    // wrote, as on a full drive, and the daemon dies. The cloud made the
+    // move.
     assert!(matches!(
         device.tick_that_is_not_saved(1_000),
         DaemonRuntimeError::TickNotSaved(_)
@@ -12049,17 +12066,19 @@ fn a_folder_that_both_sides_moved_back_leaves_no_scan_without_an_end() {
     device.tick(1);
     device.tick(1);
     assert!(device.cloud.root.join("pics/in").is_dir());
+    // This tick takes the answer of the move in, and the scan begins.
+    device.tick(1);
 
     device.cloud.rename("pics/in", "in");
     std::fs::rename(&second, &first).expect("the user moves it back");
     device.deliver_local_tree_changes();
     std::fs::remove_file(first.join("x.raw")).expect("the user removes a file");
-    device.tick(1);
     assert_eq!(
         device.runtime().app().running_reconcile_root(),
         Some(second),
-        "the scan is under way"
+        "the scan is under way when the feed names both places"
     );
+    device.tick(1);
     device.converge();
 }
 

@@ -904,6 +904,8 @@ enum ActiveStage {
         respelling: Respelling,
         to: RemotePath,
         op_id: String,
+        /// The id of the folder, when a record says that its move is out.
+        on_record: Option<String>,
         /// Whether the worker looked at the files of the folder by
         /// their ids before the move.
         looked_at_its_files: bool,
@@ -2130,31 +2132,45 @@ impl StagedExecutor {
                         .insert(respelling.old.clone(), respelling.new.clone());
                     let op_id = allocate_op_id(env, &intent, now);
                     let folder_known = folder_to_keep(state_db, env, &respelling.new, Some(&to))?;
-                    self.jobs.dispatch(
-                        intent.id,
-                        context_of_a_change(
-                            app,
-                            env,
-                            &self.clock,
-                            &self.root_identity,
-                            &intent,
-                            &[
-                                Some(&respelling.old),
-                                Some(&respelling.new),
-                                respelling.owed_from.as_deref(),
-                            ],
-                            true,
-                        ),
-                        ProviderJobKind::Move {
-                            from,
-                            to: to.clone(),
-                            op_id: op_id.clone(),
-                            cloud_root_if_missing: env.cloud_root.map(str::to_string),
-                            source,
-                            folder_known,
-                            rests_on,
-                        },
+                    let id = match &source {
+                        MoveSource::Id(id) => Some(id.as_str()),
+                        _ => None,
+                    };
+                    let from_here = env.local_root.map(|root| from.to_local(root));
+                    let new = respelling.new.as_path();
+                    let on_record = put_a_move_on_record(env, id, &op_id, new, |id| {
+                        let from = from_here.as_deref().unwrap_or(new);
+                        state_db.record_folder_move_asked(id, &op_id, (from, new), now)
+                    });
+                    let object = on_record.as_ref().map(|out| out.object.clone());
+                    let context = context_of_a_change(
+                        app,
+                        env,
+                        &self.clock,
+                        &self.root_identity,
+                        &intent,
+                        &[
+                            Some(&respelling.old),
+                            Some(&respelling.new),
+                            respelling.owed_from.as_deref(),
+                        ],
+                        true,
                     );
+                    let request = ProviderJobKind::Move {
+                        from,
+                        to: to.clone(),
+                        op_id: op_id.clone(),
+                        cloud_root_if_missing: env.cloud_root.map(str::to_string),
+                        source,
+                        folder_known,
+                        rests_on,
+                    };
+                    match on_record {
+                        Some(out) => {
+                            (self.jobs).dispatch_recorded(intent.id, context, request, out);
+                        }
+                        None => self.jobs.dispatch(intent.id, context, request),
+                    }
                     return Ok(Some(ActiveExecution {
                         intent,
                         stage: ActiveStage::RespellRunning {
@@ -2162,6 +2178,7 @@ impl StagedExecutor {
                             respelling,
                             to,
                             op_id,
+                            on_record: object,
                             looked_at_its_files,
                         },
                         stage_started_inst: now_inst,
@@ -2667,10 +2684,17 @@ impl StagedExecutor {
                     app.release_work(permit);
                 }
                 ActiveStage::RespellRunning {
-                    permit, respelling, ..
+                    permit,
+                    respelling,
+                    op_id,
+                    on_record,
+                    ..
                 } => {
                     app.release_work(permit);
                     self.respells_running.remove(&respelling.old);
+                    if let Some(id) = &on_record {
+                        state_db.end_move_asked(id, &op_id)?;
+                    }
                 }
                 _ => {}
             }
@@ -3283,10 +3307,15 @@ impl StagedExecutor {
                 respelling,
                 to,
                 op_id,
+                on_record,
                 looked_at_its_files,
             } => {
                 app.release_work(permit);
                 self.respells_running.remove(&respelling.old);
+                // The provider's own record of the move is saved with this tick.
+                if let Some(id) = &on_record {
+                    state_db.end_move_asked(id, &op_id)?;
+                }
                 let waits = self
                     .folder_moves_waiting
                     .get(&respelling.new)
@@ -5420,30 +5449,12 @@ impl StagedExecutor {
                 // The hash of the file named the source.
                 rests_on: None,
             };
-            // The cloud can make the move after its answer was lost. Only a
-            // record then tells it from a rename by somebody else, so the move
-            // goes out when the record is saved.
-            let recorded = match source.remote_id.as_deref() {
-                Some(id) if env.sync_mode == vapor_shared::SyncMode::TwoWay => {
-                    let paths = (source.path.as_path(), plan.local_path.as_path());
-                    state_db
-                        .record_move_asked(id, &plan.op_id, paths, now)
-                        .map(|()| Some(request_out(id, &plan)))
-                }
-                _ => Ok(None),
-            };
-            if let Err(error) = &recorded {
-                // The record only keeps a file here. With none, the move goes
-                // all the same, as an upload does with none.
-                crate::logging::warning(
-                    "Could not record a move before it went out",
-                    &[
-                        ("path", plan.local_path.display().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
-            }
-            match recorded.unwrap_or(None) {
+            let to = plan.local_path.as_path();
+            let id = source.remote_id.as_deref();
+            let on_record = put_a_move_on_record(env, id, &plan.op_id, to, |id| {
+                state_db.record_move_asked(id, &plan.op_id, (&source.path, to), now)
+            });
+            match on_record {
                 Some(out) => (self.jobs).dispatch_recorded(intent.id, context, request, out),
                 None => self.jobs.dispatch(intent.id, context, request),
             }
@@ -13466,6 +13477,35 @@ fn send_as_a_new_file(
         crate::safeguards::IntentSource::Fresh,
     )?;
     Ok(())
+}
+
+/// Records that the move `op_id` of the object `id` to `to` goes out, in `two-way`.
+/// The cloud can make the move after its answer was lost, also when the daemon stopped.
+/// Only a record then tells it from an act of somebody else, so the move goes out when
+/// the record is saved. The record only keeps files. With none, the move goes all the
+/// same, as an upload does with none.
+fn put_a_move_on_record(
+    env: &ExecutionEnv<'_>,
+    id: Option<&str>,
+    op_id: &str,
+    to: &Path,
+    record: impl FnOnce(&str) -> Result<(), StateDbError>,
+) -> Option<crate::provider_jobs::RequestOut> {
+    let id = id.filter(|_| env.sync_mode == vapor_shared::SyncMode::TwoWay)?;
+    if let Err(error) = record(id) {
+        crate::logging::warning(
+            "Could not record a move before it went out",
+            &[
+                ("path", to.display().to_string()),
+                ("error", error.to_string()),
+            ],
+        );
+        return None;
+    }
+    Some(crate::provider_jobs::RequestOut {
+        object: id.to_string(),
+        op_id: op_id.to_string(),
+    })
 }
 
 /// The request of `plan` for the object `id`, as its record names it.

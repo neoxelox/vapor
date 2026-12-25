@@ -1027,13 +1027,13 @@ already. So its note keeps the digest of these rules. A start under the same
 rules asks them about each row again, marks only what they hide, and carries
 the waiting removals over. A start under other rules marks every row, also
 when the other rule is in an ignore file of the folder that moved. So does a
-start after a stop in which the upload of a file ran whose new name a rule
-hid: only memory knew that. A tick that panics after it wrote a row notes an
-open pass too, and an error of the state database keeps what is left for the
-next tick. A pass leaves out the rows that an answer of the user wrote: the
-question named those files, and the removal rests on their rows. The scan
-after the end of a rule takes the mark away from a file that is on both sides,
-so a later removal reaches the cloud.
+start after a stop before that pass was over, when the upload of a file ran
+whose new name a rule hid: only memory knew that. A tick that panics after it
+wrote a row notes an open pass too, and an error of the state database keeps
+what is left for the next tick. A pass leaves out the rows that an answer of
+the user wrote: the question named those files, and the removal rests on their
+rows. The scan after the end of a rule takes the mark away from a file that is
+on both sides, so a later removal reaches the cloud.
 
 A folder that the rules hide, a link, and `.git` with its folders
 hold no ignore file that is read, so nothing
@@ -2422,6 +2422,82 @@ has the old path, and the file can go to the trash of this device. Its text
 stays in the cloud under the name of the copy. The same can happen when nothing
 tells two equal files apart (§Local to remote, item 14): a move takes the
 object of a file whose folder just got another name, and its answer is lost.
+
+**A move of this device into a folder in the trash.** Google Drive takes a move into a
+folder that is in the trash, and answers with success. So a move asks for its folder after
+the answer, and the object goes back when that folder left. A move with no answer cannot
+ask. Two orders lead there:
+
+- Another device replaces the folder that the move names, in the seconds before the move
+  lands. Whatever moves is in the trash then: a file, or a folder with everything in it,
+  also what the other device saved there a moment before.
+- The first move gets no answer. The user moves the folder on, and removes the one that
+  the move named. Google Drive makes the first move after that.
+
+Every device reads this as a removal by somebody. So the Google Drive provider keeps a
+record of each move that gives an object another folder, as it does for a compared
+deletion (§The end of a compared deletion), in the same place. It holds the id of the
+object, its place before the move, and the op-id and the folder of each move with no
+known outcome: 16 at most, without the ways back. It stays within the length of an entry
+of `state_entries`: the oldest way back goes first, and never the move whose op-id the
+object has. The provider reads the object by its id at the next poll after a move with
+no answer, and when the feed shows the object with the op-id of a move on the record. A
+look at an object with that op-id takes the move off the record, so a move has two looks
+at most. Any other change of the object costs no request.
+
+The object goes back to its place before the move only when all of this holds: it has the
+op-id of a move on the record, it is in the folder that this move names, nobody put the
+object itself in the trash, and that folder is in the trash. When its own folder left too,
+the folder that its path names now takes it, and is made again when there is none. When
+another object has its name, it gets the name of a copy next to it (`~conflict-replaced`),
+as after a compared deletion. A folder that only got another name or place keeps the
+object, as it does after a move with an answer. An object that a person moved out of the
+cloud folder stays there.
+
+*A late move of something that was removed.* Each move takes its object out of the trash.
+When the first move of a folder gets no answer, the files can go up again one by one into
+a new folder, and the old one goes to the trash. The late move then brings the old folder
+back, next to the new one with the same name. The older folder takes the name, and each
+file of the new one would read as removed. So no removal ends a record. When a look finds
+the object with the op-id of that late move, and another live object has its name, the one
+that came back gets the name of a copy. It does not go to the trash again: one to two
+seconds after a folder, Google Drive also brings back the files that were removed from it
+before, and nothing tells them from new ones.
+
+The way back, and the name of a copy, is a move like each other one. It has an op-id of
+its own (`<op-id>-home<time>`), it goes on the record before its request, and it asks
+for its folder after the answer. When that folder left too, the next poll finds the
+object and goes on. Google Drive can also refuse the request, for a minute or for hours,
+and a read before it can fail. So the next look rests for 5 seconds, and after each
+failure in a row twice as long, up to an hour. Only a request that went out counts as a
+try: a device with a bad connection, or one that was away for days, spends none, and its
+record stays until the object is back, for 30 days at most. After 32 tries, which last
+for about a day, the record ends. The object stays in the trash of Google Drive then. A
+warning in the log names its path and says to take it out by hand within 30 days,
+because Google Drive removes it for good after that.
+
+The record ends when the answer comes and the folder was there after it, when Google Drive
+refuses the move, when a look finds the object in a folder that is there or where another
+act put it, and when the object is gone for good. With earlier moves still open, the record goes on with those. It
+ends 24 hours after the last request, with one more look, or after 30 days while Google
+Drive cannot be reached. A new name in the same folder leaves no record. The engine has a
+record of its own of a move that is out (`move.unrecorded.<hash of the id>`), for a stop
+of the daemon before the one of the provider is stored: the first tick of the next start
+tells the provider (`note_unrecorded_move`).
+
+*What a user can see.* When another device removes the folder that a move named, between
+the landing and the first look, the object comes back although that device removed it
+with the folder. Google Drive does not say when a folder went to the trash, so the two
+orders look the same, and keeping data wins. When the folder was still there at the
+look, the object belongs to it from then on: somebody who removes that folder later
+removes the object with it, as after a move with an answer. A folder that goes back out
+of the trash can hold files again that the user had removed from it in the last 30 days,
+and so can the folder with the name of a copy. When the look fails, or more than 8
+objects wait for one, the engine can hear of the page first and send the files up again:
+the folder is at both places then. In the one-way modes the provider keeps the record
+too. A `push-only` mirror then moves or removes the object again. When another device
+gives the object another place before a late move lands, the object goes back to the
+place that this device knew.
 
 **A removal of this device that got no answer.** Google Drive can carry out a
 removal after its answer was lost, and the daemon can stop between the request

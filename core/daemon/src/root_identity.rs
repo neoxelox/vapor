@@ -1253,7 +1253,7 @@ pub fn adopt_cloud_on(
             }
             state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
             dropped = Some((rows, state_db.withdraw_path_questions(now)?));
-            state_db.forget_what_removals_saw()?;
+            state_db.forget_what_was_out_in_the_folder_before()?;
         }
         crate::left_cloud_folders::note_the_one_before(
             state_db, provider, cloud_root, identity, now,
@@ -4687,10 +4687,11 @@ mod tests {
         }
     }
 
-    /// A removal that was out when the daemon stopped was in the cloud folder of that
-    /// time. The provider hears of it, unless the profile takes another folder.
+    /// A removal and a move that were out when the daemon stopped were in the cloud
+    /// folder of that time. The provider hears of them, unless the profile takes another
+    /// folder. The record of a file stays then too: the request can still land.
     #[test]
-    fn a_removal_in_the_cloud_folder_before_is_told_to_nobody() {
+    fn a_removal_and_a_move_in_the_cloud_folder_before_are_told_to_nobody() {
         for (takes_another, told) in [(false, 1), (true, 0)] {
             let temp = TempDir::new().expect("temp");
             let mut state_db = db(&temp);
@@ -4701,11 +4702,19 @@ mod tests {
             adopt(&mut state_db, "/one");
             let seen = crate::state_db::SeenObject::file("a.txt");
             (state_db.record_removal_asked("id-1", "op-1", seen, at(2))).expect("record");
+            let paths = (Path::new("/w/docs"), Path::new("/w/old/docs"));
+            (state_db.record_folder_move_asked("id-2", "op-2", paths, at(2))).expect("record");
+            let paths = (Path::new("/w/b.txt"), Path::new("/w/copy.txt"));
+            (state_db.record_move_asked("id-3", "op-3", paths, at(2))).expect("record");
             if takes_another {
                 adopt(&mut state_db, "/two");
             }
             let cut_off = state_db.removals_that_a_stop_cut_off(at(3)).expect("read");
             assert_eq!(cut_off.len(), told, "another folder: {takes_another}");
+            let cut_off = state_db.moves_that_a_stop_cut_off(at(3)).expect("read");
+            assert_eq!(cut_off.len(), 2 * told, "another folder: {takes_another}");
+            let keeps_a_file = |id: &str| state_db.move_asked(id).expect("read").is_some();
+            assert_eq!((keeps_a_file("id-2"), keeps_a_file("id-3")), (false, true));
             assert!(state_db.removal_is_asked("id-1").expect("read"));
         }
     }

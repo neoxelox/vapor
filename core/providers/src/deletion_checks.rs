@@ -50,6 +50,10 @@ const LANDS_WITHIN: Duration =
 /// device slept before it went out. A shorter one keeps its time, which costs some
 /// minutes of its day, and no second record.
 const TOOK_LONG: Duration = Duration::from_secs(5 * 60);
+/// The first and the longest time without a look after work that failed: a cloud can
+/// refuse the requests of an account for a minute, or fail for hours.
+pub(crate) const FIRST_REST: Duration = Duration::from_secs(5);
+const LONGEST_REST: Duration = Duration::from_secs(60 * 60);
 
 /// What a provider stores for one compared deletion.
 pub(crate) trait DeletionRecord: Clone + Serialize + DeserializeOwned {
@@ -75,6 +79,11 @@ pub(crate) trait DeletionRecord: Clone + Serialize + DeserializeOwned {
         false
     }
     fn set_noted_at_ms(&mut self, _noted_at_ms: u64) {}
+    /// Logs that the check ends with its object maybe still in the trash of the
+    /// cloud, and `why` it ends.
+    fn log_the_end(&self, why: &str) {
+        log_left_in_the_trash(self.path(), why);
+    }
 }
 
 #[derive(Debug)]
@@ -86,11 +95,13 @@ struct Open<R> {
     /// The last look found the object at its place, so the request can
     /// still land. No look is made until the feed names the object.
     waits: bool,
+    /// Since when, and for how long, no look is made ([`rest_after_a_failure`]).
+    rests: Option<(u64, Duration)>,
 }
 
 /// What a look at the object of a check found.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Look {
+pub(crate) enum Look<R> {
     /// The comparison ended, or it has nothing to compare any more.
     Ended,
     /// The request of a deletion took out what nobody compared, and the comparison
@@ -99,6 +110,12 @@ pub(crate) enum Look {
     /// The object is not in the trash by a request. The request of the
     /// deletion did not land, or it lands later.
     CanStillLand,
+    /// The same, and the check goes on with this record.
+    GoesOnAs(R),
+    /// The object is not where it belongs, and the caller acts on that after the look.
+    /// Until then the record stays, however old it is: the work can fail, and the daemon
+    /// can stop.
+    HasWork,
 }
 
 /// The open checks of one provider, and what the daemon has not been
@@ -135,7 +152,8 @@ pub(crate) fn lock<R>(checks: &SharedChecks<R>) -> MutexGuard<'_, DeletionChecks
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn text_of<R: Serialize>(record: &R) -> String {
+/// The text of `record`, as the daemon stores it.
+pub(crate) fn text_of<R: Serialize>(record: &R) -> String {
     serde_json::to_string(record).expect("a record serializes")
 }
 
@@ -177,6 +195,11 @@ fn is_older_than(age: Duration, noted_at_ms: u64, now: SystemTime) -> bool {
 impl<R: DeletionRecord> DeletionChecks<R> {
     pub(crate) fn take_changes(&mut self) -> Vec<FollowUpChange> {
         std::mem::take(&mut self.changes)
+    }
+
+    /// Whether no more check can open.
+    pub(crate) fn is_full(&self) -> bool {
+        self.open.len() >= OPEN_MAX
     }
 
     /// The records of the checks that are open.
@@ -228,6 +251,7 @@ impl<R: DeletionRecord> DeletionChecks<R> {
             attempts: 0,
             busy: false,
             waits: false,
+            rests: None,
         });
         Ok(())
     }
@@ -253,6 +277,21 @@ impl<R: DeletionRecord> DeletionChecks<R> {
             self.open.insert(left, open);
         }
         self.changes.push(FollowUpChange::Finished(key.to_string()));
+    }
+
+    /// The check `key` waits on, as `record` from now on. The new record is told first,
+    /// so a stop between the two finds one.
+    fn goes_on_as(&mut self, key: &str, record: R) {
+        let Some(mut open) = self.open.remove(key) else {
+            return;
+        };
+        let new_key = text_of(&record);
+        (open.record, open.busy, open.waits) = (record, false, true);
+        if new_key != key {
+            self.changes.push(FollowUpChange::Started(new_key.clone()));
+            self.changes.push(FollowUpChange::Finished(key.to_string()));
+        }
+        self.open.insert(new_key, open);
     }
 
     fn release(&mut self, key: &str) {
@@ -298,12 +337,12 @@ impl<R: DeletionRecord> OpenCheck<R> {
             .collect();
         if before.iter().any(|(_, busy, _)| *busy) {
             return Err(ProviderError::transient(
-                "the check of an earlier deletion of this object runs; the deletion waits",
+                "the check of an earlier request for this object runs; the new one waits",
             ));
         }
-        if before.is_empty() && state.open.len() >= OPEN_MAX {
+        if before.is_empty() && state.is_full() {
             return Err(ProviderError::transient(
-                "too many deletions wait for the end of their comparison; the deletion waits",
+                "too many requests wait for the end of their check; the new one waits",
             ));
         }
         // The deletion found the object under its name, so it is out
@@ -328,6 +367,7 @@ impl<R: DeletionRecord> OpenCheck<R> {
                 attempts: 0,
                 busy: true,
                 waits: false,
+                rests: None,
             },
         );
         Ok(Self {
@@ -444,13 +484,39 @@ pub(crate) fn look_again_at<R: DeletionRecord>(
     any
 }
 
+/// The work that a look at `object` found failed ([`Look::HasWork`]). Its check goes on as
+/// `record` says. No look is made for the time that comes with it, also when the feed
+/// names the object. After failures in a row the wait doubles, up to [`LONGEST_REST`].
+pub(crate) fn rest_after_a_failure<R: DeletionRecord>(
+    checks: &SharedChecks<R>,
+    object: &str,
+    record: impl FnOnce(&R) -> (R, Duration),
+) {
+    let mut state = lock(checks);
+    let is_of_it = |open: &Open<R>| !open.busy && open.record.object() == Some(object);
+    let of_it = (state.open.iter()).find(|(_, open)| is_of_it(open));
+    let Some((key, last, (record, at_least))) =
+        of_it.map(|(key, open)| (key.clone(), open.rests, record(&open.record)))
+    else {
+        return;
+    };
+    let doubled = last.map_or(FIRST_REST, |(_, last)| last.saturating_mul(2));
+    let rest = doubled.max(at_least).min(LONGEST_REST);
+    let new_key = text_of(&record);
+    state.goes_on_as(&key, record);
+    if let Some(open) = state.open.get_mut(&new_key) {
+        open.waits = false;
+        open.rests = Some((millis_of(crate::time::wall()), rest));
+    }
+}
+
 /// Works on the checks that are due, at most [`PER_POLL`], from the
 /// one after the last check of the poll before: `check` ends the
 /// comparison of one record, or finds that a request can still land
 /// ([`Look`]). A changes poll calls it, on a worker.
 pub(crate) fn settle<R: DeletionRecord>(
     checks: &SharedChecks<R>,
-    mut check: impl FnMut(&R) -> Result<Look, ProviderError>,
+    mut check: impl FnMut(&R) -> Result<Look<R>, ProviderError>,
 ) {
     let now = crate::time::wall();
     let due: Vec<(String, R)> = {
@@ -472,7 +538,9 @@ pub(crate) fn settle<R: DeletionRecord>(
             .iter()
             .filter(|(_, open)| {
                 let is_over = is_older_than(LANDS_WITHIN, open.record.noted_at_ms(), now);
-                !open.busy && (!open.waits || is_over)
+                let rests =
+                    (open.rests).is_some_and(|(since, wait)| !is_older_than(wait, since, now));
+                !open.busy && !rests && (!open.waits || is_over)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -503,8 +571,10 @@ pub(crate) fn settle<R: DeletionRecord>(
         let mut state = lock(checks);
         match checked {
             Ok(Look::Ended) => state.end(&key),
+            Ok(Look::HasWork) => state.release(&key),
             Ok(_) if is_older_than(LANDS_WITHIN, record.noted_at_ms(), now) => state.end(&key),
             Ok(Look::CameBack) => state.one_is_done(&key),
+            Ok(Look::GoesOnAs(record)) => state.goes_on_as(&key, record),
             Ok(Look::CanStillLand) => {
                 if let Some(open) = state.open.get_mut(&key) {
                     open.busy = false;
@@ -524,13 +594,10 @@ pub(crate) fn settle<R: DeletionRecord>(
                     open.attempts += 1;
                 }
                 if open.attempts >= ATTEMPTS {
-                    log_left_in_the_trash(
-                        record.path(),
-                        &format!(
-                            "it failed {ATTEMPTS} times, the last time with: {}",
-                            error.message
-                        ),
-                    );
+                    record.log_the_end(&format!(
+                        "it failed {ATTEMPTS} times, the last time with: {}",
+                        error.message
+                    ));
                     state.end(&key);
                 }
             }
@@ -557,7 +624,7 @@ pub(crate) fn log_left_in_the_trash(path: &str, why: &str) {
 }
 
 fn log_out_of_date<R: DeletionRecord>(record: &R) {
-    log_left_in_the_trash(record.path(), "it is 30 days old");
+    record.log_the_end("it is 30 days old");
 }
 
 #[cfg(test)]

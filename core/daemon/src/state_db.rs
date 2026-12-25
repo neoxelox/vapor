@@ -2354,8 +2354,55 @@ impl DurableStateDb {
             op_id: op_id.to_string(),
             from: path_to_text(from)?,
             to: path_to_text(to)?,
+            is_folder: false,
+            is_elsewhere: false,
         };
         self.put_on_record(id, asked, now)
+    }
+
+    /// The same for the move of the folder `id`. No file loses its object by it, so
+    /// the record is only for a stop while the request is out
+    /// ([`Self::moves_that_a_stop_cut_off`]).
+    pub fn record_folder_move_asked(
+        &mut self,
+        id: &str,
+        op_id: &str,
+        (from, to): (&Path, &Path),
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let asked = AskedMove {
+            op_id: op_id.to_string(),
+            from: path_to_text(from)?,
+            to: path_to_text(to)?,
+            is_folder: true,
+            is_elsewhere: false,
+        };
+        self.put_on_record(id, asked, now)
+    }
+
+    /// The moves that were out when the daemon stopped, the oldest first. They count as
+    /// back from now on, so the caller tells the provider of them in the same write.
+    pub fn moves_that_a_stop_cut_off(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<Vec<MoveCutOff>, StateDbError> {
+        let mut cut_off = Vec::new();
+        for (_, record) in self.entries_before::<AskedMove>(None)? {
+            let Some(record) = record else {
+                continue;
+            };
+            let is_told = |sent: &&Sent<AskedMove>| sent.is_out && !sent.request.is_elsewhere;
+            for sent in record.requests.iter().rev().filter(is_told) {
+                cut_off.push(MoveCutOff {
+                    id: record.id.clone(),
+                    op_id: sent.request.op_id.clone(),
+                    from: PathBuf::from(&sent.request.from),
+                    to: PathBuf::from(&sent.request.to),
+                });
+            }
+            self.came_back::<AskedMove>(&record.id, None, now)?;
+        }
+        Ok(cut_off)
     }
 
     /// The moves by which this device asked for the cloud object `id`, and whose
@@ -2391,6 +2438,7 @@ impl DurableStateDb {
                         .requests
                         .iter()
                         .map(|sent| &sent.request)
+                        .filter(|tried| !tried.is_folder)
                         .any(|tried| tried.to != path && (id.is_some() || tried.from == path))
             }))
     }
@@ -2450,16 +2498,30 @@ impl DurableStateDb {
     }
 
     /// The profile takes another cloud folder, and what this device saw of an object is
-    /// about the one before: the provider hears of no removal there. A removal of a file
-    /// whose job still runs stays out, and nothing asks for the one of a folder.
-    pub fn forget_what_removals_saw(&mut self) -> Result<(), StateDbError> {
-        for (_, record) in self.entries_before::<AskedRemoval>(None)? {
+    /// about the one before: the provider hears of no removal and of no move there. A
+    /// request for a file whose job still runs stays out, and nothing asks for the one
+    /// of a folder.
+    pub fn forget_what_was_out_in_the_folder_before(&mut self) -> Result<(), StateDbError> {
+        self.keep_on_record(AskedMove::keeps_a_file_of_another_folder)?;
+        self.keep_on_record(AskedRemoval::keeps_a_file_without_its_look)
+    }
+
+    /// Keeps the requests of one kind that `keeps` says yes to, with the time of their
+    /// entries. An entry that would get longer than an entry can be stays as it is.
+    fn keep_on_record<R: Request>(
+        &mut self,
+        keeps: impl Fn(&mut R) -> bool,
+    ) -> Result<(), StateDbError> {
+        for (_, record) in self.entries_before::<R>(None)? {
             let Some(record) = record else {
                 continue;
             };
-            if let Some((mut record, at)) = self.entry_on_record::<AskedRemoval>(&record.id)? {
-                (record.requests).retain_mut(|sent| sent.request.keeps_a_file_without_its_look());
-                self.write_on_record(&record, at)?;
+            if let Some((mut record, at)) = self.entry_on_record::<R>(&record.id)? {
+                (record.requests).retain_mut(|sent| keeps(&mut sent.request));
+                match self.write_on_record(&record, at) {
+                    Err(StateDbError::InvalidStateValue(_)) => {}
+                    written => written?,
+                }
             }
         }
         Ok(())
@@ -2576,18 +2638,13 @@ impl DurableStateDb {
         self.came_back::<AskedRemoval>(id, Some(op_id), now)
     }
 
-    /// The same for each request that was out when the daemon stopped. Asked at the
-    /// start, before any job runs. The provider hears of a removal first
-    /// ([`Self::removals_that_a_stop_cut_off`]).
-    pub fn requests_came_back_at_a_start(&mut self, now: SystemTime) -> Result<(), StateDbError> {
-        self.all_came_back::<AskedMove>(now)?;
-        self.all_came_back::<AskedUpload>(now)
-    }
-
-    fn all_came_back<R: Request>(&mut self, now: SystemTime) -> Result<(), StateDbError> {
-        for (_, record) in self.entries_before::<R>(None)? {
+    /// The same for each upload that was out when the daemon stopped. Asked at the
+    /// start, before any job runs. The provider hears of a move and of a removal first
+    /// ([`Self::moves_that_a_stop_cut_off`], [`Self::removals_that_a_stop_cut_off`]).
+    pub fn uploads_came_back_at_a_start(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        for (_, record) in self.entries_before::<AskedUpload>(None)? {
             if let Some(record) = record {
-                self.came_back::<R>(&record.id, None, now)?;
+                self.came_back::<AskedUpload>(&record.id, None, now)?;
             }
         }
         Ok(())
@@ -3129,6 +3186,28 @@ pub struct AskedMove {
     from: String,
     /// The path of the file that asked for it.
     to: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_folder: bool,
+    /// The move was in the cloud folder that the profile had before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_elsewhere: bool,
+}
+
+impl AskedMove {
+    fn keeps_a_file_of_another_folder(&mut self) -> bool {
+        self.is_elsewhere = true;
+        !self.is_folder
+    }
+}
+
+/// A move that was out when the daemon stopped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveCutOff {
+    /// The cloud object.
+    pub id: String,
+    pub op_id: String,
+    pub from: PathBuf,
+    pub to: PathBuf,
 }
 
 impl Request for AskedMove {
@@ -3140,6 +3219,11 @@ impl Request for AskedMove {
 
     fn paths(&self) -> Vec<&str> {
         vec![&self.from, &self.to]
+    }
+
+    /// The provider has a record of its own by now, and this one keeps a file here.
+    fn comes_back(&mut self) -> bool {
+        !self.is_folder
     }
 }
 
@@ -9160,7 +9244,18 @@ mod tests {
         };
         (state_db.record_move_asked("x", "op3", (file, two), hour(0))).expect("record");
         // The daemon stops while that move is out, and starts a day later.
-        (state_db.requests_came_back_at_a_start(hour(30))).expect("the next start");
+        let cut_off = (state_db.moves_that_a_stop_cut_off(hour(30))).expect("the next start");
+        let op3 = MoveCutOff {
+            id: "x".to_string(),
+            op_id: "op3".to_string(),
+            from: file.to_path_buf(),
+            to: two.to_path_buf(),
+        };
+        assert_eq!(cut_off, [op3]);
+        assert_eq!(
+            state_db.moves_that_a_stop_cut_off(hour(30)).expect("told"),
+            []
+        );
         has_a_row(&mut state_db, file, Some("x"));
         (state_db.end_requests_that_an_object_outlived("x", file, hour(54))).expect("look");
         assert!(asked(&state_db).is_some(), "it went out before the start");
