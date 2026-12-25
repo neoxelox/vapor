@@ -3910,6 +3910,7 @@ impl DaemonRuntime {
         );
         let now = clock.now_system();
         let recovered_count = state_db.recover_leased(now)?;
+        state_db.requests_came_back_at_a_start(now)?;
         match state_db.prune_failed_intents(now) {
             Ok(pruned) if pruned > 0 => logging::info(
                 "Pruned terminally-failed intents past the retention window / cap",

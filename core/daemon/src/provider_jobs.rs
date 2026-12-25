@@ -27,7 +27,7 @@
 //! - **Threaded** (production): jobs run on lazily-spawned worker
 //!   threads, capped at [`constants::engine::PROVIDER_JOB_WORKERS_MAX`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, channel};
@@ -910,6 +910,15 @@ struct QueuedJob {
     /// The time of the thread that dispatched the job.
     #[cfg(test)]
     ahead: std::time::Duration,
+    /// The request of the job, when the state database has it on record.
+    on_record: Option<RequestOut>,
+}
+
+/// A request on record: the cloud object that it is for, and its op-id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RequestOut {
+    pub object: String,
+    pub op_id: String,
 }
 
 enum PoolMode {
@@ -934,6 +943,11 @@ pub(crate) struct ProviderJobPool {
     /// Uploads, and moves with a record, dispatched while a hold is on, in
     /// their order. They go to the workers at [`Self::release_held`].
     held: Option<Vec<QueuedJob>>,
+    /// The requests on record whose jobs did not end yet, by the intent and the
+    /// generation of the job.
+    out: HashMap<(i64, u64), RequestOut>,
+    /// The requests on record whose jobs ended with no word of the outcome.
+    with_no_outcome: Vec<RequestOut>,
     /// How many jobs that make a change were dispatched: those that ask
     /// for the ignore rules first ([`JobContext::rules_are_unknown`]).
     #[cfg(test)]
@@ -950,6 +964,8 @@ impl ProviderJobPool {
                 pending: VecDeque::new(),
             },
             held: None,
+            out: HashMap::new(),
+            with_no_outcome: Vec::new(),
             #[cfg(test)]
             changes_sent: 0,
         }
@@ -975,6 +991,8 @@ impl ProviderJobPool {
                 in_flight: 0,
             },
             held: None,
+            out: HashMap::new(),
+            with_no_outcome: Vec::new(),
             #[cfg(test)]
             changes_sent: 0,
         }
@@ -1054,18 +1072,34 @@ impl ProviderJobPool {
 
     pub fn dispatch(&mut self, intent_id: i64, context: JobContext, kind: ProviderJobKind) {
         let has_a_record = matches!(kind, ProviderJobKind::Upload(_));
-        self.send(intent_id, context, kind, has_a_record);
+        self.send(intent_id, context, kind, has_a_record, None);
     }
 
-    /// [`Self::dispatch`] for a move or a removal that this tick wrote a record
-    /// of.
+    /// [`Self::dispatch`] for a job of a request that is on record as `request`: a
+    /// move, a removal, an upload, or the next part of an upload that waited.
     pub fn dispatch_recorded(
         &mut self,
         intent_id: i64,
         context: JobContext,
         kind: ProviderJobKind,
+        request: RequestOut,
     ) {
-        self.send(intent_id, context, kind, true);
+        // The next part of an upload goes on under the record of its first one.
+        let is_new = !matches!(kind, ProviderJobKind::ResumeTransfer { .. });
+        self.send(intent_id, context, kind, is_new, Some(request));
+    }
+
+    /// An upload that waits between two parts is given up, so no job of `request`
+    /// ends any more.
+    pub fn give_up_between_two_parts(&mut self, request: RequestOut) {
+        self.with_no_outcome.push(request);
+    }
+
+    /// The requests on record whose jobs ended since the last call, and that nobody
+    /// heard the outcome of: the answer did not say it, the job ended in a panic, or
+    /// the daemon had given the job up. Asked for after each [`Self::harvest`].
+    pub fn take_requests_with_no_outcome(&mut self) -> Vec<RequestOut> {
+        std::mem::take(&mut self.with_no_outcome)
     }
 
     fn send(
@@ -1074,6 +1108,7 @@ impl ProviderJobPool {
         context: JobContext,
         kind: ProviderJobKind,
         has_a_record: bool,
+        on_record: Option<RequestOut>,
     ) {
         #[cfg(test)]
         {
@@ -1087,6 +1122,7 @@ impl ProviderJobPool {
             kind,
             #[cfg(test)]
             ahead: vapor_providers::time::ahead(),
+            on_record,
         };
         if has_a_record && let Some(held) = &mut self.held {
             held.push(job);
@@ -1095,7 +1131,10 @@ impl ProviderJobPool {
         self.start(job);
     }
 
-    fn start(&mut self, job: QueuedJob) {
+    fn start(&mut self, mut job: QueuedJob) {
+        if let Some(request) = job.on_record.take() {
+            self.out.insert((job.intent_id, job.generation), request);
+        }
         match &mut self.mode {
             PoolMode::Inline { pending } => {
                 let outcome = run_job(job, &self.gates);
@@ -1152,7 +1191,13 @@ impl ProviderJobPool {
         };
         let mut live = Vec::with_capacity(drained.len());
         for job in drained {
-            if job.generation == current {
+            let is_live = job.generation == current;
+            if let Some(request) = self.out.remove(&(job.intent_id, job.generation))
+                && !(is_live && job.outcome.tells_what_a_request_did())
+            {
+                self.with_no_outcome.push(request);
+            }
+            if is_live {
                 live.push(job);
             } else if let ProviderJobOutcome::TransferHeld { mut session, .. } = job.outcome {
                 session.abort();
@@ -1236,6 +1281,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         kind,
         #[cfg(test)]
         ahead,
+        on_record: _,
     } = job;
     #[cfg(test)]
     vapor_providers::time::run_ahead_by(ahead);
@@ -1589,6 +1635,29 @@ fn with_displaced_hash(
 }
 
 impl ProviderJobOutcome {
+    /// Whether the outcome of a request is known: the cloud made it, refused it, or
+    /// took it back, or the ignore rules stopped it before it went out. After any
+    /// other answer the cloud can have made it before the step that failed, or make it
+    /// later. An answer of a job that sent nothing can be among them. An upload that
+    /// waits between two parts is out still, and its next job brings the outcome.
+    pub(crate) fn tells_what_a_request_did(&self) -> bool {
+        use vapor_shared::ProviderErrorKind::{
+            FolderGone, NotFound, Permanent, PreconditionFailed,
+        };
+        match self {
+            Self::Move(Ok(()))
+            | Self::RemoteDelete(Ok(_))
+            | Self::TransferCompleted { .. }
+            | Self::TransferHeld { .. }
+            | Self::RulesNotKnown => true,
+            Self::Move(Err(error)) => matches!(
+                error.kind,
+                FolderGone | NotFound | PreconditionFailed | Permanent
+            ),
+            _ => false,
+        }
+    }
+
     /// The outcome for a caller that does the same after each refusal of a
     /// move.
     pub(crate) fn with_each_refusal_of_a_move_alike(self) -> Self {
@@ -3038,6 +3107,7 @@ mod tests {
                 folder_known: None,
                 rests_on: None,
             },
+            request_out("op-move"),
         );
         assert!(pool.harvest().is_empty(), "both wait");
         pool.discard_held();
@@ -3045,7 +3115,97 @@ mod tests {
         pool.hold_recorded();
         pool.release_held();
         assert!(pool.harvest().is_empty());
+        assert_eq!(pool.take_requests_with_no_outcome(), []);
         assert_eq!(provider.upload_calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn request_out(op_id: &str) -> RequestOut {
+        RequestOut {
+            object: "id-1".to_string(),
+            op_id: op_id.to_string(),
+        }
+    }
+
+    /// Each request on record comes back one time when its job ended and nobody heard
+    /// the outcome. An answer that says the outcome gives nothing back, unless the
+    /// daemon gave the job up.
+    #[test]
+    fn a_request_comes_back_when_nobody_heard_its_outcome() {
+        use vapor_shared::ProviderErrorKind::{Permanent, Transient};
+        let temp = tempfile::TempDir::new().expect("temp");
+        let there: Arc<dyn Provider> = Arc::new(
+            vapor_providers::FilesystemProvider::with_root(temp.path()).expect("provider"),
+        );
+        for (what, gives_up, comes_back) in [
+            ("removed", false, false),
+            ("removed", true, true),
+            ("panic", false, true),
+            ("panic", true, true),
+        ] {
+            std::fs::write(temp.path().join("a.txt"), b"a").expect("file");
+            let provider = match what {
+                "panic" => Arc::new(StubProvider::panicking()) as Arc<dyn Provider>,
+                _ => there.clone(),
+            };
+            let waker = Arc::new(TickWaker::default());
+            let mut pool = ProviderJobPool::threaded(1, Some(waker.clone()));
+            let removal = ProviderJobKind::RemoteDelete {
+                remote_path: RemotePath::root().join("a.txt").expect("path"),
+                op_id: "op".to_string(),
+                seen: None,
+            };
+            // The job runs already when the daemon gives it up, right before it asks
+            // the cloud.
+            let (runs, goes_on) = (channel(), channel::<()>());
+            let gate = Mutex::new(goes_on.1);
+            let context = JobContext {
+                rules_are_unknown: Some(Box::new(move || {
+                    runs.0.send(()).expect("the test waits");
+                    let _ = gate.lock().expect("gate").recv();
+                    false
+                })),
+                ..context(provider)
+            };
+            pool.dispatch_recorded(7, context, removal, request_out("op"));
+            runs.1.recv().expect("it runs");
+            if gives_up {
+                pool.abort_in_flight();
+            }
+            drop(goes_on.0);
+            let mut ended = 0;
+            for _ in 0..1_000 {
+                ended += pool.harvest().len();
+                if pool.in_flight() == 0 {
+                    break;
+                }
+                waker.wait_timeout(Duration::from_millis(50));
+            }
+            assert_eq!(ended, usize::from(!gives_up), "{what}");
+            assert_eq!(temp.path().join("a.txt").exists(), what == "panic");
+            let back = pool.take_requests_with_no_outcome();
+            let wanted = comes_back.then(|| request_out("op"));
+            assert_eq!(back, Vec::from_iter(wanted), "{what}, given up: {gives_up}");
+            assert_eq!(pool.take_requests_with_no_outcome(), []);
+        }
+        for (answer, is_known) in [
+            (ProviderJobOutcome::Move(Ok(())), true),
+            (ProviderJobOutcome::RulesNotKnown, true),
+            (ProviderJobOutcome::Cancelled, false),
+            (move_failed(Permanent), true),
+            (move_failed(Transient), false),
+            // The step after a removal can fail with each kind of error.
+            (removal_failed(Permanent), false),
+        ] {
+            assert_eq!(answer.tells_what_a_request_did(), is_known);
+        }
+    }
+
+    fn move_failed(kind: vapor_shared::ProviderErrorKind) -> ProviderJobOutcome {
+        ProviderJobOutcome::Move(Err(ProviderError::new(kind, "no")))
+    }
+
+    fn removal_failed(kind: vapor_shared::ProviderErrorKind) -> ProviderJobOutcome {
+        ProviderJobOutcome::RemoteDelete(Err(ProviderError::new(kind, "no")))
     }
 
     #[test]

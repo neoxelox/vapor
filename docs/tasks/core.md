@@ -470,33 +470,25 @@ Vapor's trash off, such a file is gone at once.
       there, and nothing tells a folder. Done when a test holds each of the
       five on a pretended share, and a run on a real SMB and a real NFS share
       shows no lost file. 2026-12-24.
-- [ ] P-225 (fault) Keep the record of a removal or a move also when nobody
-      waits for its answer any more. While a record is open, a file whose
-      object went by a request of this device goes up again. A record ends
-      too early when all of this comes together: the device sleeps for a
-      day between the record and the request, the request goes out after
-      that and its answer is lost, the file is back here, and a scan lists
-      the object before Google Drive carries the request out. Then the file
-      goes to the trash here, and its object is in the trash of Google
-      Drive for 30 days. Two orders lead there:
-      1. The daemon stops before the answer, and the file had no row in the
-         index, because the outcome of its upload was not known either. The
-         start finds the record of a removal by the row that names the
-         object, so it does not renew this one
-         (`renew_requests_of_leased_work` in `core/daemon/src/state_db.rs`).
-      2. The daemon gives up the job while it runs, for the answer to a
-         question about a root or for the merge of two new cloud folders
-         (`recover_leased` in `core/daemon/src/runtime.rs`). The pool drops
-         the answer, so it renews nothing. For the answer about a root, the
-         rows and the queue go before the records are renewed.
-
-      The idea: the record of a removal keeps the path of its file, and an
-      answer that comes after the job was given up still ends or renews the
-      record. Done when both orders have a test for a removal and for a
-      move that loses the file without the change. Found by the review of
-      the record of a removal, from reading the code, 2026-12-25. The limit
-      is in `docs/architecture/data-flow.md` (§A name or a place that the
-      cloud changed).
+- [ ] P-227 (fault) Find a version again that a late removal took, also
+      when the daemon crashes right after the request. Google Drive only.
+      Vapor looks at an object and asks for its removal. Another device
+      saves a new version into it between the two, and the answer is lost.
+      The provider keeps a check for that, and takes such a version out of
+      the trash again. The check is on the disk with the next save of a
+      tick, so a crash, a kill, or a power cut before that loses it. The
+      same end comes when the device sleeps for a day between the look and
+      the request: the check is too old then. The version is in the trash
+      of Google Drive for 30 days, and on no device. A quit is safe: it
+      waits for a removal that runs. The idea: the record of the engine is
+      on the disk before the request. When it also keeps what the look
+      saw, the start tells the provider of each removal that was out, as it
+      does for an upload with no known outcome
+      (`Provider::note_unrecorded_write`). A removed folder has no record
+      today, and a new file of another device can go with it. Done when a
+      test with a crash in that moment, for a file and for a folder, leaves
+      no version in the trash. A random run found it (seed 1200939),
+      2026-12-25.
 
 ### A file or a folder comes back, stays, or gets a second copy
 

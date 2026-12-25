@@ -2325,10 +2325,10 @@ record when its outcome is known:
   back;
 - the feed or a scan finds the object where its row is, and no file is at
   the old path here;
-- a listing that was asked for 24 hours after the last move of the object, or
-  later, shows the object where its row is. A path of the move with queued work, or
-  with a row that names no object, keeps the record. An object has 4 moves on
-  record at most.
+- a listing that was asked for 24 hours after the end of its job, or later, shows
+  the object where its row is. A path of the move with queued work, or with a row
+  that names no object, keeps the record. So does a move that is still out. An
+  object has 4 moves on record at most.
 
 Each move ends for itself, so an earlier one with no answer stays.
 
@@ -2379,7 +2379,8 @@ a move: `removal.unrecorded.<hash of the id>` in `state_entries`, written in the
 tick that sends the request, which goes out when that tick is saved. The record
 ends when the answer says that the cloud removed the object, or that the object is
 at its place, or when the ignore rules stop the request before it goes out. Each
-request ends for itself, so an earlier one with no answer stays. No error ends one:
+request ends for itself, so an earlier one with no answer stays. The answer that the
+cloud removed the object ends all of them. No error ends one:
 the provider can fail after the removal was made. The record also stays when this
 device drops the removal, and when it brings a newer version of the object down: the
 request can still land on that one. So the feed ends no record either. An object that
@@ -2387,9 +2388,16 @@ no row has can be on its way down at that moment.
 
 A record with no answer ends when a scan lists the object at the path of its row, 24
 hours after the request or later. Google Drive carries out no request that is older,
-so this one removed nothing. The time of a request is the one of its record, or of an
-answer that did not say the outcome, or of the start after a stop with the request in
-work: the device can sleep before the request goes out. The age alone ends nothing: a
+so this one removed nothing. The record says of each request whether it is still out.
+While it is, no listing ends it: the device can sleep before the request goes out. The
+24 hours of a request begin when its job ends and nobody heard the outcome. That is so
+for an answer that does not say it, for a job that ended in a panic, and for one that
+the daemon gave up, for the merge of two new cloud folders or for the answer to a
+question about a root. A start does the same for each request that was out at the
+stop. Each request has a time of its own. The records of moves and of saves (§Conflict
+handling, "A save of this device that the cloud makes late") say the same of each
+request, and an upload is out over all its parts, also while it waits between two of
+them. The age alone ends nothing: a
 device that slept for some days hears of the removal later than that. Nor does a scan
 that did not list the object, because it can have left out the folder, for example
 under a mounted disk. The record also stays while work is queued for the file. So a
@@ -2421,20 +2429,12 @@ request that takes one out fails.
 the record is open, the file goes up again one time. With a rename both names stay,
 and each further rename of the object leaves one more copy.
 
-*Limits.* Both need a device that sleeps for a day in the moment between the record of
-a removal and its request, and a request that loses its answer after that.
-
-- The daemon also loses the word that the request went out. It stops before the answer,
-  and the file had no row because the outcome of its upload was not known either. Or
-  it gives up the work of the profile, for the answer to a question about a root or
-  for the merge of two new cloud folders. The file is back by then, and a scan sees the
-  object before Google Drive carries the request out. Then the file goes to the trash
-  of this device, and its object is in the one of Google Drive. The user can take it
-  back from the first one for as long as Vapor keeps it (`trash.retentionDays`), and
-  from Google Drive for 30 days.
-- The device sleeps between the look of the provider at the object and the request that
-  follows it at once, and another device saves the file in that time. The new version
-  can stay in the trash of Google Drive for 30 days, and the user can take it out there.
+*A limit.* Another device saves the file between the look of the provider at the object
+and the request that follows it at once, and the answer of the request is lost. When the
+daemon crashes in that moment, before its next tick, the check of the provider is not on
+the disk. When the device sleeps for a day between the look and the request, the check
+is too old. Then the new version can stay in the trash of Google Drive for 30 days, and
+the user can take it out there.
 
 *A cloud with no ids for its files* (a cloud folder on a disk) has no such record.
 The removal is a call on the volume there, and its answer is not lost. After a stop
