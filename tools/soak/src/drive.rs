@@ -187,21 +187,11 @@ const DAEMON_REQUEST_LINE: &str = vapor_providers::gdrive::REQUEST_LOG_LINE;
 /// rotation set aside. Returns whether no line can be lost: rotation
 /// drops a file only once its oldest kept generation exists.
 fn each_log_line(log: &Path, mut each: impl FnMut(&str)) -> Result<bool, Failure> {
-    let generations = vapor_shared::constants::runtime::LOG_FILE_GENERATIONS;
-    let generation = |number: u32| {
-        let mut name = log.as_os_str().to_owned();
-        name.push(format!(".{number}"));
-        std::path::PathBuf::from(name)
-    };
-    for path in std::iter::once(log.to_path_buf()).chain((1..=generations).map(generation)) {
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        String::from_utf8_lossy(&bytes).lines().for_each(&mut each);
+    for text in vapor_e2e::logs::kept_texts(log)? {
+        text.lines().for_each(&mut each);
     }
-    Ok(!generation(generations).exists())
+    let oldest = vapor_shared::constants::runtime::LOG_FILE_GENERATIONS;
+    Ok(!vapor_shared::logging::rotated_path(log, oldest).exists())
 }
 
 /// The requests that the daemon sent to Google Drive, counted in its

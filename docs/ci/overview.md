@@ -68,8 +68,10 @@ GitHub Actions workflows are defined in `.github/workflows/`:
 - `soak.yml`: Tier S, a release gate and on demand, never a PR gate: a
   matrix of soak cells (mode, load, faults, throttle) over
   `macos-latest` and `ubuntu-latest`, each uploading its report,
-  status, op log, model, and daemon log as the `soak-<os>-<cell>`
-  artifact. The disk-full fault is macOS-only (its image comes from
+  status, op log, model, and every part of the daemon log as the
+  `soak-<os>-<cell>` artifact. It has no concurrency group: a group keeps
+  one waiting run and cancels the others, so a run by hand could cancel
+  the soak of a release. The disk-full fault is macOS-only (its image comes from
   `hdiutil`), so Linux runs that cell without it. Each cell runs with `--no-skip`. The cells that a runner
   cannot run are excluded from the matrix, so a skip means that a runner
   changed, for example that the driver no longer knows it as a virtual

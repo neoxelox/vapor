@@ -20,6 +20,7 @@ use vapor_e2e::runner::{self, RunPaths};
 use vapor_e2e::sandbox::{Home, Sandbox};
 use vapor_e2e::scenario::{SHUTDOWN_GRACE, STARTUP_TIMEOUT};
 use vapor_e2e::wait;
+use vapor_shared::logging::rotated_path;
 
 use crate::Failure;
 use crate::drive::{DriveCloud, Outcome};
@@ -223,6 +224,8 @@ pub struct Driver {
     faults: Vec<FaultRecord>,
     violations: Vec<Violation>,
     daemon_errors: Vec<String>,
+    /// The log files that the daemon set aside, kept for the whole run.
+    set_aside_logs: SetAsideLogs,
     warnings_seen: std::collections::BTreeSet<String>,
     /// From when to when the driver held the cloud volume full, in
     /// Unix ms: from the fill to the end of the phase. The last span is
@@ -435,6 +438,7 @@ impl Driver {
         let status_path = root.join("soak-status.json");
         let report_path = root.join("soak-report.json");
         let model_path = root.join("model.json");
+        let set_aside_logs = SetAsideLogs::new(root.join("daemon-logs"))?;
         let op_log = fs::File::options()
             .create(true)
             .append(true)
@@ -468,6 +472,7 @@ impl Driver {
             faults: Vec::new(),
             violations: Vec::new(),
             daemon_errors: Vec::new(),
+            set_aside_logs,
             warnings_seen: std::collections::BTreeSet::new(),
             full_cloud_spans: Vec::new(),
             ops_done: 0,
@@ -697,6 +702,29 @@ impl Driver {
         true
     }
 
+    /// What the daemon does when the driver gives up. A wait that ended in
+    /// vain can mean that the daemon ended, that it stands still, or that
+    /// the driver looked in the wrong place.
+    fn daemon_at_the_end(&mut self) -> String {
+        let Some(daemon) = self.daemon.as_mut() else {
+            return "the driver had started no daemon or had stopped it".to_string();
+        };
+        if let Some(status) = daemon.exit_status() {
+            return format!("the daemon had ended ({status})");
+        }
+        let pid = daemon.pid();
+        let threads = self.sandbox.root.join("daemon-threads.txt");
+        let threads = match crate::health::save_threads(pid, &threads) {
+            Ok(()) => "its threads are in daemon-threads.txt".to_string(),
+            Err(error) => format!("its threads could not be read ({error})"),
+        };
+        let says = match self.cli.status() {
+            Some(status) => format!("says {} ({})", status.run.state, status.run.reason),
+            None => "does not answer `vapor status`".to_string(),
+        };
+        format!("the daemon runs (pid {pid}) and {says}; {threads}")
+    }
+
     fn stop_daemon(&mut self) -> Result<(), Failure> {
         if let Some(mut daemon) = self.daemon.take() {
             daemon.terminate(SHUTDOWN_GRACE)?;
@@ -717,6 +745,7 @@ impl Driver {
             }
             self.last_health_sample = Instant::now();
         }
+        self.keep_set_aside_logs();
         if self.request_minutes.due(Instant::now())
             && let Some(read) = self.request_read()?
         {
@@ -935,8 +964,9 @@ impl Driver {
             Err(error) => {
                 if self.state != RunState::Frozen {
                     self.state = RunState::Failed;
+                    let daemon = self.daemon_at_the_end();
                     self.message = self.scrubbed(
-                        format!("driver failed: {error}"),
+                        format!("driver failed: {error}; {daemon}"),
                         "the output of the driver",
                     );
                     // The search below reads files that a daemon no
@@ -2206,9 +2236,25 @@ impl Driver {
         Ok(())
     }
 
+    fn keep_set_aside_logs(&mut self) {
+        if !self.set_aside_logs.keep(&self.home.daemon_log()) {
+            self.note(
+                "every log file set aside is new since the last look: an older part of the \
+                 daemon log can be missing",
+            );
+        }
+    }
+
     fn scan_daemon_log(&mut self) -> (Vec<String>, Vec<String>) {
-        let report = logs::scan(
-            &self.home.daemon_log(),
+        let live = self.home.daemon_log();
+        // Before the files set aside: a rotation in between then gives a text
+        // two times and hides none.
+        let text = logs::text_of(&live).ok().flatten();
+        self.keep_set_aside_logs();
+        let mut texts = self.set_aside_logs.take_unread();
+        texts.extend(text);
+        let report = logs::scan_texts(
+            &texts,
             &EXPECTED_WARNINGS
                 .iter()
                 .map(|s| (*s).to_string())
@@ -2855,23 +2901,14 @@ fn cut_unseen(seconds: f64, during: Attempts) -> Option<Violation> {
 /// Whether the daemon log says that a live change of the configuration
 /// was applied at `since_ms` (Unix milliseconds) or later. Rotation can
 /// set the line aside in the moment after it was written, so the newest
-/// file set aside is read too. Only the end of each file is read.
+/// file set aside is read too. Each file is read whole: in a storm the
+/// daemon writes a megabyte between two looks.
 fn applied_a_change_since(log: &Path, since_ms: u64) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    const END: u64 = 256 * 1024;
-    let mut set_aside = log.as_os_str().to_owned();
-    set_aside.push(".1");
-    [log.to_path_buf(), PathBuf::from(set_aside)]
+    [log.to_path_buf(), rotated_path(log, 1)]
         .iter()
         .any(|path| {
-            let mut end = Vec::new();
-            let read = fs::File::open(path).and_then(|mut file| {
-                let length = file.metadata()?.len();
-                file.seek(SeekFrom::Start(length.saturating_sub(END)))?;
-                file.read_to_end(&mut end)
-            });
-            read.is_ok()
-                && String::from_utf8_lossy(&end).lines().any(|line| {
+            fs::read(path).is_ok_and(|bytes| {
+                String::from_utf8_lossy(&bytes).lines().any(|line| {
                     line.contains(CONFIG_APPLIED_LINE)
                         && line
                             .split_whitespace()
@@ -2879,12 +2916,103 @@ fn applied_a_change_since(log: &Path, since_ms: u64) -> bool {
                             .and_then(|stamp| stamp.parse::<u64>().ok())
                             .is_some_and(|at| at >= since_ms)
                 })
+            })
         })
+}
+
+/// Every log file that the daemon set aside in this run. The daemon keeps
+/// the newest ones only, and a storm at debug level fills one in seconds.
+struct SetAsideLogs {
+    folder: PathBuf,
+    /// Not searched for errors yet, the oldest first.
+    unread: std::collections::BTreeSet<PathBuf>,
+}
+
+impl SetAsideLogs {
+    fn new(folder: PathBuf) -> std::io::Result<Self> {
+        fs::create_dir_all(&folder)?;
+        Ok(Self {
+            folder,
+            unread: Default::default(),
+        })
+    }
+
+    /// Gives each file set aside a second name, which stays when the daemon
+    /// removes its own: the time of its first line. `false` when every file
+    /// is a new one: the daemon can have removed another before this look.
+    fn keep(&mut self, live: &Path) -> bool {
+        let generations = vapor_shared::constants::runtime::LOG_FILE_GENERATIONS;
+        let mut new_ones = 0;
+        for generation in 1..=generations {
+            let file = rotated_path(live, generation);
+            let Some(began) = first_word(&file) else {
+                continue;
+            };
+            let kept = self.folder.join(format!("vapord-{began}.log"));
+            if fs::hard_link(&file, &kept).is_err() {
+                continue;
+            }
+            if first_word(&kept) == Some(began) {
+                self.unread.insert(kept);
+                new_ones += 1;
+            } else {
+                // A rotation came in between, and this is the next file. It
+                // gets its own name at the next look.
+                let _ = fs::remove_file(&kept);
+            }
+        }
+        new_ones < generations
+    }
+
+    fn take_unread(&mut self) -> Vec<String> {
+        let unread = std::mem::take(&mut self.unread);
+        unread
+            .iter()
+            .filter_map(|file| logs::text_of(file).ok().flatten())
+            .collect()
+    }
+}
+
+/// The time at the start of a log file.
+fn first_word(file: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut start = [0; 13];
+    fs::File::open(file).ok()?.read_exact(&mut start).ok()?;
+    std::str::from_utf8(&start).ok()?.parse().ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_file_set_aside_stays_and_is_searched_one_time() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let live = dir.path().join("vapord.log");
+        let mut logs = SetAsideLogs::new(dir.path().join("kept")).expect("folder");
+        let text = |at: u64| format!("{at} [ERROR] (vapord): Something failed.\n");
+        let (first, second) = (text(1_798_165_161_235), text(1_798_165_193_000));
+        fs::write(rotated_path(&live, 1), &first).expect("log");
+        assert!(logs.keep(&live));
+        // The next rotation, and one that drops the oldest file.
+        fs::write(rotated_path(&live, 2), &first).expect("log");
+        fs::write(dir.path().join("new"), &second).expect("log");
+        fs::rename(dir.path().join("new"), rotated_path(&live, 1)).expect("log");
+        logs.keep(&live);
+        fs::remove_file(rotated_path(&live, 2)).expect("dropped");
+        logs.keep(&live);
+        assert_eq!(logs.take_unread(), [first, second]);
+        logs.keep(&live);
+        assert_eq!(logs.take_unread(), [""; 0], "searched already");
+        let kept = fs::read_dir(dir.path().join("kept")).expect("kept").count();
+        assert_eq!(kept, 2);
+        for generation in 1..=vapor_shared::constants::runtime::LOG_FILE_GENERATIONS {
+            let began = 1_798_165_200_000 + u64::from(generation);
+            fs::write(dir.path().join("new"), text(began)).expect("log");
+            fs::rename(dir.path().join("new"), rotated_path(&live, generation)).expect("log");
+        }
+        assert!(!logs.keep(&live), "one more can have come and gone");
+    }
 
     #[test]
     fn a_change_counts_as_applied_only_with_a_line_from_after_it() {
@@ -2898,19 +3026,18 @@ mod tests {
         fs::write(&log, format!("{applied}{}", line(1_200, "Something else."))).expect("log");
         assert!(applied_a_change_since(&log, 1_000));
         assert!(!applied_a_change_since(&log, 1_001), "an older change");
-        // The line went aside with its file, and the end of the old log
-        // still holds it.
+        // The line went aside with its file.
         fs::rename(&log, dir.path().join("vapord.log.1")).expect("rotated");
         fs::write(&log, &filler).expect("log");
         assert!(applied_a_change_since(&log, 1_000));
         fs::write(
             &log,
-            format!("{filler}{}", line(2_000, CONFIG_APPLIED_LINE)),
+            format!("{}{filler}", line(2_000, CONFIG_APPLIED_LINE)),
         )
         .expect("log");
         assert!(
             applied_a_change_since(&log, 1_900),
-            "at the end of a long log"
+            "before the lines of a storm"
         );
     }
 

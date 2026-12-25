@@ -4,6 +4,7 @@
 //! against anything the daemon does not expose; the numbers feed the
 //! SLO checks in the report.
 
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -419,6 +420,30 @@ fn parse_cputime(text: &str) -> Option<Duration> {
     ))
 }
 
+/// Writes what each thread of the process does now to `file`. On Linux that
+/// is its name, its state, its processor time, and the call of the kernel
+/// that it waits in; on macOS its stack, from `sample`.
+pub fn save_threads(pid: u32, file: &Path) -> Result<(), crate::Failure> {
+    if cfg!(target_os = "macos") {
+        let mut sample = Command::new("/usr/bin/sample");
+        sample.args([&pid.to_string(), "1", "-file"]).arg(file);
+        let limit = Duration::from_secs(30);
+        let ended = vapor_e2e::process::run_bounded(sample, None, limit, "sample")?;
+        if !ended.status.success() {
+            return Err(crate::Failure::new(format!("sample: {}", ended.status)));
+        }
+        return Ok(());
+    }
+    let mut lines = String::new();
+    for thread in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+        let thread = thread?.path();
+        // One that ends meanwhile gives nothing.
+        let read = |name: &str| std::fs::read_to_string(thread.join(name)).unwrap_or_default();
+        lines += &format!("{} wchan={}\n", read("stat").trim(), read("wchan").trim());
+    }
+    Ok(std::fs::write(file, lines)?)
+}
+
 /// Threads of `pid`. Linux `ps` reports the count as a column
 /// (`nlwp`); the BSD `ps` on macOS lists one line per thread under
 /// `-M`, where `-M` on Linux would mean something else entirely.
@@ -445,6 +470,28 @@ fn thread_count(pid: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_threads_of_a_process_are_saved_by_their_names() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("threads.txt");
+        let (end, until) = std::sync::mpsc::channel::<()>();
+        let (named, started) = std::sync::mpsc::channel();
+        let waiting = std::thread::Builder::new()
+            .name("a-waiting-one".to_string())
+            .spawn(move || {
+                named.send(()).expect("started");
+                let _ = until.recv();
+            })
+            .expect("thread");
+        started.recv().expect("started");
+        save_threads(std::process::id(), &file).expect("saved");
+        drop(end);
+        waiting.join().expect("ended");
+        let saved = std::fs::read_to_string(&file).expect("saved");
+        assert!(saved.contains("(a-waiting-one) "), "{saved}");
+    }
 
     #[test]
     fn the_memory_of_a_run_is_settled_unless_the_last_quarter_holds_more() {

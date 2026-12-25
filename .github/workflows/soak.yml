@@ -46,12 +46,10 @@ on:
         type: string
         default: all
 
+# No concurrency group: a group keeps one waiting run and cancels the
+# others, so a run by hand could cancel the soak of a release.
 permissions:
   contents: read
-
-concurrency:
-  group: soak
-  cancel-in-progress: false
 
 jobs:
   soak:
@@ -161,5 +159,8 @@ jobs:
             .vapor/e2e/soak-*/ops.jsonl
             .vapor/e2e/soak-*/model.json
             .vapor/e2e/soak-*/home/logs/vapord.log
+            .vapor/e2e/soak-*/daemon-logs/
+            .vapor/e2e/soak-*/primary-daemon.out
+            .vapor/e2e/soak-*/daemon-threads.txt
             .vapor/e2e/soak-last-report.json
           if-no-files-found: ignore
