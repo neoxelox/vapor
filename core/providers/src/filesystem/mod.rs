@@ -1677,6 +1677,7 @@ impl FilesystemProvider {
             content_hash: None,
             op_id,
             id: ids.of(metadata),
+            tag_is_of_a_move: false,
         })
     }
 

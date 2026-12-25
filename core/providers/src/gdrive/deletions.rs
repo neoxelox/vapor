@@ -184,6 +184,7 @@ impl Trashed {
             content_hash: self.md5.clone(),
             op_id: None,
             id: Some(self.id.clone()),
+            tag_is_of_a_move: false,
         }
     }
 }

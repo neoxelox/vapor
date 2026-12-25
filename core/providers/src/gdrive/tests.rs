@@ -11,6 +11,7 @@ mod deletions;
 mod echoes;
 mod folders;
 mod landing;
+mod late_writes;
 mod root_twins;
 mod twins;
 
@@ -3265,6 +3266,7 @@ fn seen_file(id: &str, md5: &str) -> RemoteEntry {
         content_hash: Some(md5.to_string()),
         op_id: None,
         id: Some(id.to_string()),
+        tag_is_of_a_move: false,
     }
 }
 
@@ -3434,6 +3436,7 @@ fn delete_the_folder_seen_empty(
         content_hash: None,
         op_id: None,
         id: Some("d1".to_string()),
+        tag_is_of_a_move: false,
     };
     let outcome = provider.delete(
         &RemotePath::new("Reports").expect("path"),
@@ -3861,6 +3864,7 @@ fn a_first_remove_takes_a_file_with_a_size_as_its_folder_listed_it() {
         content_hash: None,
         op_id: None,
         id: Some("d1".to_string()),
+        tag_is_of_a_move: false,
     };
     let DeleteOutcome::KeptFor(named) = provider
         .delete(&reports, "op-del", Some(&look))
@@ -9938,10 +9942,7 @@ fn a_version_of_the_sent_content_from_before_the_upload_left_is_not_the_upload()
         "the versions and the feed, two times"
     );
     assert_eq!(copies_of_their_edit(&transport), 0);
-    assert_eq!(
-        provider.take_follow_up_changes(),
-        vec![FollowUpChange::Finished(record)]
-    );
+    assert_the_check_waits_for_a_late_write(&provider, &record);
 
     // The same with the version of the upload dated after it: the
     // upload landed, and the write that it replaced is kept.
@@ -10030,8 +10031,9 @@ fn a_time_of_the_record_that_drive_cannot_place_does_not_widen_the_moment() {
     // The answer carries no time, and the clock of this device is an
     // hour behind the one of Drive: the record says 10:00:00, and the
     // upload committed at 11:00:05 on the clock of Drive. The write of
-    // another device 20 minutes before is not of the moment of the
-    // upload: the upload saw it, or it came long before the look.
+    // another device 20 minutes before is the one that the upload went
+    // over, because it is listed after the base. The write before that one
+    // was replaced by a writer that knew it.
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = Arc::new(provider_after_a_stop(&transport, &[]));
     let recorded_at =
@@ -10044,21 +10046,16 @@ fn a_time_of_the_record_that_drive_cannot_place_does_not_widen_the_moment() {
         format!(
             r#"{{"revisions":[
                 {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:20:00.000Z","size":"4"}},
-                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:40:00.000Z","size":"10"}},
-                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T11:00:05.000Z","size":"8"}}
+                {{"id":"r1","md5Checksum":"earlier-md5","modifiedTime":"2026-11-23T10:30:00.000Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:40:00.000Z","size":"10"}},
+                {{"id":"r3","md5Checksum":"{ours}","modifiedTime":"2026-11-23T11:00:05.000Z","size":"8"}}
             ]}}"#
         ),
     );
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
-    let before = transport.recorded_requests().len();
+    answers_of_a_check_that_copies(&transport, &ours);
     provider.poll_changes(Some("t1"), 100).expect("poll");
-
-    assert_eq!(
-        transport.recorded_requests().len() - before,
-        2,
-        "the versions and the feed: one writer needs no other read"
-    );
-    assert!(provider.clone().take_owed_transfer().is_none(), "no copy");
+    assert_eq!(run_owed_copies(&provider), 1);
+    assert_eq!(copies_of_their_edit(&transport), 1);
     assert_eq!(
         provider.take_follow_up_changes(),
         vec![FollowUpChange::Finished(record)]
@@ -10400,6 +10397,22 @@ fn older(record: &str, age: Duration) -> String {
     .expect("a record")
 }
 
+/// The check of `record` left the line. The daemon has another record in place of
+/// it, of a check that waits for a late write.
+fn assert_the_check_waits_for_a_late_write(provider: &GoogleDriveProvider, record: &str) {
+    let changes = provider.take_follow_up_changes();
+    let [
+        FollowUpChange::Started(waits),
+        FollowUpChange::Finished(ended),
+    ] = &changes[..]
+    else {
+        panic!("one record takes the place of another: {changes:?}");
+    };
+    assert_eq!(ended, record);
+    let late = check_of(waits).late.expect("it waits");
+    assert!(!late.may_be_in);
+}
+
 const FEED: &str = r#"{"changes":[],"newStartPageToken":"t2"}"#;
 
 /// Whether a request created a file or read the bytes of a version:
@@ -10462,7 +10475,7 @@ fn a_check_with_no_version_of_its_upload_in_the_list_asks_again() {
 }
 
 #[test]
-fn a_check_for_a_write_that_did_not_land_ends_when_the_list_had_its_time() {
+fn a_check_for_a_write_that_did_not_land_leaves_the_line_when_the_list_had_its_time() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let mut provider = ensured_provider(transport.clone());
     // The answer of the commit did not come, and the write did not
@@ -10489,17 +10502,15 @@ fn a_check_for_a_write_that_did_not_land_ends_when_the_list_had_its_time() {
     }
 
     // A read that comes after that time is the answer: the write is
-    // not there. The check ends, and nothing is copied.
+    // not there. The check leaves the line, and nothing is copied. The
+    // daemon keeps its record, because Drive can still make the write.
     provider.own_version_listed_within = Duration::ZERO;
     transport.push_response(200, only_the_base);
     transport.push_response(200, FEED);
     let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t1"), 100).expect("poll");
     assert_eq!(transport.recorded_requests().len() - before, 2);
-    assert_eq!(
-        provider.take_follow_up_changes(),
-        vec![FollowUpChange::Finished(records[0].clone())]
-    );
+    assert_the_check_waits_for_a_late_write(&provider, &records[0]);
     transport.push_response(200, FEED);
     let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t2"), 100).expect("poll");
@@ -10557,7 +10568,7 @@ fn a_check_from_before_its_commit_with_no_time_of_drive_counts_a_commit_that_lef
 }
 
 #[test]
-fn an_old_record_whose_write_is_not_in_the_list_is_asked_two_times_before_it_ends() {
+fn an_old_record_whose_write_is_not_in_the_list_is_asked_two_times() {
     // The record is from before a slow commit, and the daemon comes
     // back long after it was made. The age of the record says nothing
     // of when the commit landed, so the first read that finds no
@@ -11659,7 +11670,10 @@ fn an_upload_reports_its_check_before_its_commit_goes_out() {
     let step = overwrite_with_a_dated_look(
         &provider,
         &transport,
-        (200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#)),
+        (
+            200,
+            format!(r#"{{"id":"doc-id","md5Checksum":"{ours}","headRevisionId":"own-v"}}"#),
+        ),
     );
     assert!(matches!(step, Ok(TransferStep::Completed(_))));
 
@@ -11795,7 +11809,7 @@ fn a_stop_while_a_slow_commit_is_on_its_way_still_finds_the_version_it_replaced(
 }
 
 #[test]
-fn a_record_from_before_a_commit_that_never_landed_ends_with_no_copy() {
+fn a_record_from_before_a_commit_that_never_landed_makes_no_copy() {
     // The daemon stored the record and stopped, and the commit never
     // reached Drive. Another device wrote the file some time later.
     let record = record_from_before_the_commit();
@@ -11822,10 +11836,7 @@ fn a_record_from_before_a_commit_that_never_landed_ends_with_no_copy() {
         "the versions and the feed, two times"
     );
     assert!(!made_a_copy(&requests));
-    assert_eq!(
-        provider.take_follow_up_changes(),
-        vec![FollowUpChange::Finished(record)]
-    );
+    assert_the_check_waits_for_a_late_write(&provider, &record);
 }
 
 #[test]

@@ -752,6 +752,16 @@ struct TransferPlan {
     /// probe saw it. An upload that sends no bytes records its time and
     /// its tag, so the quick check of the next look passes.
     seen_object: Option<SeenObject>,
+    /// For a download, the hash that the object had when it was planned, where
+    /// the cloud says it.
+    remote_hash: Option<String>,
+    /// For an upload on its way, the id of the cloud object that it writes into,
+    /// when this device recorded that it asked to
+    /// ([`DurableStateDb::record_upload_asked`]).
+    asked_to_write: Option<String>,
+    /// For an upload, the id of the cloud object that the last look at the path
+    /// found.
+    object_id: Option<String>,
     /// A `push-only` upload that puts the file of this device over what
     /// the cloud holds and this device did not last sync: an object
     /// that another writer changed or removed, or an object with other
@@ -2631,7 +2641,7 @@ impl StagedExecutor {
                         state_db.end_removal_asked(id, &plan.op_id)?;
                     }
                     if intent.kind != PendingIntentKind::Delete {
-                        forget_upload_try(state_db, &plan.local_path, &plan.op_id);
+                        forget_upload_try(state_db, &plan);
                     }
                 }
                 ActiveStage::MoveRunning {
@@ -2755,6 +2765,23 @@ impl StagedExecutor {
                         mut plan, index, ..
                     } => {
                         plan.probed_at = Some(asked_at);
+                        // The object can hold a write of this device that no row
+                        // records, over a version of another device. The provider
+                        // keeps that one, also when the object goes.
+                        if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                            && let Some(Ok(Some(found))) = &probe.stat
+                            && let Some(hash) =
+                                (found.content_hash.clone()).or_else(|| probe.content_hash_ok())
+                        {
+                            note_own_write_the_index_does_not_know(
+                                app,
+                                state_db,
+                                env,
+                                &plan,
+                                &hash,
+                                found.into(),
+                            );
+                        }
                         continue_plan_delete(state_db, env, &intent, plan, index, &probe, now)
                     }
                     PendingPlan::Download { plan } => {
@@ -2828,7 +2855,7 @@ impl StagedExecutor {
                 put_back_for_a_move_back(state_db, &intent, now, report)?;
                 Ok(None)
             }
-            ActiveStage::UploadPreflight { permit, plan } => match outcome {
+            ActiveStage::UploadPreflight { permit, mut plan } => match outcome {
                 ProviderJobOutcome::Probe(probe) => {
                     if let Some(Ok(Some(entry))) = &probe.stat
                         && entry.kind == vapor_providers::RemoteEntryKind::Directory
@@ -2844,22 +2871,27 @@ impl StagedExecutor {
                             app, state_db, env, intent, outcome, now, now_inst, report,
                         );
                     }
-                    let cloud_op_id = probe
+                    let cloud_tag = probe
                         .stat
                         .as_ref()
                         .and_then(|stat| stat.as_ref().ok())
                         .and_then(|entry| entry.as_ref())
-                        .and_then(|entry| entry.op_id.as_deref());
+                        .map(CloudTag::from)
+                        .unwrap_or_default();
+                    if let Some(id) = cloud_tag.id {
+                        plan.object_id = Some(id.to_string());
+                    }
                     // The cloud can make a move whose answer was lost
                     // after another file took the object, or after a save
                     // went into it.
                     let own_tag = own_op_id_prefix(env.device_id, env.profile_id);
-                    if cloud_op_id.is_some_and(|op_id| op_id.starts_with(&own_tag)) {
-                        let found = probe.stat.as_ref().and_then(|stat| stat.as_ref().ok());
-                        let found = found.and_then(|entry| entry.as_ref());
+                    if cloud_tag
+                        .op_id
+                        .is_some_and(|op_id| op_id.starts_with(&own_tag))
+                    {
                         send_again_what_lost_its_object(
                             state_db,
-                            found.and_then(|entry| entry.id.as_deref()),
+                            cloud_tag.id,
                             &plan.local_path,
                             now,
                         )?;
@@ -2874,7 +2906,7 @@ impl StagedExecutor {
                             env,
                             &plan,
                             remote_hash,
-                            cloud_op_id,
+                            cloud_tag,
                         );
                         note_creates_the_index_does_not_know(app, state_db, &plan);
                     }
@@ -2885,7 +2917,7 @@ impl StagedExecutor {
                                     state_db,
                                     &plan.local_path,
                                     index.as_ref(),
-                                    cloud_op_id,
+                                    cloud_tag,
                                     remote_hash,
                                 )
                             })
@@ -2916,7 +2948,7 @@ impl StagedExecutor {
                                 state_db,
                                 &intent,
                                 &plan,
-                                cloud_op_id,
+                                cloud_tag.op_id,
                             );
                             record_upload_index(
                                 state_db,
@@ -3805,6 +3837,7 @@ impl StagedExecutor {
                 }
                 ProviderJobOutcome::TransferCompleted { outcome, .. } => {
                     app.release_work(permit);
+                    the_upload_got_its_answer(state_db, &plan);
                     env.remote_echoes.record_write(
                         plan.remote_path.as_str(),
                         Some(plan.op_id.clone()),
@@ -3972,7 +4005,9 @@ impl StagedExecutor {
                         // The try landed nothing, so its op-id proves
                         // nothing. Without it, the record keeps its room
                         // for an earlier upload of the path.
-                        forget_upload_try(state_db, &plan.local_path, &plan.op_id);
+                        forget_upload_try(state_db, &plan);
+                    } else if let Some(id) = &plan.asked_to_write {
+                        state_db.renew_upload_asked(id, now)?;
                     }
                     if folder_gone {
                         app.release_work(permit);
@@ -4105,6 +4140,19 @@ impl StagedExecutor {
                     if its_folder_goes_back_first(state_db, env, app, &intent) {
                         discard_staged_payload(env.local_root, &plan);
                         put_back_for_a_move_back(state_db, &intent, now, report)?;
+                        return Ok(None);
+                    }
+                    // The object changed since the plan, and what came is an
+                    // upload of this device that landed late. The next plan sees
+                    // its tag, and the file here goes over it.
+                    if fetched_a_late_upload(state_db, env, &plan, &outcome.content_hash) {
+                        discard_staged_payload(env.local_root, &plan);
+                        state_db.requeue_leased(
+                            intent.id,
+                            now,
+                            Some("the cloud object changed after its download was planned"),
+                        )?;
+                        report.retried += 1;
                         return Ok(None);
                     }
                     // The plan asked the ignore rules before the transfer
@@ -4308,7 +4356,10 @@ impl StagedExecutor {
                                 env,
                                 &plan,
                                 &outcome.content_hash,
-                                plan.remote_op_id.as_deref(),
+                                CloudTag {
+                                    op_id: plan.remote_op_id.as_deref(),
+                                    ..CloudTag::default()
+                                },
                             );
                             note_creates_the_index_does_not_know(app, state_db, &plan);
                             // The size and the modification time of the
@@ -5628,6 +5679,7 @@ impl StagedExecutor {
                 ],
             );
         }
+        let plan = with_the_object_on_record(state_db, env, plan, now);
         let request = UploadRequest {
             folder_known: folder_to_keep(state_db, env, &plan.local_path, Some(&plan.remote_path))?,
             local_source: plan.local_path.clone(),
@@ -8281,6 +8333,9 @@ fn plan_intent(
                 remote_size: None,
                 nothing_to_fetch: false,
                 seen_object: None,
+                remote_hash: None,
+                asked_to_write: None,
+                object_id: None,
                 reverts_the_cloud: false,
                 a_guard_failed: false,
                 delete_only: None,
@@ -8513,6 +8568,9 @@ fn plan_delete(
         remote_size: None,
         nothing_to_fetch: false,
         seen_object: None,
+        remote_hash: None,
+        asked_to_write: None,
+        object_id: None,
         reverts_the_cloud: false,
         a_guard_failed: false,
         delete_only: None,
@@ -8895,7 +8953,7 @@ fn continue_plan_delete(
                         state_db,
                         &plan.local_path,
                         index.as_ref(),
-                        remote_entry.op_id.as_deref(),
+                        remote_entry.into(),
                         remote_hash,
                     )
                 });
@@ -9644,6 +9702,9 @@ fn new_upload_plan(
         remote_size: None,
         nothing_to_fetch: false,
         seen_object: None,
+        remote_hash: None,
+        asked_to_write: None,
+        object_id: None,
         reverts_the_cloud: false,
         a_guard_failed: false,
         delete_only: None,
@@ -9943,6 +10004,7 @@ fn continue_plan_upload(
         return upload_met_a_folder(env, state_db, &plan.local_path, now);
     }
     if let Ok(Some(remote_entry)) = stat {
+        plan.object_id = remote_entry.id.clone();
         plan.seen_object = Some(SeenObject {
             modified_at: remote_entry.modified_at,
             op_id: remote_entry.op_id.clone(),
@@ -10860,6 +10922,7 @@ fn continue_plan_download(
     }
     plan.remote_op_id = remote_entry.and_then(|entry| entry.op_id.clone());
     plan.remote_size = remote_entry.map(|entry| entry.size_bytes);
+    plan.remote_hash = remote_entry.and_then(|entry| entry.content_hash.clone());
     plan.nothing_to_fetch = matches!(probe.stat, Some(Ok(None)));
     // The index has the file of this object at another path, and this device
     // has it at neither of the two. The user may have moved it here too, and
@@ -10897,7 +10960,7 @@ fn continue_plan_download(
                     state_db,
                     &plan.local_path,
                     index.as_ref(),
-                    remote.op_id.as_deref(),
+                    remote.into(),
                     hash,
                 ) =>
             {
@@ -11072,10 +11135,13 @@ fn may_hold_an_unrecorded_upload(
     a_removal_counts: bool,
 ) -> Option<Option<crate::state_db::SyncIndexEntry>> {
     let op_id = remote.op_id.as_deref()?;
-    let record = upload_record(state_db, target)?;
     let index = state_db.synced_row(target).ok()?;
-    (record.uploads.iter().any(|(recorded, _)| recorded == op_id)
-        && index.as_ref().is_none_or(|index| index.last_op_id != op_id)
+    let hash = remote.content_hash.as_deref();
+    let is_on_record = upload_record(state_db, target)
+        .is_some_and(|record| record.uploads.iter().any(|(recorded, _)| recorded == op_id))
+        && index.as_ref().is_none_or(|index| index.last_op_id != op_id);
+    ((is_on_record
+        || upload_that_landed_late(state_db, index.as_ref(), remote.into(), hash).is_some())
         && a_download_may_leave(state_db, target, a_removal_counts))
     .then_some(index)
 }
@@ -11112,7 +11178,7 @@ fn continue_download_own_write_check(
         state_db,
         &plan.local_path,
         index.as_ref(),
-        remote.op_id.as_deref(),
+        remote.into(),
         &hash,
     ) {
         return send_the_local_save_instead(state_db, &plan.local_path, now);
@@ -12785,19 +12851,27 @@ fn note_own_write_the_index_does_not_know(
     env: &ExecutionEnv<'_>,
     plan: &TransferPlan,
     content_hash: &str,
-    cloud_op_id: Option<&str>,
+    tag: CloudTag<'_>,
 ) {
-    let Some(cloud_op_id) = cloud_op_id
-        .filter(|op_id| op_id.starts_with(&own_op_id_prefix(env.device_id, env.profile_id)))
-    else {
-        return;
-    };
     let Ok(Some(index)) = state_db.synced_row(&plan.local_path) else {
         return;
     };
-    if index.last_op_id == cloud_op_id {
+    let tag = CloudTag {
+        id: index.remote_id.as_deref(),
+        ..tag
+    };
+    let late = upload_that_landed_late(state_db, Some(&index), tag, Some(content_hash));
+    let own_prefix = own_op_id_prefix(env.device_id, env.profile_id);
+    let Some(cloud_op_id) = late
+        .as_ref()
+        .map(crate::state_db::Request::op_id)
+        .or_else(|| {
+            tag.op_id
+                .filter(|op_id| op_id.starts_with(&own_prefix) && index.last_op_id != *op_id)
+        })
+    else {
         return;
-    }
+    };
     let Some(base_hash) = known_hash(&index.content_hash) else {
         return;
     };
@@ -12812,6 +12886,10 @@ fn note_own_write_the_index_does_not_know(
                 .into_iter()
                 .find(|(op_id, _)| op_id == cloud_op_id)
                 .map(|(_, sent_hash)| (Some(sent_hash), sent_after))
+        })
+        .or_else(|| {
+            let late = late.as_ref()?;
+            Some((Some(late.content_hash.clone()), late.sent_after()))
         })
         .unwrap_or_default();
     crate::logging::debug(
@@ -15669,10 +15747,11 @@ fn forget_upload_record(state_db: &mut DurableStateDb, local_path: &Path) {
     }
 }
 
-/// The upload `op_id` of `local_path` landed nothing: it leaves the
-/// record of the uploads of the path, and the other uploads stay.
-fn forget_upload_try(state_db: &mut DurableStateDb, local_path: &Path, op_id: &str) {
-    if let Err(error) = state_db.forget_upload_of_record(local_path, op_id) {
+/// The upload of `plan` landed nothing: it leaves the record of the
+/// uploads of the path, and the other uploads stay.
+fn forget_upload_try(state_db: &mut DurableStateDb, plan: &TransferPlan) {
+    the_upload_got_its_answer(state_db, plan);
+    if let Err(error) = state_db.forget_upload_of_record(&plan.local_path, &plan.op_id) {
         // Harmless: the op-id stays in the record, and an op-id that no
         // object carries proves nothing.
         crate::logging::warning(
@@ -15682,17 +15761,39 @@ fn forget_upload_try(state_db: &mut DurableStateDb, local_path: &Path, op_id: &s
     }
 }
 
+/// What a look at a cloud object says of who wrote it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CloudTag<'a> {
+    id: Option<&'a str>,
+    op_id: Option<&'a str>,
+    /// See [`vapor_providers::RemoteEntry::tag_is_of_a_move`].
+    is_of_a_move: bool,
+}
+
+impl<'a> From<&'a vapor_providers::RemoteEntry> for CloudTag<'a> {
+    fn from(entry: &'a vapor_providers::RemoteEntry) -> Self {
+        Self {
+            id: entry.id.as_deref(),
+            op_id: entry.op_id.as_deref(),
+            is_of_a_move: entry.tag_is_of_a_move,
+        }
+    }
+}
+
 /// Whether the cloud object at `local_path` holds an upload of this
 /// install that no index row recorded. This install recorded the
 /// upload before it went out: the object carries its op-id and holds
-/// the bytes that it sent. With an index row, the row holds another
-/// op-id and was not written since the record. With none, the path had
-/// no row since the record, the first upload of a new file: whatever
-/// removes or moves a row removes or moves the record of its path with
-/// it. A daemon stopped between the commit of that upload and the
-/// record of its outcome. Every save of the local file after that
+/// the bytes that it sent. Every save of the local file after that
 /// upload is newer than what the cloud holds, since the upload read
-/// the file.
+/// the file. There are two such cases:
+///
+/// - The cloud made the upload long after this device gave it up
+///   ([`upload_that_landed_late`]).
+/// - A daemon stopped between the commit of the upload and the record of
+///   its outcome. With an index row, the row holds another op-id and was
+///   not written since the record. With none, the path had no row since
+///   the record, the first upload of a new file: whatever removes or
+///   moves a row removes or moves the record of its path with it.
 ///
 /// A tag of another device, another install, or another path, content
 /// that a program which keeps the tag wrote later, an older object that
@@ -15702,10 +15803,15 @@ fn holds_an_unrecorded_upload_of_this_install(
     state_db: &DurableStateDb,
     local_path: &Path,
     index: Option<&crate::state_db::SyncIndexEntry>,
-    cloud_op_id: Option<&str>,
+    tag: CloudTag<'_>,
     cloud_hash: &str,
 ) -> bool {
-    let Some(cloud_op_id) = cloud_op_id else {
+    if upload_that_landed_late(state_db, index, tag, Some(cloud_hash))
+        .is_some_and(|late| late.content_hash == cloud_hash)
+    {
+        return true;
+    }
+    let Some(cloud_op_id) = tag.op_id else {
         return false;
     };
     if index.is_some_and(|index| index.last_op_id == cloud_op_id) {
@@ -15719,6 +15825,109 @@ fn holds_an_unrecorded_upload_of_this_install(
             .uploads
             .iter()
             .any(|(op_id, hash)| op_id == cloud_op_id && hash == cloud_hash)
+}
+
+/// The upload that this device sent into the cloud object of `index` and gave up,
+/// when the object holds it now. The cloud made it late: the row names a newer
+/// write into that object, so what this device has is newer.
+///
+/// The record of the upload says so, and never the tag alone: a Mac that got the
+/// data of another one has the same device id. A move of the object, here or by
+/// another device, takes the tag of the upload away and leaves the content. The
+/// content decides then. The tag of another upload says that somebody else wrote
+/// that content, also when it is the same one.
+pub(crate) fn upload_that_landed_late(
+    state_db: &DurableStateDb,
+    index: Option<&crate::state_db::SyncIndexEntry>,
+    tag: CloudTag<'_>,
+    cloud_hash: Option<&str>,
+) -> Option<crate::state_db::AskedUpload> {
+    let (index, id, op_id) = (index?, tag.id?, tag.op_id?);
+    if index.remote_id.as_deref() != Some(id) {
+        return None;
+    }
+    let late = if tag.is_of_a_move {
+        let sent = cloud_hash.filter(|hash| *hash != index.content_hash)?;
+        state_db.upload_asked_that_sent(id, sent)
+    } else if index.last_op_id != op_id {
+        state_db.upload_asked(id, op_id)
+    } else {
+        return None;
+    };
+    late.ok().flatten()
+}
+
+/// Whether the download of `plan` brought another content than the object had at
+/// the plan, and that content is one that this device sent into the object and
+/// gave up. The same content by another device was there at the plan already.
+fn fetched_a_late_upload(
+    state_db: &DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    plan: &TransferPlan,
+    fetched: &str,
+) -> bool {
+    if env.sync_mode != vapor_shared::SyncMode::TwoWay
+        || plan
+            .remote_hash
+            .as_deref()
+            .is_none_or(|planned| planned == fetched)
+    {
+        return false;
+    }
+    let row = state_db.sync_index(&plan.local_path).ok().flatten();
+    row.and_then(|row| row.remote_id)
+        .and_then(|id| state_db.upload_asked_that_sent(&id, fetched).ok()?)
+        .is_some()
+}
+
+/// Records which cloud object the upload of `plan` asks to write into. The record
+/// is saved with the tick, and the upload leaves after that.
+fn with_the_object_on_record(
+    state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    mut plan: TransferPlan,
+    now: SystemTime,
+) -> TransferPlan {
+    let (vapor_shared::SyncMode::TwoWay, RemotePrecondition::HashEquals(_), Some(content_hash)) =
+        (env.sync_mode, &plan.precondition, &plan.content_hash)
+    else {
+        return plan;
+    };
+    // Another program can have put another object there since the row was written.
+    let id = plan.object_id.clone().or_else(|| {
+        let row = state_db.sync_index(&plan.local_path).ok().flatten();
+        row.and_then(|row| row.remote_id)
+    });
+    let Some(id) = id else {
+        return plan;
+    };
+    match state_db.record_upload_asked(&id, &plan.op_id, content_hash, now) {
+        Ok(()) => plan.asked_to_write = Some(id),
+        // The upload goes all the same. When it gets no answer and lands late,
+        // it reads as a save of another device.
+        Err(error) => crate::logging::warning(
+            "Could not record which cloud object an upload writes into",
+            &[
+                ("path", plan.local_path.display().to_string()),
+                ("error", error.to_string()),
+            ],
+        ),
+    }
+    plan
+}
+
+/// The cloud answered the upload of `plan`: it can not land later any more.
+fn the_upload_got_its_answer(state_db: &mut DurableStateDb, plan: &TransferPlan) {
+    let Some(id) = &plan.asked_to_write else {
+        return;
+    };
+    if let Err(error) = state_db.end_upload_asked(id, &plan.op_id) {
+        // Harmless: the object has another tag once a newer write is in it.
+        crate::logging::warning(
+            "Could not end the record of an upload",
+            &[("error", error.to_string())],
+        );
+    }
 }
 
 /// A profile id as it goes into an op-id: short and of a fixed length,
@@ -23499,6 +23708,7 @@ mod tests {
             content_hash: None,
             op_id: None,
             id: Some("id-1".to_string()),
+            tag_is_of_a_move: false,
         };
         assert!(is_the_object_that_the_look_read(&row, &object));
         assert!(
@@ -27331,6 +27541,9 @@ mod tests {
             remote_size: None,
             nothing_to_fetch: false,
             seen_object: None,
+            remote_hash: None,
+            asked_to_write: None,
+            object_id: None,
             reverts_the_cloud: false,
             a_guard_failed: false,
             delete_only: None,
@@ -29620,7 +29833,10 @@ mod tests {
                 &fixture.state_db,
                 &local,
                 Some(&row),
-                Some(&lost_op_id()),
+                CloudTag {
+                    op_id: Some(&lost_op_id()),
+                    ..CloudTag::default()
+                },
                 &hash_hex_of_bytes(b"our edit"),
             ),
             "the object of the stale upload proves nothing"
@@ -33091,6 +33307,7 @@ mod tests {
             content_hash: None,
             op_id: None,
             id: None,
+            tag_is_of_a_move: false,
         };
         let filter = fixture.path_filter.clone().expect("filter");
         let root = fixture.local_root.clone();
@@ -33177,6 +33394,9 @@ mod tests {
                     remote_size: None,
                     nothing_to_fetch: false,
                     seen_object: None,
+                    remote_hash: None,
+                    asked_to_write: None,
+                    object_id: None,
                     reverts_the_cloud: false,
                     a_guard_failed: false,
                     delete_only: None,
@@ -38438,6 +38658,7 @@ mod tests {
                 content_hash: hash.map(hash_hex_of_bytes),
                 op_id: None,
                 id: None,
+                tag_is_of_a_move: false,
             };
         let file = vapor_providers::RemoteEntryKind::File;
         let folder = vapor_providers::RemoteEntryKind::Directory;
@@ -38711,6 +38932,7 @@ mod tests {
             content_hash: None,
             op_id: None,
             id: Some("id-1".to_string()),
+            tag_is_of_a_move: false,
         };
         let candidates = fixture
             .state_db

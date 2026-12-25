@@ -2859,6 +2859,7 @@ mod tests {
                 content_hash: Some("hash".to_string()),
                 op_id: None,
                 id: Some("id".to_string()),
+                tag_is_of_a_move: false,
             })),
         };
         pool.dispatch(1, context(provider.clone()), compared());
@@ -3459,6 +3460,7 @@ mod tests {
             content_hash: None,
             op_id: None,
             id: None,
+            tag_is_of_a_move: false,
         }
     }
 

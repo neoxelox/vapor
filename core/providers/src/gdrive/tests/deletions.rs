@@ -278,6 +278,7 @@ fn a_folder_whose_trash_request_lost_its_answer_lets_out_what_came_in() {
         content_hash: None,
         op_id: None,
         id: Some("d1".to_string()),
+        tag_is_of_a_move: false,
     };
     let failed = provider.delete(
         &RemotePath::new("Reports").expect("path"),
@@ -672,6 +673,7 @@ fn a_folder_that_goes_late_lets_out_what_came_in() {
         content_hash: None,
         op_id: None,
         id: Some("d1".to_string()),
+        tag_is_of_a_move: false,
     };
     let reports = RemotePath::new("Reports").expect("path");
     let failed = provider.delete(&reports, "op-del", Some(&look));

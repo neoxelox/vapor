@@ -318,6 +318,10 @@ pub struct RemoteEntry {
     /// The engine op-id tag if this object was written by Vapor and the
     /// provider supports tags.
     pub op_id: Option<String>,
+    /// The tag was written by a move, which writes no content: it does not say who
+    /// wrote what the object holds. `false` where a move writes no tag, and where
+    /// the provider cannot tell.
+    pub tag_is_of_a_move: bool,
     /// The id that the backend has for this object, when it has ids: a
     /// text that stays with the object when the object gets another
     /// name or another place, and that no other object under the root

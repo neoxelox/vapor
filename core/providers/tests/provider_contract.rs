@@ -1840,6 +1840,7 @@ impl Provider for MockObjectStoreProvider {
                             content_hash: None,
                             op_id: None,
                             id: None,
+                            tag_is_of_a_move: false,
                         });
                     }
                 }
@@ -1851,6 +1852,7 @@ impl Provider for MockObjectStoreProvider {
                     content_hash: Some(hash_hex_of_bytes(content)),
                     op_id: None,
                     id: None,
+                    tag_is_of_a_move: false,
                 }),
             }
         }
@@ -1866,6 +1868,7 @@ impl Provider for MockObjectStoreProvider {
             content_hash: Some(hash_hex_of_bytes(content)),
             op_id: None,
             id: None,
+            tag_is_of_a_move: false,
         }))
     }
 
@@ -2054,6 +2057,7 @@ impl IdStore {
                 content_hash: Some(hash_hex_of_bytes(&file.content)),
                 op_id: Some(file.op_id.clone()),
                 id: Some(object.id.clone()),
+                tag_is_of_a_move: false,
             },
             None => RemoteEntry {
                 path: path.clone(),
@@ -2063,6 +2067,7 @@ impl IdStore {
                 content_hash: None,
                 op_id: None,
                 id: Some(object.id.clone()),
+                tag_is_of_a_move: false,
             },
         })
     }
