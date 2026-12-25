@@ -2677,16 +2677,19 @@ impl DurableStateDb {
     }
 
     /// Records that this device asks to write into the cloud object `id` by the
-    /// upload `op_id`, which sends the content with the hash `content_hash`.
+    /// upload `op_id`, which sends the content with the hash `content_hash` over the one
+    /// with the hash `base_hash`.
     pub fn record_upload_asked(
         &mut self,
         id: &str,
         op_id: &str,
+        base_hash: &str,
         content_hash: &str,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
         let asked = AskedUpload {
             op_id: op_id.to_string(),
+            base_hash: Some(base_hash.to_string()),
             content_hash: content_hash.to_string(),
             sent_after_ms: system_time_to_millis(now)?,
         };
@@ -2702,20 +2705,26 @@ impl DurableStateDb {
         Ok(uploads.into_iter().find(|asked| asked.op_id == op_id))
     }
 
-    /// The cloud object that the upload `op_id` asked to write into, when nobody knows its
-    /// outcome. An upload that makes a new object is not on record here.
-    pub fn object_of_the_upload(&self, op_id: &str) -> Result<Option<String>, StateDbError> {
+    /// The upload `op_id` and the cloud object that it asked to write into, when nobody
+    /// knows its outcome. An upload that makes a new object is not on record here.
+    pub fn upload_asked_anywhere(
+        &self,
+        op_id: &str,
+    ) -> Result<Option<(String, AskedUpload)>, StateDbError> {
         let entries = self.entries_before::<AskedUpload>(None)?;
-        let mut asked = entries.into_iter().filter_map(|(_, asked)| asked);
-        let asked = asked.find(|asked| asked.has_the_tag(op_id));
-        Ok(asked.map(|asked| asked.id))
+        let asked = entries.into_iter().filter_map(|(_, asked)| asked);
+        let mut asked = asked.flat_map(|on| {
+            let requests = on.requests.into_iter().map(|sent| sent.request);
+            requests.map(move |upload| (on.id.clone(), upload))
+        });
+        Ok(asked.find(|(_, upload)| upload.op_id == op_id))
     }
 
     /// Whether the upload `op_id` asked to write into another cloud object than `id`, and
     /// nobody knows its outcome.
     pub fn upload_went_into_another(&self, op_id: &str, id: &str) -> Result<bool, StateDbError> {
-        let asked = self.object_of_the_upload(op_id)?;
-        Ok(asked.is_some_and(|asked| asked != id))
+        let asked = self.upload_asked_anywhere(op_id)?;
+        Ok(asked.is_some_and(|(asked, _)| asked != id))
     }
 
     /// The last upload with no known outcome that sent the content with the hash
@@ -2793,7 +2802,8 @@ impl DurableStateDb {
             at_ms: system_time_to_millis(now)?,
             is_out: true,
         }];
-        if let Some(earlier) = self.on_record(id)? {
+        if let Some(mut earlier) = self.on_record::<R>(id)? {
+            (earlier.requests.iter_mut()).for_each(|sent| sent.request.is_followed());
             requests.extend(earlier.requests);
         }
         requests.truncate(R::PER_OBJECT);
@@ -3151,6 +3161,10 @@ pub trait Request: serde::Serialize + serde::de::DeserializeOwned {
     fn comes_back(&mut self) -> bool {
         true
     }
+
+    /// Another request for the object goes on record. This one drops what only the last
+    /// one needs.
+    fn is_followed(&mut self) {}
 }
 
 /// The key of an entry, and its record when the value reads as one.
@@ -3321,7 +3335,13 @@ impl AskedRemoval {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AskedUpload {
     op_id: String,
+    /// The hash of the content that it goes over. The row can hold an older one: an
+    /// upload also goes over an earlier one whose outcome no row holds. Only the last
+    /// upload into an object has it, because an entry has a longest length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_hash: Option<String>,
     /// The hash of the content that it sends.
+    #[serde(rename = "sent")]
     pub content_hash: String,
     sent_after_ms: i64,
 }
@@ -3332,6 +3352,10 @@ impl Request for AskedUpload {
 
     fn op_id(&self) -> &str {
         &self.op_id
+    }
+
+    fn is_followed(&mut self) {
+        self.base_hash = None;
     }
 }
 
@@ -8995,7 +9019,8 @@ mod tests {
             DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
         for tried in 0..12 {
             let op_id = format!("op{tried}");
-            (state_db.record_upload_asked("x", &op_id, "hash", hour(1))).expect("a try goes out");
+            (state_db.record_upload_asked("x", &op_id, "base", "hash", hour(1)))
+                .expect("a try goes out");
             if tried < 10 {
                 (state_db.request_came_back("x", &op_id, hour(1))).expect("no answer");
             }
@@ -9179,7 +9204,8 @@ mod tests {
         let (object, hash) = ("i".repeat(64), "h".repeat(64));
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         for tried in 0..most {
-            (state_db.record_upload_asked(&object, &op_id(tried), &hash, now)).expect("it fits");
+            (state_db.record_upload_asked(&object, &op_id(tried), &hash, &hash, now))
+                .expect("it fits");
         }
         for tried in 0..most {
             let asked = state_db.upload_asked(&object, &op_id(tried));

@@ -98,10 +98,9 @@ pub(crate) fn log_the_end_of_records(provider: &str, ended: usize) {
 }
 
 /// Tells `provider` of each upload that a record holds and whose
-/// outcome no run stored, when the index row of its path holds what
-/// the upload was to replace (`Provider::note_unrecorded_write`). The
-/// provider finds out itself whether the write landed, and what it
-/// replaced. Called one time for a provider, at its first tick with a
+/// outcome no run stored, when the index row of its path is not newer
+/// (`Provider::note_unrecorded_write`). The provider finds out itself
+/// whether the write landed, and what it replaced. Called one time for a provider, at its first tick with a
 /// ready cloud root, after the stored ids went back to it. A start with
 /// no record calls nothing.
 ///
@@ -137,11 +136,18 @@ pub(crate) fn note_lost_uploads(
         let Some(row) = state_db.synced_row(&path)? else {
             continue;
         };
+        // The row can still name the object that was at the path before, and hold an older
+        // text than the one that the upload goes over.
+        let asked = state_db.upload_asked_anywhere(op_id)?;
+        let base_hash = asked
+            .as_ref()
+            .and_then(|(_, upload)| upload.base_hash.as_ref());
+        let base_hash = base_hash.unwrap_or(&row.content_hash);
         // A row written after the record stored an outcome since.
         if row.updated_at > record.recorded_at
             || row.last_op_id == *op_id
-            || row.content_hash.is_empty()
-            || row.content_hash == *sent_hash
+            || base_hash.is_empty()
+            || base_hash == sent_hash
         {
             continue;
         }
@@ -152,12 +158,10 @@ pub(crate) fn note_lost_uploads(
         let Some(remote) = remote else {
             continue;
         };
-        // The row can still name the object that was at the path before.
-        let object = state_db.object_of_the_upload(op_id)?;
         provider.note_unrecorded_write(
             &remote,
-            object.as_deref(),
-            &row.content_hash,
+            asked.as_ref().map(|(object, _)| object.as_str()),
+            base_hash,
             sent_hash,
             op_id,
             record.left_after(op_id),
@@ -459,7 +463,7 @@ mod tests {
 
         // An older try of the first one is on record for its object only.
         for op_id in ["op-0", "op-1"] {
-            let asked = state_db.record_upload_asked("id-a", op_id, "hash", at(10));
+            let asked = state_db.record_upload_asked("id-a", op_id, "base", "hash", at(10));
             asked.expect("a record");
         }
 

@@ -286,6 +286,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: a file or a folder that you move stays, also when the connection breaks in that moment and another device removes or replaces the folder that it goes into. It could end in the trash of Google Drive with every edit in it. A move that Google Drive makes minutes late can bring an old folder back: it now gets the name of a copy, and the new folder with that name keeps its files.
 - Google Drive: when two devices save one file in the same moment and Vapor stops right then, the text of the other device comes back as a conflict copy, also when that device had just put a copy of the file or of its folder in place. That text stayed only in the version history of Google Drive.
 - A folder that you remove right after it came from another device leaves the cloud too. When that device was still writing the folder, Vapor could take your removal for its own, and the folder stayed in the cloud until the next daily scan.
+- Google Drive: the text of another device also comes back as a conflict copy after a stop when the save before had no answer and you had just undone it. That text stayed only in the version history of Google Drive.
 
 ### Docs
 
