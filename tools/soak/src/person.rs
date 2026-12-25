@@ -1024,6 +1024,21 @@ pub struct Setting {
 
 /// The story of a round.
 pub fn story(seed: u64, round: u64, setting: Setting) -> Story {
+    let mut planner = scenes(seed, round, setting);
+    // Drawn after everything else, so that it changes no step before it.
+    if !setting.one_device && planner.rng.chance(20) {
+        planner.two_names_there_and_back();
+    }
+    Story {
+        round,
+        day: planner.day,
+        steps: planner.steps,
+        actions: planner.actions,
+    }
+}
+
+/// The scenes of a round, without its ending.
+fn scenes(seed: u64, round: u64, setting: Setting) -> Planner {
     // Neighbouring seeds must not give one stream, so the seed goes through a
     // hash.
     let digest = Sha256::digest(format!("a round of a person, {seed}, {round}"));
@@ -1043,12 +1058,7 @@ pub fn story(seed: u64, round: u64, setting: Setting) -> Story {
     while planner.actions < wanted {
         planner.scene();
     }
-    Story {
-        round,
-        day: planner.day,
-        steps: planner.steps,
-        actions: planner.actions,
-    }
+    planner
 }
 
 impl Planner {
@@ -1842,6 +1852,40 @@ impl Planner {
         });
     }
 
+    /// One device makes a file. The person at the other one gives it and a file next
+    /// to it each other's name, sees the mistake, and gives the names back.
+    fn two_names_there_and_back(&mut self) {
+        let maker = self.device();
+        let files = self.papers(maker, &Scope::default());
+        if files.is_empty() {
+            return;
+        }
+        let other = *self.rng.pick(&files);
+        let a = self.desk.papers[&other].places[0].clone();
+        let b = self.name_in(maker, parent_of(&a), FILES);
+        let (paper, text) = (self.id(), self.text(&b));
+        let act = Act::Save {
+            paper,
+            at: vec![b.clone()],
+            text,
+            style: SaveStyle::NewFile,
+            is_new: true,
+        };
+        let pause = self.pause(true);
+        self.push(maker, act, pause, &[other]);
+        let via = format!("{}/swap {}", parent_of(&a), self.next);
+        let (soon, later) = (self.pause(true), 3_000 + self.rng.below(7_000));
+        for pause in [soon, Duration::from_millis(later)] {
+            let (a, b, via) = (a.clone(), b.clone(), via.clone());
+            self.push(
+                maker.other(),
+                Act::Swap { a, b, via },
+                pause,
+                &[other, paper],
+            );
+        }
+    }
+
     fn world(&mut self, act: Act, pause: Duration) {
         self.steps.push(Step {
             pause,
@@ -1972,6 +2016,27 @@ impl Hands {
     pub fn finds(&self, act: &Act) -> Option<String> {
         let (at, is_new) = places_of(act)?;
         self.place(at, is_new).cloned()
+    }
+
+    /// Does `act` on the file at `found`. Vapor can give its folder another name in
+    /// the milliseconds of a save. The person then does it where the file is now. An
+    /// act that failed at the place where the file still is gets no second try.
+    pub fn act_on(
+        &self,
+        act: &Act,
+        found: &mut Option<String>,
+        desk: &Desk,
+    ) -> Result<Option<Text>, Failure> {
+        let done = self.act(act, found.as_deref(), desk);
+        if done.is_ok() || found.is_none() {
+            return done;
+        }
+        let now = self.finds(act);
+        if now.is_none() || now == *found {
+            return done;
+        }
+        *found = now;
+        self.act(act, found.as_deref(), desk)
     }
 
     /// Does `act`. `path` is where the file is by now, for an act with more than
@@ -2304,6 +2369,120 @@ mod tests {
         }
         assert_eq!(kinds.len(), 17, "{kinds:?}");
         assert!(kinds.values().all(|count| *count >= 20), "{kinds:?}");
+    }
+
+    /// A person sees a mistake with two names and gives them back, on each device.
+    #[test]
+    fn some_stories_end_with_two_names_that_go_there_and_back() {
+        let ends = |round: u64, setting: Setting| {
+            let steps = story(1, round, setting).steps;
+            let [.., made, first, second] = steps.as_slice() else {
+                return None;
+            };
+            let swap = |step: &Step| match &step.act {
+                Act::Swap { a, b, .. } => Some((step.device, a.clone(), b.clone())),
+                _ => None,
+            };
+            let there = swap(first)?;
+            // The file is a new one of the other device.
+            let Act::Save {
+                at, is_new: true, ..
+            } = &made.act
+            else {
+                return None;
+            };
+            let is_from_there = made.device == there.0.other() && *at == [there.2.clone()];
+            (is_from_there && swap(second)? == there).then_some((there.0, second.pause))
+        };
+        let found: Vec<_> = (0..100)
+            .filter_map(|round| ends(round, Setting::default()))
+            .collect();
+        for side in [Side::Local, Side::Cloud] {
+            let of_it = found.iter().filter(|(device, _)| *device == side);
+            assert!(of_it.count() >= 4, "{found:?}");
+        }
+        assert!(
+            found
+                .iter()
+                .all(|(_, pause)| (3..10).contains(&pause.as_secs()))
+        );
+        let alone = Setting {
+            one_device: true,
+            ..Setting::default()
+        };
+        assert!((0..20).all(|round| ends(round, alone).is_none()));
+    }
+
+    /// A seed and a round that a task names must go on telling the same scenes.
+    #[test]
+    fn the_ending_changes_no_step_before_it() {
+        let mut longer = 0;
+        for one_device in [false, true] {
+            let setting = Setting {
+                one_device,
+                ..Setting::default()
+            };
+            for round in 0..20 {
+                let words = |steps: &[Step]| -> Vec<String> {
+                    steps.iter().map(|step| format!("{step:?}")).collect()
+                };
+                let whole = words(&story(1, round, setting).steps);
+                let scenes = words(&scenes(1, round, setting).steps);
+                assert_eq!(whole[..scenes.len()], scenes, "round {round}");
+                longer += usize::from(whole.len() > scenes.len());
+            }
+        }
+        assert!(longer >= 2, "{longer}");
+    }
+
+    #[test]
+    fn a_save_goes_on_where_the_folder_of_the_file_is_now() {
+        let home = tempfile::tempdir().expect("a folder");
+        let hands = Hands {
+            root: home.path().join("root"),
+            trash: home.path().join("trash"),
+            seed: 1,
+            takes_time: false,
+        };
+        let text = |version| Text {
+            label: "plan".to_string(),
+            version,
+            size: 100,
+        };
+        let [now, before] = ["Day/Reading/plan.txt", "Day/details/plan.txt"].map(str::to_string);
+        fs::create_dir_all(hands.full("Day/Reading")).expect("a folder");
+        fs::write(hands.full(&now), text(1).bytes(1)).expect("a file");
+        let save = |at: Vec<String>| Act::Save {
+            paper: 1,
+            at,
+            text: text(2),
+            style: SaveStyle::NewFile,
+            is_new: false,
+        };
+        // The person looked, and then the folder got its new name.
+        let mut found = Some(before.clone());
+        let act = save(vec![now.clone(), before.clone()]);
+        hands
+            .act_on(&act, &mut found, &Desk::default())
+            .expect("the save");
+        assert_eq!(found.as_ref(), Some(&now));
+        assert_eq!(hands.look(&now), Some(sha256_hex(&text(2).bytes(1))));
+
+        let fails = |at: Vec<String>, mut found: Option<String>, why: &str| {
+            let done = hands.act_on(&save(at), &mut found, &Desk::default());
+            assert!(done.is_err(), "{why}");
+        };
+        fails(
+            vec![before.clone()],
+            Some(before.clone()),
+            "a file that is gone",
+        );
+        // Nothing moved between the look and the save: nobody saw the file at all.
+        fails(
+            vec![before, now],
+            None,
+            "a file that comes back in the middle of it",
+        );
     }
 
     #[test]

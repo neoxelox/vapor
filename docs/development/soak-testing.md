@@ -317,10 +317,12 @@ another, and let two names change places. They unpack 30 files at once,
 change only capitals, and use accents and emoji. They go to the other
 device and work on what arrived there. In some scenes both devices work
 at once: in two folders, on different files of one folder, on one file,
-or one device moves a folder while the other one works in it. The lid
-closes (the daemon stands still for some seconds), and the internet goes
-away: a cut of the route to Google Drive, or a cloud folder on a disk
-that leaves its place.
+or one device moves a folder while the other one works in it. One round
+in five ends with a mistake: a file comes from one device, and the person
+at the other one gives it and a file next to it each other's name, and
+gives the names back some seconds later. The lid closes (the daemon
+stands still for some seconds), and the internet goes away: a cut of the
+route to Google Drive, or a cloud folder on a disk that leaves its place.
 
 `tools/soak/src/person.rs` draws the whole story from the seed and the
 number of the round before the first action, so it does not depend on
@@ -360,7 +362,12 @@ When both devices saved one file at the same time, each text must be
 there one time, and one of them under the name of the file. When one
 device moved a folder while the other one worked in it, a file that the
 other one saved may be in the folder under its old or its new name.
-Everywhere else one place and one text are right. An empty folder is not checked, because it does not sync.
+Everywhere else one place and one text are right. An empty folder is not
+checked, because it does not sync.
+
+Vapor can move a folder in the middle of a save or a deletion in it. The
+person then does it again where the file is now, and the story says "in
+two tries".
 
 A fault of the product that has a task (`docs/tasks/core.md`) is
 **known**: `known_fault` in `tools/soak/src/driver/rounds.rs` tells it by

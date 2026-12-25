@@ -53,6 +53,9 @@ const DELETED_AFTER_THE_CLOUD_WAS_AWAY: &str = "a deleted file stays in the clou
      folder";
 /// The cloud folder goes away before a rename is there.
 const RIGHT_AFTER: Duration = Duration::from_secs(5);
+/// The first name of a new folder leaves the cloud soon after the person typed the
+/// real one.
+const MADE_JUST_BEFORE: Duration = Duration::from_secs(10);
 /// How far a deletion and the move of its folder are apart at the most: the time
 /// that one of them needs to the other device.
 const APART: Duration = Duration::from_secs(15);
@@ -414,8 +417,17 @@ impl Driver {
                         {
                             *line += &format!(", which was still `{}`", below_the_day(path));
                         }
-                        found = path;
-                        hands.act(act, found.as_deref(), desk)
+                        found.clone_from(&path);
+                        let done = hands.act_on(act, &mut found, desk);
+                        if found != path
+                            && let (Some(now), Some(line)) = (&found, record.story.last_mut())
+                        {
+                            *line += &format!(
+                                ", in two tries: it was at `{}` by then",
+                                below_the_day(now)
+                            );
+                        }
+                        done
                     }
                 };
                 return Ok(match done {
@@ -906,7 +918,7 @@ fn known_fault(
     {
         return Some(SAVED_UNDER_THE_OLD_NAME);
     }
-    if a_new_folder_vanished(story, violation, log) {
+    if a_new_folder_vanished(story, steps_at, violation, log) {
         return Some(NEW_FOLDER_VANISHED);
     }
     let is_there_again = matches!(
@@ -917,21 +929,57 @@ fn known_fault(
         .then_some(DELETED_IN_A_FOLDER_THAT_MOVED)
 }
 
-/// Whether this device could not name its new folder, and the daemon had queued the
-/// removal of another one that had the first name of each new folder there.
-fn a_new_folder_vanished(story: &Story, violation: &Violation, log: &str) -> bool {
-    let made = format!("{}: made the folder `", device_name(Side::Local));
-    let Some((_, named)) = violation.detail.split_once(&made) else {
+/// Whether a device could not name its new folder, because the daemon removed it. The
+/// folder still had the first name of each new folder, and another one had lost that
+/// name on the other side: on the other device while this one could not see it, or
+/// here a moment ago.
+fn a_new_folder_vanished(
+    story: &Story,
+    steps_at: &[f64],
+    violation: &Violation,
+    log: &str,
+) -> bool {
+    if violation.kind != "not-as-the-person-left-it"
+        || !violation.detail.contains("No such file or directory")
+    {
+        return false;
+    }
+    [Side::Local, Side::Cloud].into_iter().any(|side| {
+        let made = format!("{}: made the folder `", device_name(side));
+        let Some((_, named)) = violation.detail.split_once(&made) else {
+            return false;
+        };
+        let named = named.split('`').next().unwrap_or_default();
+        let above = named
+            .rsplit_once('/')
+            .map_or(String::new(), |(above, _)| format!("{above}/"));
+        let folder = format!("{}/{above}", story.day);
+        let removal = match side {
+            Side::Local => format!("/{folder}{UNTITLED} kind=ApplyRemoteDelete"),
+            Side::Cloud if !made_here_just_before(story, steps_at, &folder) => return false,
+            Side::Cloud => {
+                format!(" remote_path={folder}{UNTITLED} cause=it was deleted on this device")
+            }
+        };
+        log.lines().any(|line| line.trim_end().ends_with(&removal))
+    })
+}
+
+/// Whether this device made a folder in `folder` right before the last step that ran.
+fn made_here_just_before(story: &Story, steps_at: &[f64], folder: &str) -> bool {
+    let Some((last, before)) = steps_at.split_last() else {
         return false;
     };
-    let named = named.split('`').next().unwrap_or_default();
-    let above = named
-        .rsplit_once('/')
-        .map_or(String::new(), |(above, _)| format!("{above}/"));
-    let removal = format!("/{}/{above}{UNTITLED} kind=ApplyRemoteDelete", story.day);
-    violation.kind == "not-as-the-person-left-it"
-        && violation.detail.contains("No such file or directory")
-        && log.lines().any(|line| line.trim_end().ends_with(&removal))
+    let mut steps = story.steps.iter().zip(before);
+    steps.any(|(step, at)| {
+        let Act::NewFolder { dir } = &step.act else {
+            return false;
+        };
+        let is_in_it = dir
+            .strip_prefix(folder)
+            .is_some_and(|name| !name.contains('/'));
+        step.device == Side::Local && is_in_it && last - at <= MADE_JUST_BEFORE.as_secs_f64()
+    })
 }
 
 /// A path as a story prints it, from the folder of the round.
@@ -1154,6 +1202,64 @@ mod tests {
         assert_eq!(known(made, &removal("Work/School")), None);
         let there = "the other device: made the folder `Work/School`";
         assert_eq!(known(there, &removal("Work/untitled folder")), None);
+        let from_the_cloud = |path: &str| {
+            format!(
+                "1 [INFO] (vapord): Removed from the cloud. path=/a/Day 0001/{path} \
+                 remote_path=Day 0001/{path} cause=it was deleted on this device\n"
+            )
+        };
+        let new_folder = |device, dir: &str| Step {
+            pause: Duration::ZERO,
+            device,
+            act: Act::NewFolder {
+                dir: dir.to_string(),
+            },
+            sees: Vec::new(),
+            on_both: None,
+            in_a_moving_folder: false,
+        };
+        let two_folders = |device, dir: &str| Story {
+            round: 1,
+            day: "Day 0001".to_string(),
+            steps: vec![
+                new_folder(device, dir),
+                new_folder(Side::Cloud, "Day 0001/Work/School"),
+            ],
+            actions: 2,
+        };
+        let here = two_folders(Side::Local, "Day 0001/Work/House");
+        let removed = from_the_cloud("Work/untitled folder");
+        let is_known = |story: &Story, seconds: f64, violation: &Violation, log: &str| {
+            known_fault(story, &[10.0, 10.0 + seconds], violation, log, true)
+                == Some(NEW_FOLDER_VANISHED)
+        };
+        assert!(is_known(&here, 2.0, &gone(there), &removed));
+        assert!(!is_known(&here, 2.0, &gone(made), &removed), "the side");
+        assert!(!is_known(&here, 60.0, &gone(there), &removed), "long ago");
+        for (device, dir) in [
+            (Side::Cloud, "Day 0001/Work/House"),
+            (Side::Local, "Day 0001/House"),
+            (Side::Local, "Day 0001/Work/House/Old"),
+        ] {
+            let story = two_folders(device, dir);
+            assert!(!is_known(&story, 2.0, &gone(there), &removed), "{dir}");
+        }
+        let elsewhere = from_the_cloud("untitled folder");
+        assert!(!is_known(&here, 2.0, &gone(there), &elsewhere), "the place");
+        let by_a_mirror = removed.replace("it was deleted on this device", "the mirror");
+        assert!(
+            !is_known(&here, 2.0, &gone(there), &by_a_mirror),
+            "the cause"
+        );
+        let refused = found(
+            "not-as-the-person-left-it",
+            "",
+            "could not do this: 0.4 s later, the other device: made the folder \
+             `Work/School`: Permission denied",
+        );
+        assert!(!is_known(&here, 2.0, &refused, &removed), "the error");
+        let of_another_kind = found("missing", "", &gone(there).detail);
+        assert!(!is_known(&here, 2.0, &of_another_kind, &removed));
         let deleted = "this device: deleted `Work/plan.txt`";
         assert_eq!(known(deleted, &removal("Work/untitled folder")), None);
     }

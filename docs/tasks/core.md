@@ -1033,9 +1033,13 @@ Vapor's trash off, such a file is gone at once.
       had. When the person makes a folder here in the next three seconds,
       it vanishes before they type its name. The folder is empty, so no
       file is at risk. Seen in a round of a person on a disk (seed 7, round
-      62). The cause is read, not proved: the index has no row for a folder
-      with no file, and the log has no line for the removal of a folder.
-      Done when Vapor removes only a folder that it made or saw before, the
+      62). It happens in the cloud too: the person makes a folder here, and
+      its first name is gone when they type the real one. Vapor then removes
+      `untitled folder` from the cloud, and that was a new one of the other
+      device ("Removed from the cloud", seed 39, round 93). The cause is
+      read, not proved: the index has no row for a folder with no file, and
+      the log has no line for the removal of a folder here. Done when Vapor
+      removes only a folder that it made or saw before, on both sides, the
       log names each folder that it removes, and such a round ends right.
       2026-12-25.
 - [ ] P-232 (fault) Make one file of a rename on one device and a save on
@@ -1064,6 +1068,37 @@ Vapor's trash off, such a file is gone at once.
       says that it is still out. Done when a removal whose look finds no object leaves no
       record. A run with Google Drive found it: a folder that the user
       replaced while another device moved the old one (S288). 2026-12-25.
+- [ ] P-247 (fault) Make no conflict copy of a version that Vapor itself
+      replaced. The other device saves a file, and this device brings the
+      new text down. In the same moment the person gives that file and
+      another one each other's name. Seconds later a conflict copy with an
+      older text appears on both devices, and nobody caused it. No text is
+      lost. Seen in a round of a person on a disk (seed 38, round 11), one
+      time in six runs of it. The log says "Recovered a local item that was
+      set aside before a crash as a conflict copy" (`reconcile_walk.rs`),
+      and there was no crash. The cause is read, not proved: a download sets
+      the old version aside while the new one takes the name
+      (`conflict.rs`), and the file moves in that moment, so the old version
+      stays aside until the next walk of the folder. A second round fits
+      that: the person gave two folders each other's name while a file came
+      down into one of them (seed 31, round 88). Done when a forced
+      rename at that moment leaves no copy, and a version that was set aside
+      before a real crash still becomes one. 2026-12-25.
+- [ ] P-250 (fault) Make no copy of a text that the other device had seen
+      when it saved over it, in Google Drive. This device saves a file. The
+      other device sees the new text and saves the file some seconds later.
+      Then `recipe~conflict-replaced-….txt` appears on both devices. The
+      file itself has the last text, and no text is lost. Seen in a round of
+      a person (seed 42, round 3). The log says "Two writes of one file
+      landed in Google Drive at the same moment". The cause is read, not
+      proved: the check after an upload (`data-flow.md` §The check after a
+      Google Drive overwrite) reads the versions of the file some seconds
+      later. A save that came after ours in full sight looks the same there
+      as one that came at the same moment. An idea: each Vapor writes on the
+      object which version it saw, so the check can tell the two cases
+      apart. A save by another program has no such word, and keeps its copy.
+      Done when a second Vapor that saw the text makes no copy, and two
+      saves at the same moment still keep both. 2026-12-25.
 
 ### A change comes late, waits, or goes file by file
 
@@ -1303,6 +1338,21 @@ Vapor's trash off, such a file is gone at once.
       `core/daemon/src/runtime_rule_order_tests.rs`). Done when the same
       test holds the save under the rule too: one move in the cloud, and
       the new text in the place of the old one. 2026-12-24.
+- [ ] P-251 (fault) Carry a swap of two folders that comes right after Vapor
+      renamed the folder above them. The other device gives a folder other
+      capitals, and this device follows. Some seconds later the person
+      gives two folders inside it each other's name, here. The cloud and the
+      other device keep the old names until a scan. No text is lost. Seen in
+      a round of a person on a disk (seed 39, round 72): the swap came 4 s
+      after the watcher had reported the rename of Vapor. In ten more runs
+      it came 8.5 s after it and went up (these are red for another fault, a
+      conflict copy after a swap of two folders). The cause is read, not
+      proved: for one debounce window (8 s) after that report, an event in
+      the renamed folder counts as a part of the rename when a folder with
+      synced files is at its path (`own_rename_echo` in `runtime.rs`). Both
+      swapped folders are such ones. Done when a forced swap in that time
+      goes up, and the report of a rename by Vapor still sends nothing.
+      2026-12-25.
 
 ### A question, the status, or an ignore rule is not right
 
