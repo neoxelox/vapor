@@ -20,6 +20,9 @@
 # --continue-on-violation  --converge-deadline 20m  --skip-build
 # --provider filesystem|gdrive  --drive-prefix VaporSoak-
 #
+# Short stories of a person on two devices: --load person, with
+# --people 8 (side by side), --rounds 50, and --round 17 (one again).
+#
 # `--no-skip` is the wrapper's own and never reaches the driver: a host
 # that cannot run the cell fails the run (exit 3) in place of a skip.
 # The release gate passes it, so a leg that did not run fails the gate.

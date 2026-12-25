@@ -51,11 +51,12 @@ Testing runs in five tiers. Authoritative definition:
   of its own, each fuzz target under libFuzzer for five minutes.
   **Not a PR gate.**
 - **Tier S**: `soak.yml` (release gate, invoked by `release.yml`, and
-  `workflow_dispatch` for a run by hand; no schedule). Five soak cells
-  across sync modes, loads, faults, and throttle walks, on macOS and
-  Linux (the disk-full fault on macOS only), each 45 minutes of seeded
-  churn against the real binaries with the no-loss oracle after every
-  phase. **Not a PR gate.**
+  `workflow_dispatch` for a run by hand; no schedule). Six soak cells on
+  macOS and Linux, each 45 minutes against the real binaries. Five are
+  seeded churn across sync modes, loads, faults, and throttle walks (the
+  disk-full fault on macOS only), with the no-loss oracle after every
+  phase. The sixth runs short stories of a person on two devices.
+  **Not a PR gate.**
 - **Tier E2E**: `./scripts/e2e.sh` at the end of every `test.yml`
   job, `--full` on the macOS one (every PR; part of the required
   `test` check). Black-box run of the real `vapor` + `vapord` binaries

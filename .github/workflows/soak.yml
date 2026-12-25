@@ -78,7 +78,7 @@ jobs:
         cell: >-
           ${{ fromJSON(inputs.cell && inputs.cell != 'all' && format('["{0}"]', inputs.cell)
           || '["two-way-mixed-all-faults", "two-way-mixed-no-disk-full", "two-way-coding-crash",
-          "two-way-large-crash", "pull-only-bulk", "push-only-mixed"]') }}
+          "two-way-large-crash", "pull-only-bulk", "push-only-mixed", "person"]') }}
         exclude:
           # The disk image behind the disk-full fault comes from hdiutil,
           # macOS only; a tmpfs-backed image for Linux is open work. Until
@@ -135,6 +135,8 @@ jobs:
               cell=(--mode pull-only --load bulk --faults pause-resume,config-reload) ;;
             push-only-mixed)
               cell=(--mode push-only --load mixed --faults crash,cloud-root-vanish) ;;
+            person)
+              cell=(--load person --people 4) ;;
             *)
               echo "no arguments for the cell $CELL" >&2
               exit 1 ;;
@@ -162,5 +164,6 @@ jobs:
             .vapor/e2e/soak-*/daemon-logs/
             .vapor/e2e/soak-*/primary-daemon.out
             .vapor/e2e/soak-*/daemon-threads.txt
+            .vapor/e2e/soak-*/red-round-*/
             .vapor/e2e/soak-last-report.json
           if-no-files-found: ignore

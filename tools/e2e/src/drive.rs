@@ -503,6 +503,35 @@ fn sign_in_refused(error: &ProviderError) -> Failure {
     }
 }
 
+/// A request as a message may name it: with no id of a file, and with no query.
+fn request_for_a_message(method: &str, path_and_query: &str) -> String {
+    let path = path_and_query.split('?').next().unwrap_or_default();
+    let mut after_files = false;
+    let segments = path.split('/').map(|segment| {
+        let is_an_id = std::mem::replace(&mut after_files, segment == "files");
+        if is_an_id { "{id}" } else { segment }
+    });
+    format!("{method} {}", segments.collect::<Vec<_>>().join("/"))
+}
+
+/// What a request of the harness itself carries.
+struct Body {
+    kind: Option<&'static str>,
+    bytes: Arc<Vec<u8>>,
+}
+
+impl Body {
+    fn json(value: Option<serde_json::Value>) -> Result<Self, Failure> {
+        Ok(Self {
+            kind: value.as_ref().map(|_| "application/json"),
+            bytes: Arc::new(match value {
+                Some(value) => serde_json::to_vec(&value)?,
+                None => Vec::new(),
+            }),
+        })
+    }
+}
+
 impl DriveRun {
     /// Checks that a Drive run can start here, then makes the run
     /// folder. `run_root` is the directory of the run under
@@ -765,11 +794,8 @@ impl DriveRun {
         path_and_query: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, Failure> {
-        let what = format!(
-            "{method} {}",
-            path_and_query.split('?').next().unwrap_or_default()
-        );
-        let (status, body) = self.send_to_drive(method, path_and_query, body)?;
+        let what = request_for_a_message(method, path_and_query);
+        let (status, body) = self.send_to_drive(method, path_and_query, &Body::json(body)?)?;
         if !(200..300).contains(&status) {
             return Err(Failure::new(format!(
                 "Google Drive answered {status} ({what})"
@@ -788,10 +814,19 @@ impl DriveRun {
         path_and_query: &str,
         body: Option<serde_json::Value>,
     ) -> Result<(u16, Vec<u8>), Failure> {
+        self.send_patiently(method, path_and_query, &Body::json(body)?)
+    }
+
+    fn send_patiently(
+        &self,
+        method: &'static str,
+        path_and_query: &str,
+        body: &Body,
+    ) -> Result<(u16, Vec<u8>), Failure> {
         let mut tries = 0;
         loop {
             tries += 1;
-            match self.send_to_drive(method, path_and_query, body.clone()) {
+            match self.send_to_drive(method, path_and_query, body) {
                 Ok((status, answer)) if !drive_is_busy(status, &answer) => {
                     return Ok((status, answer));
                 }
@@ -846,16 +881,9 @@ impl DriveRun {
         &self,
         method: &'static str,
         path_and_query: &str,
-        body: Option<serde_json::Value>,
+        body: &Body,
     ) -> Result<(u16, Vec<u8>), Failure> {
-        let what = format!(
-            "{method} {}",
-            path_and_query.split('?').next().unwrap_or_default()
-        );
-        let body = Arc::new(match body {
-            Some(body) => serde_json::to_vec(&body)?,
-            None => Vec::new(),
-        });
+        let what = request_for_a_message(method, path_and_query);
         let transport = CountedTransport {
             inner: NativeHttpTransport::default(),
             requests: self.requests.clone(),
@@ -867,8 +895,8 @@ impl DriveRun {
                 "Authorization".to_string(),
                 format!("Bearer {}", self.access_token(refused)?),
             )];
-            if !body.is_empty() {
-                headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            if let Some(kind) = body.kind {
+                headers.push(("Content-Type".to_string(), kind.to_string()));
             }
             let response = transport
                 .execute(HttpRequest {
@@ -878,7 +906,7 @@ impl DriveRun {
                         None => format!("{DRIVE_API}{path_and_query}"),
                     },
                     headers,
-                    body: body.clone(),
+                    body: body.bytes.clone(),
                 })
                 .map_err(|error| {
                     Failure::new(format!(
@@ -964,6 +992,68 @@ impl DriveRun {
                 .unwrap_or_default()
                 .to_string(),
         }))
+    }
+
+    /// The MD5 of each version that Google Drive keeps of the file `id`, the
+    /// oldest first.
+    pub fn versions(&self, id: &str) -> Result<Vec<String>, Failure> {
+        let mut versions = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let page = page_token.as_deref().map_or(String::new(), |token| {
+                format!("&pageToken={}", oauth::url_encode(token))
+            });
+            let (status, body) = self.send_to_drive_patiently(
+                "GET",
+                &format!(
+                    "/files/{}/revisions?pageSize=1000&fields=nextPageToken,revisions(md5Checksum){page}",
+                    oauth::url_encode(id)
+                ),
+                None,
+            )?;
+            crate::ensure!(
+                (200..300).contains(&status),
+                "Google Drive answered {status} to a look at the versions of a file"
+            );
+            let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+                Failure::new("Google Drive answered no JSON to a look at the versions of a file")
+            })?;
+            let listed = value["revisions"].as_array().into_iter().flatten();
+            versions.extend(
+                listed.map(|version| version["md5Checksum"].as_str().unwrap_or_default().into()),
+            );
+            match value["nextPageToken"].as_str() {
+                Some(token) => page_token = Some(token.to_string()),
+                None => return Ok(versions),
+            }
+        }
+    }
+
+    /// Gives the file `id` new content, as the app of Google does it: the same
+    /// object, where it is by now, and nothing says which device it was. `false`
+    /// when the file is in the trash by now.
+    pub fn save_over(&self, id: &str, bytes: &[u8]) -> Result<bool, Failure> {
+        let (status, body) = self.send_patiently(
+            "PATCH",
+            &format!(
+                "{UPLOAD}/files/{}?uploadType=media&fields=trashed",
+                oauth::url_encode(id)
+            ),
+            &Body {
+                kind: Some("application/octet-stream"),
+                bytes: Arc::new(bytes.to_vec()),
+            },
+        )?;
+        if status == 404 {
+            return Ok(false);
+        }
+        crate::ensure!(
+            (200..300).contains(&status),
+            "Google Drive answered {status} to a save over a file"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| Failure::new("Google Drive answered no JSON to a save over a file"))?;
+        Ok(value["trashed"] != true)
     }
 
     /// Takes the object `id` out of the trash, as a person does in the

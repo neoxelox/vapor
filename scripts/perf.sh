@@ -252,6 +252,18 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-daemon --lib --release "$FOLDER_TABLE" -- --ignored
 
+  # Whether the stories of a person ask for the right end: each one is told
+  # against one folder, which is a sync with no delay and no fault.
+  STORIES="a_perfect_sync_leaves_nothing_wrong_in_any_story"
+  echo "[perf] the stories of a person against a perfect sync"
+  if ! grep -q "fn $STORIES(" "$ROOT_DIR/tools/soak/src/person.rs"; then
+    echo "[perf] no test has the name $STORIES any more" >&2
+    exit 1
+  fi
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-soak --lib --release "$STORIES" -- --ignored
+
   # Tier 1 runs a few seeds of it. A red run prints everything that happened in
   # it, because the same seed can be green the next time.
   REAL_TOOLS="the_work_of_real_tools_loses_no_file_on_google_drive"

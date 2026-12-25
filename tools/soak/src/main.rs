@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use vapor_e2e::daemon::DaemonKind;
 use vapor_e2e::diskimage::ImageFs;
 use vapor_e2e::runner;
-use vapor_soak::driver::{Config, Driver, ThrottleMode};
+use vapor_soak::driver::{Config, Driver, PERSON, RoundPlan, ThrottleMode};
 use vapor_soak::faults::{FaultKind, FaultPlan};
 use vapor_soak::model::SyncMode;
 use vapor_soak::perf;
@@ -87,7 +87,8 @@ enum Cmd {
         seed: u64,
         #[arg(long, value_enum, default_value_t = ModeArg::TwoWay)]
         mode: ModeArg,
-        /// Load shape: mixed, steady, trickle, coding, bulk, large.
+        /// Load shape: mixed, steady, trickle, coding, bulk, large, or
+        /// person (short stories of a person on two devices).
         #[arg(long, default_value = "mixed")]
         load: String,
         /// Faults: none, crash, all, or a comma-separated list
@@ -134,6 +135,25 @@ enum Cmd {
         /// with (`--provider gdrive`).
         #[arg(long, default_value = vapor_soak::drive::DEFAULT_PREFIX)]
         drive_prefix: String,
+        /// `--load person`: stop after this many rounds.
+        #[arg(long)]
+        rounds: Option<u64>,
+        /// `--load person`: this round of the seed alone.
+        #[arg(long, conflicts_with_all = ["rounds", "people"])]
+        round: Option<u64>,
+        /// `--load person`: so many people side by side, each with a
+        /// sandbox and a daemon of their own.
+        #[arg(long, default_value_t = 1)]
+        people: u64,
+        /// `--load person`: the person has no other device.
+        #[arg(long)]
+        one_device: bool,
+        /// The part of the rounds of one of these people, as `3/8`.
+        #[arg(long, hide = true)]
+        share: Option<String>,
+        /// Where the report of this one person goes.
+        #[arg(long, hide = true)]
+        report_of_a_person: Option<PathBuf>,
     },
     /// The secret store of a sandbox calls this
     /// (`VAPOR_SECRETS_COMMAND`). It carries one request to the store,
@@ -324,6 +344,92 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
+/// The host cannot run the cell: a skip and no failure of the run.
+const EXIT_HOST_CANNOT_RUN: u8 = 3;
+
+/// The code that says more of two people: a host that cannot run the cell counts
+/// only when nobody found something.
+fn worse(one: u8, other: u8) -> u8 {
+    match (one, other) {
+        (EXIT_HOST_CANNOT_RUN, other @ (1 | 2)) | (other @ (1 | 2), EXIT_HOST_CANNOT_RUN) => other,
+        _ => one.max(other),
+    }
+}
+
+/// Runs this command one time for each person, side by side, and shows what each
+/// one says. Red when one of them is.
+fn run_people(repo_root: &std::path::Path, people: u64, release: bool, built: bool) -> ExitCode {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    if !built && let Err(error) = runner::build_product_profile(repo_root, release) {
+        eprintln!("[soak] {error}");
+        return ExitCode::from(2);
+    }
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(at) = args.iter().position(|arg| arg == "--people") {
+        args.drain(at..at + 2);
+    }
+    args.retain(|arg| !arg.starts_with("--people=") && arg != "--skip-build");
+    let root = runner::e2e_root(repo_root);
+    // Two runs side by side must not read each other's reports.
+    let run = std::process::id();
+    let report_of = |person: u64| root.join(format!("person-{run}-{person}.json"));
+    let mut worst = 0;
+    std::thread::scope(|scope| {
+        let children: Vec<_> = (1..=people)
+            .map(|person| {
+                let (args, report) = (args.clone(), report_of(person));
+                scope.spawn(move || -> std::io::Result<u8> {
+                    let mut child = Command::new(std::env::current_exe()?)
+                        .args(args)
+                        .args(["--skip-build", "--share", &format!("{person}/{people}")])
+                        .arg("--report-of-a-person")
+                        .arg(report)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .spawn()?;
+                    vapor_soak::reaper::pass_signals_to(child.id());
+                    let said = child.stdout.take().into_iter();
+                    for line in said.flat_map(|said| std::io::BufReader::new(said).lines()) {
+                        println!("{person:>2} {}", line?);
+                    }
+                    let status = child.wait()?;
+                    vapor_soak::reaper::no_signals_to(child.id());
+                    Ok(status
+                        .code()
+                        .and_then(|code| code.try_into().ok())
+                        .unwrap_or(1))
+                })
+            })
+            .collect();
+        for (person, child) in (1..).zip(children) {
+            let code = match child.join().expect("a person") {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("[soak] person {person} did not run: {error}");
+                    2
+                }
+            };
+            worst = worse(worst, code);
+        }
+    });
+    let mut rounds = Vec::new();
+    for person in 1..=people {
+        let report = std::fs::read_to_string(report_of(person)).unwrap_or_default();
+        let _ = std::fs::remove_file(report_of(person));
+        match serde_json::from_str::<vapor_soak::report::Report>(&report) {
+            Ok(report) => rounds.extend(report.rounds),
+            Err(error) => {
+                eprintln!("[soak] person {person} left no report: {error}");
+                worst = worse(worst, 1);
+            }
+        }
+    }
+    rounds.sort_by_key(|round| round.round);
+    println!("[soak] {}", vapor_soak::driver::summary_of_rounds(&rounds));
+    ExitCode::from(worst)
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     // Needs no repository: the product runs it from anywhere.
@@ -375,7 +481,34 @@ fn main() -> ExitCode {
             converge_deadline,
             provider,
             drive_prefix,
+            rounds,
+            round,
+            people,
+            one_device,
+            share,
+            report_of_a_person,
         } => {
+            let for_a_person = rounds.is_some() || round.is_some() || people != 1 || one_device;
+            if for_a_person && load != PERSON {
+                eprintln!(
+                    "[soak] --rounds, --round, --people, and --one-device are for --load {PERSON}"
+                );
+                return ExitCode::from(2);
+            }
+            if load == PERSON && (!matches!(mode, ModeArg::TwoWay) || faults != "none") {
+                eprintln!("[soak] --load {PERSON} takes no fault and runs in two-way mode");
+                return ExitCode::from(2);
+            }
+            if people > vapor_soak::reaper::SLOTS as u64 {
+                eprintln!("[soak] at most {} people", vapor_soak::reaper::SLOTS);
+                return ExitCode::from(2);
+            }
+            if people > 1 && share.is_none() {
+                return run_people(&repo_root, people, release, skip_build);
+            }
+            let share = share.as_deref().and_then(|share| share.split_once('/'));
+            let share =
+                share.and_then(|(person, of)| Some((person.parse().ok()?, of.parse().ok()?)));
             let duration = match parse_duration(&duration) {
                 Ok(d) => d,
                 Err(error) => {
@@ -463,6 +596,13 @@ fn main() -> ExitCode {
                 local_image_fs: local_image_fs.into(),
                 converge_deadline,
                 drive_prefix,
+                rounds: RoundPlan {
+                    share: share.unwrap_or((1, 1)),
+                    only: round,
+                    most: rounds,
+                    one_device,
+                },
+                report_of_a_person,
             };
             let blockers = Driver::host_blockers(&cfg);
             if !blockers.is_empty() {
@@ -471,7 +611,7 @@ fn main() -> ExitCode {
                 }
                 // Distinct from a failed run (1) and a bad invocation
                 // (2): the wrapper script turns it into a named skip.
-                return ExitCode::from(3);
+                return ExitCode::from(EXIT_HOST_CANNOT_RUN);
             }
             let mut driver = match Driver::provision(cfg) {
                 Ok(driver) => driver,
@@ -572,7 +712,7 @@ fn main() -> ExitCode {
                 for reason in &blockers {
                     eprintln!("[perf] skipped on {}: {reason}", std::env::consts::OS);
                 }
-                return ExitCode::from(3);
+                return ExitCode::from(EXIT_HOST_CANNOT_RUN);
             }
             match perf::run(&cfg) {
                 Ok(report) => ExitCode::from(report.verdict.exit_code()),

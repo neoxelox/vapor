@@ -342,9 +342,14 @@ tests is the tree that merges, and the tag step checks it.
      at its start, but the sign-in check at the start of the gate has
      stopped it before (`docs/development/soak-testing.md`, "Google
      Drive mode").
-     The gate runs both Drive legs with `--no-skip`: a host that cannot
-     run the soak cell or the latency cases fails the gate, where a run
-     by hand reports a skip.
+     Then the soak tells 15 minutes of stories of what a person does with
+     files on two devices, in the same account
+     (`docs/development/soak-testing.md`, "Rounds of a person"). A story
+     that ends wrong fails the gate and prints what the person did, line
+     by line. A fault that has a task is named and fails nothing.
+     The gate runs the latency cases and both soak legs with
+     `--no-skip`: a host that cannot run one of them fails the gate,
+     where a run by hand reports a skip.
      The last leg is Tier VM (`./scripts/vm.sh`): it builds the
      installer and tests it in a macOS virtual machine. This leg and the
      one of the disk images need Tart and the guest image on the
@@ -559,7 +564,7 @@ see a release that a person deleted. So the rules are:
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, the Google Drive latency cases, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, the Google Drive latency cases, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the stories of a person on Google Drive, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.

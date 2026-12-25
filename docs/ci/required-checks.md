@@ -201,7 +201,7 @@ to scripts.
   - `./scripts/perf.sh --budgets <host class> --rounds <rounds>`, with `--supervisor` from the macOS entry of the matrix (the supervisor case installs a real service, which only a GitHub-hosted runner may do)
 - Soak workflow (`.github/workflows/soak.yml`)
   - triggers: `workflow_call` from `.github/workflows/release.yml`, `workflow_dispatch`
-  - runner matrix: `macos-latest` × five cells, `ubuntu-latest` × five (the `mixed` cell without the disk-full fault, which needs a disk image); a run by hand can choose one system with the input `systems`, and one cell with `cell`
+  - runner matrix: `macos-latest` × six cells, `ubuntu-latest` × six (the `mixed` cell without the disk-full fault, which needs a disk image); a run by hand can choose one system with the input `systems`, and one cell with `cell`
   - `./scripts/soak.sh`, one cell per matrix entry
 - Search workflow (`.github/workflows/search.yml`)
   - trigger: `workflow_dispatch` only; no gate

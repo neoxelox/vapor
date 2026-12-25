@@ -8,8 +8,9 @@
 # lint, the Tier 1 suite, the e2e suite once per provider the harness
 # knows, the app against Google Drive in a macOS guest, the e2e
 # scenarios that attach a disk image in a macOS guest, one soak cell of
-# 30 minutes against Google Drive, and the Tier VM suite, which installs
-# the release's installer in a macOS guest. The Google Drive legs need the
+# 30 minutes against Google Drive, 15 minutes of what a person does with
+# files there, and the Tier VM suite, which installs the release's
+# installer in a macOS guest. The Google Drive legs need the
 # dedicated test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the
 # OAuth client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET),
 # exported or in .env. They never run in CI and never against a personal
@@ -246,6 +247,13 @@ leg "soak --provider gdrive (30 minutes)" \
   --mode two-way --load steady --throttle walk --no-skip \
   --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut
 
+# What people do with files on two devices, in short stories. Both sides
+# have to be right after each one, with no scan. The same stories each
+# release. A fault that has a task is named and does not fail the gate.
+leg "soak --load person --provider gdrive (15 minutes)" \
+  "$ROOT_DIR/scripts/soak.sh" --load person --people 2 --provider gdrive \
+  --duration 15m --seed 7 --no-skip
+
 # Another installer under the same path is another test.
 if [[ ${#previous[@]} -gt 0 ]]; then
   of_the_leg=" $(git hash-object --no-filters -- "${previous[1]}")"
@@ -253,7 +261,7 @@ fi
 leg "vm (Tier VM)" "$ROOT_DIR/scripts/vm.sh" ${previous[@]+"${previous[@]}"}
 
 echo
-echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive latency cases, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, and Tier VM"
+echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive latency cases, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the stories of a person on Google Drive, and Tier VM"
 if [[ ${#previous[@]} -eq 0 ]]; then
   echo "[release] Tier VM skipped its scenarios of an update: no published release holds an installer yet"
 fi

@@ -301,6 +301,94 @@ before you call it a leak:
    limits them to two (`core/platform/src/allocator.rs`). The run is red
    in both cases, and the limit does not go up for it.
 
+## Rounds of a person
+
+`--load person` runs no phases and no storms. It runs rounds: short stories
+of what somebody does with files in the Finder and in programs, on two
+devices. The other loads ask if Vapor keeps every file under hours of
+work of a tool. This one asks what a person sees: is each file where I
+put it, on both devices, with what I saved last?
+
+A round has 15 to 40 actions with pauses of 0.2 to 20 s. The person
+saves a document the way programs save (a new file that takes the name,
+as Word, as vim, or into the file itself), renames, moves, duplicates,
+deletes, and puts back from the trash. They make folders, drag one into
+another, and let two names change places. They unpack 30 files at once,
+change only capitals, and use accents and emoji. They go to the other
+device and work on what arrived there. In some scenes both devices work
+at once: in two folders, on different files of one folder, on one file,
+or one device moves a folder while the other one works in it. The lid
+closes (the daemon stands still for some seconds), and the internet goes
+away: a cut of the route to Google Drive, or a cloud folder on a disk
+that leaves its place.
+
+`tools/soak/src/person.rs` draws the whole story from the seed and the
+number of the round before the first action, so it does not depend on
+how fast Vapor is. Each round has a folder of its own, `Day 0007`.
+
+**The check.** A round asks for no scan. The driver waits until both
+sides are right, the queue is empty, and both stay so for three seconds.
+A round is red when something is wrong and the daemon has had nothing to
+do for 20 s, or when the limit passes (two minutes on a disk, five on
+Google Drive). On Google Drive it must also have read the changes feed to
+its end in that time, which can take most of a minute. Then the driver
+asks for a scan and looks again. The folder of a round that was right
+stays for 12 more rounds. It must still be right when the person throws
+it away, and at the end of the run.
+
+The other device saves in Google Drive as the app of Google does: over
+the file that it opened, wherever that file is by now, and with no look
+at what this device saved in the last second. That text is then in the
+versions of the file only, and the round does not ask Vapor for it.
+
+| Kind | What a person would say |
+|---|---|
+| `missing`, `wrong-place`, `wrong-content` | my file is not there, it is in another folder, it has an old text |
+| `came-back`, `old-place`, `stray-file` | I deleted this file, I renamed or moved it, or I never made it |
+| `broken-file` | there is something in it that nobody saved |
+| `old-text` | I renamed the file and saved it on the other device, and the text from before is there too (Google Drive only: on a disk the report counts it) |
+| `needless-copy` | a conflict copy, and nobody worked on that file on both devices |
+| `lost-text`, `too-many-copies`, `lost-name` | we both saved the file: one text is gone, a text is there twice, or no file has its name |
+| `sides-differ` | the two devices do not show the same |
+| `needs-a-scan` | all of this was wrong until somebody asked for a scan |
+| `a-scan-broke-it`, `changed-later` | it was right, and a scan changed it (each fifth round asks), or it changed some rounds later |
+| `never-came` | I waited for the file on the other device, and it did not come |
+| `not-as-the-person-left-it` | I could not do it: a file or a folder in front of me was gone |
+| `asks-a-question`, `daemon-error`, `daemon-ended`, `never-rests`, `scan-failed` | Vapor asks me something, fails, ends, never stops working, or does not end a scan |
+
+When both devices saved one file at the same time, each text must be
+there one time, and one of them under the name of the file. When one
+device moved a folder while the other one worked in it, a file that the
+other one saved may be in the folder under its old or its new name.
+Everywhere else one place and one text are right. An empty folder is not checked, because it does not sync.
+
+A fault of the product that has a task (`docs/tasks/core.md`) is
+**known**: `known_fault` in `tools/soak/src/driver/rounds.rs` tells it by
+the story and the log. A round with nothing else is not red, the report
+names the fault, and the exit code stays 0. So a new kind stands out. The
+rule goes when the fault is repaired.
+
+A red round prints its story, one line for each action, and what is
+wrong. `red-round-<n>/` in the sandbox keeps the story with a list of the
+files on both sides, the state database, and the logs. The run goes on with the next round and
+stops after ten red ones.
+
+```
+./scripts/soak.sh --load person --people 8 --rounds 50 --seed 3   # side by side, a sandbox each
+./scripts/soak.sh --load person --seed 3 --round 17               # one story again, alone
+./scripts/soak.sh --load person --provider gdrive --duration 15m
+./scripts/soak.sh --load person --one-device --rounds 20          # a person with no other device
+```
+
+One story again does the same actions with the same pauses. What Vapor
+does between them has its own timing, so a race can need more than one
+try. A `changed-later` needs the rounds after it too. The report lists each round with the seconds from the last action
+until both sides were right (`rounds`, `waited_seconds`), and the last
+line of a run gives the half, the 95%, and the longest of them. There is
+no limit on that time yet. On the maintainer's Mac (2026-12-25), with
+people side by side, 40 rounds with a cloud folder on a disk had 1.7 s,
+9.2 s, and 9.4 s. Five rounds on Google Drive took 7 to 17 s.
+
 ## Running it
 
 ```
@@ -329,7 +417,7 @@ Load shapes: `mixed` (default), `steady` (`mixed` with no storm and no
 folder operation: the load of the perf gate's soak cell), `trickle`
 (an operation every few seconds), `coding` (many small edits of code
 and text), `bulk` (thousands of small files), `large` (files of tens
-of megabytes).
+of megabytes), `person` (see "Rounds of a person").
 
 The console prints one line per phase and one per fault. The files
 that matter live in the sandbox:
@@ -563,9 +651,9 @@ on a virtual Mac only, and detached by the driver or by `clean.sh`.
 ## Where the long runs happen
 
 Locally, a run of a few minutes is a smoke check; the runs that find
-things are long. The `soak.yml` workflow runs five cells on
-`macos-latest` and five on `ubuntu-latest`. Four are the same. The
-fifth is `two-way` with the `mixed` load: on macOS with every fault, and
+things are long. The `soak.yml` workflow runs six cells on
+`macos-latest` and six on `ubuntu-latest`. Five are the same. The
+sixth is `two-way` with the `mixed` load: on macOS with every fault, and
 on Linux with every fault but `disk-full`, which needs the `hdiutil`
 image (a `tmpfs`-backed image for Linux is open work). They run 45
 minutes each, as a gate of the release pipeline:
@@ -603,7 +691,8 @@ minutes, `--throttle walk`, and the faults `crash`,
 `config-reload`, and `network-cut`, which judges SLO-4. The gate checks
 the sign-in of the test account before its first leg, and the cell
 stops at its start when there is none
-(`docs/operations/release-process.md`).
+(`docs/operations/release-process.md`). After it come 15 minutes of
+rounds of a person on Google Drive, with two people and seed 7.
 
 A host that cannot run a cell does not fail it. Before provisioning,
 the driver checks the needs the cell cannot do without (the daemon's
@@ -612,7 +701,7 @@ image for the disk-full fault or a root on one) and exits with code 3 naming eac
 unmet one; `./scripts/soak.sh` reports the skip and exits clean, the
 way the e2e harness skips a scenario by name. With `--no-skip`, an
 argument of the wrapper alone, the skip is a failure and the wrapper
-exits 3. The release gate passes it to its Google Drive cell and to
+exits 3. The release gate passes it to its two Google Drive cells and to
 `./scripts/perf.sh`, so a leg that did not run fails the gate. Exit 1
 is a run that found something, exit 2 a bad invocation or a
 provisioning failure.

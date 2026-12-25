@@ -13,10 +13,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use vapor_e2e::daemon::Daemon;
 
-/// More daemons than a run of the tool has at one time.
-const SLOTS: usize = 32;
+/// More daemons than a run of the tool has at one time, and the most tools that it
+/// starts side by side.
+pub const SLOTS: usize = 32;
 
 static DAEMONS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+/// Other processes of this tool that it started. Each one ends its own daemon, so
+/// a signal goes on to them and none of them is killed.
+static TOOLS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+
+pub fn pass_signals_to(tool: u32) {
+    hold(&TOOLS, tool);
+}
+
+pub fn no_signals_to(tool: u32) {
+    release(&TOOLS, tool);
+}
 
 /// A daemon that a signal to the tool ends too. It leaves the registry
 /// when it is dropped, before the daemon itself stops.
@@ -58,7 +70,15 @@ impl Drop for Reaped {
 }
 
 fn register(pid: u32) {
-    for slot in &DAEMONS {
+    hold(&DAEMONS, pid);
+}
+
+fn forget(pid: u32) {
+    release(&DAEMONS, pid);
+}
+
+fn hold(slots: &[AtomicU32; SLOTS], pid: u32) {
+    for slot in slots {
         if slot
             .compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
@@ -68,19 +88,19 @@ fn register(pid: u32) {
     }
 }
 
-fn forget(pid: u32) {
-    for slot in &DAEMONS {
+fn release(slots: &[AtomicU32; SLOTS], pid: u32) {
+    for slot in slots {
         let _ = slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
-/// Kills `pid` if it is a child of the tool that still runs, and says
-/// whether it did. A daemon that ended and was waited for can stay in
+/// Sends `signal` to `pid` if it is a child of the tool that still runs, and
+/// says whether it did. A daemon that ended and was waited for can stay in
 /// the registry until its handle drops, and the system can give its pid
 /// to another process by then: that process is no child of the tool,
 /// so it is never signalled. Safe in a signal handler.
 #[cfg(unix)]
-fn kill_if_running_child(pid: libc::pid_t) -> bool {
+fn signal_running_child(pid: libc::pid_t, signal: libc::c_int) -> bool {
     let mut status = 0;
     // SAFETY: `waitpid` and `kill` are safe in a signal handler, and
     // `status` is a valid place for `waitpid` to write. With `WNOHANG`,
@@ -89,7 +109,7 @@ fn kill_if_running_child(pid: libc::pid_t) -> bool {
     // zombie, and for any other pid it fails.
     unsafe {
         if libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
-            return libc::kill(pid, libc::SIGKILL) == 0;
+            return libc::kill(pid, signal) == 0;
         }
     }
     false
@@ -103,7 +123,13 @@ pub fn install() {
         for slot in &DAEMONS {
             let pid = slot.load(Ordering::SeqCst);
             if pid != 0 {
-                kill_if_running_child(pid as libc::pid_t);
+                signal_running_child(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        for slot in &TOOLS {
+            let pid = slot.load(Ordering::SeqCst);
+            if pid != 0 {
+                signal_running_child(pid as libc::pid_t, signal);
             }
         }
         // SAFETY: `signal` and `raise` are safe in a signal handler; with
@@ -166,10 +192,13 @@ mod tests {
             .arg("60")
             .spawn()
             .expect("sleep");
-        assert!(kill_if_running_child(child.id() as libc::pid_t));
+        assert!(signal_running_child(
+            child.id() as libc::pid_t,
+            libc::SIGKILL
+        ));
         let status = child.wait().expect("wait");
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         // Pid 1 runs, and it is no child of the tool.
-        assert!(!kill_if_running_child(1));
+        assert!(!signal_running_child(1, libc::SIGKILL));
     }
 }

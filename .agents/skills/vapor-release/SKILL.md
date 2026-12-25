@@ -28,7 +28,8 @@ form; the runbook wins on any disagreement.
    Drive, the format check, lint, Tier 1, the e2e suite once per
    provider, the app against Google Drive in a guest, the e2e scenarios
    with a disk image in a guest, one soak cell of 30 minutes against
-   Google Drive, and the Tier VM suite.
+   Google Drive, 15 minutes of what a person does with files there, and
+   the Tier VM suite.
    The latency cases need a link of 60 Mbit/s in each direction, and no
    other leg does. They run first, so the link has to be good for a
    quarter of an hour. On a slower link the gate stops there and says so.
@@ -55,6 +56,8 @@ form; the runbook wins on any disagreement.
    load, seed 7, `--throttle walk`, every fault that Google Drive
    takes). A violation in
    it is a finding: triage it with `vapor-soak` before anything else.
+   The stories of a person follow it (`--load person`), and a red one
+   prints what the person did.
    An account that stays busy stops the cell with no verdict: run the
    gate again later. Neither leg runs in CI or against a personal
    account.

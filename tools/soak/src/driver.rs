@@ -5,6 +5,8 @@
 //! operations or around a phase. The first violation freezes the run
 //! unless told otherwise.
 
+mod rounds;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -40,6 +42,8 @@ use crate::workload::{
     LoadShape, NotApplied, Op, Side, SizeClass, Storm, apply, content_for, plan_storm, sha256_hex,
     size_for, storm_write,
 };
+
+pub use rounds::{RoundRecord, summary as summary_of_rounds};
 
 /// Daemon warnings a soak expects to see; anything else is listed in
 /// the report for a human to triage (never a violation by itself).
@@ -136,7 +140,29 @@ pub struct Config {
     /// The cloud root is a folder of the Google Drive test account,
     /// in a run folder whose name starts with this prefix.
     pub drive_prefix: Option<String>,
+    /// Which rounds the `person` load runs.
+    pub rounds: RoundPlan,
+    /// Where the report of one of the people goes who work side by side. The
+    /// process that started them reads it, also when a round was red.
+    pub report_of_a_person: Option<PathBuf>,
 }
+
+/// The rounds of a `person` run. Its rounds have numbers from 1.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundPlan {
+    /// The first round of this process, and the step to its next one: people who
+    /// work side by side share the numbers.
+    pub share: (u64, u64),
+    /// This round alone.
+    pub only: Option<u64>,
+    /// No round after this one.
+    pub most: Option<u64>,
+    /// Nobody works on the other device.
+    pub one_device: bool,
+}
+
+/// The name of the load whose rounds [`crate::person`] draws.
+pub const PERSON: &str = "person";
 
 /// What one side may touch in a phase. Inside a phase a path has one
 /// writer, and a folder operation writes every path under its folder.
@@ -235,6 +261,8 @@ pub struct Driver {
     /// The operations that applied, by side and kind.
     op_counts: std::collections::BTreeMap<String, u64>,
     storms: Vec<StormRecord>,
+    /// The rounds of the `person` load.
+    rounds: Vec<RoundRecord>,
     cycles_done: usize,
     /// Where the throttle walk holds the inputs now.
     throttle_station: Option<Station>,
@@ -376,7 +404,7 @@ impl Driver {
         };
 
         let proxy = match &drive {
-            Some(_) if cfg.faults.has(FaultKind::NetworkCut) => {
+            Some(_) if cfg.faults.has(FaultKind::NetworkCut) || cfg.load.name == PERSON => {
                 Some(CutProxy::start(crate::proxy::is_google_api)?)
             }
             _ => None,
@@ -478,6 +506,7 @@ impl Driver {
             ops_done: 0,
             op_counts: std::collections::BTreeMap::new(),
             storms: Vec::new(),
+            rounds: Vec::new(),
             cycles_done: 0,
             throttle_station: None,
             crashes: 0,
@@ -900,6 +929,7 @@ impl Driver {
             daemon_errors: self.daemon_errors.clone(),
             op_counts: self.op_counts.clone(),
             storms: self.storms.clone(),
+            rounds: self.rounds.clone(),
             drive: self.drive.as_ref().zip(daemon_requests).map(
                 |(drive, (daemon_requests, daemon_requests_complete))| {
                     let minutes = (self.started.elapsed().as_secs_f64() / 60.0).max(1.0 / 60.0);
@@ -949,7 +979,8 @@ impl Driver {
             Ok(()) => {
                 self.state = RunState::Finished;
                 let storms = StormSummary::of(&self.storms);
-                self.message = format!(
+                let rounds = (!self.rounds.is_empty()).then(|| summary_of_rounds(&self.rounds));
+                self.message = rounds.unwrap_or_else(|| format!(
                     "finished: {} phases in {} cycles, {} ops, {} faults, {} storms ({} with a rewrite during a transfer), {} violations",
                     self.phases.len(),
                     self.cycles_done,
@@ -958,7 +989,7 @@ impl Driver {
                     storms.storms,
                     storms.hit,
                     self.violations.len()
-                );
+                ));
                 let _ = self.stop_daemon();
             }
             Err(error) => {
@@ -1018,11 +1049,15 @@ impl Driver {
         println!("[soak] {}", self.message);
         println!("[soak] report: {}", self.report_path.display());
         let report_text = fs::read_to_string(&self.report_path).unwrap_or_default();
-        if !preserve {
+        if let Some(kept) = &self.cfg.report_of_a_person {
+            fs::copy(&self.report_path, kept)?;
+        } else if !preserve {
             // The report outlives the sandbox it describes.
             let kept = runner::e2e_root(&self.cfg.repo_root).join("soak-last-report.json");
             let _ = fs::copy(&self.report_path, &kept);
             println!("[soak] report kept at {}", kept.display());
+        }
+        if !preserve {
             self.image.take();
             self.local_image.take();
             let _ = vapor_e2e::sandbox::remove_tree(&self.sandbox.root);
@@ -1043,6 +1078,9 @@ impl Driver {
     }
 
     fn run_phases(&mut self) -> Result<(), Failure> {
+        if self.cfg.load.name == PERSON {
+            return self.run_rounds();
+        }
         self.run_phases_until_the_end()?;
         let unjudged: Vec<usize> = self
             .cuts

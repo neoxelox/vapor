@@ -1,0 +1,1160 @@
+//! The `person` load: rounds of [`crate::person`] against the real daemon. After
+//! each round nobody asks for a scan. Both sides must come to the right end by
+//! themselves, as a person expects who saved a file and looks for it on the other
+//! device.
+
+use vapor_providers::gdrive::md5_hex_of_bytes;
+
+use super::*;
+use crate::person::{
+    Act, Desk, Hands, Setting, Step, Story, Text, Tree, UNTITLED, another_folder_took_the_name,
+    device_name, its_folder_moved, old_texts, renamed_there_and_saved_here, sides_differ, story,
+    the_cloud_left_after_a_rename, wrong,
+};
+
+/// The desks of the rounds that ended right and whose folders are still there.
+type Days = std::collections::BTreeMap<u64, Desk>;
+
+/// How long a person's file may take to come to the other device before the round
+/// is red, and how long both sides may take to come to rest after the last action.
+const COMES_WITHIN: Duration = Duration::from_secs(120);
+const COMES_WITHIN_ON_DRIVE: Duration = Duration::from_secs(300);
+/// The daemon has nothing to do for so long, and something is wrong: it does not
+/// come by itself. Longer than the longest debounce window and the polls of the
+/// changes feed.
+const NOTHING_MORE_COMES: Duration = Duration::from_secs(20);
+/// A cloud folder that came back is looked for once in so long.
+const ROOT_COMES_BACK_WITHIN: Duration = Duration::from_secs(90);
+/// The end of a round stands for so long before it counts.
+const STANDS_FOR: Duration = Duration::from_secs(3);
+/// How often a look that failed is made again.
+const LOOKS_AGAIN: usize = 10;
+/// A scan that a round asks for has so long.
+const A_SCAN_ENDS_WITHIN: Duration = Duration::from_secs(300);
+/// Each of so many rounds of one person also asks for a scan, which must change
+/// nothing.
+const A_SCAN_EACH: u64 = 5;
+/// The person throws the folder of an old round away.
+const KEEPS_ROUNDS: u64 = 12;
+/// After so many red rounds a run has enough to look at.
+const MOST_RED_ROUNDS: usize = 10;
+
+/// Faults of the product that a round can meet and that have a task in
+/// `docs/tasks/core.md`. A round with nothing else is `known` and not red.
+const DELETED_IN_A_FOLDER_THAT_MOVED: &str =
+    "a deletion or a rename while the other device moves the folder of the file";
+const ITS_FOLDER_GOT_THE_NAME_OF_ANOTHER_ONE: &str =
+    "files stay in a folder on this device when another cloud folder on the disk takes its name";
+const SAVED_UNDER_THE_OLD_NAME: &str =
+    "a save here while the other device renames the file in Google Drive makes a second file";
+const NEW_FOLDER_VANISHED: &str =
+    "a new folder vanishes when the other device gave one of the same name another name";
+const DELETED_AFTER_THE_CLOUD_WAS_AWAY: &str = "a deleted file stays in the cloud when the cloud folder went away right after a rename of its \
+     folder";
+/// The cloud folder goes away before a rename is there.
+const RIGHT_AFTER: Duration = Duration::from_secs(5);
+/// How far a deletion and the move of its folder are apart at the most: the time
+/// that one of them needs to the other device.
+const APART: Duration = Duration::from_secs(15);
+const APART_ON_DRIVE: Duration = Duration::from_secs(45);
+/// A person who takes their time looks at a file that came before they do
+/// something with it. One in a hurry does it at once: a pause below
+/// [`IN_A_HURRY`] in the story.
+const REACTS_AFTER: Duration = Duration::from_millis(700);
+const IN_A_HURRY: Duration = Duration::from_secs(1);
+
+/// What came of a scan that a round asked for.
+struct Scan {
+    ended: bool,
+    wrong: Vec<Violation>,
+}
+
+/// A round in the report.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RoundRecord {
+    pub round: u64,
+    /// In Unix milliseconds.
+    pub began_ms: u64,
+    pub actions: usize,
+    /// From the last action until both sides were right and stayed so. `None` in
+    /// a round that never came there by itself.
+    pub waited_seconds: Option<f64>,
+    /// The longest wait in the round for a file of the other device.
+    pub longest_look_seconds: f64,
+    /// Files that kept the text from before a rename on one device and a save on
+    /// the other one at the same time.
+    pub old_texts_kept: usize,
+    /// This device had no way to the cloud for a part of the round.
+    pub internet_went: bool,
+    /// What is wrong and no known fault explains. With one of them the round is
+    /// red.
+    pub violations: Vec<Violation>,
+    /// What a known fault explains, by the name of the fault.
+    pub known: std::collections::BTreeMap<String, Vec<Violation>>,
+    /// The story in plain words, for a round that did not end right.
+    pub story: Vec<String>,
+}
+
+impl Driver {
+    pub(super) fn run_rounds(&mut self) -> Result<(), Failure> {
+        let (first, step) = self.cfg.rounds.share;
+        let mut asked = std::collections::BTreeSet::new();
+        let mut days = Days::new();
+        self.cfg.converge_deadline = self.cfg.converge_deadline.min(A_SCAN_ENDS_WITHIN);
+        let mut numbers: Box<dyn Iterator<Item = u64>> = match self.cfg.rounds.only {
+            Some(only) => Box::new(std::iter::once(only)),
+            None => Box::new((0..).map(move |n| first + n * step)),
+        };
+        while let Some(number) = numbers.next()
+            && self.cfg.rounds.most.is_none_or(|most| number <= most)
+            && self.started.elapsed() < self.cfg.duration
+        {
+            let record = self.round(number, &mut asked, &mut days)?;
+            self.rounds.push(record);
+            self.write_status(true)?;
+            let red = self
+                .rounds
+                .iter()
+                .filter(|round| !round.violations.is_empty());
+            let red = red.count();
+            if red >= MOST_RED_ROUNDS {
+                self.note(format!("{red} red rounds: enough to look at"));
+                break;
+            }
+        }
+        for (number, desk) in days {
+            self.look_at_a_day_again(number, &desk)?;
+        }
+        Ok(())
+    }
+
+    fn story(&self, number: u64) -> Story {
+        let setting = Setting {
+            on_drive: self.drive.is_some(),
+            one_device: self.cfg.rounds.one_device,
+        };
+        story(self.cfg.seed, number, setting)
+    }
+
+    /// A round that was right must stay so while the person goes on with others.
+    fn look_at_a_day_again(&mut self, number: u64, desk: &Desk) -> Result<(), Failure> {
+        let story = self.story(number);
+        let found = self.patiently(|driver| driver.what_is_wrong(&story.day, desk))?;
+        let found: Vec<Violation> = (found.into_iter())
+            .map(|violation| Violation {
+                kind: "changed-later".to_string(),
+                detail: format!(
+                    "{} ({}). The round was right at its end",
+                    violation.detail, violation.kind
+                ),
+                path: violation.path,
+            })
+            .collect();
+        let of_the_day = self.rounds.iter_mut().find(|record| record.round == number);
+        if let Some(record) = of_the_day
+            && !found.is_empty()
+        {
+            record.violations.extend(found.iter().cloned());
+            record.story = told(&story);
+            let record = record.clone();
+            self.violations.extend(found);
+            self.tell_the_red_round(&story, &record)?;
+        }
+        Ok(())
+    }
+
+    fn round(
+        &mut self,
+        number: u64,
+        asked: &mut std::collections::BTreeSet<i64>,
+        days: &mut Days,
+    ) -> Result<RoundRecord, Failure> {
+        let story = self.story(number);
+        if let Some(drive) = self.drive.as_mut() {
+            drive.a_round_begins();
+        }
+        self.phase_index = number as usize;
+        self.phase_name = format!("round {number}");
+        let old = number.checked_sub(KEEPS_ROUNDS * self.cfg.rounds.share.1);
+        if let Some((old, desk)) = old.and_then(|old| days.remove_entry(&old)) {
+            self.look_at_a_day_again(old, &desk)?;
+        }
+        let old_day = old
+            .map(|old| format!("Day {old:04}"))
+            .filter(|old| self.home.local.join(old).is_dir());
+        if let Some(old) = &old_day {
+            let hands = self.hands(Side::Local);
+            fs::create_dir_all(&hands.trash)?;
+            fs::rename(self.home.local.join(old), hands.trash.join(old))?;
+        }
+        let mut record = RoundRecord {
+            round: number,
+            began_ms: unix_ms(),
+            actions: story.actions,
+            waited_seconds: None,
+            longest_look_seconds: 0.0,
+            old_texts_kept: 0,
+            internet_went: false,
+            violations: Vec::new(),
+            known: std::collections::BTreeMap::new(),
+            story: Vec::new(),
+        };
+        let mut steps_at = Vec::new();
+        let mut desk = Desk::default();
+        for step in &story.steps {
+            self.pause(step.pause)?;
+            let words = step.words(&story.day);
+            self.log_event(serde_json::json!({ "round": number, "act": words }));
+            record.story.push(words);
+            record.internet_went |= matches!(step.act, Act::InternetGoes);
+            if let Some(violation) = self.do_step(step, &mut desk, &mut record, &mut steps_at)? {
+                record.violations.push(violation);
+                let (done, all) = (record.story.len(), story.steps.len());
+                (record.story).push(format!("The story stopped at step {done} of {all}."));
+                break;
+            }
+            self.ops_done += 1;
+        }
+        self.end_the_world()?;
+        let last_action = Instant::now();
+        if record.violations.is_empty() {
+            self.rest(&story, &desk, &mut record, last_action)?;
+        } else {
+            // Nobody can say what is right after half a story, but both sides must
+            // come to one end.
+            let scan = self.scan();
+            record.violations.extend(scan.wrong);
+            if scan.ended {
+                let here = self.patiently(|driver| driver.tree(Side::Local, &story.day))?;
+                let there = self.patiently(|driver| driver.tree(Side::Cloud, &story.day))?;
+                let differ = sides_differ(&here, &there).into_iter();
+                record.violations.extend(differ.map(|violation| Violation {
+                    detail: format!("{}, also after a scan", violation.detail),
+                    ..violation
+                }));
+            }
+        }
+        if let Some(old) = &old_day
+            && record.violations.is_empty()
+            && !(self.tree(Side::Local, old)?.is_empty() && self.tree(Side::Cloud, old)?.is_empty())
+        {
+            record.violations.push(Violation {
+                kind: "came-back".to_string(),
+                path: old.clone(),
+                detail: "the person deleted this folder of an old round".to_string(),
+            });
+        }
+        let log = self.log_since(record.began_ms);
+        for violation in std::mem::take(&mut record.violations) {
+            match known_fault(&story, &steps_at, &violation, &log, self.drive.is_none()) {
+                Some(name) => {
+                    let known = record.known.entry(name.to_string()).or_default();
+                    known.push(violation);
+                }
+                None => record.violations.push(violation),
+            }
+        }
+        record.violations.extend(self.what_the_daemon_says(asked));
+        self.violations.extend(record.violations.iter().cloned());
+        self.last_verdict = Some(match record.violations.len() {
+            0 => format!("round {number} right"),
+            count => format!("round {number} red: {count} things wrong"),
+        });
+        match (record.waited_seconds, record.violations.is_empty()) {
+            (_, false) => self.tell_the_red_round(&story, &record)?,
+            (_, true) if !record.known.is_empty() => {
+                let names: Vec<&str> = record.known.keys().map(String::as_str).collect();
+                let stopped = (record.story.last())
+                    .filter(|line| line.starts_with("The story stopped"))
+                    .map_or(String::new(), |line| format!(". {line}"));
+                self.note(format!(
+                    "round {number}: known: {}{stopped}",
+                    names.join("; ")
+                ));
+            }
+            (waited, true) => {
+                record.story.clear();
+                days.insert(number, desk);
+                self.note(format!(
+                    "round {number}: {} actions, right after {:.1} s",
+                    record.actions,
+                    waited.unwrap_or_default()
+                ));
+            }
+        }
+        Ok(record)
+    }
+
+    /// The log files of the daemon that it wrote to since `since_ms`, the oldest
+    /// first, also the ones that are full by now.
+    fn logs_since(&mut self, since_ms: u64) -> Vec<PathBuf> {
+        self.keep_set_aside_logs();
+        let kept = fs::read_dir(&self.set_aside_logs.folder);
+        let kept = kept.into_iter().flatten().flatten();
+        let mut files: Vec<PathBuf> = kept.map(|entry| entry.path()).collect();
+        files.sort();
+        files.push(self.home.daemon_log());
+        let since = std::time::UNIX_EPOCH + Duration::from_millis(since_ms);
+        files.retain(|file| {
+            let written = fs::metadata(file).and_then(|file| file.modified());
+            written.is_ok_and(|written| written >= since)
+        });
+        files
+    }
+
+    /// What the daemon wrote since `since_ms`.
+    fn log_since(&mut self, since_ms: u64) -> String {
+        let files = self.logs_since(since_ms);
+        let texts = files.iter().filter_map(|file| logs::text_of(file).ok());
+        let is_since = |line: &&str| {
+            let at = line.split_whitespace().next().unwrap_or_default();
+            at.parse::<u64>().is_ok_and(|at| at >= since_ms)
+        };
+        let mut log = String::new();
+        for text in texts.flatten() {
+            for line in text.lines().filter(is_since) {
+                log.push_str(line);
+                log.push('\n');
+            }
+        }
+        log
+    }
+
+    fn hands(&self, side: Side) -> Hands {
+        Hands {
+            root: self.side_root(side),
+            // The slots of a story begin at one again in each round.
+            trash: (self.sandbox.root)
+                .join(format!("trash-{}", side.label()))
+                .join(&self.phase_name),
+            seed: self.cfg.seed,
+            takes_time: true,
+        }
+    }
+
+    fn pause(&mut self, pause: Duration) -> Result<(), Failure> {
+        let until = Instant::now() + pause;
+        loop {
+            self.write_status(false)?;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(250)));
+        }
+    }
+
+    /// Does one step. A violation when the device does not show what the person
+    /// needs for it.
+    fn do_step(
+        &mut self,
+        step: &Step,
+        desk: &mut Desk,
+        record: &mut RoundRecord,
+        steps_at: &mut Vec<f64>,
+    ) -> Result<Option<Violation>, Failure> {
+        let words = record.story.last().cloned().unwrap_or_default();
+        let looked = Instant::now();
+        for (path, text) in &step.sees {
+            let within = self.comes_within();
+            if !self.shows(step.device, path, text, within)? {
+                let waited = looked.elapsed().as_secs();
+                steps_at.push(self.started.elapsed().as_secs_f64());
+                let scan = self.scan();
+                let after = match self.shows(step.device, path, text, Duration::ZERO)? {
+                    true => "It came when somebody asked for a scan",
+                    false if scan.ended => "A scan did not bring it either",
+                    false => "A scan did not end",
+                };
+                return Ok(Some(Violation {
+                    kind: "never-came".to_string(),
+                    path: path.clone(),
+                    detail: format!(
+                        "{} did not show it with its last text for {waited} s. {after}. The \
+                         person waited for it in: {}",
+                        device_name(step.device),
+                        words.trim()
+                    ),
+                }));
+            }
+        }
+        let looked = looked.elapsed().as_secs_f64();
+        record.longest_look_seconds = record.longest_look_seconds.max(looked);
+        if !step.sees.is_empty() && step.pause >= IN_A_HURRY {
+            self.pause(REACTS_AFTER)?;
+        }
+        steps_at.push(self.started.elapsed().as_secs_f64());
+        let mut found = None;
+        match &step.act {
+            Act::LidCloses => {
+                if let Some(daemon) = self.daemon.as_mut() {
+                    daemon.signal(Signal::Stop)?;
+                }
+                self.daemon_frozen = true;
+            }
+            Act::LidOpens => self.open_the_lid()?,
+            Act::InternetGoes => match &self.proxy {
+                Some(proxy) => proxy.cut(),
+                None => {
+                    let parked = self.sandbox.root.join("parked-cloud");
+                    fs::rename(&self.home.cloud, &parked)?;
+                    self.cloud_parked = Some(parked);
+                }
+            },
+            Act::InternetComesBack => self.bring_the_internet_back()?,
+            act => {
+                let done = match (step.device, self.drive.is_some()) {
+                    (Side::Cloud, true) => self.act_on_drive(act, desk)?,
+                    _ => {
+                        let hands = self.hands(step.device);
+                        let path = hands.finds(act);
+                        if let Some(path) = &path
+                            && let Some(line) = record.story.last_mut()
+                            && !line.contains(&format!("`{}`", below_the_day(path)))
+                        {
+                            *line += &format!(", which was still `{}`", below_the_day(path));
+                        }
+                        found = path;
+                        hands.act(act, found.as_deref(), desk)
+                    }
+                };
+                return Ok(match done {
+                    Ok(met) => {
+                        desk.apply_where(step, met.as_ref(), found.as_deref());
+                        None
+                    }
+                    Err(error) => Some(Violation {
+                        kind: "not-as-the-person-left-it".to_string(),
+                        path: String::new(),
+                        detail: format!("could not do this: {}: {error}", words.trim()),
+                    }),
+                });
+            }
+        }
+        desk.apply(step, None);
+        Ok(None)
+    }
+
+    fn open_the_lid(&mut self) -> Result<(), Failure> {
+        if std::mem::take(&mut self.daemon_frozen)
+            && let Some(daemon) = self.daemon.as_mut()
+        {
+            daemon.signal(Signal::Cont)?;
+        }
+        Ok(())
+    }
+
+    fn bring_the_internet_back(&mut self) -> Result<(), Failure> {
+        if let Some(proxy) = &self.proxy {
+            proxy.restore();
+        }
+        if let Some(parked) = self.cloud_parked.take() {
+            if self.home.cloud.exists() {
+                return Err(Failure::new(
+                    "the daemon made the cloud folder again while it was away",
+                ));
+            }
+            fs::rename(parked, &self.home.cloud)?;
+        }
+        Ok(())
+    }
+
+    /// A round that ended early leaves the lid open and the internet there.
+    fn end_the_world(&mut self) -> Result<(), Failure> {
+        self.open_the_lid()?;
+        self.bring_the_internet_back()
+    }
+
+    /// Waits until `device` shows the file with this text.
+    fn shows(
+        &mut self,
+        device: Side,
+        path: &str,
+        text: &Text,
+        within: Duration,
+    ) -> Result<bool, Failure> {
+        let began = Instant::now();
+        let bytes = text.bytes(self.cfg.seed);
+        loop {
+            let there = match (device, &self.drive) {
+                (Side::Cloud, Some(drive)) => drive.holds(path, &bytes)?,
+                _ => {
+                    let hands = self.hands(device);
+                    hands.look(path) == Some(sha256_hex(&bytes)) && hands.shows_the_name(path)
+                }
+            };
+            if there {
+                return Ok(true);
+            }
+            if began.elapsed() >= within {
+                return Ok(false);
+            }
+            self.pause(match (device, &self.drive) {
+                (Side::Cloud, Some(_)) => Duration::from_secs(1),
+                _ => Duration::from_millis(100),
+            })?;
+        }
+    }
+
+    fn comes_within(&self) -> Duration {
+        match self.drive {
+            Some(_) => COMES_WITHIN_ON_DRIVE,
+            None => COMES_WITHIN,
+        }
+    }
+
+    /// The files of `day` on a side, by their hash.
+    fn tree(&self, side: Side, day: &str) -> Result<Tree, Failure> {
+        if let (Side::Cloud, Some(drive)) = (side, &self.drive) {
+            return drive.tree_of(day);
+        }
+        let oracle = TreeOracle::new(&OracleOptions {
+            extra_ignore_rules: Vec::new(),
+            compare_mode: false,
+        })?;
+        let (files, _) = oracle.snapshot(&self.side_root(side).join(day))?;
+        let mut tree = Tree::new();
+        for (path, facts) in files {
+            let path = format!("{day}/{path}");
+            // Google Drive gives an MD5, so both sides are compared by it.
+            let hash = match self.drive {
+                Some(_) => md5_hex_of_bytes(&fs::read(join_relative(&self.home.local, &path))?),
+                None => facts.sha256,
+            };
+            tree.insert(path, hash);
+        }
+        Ok(tree)
+    }
+
+    /// Asks for a scan and waits for its end.
+    fn scan(&mut self) -> Scan {
+        let ended_before = self.ended_by_itself;
+        // A cloud folder that came back is looked for once in a while.
+        let ended = (self.wait_started(ROOT_COMES_BACK_WITHIN)).and_then(|()| self.converge());
+        let mut wrong = Vec::new();
+        if self.ended_by_itself > ended_before {
+            wrong.push(Violation {
+                kind: "daemon-ended".to_string(),
+                path: String::new(),
+                detail: "the daemon ended by itself before the end of a scan".to_string(),
+            });
+        }
+        // A question that is open stops each scan, and it is told one time.
+        if let Err(error) = &ended
+            && self.open_questions().is_empty()
+        {
+            wrong.push(Violation {
+                kind: "scan-failed".to_string(),
+                path: String::new(),
+                detail: error.to_string(),
+            });
+        }
+        Scan {
+            ended: ended.is_ok(),
+            wrong,
+        }
+    }
+
+    /// A look again when it fails: a file can go while its tree is read, and Google
+    /// Drive can be busy.
+    fn patiently<T>(&mut self, look: impl Fn(&Self) -> Result<T, Failure>) -> Result<T, Failure> {
+        for _ in 0..LOOKS_AGAIN {
+            if let Ok(seen) = look(self) {
+                return Ok(seen);
+            }
+            self.pause(Duration::from_secs(3))?;
+        }
+        look(self)
+    }
+
+    fn what_is_wrong(&self, day: &str, desk: &Desk) -> Result<Vec<Violation>, Failure> {
+        let here = self.tree(Side::Local, day)?;
+        let there = self.tree(Side::Cloud, day)?;
+        let hash_of = |bytes: &[u8]| self.hash_in_trees(bytes);
+        let on_a_disk = self.drive.is_none();
+        Ok(wrong(
+            desk,
+            self.cfg.seed,
+            &here,
+            &there,
+            &hash_of,
+            on_a_disk,
+        ))
+    }
+
+    fn hash_in_trees(&self, bytes: &[u8]) -> String {
+        match self.drive {
+            Some(_) => md5_hex_of_bytes(bytes),
+            None => sha256_hex(bytes),
+        }
+    }
+
+    /// Waits for the end of the round, with no scan. What is wrong when nothing
+    /// more comes is red, also when a scan repairs it.
+    fn rest(
+        &mut self,
+        story: &Story,
+        desk: &Desk,
+        record: &mut RoundRecord,
+        last_action: Instant,
+    ) -> Result<(), Failure> {
+        let mut within = self.comes_within();
+        if record.internet_went && self.drive.is_none() {
+            within += ROOT_COMES_BACK_WITHIN;
+        }
+        let every = match self.drive {
+            Some(_) => Duration::from_secs(3),
+            None => Duration::from_millis(250),
+        };
+        let mut right_since: Option<Instant> = None;
+        let mut idle_since: Option<Instant> = None;
+        let mut high_water = self.db.enqueue_high_water();
+        let mut asked = Instant::now();
+        let found = loop {
+            // A file can go while the tree is read: the next look is another one.
+            let found = self.what_is_wrong(&story.day, desk);
+            let now = Instant::now();
+            // Each question to the daemon starts a process, and people work side
+            // by side.
+            if now - asked >= Duration::from_secs(1) {
+                asked = now;
+                let new_high_water = self.db.enqueue_high_water();
+                let idle = new_high_water == high_water
+                    && self.db.queue_drained()
+                    && self.cli.run_state_is("running");
+                high_water = new_high_water;
+                idle_since = match idle {
+                    true => idle_since.or(Some(now)),
+                    false => None,
+                };
+            }
+            let idle_for = idle_since.map_or(Duration::ZERO, |since| now - since);
+            match found {
+                Ok(found) if found.is_empty() => {
+                    let since = *right_since.get_or_insert(now);
+                    if now - since >= STANDS_FOR && idle_for >= STANDS_FOR {
+                        record.waited_seconds = Some((since - last_action).as_secs_f64());
+                        break found;
+                    }
+                }
+                Ok(found) => {
+                    right_since = None;
+                    if (idle_for >= NOTHING_MORE_COMES && self.the_feed_was_read(idle_for)?)
+                        || last_action.elapsed() > within
+                    {
+                        break found;
+                    }
+                }
+                Err(error) if last_action.elapsed() > within => return Err(error),
+                Err(_) => right_since = None,
+            }
+            if right_since.is_some() && last_action.elapsed() > within + STANDS_FOR {
+                break vec![Violation {
+                    kind: "never-rests".to_string(),
+                    path: String::new(),
+                    detail: format!(
+                        "both sides are right, and the daemon still has work after {} s: {:?}",
+                        last_action.elapsed().as_secs(),
+                        self.queue()
+                    ),
+                }];
+            }
+            self.pause(every)?;
+        };
+        let here = self.tree(Side::Local, &story.day)?;
+        record.old_texts_kept = old_texts(desk, &here, &|text| {
+            self.hash_in_trees(&text.bytes(self.cfg.seed))
+        });
+        if !found.is_empty() {
+            let queue = self.queue();
+            self.log_event(serde_json::json!({ "wrong_with_no_scan": found, "queue": queue }));
+            let scan = self.scan();
+            let after = self.patiently(|driver| driver.what_is_wrong(&story.day, desk))?;
+            let is_there = |wrong: &Violation| {
+                (after.iter()).any(|after| after.path == wrong.path && after.kind == wrong.kind)
+            };
+            let repaired: Vec<Violation> = (found.into_iter())
+                .filter(|violation| !is_there(violation))
+                .map(|violation| Violation {
+                    kind: "needs-a-scan".to_string(),
+                    detail: format!(
+                        "{} ({}), until somebody asked for a scan",
+                        violation.detail, violation.kind
+                    ),
+                    path: violation.path,
+                })
+                .collect();
+            record.violations = after;
+            record.violations.extend(repaired);
+            record.violations.extend(scan.wrong);
+        } else if (record.round.div_ceil(self.cfg.rounds.share.1)).is_multiple_of(A_SCAN_EACH) {
+            let scan = self.scan();
+            let changed = self.patiently(|driver| driver.what_is_wrong(&story.day, desk))?;
+            record.violations = (changed.into_iter())
+                .map(|violation| Violation {
+                    kind: "a-scan-broke-it".to_string(),
+                    detail: format!("{} ({})", violation.detail, violation.kind),
+                    path: violation.path,
+                })
+                .chain(scan.wrong)
+                .collect();
+        }
+        Ok(())
+    }
+
+    /// Whether the daemon asked the cloud for its changes, and was done with the
+    /// answer, in this time with nothing to do. In a folder on the disk the watcher
+    /// says it, with no question.
+    fn the_feed_was_read(&self, in_the_last: Duration) -> Result<bool, Failure> {
+        if self.drive.is_none() {
+            return Ok(true);
+        }
+        let since = unix_ms().saturating_sub(in_the_last.as_millis() as u64);
+        crate::drive::read_the_feed_since(&self.home.daemon_log(), since)
+    }
+
+    fn queue(&self) -> Vec<String> {
+        self.db.rows(
+            "SELECT kind, path_text, state, attempt_count, last_error FROM queue_intents LIMIT 12;",
+        )
+    }
+
+    /// The errors that the daemon wrote, and the questions that it asked: a person
+    /// who only works with files expects none.
+    fn what_the_daemon_says(
+        &mut self,
+        asked: &mut std::collections::BTreeSet<i64>,
+    ) -> Vec<Violation> {
+        let mut found = Vec::new();
+        if self.daemon_pid().is_none() {
+            self.ended_by_itself += 1;
+            found.push(Violation {
+                kind: "daemon-ended".to_string(),
+                path: String::new(),
+                detail: "the daemon ended by itself".to_string(),
+            });
+            if let Err(error) = self.start_daemon() {
+                found[0].detail = format!("the daemon ended, and does not start: {error}");
+            }
+        }
+        let (errors, warnings) = self.scan_daemon_log();
+        for line in errors {
+            if !self.daemon_errors.contains(&line) {
+                self.daemon_errors.push(line.clone());
+                found.push(Violation {
+                    kind: "daemon-error".to_string(),
+                    path: String::new(),
+                    detail: line,
+                });
+            }
+        }
+        for warning in warnings {
+            self.log_event(serde_json::json!({ "unexpected_warning": warning }));
+        }
+        for (id, question) in self.open_questions() {
+            if asked.insert(id) {
+                found.push(Violation {
+                    kind: "asks-a-question".to_string(),
+                    path: String::new(),
+                    detail: question,
+                });
+            }
+        }
+        found
+    }
+
+    fn open_questions(&self) -> Vec<(i64, String)> {
+        let report = self.cli.json(&["decisions", "list", "--json"]);
+        let decisions = report.map(|report| report["decisions"].as_array().cloned());
+        let open = decisions.ok().flatten().into_iter().flatten();
+        open.filter_map(|decision| {
+            let kind = decision["kind"].as_str().unwrap_or_default();
+            // Two texts of one file are the person's to look at.
+            let is_open = decision["choice"].is_null() && kind != "conflict";
+            let question = decision["question"].as_str().unwrap_or_default();
+            let id = decision["id"].as_i64().unwrap_or_default();
+            is_open.then(|| (id, format!("{kind}: {question}")))
+        })
+        .collect()
+    }
+
+    /// Writes a red round to the console and to a folder of the sandbox, with
+    /// both trees, the database, and the log as they are now.
+    fn tell_the_red_round(&mut self, story: &Story, record: &RoundRecord) -> Result<(), Failure> {
+        let number = record.round;
+        let mut again = format!("--load person --seed {} --round {number}", self.cfg.seed);
+        if self.drive.is_some() {
+            again += " --provider gdrive";
+        }
+        if self.cfg.rounds.one_device {
+            again += " --one-device";
+        }
+        // Which rounds ask for a scan depends on how many people there were.
+        if let (person, of @ 2..) = self.cfg.rounds.share {
+            again += &format!(" --share {person}/{of}");
+        }
+        let mut lines = vec![format!(
+            "round {number} is red. Its folder is `{}`. Again: {again}",
+            story.day
+        )];
+        lines.extend(record.story.iter().map(|line| format!("  {line}")));
+        lines.push("What is wrong:".to_string());
+        lines.extend(record.violations.iter().map(|violation| {
+            let path = &violation.path;
+            format!("  {} `{path}`: {}", violation.kind, violation.detail)
+        }));
+        let kept = self.sandbox.root.join(format!("red-round-{number}"));
+        fs::create_dir_all(&kept)?;
+        for side in [Side::Local, Side::Cloud] {
+            lines.push(format!("The files on {}:", device_name(side)));
+            match self.tree(side, &story.day) {
+                Ok(tree) => {
+                    lines.extend((tree.iter()).map(|(path, hash)| format!("  {path} {hash:.8}")))
+                }
+                Err(error) => lines.push(format!("  could not be read: {error}")),
+            }
+        }
+        for line in &lines {
+            self.note(line.clone());
+        }
+        lines.push("What the daemon says of the wrong files:".to_string());
+        let log = self.log_since(record.began_ms);
+        for violation in &record.violations {
+            let said = (log.lines())
+                .filter(|line| !violation.path.is_empty() && line.contains(&violation.path));
+            lines.extend(said.map(|line| format!("  {line}")));
+        }
+        let text = self.scrubbed(lines.join("\n"), "the story of a red round");
+        fs::write(kept.join("story.txt"), text)?;
+        if let Some(state) = self.home.state_db().parent() {
+            copy_files(state, &kept.join("state"))?;
+        }
+        fs::create_dir_all(kept.join("logs"))?;
+        for file in self.logs_since(record.began_ms) {
+            let name = file.file_name().unwrap_or_default();
+            fs::copy(&file, kept.join("logs").join(name))?;
+        }
+        Ok(())
+    }
+
+    /// An act of the other device in Google Drive. The inner error says that the
+    /// cloud does not hold what the person needs for it.
+    fn act_on_drive(
+        &mut self,
+        act: &Act,
+        desk: &Desk,
+    ) -> Result<Result<Option<Text>, Failure>, Failure> {
+        loop {
+            let Some(drive) = self.drive.as_mut() else {
+                return Err(Failure::new("the run has no Google Drive"));
+            };
+            match drive.act(act, desk, self.cfg.seed)? {
+                (Ok(met), _) => return Ok(Ok(met)),
+                (Err(error), false) => return Ok(Err(error.failure)),
+                (Err(_), true) => self.wait_out_a_busy_cloud()?,
+            }
+        }
+    }
+}
+
+fn copy_files(from: &Path, to: &Path) -> Result<(), Failure> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)?.flatten() {
+        if entry.path().is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The known fault that explains `violation`, by what the story did and what the
+/// daemon wrote.
+fn known_fault(
+    story: &Story,
+    steps_at: &[f64],
+    violation: &Violation,
+    log: &str,
+    on_a_disk: bool,
+) -> Option<&'static str> {
+    let apart = if on_a_disk { APART } else { APART_ON_DRIVE };
+    let did_not_come_here = violation.kind == "never-came"
+        && violation.detail.starts_with(device_name(Side::Local))
+        && violation.detail.contains("It came when");
+    let stayed_here = violation.kind == "needs-a-scan"
+        // The person can have deleted the file at its new place since then.
+        && ["(old-place)", "(came-back)"]
+            .iter()
+            .any(|kind| violation.detail.contains(kind))
+        && violation.detail.contains("on this device");
+    if on_a_disk
+        && (stayed_here || did_not_come_here)
+        && another_folder_took_the_name(story, steps_at, &violation.path, apart)
+    {
+        return Some(ITS_FOLDER_GOT_THE_NAME_OF_ANOTHER_ONE);
+    }
+    if on_a_disk
+        && violation.kind == "needs-a-scan"
+        && violation.detail.contains("(came-back)")
+        && violation.detail.contains("on the other device")
+        && the_cloud_left_after_a_rename(story, steps_at, &violation.path, RIGHT_AFTER)
+    {
+        return Some(DELETED_AFTER_THE_CLOUD_WAS_AWAY);
+    }
+    if violation.kind == "old-text"
+        && !on_a_disk
+        && renamed_there_and_saved_here(story, &violation.path)
+    {
+        return Some(SAVED_UNDER_THE_OLD_NAME);
+    }
+    if a_new_folder_vanished(story, violation, log) {
+        return Some(NEW_FOLDER_VANISHED);
+    }
+    let is_there_again = matches!(
+        violation.kind.as_str(),
+        "came-back" | "old-place" | "stray-file"
+    );
+    (is_there_again && its_folder_moved(story, steps_at, violation, apart))
+        .then_some(DELETED_IN_A_FOLDER_THAT_MOVED)
+}
+
+/// Whether this device could not name its new folder, and the daemon had queued the
+/// removal of another one that had the first name of each new folder there.
+fn a_new_folder_vanished(story: &Story, violation: &Violation, log: &str) -> bool {
+    let made = format!("{}: made the folder `", device_name(Side::Local));
+    let Some((_, named)) = violation.detail.split_once(&made) else {
+        return false;
+    };
+    let named = named.split('`').next().unwrap_or_default();
+    let above = named
+        .rsplit_once('/')
+        .map_or(String::new(), |(above, _)| format!("{above}/"));
+    let removal = format!("/{}/{above}{UNTITLED} kind=ApplyRemoteDelete", story.day);
+    violation.kind == "not-as-the-person-left-it"
+        && violation.detail.contains("No such file or directory")
+        && log.lines().any(|line| line.trim_end().ends_with(&removal))
+}
+
+/// A path as a story prints it, from the folder of the round.
+fn below_the_day(path: &str) -> &str {
+    path.split_once('/').map_or(path, |(_, below)| below)
+}
+
+/// The whole story in plain words.
+fn told(story: &Story) -> Vec<String> {
+    let steps = story.steps.iter();
+    steps.map(|step| step.words(&story.day)).collect()
+}
+
+/// How the rounds went, in one line.
+pub fn summary(rounds: &[RoundRecord]) -> String {
+    let red = rounds.iter().filter(|round| !round.violations.is_empty());
+    let red: Vec<String> = red.map(|round| round.round.to_string()).collect();
+    let waited = rounds.iter().filter(|round| !round.internet_went);
+    let mut waited: Vec<(f64, u64)> = waited
+        .filter_map(|round| Some((round.waited_seconds?, round.round)))
+        .collect();
+    waited.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = |share: f64| waited.get(((waited.len() as f64 - 1.0) * share).round() as usize);
+    let waits = match (at(0.5), at(0.95), waited.last()) {
+        (Some(half), Some(most), Some(longest)) => format!(
+            "both sides were right {:.1} s after the last action in half of them, {:.1} s in 95%, \
+             and {:.1} s at the longest (round {})",
+            half.0, most.0, longest.0, longest.1
+        ),
+        _ => "no round came to its end by itself".to_string(),
+    };
+    let red = match red.is_empty() {
+        true => "none is red".to_string(),
+        false => format!("{} are red ({})", red.len(), red.join(", ")),
+    };
+    let known = rounds.iter().filter(|round| round.violations.is_empty());
+    let known: Vec<String> = known
+        .filter(|round| !round.known.is_empty())
+        .map(|round| round.round.to_string())
+        .collect();
+    let red = match known.is_empty() {
+        true => red,
+        false => format!(
+            "{red}, {} met a known fault ({})",
+            known.len(),
+            known.join(", ")
+        ),
+    };
+    let kept: usize = rounds.iter().map(|round| round.old_texts_kept).sum();
+    let kept = match kept {
+        0 => String::new(),
+        kept => {
+            format!("; {kept} files kept the text from before a rename and a save at the same time")
+        }
+    };
+    format!("{} rounds, {red}; {waits}{kept}", rounds.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(device: Side, act: Act, on_both: Option<usize>) -> Step {
+        Step {
+            pause: Duration::ZERO,
+            device,
+            act,
+            sees: Vec::new(),
+            on_both,
+            in_a_moving_folder: false,
+        }
+    }
+
+    fn of(steps: Vec<Step>) -> Story {
+        Story {
+            round: 1,
+            day: "Day 0001".to_string(),
+            actions: steps.len(),
+            steps,
+        }
+    }
+
+    fn a_move(from: &str, to: &str, is_folder: bool) -> Act {
+        Act::Move {
+            from: from.to_string(),
+            to: to.to_string(),
+            is_folder,
+            at_the_same_time: false,
+        }
+    }
+
+    fn found(kind: &str, path: &str, detail: &str) -> Violation {
+        Violation {
+            kind: kind.to_string(),
+            path: path.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_swap_of_folders_there_explains_a_file_that_stayed_until_it_moves_again() {
+        let swap = Act::Swap {
+            a: "Day 0001/Photos".to_string(),
+            b: "Day 0001/Invoices".to_string(),
+            via: "Day 0001/swap".to_string(),
+        };
+        let path = "Day 0001/Photos/plan.txt";
+        let detail = "got another name or place, on this device (old-place), until";
+        let stayed = found("needs-a-scan", path, detail);
+        let came_back = found(
+            "needs-a-scan",
+            path,
+            &detail.replace("old-place", "came-back"),
+        );
+        let known = |device, later: Option<Act>, on_a_disk| {
+            let later = later.map(|act| step(device, act, None));
+            let steps = [Some(step(device, swap.clone(), None)), later];
+            let story = of(steps.into_iter().flatten().collect());
+            known_fault(&story, &[0.0, 60.0], &stayed, "", on_a_disk)
+        };
+        let its_own_move = || Some(a_move(path, "Day 0001/plan.txt", false));
+        assert_eq!(
+            known(Side::Cloud, None, true),
+            Some(ITS_FOLDER_GOT_THE_NAME_OF_ANOTHER_ONE)
+        );
+        let swapped = of(vec![step(Side::Cloud, swap.clone(), None)]);
+        assert_eq!(
+            known_fault(&swapped, &[0.0], &came_back, "", true),
+            Some(ITS_FOLDER_GOT_THE_NAME_OF_ANOTHER_ONE)
+        );
+        assert_eq!(known(Side::Cloud, None, false), None, "Google Drive");
+        assert_eq!(known(Side::Local, None, true), None, "this device");
+        assert_eq!(known(Side::Cloud, its_own_move(), true), None);
+    }
+
+    #[test]
+    fn a_cloud_folder_that_leaves_after_a_rename_explains_a_deleted_file_that_stays() {
+        let detail = "is the file that was deleted at `Day 0001/Trip/plan.txt`, on the other \
+                      device (came-back), until somebody asked for a scan";
+        let known = |path: &str, seconds: f64, on_a_disk| {
+            let steps = vec![
+                step(
+                    Side::Local,
+                    a_move("Day 0001/Photos", "Day 0001/Trip", true),
+                    None,
+                ),
+                step(Side::Local, Act::InternetGoes, None),
+            ];
+            let stays = found("needs-a-scan", path, detail);
+            known_fault(&of(steps), &[10.0, 10.0 + seconds], &stays, "", on_a_disk)
+        };
+        let old = "Day 0001/Photos/plan.txt";
+        assert_eq!(
+            known(old, 1.0, true),
+            Some(DELETED_AFTER_THE_CLOUD_WAS_AWAY)
+        );
+        assert_eq!(known(old, 20.0, true), None);
+        assert_eq!(known(old, -1.0, true), None);
+        assert_eq!(known(old, 1.0, false), None);
+        assert_eq!(known("Day 0001/Old/plan.txt", 1.0, true), None);
+    }
+
+    #[test]
+    fn only_a_rename_there_and_a_save_here_explain_an_old_text_in_google_drive() {
+        let (from, to) = ("Day 0001/plan.txt", "Day 0001/notes.md");
+        let known = |renames: Side, both: Option<usize>, path: &str| {
+            let save = Act::Save {
+                paper: 1,
+                at: vec![from.to_string()],
+                text: Text::default(),
+                style: crate::person::SaveStyle::NewFile,
+                is_new: false,
+            };
+            let steps = vec![
+                step(renames, a_move(from, to, false), both),
+                step(renames.other(), save, both),
+            ];
+            known_fault(
+                &of(steps),
+                &[0.0, 1.0],
+                &found("old-text", path, ""),
+                "",
+                false,
+            )
+        };
+        assert_eq!(
+            known(Side::Cloud, Some(1), to),
+            Some(SAVED_UNDER_THE_OLD_NAME)
+        );
+        assert_eq!(known(Side::Local, Some(1), to), None);
+        assert_eq!(known(Side::Cloud, None, to), None);
+        assert_eq!(known(Side::Cloud, Some(1), "Day 0001/letter.docx"), None);
+    }
+
+    #[test]
+    fn a_queued_removal_of_an_untitled_folder_explains_a_new_one_that_vanished() {
+        let story = story(1, 1, Setting::default());
+        let gone = |what: &str| {
+            let detail =
+                format!("could not do this: 0.4 s later, {what}: No such file or directory");
+            found("not-as-the-person-left-it", "", &detail)
+        };
+        let removal = |path: &str| {
+            format!(
+                "1 [DEBUG] (vapord): Enqueuing remote change. path=/a/Day 0001/{path} \
+                 kind=ApplyRemoteDelete\n"
+            )
+        };
+        let known = |what: &str, log: &str| known_fault(&story, &[], &gone(what), log, true);
+        let made = "this device: made the folder `Work/School`";
+        assert_eq!(
+            known(made, &removal("Work/untitled folder")),
+            Some(NEW_FOLDER_VANISHED)
+        );
+        assert_eq!(
+            known(made, &removal("untitled folder")),
+            None,
+            "another place"
+        );
+        assert_eq!(known(made, &removal("Work/School")), None);
+        let there = "the other device: made the folder `Work/School`";
+        assert_eq!(known(there, &removal("Work/untitled folder")), None);
+        let deleted = "this device: deleted `Work/plan.txt`";
+        assert_eq!(known(deleted, &removal("Work/untitled folder")), None);
+    }
+}
