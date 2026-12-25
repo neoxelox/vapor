@@ -8,7 +8,7 @@
 
 use super::*;
 use proptest::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const FOLDERS: [&str; 3] = ["in", "pics", "pics/in"];
 const FILES: [&str; 7] = [
@@ -149,6 +149,20 @@ struct World {
     ignore_files_seen: Vec<Option<Vec<u8>>>,
     is_paused: bool,
     written: usize,
+}
+
+/// The end of a runtime waits for its workers. A gate that is still held when a
+/// step panics would make the test stand still, with no word about the panic.
+impl Drop for World {
+    fn drop(&mut self) {
+        let book = self.device.cloud.book.lock();
+        let book = book.unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gates = [book.landed.clone(), book.looking.clone()];
+        drop(book);
+        for gate in gates {
+            gate.release();
+        }
+    }
 }
 
 impl World {
@@ -414,11 +428,23 @@ impl World {
             .iter()
             .map(|(_, body)| body.clone());
         self.removed_here.extend(gone);
-        match path.is_dir() {
-            true => std::fs::remove_dir_all(&path).expect("removal"),
-            false => std::fs::remove_file(&path).expect("removal"),
+        // A worker can put the part of a download into the folder while it goes, and
+        // then the user removes it again. A whole file lands in a tick only.
+        for _ in 0..100 {
+            let removal = match path.is_dir() {
+                true => std::fs::remove_dir_all(&path),
+                false => std::fs::remove_file(&path),
+            };
+            match removal {
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                removal => {
+                    removal.expect("removal");
+                    self.tick_if_running();
+                    return;
+                }
+            }
         }
-        self.tick_if_running();
+        panic!("the folder {name} is never empty");
     }
 
     /// The user moves `from`, a file or a folder, to the free place `to`.
@@ -523,6 +549,8 @@ impl World {
                 self.tick_if_running();
             }
             Step::AppearOnBothSides(n) => {
+                // An upload can have a folder in the cloud for a moment only.
+                let its_turn = turn.lock().expect("lock");
                 let free = FILES.into_iter().filter(|name| {
                     let is_free = !here.join(name).exists() && !cloud.join(name).exists();
                     is_free && has_a_folder(&cloud.join(name))
@@ -533,6 +561,7 @@ impl World {
                     std::fs::write(cloud.join(name), &body).expect("cloud file");
                     self.write_here(name, &body);
                 }
+                drop(its_turn);
                 self.tick_if_running();
             }
             Step::CloudMovesFolder(n) => {
@@ -650,7 +679,43 @@ impl World {
         Err(format!("the device does not come to rest: {left:?}"))
     }
 
+    /// A scan of everything, as Sync Now asks for one, until the device rests.
+    fn scan(&mut self, pass_ms: u64) -> Result<(), String> {
+        let (root, now) = (
+            self.device.watch_root.clone(),
+            timestamp_ms(self.device.now_ms),
+        );
+        let state_db = self.device.running().runtime.state_db_mut();
+        state_db
+            .enqueue_startup_reconcile_intent(&root, now)
+            .expect("the scan");
+        self.come_to_rest(pass_ms)
+    }
+
+    /// The name and the text of each file here, and of each one in the cloud.
+    fn texts_on_both_sides(&self) -> [BTreeMap<String, Vec<u8>>; 2] {
+        [&self.device.watch_root, &self.device.cloud.root].map(|root| {
+            let text = |name: String| {
+                let text = std::fs::read(root.join(&name)).expect("a file");
+                (name, text)
+            };
+            files_under(root).into_iter().map(text).collect()
+        })
+    }
+
+    fn tick_until_a_worker_is_at(&mut self, gate: &CallGate, passes: usize) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while gate.passes() == passes {
+            assert!(Instant::now() < until, "no worker came to the gate");
+            self.take(&Step::Ticks(1, 1_000));
+        }
+    }
+
     fn check(&self, when: &str) -> Result<(), String> {
+        // The daemon goes on after a panic in a worker, so nothing else says it.
+        if self.device.cloud.book().turn.is_poisoned() {
+            return Err(format!("{when}: the cloud of the test broke in a worker"));
+        }
         for body in &self.stays {
             if !self.in_the_cloud(body) {
                 return Err(format!(
@@ -685,15 +750,7 @@ fn run(steps: &[Step], pass_ms: u64) -> Result<(), String> {
         world.take(&Step::NoRule(0));
     }
     world.come_to_rest(pass_ms)?;
-    let (root, now) = (
-        world.device.watch_root.clone(),
-        timestamp_ms(world.device.now_ms),
-    );
-    let state_db = world.device.running().runtime.state_db_mut();
-    state_db
-        .enqueue_startup_reconcile_intent(&root, now)
-        .expect("the last scan");
-    world.come_to_rest(pass_ms)?;
+    world.scan(pass_ms)?;
     world.check("after the last rule went")
 }
 
@@ -917,6 +974,91 @@ fn a_new_file_with_the_name_of_a_hidden_one_is_an_edit_of_it() {
         );
         assert_eq!(files_under(cloud).len(), 4, "{steps:?}");
     }
+}
+
+/// The test ends with the text of the panic, and does not stand still.
+#[test]
+fn a_panic_ends_the_test_while_a_gate_holds_a_worker() {
+    let (done, is_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ended = std::panic::catch_unwind(|| {
+            let mut world = World::new(&[Step::HoldLandings]);
+            let gate = world.device.cloud.book().landed.clone();
+            let passes = gate.passes();
+            world.take(&Step::HoldLandings);
+            world.take(&Step::Write(1));
+            world.tick_until_a_worker_is_at(&gate, passes);
+            let turn = world.device.cloud.book().turn.clone();
+            let breaks_it = std::thread::spawn(move || {
+                let _turn = turn.lock().expect("lock");
+                panic!("a worker of the cloud breaks");
+            });
+            assert!(breaks_it.join().is_err());
+            world.take(&Step::CloudWrites(0));
+        });
+        let text = ended.expect_err("the step takes the broken lock");
+        let text = match text.downcast_ref::<&str>() {
+            Some(text) => Some((*text).to_string()),
+            None => text.downcast_ref::<String>().cloned(),
+        };
+        let _ = done.send(text);
+    });
+    let text = is_done.recv_timeout(Duration::from_secs(120));
+    let text = text.expect("the test stands still").expect("a text");
+    assert!(text.starts_with("lock: PoisonError"), "{text}");
+}
+
+/// Google Drive writes into the object of an upload, wherever it is by then. The
+/// folder of its old name can be gone.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "the held upload has a file open in the folder, and Windows renames no such folder"
+)]
+fn an_upload_lands_in_its_object_when_the_folder_of_its_name_left() {
+    let mut world = World::new(&[Step::HoldLandings]);
+    let sends = OpenAtTheEnd(world.device.cloud.book().uploading.clone());
+    let passes = sends.passes();
+    sends.hold();
+    world.write_here("in/a.txt", b"the save");
+    world.tick_until_a_worker_is_at(&sends, passes);
+    world.device.cloud.rename("in", "pics/in");
+    let object = world.device.cloud.root.join("pics/in/a.txt");
+    sends.release();
+    let until = Instant::now() + Duration::from_secs(60);
+    while std::fs::read(&object).expect("the object") != b"the save" {
+        assert!(Instant::now() < until, "the upload did not land");
+        world.take(&Step::Ticks(1, 250));
+    }
+    world.come_to_rest(LONG_PASS_MS).expect("rest");
+    let [here, there] = world.texts_on_both_sides();
+    assert_eq!(there["pics/in/a.txt"], b"the save");
+    assert_eq!((&here, there.len()), (&there, 4));
+}
+
+/// The object of a move has its new name before the answer comes, and another
+/// device can move it on.
+#[test]
+fn an_object_that_moves_on_before_the_answer_of_a_move_keeps_its_id() {
+    let mut world = World::new(&[Step::HoldLandings]);
+    let id = world.device.cloud.book().ids["in/a.txt"].clone();
+    let landed = world.device.cloud.book().landed.clone();
+    let passes = landed.passes();
+    landed.hold();
+    world.move_here("in/a.txt", "a.txt");
+    world.tick_until_a_worker_is_at(&landed, passes);
+    assert_eq!(world.device.cloud.path_of(&id).as_deref(), Some("a.txt"));
+    world.device.cloud.rename("a.txt", "pics/moved.txt");
+    world.come_to_rest(LONG_PASS_MS).expect("rest");
+    // The feed told of the last name before the answer gave this device the one
+    // before it, so the file can be here two times until a scan.
+    world.scan(LONG_PASS_MS).expect("rest");
+    let [here, there] = world.texts_on_both_sides();
+    assert_eq!(there["pics/moved.txt"], b"first in/a.txt");
+    assert_eq!((&here, there.len()), (&there, 4));
+    let is_at = world.device.cloud.path_of(&id);
+    assert_eq!(is_at.as_deref(), Some("pics/moved.txt"));
+    assert!(!world.device.cloud.book().ids.contains_key("a.txt"));
 }
 
 /// The 20 cases of each run are the same ones: new ones each time would stop a

@@ -243,6 +243,12 @@ impl CloudBook {
         (!self.without_ids || (is_folder && self.folders_have_ids)).then(|| self.id_of(path))
     }
 
+    /// The id of the folder that holds `path`. `None` for the root.
+    fn folder_of(&mut self, path: &str) -> Option<String> {
+        let (folder, _) = path.rsplit_once('/')?;
+        Some(self.id_of(folder))
+    }
+
     fn id_of(&mut self, path: &str) -> String {
         if let Some(id) = self.ids.get(path) {
             return id.clone();
@@ -492,13 +498,18 @@ impl IdCloud {
     fn a_late_upload_lands(&self) -> Option<String> {
         let late = self.book().late_uploads.pop().expect("an upload in hand");
         let place = self.path_of(&late.id)?;
-        let object = self.root.join(&place);
-        std::fs::write(&object, &late.body).expect("the old content");
+        self.write_into(&place, &late.body, &late.op_id);
+        Some(place)
+    }
+
+    /// The object at `place` gets the content and the tag of an upload.
+    fn write_into(&self, place: &str, body: &[u8], op_id: &str) {
+        let object = self.root.join(place);
+        std::fs::write(&object, body).expect("the content of the upload");
         let native = vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host();
         vapor_providers::tags::OpIdTagStore::new(Arc::new(native))
-            .write_op_id(&object, &late.op_id)
+            .write_op_id(&object, op_id)
             .expect("the tag of the upload");
-        Some(place)
     }
 
     /// The same rename, with nothing in the feed for it.
@@ -643,13 +654,23 @@ struct IdSession {
     writes_into: Option<String>,
     /// What the cloud makes later, with no answer now.
     late: Option<LateUpload>,
+    /// The content and the op-id of an upload.
+    brings: Option<(Vec<u8>, String)>,
+    /// The hash that the object of an upload must have until then.
+    replaces: Option<String>,
+    /// The id of the folder that held the object of an upload at its begin.
+    folder: Option<String>,
 }
 
 impl IdSession {
     /// One step of an upload into an object that has another place by now, at
     /// `place`.
     fn step_at(&mut self, place: &str, max_bytes: u64) -> Result<TransferStep, ProviderError> {
-        let [named, place] = [self.path.as_str(), place].map(|name| self.cloud.root.join(name));
+        let [named, object] = [self.path.as_str(), place].map(|name| self.cloud.root.join(name));
+        if !named.parent().is_some_and(Path::is_dir) {
+            return self.step_with_no_folder(place);
+        }
+        let place = object;
         std::fs::rename(&place, &named).expect("the object, under the name of the upload");
         carry_the_tag(&place, Some(&named));
         let inner = self.inner.as_mut().expect("no step after the last one");
@@ -657,6 +678,35 @@ impl IdSession {
         std::fs::rename(&named, &place).expect("the object, at its place");
         carry_the_tag(&named, Some(&place));
         step
+    }
+
+    /// The folder of the old name left, and what the volume below had of the upload
+    /// went with it. Google Drive needs neither: the object gets the content where
+    /// it is.
+    fn step_with_no_folder(&mut self, place: &str) -> Result<TransferStep, ProviderError> {
+        self.inner = None;
+        let there = hash_of_a_file(&self.cloud.root.join(place));
+        if self.replaces.as_ref().is_some_and(|hash| *hash != there) {
+            return Err(ProviderError::precondition_failed("another text"));
+        }
+        let (body, op_id) = self.brings.as_ref().expect("an upload");
+        self.cloud.write_into(place, body, op_id);
+        let object = std::fs::metadata(self.cloud.root.join(place)).expect("the object");
+        Ok(TransferStep::Completed(vapor_providers::TransferOutcome {
+            bytes_total: object.len(),
+            content_hash: vapor_providers::filesystem::hash_hex_of_bytes(body),
+            remote_modified_at: object.modified().ok(),
+            remote_id: None,
+            folder_ids: Vec::new(),
+            left_its_name: false,
+        }))
+    }
+
+    /// Whether the object of an upload has another name now, or is in another
+    /// folder. One whose folder moved is in the same one, as in Google Drive.
+    fn left_its_name(&self, place: &str) -> bool {
+        let is_named = |path: &str| path.rsplit('/').next().map(str::to_string);
+        is_named(place) != is_named(&self.path) || self.cloud.book().folder_of(place) != self.folder
     }
 }
 
@@ -683,12 +733,12 @@ impl TransferSession for IdSession {
                 inner.step(max_bytes)
             }
         }?;
-        drop(turn);
         Ok(match step {
             TransferStep::Completed(mut outcome) => {
                 self.inner = None;
                 if let Some(place) = &place {
                     self.cloud.announce_file(place);
+                    outcome.left_its_name = self.left_its_name(place);
                 }
                 // As Google Drive: the folders are the ones that the transfer
                 // went through, also when they move before its answer comes.
@@ -713,6 +763,7 @@ impl TransferSession for IdSession {
                     return Err(ProviderError::transient("the answer was lost"));
                 }
                 drop(book);
+                drop(turn);
                 self.landed.pass();
                 if let Some(left) = self.what_left() {
                     return Err(left);
@@ -914,6 +965,13 @@ impl Provider for IdProvider {
             vapor_providers::RemotePrecondition::HashEquals(_)
                 | vapor_providers::RemotePrecondition::SameObject { .. }
         );
+        let hash_there = match &request.precondition {
+            vapor_providers::RemotePrecondition::HashEquals(hash)
+            | vapor_providers::RemotePrecondition::SameObject {
+                content_hash: hash, ..
+            } => Some(hash.clone()),
+            _ => None,
+        };
         let asks_after = (self.cloud.book().asks_after_uploads)
             .then(|| (request.folder_known.clone(), replaces));
         let writes = self.cloud.book().writes.clone();
@@ -929,7 +987,7 @@ impl Provider for IdProvider {
         let body = std::fs::read(&request.local_source).unwrap_or_default();
         let inner = self.inner.begin_upload(request)?;
         drop(turn);
-        let (sends, landed, writes_into, late) = {
+        let (sends, landed, writes_into, late, folder) = {
             let mut book = self.cloud.book();
             book.uploads += 1;
             let object = (!book.without_ids && self.cloud.root.join(&path).exists())
@@ -937,8 +995,14 @@ impl Provider for IdProvider {
             let is_late = object.is_some()
                 && (book.makes_an_upload_late_to.take_if(|name| *name == path)).is_some();
             let late = object.clone().filter(|_| is_late);
-            let late = late.map(|id| LateUpload { id, op_id, body });
-            (book.uploading.clone(), book.landed.clone(), object, late)
+            let late = late.map(|id| LateUpload {
+                id,
+                op_id: op_id.clone(),
+                body: body.clone(),
+            });
+            let folder = object.is_some().then(|| book.folder_of(&path)).flatten();
+            let (sends, landed) = (book.uploading.clone(), book.landed.clone());
+            (sends, landed, object, late, folder)
         };
         Ok(Box::new(IdSession {
             inner: Some(inner),
@@ -949,6 +1013,9 @@ impl Provider for IdProvider {
             landed,
             writes_into,
             late,
+            brings: Some((body, op_id)),
+            replaces: hash_there,
+            folder,
         }))
     }
     fn begin_download(
@@ -981,6 +1048,9 @@ impl Provider for IdProvider {
             landed,
             writes_into: None,
             late: None,
+            brings: None,
+            replaces: None,
+            folder: None,
         }))
     }
     fn delete(
@@ -1104,24 +1174,32 @@ impl Provider for IdProvider {
         let below = seen.filter(|seen| seen.id.is_none());
         self.inner
             .move_object(from, to, op_id, folder_known, below)?;
+        // The object has its new name from here on, also while the answer waits.
+        let id = {
+            let mut book = self.cloud.book();
+            book.rekey(from.as_str(), to.as_str());
+            let is_folder = self.cloud.root.join(to.as_str()).is_dir();
+            book.id_for(to.as_str(), is_folder)
+        };
         drop(turn);
         let landed = self.cloud.book().landed.clone();
         landed.pass();
-        let with_ids = {
+        let turn = self.cloud.book().turn.clone();
+        let turn = turn.lock().expect("lock");
+        {
             let mut book = self.cloud.book();
-            book.rekey(from.as_str(), to.as_str());
             book.moves
                 .push((from.as_str().to_string(), to.as_str().to_string()));
             if self.cloud.root.join(to.as_str()).is_dir() {
                 book.folder_tags
                     .insert(to.as_str().to_string(), op_id.to_string());
             }
-            let is_folder = self.cloud.root.join(to.as_str()).is_dir();
-            book.id_for(to.as_str(), is_folder).is_some()
-        };
+        }
         // A cloud with ids has the move in its feed, also when this
-        // daemon made it.
-        if with_ids {
+        // daemon made it. When another device moved the object on
+        // meanwhile, the entry of that move says where it is.
+        let is_there = |id: &String| self.cloud.path_of(id).as_deref() == Some(to.as_str());
+        if id.as_ref().is_some_and(is_there) {
             let op_id = {
                 let mut book = self.cloud.book();
                 if !book.names_own_moves {
@@ -1132,6 +1210,7 @@ impl Provider for IdProvider {
             };
             self.cloud.announce_with(from.as_str(), to.as_str(), op_id);
         }
+        drop(turn);
         let in_the_feed = self.cloud.book().in_the_feed.clone();
         in_the_feed.pass();
         if fault.is_some() {
