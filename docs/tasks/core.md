@@ -2186,26 +2186,6 @@ Vapor's trash off, such a file is gone at once.
       Drive", the save waits and costs no attempt, and it goes up soon after the unlock
       with no whole scan. A test locks a file, saves it, unlocks it, and sees the save
       in the cloud. 2026-12-26.
-- [ ] P-304 (fault) Let a new file wait when a file in the cloud has the name of its
-      folder. Google Drive only. Google Drive can hold a file and a folder of one name,
-      and the name stands for the one that was made first.
-      The order: an older FILE gets the name of a folder of the user, `lib/b`. The user
-      makes a new file in that folder here. Vapor sends it with the id of the file
-      `lib/b` as its folder. Google Drive refuses that for a create, a move, and a new
-      folder (measured on the real one, 2026-12-26: 403, reason `parentNotAFolder`).
-      What a user sees: a failed piece of work, and the new file is not in the cloud
-      until the next whole scan. The file stays on this device. The question about the
-      name is open next to it, and does not name the new file. No text is lost.
-      Seen in the random programs with a person on the web page: 77 of 17 847 on
-      `f38970dd9` and 78 on `d364a17ad`, so it is old. In 480 orders of 8 chosen
-      programs it is 166 and 187. A program to try:
-      `500003024:500003024:0:false+page:0,1,2,3,4,5,6,7,8,9,10,11,12,13`.
-      From reading the code (the worker of P-294): an upload takes the object that the
-      name stands for as its folder, also a file (`ensure_folders`,
-      `OnTheWay::TheNamedObject`).
-      Done when a new file in such a folder waits with the reason of the shared name, as
-      an edit there does, costs no try, and goes up when the name is free again, and a
-      test with an older file of the folder's name proves it. 2026-12-26.
 - [ ] P-309 (system) Find why an upload to a network share fails six times
       in a row. Two devices share one SMB folder, and one of them saves ten
       files at one time. Eight reached the share at once. Two did not: Vapor

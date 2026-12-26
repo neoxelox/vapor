@@ -306,6 +306,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: two devices can make one new folder in the same moment, and Vapor joins the two. When you remove the older one while it does that, your new files come back into the other one. Before, they could go to the trash of Google Drive with the folder that you removed, and leave this device too.
 - While Vapor asks about a file in the cloud against a folder here, no file leaves that folder. Before, a removal that was on its way could still take one, and it was missing after you chose to keep the folder.
 - Google Drive: when two files or two folders have one name and one of them gets another name or goes, the other one comes to this device within a minute or two, and the question about the name closes. Both waited for the next daily scan.
+- Google Drive: a new file in a folder whose name a file in the cloud has no longer fails. Vapor asks you which of the two stays, and sends the new file as soon as the name is free.
 
 ### Docs
 

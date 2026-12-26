@@ -9745,6 +9745,8 @@ impl DaemonRuntime {
                 self.names_taken.remove(path);
                 if let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(path))? {
                     self.withdraw_decision(open.id, now)?;
+                    // What waited for the name goes on.
+                    self.state_db.wake_retries_under(path, now)?;
                     logging::info(
                         "Closed a question about a name that another entry in the cloud folder had: the name is free",
                         &[
