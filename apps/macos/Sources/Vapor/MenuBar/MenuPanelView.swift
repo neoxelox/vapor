@@ -87,7 +87,7 @@ struct MenuPanelView: View {
         if viewModel.menuWaitsForTheState {
           WaitingCard(form: .state, moves: isOpen)
             .accessibilityElement()
-            .accessibilityLabel(content.items[.status]?.title ?? "")
+            .accessibilityLabel(spoken(content.items[.status]))
             .accessibilityIdentifier(AccessibilityID.MenuItem.status.rawValue)
         } else {
           state(content)
@@ -191,6 +191,11 @@ struct MenuPanelView: View {
     }
   }
 
+  /// The state in one sentence.
+  private func spoken(_ status: MenuContent.Item?) -> String {
+    Headline(title: status?.title ?? "", detail: status?.detail).spoken
+  }
+
   private func headline(
     _ status: MenuContent.Item?, place: (AnyView) -> some View
   ) -> some View {
@@ -221,7 +226,7 @@ struct MenuPanelView: View {
           }))
     }
     .help(status?.hint ?? "")
-    .accessibilityLabel(Headline(title: status?.title ?? "", detail: status?.detail).spoken)
+    .accessibilityLabel(spoken(status))
     .accessibilityIdentifier(AccessibilityID.MenuItem.status.rawValue)
   }
 

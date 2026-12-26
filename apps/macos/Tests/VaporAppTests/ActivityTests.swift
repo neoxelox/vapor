@@ -141,6 +141,19 @@ func theFirstReadOfTheAppReadsTheTimelineForTheMenuBarItem() async throws {
 
 @MainActor
 @Test
+func theMenuSaysWhatADaemonThatStartsDoes() async throws {
+  let app = try AppFixture()
+  #expect(app.viewModel.menuWaitsForTheState)
+  app.controller.statuses = [.sample(runState: "starting")]
+
+  await app.readDaemon()
+
+  #expect(app.viewModel.state.syncState == .checking)
+  #expect(!app.viewModel.menuWaitsForTheState, "it has words for that")
+}
+
+@MainActor
+@Test
 func aMenuWithNoAnswerForItsFilesWaitsForNoneForEver() async throws {
   let app = try await fixture()
   app.controller.failures["timeline"] = RecordingServiceController.Failure()

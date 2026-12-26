@@ -113,8 +113,8 @@ public final class AppShellViewModel: ObservableObject {
   /// The profile that the window of the menu bar item shows. `nil` with one
   /// profile, whose state is the one of the install.
   @Published public internal(set) var menuProfileID: SyncProfile.ID?
-  /// The app has read a state of the daemon that says more than that it
-  /// looks. Before that the window of the menu bar item has nothing to show.
+  /// The daemon answered, or the app knows why it does not. Before that the
+  /// window of the menu bar item has nothing to show.
   @Published var knowsTheState = false
   public internal(set) var isMainWindowOpen = false
   /// The user opened the main window in Vapor, and it does not show yet.

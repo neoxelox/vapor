@@ -96,8 +96,11 @@ extension AppShellViewModel {
   }
 
   /// The first moment after the start of the app: there is no state yet that
-  /// the window could show.
-  public var menuWaitsForTheState: Bool { !knowsTheState }
+  /// the window could show. A daemon that starts, or that waits with its
+  /// start, has one.
+  public var menuWaitsForTheState: Bool {
+    !knowsTheState && state.syncState == .checking && state.syncDetail == nil
+  }
 
   /// The state is known, and no answer says which files synced.
   public var menuWaitsForFiles: Bool {

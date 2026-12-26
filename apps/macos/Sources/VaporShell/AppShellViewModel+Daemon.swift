@@ -149,7 +149,7 @@ extension AppShellViewModel {
     state.filesStillWritten = status?.filesStillWritten ?? 0
     clearFailuresThatEnded(by: reading)
     endAskedSync(isFollowedUp: reading.isFollowedUp)
-    knowsTheState = knowsTheState || state.syncState != .checking
+    knowsTheState = knowsTheState || status != nil || state.syncState != .checking
     state.daemonIsReachable = status != nil
     applyProfiles(of: reading)
     offerSetupAtFirstStart(reading)
