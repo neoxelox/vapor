@@ -433,6 +433,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_that_would_move_into_itself(ctx)),
         },
+        Scenario {
+            id: "S308",
+            name: "drive-one-name-for-two",
+            proves: "with Google Drive, two folders or two files that get one name in one place take no file from this device, whether one of them gets the name, moves in from another place, or is new: the one that Drive made first has the name, what this device had of the other one stays here from the first moment, also after a whole scan and also when both have a file of one name, the scan asks one question about each pair, and when each has a name of its own again the next scan leaves the same files on both sides and no question",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(one_name_for_two(ctx)),
+        },
     ]
 }
 
@@ -1186,6 +1194,215 @@ fn folder_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
         "a rename of a folder left something in the trash of this device"
     );
     ensure_one_rename_on_this_device(&home)
+}
+
+fn one_name_for_two(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Of two folders that Vapor made within ten minutes, the question comes
+    // later. These have a time long ago.
+    const FIRST: &str = "2026-03-01T10:00:00.000Z";
+    const SECOND: &str = "2026-03-02T10:00:00.000Z";
+    const FOLDERS: [(&str, &str); 6] = [
+        ("docs", FIRST),
+        ("docs-2", SECOND),
+        ("plans", FIRST),
+        ("plans-2", SECOND),
+        ("trips", SECOND),
+        ("bills", FIRST),
+    ];
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let (cli, drive) = (ctx.cli_for(&home), ctx.drive()?);
+    let top = drive
+        .folder_id(&home.cloud.to_string_lossy())?
+        .ok_or_else(|| Failure::new("the cloud folder has no id"))?;
+    let around = drive
+        .object_state(&top)?
+        .and_then(|state| state.parents.first().cloned())
+        .ok_or_else(|| Failure::new("no folder holds the cloud folder"))?;
+    let mut ids = BTreeMap::new();
+    for (name, made) in FOLDERS {
+        ids.insert(name, drive.make_folder_of_another_device(&top, name, made)?);
+    }
+    wait_for_the_cloud(TO_THE_CLOUD, "each folder in the cloud", || {
+        for (name, _) in FOLDERS {
+            if cloud.entry(name)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
+
+    // Each folder has a file of its own. Two of them also have one of the
+    // same name.
+    let mut texts = BTreeMap::new();
+    let own = FOLDERS.map(|(folder, _)| format!("{folder}/{folder}.txt"));
+    let more = [
+        "plans/note.txt",
+        "plans-2/note.txt",
+        "first.txt",
+        "second.txt",
+    ];
+    for file in own.into_iter().chain(more.map(String::from)) {
+        texts.insert(file.clone(), document(&file));
+    }
+    for (path, text) in &texts {
+        write_file(&home.local.join(path), text)?;
+        if path == "first.txt" {
+            // Drive makes this one before the other.
+            wait_for_the_cloud(TO_THE_CLOUD, "the first file in the cloud", || {
+                Ok(cloud.entry(path)?.is_some())
+            })?;
+        }
+    }
+    wait_for_the_cloud(TO_THE_CLOUD, "every file in the cloud", || {
+        Ok(cloud.listing()?.files.keys().eq(texts.keys()))
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    for (name, id) in &ids {
+        ensure!(
+            cloud.id_of(name)?.as_ref() == Some(id),
+            "this device made a folder {name} of its own"
+        );
+    }
+
+    // The feed first brings back what this device sent, with some requests
+    // for each file. When a later file is here, it has read all of that.
+    let other = document("the other device");
+    cloud.write("last.txt", &other)?;
+    ctx.wait_until(2 * FROM_THE_CLOUD, "the last file of the setup", || {
+        file_holds(&home.local.join("last.txt"), &other)
+    })?;
+
+    ctx.allow_warning("share one name");
+    ctx.allow_warning("has a name that cannot be synced");
+    ctx.allow_warning("Kept both versions");
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    let second = cloud
+        .id_of("second.txt")?
+        .ok_or_else(|| Failure::new("second.txt has no id"))?;
+    let moves_in = drive.make_folder_of_another_device(&around, "trips", FIRST)?;
+    drive.make_file(&moves_in, "other.txt", &other)?;
+    let started = Instant::now();
+    drive.give_name(&ids["docs-2"], "docs")?;
+    drive.give_name(&second, "first.txt")?;
+    let new = drive.make_folder_of_another_device(&top, "bills", SECOND)?;
+    drive.make_file(&new, "other.txt", &other)?;
+    // Only these two change what is here, so they come last: when this
+    // device has them, it read the others too.
+    drive.give_name(&ids["plans"], "plans-2")?;
+    drive.move_between(&moves_in, &around, &top)?;
+
+    let pairs = ["bills", "docs", "first.txt", "plans-2", "trips"];
+    let asked = || -> Vec<(String, String)> {
+        let listed = cli.json(&["decisions", "list", "--json"]);
+        let listed = listed.unwrap_or_default();
+        let of_a_name = |decision: &&serde_json::Value| {
+            decision["kind"] == constants::decision::KIND_UNSYNCABLE_NAME
+                && decision["choice"].is_null()
+        };
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+        let place = |path: String| match Path::new(&path).strip_prefix(&home.local) {
+            Ok(inside) => inside.to_string_lossy().into_owned(),
+            Err(_) => path,
+        };
+        let mut open: Vec<_> = (listed["decisions"].as_array().into_iter().flatten())
+            .filter(of_a_name)
+            .map(|decision| (place(text(&decision["path"])), text(&decision["question"])))
+            .collect();
+        open.sort();
+        open
+    };
+    // The older `plans` comes under its new name. Its `note.txt` finds the name
+    // in use there, so it comes down, and the copy at the old place goes.
+    let nothing_in_the_trash = |ctx: &Ctx| -> Result<bool, Failure> {
+        let old_place = home.local.join("plans/note.txt");
+        let trash = ctx.cli_for(&home).json(&["trash", "list", "--json"])?;
+        let entries = trash["entries"].as_array();
+        let entries = entries.ok_or_else(|| Failure::new("the trash has no entries"))?;
+        Ok(entries
+            .iter()
+            .all(|entry| entry["originalPath"].as_str().map(Path::new) == Some(&old_place)))
+    };
+    let is_here = |path: &str| file_holds(&home.local.join(path), &other);
+    let own_file_of = |folder: &str, own: &str| {
+        let text = &texts[&format!("{own}/{own}.txt")];
+        file_holds(&home.local.join(format!("{folder}/{own}.txt")), text)
+    };
+    wait_for_the_cloud(
+        FROM_THE_CLOUD,
+        "the two older folders under the names",
+        || {
+            ensure!(
+                nothing_in_the_trash(ctx)?,
+                "with one name for two, a file of this device went to the trash"
+            );
+            Ok(is_here("trips/other.txt") && own_file_of("plans-2", "plans"))
+        },
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    let nothing_left_this_device = |when: &str| -> Result<(), Failure> {
+        for (path, text) in &texts {
+            ensure!(
+                tree_contains_content(&home.local, text),
+                "{when}, the text of {path} is not on this device"
+            );
+        }
+        for folder in ["docs", "docs-2", "plans-2", "trips", "bills"] {
+            ensure!(
+                own_file_of(folder, folder),
+                "{when}, {folder} here lost its own file"
+            );
+        }
+        ensure!(
+            nothing_in_the_trash(ctx)?,
+            "{when}, a file of this device is in the trash"
+        );
+        ensure!(
+            is_here("trips/other.txt") && !home.local.join("bills/other.txt").exists(),
+            "{when}, a folder that Drive did not make first has the name"
+        );
+        Ok(())
+    };
+    nothing_left_this_device("with one name for two")?;
+    cli.reconcile()?;
+    ctx.wait_until(FROM_THE_CLOUD, "a question about each of the names", || {
+        asked().iter().map(|(path, _)| path.as_str()).eq(pairs)
+    })?;
+    for (path, question) in asked() {
+        let kind = if path == "first.txt" {
+            "two files"
+        } else {
+            "two folders"
+        };
+        ensure!(
+            question.contains(kind),
+            "the question about {path} does not say {kind}: {question}"
+        );
+    }
+    ctx.settle(FROM_THE_CLOUD)?;
+    nothing_left_this_device("after a whole scan")?;
+    measured(ctx, "one name for two, to the end of the scan", started);
+
+    drive.give_name(&ids["docs-2"], "docs-2")?;
+    drive.give_name(&ids["plans"], "plans")?;
+    drive.give_name(&moves_in, "trips-2")?;
+    drive.give_name(&second, "second.txt")?;
+    drive.give_name(&new, "bills-2")?;
+    let is_here = |path: &str| file_holds(&home.local.join(path), &other);
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the two other folders under new names",
+        || is_here("trips-2/other.txt") && is_here("bills-2/other.txt"),
+    )?;
+    cli.reconcile()?;
+    ctx.wait_until(FROM_THE_CLOUD, "every file at its first place", || {
+        texts
+            .iter()
+            .all(|(path, text)| file_holds(&home.local.join(path), text))
+    })?;
+    ctx.wait_until(FROM_THE_CLOUD, "no question about a name", || {
+        asked().is_empty()
+    })?;
+    ctx.settle(FROM_THE_CLOUD)
 }
 
 fn conflict_keeps_both(ctx: &mut Ctx) -> Result<(), Failure> {

@@ -2216,6 +2216,19 @@ enum OnTheWay {
 /// stands for one of them ([`names_the_path_first`]).
 const DUPLICATE_NAME_PAGE: usize = 100;
 
+/// Where an object is that a look did not find at its path ([`GoogleDriveProvider::where_is`]).
+enum Whereabouts {
+    /// At this path, which stands for it.
+    At(RemotePath, Box<GdFile>),
+    /// Alive in the cloud root, and no path stands for it: another object has its name or the
+    /// one of a folder above it, or no sync path can carry such a name.
+    Shadowed,
+    /// In the trash by a request of its own: somebody removed it.
+    Removed,
+    /// In the trash with its folder or by a mark, gone for good, or out of the cloud root.
+    Away,
+}
+
 /// Which of two objects under one name in one folder the name stands
 /// for: the one that Drive made first, and the one with the lower id
 /// when Drive gives both one time. `Less` when it is `left`.
@@ -2278,14 +2291,14 @@ const HIDDEN_PATH_TRUST: Duration = Duration::from_secs(10);
 /// in a folder: each entry of the name there went to the trash by a
 /// request of its own ([`GoogleDriveProvider::marked_child`]). A change
 /// that the feed reports for the name in that folder ends the note.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum TrashNote {
     /// A look read the trash at this moment. The note stands for
     /// [`TRASHED_BY_REQUEST_TRUST`].
     Looked(std::time::Instant),
-    /// The feed reported that a person put the entry that held the path
-    /// in the trash. One look uses it.
-    Reported,
+    /// The feed reported that a person put the entry that held the path,
+    /// the object with this id, in the trash. One look uses it.
+    Reported(String),
 }
 
 /// A folder on the way to the cloud root, as a walk of the path found
@@ -2368,6 +2381,9 @@ pub struct GoogleDriveProvider {
     /// folder and lost the choice, and one whose name cannot be a sync
     /// path. Each is reported one time.
     reported_duplicates: Mutex<std::collections::BTreeSet<String>>,
+    /// The folders that no path stands for, each with the time of the requests that said so.
+    /// It stands for [`FOLDER_ID_TRUST`], so the files of one folder ask one time.
+    shadowed_folders: Mutex<BTreeMap<String, std::time::Instant>>,
     /// For each cached folder path, the id of the folder that requests
     /// confirmed there, and the time of the oldest of them
     /// ([`FOLDER_ID_TRUST`]). It stands only while the cache binds the
@@ -2467,6 +2483,7 @@ impl GoogleDriveProvider {
             engine_has: Mutex::new(BTreeMap::new()),
             last_read: Mutex::new(None),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
+            shadowed_folders: Mutex::default(),
             folder_confirmed_at: Mutex::new(BTreeMap::new()),
             trust_changes: AtomicU64::new(0),
             trashed_by_request: Mutex::new(BTreeMap::new()),
@@ -3995,7 +4012,7 @@ impl GoogleDriveProvider {
             .insert(left.id.clone());
         if first_report {
             logging::warning(
-                "Two files in the cloud folder share one name; Vapor syncs one and leaves the other in the cloud. Rename one of them in Google Drive",
+                "Two files in the cloud folder share one name; Vapor syncs the one that Google Drive made first. Rename one of them in Google Drive",
                 &[
                     ("path", path.to_string()),
                     ("synced_file_id", kept.id.clone()),
@@ -4452,6 +4469,7 @@ impl GoogleDriveProvider {
                         reason: "its name cannot be a path on a device (a `/` or a `\\` in it, \
                              or a name that is `.` or `..`)"
                             .to_string(),
+                        shared_by: None,
                     });
                     continue;
                 };
@@ -4472,6 +4490,7 @@ impl GoogleDriveProvider {
                         // and the device of the later object still
                         // takes it out: nothing to ask about yet.
                         let young = twins::is_a_young_pair(&kept, &left, now);
+                        let left_is_a_folder = left.mime_type == FOLDER_MIME;
                         if !young {
                             left_out.push(left);
                         }
@@ -4485,10 +4504,18 @@ impl GoogleDriveProvider {
                         {
                             unsyncable.push(crate::UnsyncableRemoteName {
                                 name: kept.name.clone(),
-                                reason: "a second file in that folder has this name, and a \
-                                     device holds one file for each name; Vapor syncs the \
-                                     other one"
-                                    .to_string(),
+                                reason: format!(
+                                    "a second {} there has this name, and Vapor syncs the one that \
+                                     Google Drive made first",
+                                    if left_is_a_folder { "folder" } else { "file" }
+                                ),
+                                shared_by: Some(
+                                    match (kept.mime_type == FOLDER_MIME, left_is_a_folder) {
+                                        (true, true) => "two folders",
+                                        (false, false) => "two files",
+                                        _ => "a folder and a file",
+                                    },
+                                ),
                             });
                         }
                         by_name.insert(kept.name.clone(), (path, kept));
@@ -4778,6 +4805,95 @@ impl GoogleDriveProvider {
         Ok(found.file)
     }
 
+    /// Where the object `id` is now, for a look that found nothing at the path that it had.
+    ///
+    /// Drive can hold two objects of one name, and a path stands for one of them. The maps know
+    /// the path of most folders, so one lookup shows an object that a path stands for. Without
+    /// that, each name is asked for from the object up to the cloud root. Drive says nothing
+    /// at an object whose folder is in the trash, or out of the cloud root.
+    fn where_is(&self, id: &str) -> Result<Whereabouts, ProviderError> {
+        let url = format!("{API_BASE}/files/{id}?fields={FILE_FIELDS},explicitlyTrashed");
+        let file: GdFile = match self.api_json("GET", url, None) {
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                return Ok(Whereabouts::Away);
+            }
+            file => file?,
+        };
+        if file.explicitly_trashed {
+            return Ok(Whereabouts::Removed);
+        }
+        let root_id = self.require_root_id()?;
+        let now = crate::time::instant();
+        let is_fresh =
+            |since: &std::time::Instant| now.saturating_duration_since(*since) < FOLDER_ID_TRUST;
+        let shadowed =
+            || (self.shadowed_folders.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !file.trashed
+            && let Some(folder) = file.parents.first()
+            && shadowed().get(folder).is_some_and(is_fresh)
+        {
+            return Ok(Whereabouts::Shadowed);
+        }
+        if !file.trashed
+            && let Some(above) = file
+                .parents
+                .first()
+                .and_then(|folder| self.place_of(folder))
+            && let Ok(path) = RemotePath::new(format!("{above}/{}", file.name))
+            && let Some(found) = self.resolve(&path)?
+            && found.id == file.id
+        {
+            return Ok(Whereabouts::At(path, Box::new(found)));
+        }
+        let mut names = Vec::new();
+        let (mut is_shadowed, mut by_a_folder, mut is_shown) = (false, false, true);
+        let mut at = file.clone();
+        for _ in 0..64 {
+            if at.trashed {
+                return Ok(Whereabouts::Away);
+            }
+            let Some(folder) = at.parents.first() else {
+                return Ok(Whereabouts::Away);
+            };
+            let has_its_name = match is_a_path_segment(&at.name) {
+                false => false,
+                true => match self.find_child(folder, &at.name)? {
+                    Some(found) => found.id == at.id,
+                    None => {
+                        is_shown = false;
+                        true
+                    }
+                },
+            };
+            if !has_its_name {
+                is_shadowed = true;
+                by_a_folder |= !names.is_empty();
+            }
+            names.push(at.name);
+            if *folder == root_id {
+                names.reverse();
+                if by_a_folder && let Some(folder) = file.parents.first() {
+                    let mut shadowed = shadowed();
+                    shadowed.retain(|_, since| is_fresh(since));
+                    shadowed.insert(folder.clone(), now);
+                }
+                return match RemotePath::new(names.join("/")) {
+                    _ if is_shadowed => Ok(Whereabouts::Shadowed),
+                    Ok(path) if is_shown => Ok(Whereabouts::At(path, Box::new(file))),
+                    Ok(_) => Err(ProviderError::transient(
+                        "a listing of Google Drive does not show an object that is alive yet",
+                    )),
+                    Err(_) => Ok(Whereabouts::Shadowed),
+                };
+            }
+            let Some(above) = self.read_object(folder)? else {
+                return Ok(Whereabouts::Away);
+            };
+            at = above;
+        }
+        Ok(Whereabouts::Away)
+    }
+
     /// The entry named `name` in the folder `folder_id` that is in the
     /// trash with no request of its own. Drive marks what a folder
     /// holds as in the trash a moment after the folder went there, and
@@ -4800,7 +4916,7 @@ impl GoogleDriveProvider {
         // the query for the trash: the look asked for a live entry of
         // the name before it came here, so an entry that came back is
         // found. No look reports Absent from a note alone.
-        if self.a_trash_note_answers(&key) {
+        if self.a_trash_note_answers(&key, None) {
             return Ok(None);
         }
         let query = format!(
@@ -4852,19 +4968,23 @@ impl GoogleDriveProvider {
 
     /// Whether a note says that each entry of the name in the folder is
     /// in the trash by a request of its own. A note of the feed is used
-    /// here and ends.
-    fn a_trash_note_answers(&self, key: &(String, String)) -> bool {
+    /// here and ends. For a caller that knows the id of its object (`known`), only a note of
+    /// that object answers: the name can be the one of another object, in another folder of
+    /// one name.
+    fn a_trash_note_answers(&self, key: &(String, String), known: Option<&str>) -> bool {
         let mut notes = self
             .trashed_by_request
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match notes.get(key) {
-            Some(TrashNote::Looked(at)) => crate::time::since(*at) <= TRASHED_BY_REQUEST_TRUST,
-            Some(TrashNote::Reported) => {
+            Some(TrashNote::Looked(at)) => {
+                known.is_none() && crate::time::since(*at) <= TRASHED_BY_REQUEST_TRUST
+            }
+            Some(TrashNote::Reported(id)) if known.is_none_or(|known| known == id) => {
                 notes.remove(key);
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -4876,7 +4996,7 @@ impl GoogleDriveProvider {
         if let TrashNote::Looked(_) = note {
             notes.retain(|_, kept| match kept {
                 TrashNote::Looked(at) => crate::time::since(*at) <= TRASHED_BY_REQUEST_TRUST,
-                TrashNote::Reported => true,
+                TrashNote::Reported(_) => true,
             });
         }
         if notes.len() >= TRASH_NOTES_MAX {
@@ -5950,7 +6070,15 @@ impl Provider for GoogleDriveProvider {
         }
     }
 
-    fn look_for_removal(&self, path: &RemotePath) -> Result<RemovalLook, ProviderError> {
+    fn is_shadowed(&self, id: &str) -> Result<bool, ProviderError> {
+        Ok(matches!(self.where_is(id)?, Whereabouts::Shadowed))
+    }
+
+    fn look_for_removal(
+        &self,
+        path: &RemotePath,
+        known: Option<&str>,
+    ) -> Result<RemovalLook, ProviderError> {
         // A restore uses the look of its own probe only.
         self.take_hidden_path(path);
         let found = self.look_up(path, false, WalkFrom::Root)?;
@@ -5972,11 +6100,25 @@ impl Provider for GoogleDriveProvider {
         let Some(missing) = found.missing else {
             return Ok(RemovalLook::Absent);
         };
+        let names: Vec<&str> = path.as_str().split('/').collect();
+        let gone = (missing.folder_id.clone(), names[missing.at].to_string());
+        if self.a_trash_note_answers(&gone, known) {
+            return Ok(RemovalLook::Absent);
+        }
+        match known.map(|id| self.where_is(id)).transpose()? {
+            Some(Whereabouts::Shadowed) => return Ok(RemovalLook::Shadowed),
+            Some(Whereabouts::Removed) => return Ok(RemovalLook::Absent),
+            // A listing can be behind: it did not show the object yet.
+            Some(Whereabouts::At(there, file)) if there == *path => {
+                return Ok(RemovalLook::Present(Self::entry_from_file(path, &file)));
+            }
+            Some(Whereabouts::At(there, _)) => return Ok(RemovalLook::Moved(there)),
+            Some(Whereabouts::Away) | None => {}
+        }
         // From the first name with no live entry down: an entry in the
         // trash with no request of its own, under folders that are all
         // live, is a mark that Drive left, and the look goes on through
         // it. An entry that went by a request of its own ends the look.
-        let names: Vec<&str> = path.as_str().split('/').collect();
         let mut folder_id = missing.folder_id;
         let mut marked = Vec::new();
         let mut marks_a_folder = false;
@@ -6029,9 +6171,9 @@ impl Provider for GoogleDriveProvider {
             Some(hidden) => hidden,
             // The caller acts on the answer of a look: none that this
             // one could give stands for the call.
-            None => match self.look_for_removal(path)? {
+            None => match self.look_for_removal(path, None)? {
                 RemovalLook::Present(entry) => return Ok(entry),
-                RemovalLook::Absent => {
+                RemovalLook::Absent | RemovalLook::Shadowed | RemovalLook::Moved(_) => {
                     return Err(ProviderError::transient(format!(
                         "{path}: no hidden object to bring back; the next look says what is there"
                     )));
@@ -6888,6 +7030,9 @@ impl Provider for GoogleDriveProvider {
             if put_right.contains(&change.file_id) {
                 continue;
             }
+            (self.shadowed_folders.lock())
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&change.file_id);
             if let Some(file) = &change.file {
                 self.forget_trash_answers_of(file);
                 self.arm_root_checks_for(file);
@@ -6948,7 +7093,7 @@ impl Provider for GoogleDriveProvider {
                     for parent in &file.parents {
                         self.note_trashed_by_request(
                             (parent.clone(), file.name.clone()),
-                            TrashNote::Reported,
+                            TrashNote::Reported(file.id.clone()),
                         );
                     }
                 }

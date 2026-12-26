@@ -342,6 +342,12 @@ pub enum RemovalLook {
     /// there, which the backend keeps out of every listing and out of
     /// [`Provider::stat`]. It is no deletion.
     Hidden(RemoteEntry),
+    /// The object that the caller knows is alive, and no path stands for it. The cloud holds
+    /// two folders, or two files, of one name, and the path is the one of the other. Or no
+    /// sync path can carry its name. It comes down nowhere then, so it is no deletion.
+    Shadowed,
+    /// The object that the caller knows is alive at this other path, which stands for it.
+    Moved(RemotePath),
 }
 
 /// One id that the engine stored for a synced object, handed back to
@@ -362,6 +368,9 @@ pub struct UnsyncableRemoteName {
     pub name: String,
     /// Why the sync path model cannot carry it, in words for the user.
     pub reason: String,
+    /// Two objects of the directory have this name, and only the first one syncs: what the
+    /// two are, in words for the user ("two folders").
+    pub shared_by: Option<&'static str>,
 }
 
 /// What one listing of a remote directory gives.
@@ -1080,6 +1089,14 @@ pub trait Provider: Send + Sync {
         Ok(true)
     }
 
+    /// Whether the object `id` is alive while no path stands for it
+    /// ([`RemovalLook::Shadowed`]). The engine asks it when another object is at the
+    /// path of a synced file. The default is for a backend that holds one object for each
+    /// name.
+    fn is_shadowed(&self, _id: &str) -> Result<bool, ProviderError> {
+        Ok(false)
+    }
+
     /// [`Self::stat`] for a caller that acts on "no object at `path`":
     /// the removal of a file on this device, or an upload that makes a
     /// new object where the sync index has one. An object that the
@@ -1088,8 +1105,16 @@ pub trait Provider: Send + Sync {
     /// what no one deleted. The live object is asked for as
     /// [`Self::stat`] asks for it.
     ///
-    /// The default is for a backend that hides nothing.
-    fn look_for_removal(&self, path: &RemotePath) -> Result<RemovalLook, ProviderError> {
+    /// `known` is the id of the object that the sync index has at `path`
+    /// ([`RemoteEntry::id`]). A backend that can hold two objects of one name asks where
+    /// that one is before it says that nothing is there ([`RemovalLook::Shadowed`]).
+    ///
+    /// The default is for a backend that hides nothing and holds one object for each name.
+    fn look_for_removal(
+        &self,
+        path: &RemotePath,
+        _known: Option<&str>,
+    ) -> Result<RemovalLook, ProviderError> {
         Ok(match self.stat(path)? {
             Some(entry) => RemovalLook::Present(entry),
             None => RemovalLook::Absent,

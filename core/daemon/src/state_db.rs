@@ -13,7 +13,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 17;
+const CURRENT_SCHEMA_VERSION: i64 = 18;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -3734,6 +3734,7 @@ impl DurableStateDb {
                      last_op_id = excluded.last_op_id,
                      updated_at_ms = excluded.updated_at_ms,
                      remote_id = CASE WHEN hidden_by_rule = 2 THEN NULL ELSE remote_id END,
+                     displaced_id = NULL,
                      hidden_since_ms = NULL,
                      hidden_by_rule = 0",
             )?
@@ -3763,7 +3764,8 @@ impl DurableStateDb {
         last_op_id: &str,
     ) -> Result<(), StateDbError> {
         self.connection.execute(
-            "UPDATE sync_index SET remote_modified_at_ms = ?, last_op_id = ? WHERE path_text = ?",
+            "UPDATE sync_index SET remote_modified_at_ms = ?, last_op_id = ?, displaced_id = NULL
+             WHERE path_text = ?",
             params![
                 system_time_to_millis(remote_modified_at)?,
                 last_op_id,
@@ -4150,7 +4152,9 @@ impl DurableStateDb {
             }
             transaction.execute("DELETE FROM sync_index WHERE path_text = ?", params![to])?;
             transaction.execute(
-                "UPDATE sync_index SET path_text = ?, fold_key = ? WHERE path_text = ?",
+                "UPDATE sync_index SET path_text = ?, fold_key = ?,
+                     displaced_id = NULLIF(displaced_id, remote_id)
+                 WHERE path_text = ?",
                 params![to, vapor_shared::paths::fold_name(&to), from],
             )?;
             let record = upload_record_of(&transaction, &from)?;
@@ -5602,19 +5606,115 @@ impl DurableStateDb {
     /// Takes the time of the cloud object off the row of the synced file
     /// `path` when the row holds another id than `remote_id`: the size and the
     /// time of another object do not say that it holds the same content, and
-    /// the last write of the row went into another object.
+    /// the last write of the row went into another object. The row keeps the id that
+    /// it had ([`Self::displaced_object`]) until that object has the path again.
     pub(crate) fn compare_another_cloud_object(
         &mut self,
         path: &Path,
         remote_id: &str,
     ) -> Result<(), StateDbError> {
+        let path_text = path_to_text(path)?;
+        let is_back = self
+            .connection
+            .prepare_cached(
+                "UPDATE sync_index SET displaced_id = NULL
+                 WHERE path_text = ?1 AND displaced_id = ?2",
+            )?
+            .execute(params![path_text, remote_id])?
+            > 0;
+        if is_back {
+            self.forget_the_ids_of_the_folders_above(path)?;
+        }
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET remote_modified_at_ms = NULL
+                "UPDATE sync_index SET
+                     remote_modified_at_ms = NULL,
+                     displaced_id = CASE WHEN ?3 THEN NULL ELSE COALESCE(displaced_id, remote_id) END
                  WHERE path_text = ?1 AND remote_id <> ?2",
             )?
-            .execute(params![path_to_text(path)?, remote_id])?;
+            .execute(params![path_text, remote_id, is_back])?;
         Ok(())
+    }
+
+    /// The object of the file at `path` has its path again, which another folder had until now.
+    /// So the ids that the folders above have in the index can be the ones of that other folder,
+    /// and it can be under another name by now. With them, that rename would take this folder
+    /// along with files that are not in it. The next listing of each folder gives its id.
+    fn forget_the_ids_of_the_folders_above(&mut self, path: &Path) -> Result<(), StateDbError> {
+        let mut forget = self
+            .connection
+            .prepare_cached("UPDATE sync_folders SET remote_id = NULL WHERE path_text = ?1")?;
+        for folder in path.ancestors().skip(1) {
+            forget.execute(params![path_to_text(folder)?])?;
+        }
+        Ok(())
+    }
+
+    /// The cloud object that the file at `path` synced with last, also when a look gave the
+    /// row the id of another one at that path since.
+    pub(crate) fn displaced_object(&self, path: &Path) -> Result<Option<String>, StateDbError> {
+        let of_the_row = "SELECT COALESCE(displaced_id, remote_id) FROM sync_index
+             WHERE path_text = ?1 AND hidden_since_ms IS NULL";
+        let id = (self.connection.prepare_cached(of_the_row)?)
+            .query_row(params![path_to_text(path)?], |row| row.get(0))
+            .optional()?;
+        Ok(id.flatten())
+    }
+
+    /// A look said that the objects of the files at and under `path` are alive with no path of
+    /// their own: the path stands for another object. Marks their rows, and says whether one
+    /// had no mark before.
+    pub(crate) fn note_displaced(&mut self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        let marked = self
+            .connection
+            .prepare_cached(
+                "UPDATE sync_index SET displaced_id = remote_id
+                 WHERE displaced_id IS NULL
+                   AND remote_id IS NOT NULL
+                   AND (path_text = ?1 OR path_text >= ?2 AND path_text < ?3)",
+            )?
+            .execute(params![path_to_text(path)?, lower, upper])?;
+        Ok(marked > 0)
+    }
+
+    /// Whether the file at `path` synced with another object than the one that has the path now,
+    /// as far as anybody knows: a look said so, or the two sides are not compared yet. The
+    /// removal of what has the path is no word about such a file.
+    pub(crate) fn is_displaced(&self, path: &Path) -> Result<bool, StateDbError> {
+        let marked = "SELECT 1 FROM sync_index WHERE path_text = ?1 AND displaced_id IS NOT NULL";
+        Ok((self.connection.prepare_cached(marked)?).exists(params![path_to_text(path)?])?)
+    }
+
+    /// The files under `folder` for which that is so ([`Self::is_displaced`]). What a rule hides
+    /// is left out: no listing takes the mark off it.
+    pub(crate) fn displaced_files_under(
+        &self,
+        folder: &Path,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let mut displaced = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index
+             WHERE displaced_id IS NOT NULL AND hidden_since_ms IS NULL
+               AND path_text >= ?1 AND path_text < ?2",
+        )?;
+        let files = displaced
+            .query_map(params![lower, upper], |row| row.get(0).map(path_from_text))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(files)
+    }
+
+    /// Whether `folder` holds a synced file whose object is in another cloud folder than the
+    /// one that the path stands for ([`Self::note_displaced`]).
+    pub(crate) fn holds_files_with_no_path(&self, folder: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM sync_index
+                 WHERE displaced_id = remote_id AND path_text >= ?1 AND path_text < ?2 LIMIT 1",
+            )?
+            .exists(params![lower, upper])?)
     }
 
     /// Records the id that the provider has for the cloud object of
@@ -5719,6 +5819,9 @@ impl DurableStateDb {
             Some((Some(id), _)) if id != remote_id => {
                 self.forget_the_rows_of_a_folder_that_left(path, folder_here.as_deref(), now)?;
                 self.compare_the_files_of_another_cloud_folder(path)?;
+                // The other one can be alive. The listing of this folder takes the mark off
+                // each file that is in it.
+                self.note_displaced(path)?;
             }
             // The cloud folder of these rows has another path by now.
             Some((None, _)) => self.compare_the_files_of_another_cloud_folder(path)?,
@@ -8357,10 +8460,17 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              hidden_by_rule INTEGER NOT NULL DEFAULT 0,
              -- The id that the provider has for the cloud object, when
              -- it has ids. It stays with the object under a new name.
-             remote_id TEXT
+             remote_id TEXT,
+             -- The id of the object that the file synced with last, from the
+             -- moment when the cloud has another object at the path until the
+             -- two sides are compared. The cloud can hold two of one name, and
+             -- then the file here is of the one that has no path.
+             displaced_id TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_sync_index_remote_id
              ON sync_index(remote_id) WHERE remote_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_sync_index_displaced
+             ON sync_index(path_text) WHERE displaced_id IS NOT NULL;
          -- The synced folders that have an id at the provider. A file
          -- has its row in sync_index; a folder has only this one.
          CREATE TABLE IF NOT EXISTS sync_folders (
@@ -9161,6 +9271,48 @@ mod tests {
             (state_db.end_uploads_that_are_not_in("x", hour(listed_at))).expect("a listing");
             assert_eq!(is_asked(&mut state_db, "hash"), stays, "hour {listed_at}");
         }
+    }
+
+    /// A row says that another object has the path of its file: when a scan gives the row, or the
+    /// folder above it, the id of another one. The move of a folder keeps that. A listing with
+    /// the own object ends it.
+    #[test]
+    fn a_row_says_that_another_object_has_the_path_until_its_own_one_is_there() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let (folder, moved) = (temp_dir.path().join("src"), temp_dir.path().join("src2"));
+        let mut state_db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        for (name, id) in [("a.txt", "a"), ("b.txt", "b")] {
+            let file = folder.join(name);
+            (state_db.set_sync_index(&file, "hash", 1, None, None, "op1", hour(1))).expect("a row");
+            (state_db.set_sync_index_remote_id(&file, id)).expect("its id");
+        }
+        let marked = |state_db: &DurableStateDb, folder: &Path| {
+            ["a.txt", "b.txt"].map(|name| state_db.is_displaced(&folder.join(name)).expect("read"))
+        };
+        (state_db.record_synced_folder(&folder, "one", hour(2))).expect("the folder");
+        assert_eq!(marked(&state_db, &folder), [false, false]);
+        // A scan finds another file at the name, and gives the row its id.
+        (state_db.compare_another_cloud_object(&folder.join("a.txt"), "other")).expect("a file");
+        (state_db.set_sync_index_remote_id(&folder.join("a.txt"), "other")).expect("its id");
+        assert_eq!(marked(&state_db, &folder), [true, false]);
+        assert!(!state_db.holds_files_with_no_path(&folder).expect("read"));
+        let own = state_db.displaced_object(&folder.join("a.txt"));
+        assert_eq!(own.expect("read").as_deref(), Some("a"));
+
+        // Another folder has the path. Nobody listed it yet.
+        (state_db.record_synced_folder(&folder, "two", hour(3))).expect("another folder");
+        assert_eq!(marked(&state_db, &folder), [true, true]);
+        (state_db.rekey_sync_index_under(&folder, &moved)).expect("the user renames the folder");
+        (state_db.record_synced_folder(&moved, "two", hour(4))).expect("its row");
+        assert_eq!(marked(&state_db, &moved), [true, true]);
+
+        for (name, id) in [("a.txt", "a"), ("b.txt", "b")] {
+            (state_db.compare_another_cloud_object(&moved.join(name), id)).expect("a listing");
+        }
+        assert_eq!(marked(&state_db, &moved), [false, false]);
+        // The folder here can still have the id of the other one.
+        assert_eq!(state_db.synced_folder_id(&moved).expect("read"), None);
     }
 
     /// A removal with no outcome counts for its object only, until its own outcome
