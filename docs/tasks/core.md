@@ -2201,6 +2201,24 @@ Vapor's trash off, such a file is gone at once.
 
 ### A question, the status, or an ignore rule is not right
 
+- [ ] P-319 (fault) End a question about a file against a folder when the file has come
+      down. Seen on the model of Google Drive. A file in the cloud takes the name of the
+      folder `lib/b`, and the folder goes there. The order:
+      1. The files of `lib/b` leave this device, so the folder is empty for a moment.
+      2. The download of the file `lib/b` has made its last look and is on its way.
+      3. In the same second a walk of that name sees an empty folder here and a file in the
+         cloud, and asks which of the two stays.
+      4. The download ends, and nothing looks at the name again.
+      What a user sees: a question that has no reason any more. The two sides are the same,
+      nothing is lost, and an answer changes nothing. It goes with the next whole scan, up
+      to a day later. 4 of 660 runs of that order had it, each with another order of the
+      answers of the cloud.
+      A way to do it: when a download ends at a name with an open question, ask for one look
+      at the name (`names_to_compare`). With that, 0 of 840 runs had it. Two points are open.
+      The look leaves out a question that is as new as its own listing, to the millisecond.
+      And a download that finds the same bytes, or a file that is moved into place, ends
+      with no such look.
+      Done when a test forces the order, and the question goes with no scan. 2026-12-26.
 - [ ] P-111 (fault) Ask no question about the file `Photos/Straße` and the
       cloud folder `photos/Strasse`. Vapor asks nothing when such a pair
       lies in one folder, because the two are two names. It judges the

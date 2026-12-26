@@ -11225,7 +11225,11 @@ fn the_folder_above_is_scanned_when_a_file_with_the_name_of_its_folder_is_alone(
         run.run_for(120_000);
         let (here, there) = run.both_sides();
         assert_eq!(here, there, "{case}: {:#?}", run.told);
-        // The question about the shared name ends with the next whole scan.
+        // A walk can see the folder empty here while the file is on its way down, and ask about the two.
+        // Nothing is left to decide then. The next whole scan ends that question, and the one about the
+        // shared name.
+        run.asks_for_a_scan();
+        run.run_for(60_000);
         let kind = crate::type_mismatch::DECISION_KIND;
         let questions = open_questions(&run.device);
         assert!(questions.iter().all(|one| one.kind != kind), "{case}");
