@@ -36,7 +36,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V01",
             name: "install",
-            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Lucide and the Phosphor icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing",
+            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Phosphor icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing",
             guest: GuestKind::Fresh,
             run: install,
         },
@@ -177,10 +177,6 @@ fn ensure_notices(ctx: &Ctx) -> Result<(), Failure> {
     let (head, rust) = notices
         .split_once("\nRust crates\n")
         .unwrap_or((notices.as_str(), ""));
-    ensure!(
-        head.contains("Lucide (https://lucide.dev)") && head.contains("ISC License"),
-        "the notices in the app do not hold the licence of the Lucide icons"
-    );
     ensure!(
         head.contains("Phosphor (https://phosphoricons.com)")
             && head.contains("(c) 2023 Phosphor Icons"),

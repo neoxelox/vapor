@@ -50,8 +50,6 @@ pkgutil --expand-full "$PACKAGE" "$work/expanded"
 resources="$work/expanded/Vapor.pkg/Payload/Applications/Vapor.app/Contents/Resources"
 notices="$resources/Acknowledgments.txt"
 sed '/^Rust crates$/,$d' "$notices" >"$work/icons.txt"
-grep -qF "Lucide (https://lucide.dev)" "$work/icons.txt" && grep -q "ISC License" "$work/icons.txt" \
-  || fail "the notices in the installer do not hold the licence of the Lucide icons"
 grep -qF "Phosphor (https://phosphoricons.com)" "$work/icons.txt" \
   && grep -q "Phosphor Icons" "$work/icons.txt" \
   || fail "the notices in the installer do not hold the licence of the Phosphor icons"

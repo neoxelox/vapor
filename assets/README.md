@@ -23,7 +23,7 @@ its own copy of these files.
 | `marks/` | The flat vapor mark as SVG in black, white, and brand orange | Favicons, tray glyphs, the Linux vector fallback, anything that needs the symbol without the tile |
 | `github/` | The README banners (1800 × 600 PNG, light and dark) and the repository social previews (1280 × 640 JPEG) | The root `README.md`; the repository's social preview setting |
 | `web/` | The landing site's `public/` tree (favicons, touch and Android icons, web manifest, Open Graph and Twitter cards) and the `head.html` metadata snippet | The future landing site at `vapor.arn.sh` |
-| `source/` | Reproduction and provenance: the 1024 masters every icon derives from, the atmosphere plates and vector wordmark the banners are composed from, the two contact sheets, the prompts, the icons of the Lucide set that the menu bar signs use, and the rebuild tools | Regenerating or extending the set |
+| `source/` | Reproduction and provenance: the 1024 masters every icon derives from, the atmosphere plates and vector wordmark the banners are composed from, the two contact sheets, the prompts, and the rebuild tools | Regenerating or extending the set |
 
 ## Identity
 
@@ -100,56 +100,45 @@ pixel size and packs them into `Vapor.icns` for anything that still reads
 `CFBundleIconFile`. The 1024 px master is the `icon_512x512@2x.png` slot;
 there is no separate copy.
 
-**Menu bar.** The status item shows one of four faces of the mark. Each
-face is an SVG, a PNG, and its `@2x` sibling:
+**Menu bar.** The status item shows the mark alone or with one of four
+signs. Each picture is an SVG, a PNG, and its `@2x` sibling:
 
 | Files | The mark says | Sign |
 |---|---|---|
 | `VaporMenuBarTemplate` | all in sync | none, the mark alone |
-| `VaporMenuBarSyncingTemplate` | sync in progress | the open ring of `loader-circle` |
-| `VaporMenuBarNotRunningTemplate` | sync does not run | the two bars of `pause` |
-| `VaporMenuBarNeedsYouTemplate` | Vapor needs you | the exclamation mark of `circle-exclamation-point` |
+| `VaporMenuBarSyncing…Template` | sync in progress | a plain disc |
+| `VaporMenuBarNotRunning…Template` | sync does not run | `pause-fill` |
+| `VaporMenuBarNeedsYou…Template` | Vapor needs you, in the brand colour | `hand-palm-fill` |
+| `VaporMenuBarBlocked…Template` | an error, in red; the cloud is out of reach, in the colour of the menu bar | `prohibit-inset-fill` |
 
-A sign stands at the lower right of the mark, with a clear band of 1.4
-points cut out of the mark around it. Two of them are a solid disc with a
-glyph cut out of it: a cut-out stays readable at 1x, where a thin outline
-does not, and the disc takes the colour of the mark. The sign of a sync is
-the open ring alone, with a line of 1.5 points and no disc. The app turns
-it, so the ring is a file of its own too (`VaporMenuBarRingTemplate`, 9 × 9
-points), and so is the mark behind it (`VaporMenuBarSyncingMarkTemplate`).
-With Reduce Motion or in Low Power Mode the whole face shows and stands
-still.
+A sign is a solid disc of 9 points at the lower right of the mark, with a
+glyph cut out of it. A cut-out stays readable at 1x, where a thin outline
+does not. A clear band keeps the disc apart from the mark. A light band
+looks wider than a dark one of the same width, so each sign has two files:
+`…DarkTemplate` with a band of 1.4 points for a dark menu bar, and
+`…LightTemplate` with 1.05 points for a light one.
 
 Vapor draws no glyph. Each one is an icon of the
-[Lucide](https://lucide.dev) icon set, release 1.90.0. The three SVG
-files are under `source/lucide/` as that release has them, next to its
-licence: ISC, and MIT for the icons that Lucide took from Feather.
-`source/tools/menubar.cjs` reads the shapes of an icon, scales them into
-the disc, and cuts them out. An icon made for 24 points is under 7
-points wide here, so the tool changes two things. The line is heavier
-than the line of Lucide: 1.5 points for the ring, and 1.25 points for
-the exclamation mark.
-The two bars of `pause` are solid. The exclamation mark comes without
-the circle of its icon, because the disc is that circle.
+[Phosphor](https://phosphoricons.com) set, from the same folder as the
+icons of the app (`icons/phosphor/`), next to its licence.
+`source/tools/menubar.cjs` reads the shape of an icon, scales it into the
+disc, and cuts it out. One sign is not as the set has it: the line of
+`prohibit-inset-fill` is 28 units wide in place of 16, because 16 is too
+thin at this size (owner, 2026-12-26). The tool draws that line, and the
+file of the icon stays as it is.
 
-The tool draws the four faces from the flat mark path, the Lucide
-files, and the numbers of each sign. A change to the mark or to a sign
-goes into that tool, never into one export. A newer release of Lucide
-replaces the three files and the licence together. The tool stops when
-an icon holds an element that its face neither takes nor leaves out, so
-a glyph loses no part without a word. The licence goes with the app:
-`apps/macos/scripts/package.sh` puts it into
-`Contents/Resources/Acknowledgments.txt`. Which state shows which face
-is in `apps/macos/README.md`.
+A change to the mark or to a sign goes into that tool, never into one
+export. Which state shows which face is in `apps/macos/README.md`.
 
-The resource sync copies the twelve PNGs to the root of the macOS app's
-resource bundle, and the app loads them by name through `MenuBarIcon`
+The resource sync copies the PNGs to the root of the macOS app's resource
+bundle, and the app loads them by name through `MenuBarIcon`
 (`apps/macos/Sources/Vapor/MenuBarIcon.swift`). AppKit pairs the two
 scales into one image and, because the name ends in `Template`, tints it
-for the current menu bar appearance. The face that needs the user is the
-exception: the app fills its shape with the primary colour at launch,
-once per scale, and shows that non-template image. There is no orange
-PNG to maintain. `VaporMenuBarTemplate@3x.png` and the white PNGs are
+for the current menu bar appearance. The face that needs the user and the
+one of an error are the exception: the app fills the shape with the primary
+colour or with the red of an error at launch, once per scale, and shows
+that non-template image. There is no coloured PNG to maintain.
+`VaporMenuBarTemplate@3x.png` and the white PNGs are
 earlier previews of the mark alone and are not shipped, since macOS
 renders at 1x and 2x only.
 

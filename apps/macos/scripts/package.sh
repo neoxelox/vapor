@@ -21,9 +21,8 @@ ICON_DOCUMENT="${ICON_DOCUMENT:-assets/macos/Vapor.icon}"
 ICONSET_DIR="${ICONSET_DIR:-assets/macos/Vapor.iconset}"
 ASSET_CATALOG="${ASSET_CATALOG:-assets/macos/Vapor.xcassets}"
 ACCENT_COLOR_NAME="${ACCENT_COLOR_NAME:-AccentColor}"
-# The licences of the icon sets: the one that the signs of the menu bar
-# mark come from, and the one of the icons in the app (assets/README.md).
-LUCIDE_LICENSE="$ROOT_DIR/assets/source/lucide/LICENSE"
+# The licence of the icon set that the signs of the menu bar mark and the
+# icons in the app come from (assets/README.md).
 PHOSPHOR_LICENSE="$ROOT_DIR/assets/icons/phosphor/LICENSE"
 # Both binaries hold the Rust standard library. The rustc component of
 # the toolchain that builds them ships the notices of the Rust project
@@ -110,10 +109,6 @@ if [[ ! -f "$ASSET_CATALOG/$ACCENT_COLOR_NAME.colorset/Contents.json" ]]; then
   exit 1
 fi
 
-if [[ ! -s "$LUCIDE_LICENSE" ]]; then
-  echo "[package] Missing the licence of the Lucide icons at $LUCIDE_LICENSE"
-  exit 1
-fi
 if [[ ! -s "$PHOSPHOR_LICENSE" ]]; then
   echo "[package] Missing the licence of the Phosphor icons at $PHOSPHOR_LICENSE"
   exit 1
@@ -351,11 +346,7 @@ iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
   echo "The programs also hold the Rust standard library. Its notices are in"
   echo "$RUST_LIBRARY_NOTICES_NAME, next to this file."
   echo
-  echo "Lucide (https://lucide.dev): the glyphs of the signs on the menu bar icon."
-  echo
-  cat "$LUCIDE_LICENSE"
-  echo
-  echo "Phosphor (https://phosphoricons.com): the icons of the app."
+  echo "Phosphor (https://phosphoricons.com): the icons of the app, and the glyphs of the signs on the menu bar icon."
   echo
   cat "$PHOSPHOR_LICENSE"
   echo

@@ -12,8 +12,7 @@ SCRIPTS="$ROOT_DIR/apps/macos/scripts"
 EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
 NOTICES=Contents/Resources/Acknowledgments.txt
 LIBRARY_NOTICES=Contents/Resources/Acknowledgments-RustStandardLibrary.html
-LUCIDE_PART='Lucide (https://lucide.dev): the glyphs.\n\nISC License\n\n'
-ICONS_PART="${LUCIDE_PART}Phosphor (https://phosphoricons.com): the icons.\n\nCopyright (c) 2023 Phosphor Icons\n\nGoogle Drive is a trademark of Google Inc.\n\n"
+ICONS_PART="Phosphor (https://phosphoricons.com): the icons.\n\nCopyright (c) 2023 Phosphor Icons\n\nGoogle Drive is a trademark of Google Inc.\n\n"
 CRATES_PART='Rust crates\n\nclap 4.5.50: MIT OR Apache-2.0 [MIT]\nring 0.17.14: Apache-2.0 AND ISC [Apache-2.0 AND ISC]\nrusqlite 0.37.0: MIT [MIT]\n'
 ENTITLEMENT="com.apple.security.cs.disable-library-validation"
 
@@ -152,17 +151,12 @@ an_installer_without_the_notices_fails() {
   echo "another text" >"$notices"
   make_installer "$work" other false
   check "$SCRIPTS/verify-package.sh" "$work/other.pkg"
-  expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
+  expect 1 "the notices in the installer do not hold the licence of the Phosphor icons"
 
-  # The ISC text of a crate is not the licence of the Lucide icons.
-  printf '%b' "Lucide (https://lucide.dev): the glyphs.\n\n$CRATES_PART\nISC License\n" >"$notices"
-  make_installer "$work" crate-isc false
-  check "$SCRIPTS/verify-package.sh" "$work/crate-isc.pkg"
-  expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
-
-  printf '%b' "$LUCIDE_PART$CRATES_PART" >"$notices"
-  make_installer "$work" one-set false
-  check "$SCRIPTS/verify-package.sh" "$work/one-set.pkg"
+  # A name after the part of the crates is not the licence of the icons.
+  printf '%b' "Phosphor (https://phosphoricons.com): the icons.\n\n$CRATES_PART\nPhosphor Icons\n" >"$notices"
+  make_installer "$work" late-licence false
+  check "$SCRIPTS/verify-package.sh" "$work/late-licence.pkg"
   expect 1 "the notices in the installer do not hold the licence of the Phosphor icons"
 
   printf '%b' "$ICONS_PART" >"$notices"

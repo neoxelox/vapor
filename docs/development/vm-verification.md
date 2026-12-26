@@ -709,7 +709,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 
 | Id | Guest | Proves |
 |---|---|---|
-| V01 `install` | fresh | The installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Lucide and the Phosphor icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing. |
+| V01 `install` | fresh | The installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Phosphor icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing. |
 | V02 `first-start` | fresh | The first start of an install with a profile from a terminal registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
 | V03 `start-at-login` | fresh | After a restart of the Mac the app, the daemon, and the supervisor run again, and no window opens. |
 | V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |

@@ -59,7 +59,7 @@ Current implementation notes:
 - `Vapor.app` bundles three executables: `Contents/MacOS/Vapor` (app), `Contents/MacOS/vapord` (daemon), and `Contents/Helpers/vapor` (CLI); `package.sh` builds, copies, signs, and asserts all three. The CLI lives in `Contents/Helpers/` because the default macOS filesystem is case-insensitive, so `vapor` cannot sit next to `Vapor`; the CLI resolves `vapord` first as a sibling, then at `../MacOS/vapord`.
 - Bundle identifier baseline is `sh.arn.vapor`.
 - The app icon has two sources, both documented in `assets/README.md`: `package.sh` compiles the Icon Composer document `assets/macos/Vapor.icon/` with `actool` into `Contents/Resources/Assets.car` (what macOS 26 renders, with `CFBundleIconName` in the Info.plist) and packs `assets/macos/Vapor.iconset/` into `Vapor.icns` with `iconutil` as the flat fallback behind `CFBundleIconFile`. The same `actool` call compiles `assets/macos/Vapor.xcassets/`, whose `AccentColor` set is the brand orange, and the Info.plist names it in `NSAccentColorName`, so the packaged app's controls take the brand colour whenever the user's system accent is the default multicolour (a user who picked another accent keeps theirs, as the HIG expects). The menu bar status item shows the images of the mark from `assets/macos/menubar/`.
-- The bundle carries the licence notices of the work of other projects in `Contents/Resources/Acknowledgments.txt`, the name that Apple's own apps give such a file. `package.sh` writes the notices of the Lucide icons, which the signs of the menu bar mark come from, and of the Phosphor icons, which the app shows, and then a line and a licence text for each Rust crate that `vapor` and `vapord` link, from the sources that the build fetched (`tools/notices`). Next to it, `Acknowledgments-RustStandardLibrary.html` is the file of the Rust project for its standard library, which both binaries hold, copied from the toolchain that builds them. The build stops for a crate with no licence text and for a toolchain without that file, and `verify-package.sh` fails for an installer without the two files, or with a file there that does not hold its parts.
+- The bundle carries the licence notices of the work of other projects in `Contents/Resources/Acknowledgments.txt`, the name that Apple's own apps give such a file. `package.sh` writes the notice of the Phosphor icons, which the app shows and the signs of the menu bar mark come from, and then a line and a licence text for each Rust crate that `vapor` and `vapord` link, from the sources that the build fetched (`tools/notices`). Next to it, `Acknowledgments-RustStandardLibrary.html` is the file of the Rust project for its standard library, which both binaries hold, copied from the toolchain that builds them. The build stops for a crate with no licence text and for a toolchain without that file, and `verify-package.sh` fails for an installer without the two files, or with a file there that does not hold its parts.
 
 ## The states
 
@@ -176,19 +176,21 @@ above.
 
 ## The menu bar mark
 
-The mark in the menu bar has four faces. `MenuBarFace` in `VaporCore`
+The mark in the menu bar has six faces. `MenuBarFace` in `VaporCore`
 gives every state exactly one, in one `switch` with no default, so a new
 state does not compile until it has a face.
 
 | Face | Sign | States |
 |---|---|---|
 | All in sync | none, the mark alone | `idle`, `filesCannotSync` |
-| Sync in progress | an open ring | `checking`, `syncing`, `throttled` |
+| Sync in progress | a plain disc | `checking`, `syncing`, `throttled` |
 | Sync does not run | a pause sign | `paused`, `suspended`, `stopped`, `turnedOff` |
-| Needs you | an exclamation mark, and the brand colour | `error`, `folderNotFound`, `needsYou`, `notSetUp` |
+| The cloud is out of reach | a disc with a line | each state above but the third, with the cause `cloudIsAway` |
+| Needs you | a hand, in the brand colour | `needsYou`, `notSetUp` |
+| Error | a disc with a line, in red | `error`, `folderNotFound` |
 
-While `AppShellState.needsUserAction` holds, the face is "needs you" in
-every state. It holds for a profile that needs a new sign-in to its
+An error keeps its face whatever else waits. In every other state the face is "needs
+you" while `AppShellState.needsUserAction` holds. It holds for a profile that needs a new sign-in to its
 provider, a question that waits, the pause after repeated crashes, a
 login item that macOS blocks, a changed setting that needs a restart, a
 config file that the daemon cannot read, and a daemon that did not
@@ -199,32 +201,38 @@ stopped, a question and a sign-in that waited before do not count. The
 app says that sync is off, the face is "sync does not run", and the next
 daemon asks again.
 
-Two rows need a reason. A file that cannot sync can stay for days while
+Two states need a reason. A file that cannot sync can stay for days while
 every other file syncs, so the menu says it and the mark stays calm.
 `checking` shows "sync in progress" because it ends by itself in a short
 time, and the daemon scans its folders in that time when both start at
 login.
 
-The ring turns once in four seconds while sync is in progress
-(`MenuBar/MenuBarRing.swift`). It is an image of its own over the mark,
-and the window server turns it at some 12 pictures per second, so the app
-does no work for it. With Reduce Motion or in Low Power Mode it stands
-still.
+Nothing in the menu bar moves. In the windows the mark is the sculpture of
+the app icon, with no sign on it (`Design/VaporMark.swift`). Its colour, its
+light, and its movement say the state (`MarkMood` in `VaporShell`): the
+tails flow while something syncs, a light breathes behind it when Vapor
+needs the user, it is red for an error, grey for a pause and for a cloud out
+of reach, and pale while sync is off. The words next to it name the state.
+The tails are cut into thin slices of the one picture, which the window
+server moves and slants along a wave (`Design/MovingLayers.swift`), so the
+app draws no frame. Nothing moves in a window that nobody sees, with Reduce
+Motion, or in Low Power Mode.
 
-The pause sign and the exclamation mark are a solid disc at the lower
-right of the mark, with a glyph cut out of it. The ring stands there with
-no disc. Each glyph is an icon of the Lucide icon set, and Vapor draws
-none. The first three faces are template images, which AppKit tints for
-the menu bar appearance and for a selected item. The fourth is the same
-kind of image filled with the brand colour (`VaporConstants.Brand`,
-Aerospace International Orange) as a non-template image, which
-`MenuBarIcon.attention(from:)` makes once per scale at launch. The
-exclamation mark is in that face too, so the state never rests on
-colour alone. The images, and the tool that draws them, are in
-`assets/README.md`.
+A sign in the menu bar is a solid disc at the lower right of the mark, with
+a glyph cut out of it. Each glyph is an icon of the Phosphor icon set, and
+Vapor draws none. The first four faces are template images, which AppKit
+tints for the menu bar appearance and for a selected item. The other two are
+the same kind of image, filled with the brand colour
+(`VaporConstants.Brand`, Aerospace International Orange) or with the red of
+an error as a non-template image, which `MenuBarIcon.filled(_:with:)` makes
+once per scale at launch. The hand and the line are in those faces too, so
+the state never rests on colour alone. Each sign has a picture for a dark
+and one for a light menu bar, because the clear band around it looks wider
+when it is light. `StatusItemController` follows the appearance of its
+button, which macOS takes from the picture behind the menu bar. The images,
+and the tool that draws them, are in `assets/README.md`.
 
-The app shows the four faces only when the resource bundle has them
-all. With one missing it shows its name in every state, and the log names
+The app shows the faces only when the resource bundle has them all. With one missing it shows its name in every state, and the log names
 the image. `scripts/swift/resources.sh` refuses to build without a source
 image, so a package cannot lack one.
 

@@ -596,12 +596,13 @@ variable turns the rule off, and none is to be added.
   hand. A new raster joins the set with its generation prompt in
   `assets/source/GENERATION-NOTES.md`.
 - Artwork for a glyph or a status sign that Vapor ships takes an icon
-  of an existing icon set as its base. Two sets are in use, each
-  with its files and its licence: Lucide for the signs of the menu bar
-  (`assets/source/lucide/`), and Phosphor in its filled form for the
-  icons of the interface (`assets/icons/phosphor/`). A contributor
-  draws no glyph, and one set of signs takes all its glyphs this way
-  (owner, 2026-12-11). The interface of the Mac app uses no SF Symbol,
+  of an existing icon set as its base. One set is in use, with its
+  files and its licence: Phosphor in its filled form, for the icons of
+  the interface and for the signs of the menu bar
+  (`assets/icons/phosphor/`). A contributor draws no glyph, and one set
+  of signs takes all its glyphs this way (owner, 2026-12-11). A line of
+  a glyph that is too thin at its size may be thicker than in the file,
+  and the README of the set says so (owner, 2026-12-26). The interface of the Mac app uses no SF Symbol,
   and its icons are filled (owner, 2026-12-25). The logo of a provider
   and the button of its sign-in are its own files, unchanged, under
   `assets/providers/` (owner, 2026-12-25). The notice of each set goes

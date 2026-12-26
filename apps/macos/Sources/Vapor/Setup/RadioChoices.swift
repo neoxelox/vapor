@@ -120,7 +120,7 @@ struct RadioChoices: NSViewRepresentable {
       label.preferredMaxLayoutWidth = 360
       // In line with the title, not with the button.
       let inset = NSStackView(views: [label])
-      inset.edgeInsets = NSEdgeInsets(top: 0, left: 24, bottom: 0, right: 0)
+      inset.edgeInsets = NSEdgeInsets(top: 0, left: 22, bottom: 0, right: 0)
       row.addArrangedSubview(inset)
     }
     return row
