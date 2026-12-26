@@ -10683,6 +10683,10 @@ fn upload_met_a_folder(
     )
 }
 
+/// Why an intent ends with nothing done: the user is asked about its name.
+const THE_ANSWER_DECIDES: &str =
+    "the user is asked about a file against a folder under this name; the answer decides";
+
 /// A name that is a file on one side and a folder on the other stops
 /// the intent that met it. The walk over the parent folder decides: it
 /// carries out a swap that one side made, and opens the question when
@@ -10699,9 +10703,7 @@ fn compare_folder_of_a_type_clash(
 ) -> PlanOutcome {
     match state_db.open_decision_question(crate::type_mismatch::DECISION_KIND, local_path) {
         Ok(Some(_)) => {
-            return PlanOutcome::Noop(
-                "the user is asked about a file against a folder under this name; the answer decides",
-            );
+            return PlanOutcome::Noop(THE_ANSWER_DECIDES);
         }
         Ok(None) => {}
         Err(error) => {
@@ -11448,12 +11450,7 @@ fn continue_plan_download(
         {
             // The folder is not the second entry of a name any more. Its files go, or one of them
             // stays because it changed since the walk, and only the user can say what is right.
-            let goes = PendingIntentKind::ApplyRemoteDelete;
-            if (state_db.a_removal_is_queued_under(&plan.local_path, intent.id)).unwrap_or(false)
-                || (state_db.queued_kinds_at(&plan.local_path)).is_ok_and(|kinds| {
-                    kinds.contains(&goes) || kinds.contains(&PendingIntentKind::ReconcileSubtree)
-                })
-            {
+            if something_leaves_the_folder(state_db, &plan.local_path, intent.id) {
                 return PlanOutcome::Defer {
                     delay: Duration::from_secs(constants::engine::TYPE_CLASH_WAIT_SECONDS),
                     reason: "waiting for the files of the folder that the cloud replaced to leave",
@@ -11487,29 +11484,21 @@ fn continue_plan_download(
         // A file in the cloud, a folder with content here: the payload
         // has no place to land. When the folder was synced, the walk
         // already read the swap and queued the removal of its files,
-        // and this download waits for them to leave. Asking for the
-        // walk again would make it queue this download again, a loop
-        // with no pause for as long as one file stays.
-        // The files of another folder stay, also of one below: only the walk
-        // can ask the user.
-        if state_db
-            .sync_index_has_unhidden_rows_under(&plan.local_path)
-            .unwrap_or(false)
-            && !state_db
-                .has_rows_of_an_entry_elsewhere_under(&plan.local_path)
-                .unwrap_or(false)
-        {
+        // and this download waits while one of them is on its way out.
+        // With none, nothing takes the files away: one has an edit of the
+        // user, or the user is asked. One look at the name says which, and
+        // asks.
+        if something_leaves_the_folder(state_db, &plan.local_path, intent.id) {
             return PlanOutcome::Defer {
                 delay: Duration::from_secs(constants::engine::TYPE_CLASH_WAIT_SECONDS),
                 reason: "waiting for the files of the folder that the cloud replaced to leave",
             };
         }
-        // A folder that never synced: only the walk can say what it is.
-        return compare_folder_of_a_type_clash(
-            state_db,
-            &plan.local_path,
-            now,
-            "this device holds a folder under this name; its folder is compared",
+        if !nobody_is_asked_about(state_db, &plan.local_path) {
+            return PlanOutcome::Noop(THE_ANSWER_DECIDES);
+        }
+        return PlanOutcome::CompareTheName(
+            "this device holds a folder under this name; the two are compared",
         );
     }
     plan.remote_op_id = remote_entry.and_then(|entry| entry.op_id.clone());
@@ -12499,6 +12488,16 @@ fn holds_only_a_file_with_no_path(state_db: &DurableStateDb, folder: &Path) -> b
     };
     holds_nothing_but(folder, &left.path)
         && state_db.holds_files_with_no_path(folder).unwrap_or(false)
+}
+
+/// Whether a removal by the word of the cloud is on its way at `folder` or under it, other than the
+/// intent `except_id`, or a walk of `folder` that says what goes.
+fn something_leaves_the_folder(state_db: &DurableStateDb, folder: &Path, except_id: i64) -> bool {
+    let goes = PendingIntentKind::ApplyRemoteDelete;
+    (state_db.a_removal_is_queued_under(folder, except_id)).unwrap_or(false)
+        || (state_db.queued_kinds_at(folder)).is_ok_and(|kinds| {
+            kinds.contains(&goes) || kinds.contains(&PendingIntentKind::ReconcileSubtree)
+        })
 }
 
 /// Whether no question about a file against a folder is open at `folder`, and no answer to one waits

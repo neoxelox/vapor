@@ -2274,26 +2274,6 @@ Vapor's trash off, such a file is gone at once.
       a try failed. First write that reason into the log of the daemon, for
       each provider. Done when a run names the reason, and the edits of S298
       arrive with no wait of minutes. 2026-12-26.
-- [ ] P-302 (fault) End a download when the user is asked about its name. A folder `lib`
-      syncs, and somebody brings an older FILE with the name `lib` into the cloud. The
-      scan sees the file first and asks both questions about the name. Then the feed
-      tells of the file, and its download waits with "waiting for the files of the
-      folder that the cloud replaced to leave", although nothing takes these files
-      away before the answer. It comes when the index does not know which cloud folder
-      `lib` is.
-      What a user sees: one piece of work that waits next to the open question.
-      Nothing is lost, it counts no try, and the answer ends it. It costs one small
-      request for each look, 94 in ten minutes in the forced test, and fewer later.
-      A second form has no question: both files of the folder have a save of the user on
-      its way when one of them takes the name of the folder and the folder goes. Or the
-      user writes a new file into the folder in that moment, or a file comes back out of
-      the trash. Nothing takes the files away, and nobody asks.
-      Seen in about 1 of 1 000 random programs with a person on the web page of Google
-      Drive. The programs: 502005416, 500000998, 514002429, 620002143, and 620002131.
-      A repair for both forms is written and not tested on `main`.
-      Done when the download ends with the question open and the answer brings the file
-      down, and when each order of the second form ends with the same files on both sides
-      or with a question. 2026-12-26.
 - [ ] P-297 (fault) Bring the younger of two cloud files of one name back when the older
       one gives the name free. Google Drive only. Two files in one folder have one name,
       so Vapor syncs the older one and asks about the name. Then somebody removes the
