@@ -17,7 +17,7 @@ use serde::Serialize;
 use vapor_daemon::conflict::{self, Conflict};
 use vapor_daemon::decision_loss::{self, Trashes};
 use vapor_daemon::decision_mark;
-use vapor_daemon::one_way::{self, Yes};
+use vapor_daemon::one_way::{self, Read, Yes};
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::root_identity::{AdoptedLocalRoot, LOCAL_ROOT_NOT_ADOPTED};
 use vapor_daemon::state_db::{DecisionOption, DecisionRecord, DurableStateDb, StateDbError};
@@ -277,7 +277,13 @@ pub(super) fn resolve_in(
             // A profile that is no mirror now, or that is gone, is not the
             // one of the question.
             match Mirror::of_the_profile(load, profile_id) {
-                Some(mirror) => mirror.answer(db, load, &current, look, now, answer),
+                Some(mirror) => {
+                    let read = Read::TheQuestion {
+                        asked: &current,
+                        is_named: mark.is_some(),
+                    };
+                    mirror.answer(db, load, read, look, now, answer)
+                }
                 None => Ok(Yes::Refused(one_way::NOT_THIS_MIRROR.to_string())),
             }
         } else {

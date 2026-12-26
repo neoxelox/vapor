@@ -213,9 +213,19 @@ and does not empty the trash of a cloud folder. The rules:
 - **The warning is a decision the daemon holds the profile for.** A
   one-way profile does not sync until its warning is acknowledged. The
   daemon opens a `one-way-mode` decision (profile scope, option
-  `enable`) that states, in plain language, that the subordinate side
-  will be made to exactly match the source: divergent edits there are
-  overwritten and content that exists only there is removed. The
+  `enable`) that states, in plain language, that the one folder becomes a
+  copy of the other, that its other files are deleted, and that this has
+  no undo. A file that differs is overwritten, and nothing brings it back.
+  A removed file does go to a trash. On this device that is the trash of
+  Vapor, for the retention time or until a transfer needs its room; with
+  the trash off it is gone. In the cloud it is the trash of the provider,
+  for a limited time; a cloud folder on a disk keeps no copy with the
+  trash off. The question does not say this: a user must not count on it.
+  A surface that asks (`vapor init`, `profiles add`, and `profiles set`
+  with `--json`) looks first into the folder that the mirror copies from,
+  as a yes does. When nothing in it syncs, or the look could not read all
+  of it, the question says so, and its evidence has the reason
+  (`asksAgain`, `null` for the plain question). The
   acknowledgement is recorded in the profile's state DB
   (`one_way.acknowledged`) for that profile, that mode, and that pair of
   roots; a change of any of the three asks again. A return to a mirror
@@ -229,8 +239,7 @@ and does not empty the trash of a cloud folder. The rules:
   --mode` shows the warning on a terminal and records a yes for the
   path as the daemon holds it; a daemon that composed the profile
   before the record landed withdraws its question when it finds the
-  record. When that daemon found the source empty first, the command
-  records nothing, and the question stays. With no person at a terminal (`--json`, `--stdin`, or a
+  record. With no person at a terminal (`--json`, `--stdin`, or a
   script) the command asks nothing: it opens the question as `vapor
   init` does, and with `--json` it gives the question in its report,
   so that a surface can show it at once. `vapor init` asks after the
@@ -272,12 +281,34 @@ and does not empty the trash of a cloud folder. The rules:
   | At the yes | At the first contact | Then |
   |---|---|---|
   | a folder with a file | the same one, with a file | the mirror runs |
-  | a folder with a file | another folder, with a file | asks: it is not as it was |
+  | a folder with a file | another folder, with a file | asks: it is not the one that you confirmed |
   | a folder with a file | a folder that nothing tells from another one | asks: Vapor cannot tell |
-  | an empty folder | a file came | asks: it is not as it was |
-  | no folder, no answer of the cloud, or not everything could be read | a folder with a file | asks: Vapor cannot tell |
-  | anything | an empty folder | asks: it was empty |
-  | anything | no file in the part that could be read | asks: not everything could be read |
+  | an empty folder, and the question said so | the same one, empty or with a file | the mirror runs |
+  | no file in the part that could be read, and the question said so | the same one, with the same finding or with a file | the mirror runs |
+  | an empty folder, and nobody says what the user read | a file came | asks: it had nothing to sync then |
+  | no folder, no answer of the cloud, or a folder that nothing tells | a folder with a file | asks: Vapor cannot tell |
+  | anything else | an empty folder | asks: it has nothing to sync |
+  | anything else | no file in the part that could be read | asks: not everything could be read |
+
+  A yes to a question that does not say that the folder is empty, while it
+  is empty at that moment, records nothing: the command says that the
+  question has another text now, and the next yes is for that one. "The
+  question said so" needs a caller that names the text that the user read: a terminal that
+  showed it, or `vapor decisions resolve --mark`. At the first contact a
+  yes with no mark counts as one to a text that nobody read. After it, the
+  number of the question that gives the reason is enough.
+
+  A number stands for one text, because a user can read a question and
+  answer it later by its number alone. A question whose text changes is
+  withdrawn, and the new one has another number and another mark. While
+  the text stays, the number stays too, also over the first contact.
+
+  So one yes is enough for a folder that is empty on purpose. It is enough
+  too when a disk is away and leaves an empty folder at its place, the
+  question says that nothing is in it, and the user confirms all the same:
+  the mirror then empties the other side (owner, 2026-12-26). When the disk
+  is back before the first contact, its folder is another one, and the
+  mirror asks.
 
   With a folder adopted, the command looks for that folder by its marker,
   by the record of a folder that took no marker, or by its id in the cloud:
@@ -288,7 +319,7 @@ and does not empty the trash of a cloud folder. The rules:
   | the adopted folder, empty | runs when the question said that it is empty, and else asks so |
   | the adopted folder, with no file in the part that could be read | runs when the question said so, and else asks so |
   | another folder, no folder, or no answer of the cloud | the yes is refused |
-  | the profile adopts the folder during the look | runs when a second look finds the same folder, with a file both times, and else the yes is refused |
+  | the profile adopts the folder during the look | runs when a second look finds the same folder with the same finding, and the rows above allow it, and else the yes is refused |
 
   | In each case | Then |
   |---|---|
@@ -298,6 +329,11 @@ and does not empty the trash of a cloud folder. The rules:
   | after a yes that counts, the adopted folder gets empty | the mirror runs, as one that runs already does: to empty the folder is an act of the user |
 
   "Asks" is the question with the reason in its text (`one_way.asks_again`).
+  The reason goes when the profile leaves the mirror. One limit: when the
+  adopted folder is another one and has nothing to sync while a surface
+  asks, the question says only the second. After a file comes, the next
+  question of a surface is the plain one, and names the folder with no
+  word about the doubt.
   A refused yes records nothing, the command says what to do, and the
   question stays open. After a yes that counts, the check of the roots
   holds the profile while another folder is at the path.

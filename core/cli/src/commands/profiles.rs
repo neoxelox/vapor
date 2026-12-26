@@ -1233,65 +1233,74 @@ fn take_profile_list(document: &mut Map<String, Value>, config: &VaporConfig) ->
     list
 }
 
-/// Who is at the terminal of `vapor profiles add`.
-pub struct Terminal<'a> {
-    pub prompter: &'a mut dyn Prompter,
-    /// Looks into an account, for what a yes to a mirror keeps.
+/// Who asks about the one-way mode of `vapor profiles add`.
+pub struct Asks<'a> {
+    /// The user at a terminal, who answers here, so the daemon does not have to ask. With
+    /// none, the question is opened as the daemon opens it, and the outcome gives it.
+    pub prompter: Option<&'a mut dyn Prompter>,
+    /// Looks into an account, for what the question says about the folder that the mirror
+    /// copies from, and for what a yes keeps.
     pub look: &'a mut Ask<'a>,
 }
 
-/// `vapor profiles add`. `terminal` is given on a terminal: it confirms
-/// a one-way mode here, so the daemon does not have to ask. With no
-/// terminal the question of a one-way mode is opened here, as the daemon
-/// opens it, and the outcome gives it.
+/// `vapor profiles add`.
 pub fn add(
     config_path: &Path,
     storage: &ProfileStorage,
     request: &AddRequest,
-    terminal: Option<Terminal<'_>>,
+    asks: Asks<'_>,
     now: SystemTime,
 ) -> Result<AddOutcome, ProfilesError> {
-    add_profile(config_path, storage, request, terminal, true, now)
+    add_profile(config_path, storage, request, Some(asks), now)
 }
 
 /// [`add`] for `vapor init`, which asks about a one-way mode after the
-/// start: the profile is written with no question open, so a terminal
-/// that then picks `two-way` leaves no question behind.
+/// start: the profile is written with no question open.
 pub fn add_asked_later(
     config_path: &Path,
     storage: &ProfileStorage,
     request: &AddRequest,
     now: SystemTime,
 ) -> Result<AddOutcome, ProfilesError> {
-    add_profile(config_path, storage, request, None, false, now)
+    add_profile(config_path, storage, request, None, now)
 }
 
 fn add_profile(
     config_path: &Path,
     storage: &ProfileStorage,
     request: &AddRequest,
-    mut terminal: Option<Terminal<'_>>,
-    open_question: bool,
+    mut asks: Option<Asks<'_>>,
     now: SystemTime,
 ) -> Result<AddOutcome, ProfilesError> {
     use vapor_shared::runtime_paths::with_config_lock;
     // The question waits for a person. It is asked with the lock
     // released: the app, `vapor config set`, and the daemon write the
     // same file, and each would wait for the answer.
-    let mut confirmed = None;
+    let mut looked_for = None;
     let mut found = None;
-    if let Some(Terminal { prompter, look }) = &mut terminal {
+    let mut read = None;
+    if let Some(Asks { prompter, look }) = &mut asks {
         let planned =
             with_config_lock(config_path, || plan_on_disk(config_path, storage, request))?.planned;
         if let Some(mirror) = planned.mirror() {
-            if !prompter.confirm(&mirror.question())? {
-                return Err(ProfilesError::Declined);
-            }
-            // Before the profile is written: a daemon that runs adopts the
-            // folder soon after it.
+            // Before the question, which says what is in the folder, and before the
+            // profile: a daemon that runs asks a question of its own soon after that.
             let load = vapor_shared::config::load_from(config_path);
-            found = Some(mirror.look_for_a_yes(&load, look));
-            confirmed = Some(planned);
+            let mut looked = mirror.look_for_a_yes(&load, look);
+            if let Some(prompter) = prompter {
+                let (reason, question) = mirror.question_after(&looked);
+                // The text can end with a question of its own, so the yes gets its own words.
+                let question = format!("{question}\n{}", vapor_daemon::one_way::ANSWER);
+                if !prompter.confirm(&question)? {
+                    return Err(ProfilesError::Declined);
+                }
+                // A yes is for the folder that is there now: the question can have
+                // brought a disk back.
+                looked = mirror.look_for_a_yes(&load, look);
+                read = Some(reason);
+            }
+            found = Some(looked);
+            looked_for = Some(planned);
         }
     }
     let planned = with_config_lock(config_path, || {
@@ -1301,7 +1310,7 @@ fn add_profile(
             config,
             ..
         } = plan_on_disk(config_path, storage, request)?;
-        if confirmed.as_ref().is_some_and(|asked| *asked != planned) {
+        if read.is_some() && looked_for.as_ref() != Some(&planned) {
             // The answer was about another mirror than the file gives now.
             return Err(ProfilesError::Invalid(
                 "vapor.json changed while the question was open; run the command again".to_string(),
@@ -1312,22 +1321,24 @@ fn add_profile(
         Ok(planned)
     })?;
 
+    // A look for another plan says nothing of this one.
+    let found = found.filter(|_| looked_for.as_ref() == Some(&planned));
     let (mut question, mut note) = (None, None);
     let one_way = planned.mirror().map(|mirror| {
         let load = vapor_shared::config::load_from(config_path);
+        let Some(Asks { look, .. }) = asks else {
+            return "asks";
+        };
         // The user said yes above: record it where the daemon looks.
-        if let Some(found) = found
-            && let Some(Terminal { look, .. }) = terminal
+        if let Some(read) = read
+            && let Some(found) = found.clone()
             && mirror
-                .acknowledge(&load, storage, found, look, now)
+                .acknowledge(&load, storage, (found, read), look, now)
                 .unwrap_or(false)
         {
             return "confirmed";
         }
-        if !open_question {
-            return "asks";
-        }
-        match mirror.ask(&load, storage, now) {
+        match mirror.ask(&load, storage, found, look, now) {
             Ok(asked) => question = asked,
             Err(refusal) => {
                 note = Some(format!(
@@ -1889,6 +1900,7 @@ pub fn open_question(
     config_path: &Path,
     storage: &ProfileStorage,
     profile_id: &str,
+    look: &mut Ask<'_>,
     now: SystemTime,
 ) -> Result<Option<DecisionJson>, Refusal> {
     let load = vapor_shared::config::load_from(config_path);
@@ -1899,7 +1911,7 @@ pub fn open_question(
         .and_then(|profile| Mirror::of(&profile))
         .filter(|mirror| mirror.waits(storage));
     match mirror {
-        Some(mirror) => mirror.ask(&load, storage, now),
+        Some(mirror) => mirror.ask(&load, storage, None, look, now),
         None => Ok(None),
     }
 }
@@ -2640,13 +2652,20 @@ mod tests {
     }
 
     /// A terminal that needs no look into an account.
-    fn at_the_terminal(prompter: &mut dyn Prompter) -> Option<Terminal<'_>> {
-        Some(Terminal {
-            prompter,
+    fn at_the_terminal(prompter: &mut dyn Prompter) -> Asks<'_> {
+        Asks {
+            prompter: Some(prompter),
+            ..with_no_terminal()
+        }
+    }
+
+    fn with_no_terminal<'a>() -> Asks<'a> {
+        Asks {
+            prompter: None,
             look: Box::leak(Box::new(|_: &CloudRequest| {
                 panic!("the folder is on this device")
             })),
-        })
+        }
     }
 
     /// Makes the folder at `path`, with a file that syncs in it.
@@ -2721,8 +2740,14 @@ mod tests {
     fn the_first_add_writes_the_top_level_scope() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        let outcome =
-            add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("add");
+        let outcome = add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("add");
         assert_eq!(outcome.profile.id, FIRST);
         assert_eq!(outcome.sign_in, None);
         assert_eq!(outcome.one_way, None);
@@ -2756,7 +2781,7 @@ mod tests {
             name: Some("Work files".to_string()),
             ..request(&temp, "home")
         };
-        let outcome = add(&path, &storage(&temp), &first, None, now()).expect("add");
+        let outcome = add(&path, &storage(&temp), &first, with_no_terminal(), now()).expect("add");
         assert_eq!(outcome.profile.id, FIRST);
         assert_eq!(outcome.profile.name, "Work files");
 
@@ -2776,12 +2801,25 @@ mod tests {
             name: Some(name.to_string()),
             ..request(&temp, "home")
         };
-        let refused =
-            add(&path, &storage(&temp), &named("Work\nfiles"), None, now()).expect_err("refused");
+        let refused = add(
+            &path,
+            &storage(&temp),
+            &named("Work\nfiles"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect_err("refused");
         assert!(refused.to_string().contains("on one line"), "{refused}");
         assert!(!path.exists(), "a refused profile writes nothing");
 
-        let added = add(&path, &storage(&temp), &named("  Work "), None, now()).expect("add");
+        let added = add(
+            &path,
+            &storage(&temp),
+            &named("  Work "),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("add");
         assert_eq!(added.profile.name, "Work");
     }
 
@@ -2789,9 +2827,22 @@ mod tests {
     fn a_second_profile_keeps_the_first_one() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
-        let needs_id =
-            add(&path, &storage(&temp), &request(&temp, "work"), None, now()).expect_err("no id");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
+        let needs_id = add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "work"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect_err("no id");
         assert!(needs_id.to_string().contains("--id"), "{needs_id}");
 
         let second = AddRequest {
@@ -2799,7 +2850,8 @@ mod tests {
             name: Some("Work files".to_string()),
             ..request(&temp, "work")
         };
-        let outcome = add(&path, &storage(&temp), &second, None, now()).expect("second");
+        let outcome =
+            add(&path, &storage(&temp), &second, with_no_terminal(), now()).expect("second");
         assert_eq!(outcome.profile.name, "Work files");
 
         let listed = list(&path);
@@ -2852,7 +2904,7 @@ mod tests {
                     id: Some("work".to_string()),
                     ..request(temp, "work")
                 };
-                add(path, &storage(temp), &second, None, now()).expect("second add");
+                add(path, &storage(temp), &second, with_no_terminal(), now()).expect("second add");
             },
         ];
         let cases = [constants::provider::FILESYSTEM, constants::provider::GDRIVE]
@@ -2871,7 +2923,7 @@ mod tests {
                 mode: Some("push-only".to_string()),
                 ..request(&temp, "home")
             };
-            add(&path, &storage(&temp), &first, None, now()).expect("first");
+            add(&path, &storage(&temp), &first, with_no_terminal(), now()).expect("first");
             let before = vapor_daemon::profiles::resolve_profiles(
                 &vapor_shared::config::load_from(&path).config,
             );
@@ -2937,7 +2989,7 @@ mod tests {
             id: Some("work".to_string()),
             ..request(&temp, "work")
         };
-        let outcome = add(&path, &storage(&temp), &second, None, now()).expect("add");
+        let outcome = add(&path, &storage(&temp), &second, with_no_terminal(), now()).expect("add");
         assert_eq!(outcome.profile.provider, "filesystem");
         assert_eq!(outcome.profile.sync_mode, "two-way");
 
@@ -2994,7 +3046,8 @@ mod tests {
             ),
         ];
         for (request, expected) in cases {
-            let error = add(&path, &storage(&temp), &request, None, now()).expect_err(expected);
+            let error = add(&path, &storage(&temp), &request, with_no_terminal(), now())
+                .expect_err(expected);
             assert!(error.to_string().contains(expected), "{error}");
         }
         assert!(!path.exists(), "a refused add writes nothing");
@@ -3005,7 +3058,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
         let first = request(&temp, "home");
-        add(&path, &storage(&temp), &first, None, now()).expect("first");
+        add(&path, &storage(&temp), &first, with_no_terminal(), now()).expect("first");
         let before = std::fs::read_to_string(&path).expect("read");
 
         let nested = AddRequest {
@@ -3013,7 +3066,7 @@ mod tests {
             local: Some(format!("{}/work", first.local.clone().unwrap())),
             ..request(&temp, "work")
         };
-        let error = add(&path, &storage(&temp), &nested, None, now())
+        let error = add(&path, &storage(&temp), &nested, with_no_terminal(), now())
             .expect_err("a folder inside another profile's folder");
         assert!(error.to_string().contains("overlaps"), "{error}");
         assert_eq!(
@@ -3030,7 +3083,7 @@ mod tests {
             mode: Some("pull-only".to_string()),
             ..request(&temp, "mirror")
         };
-        let error = add(&path, &storage(&temp), &mirror, None, now())
+        let error = add(&path, &storage(&temp), &mirror, with_no_terminal(), now())
             .expect_err("a pull-only profile on a shared folder");
         assert!(error.to_string().contains("`pull-only`"), "{error}");
 
@@ -3042,7 +3095,7 @@ mod tests {
             cloud: Some(format!("{}/sub", first.cloud.clone().unwrap())),
             ..request(&temp, "inside")
         };
-        let error = add(&path, &storage(&temp), &inside, None, now())
+        let error = add(&path, &storage(&temp), &inside, with_no_terminal(), now())
             .expect_err("a cloud folder inside the other cloud folder");
         assert!(
             error.to_string().contains("cloud folders overlap"),
@@ -3060,7 +3113,7 @@ mod tests {
             local: first.local.clone(),
             ..request(&temp, "backup")
         };
-        add(&path, &storage(&temp), &shared, None, now()).expect("the same folder");
+        add(&path, &storage(&temp), &shared, with_no_terminal(), now()).expect("the same folder");
     }
 
     #[test]
@@ -3075,7 +3128,7 @@ mod tests {
                 cloud: Some(temp.path().join("cloud").display().to_string()),
                 ..AddRequest::default()
             },
-            None,
+            with_no_terminal(),
             now(),
         )
         .expect("add");
@@ -3115,7 +3168,7 @@ mod tests {
                 cloud: Some("/Vapor".to_string()),
                 ..AddRequest::default()
             },
-            None,
+            with_no_terminal(),
             now(),
         )
         .expect("add");
@@ -3146,8 +3199,14 @@ mod tests {
                 ..both.clone()
             },
         ] {
-            let refused = add(&path, &storage(&temp), &incomplete, None, now())
-                .expect_err("a suggestion that nobody saw is no choice");
+            let refused = add(
+                &path,
+                &storage(&temp),
+                &incomplete,
+                with_no_terminal(),
+                now(),
+            )
+            .expect_err("a suggestion that nobody saw is no choice");
             assert!(
                 refused
                     .to_string()
@@ -3156,7 +3215,7 @@ mod tests {
             );
             assert!(!path.exists(), "nothing is written");
         }
-        add(&path, &storage(&temp), &both, None, now()).expect("both folders given");
+        add(&path, &storage(&temp), &both, with_no_terminal(), now()).expect("both folders given");
     }
 
     /// A file that cannot take a profile is refused before anything is
@@ -3399,6 +3458,67 @@ mod tests {
         assert_eq!(asked_as.last().map(String::as_str), Some("work"));
     }
 
+    /// The question asks for the disk, and the user connects it before the yes. The yes is
+    /// for the folder that is there then: the empty one of before asks again when it is
+    /// back at the first contact.
+    #[cfg(unix)]
+    #[test]
+    fn a_yes_of_a_setup_is_for_the_folder_that_is_there_after_the_question() {
+        struct ConnectsTheDisk {
+            local: PathBuf,
+            asked: Vec<String>,
+        }
+        impl Prompter for ConnectsTheDisk {
+            fn show(&mut self, _: &str) {}
+            fn ask(&mut self, _: &str, default: &str) -> io::Result<String> {
+                Ok(default.to_string())
+            }
+            fn confirm(&mut self, question: &str) -> io::Result<bool> {
+                self.asked.push(question.to_string());
+                std::fs::rename(&self.local, self.local.with_extension("empty"))?;
+                std::fs::create_dir(&self.local)?;
+                std::fs::write(self.local.join("mine.txt"), b"mine")?;
+                Ok(true)
+            }
+        }
+        let temp = TempDir::new().expect("temp");
+        let one_way = AddRequest {
+            mode: Some("push-only".to_string()),
+            ..request(&temp, "mirror")
+        };
+        let local = PathBuf::from(one_way.local.clone().expect("a path"));
+        std::fs::create_dir_all(&local).expect("folder");
+        let mut prompter = ConnectsTheDisk {
+            local: local.clone(),
+            asked: Vec::new(),
+        };
+        let (path, storage) = (config_path(&temp), storage(&temp));
+        let asks = at_the_terminal(&mut prompter);
+        let added = add(&path, &storage, &one_way, asks, now()).expect("add");
+        assert_eq!(added.one_way, Some("confirmed"));
+        assert!(prompter.asked[0].contains("has nothing to sync."));
+
+        let load = vapor_shared::config::load_from(&path);
+        let look = || {
+            Mirror::of_the_profile(&load, FIRST)
+                .expect("a mirror")
+                .look_for_a_yes(&load, with_no_terminal().look)
+                .expect("a folder")
+        };
+        let database = vapor_shared::runtime_paths::profile_database_path_in(&storage.state, FIRST);
+        let state_db = vapor_daemon::state_db::DurableStateDb::open(database).expect("state");
+        let kept = state_db
+            .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)
+            .expect("read")
+            .expect("kept")
+            .value;
+        let connected = look().folder.expect("something tells it");
+        assert!(kept.ends_with(&format!("\n{connected}")), "{kept}");
+        std::fs::rename(&local, local.with_extension("full")).expect("the disk leaves");
+        std::fs::rename(local.with_extension("empty"), &local).expect("the empty folder");
+        assert_ne!(look().folder, Some(connected));
+    }
+
     #[test]
     fn the_one_way_question_is_asked_with_the_configuration_lock_released() {
         /// Says yes after it took the configuration lock itself, the
@@ -3464,8 +3584,14 @@ mod tests {
 
         for contents in [wrong_shape, not_json] {
             std::fs::write(&path, contents).expect("write");
-            let refused = add(&path, &storage(temp), &request(temp, "home"), None, now())
-                .expect_err("the file names no profile the daemon would run");
+            let refused = add(
+                &path,
+                &storage(temp),
+                &request(temp, "home"),
+                with_no_terminal(),
+                now(),
+            )
+            .expect_err("the file names no profile the daemon would run");
             assert!(
                 matches!(refused, ProfilesError::UnreadableConfig(_)),
                 "{refused}"
@@ -3497,9 +3623,96 @@ mod tests {
             "{refused}"
         );
         assert!(work_state.join("vapor.sqlite").exists());
-        add(&path, &storage(temp), &request(temp, "home"), None, now()).expect("repaired");
+        add(
+            &path,
+            &storage(temp),
+            &request(temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("repaired");
         install.remove("work").expect("the leftover goes");
         assert!(!work_state.exists());
+    }
+
+    /// The folder that a mirror copies from has nothing to sync. The question says so from
+    /// the start, and the yes of a caller that names it is kept for exactly that folder.
+    /// The yes of any other caller is kept as one for a folder that nobody read about.
+    #[test]
+    fn a_setup_says_at_once_that_the_source_has_nothing_to_sync() {
+        for mode in ["pull-only", "push-only"] {
+            for is_named in [true, false] {
+                let temp = TempDir::new().expect("temp");
+                let path = config_path(&temp);
+                let one_way = AddRequest {
+                    mode: Some(mode.to_string()),
+                    ..request(&temp, "mirror")
+                };
+                for folder in [&one_way.local, &one_way.cloud] {
+                    std::fs::create_dir_all(folder.as_deref().expect("a path")).expect("folder");
+                }
+                let added = add(&path, &storage(&temp), &one_way, with_no_terminal(), now());
+                let question = added.expect("add").question.expect("the question");
+                assert_eq!(question.evidence["asksAgain"], "nothing-syncs");
+                assert!(
+                    question.question.contains("has nothing to sync."),
+                    "{mode}: {}",
+                    question.question
+                );
+
+                let load = vapor_shared::config::load_from(&path);
+                let database = vapor_shared::runtime_paths::profile_database_path_in(
+                    &storage(&temp).state,
+                    FIRST,
+                );
+                let mut state_db =
+                    vapor_daemon::state_db::DurableStateDb::open(database).expect("state");
+                super::super::decisions::resolve_in(
+                    &mut state_db,
+                    &load,
+                    FIRST,
+                    question.id,
+                    super::super::decisions::Answer {
+                        choice: constants::decision::OPTION_ENABLE,
+                        mark: is_named.then_some(&question.mark),
+                        look: with_no_terminal().look,
+                    },
+                    now(),
+                )
+                .expect("the yes");
+                let kept = state_db
+                    .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)
+                    .expect("read")
+                    .expect("kept")
+                    .value;
+                let after_the_mirror: Vec<&str> = kept.lines().skip(4).collect();
+                match is_named {
+                    true => assert_eq!(after_the_mirror[0], "nothing-syncs", "{mode}"),
+                    false => assert_eq!(
+                        after_the_mirror,
+                        [vapor_daemon::mirror_source::NOTHING_SYNCED],
+                        "{mode}"
+                    ),
+                }
+            }
+        }
+
+        // On a terminal the question says it too, and its yes is enough.
+        let temp = TempDir::new().expect("temp");
+        let one_way = AddRequest {
+            mode: Some("push-only".to_string()),
+            ..request(&temp, "mirror")
+        };
+        std::fs::create_dir_all(one_way.local.as_deref().expect("a path")).expect("folder");
+        let mut yes = Scripted::new(&["y"]);
+        let asks = at_the_terminal(&mut yes);
+        let added = add(&config_path(&temp), &storage(&temp), &one_way, asks, now());
+        assert_eq!(added.expect("add").one_way, Some("confirmed"));
+        assert!(
+            yes.asked[0].contains("has nothing to sync.") && yes.asked[0].ends_with("\nReplace"),
+            "{:?}",
+            yes.asked
+        );
     }
 
     #[test]
@@ -3514,7 +3727,8 @@ mod tests {
         // No terminal: the profile is written, and its question comes
         // with the answer, as `vapor init` gives it, so a surface can
         // show it at once and answer it.
-        let outcome = add(&path, &storage(&temp), &one_way, None, now()).expect("add");
+        let outcome =
+            add(&path, &storage(&temp), &one_way, with_no_terminal(), now()).expect("add");
         assert_eq!(outcome.one_way, Some("asks"));
         assert!(outcome.render_text().contains("vapor decisions list"));
         let question = outcome.question.as_ref().expect("the question");
@@ -3526,7 +3740,7 @@ mod tests {
         let profile = vapor_daemon::profiles::resolve_profiles(&load.config).remove(0);
         let mirror = Mirror::of(&profile).expect("a mirror");
         let again = mirror
-            .ask(&load, &storage(&temp), now())
+            .ask(&load, &storage(&temp), None, with_no_terminal().look, now())
             .expect("ask")
             .expect("still open");
         assert_eq!((again.id, again.mark), (question.id, question.mark.clone()));
@@ -3543,7 +3757,7 @@ mod tests {
         )
         .expect_err("declined");
         assert!(matches!(declined, ProfilesError::Declined));
-        assert!(no.asked[0].contains("removes each file that is only on this device"));
+        assert!(no.asked[0].contains("Its other files are deleted"));
         assert!(!path.exists());
 
         // A "yes" for a folder that is not there counts for none: the
@@ -3598,7 +3812,14 @@ mod tests {
     fn remove_takes_the_profile_out_and_never_touches_the_folders() {
         let install = Removing::new();
         let (temp, path) = (&install.temp, install.path());
-        add(&path, &storage(temp), &request(temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(temp),
+            &request(temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         let work_local = temp.path().join("work-local");
         add(
             &path,
@@ -3610,7 +3831,7 @@ mod tests {
                 cloud: Some("/Work".to_string()),
                 ..AddRequest::default()
             },
-            None,
+            with_no_terminal(),
             now(),
         )
         .expect("second");
@@ -3687,7 +3908,7 @@ mod tests {
             &path,
             &storage(&install.temp),
             &request(&install.temp, "home"),
-            None,
+            with_no_terminal(),
             now(),
         )
         .expect("first");
@@ -3726,7 +3947,7 @@ mod tests {
                 id: Some(id.to_string()),
                 ..request(temp, id)
             };
-            add(&path, &storage(temp), &request, None, now()).expect("add");
+            add(&path, &storage(temp), &request, with_no_terminal(), now()).expect("add");
         }
         // An install from before the id was taken.
         let taken = constants::timeline::INSTALL_PROFILE_ID;
@@ -3764,7 +3985,7 @@ mod tests {
                 &install.path(),
                 &storage(&install.temp),
                 &request,
-                None,
+                with_no_terminal(),
                 now(),
             )
             .expect("add");
@@ -3850,7 +4071,7 @@ mod tests {
         };
         let (path, storage) = (install.path(), storage(&install.temp));
         for refused in [
-            add(&path, &storage, &again, None, now()).map(|_| ()),
+            add(&path, &storage, &again, with_no_terminal(), now()).map(|_| ()),
             preview(&path, &storage, &again).map(|_| ()),
         ] {
             let refusal = Refusal::from(refused.expect_err("refused"));
@@ -3881,7 +4102,7 @@ mod tests {
         drop(daemon);
         assert!(!install.remove("work").expect("remove").ending);
         assert!(list(&install.path()).removals.is_empty());
-        add(&path, &storage, &again, None, now()).expect("the id is free");
+        add(&path, &storage, &again, with_no_terminal(), now()).expect("the id is free");
     }
 
     #[test]
@@ -4133,12 +4354,19 @@ mod tests {
     fn disable_enable_and_rename_edit_one_profile_and_keep_the_rest_of_the_file() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         let work = AddRequest {
             id: Some("work".to_string()),
             ..request(&temp, "work")
         };
-        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        add(&path, &storage(&temp), &work, with_no_terminal(), now()).expect("second");
         let mut with_setting = document(&path);
         with_setting["timelineLimit"] = json!(77);
         std::fs::write(&path, with_setting.to_string()).expect("write");
@@ -4221,12 +4449,19 @@ mod tests {
     fn set_changes_what_it_is_given_in_one_profile_and_keeps_the_rest() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         let work = AddRequest {
             id: Some("work".to_string()),
             ..request(&temp, "work")
         };
-        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        add(&path, &storage(&temp), &work, with_no_terminal(), now()).expect("second");
         let home_entry = document(&path)["profiles"][0].clone();
         let work_before = list(&path).profiles[1].clone();
 
@@ -4349,13 +4584,20 @@ mod tests {
     fn set_checks_the_profile_as_add_does_whatever_it_was_before() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         let work = AddRequest {
             id: Some("work".to_string()),
             mode: Some("push-only".to_string()),
             ..request(&temp, "work")
         };
-        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        add(&path, &storage(&temp), &work, with_no_terminal(), now()).expect("second");
         let set = |settings: Settings| change(&path, "work", &Change::Set(settings));
         let work_local = list(&path).profiles[1].local_root.clone().expect("local");
         let home_local = list(&path).profiles[0].local_root.clone().expect("local");
@@ -4503,7 +4745,7 @@ mod tests {
             local: Some(first.display().to_string()),
             ..request(&temp, "kept")
         };
-        add(&path, &storage(&temp), &kept, None, now()).expect("add writes it");
+        add(&path, &storage(&temp), &kept, with_no_terminal(), now()).expect("add writes it");
         let moved = change(
             &path,
             FIRST,
@@ -4531,7 +4773,14 @@ mod tests {
     fn set_changes_the_first_profile_of_an_install_and_writes_a_relative_folder_in_full() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         assert!(
             document(&path).get("profiles").is_none(),
             "the first profile is the top-level keys"
@@ -4611,7 +4860,14 @@ mod tests {
         let path = config_path(&temp);
         let AddRequest { local, cloud, .. } = request(&temp, "home");
         let (local, cloud) = (local.expect("local"), cloud.expect("cloud"));
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("add");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("add");
         let set = |settings: Settings| change(&path, FIRST, &Change::Set(settings));
         let mode = |mode: &str| Settings {
             mode: Some(mode.to_string()),
@@ -4655,7 +4911,7 @@ mod tests {
             id: Some("work".to_string()),
             ..request(&temp, "work")
         };
-        add(&path, &storage(&temp), &second, None, now()).expect("add");
+        add(&path, &storage(&temp), &second, with_no_terminal(), now()).expect("add");
         let onto_it = || Settings {
             local: Some(local.clone()),
             ..Settings::default()
@@ -4676,12 +4932,19 @@ mod tests {
         use LimitField::*;
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         let work = AddRequest {
             id: Some("work".to_string()),
             ..request(&temp, "work")
         };
-        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        add(&path, &storage(&temp), &work, with_no_terminal(), now()).expect("second");
         let home_entry = document(&path)["profiles"][0].clone();
         let set = |settings: Settings| change(&path, "work", &Change::Set(settings));
         let work_entry = || document(&path)["profiles"][1].clone();
@@ -4875,7 +5138,14 @@ mod tests {
     fn a_limit_moves_the_first_profile_of_an_install_into_the_list() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         let before = list(&path).profiles[0].clone();
         let set = |settings: Settings| change(&path, FIRST, &Change::Set(settings));
 
@@ -4973,7 +5243,14 @@ mod tests {
     fn the_first_profile_of_an_install_can_be_disabled_and_renamed_too() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         assert!(document(&path).get("profiles").is_none());
         let before = list(&path).profiles[0].clone();
 
@@ -5075,12 +5352,19 @@ mod tests {
         use LimitField::*;
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        add(
+            &path,
+            &storage(&temp),
+            &request(&temp, "home"),
+            with_no_terminal(),
+            now(),
+        )
+        .expect("first");
         let work = AddRequest {
             id: Some("work".to_string()),
             ..request(&temp, "work")
         };
-        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        add(&path, &storage(&temp), &work, with_no_terminal(), now()).expect("second");
         assert!(
             !list(&path).render_text().contains("Limits in effect"),
             "with no limit of a profile the global values need no lines"
@@ -5185,7 +5469,7 @@ mod tests {
                 mode: Some("push-only".to_string()),
                 ..AddRequest::default()
             },
-            None,
+            with_no_terminal(),
             now(),
         )
         .expect("add");
