@@ -543,7 +543,8 @@ fn one_way_from_an_empty_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT, "paused")?;
     ctx.guest
         .sh_ok(&format!("echo mine > ~/{LOCAL_ROOT}/{FILE}"))?;
-    ctx.vapor_ok("config set syncMode pull-only")?;
+    // As Settings asks: it looks into the folder first.
+    ctx.vapor_ok(&format!("profiles set {DEFAULT} --mode pull-only --json"))?;
     ctx.vapor_ok("resume")?;
     let question = wait_for(
         STATUS_TIMEOUT,
