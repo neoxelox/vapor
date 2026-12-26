@@ -63,6 +63,17 @@ extension OpenQuestion {
     return side == VaporConstants.Decision.sideFolder
   }
 
+  /// The cloud has two entries with this name, and one of them syncs.
+  public var isAboutTwoInTheCloud: Bool {
+    evidence["sharedBy"]?.string != nil
+  }
+
+  /// The name that the cloud has in the place of this one, because it
+  /// cannot tell the two apart.
+  public var nameInTheWay: String? {
+    evidence["takenBy"]?.string
+  }
+
   /// A question about a sync folder names its side.
   public var isAboutTheCloudFolder: Bool {
     evidence["side"]?.string == VaporConstants.Decision.sideCloud

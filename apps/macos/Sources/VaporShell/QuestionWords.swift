@@ -25,6 +25,16 @@ extension AppShellViewModel {
           isFolderHere ? "question_type_folder_format" : "question_type_file_format", name),
         detail: localized("question_type_detail"))
     case VaporConstants.Decision.unsyncableName:
+      if question.isAboutTwoInTheCloud {
+        return QuestionWords(
+          title: localized("question_name_twice_format", name),
+          detail: localized("question_name_twice_detail"))
+      }
+      if let other = question.nameInTheWay {
+        return QuestionWords(
+          title: localized("question_name_taken_format", other),
+          detail: localized("question_name_taken_detail_format", name))
+      }
       return QuestionWords(
         title: localized("question_name_format", name), detail: localized("question_name_detail"))
     case VaporConstants.Decision.cloudOnlyFiles:

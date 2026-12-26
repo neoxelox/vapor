@@ -469,3 +469,32 @@ func aQuestionThatGetsOtherWordsShowsThemOnItsPageAndInTheMenu() async throws {
 
   #expect(shown() == (.questions([rewritten]), rewritten.text))
 }
+
+/// "Photos can't sync" is false when the cloud has it twice, because one
+/// of the two does sync.
+@MainActor
+@Test
+func aNameThatIsTakenIsNoNameThatCannotSync() throws {
+  let app = try AppFixture()
+  func words(_ evidence: [String: JSONValue]) -> QuestionWords {
+    app.viewModel.words(
+      for: OpenQuestion(
+        profileId: "home", kind: VaporConstants.Decision.unsyncableName, scope: "path",
+        path: "/Users/ada/Drive/photos", text: "From the daemon.", evidence: .object(evidence)))
+  }
+
+  #expect(
+    words(["side": .string("local")])
+      == QuestionWords(
+        title: "“photos” can’t sync with this name", detail: "Rename it, or leave it out."))
+  #expect(
+    words(["side": .string("cloud"), "sharedBy": .string("two folders")])
+      == QuestionWords(
+        title: "“photos” is in the cloud twice",
+        detail: "Rename one of them there. Until then only one of them syncs."))
+  #expect(
+    words(["side": .string("local"), "takenBy": .string("Photos")])
+      == QuestionWords(
+        title: "The cloud already has “Photos”",
+        detail: "Give “photos” another name, or leave it out."))
+}

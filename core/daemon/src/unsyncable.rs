@@ -35,6 +35,11 @@ pub use vapor_shared::constants::decision::{KIND_UNSYNCABLE_NAME as DECISION_KIN
 /// takes the place of the name here.
 pub const TAKEN_BY: &str = "takenBy";
 
+/// The key of the evidence that says what the two objects of one name in
+/// the cloud are. A surface tells such a name from one that cannot be
+/// synced: the first of the two does sync.
+pub const SHARED_BY: &str = "sharedBy";
+
 /// A name the walk could not carry, with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsyncableName {
@@ -160,6 +165,9 @@ impl UnsyncableName {
         if let Some(stored) = &self.taken_by {
             evidence[TAKEN_BY] = stored.as_str().into();
         }
+        if let Some(the_two) = self.shared_by {
+            evidence[SHARED_BY] = the_two.into();
+        }
         evidence
     }
 }
@@ -278,7 +286,23 @@ mod tests {
                 assert!(asked.contains(&part), "{part:?} is not in {asked:?}");
             }
             assert_eq!(taken.evidence()["takenBy"], stored);
+            assert!(taken.evidence().get("sharedBy").is_none());
         }
+    }
+
+    /// The app has words of its own for it, because one of the two syncs.
+    #[test]
+    fn the_evidence_says_that_two_in_the_cloud_have_the_name() {
+        let twice = UnsyncableName::in_the_cloud(
+            Path::new("/home/sam/Sync"),
+            &vapor_providers::UnsyncableRemoteName {
+                name: "Photos".to_string(),
+                reason: "a second folder there has this name".to_string(),
+                shared_by: Some("two folders"),
+            },
+        );
+        assert_eq!(twice.evidence()["sharedBy"], "two folders");
+        assert_eq!(twice.evidence()["side"], "cloud");
     }
 
     /// A name that the user skipped can have synced since, so a walk
