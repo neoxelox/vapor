@@ -102,6 +102,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Fixed
 
+- A file that cannot sync keeps its reason in `vapor status`, `vapor blocked`, and the Mac app. While another try of the same file ran, it could say "waiting for in-flight work on the same path" in place of why the last try failed.
 - With Google Drive, a file that goes up at the moment when another device removes its folder is no longer lost. Google Drive took the file into the folder in the trash, Vapor counted it as synced, and the removal of the folder then took it on this device too. The file stays now and goes up again, and so does an edit.
 - A file with a very long name that lost it, in a crash or in a conflict, no longer goes to the cloud as `recovered-file~conflict-…`: an ignore rule can hide the file that it was. It stays on this device until you give it a name, and `vapor ignored` lists it.
 - With a cloud folder on a disk, Vapor knows a folder that another device moved or removed from a new one that took its name. Files of the one could follow the other, or go to the trash, before. A folder that got another place while Vapor did not run is one move on this device now, and its files are not worked one by one.

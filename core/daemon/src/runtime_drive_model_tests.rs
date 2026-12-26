@@ -7345,8 +7345,13 @@ fn an_upload_with_a_lost_answer_makes_no_copy_of_its_own_file() {
 
 /// A device in sync where the user saved `file`, and another device put the old file aside
 /// and gave its name to `other`. Google Drive does not say for `ms` whether the old one is
-/// still there. The answer is the run and the number of looks that failed.
-fn a_save_with_no_word_of_its_object(file: &str, other: &str, ms: u64) -> (Run, usize) {
+/// still there. The answer is the run, the number of looks that failed, and each reason
+/// that a row of the file with a try had after a step.
+fn a_save_with_no_word_of_its_object(
+    file: &str,
+    other: &str,
+    ms: u64,
+) -> (Run, usize, BTreeSet<String>) {
     let path = |name: &str| name.to_string();
     let mut run = Run::in_sync();
     let object = run.drive.book().at(file).expect("the object");
@@ -7356,24 +7361,30 @@ fn a_save_with_no_word_of_its_object(file: &str, other: &str, ms: u64) -> (Run, 
     let look = format!("GET files/{object}");
     let until = run.device.now_ms + ms;
     let mut failed = 0;
+    let mut reasons = BTreeSet::new();
     while run.device.now_ms < until {
         for ticket in run.all_waiting(&look) {
             failed += 1;
             run.let_go(ticket, Fault::NotMade);
         }
         run.passes(10_000, &|_, words| words.contains(&look));
+        let queue = run.device.runtime().state_db().list_queue_intents(8);
+        let tried = (queue.expect("queue").into_iter())
+            .filter(|intent| intent.path == run.device.local(file) && intent.attempt_count > 0);
+        reasons.extend(tried.map(|intent| intent.last_error.unwrap_or_default()));
     }
-    (run, failed)
+    (run, failed, reasons)
 }
 
 /// Google Drive does not say for an hour whether the object of a saved file is still there,
 /// and another file has its name. The save waits, with that reason and few tries, and the
-/// file here stays. Then both texts stay.
+/// file here stays. A row that waits because another row of the file is in work keeps the
+/// reason too. Then both texts stay.
 #[test]
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_save_waits_while_nobody_says_whether_its_object_is_there() {
     let file = "lib/a/LICENSE";
-    let (mut run, failed) =
+    let (mut run, failed, reasons) =
         a_save_with_no_word_of_its_object(file, "lib/b/LICENSE", 60 * 60 * 1_000);
     let text = std::fs::read_to_string(run.device.local(file));
     assert_eq!(text.expect("the text"), "own h00001");
@@ -7391,6 +7402,10 @@ fn a_save_waits_while_nobody_says_whether_its_object_is_there() {
         (1..=3).contains(&waits.len()) && is_right && failed >= 5,
         "{failed}: {waits:?}"
     );
+    assert!(
+        reasons.iter().all(|reason| reason.starts_with(why)),
+        "{reasons:?}"
+    );
     let lines = run.judge();
     assert!(lines.is_empty(), "{lines:?}");
     let (here, _) = run.both_sides();
@@ -7404,7 +7419,7 @@ fn a_save_waits_while_nobody_says_whether_its_object_is_there() {
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_save_that_waits_for_that_word_ends_with_its_file() {
     let file = "lib/a/LICENSE";
-    let (mut run, failed) = a_save_with_no_word_of_its_object(file, "lib/b/LICENSE", 60_000);
+    let (mut run, failed, _) = a_save_with_no_word_of_its_object(file, "lib/b/LICENSE", 60_000);
     assert!(failed > 0, "it waited");
     run.step(Who::Here, &Step::Remove(file.to_string()));
     let lines = run.judge();
