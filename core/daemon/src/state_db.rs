@@ -1009,6 +1009,21 @@ impl DurableStateDb {
         Ok(count as usize)
     }
 
+    /// Whether a removal by the word of the cloud is queued or in work under `directory`, other
+    /// than the intent `except_id`.
+    pub(crate) fn a_removal_is_queued_under(
+        &self,
+        directory: &Path,
+        except_id: i64,
+    ) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let queued = "SELECT 1 FROM queue_intents
+             WHERE kind = ?1 AND path_text >= ?2 AND path_text < ?3 AND id <> ?4 LIMIT 1";
+        let kind = intent_kind_label(PendingIntentKind::ApplyRemoteDelete);
+        let found = params![kind, lower, upper, except_id];
+        Ok((self.connection.prepare_cached(queued)?).exists(found)?)
+    }
+
     /// Whether the deletion of `path`, or of something under it, failed for
     /// good since `since`.
     pub fn a_deletion_failed_at_or_under(
@@ -4730,34 +4745,6 @@ impl DurableStateDb {
         Ok(false)
     }
 
-    /// Whether a row under `directory` is one of an entry that is elsewhere
-    /// ([`Self::row_is_of_an_entry_elsewhere`]): this device has another folder
-    /// at `directory`, above it, or at a folder below it that has rows.
-    pub(crate) fn has_rows_of_an_entry_elsewhere_under(
-        &self,
-        directory: &Path,
-    ) -> Result<bool, StateDbError> {
-        if self.row_is_of_an_entry_elsewhere(&directory.join("file"))? {
-            return self.sync_index_has_rows_under(directory);
-        }
-        let (lower, upper) = rows_under_bounds(directory)?;
-        let below = self
-            .connection
-            .prepare_cached(
-                "SELECT path_text FROM sync_folders WHERE path_text >= ? AND path_text < ?",
-            )?
-            .query_map(params![lower, upper], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for folder in below.iter().map(Path::new) {
-            if self.is_the_folder_of_the_index(folder)? == Some(false)
-                && self.sync_index_has_rows_under(folder)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Whether the row of `path` waits there for a move that the cloud is
     /// owed: the entry has another path on this device.
     pub(crate) fn row_waits_for_an_owed_move(&self, path: &Path) -> Result<bool, StateDbError> {
@@ -5798,6 +5785,18 @@ impl DurableStateDb {
     pub(crate) fn is_displaced(&self, path: &Path) -> Result<bool, StateDbError> {
         let marked = "SELECT 1 FROM sync_index WHERE path_text = ?1 AND displaced_id IS NOT NULL";
         Ok((self.connection.prepare_cached(marked)?).exists(params![path_to_text(path)?])?)
+    }
+
+    /// The files that synced with the cloud object `id`, and whose path stands for another object
+    /// or for none ([`Self::note_displaced`]).
+    pub(crate) fn files_displaced_from(&self, id: &str) -> Result<Vec<PathBuf>, StateDbError> {
+        let mut displaced = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index WHERE displaced_id IS NOT NULL AND displaced_id = ?1",
+        )?;
+        let files = displaced
+            .query_map(params![id], |row| row.get(0).map(path_from_text))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(files)
     }
 
     /// The files under `folder` for which that is so ([`Self::is_displaced`]). What a rule hides
@@ -7423,29 +7422,27 @@ impl DurableStateDb {
             .optional()?)
     }
 
-    /// The open decision of `kind` at `path` or at a folder above it,
-    /// below `scope_root`.
-    pub fn open_decision_at_or_above(
+    /// The id and the path of the decision of `kind` at `path` or at a folder above it,
+    /// below `scope_root`, that is not applied yet: open, or answered with
+    /// its answer still to act.
+    pub fn unapplied_decision_at_or_above(
         &self,
         kind: &str,
         path: &Path,
         scope_root: &Path,
-    ) -> Result<Option<i64>, StateDbError> {
+    ) -> Result<Option<(i64, PathBuf)>, StateDbError> {
         let mut statement = self.connection.prepare_cached(
             "SELECT id FROM pending_decisions
-             WHERE applied_at_ms IS NULL AND resolved_at_ms IS NULL AND kind = ?1
-               AND path_text = ?2
-             ORDER BY id LIMIT 1",
+             WHERE applied_at_ms IS NULL AND kind = ?1 AND path_text = ?2
+             LIMIT 1",
         )?;
         for folder in path
             .ancestors()
             .take_while(|folder| *folder != scope_root && folder.starts_with(scope_root))
         {
-            let found = statement
-                .query_row(params![kind, path_to_text(folder)?], |row| row.get(0))
-                .optional()?;
-            if found.is_some() {
-                return Ok(found);
+            let found = statement.query_row(params![kind, path_to_text(folder)?], |row| row.get(0));
+            if let Some(id) = found.optional()? {
+                return Ok(Some((id, folder.to_path_buf())));
             }
         }
         Ok(None)
@@ -8593,6 +8590,8 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              ON sync_index(remote_id) WHERE remote_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_sync_index_displaced
              ON sync_index(path_text) WHERE displaced_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_sync_index_displaced_id
+             ON sync_index(displaced_id) WHERE displaced_id IS NOT NULL;
          -- The synced folders that have an id at the provider. A file
          -- has its row in sync_index; a folder has only this one.
          CREATE TABLE IF NOT EXISTS sync_folders (

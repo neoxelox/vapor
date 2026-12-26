@@ -104,6 +104,7 @@ in its pull request and in the documents under `docs/`.
 ### Fixed
 
 - A one-way profile asks its question one time. When the folder that it copies from has nothing to sync, the question says so from the start, and your yes counts. Before, Vapor asked the same thing again after the setup. The question is short now, and names both folders.
+- Google Drive: a new file no longer goes to the trash seconds after you rename its folder on a bad connection. Vapor took its own late removal at the old name for one by another device.
 - A file that cannot sync keeps its reason in `vapor status`, `vapor blocked`, and the Mac app. While another try of the same file ran, it could say "waiting for in-flight work on the same path" in place of why the last try failed.
 - With Google Drive, a file that goes up at the moment when another device removes its folder is no longer lost. Google Drive took the file into the folder in the trash, Vapor counted it as synced, and the removal of the folder then took it on this device too. The file stays now and goes up again, and so does an edit.
 - A file with a very long name that lost it, in a crash or in a conflict, no longer goes to the cloud as `recovered-file~conflict-…`: an ignore rule can hide the file that it was. It stays on this device until you give it a name, and `vapor ignored` lists it.
@@ -297,10 +298,16 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: the text of a file stays when the connection drops right before Vapor downloads it. The cloud could hold an older save of this device then, one whose answer got lost, and Vapor put it over your file without a look. Your text stayed only in the version history of Google Drive.
 - Google Drive: a folder that you move just before Vapor stops takes no file of another device into the trash of Google Drive any more.
 - Google Drive: your files stay on this device when somebody gives a folder or a file a name that another one next to it has. Google Drive allows that, and Vapor syncs the one that was made first. It took the files of the other one for removed and put them into its trash, although they were still in Google Drive. Now they stay, an edit of them waits, and the question about the name says so.
+- Google Drive: this device and the cloud are the same again after a file and a folder there had one name and one of the two leaves it. This device kept the old state, in some cases with no question.
+- When a file in the cloud takes the name of a folder here and you just saved something in that folder, Vapor asks you soon which one stays. Before, the download waited, and the question could come a day later.
 - When another device lets two files take the name of each other, no file gets the text of the other one any more, and no text is lost. While Vapor still compared one of them, the other one could get its name here, and Vapor took it for the first one.
 - A folder that you remove right after it came from another device leaves the cloud too. When that device was still writing the folder, Vapor could take your removal for its own, and the folder stayed in the cloud until the next daily scan.
 - Google Drive: the text of another device also comes back as a conflict copy after a stop when the save before had no answer and you had just undone it. That text stayed only in the version history of Google Drive.
 - Google Drive: a file or a folder stays when its first move, which got no answer, arrives right behind a second one that did. It could end in the trash of Google Drive, and leave this device too.
+- Google Drive: two devices can make one new folder in the same moment, and Vapor joins the two. When you remove the older one while it does that, your new files come back into the other one. Before, they could go to the trash of Google Drive with the folder that you removed, and leave this device too.
+- While Vapor asks about a file in the cloud against a folder here, no file leaves that folder. Before, a removal that was on its way could still take one, and it was missing after you chose to keep the folder.
+- Google Drive: when two files or two folders have one name and one of them gets another name or goes, the other one comes to this device within a minute or two, and the question about the name closes. Both waited for the next daily scan.
+- Google Drive: a new file in a folder whose name a file in the cloud has no longer fails. Vapor asks you which of the two stays, and sends the new file as soon as the name is free.
 
 ### Docs
 

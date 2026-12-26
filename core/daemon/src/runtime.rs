@@ -2720,8 +2720,14 @@ impl DaemonRuntime {
                                 )
                             })?;
                             self.running_reconcile_intent_id = None;
-                            self.walks_with_holder_pass
-                                .retain(|folder| !folder.starts_with(&completed_root));
+                            // A walk that was asked for while this one ran keeps its pass.
+                            let walk = PendingIntentKind::ReconcileSubtree;
+                            let state_db = &self.state_db;
+                            self.walks_with_holder_pass.retain(|folder| {
+                                !folder.starts_with(&completed_root)
+                                    || (state_db.queued_kinds_at(folder))
+                                        .is_ok_and(|kinds| kinds.contains(&walk))
+                            });
                             if let Some((folder, holder_pass)) = once_more {
                                 if holder_pass
                                     && self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT
@@ -3184,6 +3190,13 @@ impl DaemonRuntime {
         self.decision_changes += executor_report.questions_withdrawn as u64;
         for met in &executor_report.files_against_folders {
             self.open_type_mismatch_decision(&met.name, &met.shown, met.kept_by_a_deletion, now)?;
+        }
+        for folder in executor_report.names_to_compare {
+            self.give_a_holder_pass(&folder);
+            self.state_db.enqueue_intents_coalesced(
+                &[(folder, PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )?;
         }
         for met in &executor_report.links_in_the_way {
             self.ask_about_a_link(&met.link, met.cloud_is_folder, met.kept_by_a_deletion, now)?;
@@ -9732,8 +9745,10 @@ impl DaemonRuntime {
                 self.names_taken.remove(path);
                 if let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(path))? {
                     self.withdraw_decision(open.id, now)?;
+                    // What waited for the name goes on.
+                    self.state_db.wake_retries_under(path, now)?;
                     logging::info(
-                        "Closed a question about a name that the cloud folder held under another spelling: the name waits for no place there",
+                        "Closed a question about a name that another entry in the cloud folder had: the name is free",
                         &[
                             ("path", path.display().to_string()),
                             ("decision_id", open.id.to_string()),
@@ -12823,6 +12838,8 @@ impl DaemonRuntime {
                 walker = walker.with_holder_pass_for(&folder);
             } else if starts_above
                 || names_taken.contains_key(&running_root)
+                // Another entry in the cloud had the name of this folder too, and can have it now.
+                || self.state_db.holds_files_with_no_path(&running_root)?
                 || self.walks_with_holder_pass.contains(&running_root)
             {
                 walker = walker.with_holder_pass();

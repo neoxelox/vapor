@@ -318,7 +318,7 @@ pub(crate) enum TransferPhase {
 /// planner's decision actually needs it).
 pub(crate) enum ProbeHash {
     Never,
-    /// Unconditional hash fetch (upload-gate verification).
+    /// The hash of whatever file the stat found: the one that the stat carries, or a fetch.
     Always,
     /// Fetch only when the stat found an entry whose op-id differs from
     /// the sync index's and which carries no hash of its own: the
@@ -443,7 +443,7 @@ pub(crate) struct ProbeResult {
     /// The object that the file here synced with has this other path now, and nothing is at
     /// the one that was asked for.
     pub moved_to: Option<RemotePath>,
-    /// `Some` only when a hash fetch was attempted.
+    /// `Some` only when the stat found an object and the request wanted its hash.
     pub content_hash: Option<Result<String, ProviderError>>,
     /// The stat of `stat_also`, when the request named one.
     pub also_stat: Option<Result<Option<RemoteEntry>, ProviderError>>,
@@ -1730,7 +1730,7 @@ impl ProviderJobOutcome {
     /// waits between two parts is out still, and its next job brings the outcome.
     pub(crate) fn tells_what_a_request_did(&self) -> bool {
         use vapor_shared::ProviderErrorKind::{
-            FolderGone, NotFound, Permanent, PreconditionFailed,
+            FolderGone, NameTaken, NotFound, Permanent, PreconditionFailed,
         };
         match self {
             Self::Move(Ok(()))
@@ -1740,7 +1740,7 @@ impl ProviderJobOutcome {
             | Self::RulesNotKnown => true,
             Self::Move(Err(error)) => matches!(
                 error.kind,
-                FolderGone | NotFound | PreconditionFailed | Permanent
+                FolderGone | NameTaken | NotFound | PreconditionFailed | Permanent
             ),
             _ => false,
         }
@@ -1982,23 +1982,29 @@ fn run_probe(
         }
     }
     let stat_done = std::time::Instant::now();
-    let fetch_hash = match &request.hash {
-        ProbeHash::Never => false,
-        ProbeHash::Always => true,
-        ProbeHash::IfDivergedFrom { index_op_id } => match &stat {
-            Some(Ok(Some(entry))) => {
+    // The hash belongs to the object that the stat found. Read after a stat that failed, or
+    // that found nothing, it would be the word of another look, about any object.
+    let found = match &stat {
+        Some(Ok(Some(entry))) => Some(entry),
+        _ => None,
+    };
+    let content_hash = found.and_then(|entry| {
+        let is_wanted = match &request.hash {
+            ProbeHash::Never => false,
+            ProbeHash::Always => match &entry.content_hash {
+                Some(hash) => return Some(Ok(hash.clone())),
+                // A folder has none, and the kind says enough of it.
+                None => entry.kind == vapor_providers::RemoteEntryKind::File,
+            },
+            ProbeHash::IfDivergedFrom { index_op_id } => {
                 entry.op_id.as_deref() != Some(index_op_id.as_str()) && entry.content_hash.is_none()
             }
-            _ => false,
-        },
-        ProbeHash::IfMirrorDivergedFrom { index_op_id } => match &stat {
-            Some(Ok(Some(entry))) => {
+            ProbeHash::IfMirrorDivergedFrom { index_op_id } => {
                 entry.op_id.as_deref().unwrap_or("") != index_op_id && entry.content_hash.is_none()
             }
-            _ => false,
-        },
-    };
-    let content_hash = fetch_hash.then(|| context.provider.content_hash(&request.remote_path));
+        };
+        is_wanted.then(|| context.provider.content_hash(&request.remote_path))
+    });
     let own_object = request.own_object.as_ref().and_then(|own| {
         let there = stat.as_ref()?.as_ref().ok()?.as_ref()?;
         let hash = (there.content_hash.as_ref())
@@ -3828,6 +3834,39 @@ mod tests {
         );
         let completed = pool.harvest();
         assert!(matches!(completed[0].outcome, ProviderJobOutcome::Probe(_)));
+    }
+
+    /// A hash next to a look that failed, or that found nothing, would be of any object.
+    #[test]
+    fn a_look_asks_for_the_hash_of_what_it_found_only() {
+        for is_away in [true, false] {
+            let provider = Arc::new(StubProvider {
+                is_away,
+                ..StubProvider::new()
+            });
+            let mut pool = ProviderJobPool::inline();
+            let request = ProbeRequest {
+                remote_path: RemotePath::root().join("b.txt").expect("path"),
+                want_stat: true,
+                hidden: HiddenObject::Unasked,
+                known: None,
+                hash: ProbeHash::Always,
+                subtree: None,
+                stat_also: None,
+                local_hashes_if_absent: None,
+                local_hashes_if_a_file: None,
+                cloud_root_identity_of: None,
+                folder_if_absent: None,
+                own_object: None,
+            };
+            pool.dispatch(3, context(provider), ProviderJobKind::Probe(request));
+            let completed = pool.harvest();
+            let ProviderJobOutcome::Probe(probe) = &completed[0].outcome else {
+                panic!("a look");
+            };
+            assert_eq!(probe.look().is_err(), is_away);
+            assert_eq!(probe.content_hash, None, "away: {is_away}");
+        }
     }
 
     fn listed(path: &str, kind: vapor_providers::RemoteEntryKind) -> RemoteEntry {

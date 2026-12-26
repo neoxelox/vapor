@@ -37,7 +37,7 @@ mod moves;
 pub mod oauth;
 mod twins;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2186,17 +2186,18 @@ fn named_children_url(parent_id: &str, name: &str) -> String {
 
 /// The object that `name` stands for among what a lookup of it
 /// answered ([`names_the_path_first`]).
-///
-/// Only what the listing would show under this name counts. The query
-/// may answer for another spelling of the name, and for a Google Doc,
-/// which has no bytes and which the listing skips: a lookup that bound
-/// a path to either one would act on a file the engine never saw under
-/// that path.
-fn the_one_the_name_stands_for(found: Vec<GdFile>, name: &str) -> Option<GdFile> {
-    found
-        .into_iter()
-        .filter(|file| file.name == name && !is_google_native_non_folder(&file.mime_type))
-        .min_by(names_the_path_first)
+fn the_one_the_name_stands_for<'a>(found: &'a [GdFile], name: &'a str) -> Option<&'a GdFile> {
+    are_shown_as(found, name).min_by(|one, other| names_the_path_first(one, other))
+}
+
+/// What the listing would show under `name` among what a lookup of it
+/// answered. The query may answer for another spelling of the name, and
+/// for a Google Doc, which has no bytes and which the listing skips: a
+/// lookup that bound a path to either one would act on a file the
+/// engine never saw under that path.
+fn are_shown_as<'a>(found: &'a [GdFile], name: &'a str) -> impl Iterator<Item = &'a GdFile> {
+    (found.iter())
+        .filter(move |file| file.name == name && !is_google_native_non_folder(&file.mime_type))
 }
 
 /// What a walk to a folder takes for each name on the way
@@ -2345,6 +2346,13 @@ struct RootChain {
     folders: Vec<RootFolder>,
 }
 
+/// A name that two objects in one folder have.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct SharedName {
+    folder_id: String,
+    name: String,
+}
+
 pub struct GoogleDriveProvider {
     tokens: Arc<TokenManager>,
     /// Resolved id of the configured cloud root folder.
@@ -2388,6 +2396,10 @@ pub struct GoogleDriveProvider {
     /// The folders that no path stands for, each with the time of the requests that said so.
     /// It stands for [`FOLDER_ID_TRUST`], so the files of one folder ask one time.
     shadowed_folders: Mutex<BTreeMap<String, std::time::Instant>>,
+    /// The objects that share a name with another one, by their id, as the
+    /// last read of the name showed them: the one that the path stands for,
+    /// and each one that stays in the cloud only.
+    sharing_a_name: Mutex<BTreeMap<String, SharedName>>,
     /// For each cached folder path, the id of the folder that requests
     /// confirmed there, and the time of the oldest of them
     /// ([`FOLDER_ID_TRUST`]). It stands only while the cache binds the
@@ -2488,6 +2500,7 @@ impl GoogleDriveProvider {
             last_read: Mutex::new(None),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
             shadowed_folders: Mutex::default(),
+            sharing_a_name: Mutex::default(),
             folder_confirmed_at: Mutex::new(BTreeMap::new()),
             trust_changes: AtomicU64::new(0),
             trashed_by_request: Mutex::new(BTreeMap::new()),
@@ -3950,7 +3963,12 @@ impl GoogleDriveProvider {
         }
         // The path is bound to another object, or to none: one lookup
         // says which object the name stands for.
-        match self.find_child(parent_id, &file.name) {
+        let found = self.children_of_a_name(parent_id, &file.name);
+        let kept = found.map(|found| {
+            self.note_who_shares(parent_id, &file.name, &found);
+            the_one_the_name_stands_for(&found, &file.name).cloned()
+        });
+        match kept {
             Ok(Some(kept)) if kept.id != file.id => {
                 self.cache_mapping(path, &kept.id);
                 self.forget_file(&file.id);
@@ -4004,6 +4022,62 @@ impl GoogleDriveProvider {
                     .is_some_and(|(id, _)| id == folder_id))
             }
         }
+    }
+
+    /// Keeps which objects share a name in the folder `folder_id`: `sharing` gives
+    /// each one by its id and its name. A whole listing of the folder says
+    /// everything about it. A lookup of one name only adds what it saw: the
+    /// object that is not in it any more can have its entry later in the same
+    /// page of the feed.
+    fn note_the_shared_names<'a>(
+        &self,
+        folder_id: &str,
+        is_a_listing: bool,
+        sharing: impl Iterator<Item = (&'a str, &'a str)>,
+    ) {
+        let mut noted =
+            (self.sharing_a_name.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        if is_a_listing {
+            noted.retain(|_, shared| shared.folder_id != folder_id);
+        }
+        for (id, name) in sharing {
+            let shared = SharedName {
+                folder_id: folder_id.to_string(),
+                name: name.to_string(),
+            };
+            noted.insert(id.to_string(), shared);
+        }
+    }
+
+    /// The same from what a lookup of `name` `found`. A young pair is not noted,
+    /// as in a listing: the device of the later object takes it out.
+    fn note_who_shares(&self, folder_id: &str, name: &str, found: &[GdFile]) {
+        let now = crate::time::wall();
+        let kept = the_one_the_name_stands_for(found, name);
+        let is_another = |file: &&GdFile| {
+            kept.is_some_and(|kept| kept.id != file.id && !twins::is_a_young_pair(kept, file, now))
+        };
+        let others: Vec<&GdFile> = are_shown_as(found, name).filter(is_another).collect();
+        let kept = kept.filter(|_| !others.is_empty());
+        let sharing = (others.into_iter().chain(kept)).map(|file| (&*file.id, name));
+        self.note_the_shared_names(folder_id, false, sharing);
+    }
+
+    /// The shared name that the object of `change` had, when it does not
+    /// have that name any more. The path can stand for another object then,
+    /// or for one alone, and no other entry of the feed says so. What it
+    /// shared stays noted until the next listing of the folder: the engine
+    /// can read this page of the feed again.
+    fn shared_name_that_ends(&self, change: &GdChange) -> Option<SharedName> {
+        let noted = (self.sharing_a_name.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shared = noted.get(&change.file_id)?;
+        let has_it = change.file.as_ref().is_some_and(|file| {
+            !change.removed
+                && !file.trashed
+                && file.name == shared.name
+                && file.parents.contains(&shared.folder_id)
+        });
+        (!has_it).then(|| shared.clone())
     }
 
     /// Says one time that a file shares its name with another one in
@@ -4276,17 +4350,22 @@ impl GoogleDriveProvider {
     /// The path a feed entry gives its file, when the cache knows the
     /// folder that holds it. No request.
     fn path_from_the_cache(&self, file: &GdFile) -> Option<String> {
-        let parent = file.parents.first()?;
+        self.path_in_the_cache(file.parents.first()?, &file.name)
+    }
+
+    /// The path of `name` in the folder `parent`, when the cache knows that
+    /// folder. No request.
+    fn path_in_the_cache(&self, parent: &str, name: &str) -> Option<String> {
         let root_id = self
             .root_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()?;
-        if parent == &root_id {
-            return Some(file.name.clone());
+        if parent == root_id {
+            return Some(name.to_string());
         }
         let parent_path = self.place_of(parent)?;
-        Some(format!("{parent_path}/{}", file.name))
+        Some(format!("{parent_path}/{name}"))
     }
 
     /// Notes that requests confirmed `path` as the folder `id`, the
@@ -4538,6 +4617,11 @@ impl GoogleDriveProvider {
                 self.report_duplicate(path.as_str(), kept, left);
             }
         }
+        let sharing = left_out.iter().flat_map(|left| {
+            let kept = by_name.get(&left.name).map(|(_, kept)| kept);
+            (kept.into_iter().chain([left])).map(|file| (&*file.id, &*file.name))
+        });
+        self.note_the_shared_names(&folder.id, true, sharing);
         // What a listing reads in a folder that joins is not where its
         // path says, and no cache holds it.
         // A listing that a drop of trust passed binds nothing, as a walk.
@@ -4709,8 +4793,18 @@ impl GoogleDriveProvider {
     }
 
     fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
+        let found = self.children_of_a_name(parent_id, name)?;
+        Ok(the_one_the_name_stands_for(&found, name).cloned())
+    }
+
+    /// What Google Drive has in the folder `parent_id` for a lookup of `name`.
+    fn children_of_a_name(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<Vec<GdFile>, ProviderError> {
         let list: GdFileList = self.api_json("GET", named_children_url(parent_id, name), None)?;
-        Ok(the_one_the_name_stands_for(list.files, name))
+        Ok(list.files)
     }
 
     /// The id of the folder that holds a cache-hit file at `path`, when
@@ -5229,6 +5323,7 @@ impl GoogleDriveProvider {
                     None => self.find_child(&parent_id, segment)?,
                 },
             };
+            self.the_join_has_to_end((&parent_id, &joining), segment, found.as_ref())?;
             let Some(file) = found else {
                 return Ok(Found {
                     file: None,
@@ -5412,6 +5507,10 @@ impl GoogleDriveProvider {
                 return Err(ProviderError::folder_gone(known, object));
             }
             parent_id = match existing {
+                Some(existing) if existing.mime_type != FOLDER_MIME => {
+                    let folder = RemotePath::new(walked).unwrap_or_else(|_| folder.clone());
+                    return Err(ProviderError::a_file_has_the_name_of(&folder));
+                }
                 Some(existing) => existing.id,
                 None => self.create_folder_for_an_upload(&parent_id, segment)?,
             };
@@ -5445,7 +5544,7 @@ impl GoogleDriveProvider {
             .filter(|file| file.name == name && file.mime_type == FOLDER_MIME)
             .min_by(|left, right| names_the_path_first(left, right))
             .cloned();
-        let named = match (the_one_the_name_stands_for(list.files, name), &folder) {
+        let named = match (the_one_the_name_stands_for(&list.files, name), &folder) {
             (None, _) => true,
             (Some(named), Some(folder)) => named.id == folder.id,
             (Some(_), None) => false,
@@ -7028,6 +7127,10 @@ impl Provider for GoogleDriveProvider {
         // read. The feed does not report it again, so the engine is
         // told to compare everything.
         let mut place_unknown = false;
+        // The names that two objects shared, and that one of them left. A
+        // walk of the name finds what it stands for now. A later entry can
+        // move the folder, so each path is made after the last one.
+        let mut names_that_end: BTreeSet<SharedName> = BTreeSet::new();
         let mut root_changed = root_in_question;
         let mut changes = Vec::new();
         for change in &list.changes {
@@ -7050,6 +7153,7 @@ impl Provider for GoogleDriveProvider {
                 // the root.
                 continue;
             }
+            names_that_end.extend(self.shared_name_that_ends(change));
             let removed = change.removed
                 || change
                     .file
@@ -7345,19 +7449,25 @@ impl Provider for GoogleDriveProvider {
             });
         }
 
-        if place_unknown {
-            changes.push(RemoteChange {
-                path: RemotePath::root(),
-                kind: RemoteChangeKind::FolderMoved,
-                observed_at: now,
-                op_id: None,
-                content_hash: None,
-                size_bytes: None,
-                modified_at: None,
-                id: None,
-                changed_at: None,
-            });
-        }
+        let everything = place_unknown.then(RemotePath::root);
+        changes.extend(
+            names_that_end
+                .into_iter()
+                .filter_map(|ended| self.path_in_the_cache(&ended.folder_id, &ended.name))
+                .filter_map(|path| RemotePath::new(path).ok())
+                .chain(everything)
+                .map(|path| RemoteChange {
+                    path,
+                    kind: RemoteChangeKind::FolderMoved,
+                    observed_at: now,
+                    op_id: None,
+                    content_hash: None,
+                    size_bytes: None,
+                    modified_at: None,
+                    id: None,
+                    changed_at: None,
+                }),
+        );
         // Drive must return a cursor to advance on: `nextPageToken` for more
         // pages, else `newStartPageToken` for the next baseline. A parsable
         // response missing both is not progress: reusing the old cursor
@@ -8152,7 +8262,7 @@ impl GdriveUploadSession {
         }
         let list: GdFileList = serde_json::from_slice(&response.body)
             .map_err(|error| unparsable("Drive API response", &error))?;
-        match the_one_the_name_stands_for(list.files, name) {
+        match the_one_the_name_stands_for(&list.files, name) {
             Some(named) if &named.id != file_id => Err(ProviderError::transient(
                 "another device made the name of the upload target first; the upload is tried \
                  again and writes over that object",

@@ -4406,12 +4406,23 @@ fn a_second_file_under_one_name_never_reads_as_the_file_the_path_names() {
     assert_eq!(changes[0].content_hash.as_deref(), Some("kept-2"));
 
     // The second file is trashed, then a third one is renamed away from
-    // the name: neither is the removal of `n.txt`.
+    // the name: neither is the removal of `n.txt`. Each asks for a walk of
+    // the name, because it shared it.
+    let words = |changes: Vec<RemoteChange>| -> Vec<(String, RemoteChangeKind)> {
+        (changes.into_iter())
+            .map(|change| (change.path.as_str().to_string(), change.kind))
+            .collect()
+    };
+    let a_walk = ("n.txt".to_string(), RemoteChangeKind::FolderMoved);
     transport.push_response(
         200,
         r#"{"newStartPageToken":"next","changes":[{"fileId":"b-second","removed":true}]}"#,
     );
-    assert!(poll("t3").is_empty(), "the path still names the kept file");
+    assert_eq!(
+        words(poll("t3")),
+        std::slice::from_ref(&a_walk),
+        "the path still names the kept file"
+    );
     // A third file under the name: one lookup says which file the name
     // stands for, and it is still the kept one.
     transport.push_response(200, change_of("c-third", "n.txt", "third"));
@@ -4430,13 +4441,10 @@ fn a_second_file_under_one_name_never_reads_as_the_file_the_path_names() {
             {"id":"c-third","name":"other.txt","mimeType":"text/plain","size":"3","md5Checksum":"third"}
         ]}"#,
     );
-    let changes = poll("t5");
+    let renamed = ("other.txt".to_string(), RemoteChangeKind::CreatedOrModified);
     assert_eq!(
-        changes
-            .iter()
-            .map(|change| (change.path.as_str(), change.kind.clone()))
-            .collect::<Vec<_>>(),
-        vec![("other.txt", RemoteChangeKind::CreatedOrModified)],
+        words(poll("t5")),
+        [renamed, a_walk.clone()],
         "the rename gives the new name, and no removal of the name the kept file has"
     );
 
@@ -4445,10 +4453,8 @@ fn a_second_file_under_one_name_never_reads_as_the_file_the_path_names() {
         200,
         r#"{"newStartPageToken":"next","changes":[{"fileId":"a-kept","removed":true}]}"#,
     );
-    let changes = poll("t6");
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].kind, RemoteChangeKind::Removed);
-    assert_eq!(changes[0].path.as_str(), "n.txt");
+    let removed = ("n.txt".to_string(), RemoteChangeKind::Removed);
+    assert_eq!(words(poll("t6")), [removed, a_walk]);
 }
 
 #[test]

@@ -457,6 +457,22 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(one_name_for_two(ctx)),
         },
+        Scenario {
+            id: "S318",
+            name: "drive-a-shared-name-ends",
+            proves: "with Google Drive and no scan, the end of a name that two files in one folder have: when the first file goes, the second one comes under the name; when an older file that took the name gets another one, each file is here under its own name; and when one of two files gets another name after a scan asked about the pair, both are here and the question about the name is gone",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(a_shared_name_ends(ctx)),
+        },
+        Scenario {
+            id: "S316",
+            name: "drive-first-folder-goes-in-a-join",
+            proves: "with Google Drive, two devices make one new folder at the same moment, and while Vapor joins the two somebody removes the first one: every file of the later folder stays on both sides, in one live folder of that name, with no question, and no file that the join moved is in the trash of this device; also when Vapor stops after some of the moves and starts again after the removal",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(the_first_folder_goes_in_a_join(ctx)),
+        },
     ]
 }
 
@@ -1652,6 +1668,259 @@ fn one_name_for_two(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(FROM_THE_CLOUD, "no question about a name", || {
         asked().is_empty()
     })?;
+    ctx.settle(FROM_THE_CLOUD)
+}
+
+fn the_first_folder_goes_in_a_join(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    const FILES: usize = 24;
+    /// How long a join takes to begin at most.
+    const JOIN_BEGINS: Duration = Duration::from_secs(60);
+    /// Vapor looks for a second folder one time, some seconds after it made
+    /// its own, so the first one has to be there by then.
+    const LOOK_AGAIN: Duration = Duration::from_millis(150);
+
+    let (home, cloud, mut daemon) = signed_in_device(ctx)?;
+    let (cli, drive) = (ctx.cli_for(&home), ctx.drive()?);
+    let top = drive
+        .folder_id(&home.cloud.to_string_lossy())?
+        .ok_or_else(|| Failure::new("the cloud folder has no id"))?;
+    let made = drive
+        .object_state(&top)?
+        .map(|state| state.created_time)
+        .ok_or_else(|| Failure::new("the cloud folder has no time"))?;
+    ctx.allow_warning("share one name");
+
+    for (folder, stops) in [("docs", false), ("pics", true)] {
+        let name = |number: usize| format!("{number:02}.txt");
+        let path = |number: usize| format!("{folder}/{}", name(number));
+        let names = |id: &str| -> Result<BTreeSet<String>, Failure> {
+            Ok((drive.children(id)?.into_iter())
+                .map(|child| child.name)
+                .collect())
+        };
+        // The one file of this device can go straight into the first folder, and
+        // then it goes with that one. So only the others count.
+        let by_this_device = name(0);
+        write_file(&home.local.join(path(0)), document(&path(0)))?;
+        let mut own = None;
+        ctx.wait_until(TO_THE_CLOUD, "the folder of this device", || {
+            std::thread::sleep(LOOK_AGAIN);
+            own = cloud.id_of(folder).ok().flatten();
+            own.is_some()
+        })?;
+        let own = own.ok_or_else(|| Failure::new("the folder has no id"))?;
+        // Drive made the folder of the other device a moment before.
+        let first = drive.make_folder_of_another_device(&top, folder, &made)?;
+        let started = Instant::now();
+        let joined = || -> Result<usize, Failure> {
+            Ok((names(&first)?.iter())
+                .filter(|name| **name != by_this_device)
+                .count())
+        };
+        let enough = if stops { 3 } else { 1 };
+        let mut next = 1;
+        while joined()? < enough {
+            ensure!(
+                started.elapsed() < JOIN_BEGINS,
+                "{folder}: no join began, so this run proves nothing"
+            );
+            if next < FILES {
+                drive.make_file(&own, &name(next), &document(&path(next)))?;
+                next += 1;
+            }
+        }
+        if stops {
+            ctx.kill_daemon(daemon)?;
+        }
+        let moved = joined()?;
+        drive.trash(&first)?;
+        ctx.note(format!(
+            "{folder}: the first folder went {:.1}s after it was made; files that another device put into the later one: {}, moved by the join by then: {moved}",
+            started.elapsed().as_secs_f64(),
+            next - 1
+        ));
+        for number in next..FILES {
+            drive.make_file(&own, &name(number), &document(&path(number)))?;
+        }
+        if stops {
+            daemon = start(ctx, &home)?;
+        }
+
+        let started = Instant::now();
+        let every_name: BTreeSet<String> = (1..FILES).map(name).collect();
+        let all_are_back = || -> Result<bool, Failure> {
+            Ok(names(&own)?.is_superset(&every_name)
+                && drive
+                    .object_state(&own)?
+                    .is_some_and(|state| !state.trashed)
+                && cloud.id_of(folder)?.as_ref() == Some(&own))
+        };
+        wait_for_the_cloud(
+            4 * TO_THE_CLOUD,
+            "every file back in the later folder",
+            all_are_back,
+        )?;
+        let missing = |home: &Home| -> Vec<String> {
+            (1..FILES)
+                .map(path)
+                .filter(|path| !file_holds(&home.local.join(path), &document(path)))
+                .collect()
+        };
+        ctx.wait_until(2 * FROM_THE_CLOUD, "every file on this device", || {
+            missing(&home).is_empty()
+        })?;
+        measured(ctx, &format!("{folder}: every file on both sides"), started);
+        ctx.settle(FROM_THE_CLOUD)?;
+        cli.reconcile()?;
+        cloud.write(&format!("after-{folder}.txt"), &document(folder))?;
+        ctx.wait_until(2 * FROM_THE_CLOUD, "the next news of the cloud", || {
+            home.local.join(format!("after-{folder}.txt")).exists()
+        })?;
+        ctx.settle(FROM_THE_CLOUD)?;
+        ensure!(
+            missing(&home).is_empty() && all_are_back()?,
+            "{folder}: a file is gone after a whole scan: {:?} here, {:?} in the cloud",
+            missing(&home),
+            names(&own)?
+        );
+        let open = open_decisions(&cli)?;
+        ensure!(open.is_empty(), "{folder}: a question is open: {open:?}");
+    }
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    let entries = trash["entries"].as_array();
+    let entries = entries.ok_or_else(|| Failure::new("the trash has no entries"))?;
+    ensure!(
+        entries.iter().all(|entry| {
+            (entry["originalPath"].as_str()).is_some_and(|path| path.ends_with("/00.txt"))
+        }),
+        "a file of the later folder is in the trash of this device: {entries:?}"
+    );
+    Ok(())
+}
+
+/// No step but the one that says so asks for a scan, and the daemon starts one
+/// time: a scan looks at every name and hides a lost end.
+fn a_shared_name_ends(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    const LONG_AGO: &str = "2026-03-01T10:00:00.000Z";
+    /// How long this device takes at most from the news of the cloud to both
+    /// files.
+    const ENDS: Duration = Duration::from_secs(120);
+    /// Drive can name a new file two times, some seconds apart. When the second
+    /// news comes with the end of the shared name, the file comes down by it,
+    /// and nothing had to look at the name. Two polls of the feed.
+    const TOLD_AGAIN: Duration = Duration::from_secs(10);
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let (cli, drive) = (ctx.cli_for(&home), ctx.drive()?);
+    let first = |name: &str| document(&format!("the first {name}"));
+    let second = |name: &str| document(&format!("the second {name}"));
+    let names = ["docs/one.txt", "docs/two.txt", "docs/three.txt"];
+    for name in names {
+        write_file(&home.local.join(name), first(name))?;
+    }
+    wait_for_the_cloud(TO_THE_CLOUD, "every file in the cloud", || {
+        Ok(cloud.listing()?.files.keys().eq(BTreeSet::from(names)))
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.allow_warning("share one name");
+    ctx.allow_warning("has a name that cannot be synced");
+    ctx.allow_warning("Kept both versions");
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+
+    let id = |path: &str| -> Result<String, Failure> {
+        cloud
+            .id_of(path)?
+            .ok_or_else(|| Failure::new(format!("{path} has no id")))
+    };
+    let docs = id("docs")?;
+    let [one, two, three] = [id(names[0])?, id(names[1])?, id(names[2])?];
+    // When a later file is here, this device has read all that came before it.
+    let has_read = |ctx: &Ctx, marker: &str| -> Result<(), Failure> {
+        cloud.write(marker, &document(marker))?;
+        ctx.wait_until(2 * FROM_THE_CLOUD, "the news of the cloud", || {
+            file_holds(&home.local.join(marker), &document(marker))
+        })?;
+        std::thread::sleep(TOLD_AGAIN);
+        ctx.settle(FROM_THE_CLOUD)
+    };
+    let is_here = |path: &str, text: &[u8]| file_holds(&home.local.join(path), text);
+    has_read(ctx, "read-1.txt")?;
+
+    // The first file goes, and the second one is the only one of the name.
+    let other = drive.make_file(&docs, "one.txt", &second(names[0]))?;
+    ensure!(other != one, "Drive made a version and no second file");
+    has_read(ctx, "read-2.txt")?;
+    ensure!(
+        is_here(names[0], &first(names[0])),
+        "a younger file of the name took the place of the first one"
+    );
+    let started = Instant::now();
+    drive.trash(&one)?;
+    ctx.wait_until(ENDS, "the second file under the name of the first", || {
+        is_here(names[0], &second(names[0]))
+    })?;
+    measured(ctx, "the first file went, the second one is here", started);
+    // This device had the first text exactly as the cloud had it. Which comes
+    // first here, the removal or the second file, decides if it is in the trash.
+    ctx.note(format!(
+        "the first text is in the trash of this device: {}",
+        each_is_in_the_trash(&home, &[first(names[0])]).is_ok()
+    ));
+
+    // Drive made the second file long before the first one, so it has the name.
+    let older = drive.make_file_from(LONG_AGO, &docs, "two.txt", &second(names[1]))?;
+    ensure!(older != two, "Drive made a version and no second file");
+    has_read(ctx, "read-3.txt")?;
+    ctx.note(format!(
+        "while an older file has the name: it is here: {}, the first one is here: {}",
+        is_here(names[1], &second(names[1])),
+        tree_contains_content(&home.local, &first(names[1]))
+    ));
+    let started = Instant::now();
+    drive.give_name(&older, "two-old.txt")?;
+    ctx.wait_until(ENDS, "the first file under its name again", || {
+        is_here(names[1], &first(names[1])) && is_here("docs/two-old.txt", &second(names[1]))
+    })?;
+    measured(
+        ctx,
+        "the older file has another name, both are here",
+        started,
+    );
+
+    // The one scan asks about the name.
+    let other = drive.make_file(&docs, "three.txt", &second(names[2]))?;
+    ensure!(other != three, "Drive made a version and no second file");
+    has_read(ctx, "read-4.txt")?;
+    cli.reconcile()?;
+    let asked = || -> Result<bool, Failure> {
+        let path = home.local.join(names[2]);
+        Ok(open_decisions(&cli)?.iter().any(|decision| {
+            decision["kind"] == constants::decision::KIND_UNSYNCABLE_NAME
+                && decision["path"].as_str().map(Path::new) == Some(&path)
+        }))
+    };
+    ctx.wait_until(FROM_THE_CLOUD, "the question about the name", || {
+        asked().unwrap_or(false)
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    let started = Instant::now();
+    drive.give_name(&other, "three-new.txt")?;
+    ctx.wait_until(ENDS, "both files, each under its own name", || {
+        is_here(names[2], &first(names[2])) && is_here("docs/three-new.txt", &second(names[2]))
+    })?;
+    measured(ctx, "one file has another name, both are here", started);
+    ctx.wait_until(ENDS, "the question about the name to go", || {
+        asked().is_ok_and(|asked| !asked)
+    })?;
+    measured(
+        ctx,
+        "one file has another name, the question is gone",
+        started,
+    );
     ctx.settle(FROM_THE_CLOUD)
 }
 
