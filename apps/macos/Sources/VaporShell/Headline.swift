@@ -170,7 +170,8 @@ extension AppShellViewModel {
     case .filesCannotSync:
       return Headline(
         title: label(of: syncState, blockedFiles: blockedFiles),
-        detail: localized("sync_state_files_cannot_sync_detail"))
+        detail: localized(
+          cause == .cloudIsAway ? "headline_cloud_away" : "sync_state_files_cannot_sync_detail"))
     case .needsYou:
       return headlineForTheUser(cause, providerKind: providerKind)
     case .folderNotFound:

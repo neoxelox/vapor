@@ -349,6 +349,15 @@ func helpHasTheWordsOfTheDaemonForWhatIsWrong() throws {
 
   #expect(help("running", "watching the folder") == "Vapor watches your folders.")
   #expect(help("error", "the keychain is locked") == "the keychain is locked")
+
+  // The list under it has the reason of each file.
+  let file = BlockedFile(path: "/Users/ada/Vapor/plan.md", reason: "permission denied")
+  var row = ProfileStatusSnapshot.sample(id: "home", blocked: 1, firstBlockedFile: file)
+  app.viewModel.apply(reading(.sample(profiles: [row])))
+  #expect(app.viewModel.helpDetail == "The other files sync.")
+  row.cloudIsUnreachable = true
+  app.viewModel.apply(reading(.sample(profiles: [row])))
+  #expect(app.viewModel.helpDetail == "Can’t reach the cloud", "no other file syncs now")
 }
 
 /// The sign on the mark says what the words next to it say. The item in the

@@ -294,7 +294,9 @@ rule of its own. While the page is not on the screen it starts nothing
 else.
 
 The page Help takes the pace and the limits from the read above, and
-starts two reads of its own; the page Ignored starts a third.
+starts two reads of its own: the work in progress, and the files that
+cannot sync. The page Ignored starts the second of them and the walk of
+the ignored paths, and Help never starts that walk.
 `vapor diagnostics --json`, for the
 work in progress, runs when the page comes on the screen and with a read
 above that no further one follows. It asks the daemon, so it runs only

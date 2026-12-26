@@ -240,7 +240,8 @@ const FOLDER_ROW: &str = "folders.folder.";
 
 /// Brings the row of a folder into the list, which shows about seven of
 /// them, and gives its selector. macOS gives no row that is far below, so
-/// the wheel turns on the last one in sight until the row is there.
+/// the wheel turns on the last one in sight until the row is there. One turn
+/// is most of a list: the account can hold a hundred folders of other runs.
 fn reveal_folder(ctx: &Ctx, name: &str) -> Result<String, Failure> {
     let wanted = format!("{FOLDER_ROW}{name}");
     let in_sight = || -> Option<Vec<String>> {
@@ -270,7 +271,7 @@ fn reveal_folder(ctx: &Ctx, name: &str) -> Result<String, Failure> {
             }
             if let Some(last) = rows.last() {
                 let last = format!("id={last}");
-                let _ = ctx.app().scroll(&last, Some(SETUP_WINDOW), 2, false);
+                let _ = ctx.app().scroll(&last, Some(SETUP_WINDOW), 12, false);
             }
             false
         },

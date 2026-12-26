@@ -257,14 +257,17 @@ public final class AppShellViewModel: ObservableObject {
   /// sentence of the app. In any other one the words of the daemon say what
   /// is wrong and what to do.
   public var helpDetail: String {
-    switch state.syncState {
-    case _ where state.cause == .cloudIsAway:
-      statusReason
+    if state.cause == .cloudIsAway, state.syncState != .filesCannotSync {
+      return statusReason
+    }
+    return switch state.syncState {
     case .idle:
       localized("help_watching")
-    case .syncing, .throttled, .suspended, .checking, .paused, .notSetUp, .turnedOff:
+    case .syncing, .throttled, .suspended, .checking, .paused, .notSetUp, .turnedOff,
+      // Each file has its reason in the list.
+      .filesCannotSync:
       headline.detail ?? localized(state.syncState.detailLocalizationKey)
-    case .needsYou, .folderNotFound, .filesCannotSync, .error, .stopped:
+    case .needsYou, .folderNotFound, .error, .stopped:
       statusReason
     }
   }

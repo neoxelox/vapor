@@ -11,7 +11,7 @@ use crate::scenario::{
     PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_SETTINGS, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::app::CLOSE_BUTTON;
-use crate::ui::{APPEAR_TIMEOUT, Node};
+use crate::ui::{self, APPEAR_TIMEOUT, Node};
 
 const SWITCHER: &str = "id=sidebar.profile-switcher";
 
@@ -321,9 +321,10 @@ fn profile_that_needs_you(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_listed(ctx, HOME, "sync_state_needs_you_label")?;
     ctx.shot("switcher-marks-home")?;
     // The app knows of it now, and a window that is open stays on its
-    // profile.
+    // profile. The open list covers the switcher, and Escape closes it.
+    ui::press_escape(ctx.guest)?;
+    ctx.app().wait_gone(&switcher_item(HOME.0), None)?;
     wait_switcher(ctx, WORK.1)?;
-    choose_profile(ctx, WORK)?;
 
     close_main_window(ctx)?;
     ctx.open_main_window()?;

@@ -105,6 +105,7 @@ decisions to the owner, who judges them with the pictures.
 | D48 | The page Help uses the words of the app too: for a state that is well, for the pace, and for "Faster while you're away". The words of the daemon are in the tooltip. They stand on the page, whole, for a state that is not well, because only they say what is wrong. The speed of the link shows for a cloud, and not for a folder on a disk. The rules that win over all others have the name "Exceptions" (coordinator, 2026-12-26). It changes D23 for this page. |
 | D49 | The chart of "Is it gentle?" reaches up to the limit, which is a thin line. So a small share of the processor lies low and looks calm (coordinator, 2026-12-26). |
 | D50 | The window server moves what moves, and the app draws nothing for it. The sign on the mark says what the words next to it say. What else waits for the user, such as a restart, has a line of its own (coordinator, 2026-12-26). |
+| D51 | A cloud that is out of reach has its own words wherever a state shows, "Can't reach the cloud", also when the profile has nothing to do. The mark stands still, because nobody has to do something. A file that cannot sync comes first (coordinator, 2026-12-26). |
 
 ## The places
 
