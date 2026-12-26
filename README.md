@@ -62,13 +62,13 @@ Available now:
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync Now.** Changes wait while paused, and Sync Now compares both folders right away.
 - 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
-- 📊 **Analytics.** The Mac app says in plain words whether all is fine, how fast your files reach the cloud, and what Vapor costs your Mac, each with one small chart. `vapor stats` says the same in a terminal, for today, a week, or a month. The numbers never leave your device unless you copy or save them.
+- 📊 **Analytics.** The Mac app says in plain words whether all is fine, how fast your files reach the cloud, and how much of your Mac Vapor uses, each with one small chart. `vapor stats` says the same in a terminal, for today, a week, or a month. The numbers never leave your device unless you copy or save them.
 - 🩺 **Help when it stops.** The Mac app shows the pace of each profile and why, the limits it keeps to, the work that waits and the reason, and what your ignore rules hold back. Each file that cannot sync is listed with the cause, and Try Again Now retries them at once. `vapor blocked` gives the same list in a terminal.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
 - 🔑 **Sign-in hold.** An expired cloud sign-in puts sync on hold, and signing in again resumes it where it stopped.
-- 🔕 **Menu bar app.** No window unless you ask. The mark shows a sign while sync is in progress or does not run, and turns orange only when Vapor needs you.
+- 🔕 **Menu bar app.** No window unless you ask. The icon has a small sign while sync is in progress or does not run, an orange hand when Vapor needs you, and a red sign for an error.
 - 🔔 **Notifications.** A notification when Vapor needs you, for a question, a sign-in, or files that cannot sync, and a click opens the app right there. A burst stays one notification, never a stream of banners.
 
 In flight and coming next:
