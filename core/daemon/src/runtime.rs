@@ -6746,7 +6746,7 @@ impl DaemonRuntime {
         }
         let reason = format!(
             "{} needs your confirmation before it runs: it overwrites and removes files; \
-             answer decision #{decision_id} (vapor decisions list)",
+             answer its question (vapor decisions list)",
             mode.as_config_value()
         );
         if self.app.snapshot().run_state != RunState::Paused {
@@ -19547,9 +19547,15 @@ mod tests {
                 Some("one"),
                 "two",
                 true,
-                Some("is not as it was"),
+                Some("is not the one that you confirmed"),
             ),
-            ("it got empty", Some("one"), "one", false, Some("was empty")),
+            (
+                "it got empty",
+                Some("one"),
+                "one",
+                false,
+                Some("has nothing to sync."),
+            ),
             (
                 "no look at the yes",
                 None,
@@ -32732,11 +32738,7 @@ mod tests {
             .into_iter()
             .find(|decision| decision.kind == constants::decision::KIND_ONE_WAY_MODE)
             .expect("the question is a decision");
-        assert!(
-            decision
-                .question
-                .contains("removes each file that is only on this device")
-        );
+        assert!(decision.question.contains("files are deleted"));
         assert_eq!(decision.options.len(), 1);
         assert_eq!(decision.options[0].key, constants::decision::OPTION_ENABLE);
 

@@ -70,12 +70,6 @@ impl SourceLook {
             InTheFolder::NotAllRead => None,
         }
     }
-
-    /// Whether it found a folder that something tells, and a file in it
-    /// that syncs.
-    pub fn found_a_source(&self) -> bool {
-        self.folder.is_some() && self.holds == InTheFolder::AFileSyncs
-    }
 }
 
 /// The look at the source of a mirror when the user says yes to it.

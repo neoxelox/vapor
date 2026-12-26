@@ -201,11 +201,12 @@ pub mod state {
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
     /// The mirror that the user confirmed, as the acknowledgement names
     /// it, and on the line after it what tells the folder that it copies
-    /// from, as that folder was at the confirmation. Written only when a
-    /// file in it synced then, and gone at the first contact.
+    /// from, as that folder was at the confirmation. When nothing in it
+    /// synced then and the user read that, the reason of the question is on
+    /// a line before the folder. Gone at the first contact.
     pub const ONE_WAY_CONFIRMED_SOURCE_KEY: &str = "one_way.confirmed_source";
-    /// The mirror, as an acknowledgement names it, that asks one more time
-    /// since its first contact, and on the line after it why.
+    /// The mirror, as an acknowledgement names it, whose question gives a
+    /// reason, and on the line after it which one.
     pub const ONE_WAY_ASKS_AGAIN_KEY: &str = "one_way.asks_again";
     /// Set by an answer about a sync root (`reattach`, `recreate`) and
     /// by the first contact with a new cloud folder: the next

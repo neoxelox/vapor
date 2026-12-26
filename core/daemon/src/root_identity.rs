@@ -2543,7 +2543,7 @@ pub enum MissingRoot {
 fn next_of_a_mirror(mode: &str) -> String {
     format!(
         "When a folder is there, {mode} runs on its own only if it is the folder that you \
-         confirmed, and files in it synced then and sync now. Otherwise Vapor asks you first"
+         confirmed, and it did not get empty since then. Otherwise Vapor asks you first"
     )
 }
 

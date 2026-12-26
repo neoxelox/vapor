@@ -455,7 +455,7 @@ impl Ctx {
 
     /// Answers `enable` for a mirror whose source holds nothing that syncs,
     /// while its question does not say so. That yes must be refused, and
-    /// only gives the question the text that says it.
+    /// only opens the question that says it.
     pub fn confirm_one_way_too_early(&mut self, home: &Home) -> Result<(), Failure> {
         let (cli, asked) = self.one_way_question(home)?;
         let refused = cli.run(&[
@@ -470,10 +470,9 @@ impl Ctx {
         ensure!(
             !refused.success()
                 && refused.combined().contains("has another text now")
-                && now["id"] == asked["id"]
-                && now["question"] != asked["question"]
-                && words.contains("was empty"),
-            "a yes for an empty folder must only give the question another text: {}; it is now: \
+                && now["id"] != asked["id"]
+                && words.contains("has nothing to sync."),
+            "a yes for an empty folder must only open the question that says so: {}; it is now: \
              {words}",
             refused.combined()
         );
