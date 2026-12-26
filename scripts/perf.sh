@@ -3,7 +3,8 @@
 # all against the release profile:
 #
 #   1. the property tests at a case count that Tier 1 has no time for,
-#      and the whole table of what both sides did at one folder;
+#      the whole table of what both sides did at one folder, and minutes
+#      of random work of real tools against a Google Drive in memory;
 #   2. one bounded soak cell, with the SLO checks asserted on its report;
 #   3. the latency suite: what a user waits for (one change at a time in
 #      both directions, bursts, large files, catch-ups, a restart, the
@@ -178,9 +179,11 @@ found_runs = re.findall(r"^(RED|KNOWN) (\S+)\n(.*?)^END \2$", log, re.M | re.S)
 red = {words: trace for head, words, trace in found_runs if head == "RED"}
 known = {words: trace for head, words, trace in found_runs if head == "KNOWN"}
 lines = ["## " + (ran[-1] if ran else "The search did not end"), ""]
+lines += [*re.findall(r"^\d+ runs moved a folder .*", log, re.M), ""]
+lines += [*re.findall(r"^\d+ of \d+ programs save a file .*", log, re.M), ""]
 if red or known:
     lines += ["| The words of the run | Runs | What is wrong |", "|---|---|---|"]
-# One row for each program and each kind of fault. The order of the requests is the
+# One row for each program, each kind of fault, and each text. The order of the requests is the
 # second word, and it is no part of the program.
 rows = {}
 for words, trace in [*red.items(), *known.items()]:
@@ -192,11 +195,11 @@ for words, trace in [*red.items(), *known.items()]:
     wrong = [
         line.strip()
         for line in trace.split("\n")
-        if re.match(r"  (LOST|TRASHED|SWAPPED|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
+        if re.match(r"  (BACKUP|LOST|TRASHED|SWAPPED|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
     ]
     parts = words.split(":")
     for line in dict.fromkeys(wrong):
-        kind = (*parts[:1], *parts[2:], re.match(r"[A-Z ]+", line)[0])
+        kind = (*parts[:1], *parts[2:], re.match(r'[A-Z ]+(?:"[^"]*")?', line)[0])
         row = rows.setdefault(kind, [words, set(), line[:200]])
         row[1].add(words)
 lines += [f"| `{words}` | {len(of_it)} | {line} |" for words, of_it, line in rows.values()]
@@ -205,6 +208,8 @@ if known:
 if not ran:
     lines += ["", "```", *log.split("\n")[-60:], "```"]
 (found / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+(found / "shape.txt").write_text("\n".join(re.findall(r"^SHAPE .*", log, re.M)) + "\n", encoding="utf-8")
+(found / "traded.txt").write_text("\n".join(re.findall(r"^TRADED \S+", log, re.M)) + "\n", encoding="utf-8")
 (found / "search.log").unlink()
 print("\n".join(lines))
 sys.exit(1 if status or red or not ran else 0)
@@ -284,6 +289,22 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
   VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-soak --lib --release "$STORIES" -- --ignored
+
+  # Tier 1 runs a few seeds of it. A red run prints everything that happened in
+  # it, because the same seed can be green the next time.
+  REAL_TOOLS="the_work_of_real_tools_loses_no_file_on_google_drive"
+  echo "[perf] the work of real tools against a Google Drive in memory: $REAL_TOOLS_SECONDS seconds"
+  if ! grep -q "fn $REAL_TOOLS(" "$ROOT_DIR/core/daemon/src/runtime_drive_model_tests.rs"; then
+    echo "[perf] no test has the name $REAL_TOOLS any more" >&2
+    exit 1
+  fi
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" \
+    VAPOR_DRIVE_MODEL_STRICT=1 VAPOR_DRIVE_MODEL_AWAY=4 VAPOR_DRIVE_MODEL_PARTS=4 \
+    VAPOR_DRIVE_MODEL_AGAIN=4 \
+    VAPOR_DRIVE_MODEL_SECONDS="$REAL_TOOLS_SECONDS" VAPOR_DRIVE_MODEL_SEED="$RANDOM" \
+    VAPOR_DRIVE_MODEL_THREADS=4 \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-daemon --lib --release "$REAL_TOOLS" -- --nocapture
 
   for ((round = 1; round <= rounds; round++)); do
     echo "[perf] soak cell $round of $rounds: two-way, steady load, crash faults, release profile, $DURATION, seed $SEED"
