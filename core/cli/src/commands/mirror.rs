@@ -215,8 +215,8 @@ impl Mirror {
     }
 
     /// Records the yes of a user who was asked before the profile was
-    /// written, so the daemon does not ask. `found` is the look before that
-    /// question, and `read` what the question said of it
+    /// written, so the daemon does not ask. `found` is the look right after
+    /// that yes, and `read` what the question said
     /// ([`Self::question_after`]). `false` when the yes does not count: the
     /// question then opens with the profile.
     pub fn acknowledge(
@@ -274,7 +274,14 @@ impl Mirror {
     ) -> Result<Option<DecisionJson>, Refusal> {
         let mut state_db =
             DurableStateDb::open(self.database(storage)).map_err(decisions::refused)?;
-        if one_way::a_look_can_say_more(&state_db, self.roots()).map_err(decisions::refused)?
+        let is_confirmed = one_way::confirmed(
+            &state_db,
+            self.mode,
+            &self.local_root,
+            &self.provider,
+            &self.cloud_root,
+        );
+        if !is_confirmed.map_err(decisions::refused)?
             // With no look the question is the plain one, and the yes looks again.
             && let Ok(found) = found.unwrap_or_else(|| self.look_for_a_yes(load, look))
         {
@@ -284,11 +291,19 @@ impl Mirror {
         self.ask_in(&mut state_db, load, now)
     }
 
-    /// The profile is no mirror any more: its question goes.
+    /// The profile is two-way now: the question goes, with what a look found for it.
     pub fn withdraw(&self, storage: &ProfileStorage, now: SystemTime) -> Result<(), Refusal> {
         DurableStateDb::open(self.database(storage))
-            .and_then(|mut state_db| one_way::end_acknowledgement(&mut state_db, now))
-            .map(|_| ())
+            .and_then(|mut state_db| {
+                one_way::leave_the_other_mirrors(
+                    &mut state_db,
+                    SyncMode::TwoWay,
+                    &self.local_root,
+                    &self.provider,
+                    &self.cloud_root,
+                    now,
+                )
+            })
             .map_err(decisions::refused)
     }
 

@@ -374,7 +374,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S269",
             name: "a-yes-is-for-the-folder-that-was-there",
-            proves: "a yes to a push-only mirror that comes before the first start is for the folder that is there then: another folder with files at the path asks one more time, says so, and removes nothing in the cloud, also after a restart; a folder that is away at the start and comes back runs the mirror with no question; a pull-only mirror of a cloud folder whose one file a rule of this device hides asks, and the device keeps its files; a yes for the folder that the profile has now counts only while a file in it syncs, or when the question said that it is empty",
+            proves: "a yes to a push-only mirror that comes before the first start is for the folder that is there then: another folder with files at the path asks one more time, says so, and removes nothing in the cloud, also after a restart; a folder that is away at the start and comes back runs the mirror with no question; a pull-only mirror of a cloud folder whose one file a rule of this device hides asks, and the device keeps its files; a yes for the folder that the profile has now counts only while a file in it syncs, or when the question said that it is empty; a yes by the number of a text that is gone does nothing",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: a_yes_is_for_the_folder_that_was_there,
@@ -2036,23 +2036,25 @@ fn a_yes_is_for_the_folder_that_was_there(ctx: &mut Ctx) -> Result<(), Failure> 
 
     // The profile adopted the other folder. It gets empty, and the user
     // answers the question that they read before.
-    let id = asked[0]["id"].to_string();
-    let resolve = [
-        "decisions",
-        "resolve",
-        &id,
-        "--profile",
-        "other",
-        "--choose",
-        OPTION_ENABLE,
-    ];
+    let resolve = |question: &serde_json::Value| {
+        let id = question["id"].to_string();
+        cli.run(&[
+            "decisions",
+            "resolve",
+            &id,
+            "--profile",
+            "other",
+            "--choose",
+            OPTION_ENABLE,
+        ])
+    };
     fs::remove_file(folder("local", "other").join("theirs.txt"))?;
-    let refused = cli.run(&resolve)?;
+    let refused = resolve(&asked[0])?;
     let now = asked_by("other")?;
     let words = now[0]["question"].as_str().unwrap_or_default();
     ensure!(
         !refused.success()
-            && now[0]["id"] == asked[0]["id"]
+            && now[0]["id"] != asked[0]["id"]
             && words.contains("has nothing to sync."),
         "a yes for a folder that got empty: {}; the question is now: {words}",
         refused.combined()
@@ -2061,8 +2063,16 @@ fn a_yes_is_for_the_folder_that_was_there(ctx: &mut Ctx) -> Result<(), Failure> 
         extra("other").is_file(),
         "the mirror removed a file on a yes that was refused"
     );
+    // The number stands for the text that the user read, and is over with it.
+    let refused = resolve(&asked[0])?;
+    ensure!(
+        !refused.success() && extra("other").is_file() && asked_by("other")? == now,
+        "a yes by the number of a text that is gone: {}",
+        refused.combined()
+    );
     write_file(&folder("local", "other").join("theirs.txt"), "theirs\n")?;
-    cli.ok(&resolve)?;
+    let counted = resolve(&now[0])?;
+    ensure!(counted.success(), "the yes: {}", counted.combined());
     ctx.wait_absent(&extra("other"), CONVERGE_TIMEOUT)?;
     ctx.wait_exists(
         &folder("cloud", "other").join("theirs.txt"),

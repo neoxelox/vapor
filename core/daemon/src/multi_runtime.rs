@@ -10268,6 +10268,8 @@ mod tests {
         Counts,
         HasAnotherText,
         Refused,
+        /// The question that the user read is not open any more.
+        IsClosed,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -10276,6 +10278,8 @@ mod tests {
         TheQuestion,
         /// The open question, which the caller does not name.
         SomeQuestion,
+        /// The question with the number that a person read, which they do not name.
+        ANumber,
         ASetup,
     }
 
@@ -10301,6 +10305,10 @@ mod tests {
         YesUnnamed(Said),
         /// A surface asks, and looks into the source for what the question says.
         Asked,
+        /// A person reads the open question.
+        Reads,
+        /// That person answers later, by the number alone.
+        YesByTheNumber(Said),
         /// A yes with these steps after its first look.
         YesDuring(&'static [Step], Said),
         /// The same to the question of a setup, which the user read before
@@ -10334,6 +10342,8 @@ mod tests {
         /// A file on the other side only: it goes when the mirror runs.
         kept: &'static str,
         now_at: Option<&'static str>,
+        /// The number of the question that a person read.
+        was_read: Option<i64>,
         profile: Option<ChangingProfile>,
         temp: Option<TempDir>,
     }
@@ -10354,6 +10364,7 @@ mod tests {
                 source,
                 kept,
                 now_at: None,
+                was_read: None,
                 profile: None,
                 temp: Some(temp),
             }
@@ -10410,7 +10421,15 @@ mod tests {
                 cloud_root: &cloud_root,
             };
             let now = SystemTime::now();
+            let by_the_number = match to {
+                YesTo::ANumber => self.was_read,
+                _ => None,
+            };
             let question = (to != YesTo::ASetup).then(|| {
+                if let Some(number) = by_the_number {
+                    let read = database.decision(number).expect("read");
+                    return read.expect("a question");
+                }
                 one_way::ask(
                     &mut database,
                     mirror.mode,
@@ -10423,6 +10442,9 @@ mod tests {
                 .expect("no yes counted yet")
                 .question
             });
+            if question.as_ref().is_some_and(|asked| !asked.is_open()) {
+                return Said::IsClosed;
+            }
             let mut after_the_first_look = Some(after_the_first_look);
             let read = match &question {
                 Some(asked) => one_way::Read::TheQuestion {
@@ -10459,12 +10481,13 @@ mod tests {
                         now,
                     ),
                 },
-            )
-            .expect("the yes is taken");
+            );
             match taken {
-                one_way::Yes::Counts(()) => Said::Counts,
-                one_way::Yes::HasAnotherText => Said::HasAnotherText,
-                one_way::Yes::Refused(_) => Said::Refused,
+                Ok(one_way::Yes::Counts(())) => Said::Counts,
+                Ok(one_way::Yes::HasAnotherText) => Said::HasAnotherText,
+                Ok(one_way::Yes::Refused(_)) => Said::Refused,
+                Err(crate::state_db::StateDbError::QuestionClosed(_)) => Said::IsClosed,
+                Err(error) => panic!("{}: {error:?}", self.row),
             }
         }
 
@@ -10582,6 +10605,14 @@ mod tests {
                             .expect("the question says it");
                     }
                 }
+                Step::Reads => {
+                    let open = self.database().decisions(false).expect("read");
+                    self.was_read = Some(open[0].id);
+                }
+                Step::YesByTheNumber(said) => {
+                    let taken = self.says_yes(&self.local_root(), YesTo::ANumber, &[]);
+                    assert_eq!(taken, said, "{}", self.row);
+                }
                 Step::YesOfASetup(steps, said) => {
                     let taken = self.says_yes(&self.local_root(), YesTo::ASetup, steps);
                     assert_eq!(taken, said, "{}", self.row);
@@ -10692,10 +10723,11 @@ mod tests {
         use crate::mirror_source::Moment::{AfterTheFirstRead, BeforeTheSecondRead};
         use End::{Asks, Runs};
         use Holds::{AClosedFolder, AFile, AHiddenFile, Nothing};
-        use Said::{Counts, HasAnotherText, Refused};
+        use Said::{Counts, HasAnotherText, IsClosed, Refused};
         use Step::{
-            Asked, At, Away, Fill, ForgetTheReason, Marked, NothingTells, OtherWords, Start,
-            SwapInTheLook, Tick, Yes, YesDuring, YesOfASetup, YesOfAnotherMirror, YesUnnamed,
+            Asked, At, Away, Fill, ForgetTheReason, Marked, NothingTells, OtherWords, Reads, Start,
+            SwapInTheLook, Tick, Yes, YesByTheNumber, YesDuring, YesOfASetup, YesOfAnotherMirror,
+            YesUnnamed,
         };
         const ANOTHER: &str = "is not the one that you confirmed";
         const CANNOT_TELL: &str = "cannot tell whether";
@@ -10923,6 +10955,88 @@ mod tests {
                 ],
                 Asks(EMPTY),
             ),
+            // A number stands for one text, also for who read it before that text went.
+            (
+                "22, a number whose text says less",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Asked,
+                    Reads,
+                    Fill(Nothing),
+                    Yes(HasAnotherText),
+                    Start,
+                    YesByTheNumber(IsClosed),
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "22, a number whose text says less, and the folder is adopted",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Reads,
+                    Fill(Nothing),
+                    Yes(HasAnotherText),
+                    YesByTheNumber(IsClosed),
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "22, a number whose reason is gone",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Asked,
+                    Reads,
+                    Fill(AFile),
+                    Start,
+                    YesByTheNumber(IsClosed),
+                ],
+                Asks(PLAIN),
+            ),
+            (
+                "22, the number whose text is there",
+                &[
+                    ONE,
+                    Fill(AFile),
+                    Asked,
+                    Reads,
+                    Start,
+                    YesByTheNumber(Counts),
+                ],
+                Runs,
+            ),
+            // A surface asks about the folder that the profile adopted.
+            (
+                "23",
+                &[ONE, Fill(AFile), Start, Fill(Nothing), Asked, Yes(Counts)],
+                Runs,
+            ),
+            (
+                "23, a file came",
+                &[ONE, Fill(Nothing), Start, Fill(AFile), Asked],
+                Asks(PLAIN),
+            ),
+            (
+                "23, another folder is at the path",
+                &[ONE, Fill(AFile), Start, TWO, Asked, ONE],
+                Asks(PLAIN),
+            ),
+            (
+                "23, the question has a reason that the look does not see",
+                &[
+                    TWO,
+                    Fill(AFile),
+                    Yes(Counts),
+                    ONE,
+                    Fill(AFile),
+                    Start,
+                    Asked,
+                ],
+                Asks(ANOTHER),
+            ),
             (
                 "7, not all read",
                 &[ONE, Fill(AFile), Yes(Counts), Fill(AClosedFolder), Start],
@@ -11146,7 +11260,7 @@ mod tests {
                     ONE,
                     Marked,
                     Fill(AFile),
-                    YesDuring(&[Fill(Nothing), Tick], HasAnotherText),
+                    YesDuring(&[Fill(Nothing), Tick], IsClosed),
                 ],
                 Asks(EMPTY),
             ),

@@ -6746,7 +6746,7 @@ impl DaemonRuntime {
         }
         let reason = format!(
             "{} needs your confirmation before it runs: it overwrites and removes files; \
-             answer decision #{decision_id} (vapor decisions list)",
+             answer its question (vapor decisions list)",
             mode.as_config_value()
         );
         if self.app.snapshot().run_state != RunState::Paused {

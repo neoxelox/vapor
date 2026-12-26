@@ -1937,6 +1937,8 @@ mod tests {
             let asked = state_db.decisions(true).expect("questions");
             if mode == "two-way" {
                 assert!(asked.iter().all(|asked| !asked.is_open()), "{after:?}");
+                let reason = state_db.state(constants::state::ONE_WAY_ASKS_AGAIN_KEY);
+                assert_eq!(reason.expect("read"), None, "{after:?}");
             } else {
                 assert_eq!(asked.len(), 1, "{after:?}: {asked:?}");
                 assert_eq!(asked[0].choice.as_deref(), Some("enable"), "{after:?}");
@@ -2183,7 +2185,7 @@ mod tests {
     }
 
     /// The adopted folder got empty before the yes. The question gives the
-    /// reason under the same number, and the yes to it counts.
+    /// reason under another number, and the yes to it counts.
     #[test]
     fn a_yes_for_a_folder_that_got_empty_shows_the_question_with_the_reason() {
         let install = Install::fresh();
@@ -2233,9 +2235,11 @@ mod tests {
             let asked = install.state_of_the_first_profile().decisions(false);
             asked.expect("read").first().map(|asked| asked.id)
         };
+        let was_read = number(&install);
         std::fs::remove_file(&mine).expect("it gets empty");
         let with_a_reason = says_yes(&read).expect("another text");
         let asked = number(&install).expect("the question is open");
+        assert_ne!(was_read, Some(asked));
         assert!(
             with_a_reason.contains("has nothing to sync."),
             "{with_a_reason}"
@@ -2281,6 +2285,7 @@ mod tests {
             &profile.provider_kind,
             &profile.scope.cloud_root,
         );
+        std::fs::remove_file(&mine).expect("it gets empty");
         vapor_daemon::one_way::settle_the_source(
             &mut install.state_of_the_first_profile(),
             &fingerprint,

@@ -1106,9 +1106,12 @@ fn both_stay_when_the_older_one_gets_the_name(
     ctx.settle(TO_THE_CLOUD)
 }
 
-/// The new file is there before the save lands, so the save is a conflict copy
-/// at once. The backup with the same save comes down next to it. When the
-/// other device removes the backup, it has to go here too.
+/// The save lands in the backup. Two states are right while the backup is
+/// there. Mostly the save is a conflict copy at once, and the backup comes down
+/// next to it. When Vapor works the new name after the save landed, and before
+/// the new file, the file here takes the name of the backup: nobody can tell yet
+/// that it is no new name for good. A feed that has much to tell gives that
+/// order. When the other device removes the backup, both end in the same way.
 fn save_in_a_backup_is_a_second_version(ctx: &mut Ctx) -> Result<(), Failure> {
     use crate::scenarios::modes::open_decisions;
 
@@ -1117,11 +1120,15 @@ fn save_in_a_backup_is_a_second_version(ctx: &mut Ctx) -> Result<(), Failure> {
     let (home, cloud, _) = signed_in_device(ctx)?;
     let (name, backup) = ("notes.bin", "notes.bin.old");
     let [here, backup_here] = [name, backup].map(|name| home.local.join(name));
-    let mark = ctx.mark();
+    // The other device makes the file. After a file of its own Vapor looks for a
+    // second one of that name for some seconds, and a save in that time stays
+    // out of the backup.
     let first = document("before the save");
-    write_file(&here, &first)?;
-    local_change_reaches_the_cloud(ctx, &cloud, &mark, name, Some(&first), "a file")?;
-    ctx.settle(TO_THE_CLOUD)?;
+    cloud.write(name, &first)?;
+    ctx.wait_until(FROM_THE_CLOUD, "the file on this device", || {
+        file_holds(&here, &first)
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
     let object = cloud
         .id_of(name)?
         .ok_or_else(|| Failure::new(format!("{name} has no id in the cloud")))?;
@@ -1162,15 +1169,19 @@ fn save_in_a_backup_is_a_second_version(ctx: &mut Ctx) -> Result<(), Failure> {
     let copies = || conflict_copies(&home.local, "notes").collect::<Vec<_>>();
     wait_for_the_cloud(
         LARGE_UPLOAD * 2,
-        "the save in the backup and in a copy, and the new file, on this device",
+        "the save in the backup, and the new file, on this device",
         || {
             Ok(has_the_save(backup)?
                 && file_holds(&backup_here, &save)
-                && copies().len() == 1
                 && file_holds(&here, &theirs))
         },
     )?;
     ctx.settle(LARGE_UPLOAD)?;
+    ensure!(
+        copies().len() <= 1 && copies().iter().all(|copy| file_holds(copy, &save)),
+        "the save has more than one conflict copy, or a copy holds another text: {:?}",
+        copies()
+    );
 
     drive.trash(&object)?;
     wait_for_the_cloud(

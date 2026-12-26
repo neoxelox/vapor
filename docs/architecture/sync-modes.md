@@ -294,8 +294,14 @@ and does not empty the trash of a cloud folder. The rules:
   is empty at that moment, records nothing: the command says that the
   question has another text now, and the next yes is for that one. "The
   question said so" needs a caller that names the text that the user read: a terminal that
-  showed it, or `vapor decisions resolve --mark`. The mark changes with
-  the text. An answer with no mark counts as one that nobody read.
+  showed it, or `vapor decisions resolve --mark`. At the first contact a
+  yes with no mark counts as one to a text that nobody read. After it, the
+  number of the question that gives the reason is enough.
+
+  A number stands for one text, because a user can read a question and
+  answer it later by its number alone. A question whose text changes is
+  withdrawn, and the new one has another number and another mark. While
+  the text stays, the number stays too, also over the first contact.
 
   So one yes is enough for a folder that is empty on purpose. It is enough
   too when a disk is away and leaves an empty folder at its place, the
@@ -323,10 +329,11 @@ and does not empty the trash of a cloud folder. The rules:
   | after a yes that counts, the adopted folder gets empty | the mirror runs, as one that runs already does: to empty the folder is an act of the user |
 
   "Asks" is the question with the reason in its text (`one_way.asks_again`).
-  A question that is open at the first contact and says this already stays,
-  because a user can be reading it. One with another text goes, and the next
-  one has another number: a user can answer by the number alone, and that is
-  no yes to a text that says more.
+  The reason goes when the profile leaves the mirror. One limit: when the
+  adopted folder is another one and has nothing to sync while a surface
+  asks, the question says only the second. After a file comes, the next
+  question of a surface is the plain one, and names the folder with no
+  word about the doubt.
   A refused yes records nothing, the command says what to do, and the
   question stays open. After a yes that counts, the check of the roots
   holds the profile while another folder is at the path.

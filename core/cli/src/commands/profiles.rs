@@ -1284,15 +1284,19 @@ fn add_profile(
             with_config_lock(config_path, || plan_on_disk(config_path, storage, request))?.planned;
         if let Some(mirror) = planned.mirror() {
             // Before the question, which says what is in the folder, and before the
-            // profile: a daemon that runs asks a question of its own soon after that. A
-            // yes is for the folder of this look.
+            // profile: a daemon that runs asks a question of its own soon after that.
             let load = vapor_shared::config::load_from(config_path);
-            let looked = mirror.look_for_a_yes(&load, look);
+            let mut looked = mirror.look_for_a_yes(&load, look);
             if let Some(prompter) = prompter {
                 let (reason, question) = mirror.question_after(&looked);
+                // The text can end with a question of its own, so the yes gets its own words.
+                let question = format!("{question}\n{}", vapor_daemon::one_way::ANSWER);
                 if !prompter.confirm(&question)? {
                     return Err(ProfilesError::Declined);
                 }
+                // A yes is for the folder that is there now: the question can have
+                // brought a disk back.
+                looked = mirror.look_for_a_yes(&load, look);
                 read = Some(reason);
             }
             found = Some(looked);
@@ -3457,6 +3461,67 @@ mod tests {
         assert_eq!(asked_as.last().map(String::as_str), Some("work"));
     }
 
+    /// The question asks for the disk, and the user connects it before the yes. The yes is
+    /// for the folder that is there then: the empty one of before asks again when it is
+    /// back at the first contact.
+    #[cfg(unix)]
+    #[test]
+    fn a_yes_of_a_setup_is_for_the_folder_that_is_there_after_the_question() {
+        struct ConnectsTheDisk {
+            local: PathBuf,
+            asked: Vec<String>,
+        }
+        impl Prompter for ConnectsTheDisk {
+            fn show(&mut self, _: &str) {}
+            fn ask(&mut self, _: &str, default: &str) -> io::Result<String> {
+                Ok(default.to_string())
+            }
+            fn confirm(&mut self, question: &str) -> io::Result<bool> {
+                self.asked.push(question.to_string());
+                std::fs::rename(&self.local, self.local.with_extension("empty"))?;
+                std::fs::create_dir(&self.local)?;
+                std::fs::write(self.local.join("mine.txt"), b"mine")?;
+                Ok(true)
+            }
+        }
+        let temp = TempDir::new().expect("temp");
+        let one_way = AddRequest {
+            mode: Some("push-only".to_string()),
+            ..request(&temp, "mirror")
+        };
+        let local = PathBuf::from(one_way.local.clone().expect("a path"));
+        std::fs::create_dir_all(&local).expect("folder");
+        let mut prompter = ConnectsTheDisk {
+            local: local.clone(),
+            asked: Vec::new(),
+        };
+        let (path, storage) = (config_path(&temp), storage(&temp));
+        let asks = at_the_terminal(&mut prompter);
+        let added = add(&path, &storage, &one_way, asks, now()).expect("add");
+        assert_eq!(added.one_way, Some("confirmed"));
+        assert!(prompter.asked[0].contains("has nothing to sync."));
+
+        let load = vapor_shared::config::load_from(&path);
+        let look = || {
+            Mirror::of_the_profile(&load, FIRST)
+                .expect("a mirror")
+                .look_for_a_yes(&load, with_no_terminal().look)
+                .expect("a folder")
+        };
+        let database = vapor_shared::runtime_paths::profile_database_path_in(&storage.state, FIRST);
+        let state_db = vapor_daemon::state_db::DurableStateDb::open(database).expect("state");
+        let kept = state_db
+            .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)
+            .expect("read")
+            .expect("kept")
+            .value;
+        let connected = look().folder.expect("something tells it");
+        assert!(kept.ends_with(&format!("\n{connected}")), "{kept}");
+        std::fs::rename(&local, local.with_extension("full")).expect("the disk leaves");
+        std::fs::rename(local.with_extension("empty"), &local).expect("the empty folder");
+        assert_ne!(look().folder, Some(connected));
+    }
+
     #[test]
     fn the_one_way_question_is_asked_with_the_configuration_lock_released() {
         /// Says yes after it took the configuration lock itself, the
@@ -3647,7 +3712,7 @@ mod tests {
         let added = add(&config_path(&temp), &storage(&temp), &one_way, asks, now());
         assert_eq!(added.expect("add").one_way, Some("confirmed"));
         assert!(
-            yes.asked[0].contains("has nothing to sync."),
+            yes.asked[0].contains("has nothing to sync.") && yes.asked[0].ends_with("\nReplace"),
             "{:?}",
             yes.asked
         );

@@ -1218,8 +1218,10 @@ D99 is built 2026-12-26.
   once when nothing in the folder syncs.
 - The first contact leaves an open question that says already what it found. Before, it
   withdrew each one and asked again, so a user who was reading it answered one that was
-  gone. A question that says less goes, and the next one has another number, because a
-  number alone can be an answer too.
+  gone.
+- A number stands for one text, because a number alone can be an answer too. A question
+  whose text changes is withdrawn, and the new one has another number. The reason goes
+  when the profile leaves the mirror.
 - The question is short. What a trash keeps is in `docs/architecture/sync-modes.md`.
 
 D63 is built 2026-12-23.
