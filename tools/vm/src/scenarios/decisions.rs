@@ -578,8 +578,14 @@ fn one_way_from_an_empty_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "the mirror of an empty folder ran before the answer"
     );
 
-    ctx.vapor_ok("config set syncMode two-way")?;
-    ctx.app().wait_gone(&title, Some(MAIN_WINDOW))?;
+    ctx.vapor_ok(&format!("profiles set {DEFAULT} --mode two-way"))?;
+    // Nothing tells the app of a change in a terminal: it sees it with its
+    // next look at the daemon.
+    wait_until(
+        STATUS_TIMEOUT,
+        "the card of a mirror that is none any more to go away",
+        || ctx.app().lacks(&title, Some(MAIN_WINDOW)),
+    )?;
     wait_same(ctx, FILE)
 }
 
