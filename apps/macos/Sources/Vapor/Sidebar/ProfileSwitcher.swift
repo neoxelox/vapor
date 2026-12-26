@@ -135,6 +135,8 @@ struct ProfileList: View {
             }
           }
         }
+        // A scroll view next to a title bar draws its rows under it.
+        .clipped()
         Hairline()
           .padding(.horizontal, 9)
           .padding(.vertical, 5)
