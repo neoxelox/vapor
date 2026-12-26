@@ -115,9 +115,8 @@ struct PageScroll<Content: View>: View {
   @ViewBuilder let content: Content
 
   var body: some View {
-    ScrollView { content.padding(.top, 1) }
+    FittingScroll { content.padding(.top, 1) }
       .padding(.top, -1)
-      .scrollBounceBehavior(.basedOnSize)
   }
 }
 
@@ -201,7 +200,7 @@ struct VaporIconButtonStyle: ButtonStyle {
 }
 
 /// A card that a click opens or selects. The glass gets lighter under the
-/// pointer, a sign on it that leads on takes the brand colour, and the card
+/// pointer, but not the one of a selected card, which has one look, a sign on it that leads on takes the brand colour, and the card
 /// goes in by a hair under a press. A card that does nothing has none of it.
 struct CardButtonStyle: ButtonStyle {
   var radius = Design.Radius.tile
@@ -213,7 +212,7 @@ struct CardButtonStyle: ButtonStyle {
   @State private var isUnderPointer = false
 
   func makeBody(configuration: Configuration) -> some View {
-    let isLit = isEnabled && (isUnderPointer || isOpen)
+    let isLit = isEnabled && !isSelected && (isUnderPointer || isOpen)
     configuration.label
       .contentShape(squircle(radius))
       .background {

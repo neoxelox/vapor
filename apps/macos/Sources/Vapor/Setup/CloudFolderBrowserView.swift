@@ -96,7 +96,7 @@ struct CloudFolderBrowserView: View {
           message(viewModel.localized("folders_empty"))
         } else {
           ScrollViewReader { rows in
-            ScrollView {
+            FittingScroll {
               LazyVStack(spacing: 0) {
                 ForEach(listing.folders) { folder in
                   FolderRow(

@@ -1,9 +1,66 @@
 import AppKit
 import SwiftUI
 
-/// A scroll view that is as high as its content while there is room, and
-/// scrolls when there is not. It takes no more than it is offered, and never
-/// more than `most`.
+/// A scroll view that is one only while its content is higher than its room.
+/// Else it shows no scroll bar and does not scroll.
+///
+/// A size that follows its content is smaller than the content for the time
+/// of the motion. So the height of the content counts against the most that
+/// the view may take, and not against the size of the moment, and a scroll
+/// bar waits until the sizes stand still.
+struct FittingScroll<Content: View>: View {
+  /// The most height that the view may take, where it is as high as its
+  /// content. `nil` where something else gives it its height.
+  var most: CGFloat?
+  @ViewBuilder let content: Content
+
+  @State private var contentHeight: CGFloat = 0
+  @State private var height: CGFloat = 0
+  @State private var scrolls = false
+
+  /// Longer than each motion that changes a size.
+  private static var rest: Duration { .milliseconds(450) }
+
+  var body: some View {
+    let overflows = Self.overflows(contentHeight, in: most ?? height)
+    let view = ScrollView {
+      content.onGeometryChange(for: CGFloat.self) {
+        $0.size.height
+      } action: {
+        contentHeight = $0
+      }
+    }
+    .onGeometryChange(for: CGFloat.self) {
+      $0.size.height
+    } action: {
+      height = $0
+    }
+    .scrollDisabled(!scrolls)
+    .scrollIndicators(scrolls ? .automatic : .never)
+    .scrollBounceBehavior(.basedOnSize)
+    .task(id: overflows) {
+      if overflows {
+        try? await Task.sleep(for: Self.rest)
+      }
+      if !Task.isCancelled {
+        scrolls = overflows
+      }
+    }
+    if let most {
+      UpTo(most: most) { view }
+    } else {
+      view
+    }
+  }
+
+  /// A part of a point is a matter of rounding and nothing to scroll.
+  static func overflows(_ content: CGFloat, in room: CGFloat) -> Bool {
+    room > 0 && content > room + 1
+  }
+}
+
+/// Gives a scroll view the height of its content, and never more than `most`
+/// or than it is offered.
 struct UpTo: Layout {
   var most: CGFloat = .infinity
 

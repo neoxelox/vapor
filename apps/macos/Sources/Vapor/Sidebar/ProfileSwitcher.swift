@@ -100,8 +100,9 @@ struct ProfileList: View {
       VStack(spacing: 0) {
         UpTo {
           ScrollViewReader { rows in
-            ScrollView {
-              VStack(spacing: 0) {
+            FittingScroll {
+              // The grounds of two rows never touch.
+              VStack(spacing: Design.Space.tight) {
                 ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
                   Button {
                     take(index, of: profiles)
@@ -125,11 +126,9 @@ struct ProfileList: View {
                 }
               }
             }
-            .scrollBounceBehavior(.basedOnSize)
             // The rows scroll to the edges of the card, so that nothing cuts
             // the edge and the shadow of the selected one.
-            .safeAreaPadding([.horizontal, .top], Self.margin)
-            .safeAreaPadding(.bottom, Design.Space.tight)
+            .safeAreaPadding(Self.margin)
             .onChange(of: steps, initial: true) {
               if let marked, profiles.indices.contains(marked) {
                 rows.scrollTo(profiles[marked].id)
@@ -144,7 +143,7 @@ struct ProfileList: View {
             style: .continuous))
         Hairline()
           .padding(.horizontal, 9 + Self.margin)
-          .padding(.bottom, 5)
+          .padding(.bottom, Self.margin)
         addRow(isMarked: marked == profiles.count, index: profiles.count, profiles: profiles)
           .padding([.horizontal, .bottom], Self.margin)
       }
@@ -201,16 +200,12 @@ struct ProfileList: View {
       }
       .padding(.horizontal, 7)
       .frame(height: 34)
-      .background(isMarked ? markColor : .clear, in: squircle(Design.Radius.card))
+      .background { RowMark(isMarked: isMarked) }
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .onHover { if $0 { pointed(at: index) } }
     .accessibilityIdentifier(AccessibilityID.Sidebar.addProfile)
-  }
-
-  private var markColor: Color {
-    colorScheme == .dark ? .vaporPressed : .vaporRaised
   }
 
   private func mark(_ step: Int, last: Int) -> KeyPress.Result {
@@ -236,13 +231,26 @@ struct ProfileList: View {
   }
 }
 
+/// The ground of the row under the pointer or the keys. It is lighter than
+/// any ground that says something, and it lies on the card of the list.
+private struct RowMark: View {
+  let isMarked: Bool
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    if isMarked {
+      squircle(Design.Radius.card)
+        .fill((colorScheme == .dark ? Color.vaporPressed : .vaporRaised).opacity(0.5))
+    }
+  }
+}
+
 private struct ProfileListRow: View {
   @ObservedObject var viewModel: AppShellViewModel
   let profile: SyncProfile
   let position: Int
   let isSelected: Bool
   let isMarked: Bool
-  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
     HStack(spacing: 9) {
@@ -275,11 +283,11 @@ private struct ProfileListRow: View {
     .padding(.horizontal, 7)
     .frame(height: 44)
     .background {
+      // The selected row has one look, also under the pointer and the keys.
       if isSelected {
-        CardSurface(radius: Design.Radius.card, isSelected: true, light: isMarked ? 1 : 0)
-      } else if isMarked {
-        squircle(Design.Radius.card)
-          .fill(colorScheme == .dark ? Color.vaporPressed : Color.vaporRaised)
+        CardSurface(radius: Design.Radius.card, isSelected: true)
+      } else {
+        RowMark(isMarked: isMarked)
       }
     }
     .contentShape(Rectangle())

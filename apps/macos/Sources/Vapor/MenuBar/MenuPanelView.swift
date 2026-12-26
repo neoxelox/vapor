@@ -33,7 +33,7 @@ struct MenuPanelView: View {
     VStack(spacing: 0) {
       // While the window grows, it shows as many of the cards as it has room
       // for. On a screen that is too low for them they scroll.
-      ScrollView {
+      FittingScroll {
         cards(content)
           .padding(Design.Space.small)
           .onGeometryChange(for: CGFloat.self) {
@@ -42,8 +42,6 @@ struct MenuPanelView: View {
             needs(.cards, $0)
           }
       }
-      .scrollBounceBehavior(.basedOnSize)
-      .scrollIndicators(.never)
       .frame(minHeight: 0, maxHeight: .infinity)
       footer(content)
         .padding([.horizontal, .bottom], Design.Space.small)
@@ -175,7 +173,7 @@ struct MenuPanelView: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .keyMark(marked == .profile(profile.id), radius: Design.Radius.card)
+        .keyMark(marked == .profile(profile.id) && !isShown, radius: Design.Radius.card)
         .help(profile.name)
         .accessibilityLabel(
           viewModel.localized(

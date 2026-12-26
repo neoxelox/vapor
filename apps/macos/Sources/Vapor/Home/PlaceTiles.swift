@@ -48,8 +48,9 @@ struct PlaceTiles: View {
   private static let hole: CGFloat = 16
   private static let signSize: CGFloat = 20
 
-  /// A small sign between two large icons, so it is darker than they are.
-  private static let signColor = Color.vaporText.opacity(0.8)
+  /// It is small and strong, so its colour is a quiet one: the names of the
+  /// folders come first.
+  private static let signColor = Color.vaporSecondary
 
   private var sign: Pictogram? {
     let state = viewModel.homeState

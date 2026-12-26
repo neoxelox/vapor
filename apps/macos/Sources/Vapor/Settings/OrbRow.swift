@@ -97,7 +97,7 @@ private struct OrbGrid: View {
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .keyMark(marked == index, radius: Design.Radius.card)
+    .keyMark(marked == index && !isChosen, radius: Design.Radius.card)
     .help(name)
     .accessibilityLabel(name)
     .accessibilityAddTraits(isChosen ? .isSelected : [])

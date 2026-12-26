@@ -170,3 +170,18 @@ func theWindowOfTheMenuBarFitsOnASmallScreenWithManyProfilesAndLongNames() async
   let whole = try #require(needs[.cards]) + (try #require(needs[.buttons]))
   #expect(whole > 300 && whole < smallScreen.height, "\(needs)")
 }
+
+/// A bar that comes and goes with a motion is worse than none, so only a
+/// content that is really higher than its room scrolls.
+@MainActor
+@Test
+func onlyAContentThatIsHigherThanItsRoomScrolls() {
+  func overflows(_ content: CGFloat, _ room: CGFloat) -> Bool {
+    FittingScroll<EmptyView>.overflows(content, in: room)
+  }
+
+  #expect(!overflows(400, 400))
+  #expect(!overflows(400.5, 400), "rounding")
+  #expect(overflows(420, 400))
+  #expect(!overflows(400, 0), "nothing is measured yet")
+}

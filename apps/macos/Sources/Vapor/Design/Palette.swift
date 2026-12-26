@@ -13,17 +13,17 @@ extension Color {
   /// The window and the sidebar.
   static let vaporSurface = theme(light: 0xF2F1F0, dark: 0x080707)
   /// The page, which lies on the surface.
-  static let vaporPanel = theme(light: 0xFFFEFD, dark: 0x111110)
+  static let vaporPanel = theme(light: 0xFFFEFD, dark: 0x191817)
   /// A tile and a box of rows, which lie on the page.
-  static let vaporTile = theme(light: 0xF7F5F4, dark: 0x1D1C1B)
+  static let vaporTile = theme(light: 0xF7F5F4, dark: 0x252423)
   /// A button, and what the pointer is over.
-  static let vaporRaised = theme(light: 0xECEBEA, dark: 0x282727)
-  static let vaporPressed = theme(light: 0xDAD9D8, dark: 0x353433)
+  static let vaporRaised = theme(light: 0xECEBEA, dark: 0x302F2E)
+  static let vaporPressed = theme(light: 0xDAD9D8, dark: 0x3D3C3B)
   static let vaporLine = theme(
-    light: 0xE5E4E3, dark: 0x2B2A29, highContrastLight: 0x7E7D7C, highContrastDark: 0x91908F)
+    light: 0xE5E4E3, dark: 0x353433, highContrastLight: 0x7E7D7C, highContrastDark: 0x91908F)
   /// An empty track, a dot, and an arrow at the end of a row.
   static let vaporFaint = theme(
-    light: 0xC8C7C6, dark: 0x504F4F, highContrastLight: 0x656464, highContrastDark: 0xA7A6A5)
+    light: 0xC8C7C6, dark: 0x5A5958, highContrastLight: 0x656464, highContrastDark: 0xA7A6A5)
   static let vaporIcon = theme(
     light: 0x7E7D7C, dark: 0x91908F, highContrastLight: 0x363534, highContrastDark: 0xDFDEDD)
   /// The line under a title.
@@ -55,7 +55,7 @@ extension Color {
   static let vaporOnTint = theme(
     light: 0xA93300, dark: 0xFFA57E, highContrastLight: 0x7A2500, highContrastDark: 0xFFC4A8)
   /// The ground of a track, which lies lower than the page.
-  static let vaporTrack = theme(light: 0xF1EFEE, dark: 0x0B0A0A)
+  static let vaporTrack = theme(light: 0xF1EFEE, dark: 0x100F0F)
 
   // The red. It is a rose, so that nobody takes it for the brand colour, and
   // it is for an error and for what nobody can undo.

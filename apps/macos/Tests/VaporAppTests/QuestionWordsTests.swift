@@ -60,18 +60,18 @@ private func option(_ key: String, _ loss: AnswerLoss = .trash) -> OpenQuestion.
   arguments: [
     (
       "pull-only", "filesystem", "The folder on the disk has nothing to sync",
-      "The folder on this Mac becomes a copy of it, so all its files are deleted. "
-        + "Is the right disk connected?"
+      "The folder on this Mac becomes a copy of it, so all its files are deleted, "
+        + "and you can’t undo this. Is the right disk connected?"
     ),
     (
       "pull-only", "gdrive", "The folder in Google Drive has nothing to sync",
-      "The folder on this Mac becomes a copy of it, so all its files are deleted. "
-        + "Is it the right folder?"
+      "The folder on this Mac becomes a copy of it, so all its files are deleted, "
+        + "and you can’t undo this. Is it the right folder?"
     ),
     (
       "push-only", "filesystem", "The folder on this Mac has nothing to sync",
-      "The folder on the disk becomes a copy of it, so all its files are deleted. "
-        + "Is it the right folder?"
+      "The folder on the disk becomes a copy of it, so all its files are deleted, "
+        + "and you can’t undo this. Is it the right folder?"
     ),
   ])
 func anEmptySourceSaysThatEveryFileGoes(

@@ -88,13 +88,10 @@ struct SetupView: View {
   }
 
   private var page: some View {
-    UpTo(most: room - Design.Size.setupButtons - Self.titleBar) {
-      ScrollView {
-        content
-          // The page lies over the ground that moves the window.
-          .background { Color.clear.movesWindow() }
-      }
-      .scrollBounceBehavior(.basedOnSize)
+    FittingScroll(most: room - Design.Size.setupButtons - Self.titleBar) {
+      content
+        // The page lies over the ground that moves the window.
+        .background { Color.clear.movesWindow() }
     }
   }
 

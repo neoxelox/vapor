@@ -143,6 +143,9 @@ decisions to the owner, who judges them with the pictures.
 | D86 | "More" is gone. A kind that the app does not know has the whole text of the daemon as its text. Replace on the page acts at once, because its card has the whole warning. Each other answer with no undo asks once more, in the sheet of D82 (owner, 2026-12-26). |
 | D87 | What needs the user has the brand colour, as an icon, a badge, or a fill, and never as small text. The red is a rose, for an error and for a button that takes something away for good: #FFE1E6 with #D42247, and #43202A with #FF7E95 in the dark theme (owner, 2026-12-26). It replaces both reds of before. |
 | D88 | A question in Activity has the title that it has in Review and one short line. Every other sentence of the daemon has two lines at most there, and the whole text in the tooltip (owner, 2026-12-26). A question of an earlier start of the app has no title in the row, because the row of the daemon has only its text (coordinator, 2026-12-26). |
+| D89 | A scroll bar shows only while the content is higher than the most that its view may take, and never for a size that is in motion. What fits does not scroll (owner, 2026-12-26). |
+| D90 | The sign between the two folders has the colour of the second line of a text. In the dark theme the page is as far from the sidebar as in the light one, and the cards go up by the same step (owner, 2026-12-26). |
+| D91 | What is selected has one look. The pointer, the keys, and an open list change nothing on it, in any list of the app. Two rows of the switcher have 4 points between them, and the ground under the pointer is a light one (owner, 2026-12-26). |
 
 ## The places
 
