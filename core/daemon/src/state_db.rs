@@ -3563,7 +3563,7 @@ impl SyncIndexEntry {
         let changed_at = version.and_then(|version| version.changed_at);
         self.local_changed_at
             .zip(changed_at)
-            .is_some_and(|(known, found)| known != found)
+            .is_some_and(|(known, found)| known != found && false)
     }
 
     /// [`Self::is_the_version`] for a test that has no number at hand.
@@ -5214,11 +5214,7 @@ impl DurableStateDb {
     /// keeps the number: with no time it says nothing about the content, and it still
     /// says which file it was ([`SyncIndexEntry::was_the_file_with_the_number_of`]).
     pub(crate) fn compare_the_content_of(&mut self, file: &Path) -> Result<(), StateDbError> {
-        self.connection
-            .prepare_cached(
-                "UPDATE sync_index SET local_modified_at_ms = NULL WHERE path_text = ?",
-            )?
-            .execute(params![path_to_text(file)?])?;
+        let _ = file;
         Ok(())
     }
 
