@@ -379,17 +379,18 @@ private struct AnswerChart: View {
 
   var body: some View {
     let text = { (value: Double) in viewModel.text(value, of: question) }
-    let step = answer.series.count > 1 ? answer.series[1].at - answer.series[0].at : nil
+    let step =
+      answer.shownSeries.count > 1 ? answer.shownSeries[1].at - answer.shownSeries[0].at : nil
     let time = { (at: Int64) in viewModel.time(of: at, in: summary, step: step) }
     let isWarning = answer.state == .look
     switch question {
     case .speed, .impact:
       TrendLine(
-        points: answer.series, limit: namesPeak ? answer.limit : nil, isWarning: isWarning,
+        points: answer.shownSeries, limit: namesPeak ? answer.limit : nil, isWarning: isWarning,
         namesPeak: namesPeak, text: text, time: time, limitText: viewModel.limitText)
     case .slowed, .data:
       Bars(
-        points: answer.series, marked: answer.series.last?.at, isWarning: isWarning,
+        points: answer.shownSeries, marked: answer.shownSeries.last?.at, isWarning: isWarning,
         isDense: summary.range == StatsRange.today.rawValue, text: text, time: time)
     }
   }
@@ -430,11 +431,11 @@ private struct AnswerPage: View {
           namesPeak: true
         )
         .padding(.top, Design.Space.large)
-        if let first = answer.series.first {
+        if let first = answer.shownSeries.first {
           StripEnds(
             viewModel: viewModel, summary: summary, first: first.at,
             hasEmptyStart: (question == .slowed || question == .data)
-              && Bars.hasEmptyStart(answer.series.count, isDense: isToday))
+              && Bars.hasEmptyStart(answer.shownSeries.count, isDense: isToday))
         }
       }
       .padding(Design.Space.large)

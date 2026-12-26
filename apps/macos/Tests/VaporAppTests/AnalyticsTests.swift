@@ -275,8 +275,15 @@ func theSpeedOfAProfileThatOnlyTakesFilesIsTheWayBack() throws {
         {"range": "week", "running": false,
          "verdict": {"state": "healthy", "code": "all-well", "text": "Fine."},
          "answers": [{"id": "speed", "state": "good", "value": null,
-           "series": [{"at": 3600000, "value": 4}, {"at": 7200000, "value": null}],
-           "second": {"id": "cloud-to-device", "value": \#(second)}}]}
+           "series": [{"at": 3600000, "value": null}, {"at": 7200000, "value": null}],
+           "second": {"id": "cloud-to-device", "value": \#(second),
+             "series": [{"at": 3600000, "value": \#(second)}, {"at": 7200000, "value": null}]}},
+          {"id": "impact", "state": "good", "value": 2,
+           "series": [{"at": 3600000, "value": 2}, {"at": 7200000, "value": null}]},
+          {"id": "data", "state": "good", "value": 0,
+           "series": [{"at": 3600000, "value": 0}, {"at": 7200000, "value": 0}]}],
+         "files": {"value": 0,
+           "series": [{"at": 3600000, "value": 0}, {"at": 7200000, "value": 0}]}}
         """#.utf8))
   }
 
@@ -286,8 +293,10 @@ func theSpeedOfAProfileThatOnlyTakesFilesIsTheWayBack() throws {
   #expect(words.title == "13 seconds")
   #expect(words.detail == "from Google Drive to this Mac")
   #expect(try stats("null").answer(to: .speed) == nil)
+  #expect(answer.shownSeries.first?.value == 13, "its chart is not empty")
 
-  // Numbers of a Vapor that is off are old, and the page says from when.
+  // Numbers of a Vapor that is off are old, and the page says from when: the
+  // last time that it ran, and not the last one with a zero.
   #expect(pulls.lastCountedAt == 3_600_000)
   #expect(app.viewModel.notRunningText(pulls).hasPrefix("Vapor is off. The last numbers are from "))
   #expect(app.viewModel.notRunningText(try summary()) == "Vapor is off.")

@@ -109,18 +109,50 @@ func aSyncByHandRunsUntilTheDaemonEndedItsScan() async throws {
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
       status: .sample()))
-  #expect(!app.viewModel.asksForSync, "a read by itself is nobody's request")
+  #expect(!app.viewModel.homeAsksForSync, "a read by itself is nobody's request")
 
   app.viewModel.syncNow()
-  #expect(app.viewModel.asksForSync)
+  #expect(app.viewModel.homeAsksForSync)
   await app.settle()
   await app.settle(followUps.queue)
-  #expect(app.viewModel.asksForSync, "the first read comes too early to see the scan")
+  #expect(app.viewModel.homeAsksForSync, "the first read comes too early to see the scan")
 
   app.controller.failures["reconcile"] = RecordingServiceController.Failure()
   app.viewModel.syncNow()
   await app.settle()
-  #expect(!app.viewModel.asksForSync, "a command that failed asked for nothing")
+  #expect(!app.viewModel.homeAsksForSync, "a command that failed asked for nothing")
+}
+
+/// Home shows one profile, and its button waits for the sync of that one.
+@MainActor
+@Test
+func aSyncByHandOfOneProfileLeavesTheButtonOfAnotherOneOn() async throws {
+  let app = try AppFixture()
+  let followUps = app.holdFollowUps()
+  app.controller.profileList = ["home", "work"].map {
+    SyncProfile(id: $0, name: $0, providerKind: "filesystem")
+  }
+  app.controller.statuses = [
+    .sample(
+      reconcileState: VaporConstants.ReconcileState.running,
+      profiles: [
+        .sample(id: "home", reconcileState: VaporConstants.ReconcileState.running),
+        .sample(id: "work"),
+      ])
+  ]
+  app.viewModel.healthMonitor.readNow()
+  await app.settle(followUps.queue)
+  app.viewModel.selectProfile("home")
+
+  app.viewModel.syncHome()
+  #expect(app.viewModel.homeAsksForSync)
+  #expect(app.viewModel.homeState.scanIsRunning)
+
+  app.viewModel.selectProfile("work")
+  #expect(!app.viewModel.homeAsksForSync)
+  #expect(!app.viewModel.homeState.scanIsRunning)
+  app.viewModel.syncNow()
+  #expect(app.viewModel.homeAsksForSync, "a sync of all is one of this profile too")
 }
 
 @MainActor

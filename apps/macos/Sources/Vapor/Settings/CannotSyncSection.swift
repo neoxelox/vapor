@@ -77,7 +77,7 @@ struct CannotSyncSection: View {
         }
         Spacer()
         Button(viewModel.localized("diagnostics_try_again_now")) { viewModel.tryAgainNow() }
-          .disabled(!viewModel.state.daemonIsReachable || viewModel.state.scanIsRunning)
+          .disabled(!viewModel.state.daemonIsReachable || viewModel.homeState.scanIsRunning)
           .accessibilityIdentifier(AccessibilityID.Diagnostics.tryAgainNow)
       }
       ActionFailureNotice(

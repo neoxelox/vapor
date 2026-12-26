@@ -117,6 +117,42 @@ private func withTemporaryLocalizationStore(
   try body(VaporLocalizationStore(bundle: bundle))
 }
 
+/// A name that the catalog does not hold shows on the screen as it is. Each
+/// text of the sources that looks like a name of the catalog is one, or the
+/// start of some that the code puts together.
+@Test
+func everyNameOfATextInTheSourcesIsInTheCatalog() throws {
+  // What the app writes into its log next to a line.
+  let namesOfTheLog: Set<String> = ["config_path", "profile_id", "trash_folders"]
+  let sources = URL(fileURLWithPath: #filePath)
+    .appendingPathComponent("../../../Sources").standardized
+  let catalog = sources.appendingPathComponent("VaporCore/Resources/locales/en.json")
+  let keys = try JSONDecoder().decode(
+    [String: String].self, from: Data(contentsOf: catalog)
+  ).keys
+  let firstWords = Set(keys.compactMap { $0.split(separator: "_").first })
+
+  let files = try #require(
+    FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+  var named: Set<String> = []
+  for case let file as URL in files where file.pathExtension == "swift" {
+    for line in try String(contentsOf: file, encoding: .utf8).split(separator: "\n") {
+      let code = line.trimmingCharacters(in: .whitespaces)
+      guard !code.hasPrefix("//") else {
+        continue
+      }
+      named.formUnion(
+        code.matches(of: /"([a-z0-9]+(?:_[a-z0-9]+)+)"/).map { String($0.output.1) })
+    }
+  }
+  let unknown = named.filter { name in
+    firstWords.contains(name.split(separator: "_")[0])
+      && !keys.contains { $0 == name || $0.hasPrefix("\(name)_") }
+  }
+  #expect(named.count > 300, "the search found the names")
+  #expect(unknown == namesOfTheLog)
+}
+
 /// A folder on a disk is in no cloud, so no text says "cloud" by itself. It
 /// has a token, and `CloudPlace` puts the words in. The keys here may keep
 /// the word: they are those words, and what Vapor says of itself.

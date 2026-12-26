@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import VaporCore
 import VaporShell
@@ -68,6 +69,12 @@ struct ProfileList: View {
   @Binding var isOpen: Bool
   /// The row under the pointer or the keys. The last one adds a profile.
   @State private var marked: Int?
+  /// How often the keys moved the mark. Only they move the list: a row that
+  /// is cut and comes under the pointer stays where it is.
+  @State private var steps = 0
+  /// Where the pointer was at the last of them. A list that moves brings
+  /// other rows under a pointer that rests, and that marks none.
+  @State private var restingPointer: CGPoint?
   @FocusState private var hasFocus: Bool
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.accessibilityReduceMotion) private var reducesMotion
@@ -107,7 +114,7 @@ struct ProfileList: View {
                       isMarked: marked == index)
                   }
                   .buttonStyle(.plain)
-                  .onHover { if $0 { marked = index } }
+                  .onHover { if $0 { pointed(at: index) } }
                   .accessibilityLabel(
                     viewModel.localized(
                       "profile_switcher_label_format", profile.name,
@@ -121,7 +128,7 @@ struct ProfileList: View {
               }
             }
             .scrollBounceBehavior(.basedOnSize)
-            .onChange(of: marked, initial: true) {
+            .onChange(of: steps, initial: true) {
               if let marked, profiles.indices.contains(marked) {
                 rows.scrollTo(profiles[marked].id)
               }
@@ -169,6 +176,7 @@ struct ProfileList: View {
       .accessibilityLabel(viewModel.localized("profile_switcher_list"))
       .onAppear {
         marked = profiles.firstIndex { $0.id == viewModel.selectedProfile?.id }
+        steps += 1
         hasFocus = true
       }
   }
@@ -190,7 +198,7 @@ struct ProfileList: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .onHover { if $0 { marked = index } }
+    .onHover { if $0 { pointed(at: index) } }
     .accessibilityIdentifier(AccessibilityID.Sidebar.addProfile)
   }
 
@@ -200,7 +208,15 @@ struct ProfileList: View {
 
   private func mark(_ step: Int, last: Int) -> KeyPress.Result {
     marked = min(max((marked ?? 0) + step, 0), last)
+    restingPointer = NSEvent.mouseLocation
+    steps += 1
     return .handled
+  }
+
+  private func pointed(at index: Int) {
+    if NSEvent.mouseLocation != restingPointer {
+      marked = index
+    }
   }
 
   private func take(_ index: Int, of profiles: [SyncProfile]) {

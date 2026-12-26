@@ -11,9 +11,9 @@ public final class AppShellViewModel: ObservableObject {
   /// The profiles of the install, and the one that the window shows.
   @Published public internal(set) var profileSelection: ProfileSelection
   @Published var activity = ActivityPane()
-  /// The sync that the user asked for by hand, until the daemon ended the
-  /// scan of it.
-  @Published var askedSync = AskedSync.none
+  /// The syncs that the user asked for by hand, by the profile of each and
+  /// `nil` for all of them, until the daemon ended the scan.
+  @Published var askedSyncs: [SyncProfile.ID?: AskedSync] = [:]
   /// Activity also lists what Vapor notes about itself: its
   /// state, its pace, and its scans.
   @Published public var activityShowsEverything = false

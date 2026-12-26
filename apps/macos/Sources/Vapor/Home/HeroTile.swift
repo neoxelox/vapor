@@ -78,12 +78,15 @@ struct HeroTile: View {
       let pauseTitle = viewModel.homePauseTitle
       HStack(spacing: 2) {
         RefreshButton(
-          title: viewModel.localized("menubar_sync_now"), isWorking: viewModel.asksForSync,
+          title: viewModel.localized("menubar_sync_now"), isWorking: viewModel.homeAsksForSync,
+          goesOn: true,
           identifier: AccessibilityID.Overview.syncNow
         ) {
           viewModel.syncHome()
         }
         .disabled(state.scanIsRunning)
+        // Each profile has its own turn.
+        .id(viewModel.selectedProfile?.id)
         Button(pauseTitle, icon: state.isPaused ? .resume : .pause) {
           if state.isPaused {
             viewModel.resumeHome()

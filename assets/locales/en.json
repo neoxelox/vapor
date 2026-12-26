@@ -661,6 +661,7 @@
   "diagnostics_ignored_unread_cause_format": "%@: %@",
   "diagnostics_ignored_unread_more_format": "Only the first %lld are shown. vapor ignored lists all.",
   "diagnostics_ignored_rule_format": "%@",
+  "diagnostics_ignored_other_volume": "On another disk",
   "diagnostics_ignored_cut_format": "The list ends at %lld items.",
   "diagnostics_ignored_more_format": "Only the first %lld are shown. vapor ignored lists all.",
   "diagnostics_ignored_no_daemon": "Folders on another disk are missing here while sync is off.",

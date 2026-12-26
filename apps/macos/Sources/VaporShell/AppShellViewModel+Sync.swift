@@ -2,7 +2,6 @@ import VaporCore
 
 /// How far a sync is that the user asked for by hand.
 enum AskedSync {
-  case none
   /// The command runs. A read of the daemon that ends now began before it.
   case isSent
   /// The daemon took it, and the reads that follow say when its scan ended.
@@ -21,24 +20,39 @@ extension AppShellViewModel {
     logger.info("Requesting an on-demand sync", metadata: ["profile": profile ?? "all"])
     let scanEnded: DaemonHealthMonitor.Settled = { reading, waited in
       waited >= VaporConstants.Daemon.followUpFirstDelaySeconds
-        && reading.isSettled && reading.status?.scanIsRunning != true
+        && reading.isSettled
+        && !(reading.status.map { Self.scanRuns(of: profile, in: $0) } ?? false)
     }
-    askedSync = .isSent
+    askedSyncs[profile] = .isSent
     perform(.syncNow, profile: profile, until: scanEnded) {
       try $0.reconcile(profile: profile)
     } completion: { [weak self] result in
-      self?.askedSync = (try? result.get()) == nil ? .none : .isTaken
+      switch result {
+      case .success: self?.askedSyncs[profile] = .isTaken
+      case .failure: self?.askedSyncs[profile] = nil
+      }
     }
   }
 
-  /// A sync that the user asked for by hand runs.
-  public var asksForSync: Bool { askedSync != .none }
+  /// A scan of the folders of `profile` runs, or with `nil` one of any.
+  nonisolated static func scanRuns(of profile: String?, in status: DaemonStatusSnapshot) -> Bool {
+    status.profiles.first { $0.id == profile }?.scanIsRunning ?? status.scanIsRunning
+  }
+
+  /// A sync that the user asked for by hand runs for the profile of Home, or
+  /// for all of them.
+  public var homeAsksForSync: Bool {
+    guard let homeProfileID else {
+      return !askedSyncs.isEmpty
+    }
+    return askedSyncs[homeProfileID] != nil || askedSyncs[nil] != nil
+  }
 
   /// The last of the reads that follow an action has come. A scan of many
   /// files can go on after it, and the state of the daemon shows that.
-  func endAskedSync(isFollowedUp: Bool) {
-    if askedSync == .isTaken, !isFollowedUp {
-      askedSync = .none
+  func endAskedSyncs(isFollowedUp: Bool) {
+    if !isFollowedUp, askedSyncs.values.contains(.isTaken) {
+      askedSyncs = askedSyncs.filter { $0.value != .isTaken }
     }
   }
 

@@ -109,6 +109,7 @@ public struct StatsSummary: Decodable, Equatable, Sendable {
   public struct Second: Decodable, Equatable, Sendable {
     public var id: String
     public var value: Double?
+    public var series: [Point]?
   }
 
   public struct Answer: Decodable, Equatable, Identifiable, Sendable {
@@ -120,6 +121,12 @@ public struct StatsSummary: Decodable, Equatable, Sendable {
     public var series: [Point]
     public var parts: [Part]?
     public var second: Second?
+
+    /// What a chart of the answer draws. With no first value the answer is
+    /// the second one, and so is its chart.
+    public var shownSeries: [Point] {
+      value == nil ? (second?.series ?? series) : series
+    }
   }
 
   public struct Files: Decodable, Equatable, Sendable {
@@ -171,8 +178,11 @@ public struct StatsSummary: Decodable, Equatable, Sendable {
     }
   }
 
-  /// The start of the last step in which Vapor measured something.
+  /// The start of the last step in which Vapor ran. What it takes of the
+  /// processor has a value for each such step and none for the others. A count,
+  /// as of the files or the bytes, is a zero for a time without Vapor too.
   public var lastCountedAt: Int64? {
-    (answers.flatMap(\.series) + (files?.series ?? [])).filter { $0.value != nil }.map(\.at).max()
+    answers.first { $0.id == Question.impact.rawValue }?
+      .series.last { $0.value != nil }?.at
   }
 }

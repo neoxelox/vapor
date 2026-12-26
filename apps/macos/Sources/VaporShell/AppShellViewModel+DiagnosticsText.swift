@@ -254,6 +254,6 @@ extension AppShellViewModel {
   /// The cause of a path that does not sync.
   public func ignoredCauseText(_ row: IgnoredRow) -> String {
     row.rule.map { localized("diagnostics_ignored_rule_format", $0) }
-      ?? localized("diagnostics_ignored_other_disk")
+      ?? localized("diagnostics_ignored_other_volume")
   }
 }

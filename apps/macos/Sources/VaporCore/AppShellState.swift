@@ -303,12 +303,14 @@ public struct AppShellState: Equatable, Codable, Sendable {
       narrowed.cause = nil
       narrowed.signInRequired = []
       narrowed.decisions = 0
+      narrowed.scanIsRunning = false
       return narrowed
     }
     narrowed.profiles = [profile]
     narrowed.syncState = profile.syncState
     narrowed.syncDetail = profile.reason
     narrowed.cause = profile.cause
+    narrowed.scanIsRunning = profile.scanIsRunning
     narrowed.signInRequired.removeAll { $0.profileId != id }
     // The question of another profile is not one of this one.
     narrowed.decisions = profile.syncState == .needsYou ? decisions : 0

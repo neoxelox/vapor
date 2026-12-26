@@ -186,9 +186,10 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   /// A scan of the sync folders waits or runs. A folder with a change
   /// waits for its scan too.
   public var hasScan: Bool {
-    reconcileState == VaporConstants.ReconcileState.waiting
-      || reconcileState == VaporConstants.ReconcileState.running
+    reconcileState == VaporConstants.ReconcileState.waiting || scanIsRunning
   }
+
+  public var scanIsRunning: Bool { reconcileState == VaporConstants.ReconcileState.running }
 }
 
 /// Decoded `vapor status --json`: the subset the app renders.

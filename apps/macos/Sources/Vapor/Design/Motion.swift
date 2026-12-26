@@ -77,6 +77,9 @@ struct RefreshButton: View {
   let title: String
   /// The work of the last press runs.
   let isWorking: Bool
+  /// `isWorking` speaks of a press alone, so a button that comes on the
+  /// screen while the work runs takes the turn over.
+  var goesOn = false
   let identifier: String
   let action: () -> Void
 
@@ -95,8 +98,9 @@ struct RefreshButton: View {
 
   var body: some View {
     Button {
-      action()
+      isTurning = true
       presses += 1
+      action()
     } label: {
       IconImage(.sync, name: title)
         .rotationEffect(.degrees(angle))
@@ -105,12 +109,17 @@ struct RefreshButton: View {
     .disabled(isTurning)
     .help(title)
     .accessibilityIdentifier(identifier)
-    .onChange(of: isWorking, initial: true) { workRuns = isWorking }
+    .onChange(of: isWorking, initial: true) {
+      workRuns = isWorking
+      if goesOn, isWorking, !isTurning {
+        isTurning = true
+        presses += 1
+      }
+    }
     .task(id: presses) {
       guard presses > 0 else {
         return
       }
-      isTurning = true
       defer { isTurning = false }
       await turn(.timingCurve(0.45, 0, 0.76, 0.7, duration: Self.ends), seconds: Self.ends)
       while workRuns, !Task.isCancelled {

@@ -15,6 +15,8 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   public var blockedFiles: UInt64?
   /// A pause of the user holds the profile, whatever its state says.
   public var isPaused: Bool
+  /// A scan of its folders runs.
+  public var scanIsRunning: Bool
 
   public init(
     id: String,
@@ -24,7 +26,8 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
     reason: String? = nil,
     cause: StateCause? = nil,
     blockedFiles: UInt64? = 0,
-    isPaused: Bool = false
+    isPaused: Bool = false,
+    scanIsRunning: Bool = false
   ) {
     self.id = id
     self.name = name
@@ -34,6 +37,7 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
     self.cause = cause
     self.blockedFiles = blockedFiles
     self.isPaused = isPaused
+    self.scanIsRunning = scanIsRunning
   }
 
   public var providerName: String {
@@ -78,7 +82,8 @@ extension ProfileState {
       reason: reason.flatMap { $0.isEmpty ? nil : $0 },
       cause: cause,
       blockedFiles: profile.blockedFileCount,
-      isPaused: profile.runState == VaporConstants.RunState.paused
+      isPaused: profile.runState == VaporConstants.RunState.paused,
+      scanIsRunning: profile.scanIsRunning
     )
   }
 
