@@ -6377,6 +6377,7 @@ mod tests {
                         .push(vapor_providers::UnsyncableRemoteName {
                             name: entry.path.file_name().expect("name").to_string(),
                             reason: "a second entry has this name".to_string(),
+                            shared_by: None,
                         });
                 }
             }

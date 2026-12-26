@@ -357,6 +357,10 @@ pub(crate) struct ProbeRequest {
     /// or an upload that would make a new object where the sync index
     /// has one. Such a caller must not take a hidden object for gone.
     pub hidden: HiddenObject,
+    /// The id of the object that the file here synced with. While that object is alive and
+    /// its path stands for another one, "no object" is no removal, and another file at the
+    /// path is no new version of it ([`ProbeResult::is_shadowed`]).
+    pub known: Option<String>,
     pub hash: ProbeHash,
     /// When the stat reports a directory, list what is under it, so a
     /// directory delete can be expanded into per-entry intents without
@@ -430,6 +434,13 @@ pub(crate) struct ProbeResult {
     /// The stat found an object that the cloud hid with no removal
     /// behind it. With [`HiddenObject::Restore`] it is back.
     pub found_hidden: bool,
+    /// The object that the file here synced with is alive, and its path stands for another
+    /// object ([`vapor_providers::RemovalLook::Shadowed`]). With nothing at the path, the stat
+    /// is an error then, so no caller takes the object for gone.
+    pub is_shadowed: bool,
+    /// The object that the file here synced with has this other path now, and nothing is at
+    /// the one that was asked for.
+    pub moved_to: Option<RemotePath>,
     /// `Some` only when a hash fetch was attempted.
     pub content_hash: Option<Result<String, ProviderError>>,
     /// The stat of `stat_also`, when the request named one.
@@ -1897,13 +1908,26 @@ fn run_probe(
     is_wanted: &dyn Fn() -> bool,
 ) -> ProbeResult {
     let mut found_hidden = false;
+    let mut is_shadowed = false;
+    let mut moved_to = None;
     let mut stat = request.want_stat.then(|| {
         if request.hidden == HiddenObject::Unasked {
             return context.provider.stat(&request.remote_path);
         }
-        match context.provider.look_for_removal(&request.remote_path)? {
+        let known = request.known.as_deref();
+        match (context.provider).look_for_removal(&request.remote_path, known)? {
             vapor_providers::RemovalLook::Present(entry) => Ok(Some(entry)),
             vapor_providers::RemovalLook::Absent => Ok(None),
+            vapor_providers::RemovalLook::Moved(to) => {
+                moved_to = Some(to);
+                Ok(None)
+            }
+            vapor_providers::RemovalLook::Shadowed => {
+                is_shadowed = true;
+                Err(ProviderError::transient(
+                    "another object has the path of this one",
+                ))
+            }
             vapor_providers::RemovalLook::Hidden(entry) => {
                 found_hidden = true;
                 if request.hidden == HiddenObject::Report {
@@ -1924,6 +1948,18 @@ fn run_probe(
             }
         }
     });
+    // Another object has the path. The one that had it can be alive with no path of its own.
+    // For a download that is another file. For a removal of a file it is a folder.
+    let of_a_download = request.hidden == HiddenObject::Unasked;
+    if let (Some(known), Some(Ok(Some(entry)))) = (&request.known, &stat)
+        && of_a_download == (entry.kind == vapor_providers::RemoteEntryKind::File)
+        && entry.id.as_ref().is_some_and(|id| id != known)
+    {
+        match context.provider.is_shadowed(known) {
+            Ok(shadowed) => is_shadowed = shadowed,
+            Err(error) => stat = Some(Err(error)),
+        }
+    }
     let mut folder_gone = false;
     if let (Some(folder), Some(Ok(None))) = (&request.folder_if_absent, &stat) {
         // The same kind of look as the one at the object: what a stat
@@ -1933,7 +1969,7 @@ fn run_probe(
         } else {
             context
                 .provider
-                .look_for_removal(folder)
+                .look_for_removal(folder, None)
                 .map(|look| matches!(look, vapor_providers::RemovalLook::Present(_)))
         };
         match found {
@@ -2020,6 +2056,8 @@ fn run_probe(
     ProbeResult {
         stat,
         found_hidden,
+        is_shadowed,
+        moved_to,
         content_hash,
         also_stat,
         subtree,
@@ -2562,6 +2600,8 @@ mod tests {
             let probe = ProbeResult {
                 stat: Some(stat),
                 found_hidden: false,
+                is_shadowed: false,
+                moved_to: None,
                 content_hash,
                 also_stat: None,
                 subtree: None,
@@ -3771,6 +3811,7 @@ mod tests {
                 remote_path: RemotePath::root().join("b.txt").expect("path"),
                 want_stat: true,
                 hidden: HiddenObject::Unasked,
+                known: None,
                 hash: ProbeHash::Never,
                 subtree: None,
                 stat_also: None,
