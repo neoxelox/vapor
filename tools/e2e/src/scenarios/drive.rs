@@ -3413,19 +3413,29 @@ fn idle_profile_checks_its_root_through_the_feed(ctx: &mut Ctx) -> Result<(), Fa
 /// A poll of the changes feed, and a look at a folder by its name.
 const POLL: &str = "GET drive/v3/changes";
 const LOOKUP: &str = "GET drive/v3/files";
+/// The requests of one look at the root come one after the other, each within
+/// this time of the one before.
+const ONE_LOOK_MS: u64 = 1_000;
 /// A new file on its way up.
 const UPLOAD: &str = "POST upload/drive/v3/files";
 
 /// How many polls of `requests` came at the cadence of an idle profile, and
 /// when it looked up files between two such polls. While a page of the feed is
 /// left to read, the next poll comes at once. The feed says nothing sure about
-/// the cloud root then, so a look at the root is right.
+/// the cloud root then, so a look at the root is right. Such a look is one
+/// request for each folder on the way, and a page of the feed can come between
+/// two of them: the rest of it belongs to the time in which it began.
 fn what_an_idle_profile_asks(requests: &[(u64, String)]) -> (usize, Vec<u64>) {
     let (mut idle_polls, mut lookups) = (0, Vec::new());
     let (mut last_poll, mut since) = (None, Vec::new());
+    let mut last_lookup: Option<u64> = None;
     for (at, what) in requests {
         if what == LOOKUP {
-            since.push(*at);
+            let goes_on = last_lookup.is_some_and(|last| at.saturating_sub(last) < ONE_LOOK_MS);
+            if !goes_on || !since.is_empty() {
+                since.push(*at);
+            }
+            last_lookup = Some(*at);
         } else if what == POLL {
             let had_nothing_left = last_poll.is_none_or(|last| {
                 at.saturating_sub(last) >= constants::engine::REMOTE_POLL_IDLE_SECONDS * 1_000
@@ -5248,6 +5258,16 @@ mod tests {
             (17_040, POLL),
         ];
         assert_eq!(asks(&busy), (2, Vec::new()));
+        // A look that began before the last page and ended after it, while the
+        // feed told of 904 objects of other runs that were removed for good.
+        let across_a_page = [
+            (8_873, POLL),
+            (10_115, LOOKUP),
+            (10_115, POLL),
+            (10_356, LOOKUP),
+            (15_628, POLL),
+        ];
+        assert_eq!(asks(&across_a_page), (2, Vec::new()));
         // The same looks of a profile that has nothing left to read.
         let idle = [
             (10_000, POLL),
@@ -5256,6 +5276,16 @@ mod tests {
             (15_240, POLL),
         ];
         assert_eq!(asks(&idle), (2, vec![13_000]));
+        // A look that began with nothing left to read counts, whatever comes
+        // between its requests.
+        let idle_across_a_poll = [
+            (10_000, POLL),
+            (15_200, LOOKUP),
+            (15_240, POLL),
+            (15_400, LOOKUP),
+            (20_500, POLL),
+        ];
+        assert_eq!(asks(&idle_across_a_poll), (3, vec![15_200]));
     }
 
     #[test]

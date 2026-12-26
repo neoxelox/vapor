@@ -1104,7 +1104,8 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     results.sort_by(|a, b| a.id.cmp(&b.id));
 
     if let Some(account) = &account {
-        let faults = account.close(&dir);
+        let green = !results.iter().any(|result| result.verdict.is_red());
+        let faults = account.close(&dir, green && !options.keep);
         if !faults.is_empty() {
             results.push(fault_of_the_run(
                 "account-closed",
