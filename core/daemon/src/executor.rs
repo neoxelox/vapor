@@ -3096,6 +3096,7 @@ impl StagedExecutor {
                     // whatever the tag says. The price: when somebody else
                     // gave the object this name in that time, one copy too
                     // many is left.
+                    forget_what_another_file_took(state_db, &plan.local_path, cloud_tag)?;
                     let a_move_is_open = match cloud_tag.id {
                         Some(id) => state_db.move_asked(id)?.is_some(),
                         None => false,
@@ -3123,10 +3124,10 @@ impl StagedExecutor {
                         );
                         note_creates_the_index_does_not_know(app, state_db, &plan);
                     }
-                    let unrecorded_upload_of_this_install = match &probe.content_hash {
+                    let is_an_older_state_of_this_file = match &probe.content_hash {
                         Some(Ok(remote_hash)) => {
                             state_db.synced_row(&plan.local_path).is_ok_and(|index| {
-                                holds_an_unrecorded_upload_of_this_install(
+                                holds_an_older_state_of_the_file_here(
                                     state_db,
                                     &plan.local_path,
                                     index.as_ref(),
@@ -3180,7 +3181,7 @@ impl StagedExecutor {
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
-                        Some(Ok(remote_hash)) if unrecorded_upload_of_this_install => {
+                        Some(Ok(remote_hash)) if is_an_older_state_of_this_file => {
                             // The cloud holds what an upload of this
                             // device sent, and the daemon stopped
                             // before it recorded the outcome. That
@@ -3188,9 +3189,11 @@ impl StagedExecutor {
                             // file holds now was saved later, also
                             // when it is the content of the last sync:
                             // it goes over the object, guarded. Only
-                            // another writer makes a conflict.
+                            // another writer makes a conflict. The same
+                            // for a move of this device whose answer was
+                            // lost.
                             crate::logging::info(
-                                "The cloud holds an earlier upload of this device that the index did not record; the newer local save goes over it",
+                                "The cloud holds an earlier state of this file that this device put there and the index did not record; the newer local save goes over it",
                                 &[("path", intent.path.display().to_string())],
                             );
                             let mut plan = plan;
@@ -5669,6 +5672,9 @@ impl StagedExecutor {
             let on_record = put_a_move_on_record(env, id, &plan.op_id, to, |id| {
                 state_db.record_move_asked(id, &plan.op_id, (&source.path, to), now)
             });
+            if on_record.is_some() {
+                keep_what_a_move_takes(state_db, to, &plan.op_id, &source.content_hash, now);
+            }
             match on_record {
                 Some(out) => (self.jobs).dispatch_recorded(intent.id, context, request, out),
                 None => self.jobs.dispatch(intent.id, context, request),
@@ -8209,7 +8215,7 @@ fn is_a_hidden_entry_that_stays(
     let synced = if is_folder {
         crate::folder_waits::index_knows(state_db, path)?
     } else {
-        state_db.upload_record(path)?.is_some()
+        (state_db.upload_record(path)?).is_some_and(|record| !record.uploads.is_empty())
             || (state_db.sync_index(path)?.is_some() && !state_db.sync_index_was_hidden(path)?)
     };
     if synced {
@@ -9001,7 +9007,7 @@ fn plan_delete(
     // A file that this device sent with no recorded outcome waits too:
     // the record of its upload is the evidence for its deletion. The
     // record has no size, so only the quiet window holds it.
-    let a_record_vouches = index.is_none() && upload_record(state_db, &intent.path).is_some();
+    let a_record_vouches = index.is_none() && an_upload_is_on_record(state_db, &intent.path);
     if (index.is_some() || a_record_vouches) && intent.tries() == 0 && env.local_changes_pending {
         return PlanOutcome::Defer {
             delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
@@ -9258,7 +9264,7 @@ fn continue_plan_delete(
         && sync_mode == vapor_shared::SyncMode::TwoWay
         && !intent.approved
         && index.is_none()
-        && upload_record(state_db, &plan.local_path).is_none()
+        && !an_upload_is_on_record(state_db, &plan.local_path)
         && let (Some(id), Some(root)) = (remote_entry.id.as_deref(), local_root)
         && !local_root_is_in_doubt(env, state_db)
     {
@@ -9756,7 +9762,7 @@ fn continue_plan_directory_delete(
                 Ok(Some(_)) => state_db.sync_index_was_hidden(&local).unwrap_or(true),
                 // The record of an upload with no outcome is evidence,
                 // which the deletion compares with the cloud file.
-                Ok(None) => upload_record(state_db, &local).is_none(),
+                Ok(None) => !an_upload_is_on_record(state_db, &local),
                 // As the deletion takes it: a row that cannot be read is
                 // no evidence.
                 Err(_) => true,
@@ -9982,7 +9988,7 @@ fn is_a_file_of_another_folder(
         || env.sync_mode != vapor_shared::SyncMode::TwoWay
         || intent.approved
         || state_db.sync_index(local)?.is_some()
-        || upload_record(state_db, local).is_some()
+        || an_upload_is_on_record(state_db, local)
     {
         return Ok(false);
     }
@@ -11430,7 +11436,7 @@ fn continue_plan_download(
     {
         match remote.content_hash.as_deref() {
             Some(hash)
-                if holds_an_unrecorded_upload_of_this_install(
+                if holds_an_older_state_of_the_file_here(
                     state_db,
                     &plan.local_path,
                     index.as_ref(),
@@ -11606,8 +11612,8 @@ fn continue_download_unchanged_check(
 /// The index row, or none, of a download target whose cloud object
 /// carries the op-id of a recorded upload of this path that no row
 /// holds, while the target is one that a download may leave as it is.
-/// Whether the object still holds what that upload sent is for its
-/// hash to say.
+/// The same for a move to this path. Whether the object still holds
+/// what this device put there is for its hash to say.
 fn may_hold_an_unrecorded_upload(
     state_db: &DurableStateDb,
     target: &Path,
@@ -11625,10 +11631,11 @@ fn may_hold_an_unrecorded_upload(
             || (record.landed.iter()).any(|sent| hash.is_none_or(|hash| hash == sent))
                 && can_be_a_copy_of_an_upload(state_db, target, index.as_ref(), remote.into())
     });
-    ((is_on_record
+    let is_an_upload = (is_on_record
         || upload_that_landed_late(state_db, index.as_ref(), remote.into(), hash).is_some())
-        && a_download_may_leave(state_db, target, a_removal_counts))
-    .then_some(index)
+        && a_download_may_leave(state_db, target, a_removal_counts);
+    (is_an_upload || a_move_brought(state_db, target, index.as_ref(), remote.into(), hash))
+        .then_some(index)
 }
 
 /// Continuation of the check for an upload of this install: the hash
@@ -11666,7 +11673,7 @@ fn continue_download_own_write_check(
             message: format!("cannot read the hash of the remote file before download: {why}"),
         };
     };
-    if holds_an_unrecorded_upload_of_this_install(
+    if holds_an_older_state_of_the_file_here(
         state_db,
         &plan.local_path,
         index.as_ref(),
@@ -11686,8 +11693,8 @@ fn continue_download_own_write_check(
     }
 }
 
-/// The cloud object holds an upload of this device that the index did
-/// not record, and the local file was saved after it: the download
+/// The cloud object holds what this device put there, which the index
+/// did not record, and the local file was saved after it: the download
 /// ends with nothing fetched, and the upload of the local file is
 /// queued. The upload gate sends the file over the object, guarded, or
 /// records the pair when the file still holds those bytes. A local
@@ -11714,7 +11721,7 @@ fn send_the_local_save_instead(
     ) {
         Ok(_) => {
             crate::logging::info(
-                "The cloud holds an earlier upload of this device that the index did not record; the local file goes up instead of a download",
+                "The cloud holds an earlier state of this file that this device put there and the index did not record; the local file goes up instead of a download",
                 &[("path", local_path.display().to_string())],
             );
             PlanOutcome::Noop("the cloud holds an earlier upload of this device")
@@ -13663,6 +13670,7 @@ fn record_upload_index(
 ///
 /// Uploads and moves have op-ids of one form. An index row with the same
 /// content whose file left its name is what made the earlier try a move.
+/// That row can be gone, and the record of the move has the old name too.
 fn note_write_that_landed_before(
     app: &DaemonApp,
     env: &mut ExecutionEnv<'_>,
@@ -13691,10 +13699,14 @@ fn note_write_that_landed_before(
     {
         return;
     }
-    let row = match renamed_from(state_db, env, app, intent, plan, |_, _| true) {
-        Some((source, _)) => {
-            SyncedFile::moved(&source.path, &plan.local_path, FileDirection::Up, false)
-        }
+    let old_name = renamed_from(state_db, env, app, intent, plan, |_, _| true)
+        .map(|(source, _)| source.path)
+        .or_else(|| {
+            let asked = state_db.move_asked(plan.object_id.as_deref()?).ok()??;
+            asked.taken_from(cloud_op_id?).map(Path::to_path_buf)
+        });
+    let row = match old_name {
+        Some(old) => SyncedFile::moved(&old, &plan.local_path, FileDirection::Up, false),
         None => SyncedFile::transferred(
             &plan.local_path,
             FileDirection::Up,
@@ -16690,6 +16702,12 @@ fn upload_record(
     state_db.upload_record(local_path).ok().flatten()
 }
 
+/// Whether an upload of `local_path` has no recorded outcome. A record that only says what
+/// landed is no evidence for a removal ([`DurableStateDb::keep_what_an_upload_sent`]).
+fn an_upload_is_on_record(state_db: &DurableStateDb, local_path: &Path) -> bool {
+    upload_record(state_db, local_path).is_some_and(|record| !record.uploads.is_empty())
+}
+
 /// Records an upload of `local_path` before it goes out: its op-id and
 /// the content hash of what it sends. The tick that dispatches the
 /// upload writes the record, and the upload leaves once that tick is
@@ -16723,6 +16741,32 @@ fn record_upload(
     }
     state_db.set_upload_record(local_path, &uploads, now)?;
     Ok(())
+}
+
+/// The move `op_id` to `path` goes out, and the object that it takes along holds
+/// `content_hash`, as the file here does now. The record of the path keeps that, for a save
+/// that comes before the answer ([`a_move_brought`]). It is no upload: it proves nothing for
+/// a removal, and the provider has nothing to look for. It ends with the next row at the
+/// path.
+fn keep_what_a_move_takes(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    op_id: &str,
+    content_hash: &str,
+    now: SystemTime,
+) {
+    let kept = record_upload(state_db, path, op_id, content_hash, now)
+        .and_then(|()| state_db.keep_what_an_upload_sent(path, op_id));
+    if let Err(error) = kept {
+        // With none, a save before the answer gets a conflict copy.
+        crate::logging::warning(
+            "Could not record what a moved file holds",
+            &[
+                ("path", path.display().to_string()),
+                ("error", error.to_string()),
+            ],
+        );
+    }
 }
 
 /// The outcome of `local_path` is in its index row now, or the row is
@@ -16834,6 +16878,94 @@ fn holds_an_unrecorded_upload_of_this_install(
     has_the_tag
         || record.landed.iter().any(|sent| sent == cloud_hash)
             && can_be_a_copy_of_an_upload(state_db, local_path, index, tag)
+}
+
+/// Whether the cloud object at `local_path` holds what this device put there before, with
+/// no index row that says so: an upload ([`holds_an_unrecorded_upload_of_this_install`]),
+/// or a file that a move brought ([`a_move_brought`]). The file here is newer then.
+fn holds_an_older_state_of_the_file_here(
+    state_db: &DurableStateDb,
+    local_path: &Path,
+    index: Option<&crate::state_db::SyncIndexEntry>,
+    tag: CloudTag<'_>,
+    cloud_hash: &str,
+) -> bool {
+    holds_an_unrecorded_upload_of_this_install(state_db, local_path, index, tag, cloud_hash)
+        || a_move_brought(state_db, local_path, index, tag, Some(cloud_hash))
+}
+
+/// Whether the cloud object `tag` is at `local_path` by a move of this device whose answer
+/// was lost, and holds what the file here held then. Each save of the file since is newer
+/// than that. Nothing else pairs the two after a save: the file has another content than
+/// the row of its old name, and that row can be gone. Without `cloud_hash` the object can
+/// still hold something else.
+///
+/// Two records say so together. The one of the move has the object, its tag, and the file
+/// that asked, and no other file asked for the object. The one of the path has the content,
+/// and it goes with each row at the path: once the file had a row there, a file at that
+/// name can be another one. No other file of this device has the object now. While an upload
+/// of another file into the object has no outcome, its text can be on its way, and both
+/// stay.
+fn a_move_brought(
+    state_db: &DurableStateDb,
+    local_path: &Path,
+    index: Option<&crate::state_db::SyncIndexEntry>,
+    tag: CloudTag<'_>,
+    cloud_hash: Option<&str>,
+) -> bool {
+    let (None, Some(id), Some(op_id)) = (index, tag.id, tag.op_id) else {
+        return false;
+    };
+    let Some(record) = upload_record(state_db, local_path) else {
+        return false;
+    };
+    let mut held = record.landed.iter();
+    held.any(|held| cloud_hash.is_none_or(|hash| hash == held))
+        && crate::remote_move::is_at(local_path, false)
+        && state_db.move_asked(id).is_ok_and(|asked| {
+            asked.is_some_and(|asked| {
+                asked.has_the_tag(op_id) && !asked.is_for_another_file_than(local_path)
+            })
+        })
+        && matches!(
+            another_file_has_the_object(state_db, local_path, tag),
+            Ok(false)
+        )
+        && matches!(state_db.another_upload_is_asked(id, &record), Ok(false))
+}
+
+/// Whether the index has the object of a move to `path` for another file than the one that
+/// moved: neither at `path` nor at the name that the move took it from. That file got it by
+/// a later move, and an earlier one brought the object back.
+fn another_file_has_the_object(
+    state_db: &DurableStateDb,
+    path: &Path,
+    tag: CloudTag<'_>,
+) -> Result<bool, StateDbError> {
+    let (Some(id), Some(op_id)) = (tag.id, tag.op_id) else {
+        return Ok(false);
+    };
+    let Some((has_it, _)) = state_db.path_of_remote_id(id)? else {
+        return Ok(false);
+    };
+    let asked = state_db.move_asked(id)?;
+    let old_name = asked.as_ref().and_then(|asked| asked.taken_from(op_id));
+    Ok(has_it != path && old_name != Some(has_it.as_path()))
+}
+
+/// The look of an upload takes the row of another file that has the object at `path`
+/// ([`send_again_what_lost_its_object`]). Nothing would tell of that file then, so what a
+/// move kept for the file at `path` goes first. A line next to a row is of an upload, and
+/// stays.
+fn forget_what_another_file_took(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    tag: CloudTag<'_>,
+) -> Result<(), StateDbError> {
+    if another_file_has_the_object(state_db, path, tag)? && state_db.sync_index(path)?.is_none() {
+        state_db.forget_what_landed(path)?;
+    }
+    Ok(())
 }
 
 /// Whether the cloud object `tag` can be a copy of one that an upload of `local_path` went
@@ -21941,6 +22073,119 @@ mod tests {
                 let wanted = stays || (an_earlier_one && the_earlier_stays);
                 assert_eq!(left, wanted, "{answer:?}, an earlier one: {an_earlier_one}");
             }
+        }
+    }
+
+    /// Only what this device put at the name, and what no row there replaced, is older than
+    /// the file.
+    #[test]
+    fn a_save_is_newer_than_what_a_move_brought_and_than_nothing_else() {
+        type Then = fn(&mut DurableStateDb, &Path);
+        let nothing: Then = |_, _| ();
+        let orders: [(&str, &str, &str, Then, bool); 10] = [
+            ("the object of the move", "op-1", "hash", nothing, true),
+            ("another tag", "op-2", "hash", nothing, false),
+            ("another content", "op-1", "other", nothing, false),
+            (
+                "another file asked for it too",
+                "op-1",
+                "hash",
+                |db, path| {
+                    let other = path.with_file_name("other.txt");
+                    (db.record_move_asked("id-1", "op-3", (path, &other), timestamp_ms(1)))
+                        .expect("a move");
+                },
+                false,
+            ),
+            (
+                "another file has it",
+                "op-1",
+                "hash",
+                |db, path| {
+                    let other = path.with_file_name("other.txt");
+                    (db.rekey_sync_index(&path.with_file_name("old.txt"), &other))
+                        .and_then(|()| db.set_sync_index_remote_id(&other, "id-1"))
+                        .expect("a move with an answer");
+                },
+                false,
+            ),
+            (
+                "another file had it, and the last look took its row",
+                "op-1",
+                "hash",
+                |db, path| {
+                    let other = path.with_file_name("other.txt");
+                    let tag = CloudTag {
+                        id: Some("id-1"),
+                        op_id: Some("op-1"),
+                        is_of_a_move: true,
+                    };
+                    (db.rekey_sync_index(&path.with_file_name("old.txt"), &other))
+                        .and_then(|()| db.set_sync_index_remote_id(&other, "id-1"))
+                        .and_then(|()| forget_what_another_file_took(db, path, tag))
+                        .and_then(|()| db.remove_sync_index(&other))
+                        .expect("a move with an answer, and a look");
+                },
+                false,
+            ),
+            (
+                "an upload is on its way into it",
+                "op-1",
+                "hash",
+                |db, _| {
+                    (db.record_upload_asked("id-1", "op-4", "hash", "text", timestamp_ms(1)))
+                        .expect("an upload");
+                },
+                false,
+            ),
+            (
+                "the file had a row there",
+                "op-1",
+                "hash",
+                |db, path| {
+                    db.rekey_sync_index(&path.with_file_name("old.txt"), path)
+                        .expect("the row follows");
+                    db.remove_sync_index(path).expect("the row goes");
+                },
+                false,
+            ),
+            (
+                "the file is gone",
+                "op-1",
+                "hash",
+                |_, path| std::fs::remove_file(path).expect("removal"),
+                false,
+            ),
+            (
+                "a save of the file did not land",
+                "op-1",
+                "hash",
+                |db, path| {
+                    (db.record_upload_asked("id-1", "op-5", "hash", "text", timestamp_ms(1)))
+                        .and_then(|()| record_upload(db, path, "op-5", "text", timestamp_ms(1)))
+                        .expect("a try");
+                },
+                true,
+            ),
+        ];
+        for (what, op_id, cloud_hash, then, is_older) in orders {
+            let mut fixture = Fixture::new();
+            let [old, new] = ["old.txt", "new.txt"].map(|name| fixture.local_root.join(name));
+            std::fs::write(&new, b"a save since").expect("file");
+            seed_synced_index(&mut fixture, &old, b"the text");
+            let now = timestamp_ms(0);
+            let state_db = &mut fixture.state_db;
+            (state_db.record_move_asked("id-1", "op-1", (&old, &new), now)).expect("the move");
+            keep_what_a_move_takes(state_db, &new, "op-1", "hash", now);
+            then(state_db, &new);
+            let tag = CloudTag {
+                id: Some("id-1"),
+                op_id: Some(op_id),
+                is_of_a_move: true,
+            };
+            let holds =
+                holds_an_older_state_of_the_file_here(state_db, &new, None, tag, cloud_hash);
+            assert_eq!(holds, is_older, "{what}");
         }
     }
 

@@ -2438,6 +2438,32 @@ first. When it looks at the old name before that, it cannot tell the
 rename from its own late move: the file goes up again one time, and both
 names stay.
 
+**A save after such a move.** The cloud made the move, and the user saved
+the file before this device heard so. The two texts differ now, and so do the
+file and the row of its old name, which can be gone too. So the tick that sends
+a move also writes the content hash of the file into the record of its new
+path, the one that an upload with no outcome has too
+(`upload.unrecorded.<hash of the path>`). Where this device meets an object at
+the name of a file that has no row, in the look of an upload or in the plan of
+a download, it asks both records. The save goes over the object, guarded, when
+all of this holds:
+
+- the object is the one of the move and has its op-id;
+- each move on record for the object was for the file at this name, and the index
+  has the object for no other file. A later move can have its answer while an
+  earlier one still lands;
+- the object holds the content that the record of the path has;
+- no upload of another file into the object has an open outcome. Its text can be
+  on its way into it.
+
+When another device changed the object in that time, its content or its op-id
+differs, and both texts stay. The same when the save itself failed five times: a
+path keeps its last four tries. The record of the path goes with each row at the
+path, in the same write. That matters: once the file had a row there, a new
+file can have its name, and the old one can come back from the trash of Google
+Drive. Both stay then. The content alone, with no op-id, is no evidence for a
+deletion.
+
 *What a user can see.* The object under the name of the copy holds the new
 text, so the copy ends as two files, one of them a conflict copy with the
 old text. A copy that the user removed in that moment comes back with the
@@ -5610,7 +5636,7 @@ Two enabled profiles may have the same local root: each sends it to its own clou
   - A removal gives `removed` with its cause. Each file of a removed folder gives a row, and the emptied folder gives none. Only a folder that a `pull-only` mirror takes from this device as a whole gives one row for all that it held.
   - Two sides that hold the same bytes already, a change of only the mode or the time, a new folder, and an object of the operating system that Vapor clears out of a folder give no row: nothing that the user made was sent.
   - An upload that landed and whose answer was lost gives its row when the retry finds the object: the op-id on the object names the intent that wrote it, and when. A scan that meets an object of an older intent, as after a loss of the index, gives none.
-  - A rename whose answer was lost gives its `moved` row when the retry finds the index row under the old name. When the changes feed named the move first, or the deletion of the old name ran first, nothing holds the old name any more: a file then shows as an upload of the new name, and a folder gives no row. A folder that another device gave the same new name gives none either.
+  - A rename whose answer was lost gives its `moved` row when the retry finds the index row under the old name. When the changes feed named the move first, or the deletion of the old name ran first, that row is gone. In `two-way` the record of the move still has the old name of a file. In `push-only` nothing holds it: a file then shows as an upload of the new name. A folder gives no row then. A folder that another device gave the same new name gives none either.
   - A removal in the cloud whose answer was lost gives no row: the retry finds no object, and nothing is left that says who removed it.
 - The throttle reason belongs to the state that the status shows. A relaxation inside the minimum time of a state keeps that state (§User resource budgets). While it holds, the reason is the one for which the state was entered or last kept, in the past tense, with a note that the state is held for a few more seconds. The reason of the state that comes next shows when that state does. A change of the cause, or of whether the state is held, publishes the status again at once.
 - The status says what does not sync for now, and why, besides what the queue holds. It counts the folders on another volume than their sync folder (§Directory and symlink semantics), on this device and in a cloud folder on a disk, and names the first ten: a folder of this device by its path here, a folder of the cloud side by its path in the cloud folder, never by the path that it would have on this device. A whole-scope scan counts them again; a scan of one folder counts again what is at or under that folder, so a disk that left it leaves the count. No event says that a disk came or left, so a worker also checks at the pace of the root checks (15 seconds) that each folder is still on another volume, and finds a disk mounted inside the local root by the list of the mounts; a folder whose disk left is scanned, so what the disk hid syncs then, not at the next daily scan. The check judges a folder by its device, as the walk does: a mount of a folder of the same device (a bind mount) is no disk, a folder that cannot be read keeps its place, and while the local root is held for a decision the check changes nothing. It also counts the files that wait for their writer: a file whose writes never pause as long as its quiet window, on this device in the debounce, in the cloud folder in the changes feed of the provider. Such a file has no queue row. It counts once it has waited longer than the longest quiet window (`MAX_DEBOUNCE_WINDOW_MILLIS`, 8 seconds), so a file that is written for a moment never counts, and only while its writes go on: a file that waits in the debounce for another reason (the ignore rules being read again) does not count. Both counts are read from memory on the tick thread: the debounce map, and the list of paths that the feed stores at the end of each poll (`Provider::files_waiting_for_writer`). The engine leaves out of both counts the paths that it would not sync (an ignore rule, a disk on this device), and counts no cloud file while it does not poll the feed (a pause, `Suspended`, a root that is away), because the list is then as old as the last poll. `vapor ignored` lists every folder on another volume of this device with its own walk, and the folders of the cloud side that the daemon names.

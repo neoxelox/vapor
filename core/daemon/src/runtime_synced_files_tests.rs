@@ -188,7 +188,7 @@ fn a_file_renamed_here_is_one_row_also_when_only_the_case_changed() {
 }
 
 #[test]
-fn a_rename_whose_answer_was_lost_is_one_row_with_the_old_name_while_the_index_has_it() {
+fn a_rename_whose_answer_was_lost_is_one_row_with_the_old_name_while_vapor_knows_it() {
     for sync_mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
         let lost = Some(MoveFault::MadeAndTheAnswerLost);
         assert_eq!(
@@ -196,13 +196,13 @@ fn a_rename_whose_answer_was_lost_is_one_row_with_the_old_name_while_the_index_h
             ["renamed report.txt to final.txt in the cloud"],
             "{sync_mode:?}"
         );
-        // The feed of this cloud named the move before the retry. The two
-        // sides are compared and hold the same content: nothing changed.
+        // The feed of this cloud named the move before the retry, and the index
+        // has the old name no more. In `two-way` the record of the move has it.
         assert_eq!(
             rows_of_a_rename_here(sync_mode, false, "final.txt", lost),
             match sync_mode {
-                SyncMode::PushOnly => vec!["uploaded final.txt"],
-                _ => Vec::new(),
+                SyncMode::PushOnly => ["uploaded final.txt"],
+                _ => ["renamed report.txt to final.txt in the cloud"],
             },
             "{sync_mode:?}"
         );
