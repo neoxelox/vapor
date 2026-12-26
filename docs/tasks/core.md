@@ -844,40 +844,6 @@ Vapor's trash off, such a file is gone at once.
       and the text is in the trash (coordinator, 2026-12-25). Done when a
       test forces the order and both files stay, one of them as a conflict
       copy. 2026-12-25.
-- [ ] P-276 (fault) Join two folders of one name also when the second one was
-      made while a check ran. Google Drive only. Google Drive can hold two
-      folders of one name, and Vapor joins them: the device that made the later
-      one moves its files into the first one. In one rare order nobody does.
-      The files of this device are then in the later folder, and the path
-      stands for the first one. They stay on this device, but they do not sync
-      any more (`docs/architecture/data-flow.md`, "Two objects of one name in
-      the cloud").
-      The order: the create of a new folder gets no answer. The next try looks,
-      finds no folder, and makes one. Between that look and that create, some
-      tenths of a second, a folder of the name appears: the first create, which
-      Google Drive made seconds late, or the one of another device. And a check
-      of earlier creates began before the second create, and still sends
-      requests after it.
-      The cause, from reading the code and one log: `check_names` in
-      `core/providers/src/gdrive/twins.rs` reads the folder above one time, and
-      then judges the records name by name, with more requests in between. It
-      takes the records of a name only when it comes to it. The name is on its
-      list for the first create, so it also finds the record of the second
-      folder, and the old read says "not there". The look by its id finds the
-      folder, and the record ends. Nothing joins the two any more.
-      What a user sees: an edit of these files waits, and Google Drive shows two
-      folders of one name that the user did not make. To end it, move the files
-      in Google Drive from the second folder into the first one. The pair counts
-      as a young one for 10 minutes. After that, the next whole scan asks about
-      the name.
-      Seen in 1 of about 2,400 runs of programs that were red before, all with
-      many lost answers (15007124, order 23187451). The repair that fits is
-      about five lines in `check_names`: note the keys of the records right
-      before `read_names`, and let the list `records` in the loop take only
-      these. A newer record stays, and the next poll checks it with a read of
-      its own. After the first release. Done when a test makes the second
-      folder while a check of the first create runs, and at the end one folder
-      holds all files on both sides. 2026-12-25.
 - [ ] P-253 (fault) Keep a file that the user renames and renames back while the
       answer of the move is lost, where the cloud gives files no id. The cloud
       folder on a disk is such a cloud. It needs one device, and nobody removes a
@@ -2252,15 +2218,6 @@ Vapor's trash off, such a file is gone at once.
       a try failed. First write that reason into the log of the daemon, for
       each provider. Done when a run names the reason, and the edits of S298
       arrive with no wait of minutes. 2026-12-26.
-- [ ] P-297 (fault) Bring the younger of two cloud files of one name back when the older
-      one gives the name free. Google Drive only. Two files in one folder have one name,
-      so Vapor syncs the older one and asks about the name. Then somebody removes the
-      older one or gives it another name. The younger one has the name alone now, but it
-      does not come to this device before the next whole scan, which can be a day away.
-      Nothing leaves Google Drive. Seen on the test account: three minutes after the name
-      was free, the file was not here.
-      Done when the word of the feed about the older file brings the younger one down with
-      no scan. 2026-12-26.
 
 ### A question, the status, or an ignore rule is not right
 
@@ -2409,12 +2366,6 @@ Vapor's trash off, such a file is gone at once.
       Done when such work ends or waits with the question about the file and the folder,
       with no failed piece of work, and a test with an older folder proves it. The
       message stays for a real Google document. 2026-12-26.
-- [ ] P-298 (fault) End the question about two cloud files of one name when only one of
-      them has the name. Google Drive only. The question stays open in the app until the
-      next whole scan, although nothing is left to decide. Seen on the test account, for
-      three minutes. It belongs to P-297: the same word of the feed can end both.
-      Done when the question goes with the second name, and stays while both have it.
-      2026-12-26.
 
 ### Speed
 

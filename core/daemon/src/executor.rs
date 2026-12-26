@@ -4726,6 +4726,7 @@ impl StagedExecutor {
                                 None,
                                 now,
                             );
+                            look_at_the_old_place(state_db, outcome.remote_id.as_deref(), now)?;
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
@@ -12038,6 +12039,8 @@ fn record_unchanged_remote(
             return Ok(());
         }
         record_remote_id(state_db, local_path, remote_id);
+        look_at_the_old_place(state_db, remote_id, now)
+            .map_err(|error| format!("cannot ask for a look at the old name of a file: {error}"))?;
     }
     let local_changed =
         local.is_ok_and(|metadata| metadata.is_file() && !index.is_the_file(&metadata));
@@ -14650,6 +14653,28 @@ fn record_remote_id(state_db: &mut DurableStateDb, local_path: &Path, remote_id:
             &[("error", error.to_string())],
         );
     }
+}
+
+/// The file at the path of the cloud object `id` holds what the object holds: it
+/// came down, or the same bytes were there. Another file here that synced with
+/// this object stands under its old name still, and nothing but a whole scan asks
+/// for that one. Its removal looks where the object is now, and keeps an edit.
+fn look_at_the_old_place(
+    state_db: &mut DurableStateDb,
+    id: Option<&str>,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let removals: Vec<_> = (state_db.files_displaced_from(id)?.into_iter())
+        .map(|old| (old, PendingIntentKind::ApplyRemoteDelete, now))
+        .collect();
+    if !removals.is_empty() {
+        let source = crate::safeguards::IntentSource::Fresh;
+        state_db.enqueue_intents_coalesced(&removals, source)?;
+    }
+    Ok(())
 }
 
 /// Asks for the comparison of `folder`: this device has another one at its path
