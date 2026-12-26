@@ -187,6 +187,10 @@ fn ensure_notices(ctx: &Ctx) -> Result<(), Failure> {
         "the notices in the app do not hold the licence of the Phosphor icons"
     );
     ensure!(
+        head.contains("Google Drive is a trademark of Google"),
+        "the notices in the app do not hold the line about the trademark of Google Drive"
+    );
+    ensure!(
         !rust.is_empty(),
         "the notices in the app do not hold the notices of the Rust crates"
     );

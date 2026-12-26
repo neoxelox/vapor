@@ -4,6 +4,8 @@
 //! the daemon. Each question is one that the daemon asks about the two sync
 //! folders of the guest, and that text and the answers are the CLI's own.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
@@ -104,7 +106,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V164",
             name: "answers-in-the-smallest-window",
-            proves: "in the smallest main window each of three answers shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window",
+            proves: "in the smallest main window each of three answers shows its whole text and stays inside the window, and an answer that names a device with a long name takes more lines",
             guest: GuestKind::Shared(Start::Profile),
             run: answers_in_the_smallest_window,
         },
@@ -274,8 +276,9 @@ fn wait_message(ctx: &Ctx, key: &str) -> Result<(), Failure> {
 }
 
 /// Waits until Review in the sidebar has the count of `count` questions, or
-/// none with 0. Its count follows its name.
-pub fn wait_count(ctx: &Ctx, count: usize) -> Result<(), Failure> {
+/// none with 0. Its count follows its name. An answer in the app shows at
+/// once, and what another command changed with the next read of the timer.
+pub fn wait_count(ctx: &Ctx, count: usize, limit: Duration) -> Result<(), Failure> {
     let name = ctx.copy.get("nav_review")?;
     let expected = match count {
         0 => name.to_string(),
@@ -285,7 +288,7 @@ pub fn wait_count(ctx: &Ctx, count: usize) -> Result<(), Failure> {
         .wait(
             SIDEBAR_DECISIONS,
             Some(MAIN_WINDOW),
-            STATUS_TIMEOUT,
+            limit,
             &format!("the sidebar to say \"{expected}\""),
             |node| node.text() == expected,
         )
@@ -431,11 +434,11 @@ fn decisions_count(ctx: &mut Ctx) -> Result<(), Failure> {
     for question in &open {
         wait_row(ctx, question)?;
     }
-    wait_count(ctx, 2)?;
+    wait_count(ctx, 2, READ_TIMEOUT)?;
     ctx.shot("two-questions")?;
     for (question, left) in open.iter().zip([1, 0]) {
         answer(ctx, question, file_of(question)?)?;
-        wait_count(ctx, left)?;
+        wait_count(ctx, left, READ_TIMEOUT)?;
     }
     wait_message(ctx, "decisions_empty_title")?;
     ctx.shot("no-question")?;
@@ -514,14 +517,14 @@ fn decisions_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     select_profile(ctx, HOME)?;
     open_decisions(ctx)?;
     wait_row(ctx, &question)?;
-    wait_count(ctx, 1)?;
+    wait_count(ctx, 1, READ_TIMEOUT)?;
     ctx.shot("home-has-one")?;
 
     select_profile(ctx, WORK)?;
     ctx.app()
         .wait_gone(&part("title", &question), Some(MAIN_WINDOW))?;
     wait_message(ctx, "decisions_empty_title")?;
-    wait_count(ctx, 0)?;
+    wait_count(ctx, 0, READ_TIMEOUT)?;
     ctx.shot("work-has-none")?;
 
     select_profile(ctx, HOME)?;
@@ -533,7 +536,7 @@ fn decisions_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         "decisions_profile_off_title",
         STATUS_TIMEOUT,
     )?;
-    wait_count(ctx, 0)?;
+    wait_count(ctx, 0, READ_TIMEOUT)?;
     ctx.shot("home-is-off")
 }
 
@@ -886,13 +889,51 @@ fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // Smaller than any window: the main window takes its smallest size.
     let resized = ctx.app().resize_window(MAIN_WINDOW, [1, 1]);
-    let shown =
-        resized.and_then(|_| answers_show_their_whole_text(ctx, &question, &in_one_line, size));
+    let shown = resized
+        .and_then(|_| answers_show_their_whole_text(ctx, &question, &in_one_line, size))
+        .and_then(|()| a_long_answer_takes_more_lines(ctx));
     let shot = ctx.shot("the-smallest-window");
     // The next scenario in this guest gets the window as it was, also
     // after a failure.
     let restored = ctx.app().resize_window(MAIN_WINDOW, size);
     shown.and(shot).and(restored.map(drop))
+}
+
+/// The id of a device that no line of the smallest window can hold.
+const LONG_DEVICE: &str = "the-macbook-of-the-whole-family-in-the-living-room-on-the-first-floor";
+
+/// Asks about a file with a version of another device, whose answer names
+/// it, and fails when that answer is no higher than one of one line.
+fn a_long_answer_takes_more_lines(ctx: &mut Ctx) -> Result<(), Failure> {
+    make_conflicts(ctx, &["trip.txt"])?;
+    let copy = format!("trip~conflict-{LONG_DEVICE}-1750000000456.txt");
+    ctx.guest.sh_ok(&format!(
+        "echo 'from another device' > ~/{LOCAL_ROOT}/{copy}"
+    ))?;
+    ctx.vapor_ok("reconcile")?;
+    let question = wait_for(
+        STATUS_TIMEOUT,
+        "the question to have the version of the other device",
+        || {
+            let open = wait_question(ctx, DEFAULT, CONFLICT).ok()?;
+            option(&open, &copy).is_ok().then_some(open)
+        },
+    )?;
+    wait_row(ctx, &question)?;
+    let sizes = answer_sizes(ctx, &question)?;
+    ctx.note(format!("with a long name: {sizes:?}"));
+    let height = |is_long: bool| {
+        sizes
+            .iter()
+            .filter(|(label, _)| label.contains(LONG_DEVICE) == is_long)
+            .map(|(_, [_, height])| *height)
+            .max()
+    };
+    ensure!(
+        height(true) > height(false).map(|line| line + line / 2),
+        "the answer with a long name has one line: {sizes:?}"
+    );
+    Ok(())
 }
 
 /// Fails for an answer that got narrower than its one line and did not

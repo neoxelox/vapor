@@ -58,8 +58,8 @@ Where it lives today:
   for; the app never overrides that with a tint of its own.
 - `VaporConstants.Brand` (`apps/macos/Sources/VaporCore/VaporConstants.swift`)
   is the copy code reads: the hex and the sRGB components. The app's
-  `NSColor.vaporPrimary` and `Color.vaporPrimary` derive from it, and
-  every in-app highlight that used to be the system orange uses them.
+  `NSColor.vaporPrimary` derives from it, and so does the accent of the
+  app, `Color.vaporAccent`.
 - The menu bar mark turns this colour while Vapor is waiting on the user
   (below).
 - `marks/vapor-mark-orange.svg`, the favicons, and the masters under

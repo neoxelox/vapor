@@ -19,9 +19,9 @@ use super::app::{CLOSE_BUTTON, finder_to_the_front};
 use super::keychain::{FAKE_CLIENT_ID, FAKE_CLIENT_SECRET};
 use super::setup::open_add_profile;
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, PAGE_TITLE, PROCESS_TIMEOUT, PROFILE_NAME,
-    READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_CANCEL, SETUP_WINDOW,
-    STATUS_TIMEOUT, Scenario, SettingsPage, Start,
+    CLOUD_ROOT, Ctx, DIAGNOSTICS_STATUS_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW, PAGE_TITLE,
+    PROCESS_TIMEOUT, PROFILE_NAME, READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
+    SETUP_CANCEL, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsPage, Start,
 };
 use crate::scenarios::window::{profile_state, wait_profile_state};
 use crate::ui::{self, Node};
@@ -500,12 +500,13 @@ fn settings_pages(ctx: &mut Ctx) -> Result<(), Failure> {
         (SettingsPage::Performance, IDLE_BOOST, "performance"),
         (SettingsPage::Ignored, SETTINGS_USE_GITIGNORE, "ignored"),
         (SettingsPage::Trash, TRASH_ENABLED, "trash"),
+        (SettingsPage::Help, DIAGNOSTICS_STATUS_DETAIL, "help"),
     ] {
         ctx.settings_page(page)?;
         ctx.app().wait_for(control, Some(MAIN_WINDOW))?;
         ctx.shot(step)?;
     }
-    Ok(())
+    ctx.settings_page(SettingsPage::First)
 }
 
 /// What a slider says, as the whole percent that it shows.

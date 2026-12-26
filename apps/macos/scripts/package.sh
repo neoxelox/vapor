@@ -359,7 +359,7 @@ iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
   echo
   cat "$PHOSPHOR_LICENSE"
   echo
-  echo "Google Drive and the Google Drive logo are trademarks of Google LLC."
+  echo "Google Drive is a trademark of Google Inc. Use of this trademark is subject to Google Permissions."
   echo
   echo "$rust_notices"
 } >"$resources_dir/Acknowledgments.txt"

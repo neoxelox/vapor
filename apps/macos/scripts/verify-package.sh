@@ -55,6 +55,8 @@ grep -qF "Lucide (https://lucide.dev)" "$work/icons.txt" && grep -q "ISC License
 grep -qF "Phosphor (https://phosphoricons.com)" "$work/icons.txt" \
   && grep -q "Phosphor Icons" "$work/icons.txt" \
   || fail "the notices in the installer do not hold the licence of the Phosphor icons"
+grep -q "Google Drive is a trademark of Google" "$work/icons.txt" \
+  || fail "the notices in the installer do not hold the line about the trademark of Google Drive"
 grep -qx "Rust crates" "$notices" \
   || fail "the notices in the installer do not hold the notices of the Rust crates"
 for linked in clap ring rusqlite; do

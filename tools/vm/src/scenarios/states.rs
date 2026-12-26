@@ -394,7 +394,7 @@ fn needs_answer(ctx: &mut Ctx) -> Result<(), Failure> {
         "headline_question_one_way",
         READ_TIMEOUT,
     )?;
-    wait_count(ctx, 1)?;
+    wait_count(ctx, 1, STATUS_TIMEOUT)?;
     ctx.shot("question-waits")
 }
 

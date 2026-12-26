@@ -578,7 +578,7 @@ case "resize":
 case "click":
   // The button goes down only where macOS has the control itself. It
   // is down for the hold. With `--until` it also stays down until that
-  // control, one inside the clicked control, is on the screen. With
+  // control of the app is on the screen. With
   // `--stop-at` the click stops the app, at the moment the app adds the
   // text to the file, and SIGCONT lets it go on.
   let element = locate(rest)
@@ -613,7 +613,8 @@ case "click":
   usleep(hold * 1000)
   var appeared = until == nil
   while let until, !appeared, milliseconds(since: start) < Int(untilSeconds * 1000) {
-    appeared = first(until, under: [element]).flatMap(frame).map { $0.height > 0 } ?? false
+    let shown = first(until, under: [element] + roots(of: pid(of: rest[0])))
+    appeared = shown.flatMap(frame).map { $0.height > 0 } ?? false
   }
   if stopWatch != nil {
     runInRealTime()

@@ -293,8 +293,8 @@ impl<'a> Ui<'a> {
         self.click_until(selector, within, None)
     }
 
-    /// The same click, with the button down until `until`, a control
-    /// inside the clicked one, is on the screen too.
+    /// The same click, with the button down until `until`, a control of
+    /// the app, is on the screen too.
     pub fn click_until(
         &self,
         selector: &str,

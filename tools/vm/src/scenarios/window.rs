@@ -320,7 +320,9 @@ fn profile_that_needs_you(ctx: &mut Ctx) -> Result<(), Failure> {
     open_switcher(ctx)?;
     wait_listed(ctx, HOME, "sync_state_needs_you_label")?;
     ctx.shot("switcher-marks-home")?;
-    // A window that is open stays on its profile.
+    // The app knows of it now, and a window that is open stays on its
+    // profile.
+    wait_switcher(ctx, WORK.1)?;
     choose_profile(ctx, WORK)?;
 
     close_main_window(ctx)?;
@@ -399,6 +401,17 @@ fn no_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().lacks(SWITCHER, Some(MAIN_WINDOW))
             && ctx.app().lacks(OVERVIEW_PAUSE, Some(MAIN_WINDOW)),
         "with no profile there is nothing to switch and nothing to pause"
+    );
+    let folders: Vec<String> = ctx
+        .app()
+        .tree()?
+        .into_iter()
+        .filter_map(|node| node.id)
+        .filter(|id| id.starts_with("overview.profile-"))
+        .collect();
+    ensure!(
+        folders.is_empty(),
+        "with no profile Home shows a folder: {folders:?}"
     );
     ctx.shot("no-profile")
 }

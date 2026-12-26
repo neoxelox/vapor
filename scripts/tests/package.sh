@@ -13,7 +13,7 @@ EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
 NOTICES=Contents/Resources/Acknowledgments.txt
 LIBRARY_NOTICES=Contents/Resources/Acknowledgments-RustStandardLibrary.html
 LUCIDE_PART='Lucide (https://lucide.dev): the glyphs.\n\nISC License\n\n'
-ICONS_PART="${LUCIDE_PART}Phosphor (https://phosphoricons.com): the icons.\n\nCopyright (c) 2023 Phosphor Icons\n\n"
+ICONS_PART="${LUCIDE_PART}Phosphor (https://phosphoricons.com): the icons.\n\nCopyright (c) 2023 Phosphor Icons\n\nGoogle Drive is a trademark of Google Inc.\n\n"
 CRATES_PART='Rust crates\n\nclap 4.5.50: MIT OR Apache-2.0 [MIT]\nring 0.17.14: Apache-2.0 AND ISC [Apache-2.0 AND ISC]\nrusqlite 0.37.0: MIT [MIT]\n'
 ENTITLEMENT="com.apple.security.cs.disable-library-validation"
 

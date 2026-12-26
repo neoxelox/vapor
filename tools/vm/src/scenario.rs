@@ -608,10 +608,11 @@ impl<'a> Ctx<'a> {
     /// opens with the press and stays after the release.
     /// [`Ctx::open_menu`] leaves the pointer out.
     pub fn click_menu_open(&self) -> Result<Node, Failure> {
-        let pressed = self
-            .app()
-            .holding(Some(LONG_PRESS))
-            .click(MENU_BAR_ITEM, None)?;
+        let pressed = self.app().holding(Some(LONG_PRESS)).click_until(
+            MENU_BAR_ITEM,
+            None,
+            Some(MENU_OPEN),
+        )?;
         wait_until(
             ui::APPEAR_TIMEOUT,
             &format!("the menu of Vapor to open after {}", pressed.press_text()),
@@ -640,7 +641,7 @@ impl<'a> Ctx<'a> {
             return Ok(());
         }
         let clicked = self.app().click(MENU_BAR_ITEM, None)?;
-        self.wait_menu_closed(&clicked)
+        self.wait_menu_closed(&clicked, false)
     }
 
     /// Opens the menu, clicks a control, and waits until the menu has
@@ -648,15 +649,17 @@ impl<'a> Ctx<'a> {
     pub fn click_menu_item(&self, selector: &str) -> Result<Node, Failure> {
         self.open_menu()?;
         let clicked = self.app().click(selector, Some(MENU))?;
-        self.wait_menu_closed(&clicked)?;
+        self.wait_menu_closed(&clicked, selector == MENU_QUIT)?;
         Ok(clicked)
     }
 
-    pub fn wait_menu_closed(&self, clicked: &Node) -> Result<(), Failure> {
+    /// An app that is gone has no menu. That is an answer only after Quit,
+    /// and a crash everywhere else.
+    fn wait_menu_closed(&self, clicked: &Node, ends_the_app: bool) -> Result<(), Failure> {
         wait_until(
             ui::APPEAR_TIMEOUT,
             &format!("the menu of Vapor to close after {}", clicked.press_text()),
-            || !self.menu_is_open().unwrap_or(false),
+            || !self.menu_is_open().unwrap_or(!ends_the_app),
         )
     }
 

@@ -1,7 +1,6 @@
 # The Mac app: a new design
 
-Status: agreed. The code is written. The first build, the tests, and the
-judgement of the owner are open.
+Status: built. The judgement of the owner about the look is open.
 
 ## Goal
 

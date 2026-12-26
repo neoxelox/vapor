@@ -11,9 +11,9 @@ use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use super::decisions::{make_conflicts, wait_row};
 use crate::scenario::{
-    Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_STATUS, READ_TIMEOUT, SETTINGS_BACK,
-    SIDEBAR_DECISIONS, SIDEBAR_OVERVIEW, SIDEBAR_SETTINGS, STATUS_TIMEOUT, Scenario, SettingsPage,
-    Start,
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_STATUS, READ_TIMEOUT,
+    SETTINGS_BACK, SIDEBAR_DECISIONS, SIDEBAR_OVERVIEW, SIDEBAR_SETTINGS, STATUS_TIMEOUT, Scenario,
+    SettingsPage, Start,
 };
 use crate::ui::{self, Node};
 
@@ -59,9 +59,9 @@ fn every_place(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_until(STATUS_TIMEOUT, "the files to sync", || {
         ctx.status()
             .is_some_and(|status| status["queued"].as_u64() == Some(0))
-            && ctx
-                .guest
-                .succeeds("test -f \"$HOME/VaporTest/cloud/Rental Agreement.pdf\"")
+            && ctx.guest.succeeds(&format!(
+                "test -f \"$HOME/{CLOUD_ROOT}/Rental Agreement.pdf\""
+            ))
     })?;
     let result = in_both_themes(ctx);
     // The guest is shared: the next scenario gets the theme that it had.
@@ -71,6 +71,7 @@ fn every_place(ctx: &mut Ctx) -> Result<(), Failure> {
 fn in_both_themes(ctx: &mut Ctx) -> Result<(), Failure> {
     for (theme, is_dark) in THEMES {
         ui::set_dark(ctx.guest, is_dark)?;
+        wait_theme(ctx, is_dark)?;
         look_around(ctx, theme)?;
     }
     questions_in_both_themes(ctx)
@@ -95,6 +96,39 @@ fn questions_in_both_themes(ctx: &mut Ctx) -> Result<(), Failure> {
         shot_of_the_menu(ctx, &format!("{theme}-menu-asks"))?;
     }
     Ok(())
+}
+
+/// Prints the three colours of the first point of a picture. The head of the
+/// file says where the points start.
+const FIRST_POINT: &str = "import struct; d = open('/tmp/ground.bmp', 'rb').read(); \
+                           s = struct.unpack('<I', d[10:14])[0]; print(*d[s:s + 3])";
+
+/// Waits until the window, which is open since the last theme, has the ground
+/// of this one: a point under the places in the sidebar is dark or light.
+fn wait_theme(ctx: &Ctx, is_dark: bool) -> Result<(), Failure> {
+    ctx.open_main_window()?;
+    let [x, y, _, height] = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
+    let point = format!("{},{},1,1", x + 90, y + height - 100);
+    wait_until(
+        READ_TIMEOUT,
+        &format!(
+            "the window to be {}",
+            if is_dark { "dark" } else { "light" }
+        ),
+        || {
+            ctx.guest
+                .sh_ok(&format!(
+                    "screencapture -x -R{point} -t bmp /tmp/ground.bmp && python3 -c \"{FIRST_POINT}\""
+                ))
+                .is_ok_and(|bytes| {
+                    let parts: Vec<u8> = bytes
+                        .split_whitespace()
+                        .filter_map(|byte| byte.parse().ok())
+                        .collect();
+                    parts.len() == 3 && parts.iter().all(|part| (*part < 128) == is_dark)
+                })
+        },
+    )
 }
 
 fn look_around(ctx: &mut Ctx, theme: &str) -> Result<(), Failure> {
