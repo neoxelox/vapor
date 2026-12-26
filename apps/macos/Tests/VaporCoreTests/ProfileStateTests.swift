@@ -267,7 +267,7 @@ func aDaemonWithNoAnswerIsCheckedOnlyWhileAnotherReadFollows() {
   // that is no stop, also when no read follows.
   #expect(
     install(reading(.restartDeferred(7.2), nil))
-      == .init(.checking, "The next start waits 8 s. Vapor does it by itself."))
+      == .init(.checking, "Vapor starts again in 8 seconds."))
 
   let pause = install(reading(.crashLoopPaused, nil))
   #expect(pause.syncState == .needsYou, "only the user ends the pause")

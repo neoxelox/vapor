@@ -35,6 +35,8 @@ pub struct Node {
     pub title: Option<String>,
     pub desc: Option<String>,
     pub value: Option<String>,
+    /// What the control shows under the pointer after a moment.
+    pub help: Option<String>,
     pub enabled: Option<bool>,
     /// `x, y, width, height` in screen points.
     pub frame: Option<[i64; 4]>,
@@ -213,6 +215,23 @@ impl<'a> Ui<'a> {
     /// that does not run, or a driver that fails, is not an answer.
     pub fn lacks(&self, selector: &str, within: Option<&str>) -> bool {
         matches!(self.find(selector, within), Ok(None))
+    }
+
+    /// Whether a control says `text` and no more. macOS gives the words of a
+    /// heading as its label, and those of any other text as its value.
+    pub fn says(&self, text: &str, within: Option<&str>) -> bool {
+        ["value", "desc"]
+            .iter()
+            .any(|attribute| self.exists(&format!("{attribute}={text}"), within))
+    }
+
+    /// Waits until a control says `text` and no more.
+    pub fn wait_says(&self, text: &str, within: Option<&str>) -> Result<(), Failure> {
+        vapor_e2e::wait::wait_until(
+            APPEAR_TIMEOUT,
+            &format!("a control to say \"{text}\""),
+            || self.says(text, within),
+        )
     }
 
     /// Waits until a control matches and `accept` takes it.
@@ -415,22 +434,6 @@ impl<'a> Ui<'a> {
             .sh_ok(&self.command("press", Some(selector), within))?;
         Ok(serde_json::from_str(&text)?)
     }
-
-    /// Presses a control in the row of a list that holds the control of
-    /// `row`. The disclosure triangle of a row has no text of its own.
-    pub fn press_in_row(
-        &self,
-        selector: &str,
-        row: &str,
-        within: Option<&str>,
-    ) -> Result<Node, Failure> {
-        let command = format!(
-            "{} --row {}",
-            self.command("press", Some(selector), within),
-            quote(row)
-        );
-        Ok(serde_json::from_str(&self.guest.sh_ok(&command)?)?)
-    }
 }
 
 /// A window on the screen of the guest, of any app.
@@ -533,6 +536,17 @@ pub fn notification_action(guest: &Guest, desc: &str, action: &str) -> Result<bo
 /// app in a screenshot. Best effort: a guest with none is fine.
 pub fn close_notifications(guest: &Guest) {
     let _ = guest.sh(&format!("'{}/{DRIVER}' close-notifications", guest_stage()));
+}
+
+/// Gives the whole guest the dark or the light theme, while its apps run.
+pub fn set_dark(guest: &Guest, is_dark: bool) -> Result<(), Failure> {
+    guest
+        .sh_ok(&format!(
+            "'{}/{DRIVER}' theme {}",
+            guest_stage(),
+            if is_dark { "dark" } else { "light" }
+        ))
+        .map(drop)
 }
 
 /// Accepts the dialog in which macOS asks whether the guest agent may

@@ -725,12 +725,14 @@ pub mod profile {
         KEY_RESOURCE_LIMITS,
         KEY_IDLE_BOOST,
     ];
-    /// The id of the first profile, which is also the name it shows
-    /// until the user renames it: what the setup and the first
+    /// The id of the first profile: what the setup and the first
     /// `vapor profiles add` write, and the implicit profile of a file
     /// with no `profiles` array. Its state database sits in `state/`
     /// itself.
     pub const DEFAULT_PROFILE_ID: &str = "main";
+    /// The name that the first profile shows until the user gives it
+    /// another one. Every other profile with no name shows its id.
+    pub const DEFAULT_PROFILE_NAME: &str = "Main";
     /// Profile ids must be short filesystem-safe slugs: they name the
     /// per-profile durable state directory and namespace secrets.
     pub const MAX_PROFILE_ID_LENGTH: usize = 32;

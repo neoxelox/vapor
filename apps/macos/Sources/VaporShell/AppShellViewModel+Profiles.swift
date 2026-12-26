@@ -8,6 +8,45 @@ extension AppShellViewModel {
     profileSelection.selected
   }
 
+  /// The state that Home shows: the one of the profile that the window
+  /// shows, and what is of the whole install.
+  public var homeState: AppShellState {
+    selectedProfile.map(shownState(of:)) ?? state
+  }
+
+  /// What a place that is about one profile shows as its state.
+  func shownState(of profile: SyncProfile) -> AppShellState {
+    guard profile.isEnabled else {
+      var off = state
+      if !state.hasConfigurationIssue, state.daemonIsReachable {
+        off.syncState = .turnedOff
+        off.cause = nil
+        off.profiles = []
+      }
+      return off
+    }
+    return state.narrowed(to: profile.id)
+  }
+
+  /// The profile that an action of Home is for: the one that it shows, and
+  /// with one profile the whole install.
+  var homeProfileID: SyncProfile.ID? {
+    (profileSelection.profiles?.count ?? 0) > 1 ? selectedProfile?.id : nil
+  }
+
+  /// A profile that the window does not show needs the user, so the
+  /// switcher has a dot.
+  public var anotherProfileNeedsUser: Bool {
+    state.daemonIsReachable
+      && state.profiles.contains { $0.id != selectedProfile?.id && $0.needsUser }
+  }
+
+  /// The orb of a profile, or of one that the setup makes now.
+  public func orb(of id: SyncProfile.ID) -> OrbColors {
+    let ids = (profileSelection.profiles ?? []).map(\.id)
+    return OrbColors.all(for: ids + [id])[id] ?? OrbColors(id: id)
+  }
+
   /// The user selects a profile in the switcher. The window opens on it
   /// the next time, also after a new start of the app, unless another
   /// one needs the user then.
@@ -20,7 +59,7 @@ extension AppShellViewModel {
     }
   }
 
-  /// What the switcher says while it has no profile to choose.
+  /// What a page says while there is no profile to show.
   public var noProfileText: String {
     guard profileSelection.profiles == nil else {
       return localized("profile_switcher_empty")
@@ -41,9 +80,9 @@ extension AppShellViewModel {
         syncState: state.unnamedProfileState)
   }
 
-  /// There is a daemon to ask, and it runs the profile.
-  public func canPause(_ profile: SyncProfile) -> Bool {
-    state.daemonIsReachable && state.profiles.contains { $0.id == profile.id }
+  /// The name of that state.
+  public func stateText(of profile: SyncProfile) -> String {
+    state(of: profile).map(stateLabel(of:)) ?? localized("profile_disabled")
   }
 
   /// A read with no list says nothing about the profiles, so the last

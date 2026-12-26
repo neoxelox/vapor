@@ -28,6 +28,19 @@ func eachFaceHasAnImageOfItsOwn() throws {
   #expect(Set(pixels).count == MenuBarFace.allCases.count)
 }
 
+/// The face of a sync in two parts, for the ring that turns: the mark at the
+/// size of the face, and the ring on a square with whole points.
+@Test
+func theRingOfASyncIsAPartOfItsOwn() throws {
+  let icons = try #require(MenuBarIcon.loadSet())
+
+  #expect(icons.syncingMark.isTemplate && icons.ring.isTemplate)
+  #expect(icons.syncingMark.size == NSSize(width: 22, height: 18))
+  #expect(icons.ring.size == NSSize(width: 9, height: 9))
+  let whole = try #require(icons.image(of: .syncing)?.tiffRepresentation)
+  #expect(icons.syncingMark.tiffRepresentation != whole, "the mark has no ring")
+}
+
 @Test
 func onlyTheFaceThatNeedsTheUserHasAColour() throws {
   let icons = try #require(MenuBarIcon.loadSet())

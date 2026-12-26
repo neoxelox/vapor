@@ -5,7 +5,7 @@ import VaporTestSupport
 @testable import VaporCore
 @testable import VaporShell
 
-// The Decisions pane without its views: when it starts a process, what
+// Review without its views: when it starts a process, what
 // an answer runs, and what comes on the screen after it.
 
 private let home = SyncProfile(id: "home", name: "Home", providerKind: "filesystem")
@@ -411,22 +411,14 @@ func theCountAndTheWayToThePaneFollowTheProfiles() async throws {
   app.viewModel.selectProfile("home")
   #expect(app.viewModel.openQuestionCount == 0)
 
-  app.viewModel.showOpenQuestions()
+  app.viewModel.menuOpened()
+  app.viewModel.choose(.stateAction)
   #expect(app.viewModel.selectedPane == AccessibilityID.Sidebar.decisions)
   #expect(app.viewModel.selectedProfile?.id == "work")
   #expect(app.viewModel.openQuestionCount == 2)
 
-  // Each profile can have some, and then the window stays where it is.
-  app.controller.statuses = [
-    .sample(profiles: [.sample(id: "home", decisions: 1), .sample(id: "work", decisions: 2)])
-  ]
-  app.viewModel.healthMonitor.readNow()
-  await app.settleDecisions()
-  app.viewModel.showOpenQuestions()
-  #expect(app.viewModel.selectedProfile?.id == "work")
-
   // The count of a daemon that has not taken the change yet is no
-  // reason to show a profile that is switched off.
+  // question of a profile that is switched off.
   app.viewModel.selectProfile("home")
   app.controller.profileList = [home, work].map { profile in
     var off = profile
@@ -440,8 +432,8 @@ func theCountAndTheWayToThePaneFollowTheProfiles() async throws {
   try app.writeConfiguration(#"{"language": "en"}"#)
   app.viewModel.healthMonitor.readNow()
   await app.settleDecisions()
-  app.viewModel.showOpenQuestions()
-  #expect(app.viewModel.selectedProfile?.id == "home")
+  app.viewModel.selectProfile("work")
+  #expect(app.viewModel.openQuestionCount == 0)
 
   // An install that reads no profile any more counts nothing.
   app.controller.profileList = []
@@ -452,19 +444,19 @@ func theCountAndTheWayToThePaneFollowTheProfiles() async throws {
 }
 
 /// The daemon gives an open question other words under its number: the
-/// count stays, and the Overview and the menu show the new words.
+/// count stays, and the page of the questions and the menu show the new
+/// words.
 @MainActor
 @Test
-func aQuestionThatGetsOtherWordsShowsThemInTheOverviewAndTheMenu() async throws {
+func aQuestionThatGetsOtherWordsShowsThemOnItsPageAndInTheMenu() async throws {
   let asked = question(1)
   let app = try await AppFixture.withProfiles([home], questions: [asked])
   let shown = {
-    (
-      app.viewModel.state.profiles.map(app.viewModel.stateReason(of:)),
-      app.viewModel.menuContent.items[.status]?.detail
-    )
+    (app.viewModel.decisionsContent, app.viewModel.menuContent.items[.status]?.hint)
   }
-  #expect(shown() == ([asked.text], asked.text))
+  app.viewModel.setDecisionsOnScreen(true)
+  await app.settleDecisions()
+  #expect(shown() == (.questions([asked]), asked.text))
 
   var rewritten = asked
   rewritten.text = "Which one stays, of the three?"
@@ -475,5 +467,5 @@ func aQuestionThatGetsOtherWordsShowsThemInTheOverviewAndTheMenu() async throws 
   app.viewModel.healthMonitor.readNow()
   await app.settleDecisions()
 
-  #expect(shown() == ([rewritten.text], rewritten.text))
+  #expect(shown() == (.questions([rewritten]), rewritten.text))
 }

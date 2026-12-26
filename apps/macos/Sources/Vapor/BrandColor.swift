@@ -1,9 +1,7 @@
 import AppKit
-import SwiftUI
 import VaporCore
 
-/// Vapor's primary colour for AppKit and SwiftUI consumers. The value
-/// itself lives in `VaporConstants.Brand`; nothing in the app spells
+/// Vapor's primary colour. The value itself lives in `VaporConstants.Brand`; nothing in the app spells
 /// the components a second time.
 extension NSColor {
   static let vaporPrimary = NSColor(
@@ -12,8 +10,4 @@ extension NSColor {
     blue: VaporConstants.Brand.primaryColorBlue,
     alpha: 1
   )
-}
-
-extension Color {
-  static let vaporPrimary = Color(nsColor: .vaporPrimary)
 }

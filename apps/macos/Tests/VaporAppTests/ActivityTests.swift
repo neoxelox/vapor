@@ -6,7 +6,7 @@ import VaporTestSupport
 @testable import VaporCore
 @testable import VaporShell
 
-// The Activity pane: when it reads the timeline, and what it shows of
+// Activity: when it reads the timeline, and what it shows of
 // the answers.
 
 private func event(
@@ -366,7 +366,7 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
   }
 
   let up = try run([file(1, "a.txt"), file(2, "a.txt", action: .changed), file(3, "b.txt")])
-  #expect(app.viewModel.title(of: up, locale: english) == "2 files synced to the cloud")
+  #expect(app.viewModel.title(of: up, locale: english) == "2 files to the cloud")
   #expect(app.viewModel.actions(of: up, locale: english) == "2 added and 1 changed")
 
   let down = try run([
@@ -374,12 +374,12 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
     file(2, "c.txt", action: .removed, direction: .down),
   ])
   #expect(
-    app.viewModel.title(of: down, locale: english) == "1 file and 1 folder synced to this device")
-  #expect(app.viewModel.actions(of: down, locale: english) == "1 moved and 1 removed")
+    app.viewModel.title(of: down, locale: english) == "1 file and 1 folder to this Mac")
+  #expect(app.viewModel.actions(of: down, locale: english) == "1 moved and 1 deleted")
 
   let both = try run(
     [file(1, "a.txt"), file(2, "a.txt", direction: .down), file(3, "c.txt")], olderFiles: 9)
-  #expect(app.viewModel.title(of: both, locale: english) == "At least 2 files synced both ways")
+  #expect(app.viewModel.title(of: both, locale: english) == "At least 2 files both ways")
 }
 
 @MainActor
@@ -418,28 +418,15 @@ func aReadThatFailsGivesTheReasonAndMarksTheListAsAnOldOne() async throws {
 
 @MainActor
 @Test
-func aKindThatThisBuildDoesNotKnowHasItsNameAndAGeneralSymbol() throws {
+func aKindThatThisBuildDoesNotKnowHasItsNameAndAGeneralIcon() throws {
   let app = try AppFixture()
   for kind in VaporConstants.TimelineKind.allCases {
     let known = ActivityKind(kind.rawValue)
     let key = try #require(known.titleKey)
     #expect(app.viewModel.localized(key) != key, "the catalog has no \(key)")
-    #expect(NSImage(systemSymbolName: known.symbolName, accessibilityDescription: nil) != nil)
   }
 
   let unknown = ActivityKind("folder-moved")
   #expect(unknown.titleKey == nil)
-  #expect(NSImage(systemSymbolName: unknown.symbolName, accessibilityDescription: nil) != nil)
-
-  var symbols = FileChange.Action.allCases.map {
-    ActivityKind.symbolName(
-      of: FileChange(path: "a", direction: .up, action: $0))
-  }
-  symbols.append(
-    ActivityKind.symbolName(
-      of: FileChange(path: "a", direction: .up, action: .moved, isFolder: true)))
-  symbols += [[.up], [.down], [.up, .down]].map(ActivityKind.symbolName(of:))
-  for symbol in symbols {
-    #expect(NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil, "\(symbol)")
-  }
+  #expect(unknown.icon == .info)
 }

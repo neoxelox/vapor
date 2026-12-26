@@ -18,8 +18,8 @@ use super::install::run_contract;
 use super::keychain::{GUEST_PASSWORD, LOGIN_KEYCHAIN};
 use crate::guest::guest_stage;
 use crate::scenario::{
-    CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, MENU_SETTINGS, PROCESS_TIMEOUT,
-    SETTINGS_UNINSTALL, SETTINGS_UNINSTALLING, Scenario, SettingsTab, UNINSTALL_CONFIRM,
+    CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, MAIN_WINDOW, PROCESS_TIMEOUT,
+    SETTINGS_UNINSTALL, SETTINGS_UNINSTALLING, Scenario, SettingsPage, UNINSTALL_CONFIRM,
     UNINSTALL_EMPTY_TRASH, UNINSTALL_QUIT, UNINSTALL_REFUSED_OK,
 };
 use crate::ui::{self, Node, Ui};
@@ -71,7 +71,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V142",
             name: "uninstall-in-settings-partly",
-            proves: "when a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on Settings says that and why, also when the person closed Settings while the password dialog waited; Quit in it ends the app, and `vapor.json` and the synced folders stay",
+            proves: "when a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on the main window says that and why, also when the person closed the window while the password dialog waited; Quit in it ends the app, and `vapor.json` and the synced folders stay",
             guest: GuestKind::Fresh,
             run: uninstall_in_settings_partly,
         },
@@ -148,7 +148,9 @@ fn install_in_use(ctx: &mut Ctx) -> Result<(), Failure> {
         "the file that was removed in the cloud folder to go to the trash",
         || !there(&format!("{LOCAL_ROOT}/removed.txt")),
     )?;
+    // The frame of its window is what the app has in its preferences.
     ctx.open_main_window()?;
+    ctx.app().resize_window(MAIN_WINDOW, [900, 620])?;
     wait_until(
         PROCESS_TIMEOUT,
         "macOS to save the preferences of the app and its login item",
@@ -474,13 +476,13 @@ fn uninstall_with_the_dialog(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("after")
 }
 
-/// Opens the General tab of Settings, when it is not on the screen, and
-/// the question of "Uninstall Vapor…".
+/// Opens Settings, when its first page is not on the screen, and the
+/// question of "Uninstall Vapor…" at its end.
 fn ask_in_settings(ctx: &Ctx) -> Result<(), Failure> {
     if ctx.app().lacks(SETTINGS_UNINSTALL, None) {
-        ctx.click_menu_item(MENU_SETTINGS)?;
-        ctx.settings_tab(SettingsTab::General)?;
+        ctx.open_settings(SettingsPage::First)?;
     }
+    ctx.reveal(SETTINGS_UNINSTALL)?;
     ctx.app().wait(
         SETTINGS_UNINSTALL,
         None,
@@ -492,11 +494,11 @@ fn ask_in_settings(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().wait_for(UNINSTALL_CONFIRM, None).map(drop)
 }
 
-/// The texts of the alert that is a sheet on Settings.
+/// The texts of the alert that is a sheet on the main window.
 fn sheet_texts(ctx: &Ctx) -> Result<String, Failure> {
     let nodes = ctx.app().tree()?;
     let Some(at) = nodes.iter().position(|node| node.role == "AXSheet") else {
-        return Err(Failure::new("the alert must be a sheet on Settings"));
+        return Err(Failure::new("the alert must be a sheet on the main window"));
     };
     let depth = nodes[at].depth;
     Ok(nodes[at + 1..]
@@ -695,15 +697,14 @@ fn uninstall_in_settings_partly(ctx: &mut Ctx) -> Result<(), Failure> {
     let files = synced_files(ctx)?;
 
     ask_in_settings(ctx)?;
-    let settings = settings_with(ctx, SETTINGS_UNINSTALL)?;
     ctx.app().click(UNINSTALL_CONFIRM, None)?;
     dialog(ctx)?;
     // A `vapor.json` that nobody can change makes a step fail: the
     // first one writes the start-at-login setting into it.
     ctx.guest.sh_ok("chflags uchg ~/.vapor/vapor.json")?;
     ui::type_text(ctx.guest, GUEST_PASSWORD)?;
-    // The person closes Settings while macOS asks for the password.
-    ctx.app().press(CLOSE_BUTTON, Some(&settings))?;
+    // The person closes the window while macOS asks for the password.
+    ctx.app().press(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
     ctx.app().wait_gone(SETTINGS_UNINSTALLING, None)?;
     Ui::new(ctx.guest, DIALOG).press(DIALOG_ALLOW, None)?;
 
@@ -736,26 +737,6 @@ fn uninstall_in_settings_partly(ctx: &mut Ctx) -> Result<(), Failure> {
         "a removal that stopped changed a synced folder"
     );
     ctx.shot("after")
-}
-
-/// The window that shows `control`, a control of Settings with an
-/// identifier, as a selector of its title, which macOS gives it.
-pub(super) fn settings_with(ctx: &Ctx, control: &str) -> Result<String, Failure> {
-    let nodes = ctx.app().tree()?;
-    let id = control.trim_start_matches("id=");
-    let title = nodes
-        .iter()
-        .position(|node| node.id.as_deref() == Some(id))
-        .and_then(|at| {
-            nodes[..at]
-                .iter()
-                .rev()
-                .find(|node| node.role == "AXWindow")
-        })
-        .and_then(|window| window.title.clone())
-        .filter(|title| !title.is_empty())
-        .ok_or_else(|| Failure::new("Settings must be a window with a title"))?;
-    Ok(format!("title={title}"))
 }
 
 fn job_file(label: &str) -> String {

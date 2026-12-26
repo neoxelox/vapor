@@ -666,7 +666,7 @@ fn question_that_asks_again(
 pub fn options(mode: SyncMode) -> [DecisionOption; 1] {
     [DecisionOption {
         key: OPTION_ENABLE.to_string(),
-        label: format!("Enable {} for These Two Folders", mode_title(mode)),
+        label: format!("Enable {}", mode_title(mode)),
     }]
 }
 

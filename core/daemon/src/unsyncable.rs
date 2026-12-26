@@ -252,7 +252,7 @@ pub fn question(name: &UnsyncableName) -> String {
 pub fn options() -> [DecisionOption; 1] {
     [DecisionOption {
         key: OPTION_SKIP.to_string(),
-        label: "Skip This Name; Stop Asking".to_string(),
+        label: "Skip This Name".to_string(),
     }]
 }
 

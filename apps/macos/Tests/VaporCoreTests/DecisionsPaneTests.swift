@@ -136,10 +136,11 @@ func aConflictNamesTheFilesOfItsVersions() {
   #expect(
     conflict.versions == [
       ConflictVersion(
-        url: URL(filePath: "/tmp/sync/plans/trip.txt"), sizeBytes: 12,
+        url: URL(filePath: "/tmp/sync/plans/trip.txt"), device: "studio", sizeBytes: 12,
         modifiedAt: Date(timeIntervalSince1970: 1_700_000_000.5)),
       ConflictVersion(
-        url: URL(filePath: "/tmp/sync/plans/trip (from studio).txt"), sizeBytes: nil,
+        url: URL(filePath: "/tmp/sync/plans/trip (from studio).txt"), device: "studio",
+        sizeBytes: nil,
         modifiedAt: Date(timeIntervalSince1970: 1_700_000_000.5)),
     ])
   let keep = OpenQuestion.Option(key: "trip (from studio).txt", label: "Keep it")

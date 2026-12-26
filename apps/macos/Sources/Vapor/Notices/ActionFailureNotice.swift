@@ -20,17 +20,22 @@ struct ActionFailureNotice: View {
   }
 }
 
-/// What did not happen, and why.
+/// What did not happen, and why. The sign has the colour, because small
+/// text in it is hard to read.
 struct ActionFailureText: View {
   let viewModel: AppShellViewModel
   let failure: ActionFailure
 
   var body: some View {
-    Text(viewModel.localized(failure.action.failureLocalizationKey, failure.reason))
-      .font(.caption)
-      .foregroundStyle(Color.vaporPrimary)
-      .fixedSize(horizontal: false, vertical: true)
-      .textSelection(.enabled)
-      .accessibilityIdentifier(AccessibilityID.Notice.actionFailure)
+    HStack(alignment: .top, spacing: 6) {
+      IconImage(.attention, size: 15)
+        .foregroundStyle(Color.vaporAccentText)
+      Text(viewModel.localized(failure.action.failureLocalizationKey, failure.reason))
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+        .accessibilityIdentifier(AccessibilityID.Notice.actionFailure)
+    }
+    .font(Design.Font.note)
   }
 }

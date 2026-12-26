@@ -1,7 +1,8 @@
-//! The Decisions pane: a question of the selected profile as a row, its
-//! answers as buttons, and what the app and the daemon do after a click.
-//! Each question is one that the daemon asks about the two sync folders
-//! of the guest, and each expected text is the CLI's own.
+//! Review: a question of the selected profile as a card, its answers as
+//! buttons, and what the app and the daemon do after a click. A card says
+//! in a few words what the question is about, and More gives the text of
+//! the daemon. Each question is one that the daemon asks about the two sync
+//! folders of the guest, and that text and the answers are the CLI's own.
 
 use serde_json::Value;
 
@@ -11,20 +12,19 @@ use vapor_shared::constants::decision::{KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH};
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, NOTICE_DECISIONS,
-    PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, OVERVIEW_ACTION,
+    OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DECISIONS,
+    SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::window::{
-    HOME, WORK, add_two_profiles, choose_profile, profile_state, wait_profile_state, wait_switcher,
+    HOME, WORK, add_two_profiles, profile_state, select_profile, wait_profile_state, wait_switcher,
 };
 use crate::ui::{self, APPEAR_TIMEOUT, Node};
 
-const SIDEBAR_DECISIONS: &str = "id=sidebar.decisions";
 const SWITCHER: &str = "id=sidebar.profile-switcher";
 /// What the pane says when it has no question to show.
 const MESSAGE: &str = "id=decisions.message";
 const TRY_AGAIN: &str = "id=decisions.try-again";
-const SHOW_DECISIONS: &str = "id=notice.show-decisions";
 /// The confirmation, which macOS puts over the window.
 const CONFIRMATION: &str = "role=AXSheet";
 const CONFIRM_ANSWER: &str = "id=decisions.confirm-answer";
@@ -41,70 +41,70 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V76",
             name: "conflict-answer",
-            proves: "a file with an accent in its name that changed on both sides is a row of the Decisions pane, the button of one version keeps that version on both sides, the row goes, and the profile syncs on",
+            proves: "a file with an accent in its name that changed on both sides is a card in Review, the button of one version keeps that version on both sides, the card goes, and the profile syncs on",
             guest: GuestKind::Shared(Start::Profile),
             run: conflict_answer,
         },
         Scenario {
             id: "V77",
             name: "decisions-count",
-            proves: "the sidebar counts the questions of the profile, one less right after an answer, and shows no count when none is left",
+            proves: "the sidebar has Review with the count of the questions of the profile, one less right after an answer, with no count when none is left, and no Review once the user leaves it",
             guest: GuestKind::Shared(Start::Profile),
             run: decisions_count,
         },
         Scenario {
             id: "V78",
             name: "one-way-confirmation",
-            proves: "a one-way mode starts from the pane only after its confirmation, which shows the warning of the CLI; a cancel runs nothing and the profile stays held with its files",
+            proves: "a one-way mode starts from Review only after its confirmation, which shows the warning of the CLI; a cancel runs nothing and the profile stays held with its files",
             guest: GuestKind::Shared(Start::Profile),
             run: one_way_confirmation,
         },
         Scenario {
             id: "V79",
             name: "decisions-of-one-profile",
-            proves: "the pane follows the selected profile: with two profiles the pane and the count show the questions of the selected one only, and with no profile, or with one that is switched off, the pane says so",
+            proves: "Review follows the selected profile: with two profiles the page and the count show the questions of the selected one only, with one that is switched off the page says so, and with no profile there is no Review",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: decisions_of_one_profile,
         },
         Scenario {
             id: "V80",
             name: "conflict-in-finder",
-            proves: "Reveal in Finder at a conflict opens the folder of its files",
+            proves: "Show in Finder at a conflict opens the folder of its files",
             guest: GuestKind::Shared(Start::Profile),
             run: conflict_in_finder,
         },
         Scenario {
             id: "V81",
-            name: "notice-leads-to-decisions",
-            proves: "the notice about a waiting question opens the Decisions pane on the profile that has it",
+            name: "home-leads-to-the-question",
+            proves: "with a question of another profile the switcher says that another profile needs the user; Home of that profile says what the question is about, and its button opens the question in Review",
             guest: GuestKind::Shared(Start::Unconfigured),
-            run: notice_leads_to_decisions,
+            run: home_leads_to_the_question,
         },
         Scenario {
             id: "V82",
             name: "questions-not-read",
-            proves: "for a profile whose records do not open, and for a vapor.json that cannot be read, the pane says that the questions could not be read, never that there is none, with the reason of the CLI for the file, and Try Again reads them once they can be",
+            proves: "for a profile whose records do not open, and for a vapor.json that cannot be read, Review says that the questions could not be read, never that there is none, with the reason of the CLI for the file, and Try Again reads them once they can be",
             guest: GuestKind::Shared(Start::Profile),
             run: questions_not_read,
         },
         Scenario {
             id: "V83",
             name: "refused-answer",
-            proves: "an answer about files that changed after the question is refused with the reason at its row and moves nothing, the row shows the versions there are now, the reason goes with a question that closes by itself, the next answer about the new versions works, an answer that loses more than the pane shows is refused and asks first from then on, and the reason of an answer whose question is gone shows in a window that keeps its size, all with the daemon stopped",
+            proves: "an answer about files that changed after the question is refused with the reason at its card and moves nothing, the card shows the versions there are now, the reason goes with a question that closes by itself, the next answer about the new versions works, an answer that loses more than the card shows is refused and asks first from then on, and the reason of an answer whose question is gone shows in a window that keeps its size, all with the daemon stopped",
             guest: GuestKind::Shared(Start::Profile),
             run: refused_answer,
         },
         Scenario {
             id: "V157",
             name: "type-mismatch-answers",
-            proves: "a name that is a folder on this Mac and a file in the cloud asks in the Decisions pane; each of its three answers, which are among the longest that the daemon has, is a button with the words of the CLI and is whole inside the window; Keep Both brings the file down and keeps the folder under a conflict name",
+            proves: "a name that is a folder on this Mac and a file in the cloud asks in Review; each of its three answers is a button with the words of the CLI and is whole inside the window; Keep Both brings the file down and keeps the folder under a conflict name",
             guest: GuestKind::Shared(Start::Profile),
             run: type_mismatch_answers,
         },
         Scenario {
             id: "V164",
             name: "answers-in-the-smallest-window",
-            proves: "in the smallest main window each of three answers, one of them among the longest that the daemon has, shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window",
+            proves: "in the smallest main window each of three answers shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window",
             guest: GuestKind::Shared(Start::Profile),
             run: answers_in_the_smallest_window,
         },
@@ -218,24 +218,51 @@ fn two_profiles_with_a_question_of_home(ctx: &Ctx) -> Result<Value, Failure> {
     wait_question(ctx, HOME.0, ONE_WAY_MODE)
 }
 
-// -- The pane ---------------------------------------------------------
+// -- The page ---------------------------------------------------------
 
+/// Opens Review. It is in the sidebar once the app knows of a question.
 fn open_decisions(ctx: &Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
+    ctx.app().wait(
+        SIDEBAR_DECISIONS,
+        Some(MAIN_WINDOW),
+        STATUS_TIMEOUT,
+        "the sidebar to have Review",
+        Node::is_on_screen,
+    )?;
     ctx.app()
         .click(SIDEBAR_DECISIONS, Some(MAIN_WINDOW))
         .map(drop)
 }
 
-/// The row shows the question in the words of the CLI.
+/// Waits for the card of a question, which can be under the ones that show,
+/// and for the words of the CLI in it. More shows them, but for a kind that
+/// the app has no words for.
 pub fn wait_row(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
+    let title = part("title", question);
+    let shows = ctx.app().wait(
+        &title,
+        Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        "Review to show the question",
+        Node::is_on_screen,
+    );
+    if shows.is_err() {
+        ctx.reveal(&title)?;
+    }
+    let whole = part("question", question);
+    if ctx.app().lacks(&whole, Some(MAIN_WINDOW)) {
+        let more = part("more", question);
+        ctx.reveal(&more)?;
+        ctx.app().click(&more, Some(MAIN_WINDOW))?;
+    }
     let text = field(question, "question")?;
     ctx.app()
         .wait(
-            &part("question", question),
+            &whole,
             Some(MAIN_WINDOW),
             READ_TIMEOUT,
-            &format!("the pane to ask \"{text}\""),
+            &format!("Review to ask \"{text}\""),
             |node| node.text() == text,
         )
         .map(drop)
@@ -246,55 +273,69 @@ fn wait_message(ctx: &Ctx, key: &str) -> Result<(), Failure> {
         .map(drop)
 }
 
-/// Waits until the sidebar counts `count` questions. The value of an
-/// item is its count, and its name when it has none.
-fn wait_count(ctx: &Ctx, count: usize) -> Result<Node, Failure> {
+/// Waits until Review in the sidebar has the count of `count` questions, or
+/// none with 0. Its count follows its name.
+pub fn wait_count(ctx: &Ctx, count: usize) -> Result<(), Failure> {
+    let name = ctx.copy.get("nav_review")?;
     let expected = match count {
-        0 => ctx.copy.get("nav_decisions")?.to_string(),
-        count => count.to_string(),
+        0 => name.to_string(),
+        count => format!("{name}, {count}"),
     };
-    ctx.app().wait(
-        SIDEBAR_DECISIONS,
-        Some(MAIN_WINDOW),
-        READ_TIMEOUT,
-        &format!("the sidebar to count {count} question(s)"),
-        |node| node.text() == expected,
-    )
+    ctx.app()
+        .wait(
+            SIDEBAR_DECISIONS,
+            Some(MAIN_WINDOW),
+            STATUS_TIMEOUT,
+            &format!("the sidebar to say \"{expected}\""),
+            |node| node.text() == expected,
+        )
+        .map(drop)
 }
 
 /// Clicks one answer of a question.
 fn click_answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
     let button = format!("{}.{key}", part("option", question));
+    ctx.reveal(&button)?;
     ctx.app().click(&button, Some(MAIN_WINDOW)).map(drop)
 }
 
-/// Waits for the confirmation, which names the answer and shows the
-/// question again.
+/// Waits for the confirmation. The one of a mirror has the whole question of
+/// the daemon, and each other one names the answer and says that it has no
+/// undo.
 fn wait_confirmation(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
-    let title = format!("{}?", field(option(question, key)?, "label")?);
-    for text in [title.as_str(), field(question, "question")?] {
+    if question["kind"] == ONE_WAY_MODE {
         ctx.app()
-            .wait_for(&format!("value~={text}"), Some(CONFIRMATION))?;
+            .wait_says(ctx.copy.get("mirror_pull_title")?, Some(CONFIRMATION))?;
+        return ctx
+            .app()
+            .wait_says(field(question, "question")?, Some(CONFIRMATION));
     }
-    Ok(())
+    let title = ctx
+        .copy
+        .get("decisions_confirm_title_format")?
+        .replace("%@", field(option(question, key)?, "label")?);
+    ctx.app().wait_says(&title, Some(CONFIRMATION))?;
+    let for_good = ctx.copy.get("cannot_undo")?;
+    ctx.app()
+        .wait_for(&format!("value~={for_good}"), Some(CONFIRMATION))
+        .map(drop)
 }
 
-/// Clicks a button of the confirmation, which then goes away. A button
-/// of an alert has its text as the description.
+/// Clicks a button of the confirmation, which then goes away.
 fn close_confirmation(ctx: &Ctx, button: &str, text: &str) -> Result<(), Failure> {
     ctx.app().wait(
         button,
         Some(CONFIRMATION),
         APPEAR_TIMEOUT,
         &format!("the confirmation to have the button \"{text}\""),
-        |node| node.desc.as_deref() == Some(text),
+        |node| node.text() == text,
     )?;
     ctx.app().click(button, Some(CONFIRMATION))?;
     ctx.app().wait_gone(CONFIRMATION, None)
 }
 
 /// The width and the height of the main window.
-fn window_size(ctx: &Ctx) -> Result<[i64; 2], Failure> {
+pub fn window_size(ctx: &Ctx) -> Result<[i64; 2], Failure> {
     match ctx.app().wait_for(MAIN_WINDOW, None)?.frame {
         Some([_, _, width, height]) => Ok([width, height]),
         None => Err(Failure::new("the main window has no size")),
@@ -314,42 +355,32 @@ fn expect_loss(question: &Value, key: &str, loss: &str) -> Result<(), Failure> {
 
 /// Answers a conflict with the button of one version. The versions that
 /// go stay in the trash, so nothing asks first: a confirmation would
-/// keep the row on the screen.
+/// keep the card on the screen.
 fn answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
     expect_loss(question, key, "trash")?;
     click_answer(ctx, question, key)?;
     // The app lists the questions again by itself: a wait for the next
     // read of the 30-second timer would take longer.
     ctx.app()
-        .wait_gone(&part("question", question), Some(MAIN_WINDOW))
-}
-
-/// How the switcher names the second profile while a question holds it.
-/// macOS joins the name and the mark.
-fn home_with_a_question(ctx: &Ctx) -> Result<String, Failure> {
-    let mark = ctx.copy.get("sync_state_needs_you_label")?;
-    Ok(format!("{}, {mark}", HOME.1))
+        .wait_gone(&part("title", question), Some(MAIN_WINDOW))
 }
 
 /// Waits until the window knows the two profiles, which the CLI added
 /// with the app open.
 fn wait_profiles(ctx: &Ctx) -> Result<(), Failure> {
-    let marked = home_with_a_question(ctx)?;
     ctx.app()
         .wait(
             SWITCHER,
             Some(MAIN_WINDOW),
             STATUS_TIMEOUT,
             "the switcher to name a profile",
-            |node| [WORK.1, HOME.1, &marked].contains(&node.text()),
+            |node| {
+                [WORK.1, HOME.1]
+                    .iter()
+                    .any(|name| node.text().contains(name))
+            },
         )
         .map(drop)
-}
-
-/// Selects a profile in the switcher.
-fn select_profile(ctx: &Ctx, profile: (&str, &str)) -> Result<(), Failure> {
-    ctx.app().open_menu(SWITCHER)?;
-    choose_profile(ctx, profile)
 }
 
 // -- The scenarios ----------------------------------------------------
@@ -406,7 +437,10 @@ fn decisions_count(ctx: &mut Ctx) -> Result<(), Failure> {
         answer(ctx, question, file_of(question)?)?;
         wait_count(ctx, left)?;
     }
-    ctx.shot("no-question")
+    wait_message(ctx, "decisions_empty_title")?;
+    ctx.shot("no-question")?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+    ctx.app().wait_gone(SIDEBAR_DECISIONS, Some(MAIN_WINDOW))
 }
 
 fn one_way_confirmation(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -426,7 +460,7 @@ fn one_way_confirmation(ctx: &mut Ctx) -> Result<(), Failure> {
     click_answer(ctx, &question, "enable")?;
     wait_confirmation(ctx, &question, "enable")?;
     ctx.shot("the-confirmation")?;
-    let cancel = ctx.copy.get("decisions_cancel")?.to_string();
+    let cancel = ctx.copy.get("cancel")?.to_string();
     close_confirmation(ctx, CANCEL_ANSWER, &cancel)?;
 
     ensure!(
@@ -448,8 +482,11 @@ fn one_way_confirmation(ctx: &mut Ctx) -> Result<(), Failure> {
 
     click_answer(ctx, &question, "enable")?;
     wait_confirmation(ctx, &question, "enable")?;
-    let enable = field(option(&question, "enable")?, "label")?;
-    close_confirmation(ctx, CONFIRM_ANSWER, enable)?;
+    let enable = ctx
+        .copy
+        .get("mirror_enable_format")?
+        .replace("%@", ctx.copy.get("profiles_settings_mode_pull_only")?);
+    close_confirmation(ctx, CONFIRM_ANSWER, &enable)?;
     wait_message(ctx, "decisions_empty_title")?;
     wait_profile_state(ctx, DEFAULT, "running")?;
     wait_until(
@@ -465,29 +502,29 @@ fn one_way_confirmation(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn decisions_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
-    open_decisions(ctx)?;
-    wait_message(ctx, "profile_switcher_empty")?;
-    ctx.shot("no-profile")?;
+    ctx.open_main_window()?;
+    ctx.app().wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))?;
+    ensure!(
+        ctx.app().lacks(SIDEBAR_DECISIONS, Some(MAIN_WINDOW)),
+        "with no profile nothing can ask, and the sidebar has Review"
+    );
 
     let question = two_profiles_with_a_question_of_home(ctx)?;
-    let marked = home_with_a_question(ctx)?;
     wait_profiles(ctx)?;
-    select_profile(ctx, WORK)?;
-    wait_message(ctx, "decisions_empty_title")?;
-    wait_count(ctx, 0)?;
-    ctx.shot("work-has-none")?;
-
-    select_profile(ctx, (HOME.0, &marked))?;
+    select_profile(ctx, HOME)?;
+    open_decisions(ctx)?;
     wait_row(ctx, &question)?;
     wait_count(ctx, 1)?;
     ctx.shot("home-has-one")?;
 
     select_profile(ctx, WORK)?;
     ctx.app()
-        .wait_gone(&part("question", &question), Some(MAIN_WINDOW))?;
+        .wait_gone(&part("title", &question), Some(MAIN_WINDOW))?;
     wait_message(ctx, "decisions_empty_title")?;
+    wait_count(ctx, 0)?;
+    ctx.shot("work-has-none")?;
 
-    select_profile(ctx, (HOME.0, &marked))?;
+    select_profile(ctx, HOME)?;
     wait_row(ctx, &question)?;
     ctx.vapor_ok(&format!("profiles disable {}", HOME.0))?;
     ctx.wait_text(
@@ -517,6 +554,7 @@ fn conflict_in_finder(ctx: &mut Ctx) -> Result<(), Failure> {
 
     open_decisions(ctx)?;
     wait_row(ctx, &question)?;
+    ctx.reveal(&part("reveal", &question))?;
     ctx.app()
         .click(&part("reveal", &question), Some(MAIN_WINDOW))?;
     wait_until(
@@ -527,22 +565,31 @@ fn conflict_in_finder(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("in-finder")
 }
 
-fn notice_leads_to_decisions(ctx: &mut Ctx) -> Result<(), Failure> {
+fn home_leads_to_the_question(ctx: &mut Ctx) -> Result<(), Failure> {
     let question = two_profiles_with_a_question_of_home(ctx)?;
     ctx.open_main_window()?;
     wait_profiles(ctx)?;
     select_profile(ctx, WORK)?;
     ctx.wait_text(
-        NOTICE_DECISIONS,
+        SWITCHER,
         Some(MAIN_WINDOW),
-        "attention_decision_one",
+        "profile_switcher_another",
         STATUS_TIMEOUT,
     )?;
-    ctx.shot("the-notice")?;
-    ctx.app().click(SHOW_DECISIONS, Some(MAIN_WINDOW))?;
+    ctx.shot("another-profile-needs-the-user")?;
+    select_profile(ctx, HOME)?;
+    for (selector, key) in [
+        (OVERVIEW_STATUS, "headline_needs_you"),
+        (OVERVIEW_STATUS_DETAIL, "headline_question_one_way"),
+        (OVERVIEW_ACTION, "menubar_show_question"),
+    ] {
+        ctx.wait_text(selector, Some(MAIN_WINDOW), key, STATUS_TIMEOUT)?;
+    }
+    ctx.shot("home-says-so")?;
+    ctx.app().click(OVERVIEW_ACTION, Some(MAIN_WINDOW))?;
     wait_row(ctx, &question)?;
-    wait_switcher(ctx, &home_with_a_question(ctx)?)?;
-    ctx.shot("the-pane")
+    wait_switcher(ctx, HOME.1)?;
+    ctx.shot("the-question")
 }
 
 /// Stops the daemon and its supervisor, so that nothing but the click
@@ -557,7 +604,11 @@ fn stop_daemon(ctx: &Ctx) -> Result<(), Failure> {
 fn questions_not_read(ctx: &mut Ctx) -> Result<(), Failure> {
     const RECORDS: &str = "~/.vapor/state/vapor.sqlite";
     const CONFIGURATION: &str = "~/.vapor/vapor.json";
-    wait_profile_state(ctx, DEFAULT, "running")?;
+    // Review is there while a question is.
+    let question = make_conflicts(ctx, &["plan.txt"])?.remove(0);
+    open_decisions(ctx)?;
+    wait_row(ctx, &question)?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
     stop_daemon(ctx)?;
     // The CLI gives the file its mode back, so only another content
     // keeps the records from opening.
@@ -565,13 +616,13 @@ fn questions_not_read(ctx: &mut Ctx) -> Result<(), Failure> {
         "mv {RECORDS} {RECORDS}.good && echo damaged > {RECORDS}"
     ))?;
 
-    open_decisions(ctx)?;
+    ctx.app().click(SIDEBAR_DECISIONS, Some(MAIN_WINDOW))?;
     wait_message(ctx, "decisions_unreadable_title")?;
     ctx.shot("not-read")?;
 
     ctx.guest.sh_ok(&format!("mv {RECORDS}.good {RECORDS}"))?;
     ctx.app().click(TRY_AGAIN, Some(MAIN_WINDOW))?;
-    wait_message(ctx, "decisions_empty_title")?;
+    wait_row(ctx, &question)?;
 
     ctx.guest.sh_ok(&format!(
         "cp -p {CONFIGURATION} {CONFIGURATION}.good && echo '{{' > {CONFIGURATION}"
@@ -588,20 +639,18 @@ fn questions_not_read(ctx: &mut Ctx) -> Result<(), Failure> {
         "decisions_unreadable_title",
         STATUS_TIMEOUT,
     )?;
-    ctx.app().wait_for(
-        &format!("value={}", field(&refusal, "message")?),
-        Some(MAIN_WINDOW),
-    )?;
+    ctx.app()
+        .wait_says(field(&refusal, "message")?, Some(MAIN_WINDOW))?;
     ctx.shot("broken-configuration")?;
 
     ctx.guest
         .sh_ok(&format!("mv {CONFIGURATION}.good {CONFIGURATION}"))?;
     ctx.app().click(TRY_AGAIN, Some(MAIN_WINDOW))?;
-    wait_message(ctx, "decisions_empty_title")
+    wait_row(ctx, &question)
 }
 
 /// Changes a file after the question about it and answers, which the
-/// CLI refuses: the row says why and no file moves.
+/// CLI refuses: the card says why and no file moves.
 fn refuse(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     let file = file_of(question)?;
     ctx.guest.sh_ok(&format!(
@@ -616,15 +665,18 @@ fn refuse(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
         "failure_reason_question_changed",
         READ_TIMEOUT,
     )?;
-    wait_row(ctx, question)?;
-    // The pane shows the question as it is now, and an answer is about
-    // what the pane shows.
+    // The card shows the question as it is now, and an answer is about
+    // what the card shows.
     let size = ctx
         .guest
         .sh_ok(&format!("stat -f %z ~/{LOCAL_ROOT}/{file}"))?;
-    ctx.app().wait_for(
-        &format!("value~={file}, {} bytes", size.trim()),
+    let now = format!("{} bytes", size.trim());
+    ctx.app().wait(
+        &format!("{}.{file}", part("version-facts", question)),
         Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        &format!("the card of {file} to say \"{now}\""),
+        |node| node.text().contains(&now),
     )?;
     ensure!(
         ctx.guest.sh_ok(&files)? == before,
@@ -643,24 +695,25 @@ fn remove_copies(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
 
 fn refused_answer(ctx: &mut Ctx) -> Result<(), Failure> {
     let open = make_conflicts(ctx, &["budget.txt", "notes.txt", "plan.txt"])?;
-    // The pane has the order of the CLI, and the third row is below the
-    // edge of the window. Each step closes the first row, so the next
-    // one is in sight.
+    // The page has the order of the CLI, and each step closes the first
+    // card, so the next one is in sight.
     let (first, second) = (&open[0], &open[1]);
-    stop_daemon(ctx)?;
+    // Review is there while the daemon counts a question, and stays while it
+    // is open.
     open_decisions(ctx)?;
     wait_row(ctx, first)?;
+    stop_daemon(ctx)?;
 
     refuse(ctx, first)?;
     ctx.shot("refused")?;
     remove_copies(ctx, first)?;
-    let row = part("question", first);
+    let row = part("title", first);
     wait_until(
         STATUS_TIMEOUT,
-        "the row of a question that closed to go away",
+        "the card of a question that closed to go away",
         || ctx.app().lacks(&row, Some(MAIN_WINDOW)),
     )?;
-    // The reason says nothing about the rows that are left.
+    // The reason says nothing about the cards that are left.
     ctx.app()
         .wait_gone(NOTICE_ACTION_FAILURE, Some(MAIN_WINDOW))?;
     wait_row(ctx, second)?;
@@ -678,8 +731,8 @@ fn refused_answer(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Answers a question that loses more than the pane shows: the trash
-/// went off after the pane read the list. No file changed, so only the
+/// Answers a question that loses more than the card shows: the trash
+/// went off after the page read the list. No file changed, so only the
 /// mark of the question tells the CLI that the user read another one.
 /// Returns the question as it is now.
 fn refuse_after_the_trash_went_off(ctx: &mut Ctx) -> Result<Value, Failure> {
@@ -691,7 +744,7 @@ fn refuse_after_the_trash_went_off(ctx: &mut Ctx) -> Result<Value, Failure> {
     let files = format!("ls ~/{LOCAL_ROOT}");
     let before = ctx.guest.sh_ok(&files)?;
     // The answer before this one started the 30-second timer again, so
-    // the pane still has the list of that moment.
+    // the page still has the list of that moment.
     click_answer(ctx, &shown, file)?;
     ctx.wait_text(
         NOTICE_ACTION_FAILURE,
@@ -722,7 +775,7 @@ fn refuse_after_the_trash_went_off(ctx: &mut Ctx) -> Result<Value, Failure> {
 }
 
 /// Confirms an answer whose question closed while the confirmation was
-/// open. With no row left, the reason is a text above the list.
+/// open. With no card left, the reason is a text above the list.
 fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
     let file = file_of(question)?;
     let size = window_size(ctx)?;
@@ -731,14 +784,15 @@ fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
     remove_copies(ctx, question)?;
     let keep = field(option(question, file)?, "label")?;
     close_confirmation(ctx, CONFIRM_ANSWER, keep)?;
-    wait_message(ctx, "decisions_empty_title")?;
+    ctx.app()
+        .wait_gone(&part("title", question), Some(MAIN_WINDOW))?;
     ctx.wait_text(
         NOTICE_ACTION_FAILURE,
         Some(MAIN_WINDOW),
         "failure_reason_question_closed",
         READ_TIMEOUT,
     )?;
-    ctx.shot("refused-with-no-row")?;
+    ctx.shot("refused-with-no-card")?;
     let with_the_reason = window_size(ctx)?;
     ensure!(
         with_the_reason == size,
@@ -750,8 +804,7 @@ fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
 /// The name that is a folder on this Mac and a file in the cloud folder.
 const MISMATCHED: &str = "plans";
 
-/// Opens the Decisions pane at a question whose answers are among the
-/// longest that the daemon has.
+/// Opens Review at a question with three answers.
 fn open_a_type_mismatch(ctx: &Ctx) -> Result<Value, Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.restart_daemon_on_neutral_inputs()?;
@@ -784,8 +837,10 @@ fn answer_sizes(ctx: &Ctx, question: &Value) -> Result<Vec<(String, [i64; 2])>, 
     let mut sizes = Vec::new();
     for option in &options {
         let (key, label) = (field(option, "key")?, field(option, "label")?);
+        let selector = format!("{}.{key}", part("option", question));
+        ctx.reveal(&selector)?;
         let button = ctx.app().wait(
-            &format!("{}.{key}", part("option", question)),
+            &selector,
             Some(MAIN_WINDOW),
             READ_TIMEOUT,
             &format!("the button to say \"{label}\""),
@@ -807,7 +862,7 @@ fn answer_sizes(ctx: &Ctx, question: &Value) -> Result<Vec<(String, [i64; 2])>, 
 fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
     let question = open_a_type_mismatch(ctx)?;
     answer_sizes(ctx, &question)?;
-    ctx.shot("the-longest-answers")?;
+    ctx.shot("three-answers")?;
 
     expect_loss(&question, OPTION_KEEP_BOTH, "none")?;
     click_answer(ctx, &question, OPTION_KEEP_BOTH)?;
@@ -831,7 +886,8 @@ fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // Smaller than any window: the main window takes its smallest size.
     let resized = ctx.app().resize_window(MAIN_WINDOW, [1, 1]);
-    let shown = resized.and_then(|_| answers_show_their_whole_text(ctx, &question, &in_one_line));
+    let shown =
+        resized.and_then(|_| answers_show_their_whole_text(ctx, &question, &in_one_line, size));
     let shot = ctx.shot("the-smallest-window");
     // The next scenario in this guest gets the window as it was, also
     // after a failure.
@@ -846,14 +902,12 @@ fn answers_show_their_whole_text(
     ctx: &mut Ctx,
     question: &Value,
     in_one_line: &[(String, [i64; 2])],
+    before: [i64; 2],
 ) -> Result<(), Failure> {
-    let longest = in_one_line.iter().map(|(_, [width, _])| *width).max();
-    ctx.app().wait(
-        &format!("{}.{OPTION_KEEP_BOTH}", part("option", question)),
-        Some(MAIN_WINDOW),
+    wait_until(
         APPEAR_TIMEOUT,
-        "the longest answer to have less width than its one line needs",
-        |node| node.is_on_screen() && node.frame.map(|[_, _, width, _]| width) < longest,
+        "the main window to take its smallest size",
+        || window_size(ctx).is_ok_and(|[width, height]| width < before[0] && height < before[1]),
     )?;
     let narrowed = answer_sizes(ctx, question)?;
     let window = window_size(ctx)?;

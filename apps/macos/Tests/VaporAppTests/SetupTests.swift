@@ -681,6 +681,34 @@ func aSignInThatEndsWhileVaporIsRemovedRunsNoCommand() async throws {
   #expect(!added.controller.operations.contains { $0.hasPrefix("sign-out") })
 }
 
+/// A field that goes with its screen writes its text one more time. The
+/// screen after it has the answer about the pair already.
+@MainActor
+@Test
+func theLastWriteOfAFieldThatGoesAsksForNothing() async throws {
+  let app = try await appThatStarts(with: [])
+  defer { StructuredLogger.speak(in: app.rootURL) }
+  app.controller.checkAnswer = everyFolderIsNew
+  let setup = try #require(app.viewModel.setup)
+  await settle(app, setup)
+  setup.choose(provider: filesystem.id)
+  setup.goOn()
+  await settle(app, setup)
+  // This mode copies from the local folder, which does not exist yet. The
+  // local step looks at such a folder each time that it comes.
+  setup.setMode(VaporConstants.SyncModes.pushOnly)
+  setup.goOn()
+  await settle(app, setup)
+  try #require(setup.flow.screen == .cloudFolder)
+  let answer = setup.flow.cloud
+  #expect(answer.hasAnswer)
+
+  setup.setLocal(setup.flow.localPath, after: 0.5)
+  setup.setCloud(setup.flow.cloudPath, after: 0.5)
+
+  #expect(setup.flow.cloud == answer)
+}
+
 /// A check that comes while Vapor is removed runs no command, and asks
 /// again after a pause. It runs when a removal that changed nothing
 /// ends.

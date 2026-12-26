@@ -39,7 +39,7 @@ struct RadioChoices: NSViewRepresentable {
     let stack = NSStackView()
     stack.orientation = .vertical
     stack.alignment = .leading
-    stack.spacing = 10
+    stack.spacing = 12
     return stack
   }
 
@@ -84,9 +84,9 @@ struct RadioChoices: NSViewRepresentable {
     row.spacing = 2
     if let detail = choice.detail {
       let label = NSTextField(wrappingLabelWithString: detail)
-      label.font = .preferredFont(forTextStyle: .caption1)
-      label.textColor = .secondaryLabelColor
-      label.preferredMaxLayoutWidth = 460
+      label.font = .systemFont(ofSize: 12)
+      label.textColor = NSColor(Color.vaporSecondary)
+      label.preferredMaxLayoutWidth = 360
       // In line with the title, not with the button.
       let inset = NSStackView(views: [label])
       inset.edgeInsets = NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 0)

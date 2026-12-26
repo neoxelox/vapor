@@ -143,7 +143,6 @@ extension AppShellViewModel {
     }
     state.serviceIsStopped = [.stoppedExpected, .notInstalled].contains(reading.service.health)
     state.showStates(of: reading, copy: localization)
-    state.scanIsWaiting = status?.scanIsWaiting ?? false
     state.scanIsRunning = status?.scanIsRunning ?? false
     state.restartRequired = status?.restartRequired
     state.otherVolumeFolders = status?.otherVolumeFolders ?? .none
@@ -154,6 +153,7 @@ extension AppShellViewModel {
     offerSetupAtFirstStart(reading)
     startWithFirstProfile(reading)
     readActivity(after: reading)
+    readStats(after: reading)
     readDiagnostics(after: reading)
     applyDecisions(of: reading)
     applyTrash(of: reading)
@@ -221,5 +221,6 @@ extension AppShellViewModel {
     }
     state.syncState = .error
     state.syncDetail = localization.reason(for: error)
+    state.cause = nil
   }
 }

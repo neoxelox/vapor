@@ -11,15 +11,24 @@ public final class AppShellViewModel: ObservableObject {
   /// The profiles of the install, and the one that the window shows.
   @Published public internal(set) var profileSelection: ProfileSelection
   @Published var activity = ActivityPane()
-  /// The Decisions pane, and the count next to its item.
+  /// Activity also lists what Vapor notes about itself: its
+  /// state, its pace, and its scans.
+  @Published public var activityShowsEverything = false
+  /// Review, and the count next to its item.
   @Published public internal(set) var decisions = DecisionsPane()
-  /// The Trash pane.
+  /// The statistics, for Analytics and for Home.
+  @Published var statistics = StatisticsPane()
+  /// The time that Analytics is about.
+  @Published public internal(set) var statsRange = StatsRange.week
+  /// The answer that is open over the page of Analytics, if one is.
+  @Published public var openAnswer: StatsSummary.Question?
+  /// Trash.
   @Published public internal(set) var trash = TrashPane()
   /// "Uninstall Vapor…" in Settings.
   @Published public internal(set) var uninstallFlow = UninstallFlow.idle {
     didSet { goOnWithUpdate() }
   }
-  /// The Diagnostics pane.
+  /// The pages Help and Ignored.
   @Published var diagnostics = DiagnosticsPane()
   /// What ends the walk of the ignored paths that runs.
   var ignoredWalk: VaporCLICancellation?
@@ -27,12 +36,11 @@ public final class AppShellViewModel: ObservableObject {
   @Published public internal(set) var setup: SetupModel? {
     didSet { goOnWithUpdate() }
   }
-  /// The Profiles tab of the Settings window.
+  /// The profiles in Settings.
   @Published public internal(set) var profilesPane = ProfilesPane()
-  /// The `trash` group of `vapor.json`, for the Trash tab of the Settings
-  /// window.
+  /// The `trash` group of `vapor.json`, for Settings.
   @Published public internal(set) var trashSettings: TrashSettings
-  /// The limits of the General tab.
+  /// The limits, for Settings.
   @Published public internal(set) var limitSettings: LimitSettings
   let daemonLifecycleManager: DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
@@ -84,13 +92,9 @@ public final class AppShellViewModel: ObservableObject {
   var startsInstalledApp = false
   /// The user quits Vapor, so no update starts it again.
   var isQuitting = false
-  /// Settings was asked for, and no window closed since.
-  var settingsWereOpened = false
   /// Puts the main window on the screen. The app sets it, because only
   /// SwiftUI opens the window of a scene.
   public var presentMainWindow: () -> Void = {}
-  /// The same for the Settings window.
-  public var presentSettings: () -> Void = {}
   /// The same for the setup window, and the way to close it.
   public var presentSetup: () -> Void = {}
   public var dismissSetup: () -> Void = {}
@@ -100,9 +104,13 @@ public final class AppShellViewModel: ObservableObject {
   /// The sidebar item that the main window shows, the first one when
   /// `nil`.
   @Published public var selectedPane: String?
+  /// The page of Settings that is open over the first one, if one is.
+  @Published public var settingsPath: [SettingsPage] = []
+  @Published public var sidebarIsHidden = false
+  /// The profile that the window of the menu bar item shows. `nil` with one
+  /// profile, whose state is the one of the install.
+  @Published public internal(set) var menuProfileID: SyncProfile.ID?
   public internal(set) var isMainWindowOpen = false
-  /// Settings is open, on any tab.
-  public internal(set) var isSettingsWindowOpen = false
   /// The user opened the main window in Vapor, and it does not show yet.
   var userOpensMainWindow = false
   var hasScheduledBootstrap = false
@@ -219,12 +227,11 @@ public final class AppShellViewModel: ObservableObject {
     localization.availableLanguageCodes
   }
 
-  /// The state of the install, and what it is about: the provider, or
-  /// with several profiles in different states, the profile that the
-  /// state comes from.
+  /// The state of the install in the words of its headline, and with
+  /// several profiles in different states, the profile that it comes from.
   public var statusLine: String {
-    let label = label(of: state.syncState, blockedFiles: state.blockedFiles)
-    return statusSubject.map { localized("status_line_format", label, $0) } ?? label
+    let title = headline.title
+    return state.profileOfTheState.map { localized("status_line_format", title, $0.name) } ?? title
   }
 
   /// What assistive tools say for the menu bar item: the app, and the
@@ -239,35 +246,34 @@ public final class AppShellViewModel: ObservableObject {
     return localized("menubar_item_title_format", localized("app_title"), label)
   }
 
-  private var statusSubject: String? {
+  /// Why the install is in its state, in the words of the daemon or of
+  /// the CLI, or what the state means when they give none. For the
+  /// page Help and for a tooltip.
+  public var statusReason: String {
+    state.syncDetail ?? headline.detail ?? headline.title
+  }
+
+  /// What the page Help says under the state. A state that is well has a
+  /// sentence of the app. In any other one the words of the daemon say what
+  /// is wrong and what to do.
+  public var helpDetail: String {
     switch state.syncState {
-    case .notSetUp, .turnedOff:
-      // No profile runs, so there is no provider to speak of.
-      return nil
-    case .checking where state.profiles.isEmpty:
-      // Nor is there one before the first answer of the daemon.
-      return nil
-    default:
-      return state.profiles.count > 1 ? state.profileOfTheState?.name : state.providerName
+    case .idle:
+      localized("help_watching")
+    case .syncing, .throttled, .suspended, .checking, .paused, .notSetUp, .turnedOff:
+      headline.detail ?? localized(state.syncState.detailLocalizationKey)
+    case .needsYou, .folderNotFound, .filesCannotSync, .error, .stopped:
+      statusReason
     }
   }
 
-  /// Why the install is in its state: the reason that the daemon or the
-  /// CLI gives, or what the state means when they give none.
-  public var statusReason: String {
-    state.syncDetail ?? localized(state.syncState.detailLocalizationKey)
-  }
-
-  /// The same two texts for one profile.
+  /// The name of the state of one profile, for a row or a mark next to
+  /// its name.
   public func stateLabel(of profile: ProfileState) -> String {
     label(of: profile.syncState, blockedFiles: profile.blockedFiles)
   }
 
-  public func stateReason(of profile: ProfileState) -> String {
-    profile.reason ?? localized(profile.syncState.detailLocalizationKey)
-  }
-
-  private func label(of syncState: SyncSurfaceState, blockedFiles: UInt64?) -> String {
+  func label(of syncState: SyncSurfaceState, blockedFiles: UInt64?) -> String {
     guard syncState == .filesCannotSync else {
       return localized(syncState.labelLocalizationKey)
     }
@@ -292,6 +298,11 @@ public final class AppShellViewModel: ObservableObject {
 
   public func localized(_ key: String) -> String {
     localization.text(key)
+  }
+
+  /// For a code of the core that a newer one can add to.
+  public func has(_ key: String) -> Bool {
+    localization.has(key)
   }
 
   public func localized(_ key: String, _ arguments: CVarArg...) -> String {

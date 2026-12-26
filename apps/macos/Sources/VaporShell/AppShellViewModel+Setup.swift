@@ -4,7 +4,7 @@ import VaporCore
 /// The setup of a profile: the first run, "Add Profile", and the change
 /// of the provider of a profile. One window, one setup at a time.
 extension AppShellViewModel {
-  /// The way to the setup, for every entry: the menu, the Overview, the
+  /// The way to the setup, for every entry: the menu, Home, the
   /// profile switcher, and Settings. It sets up the first profile while
   /// the last read found none, and adds one while there is one. A second
   /// call brings the open window to the front.
@@ -98,13 +98,9 @@ extension AppShellViewModel {
     }
   }
 
-  /// The setup is gone and opens no main window. Settings comes to the
-  /// front when it is the only window that is left.
+  /// The setup is gone and opens no window.
   private func goBackFromSetup() {
     leaveDockWithLastWindow()
-    if isSettingsWindowOpen, !isMainWindowOpen {
-      presentSettings()
-    }
   }
 
   /// At the first start of the app, the setup opens by itself when the

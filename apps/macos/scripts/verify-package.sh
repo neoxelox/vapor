@@ -44,14 +44,17 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 pkgutil --expand-full "$PACKAGE" "$work/expanded"
 # A file with another text in the place of the notices is no notice.
-# The Lucide licence comes before the part of the Rust crates. `clap` is
-# in the CLI, `ring` and `rusqlite` are in both binaries, and `hashbrown`
-# is in the Rust standard library.
+# The licences of the icons come before the part of the Rust crates.
+# `clap` is in the CLI, `ring` and `rusqlite` are in both binaries, and
+# `hashbrown` is in the Rust standard library.
 resources="$work/expanded/Vapor.pkg/Payload/Applications/Vapor.app/Contents/Resources"
 notices="$resources/Acknowledgments.txt"
-sed '/^Rust crates$/,$d' "$notices" >"$work/lucide.txt"
-grep -qF "Lucide (https://lucide.dev)" "$work/lucide.txt" && grep -q "ISC License" "$work/lucide.txt" \
+sed '/^Rust crates$/,$d' "$notices" >"$work/icons.txt"
+grep -qF "Lucide (https://lucide.dev)" "$work/icons.txt" && grep -q "ISC License" "$work/icons.txt" \
   || fail "the notices in the installer do not hold the licence of the Lucide icons"
+grep -qF "Phosphor (https://phosphoricons.com)" "$work/icons.txt" \
+  && grep -q "Phosphor Icons" "$work/icons.txt" \
+  || fail "the notices in the installer do not hold the licence of the Phosphor icons"
 grep -qx "Rust crates" "$notices" \
   || fail "the notices in the installer do not hold the notices of the Rust crates"
 for linked in clap ring rusqlite; do

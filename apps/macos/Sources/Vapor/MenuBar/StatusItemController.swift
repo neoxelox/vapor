@@ -1,33 +1,21 @@
 import AppKit
 import Combine
+import SwiftUI
 import VaporCore
 import VaporShell
 
-/// The menu bar item and its menu. The items are made once and take
-/// their text and state from `AppShellViewModel.menuContent`, so a menu
-/// that is open follows the daemon under the pointer of the user.
-///
-/// The menu holds only the items that it shows. With a hidden item in an
-/// open menu, AppKit lays out the wrong row when an item below it gets a
-/// second line, and the title of that item is cut off.
+/// The menu bar item, and the small window that it opens. The window
+/// behaves as a menu: a click on the item opens and closes it, and Escape, a
+/// click anywhere else, or another app in front closes it. Vapor does not
+/// come to the front for it.
 @MainActor
-final class StatusItemController: NSObject, NSMenuDelegate {
-  /// The items from top to bottom, with a separator between two groups.
-  static let groups: [[AccessibilityID.MenuItem]] = [
-    [.status, .stateAction, .notice],
-    [.pause, .resume, .syncNow],
-    [.openVapor, .settings],
-    [.startAtLogin],
-    [.quit],
-  ]
-
-  let menu = NSMenu()
-  private(set) var isMenuOpen = false
+final class StatusItemController: NSObject, NSWindowDelegate {
   private let viewModel: AppShellViewModel
   private let icons: MenuBarIconSet?
   private let statusItem: NSStatusItem?
-  private let menuItems: [AccessibilityID.MenuItem: NSMenuItem]
-  private var updates: AnyCancellable?
+  private let ring: MenuBarRing?
+  private var panel: MenuPanel?
+  private var updates: Set<AnyCancellable> = []
 
   /// A test gives no status item, because one shows in the menu bar of
   /// whoever runs it.
@@ -35,84 +23,212 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     self.viewModel = viewModel
     self.icons = icons
     self.statusItem = statusItem
-    menuItems = Dictionary(
-      uniqueKeysWithValues: AccessibilityID.MenuItem.allCases.map { id in
-        let item = NSMenuItem(title: "", action: #selector(choose), keyEquivalent: "")
-        item.representedObject = id
-        item.setAccessibilityIdentifier(id.rawValue)
-        return (id, item)
-      })
+    ring = icons.map { MenuBarRing(image: $0.ring) }
     super.init()
 
-    menu.autoenablesItems = false
-    menu.delegate = self
-    for item in menuItems.values {
-      item.target = self
+    if let button = statusItem?.button {
+      ring.map(button.addSubview)
+      button.target = self
+      button.action = #selector(toggle)
+      // A menu opens with the press and not with the release.
+      button.sendAction(on: [.leftMouseDown, .rightMouseDown])
     }
-    for _ in Self.groups.dropFirst() {
-      menu.addItem(.separator())
-    }
-    statusItem?.menu = menu
-
     update()
     // A published property announces a change before it has the new
     // value, which the next turn of the main queue sees.
-    updates = viewModel.objectWillChange
+    viewModel.objectWillChange
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in self?.update() }
+      .store(in: &updates)
+    // An app that comes to the front with no click, as with Command-Tab,
+    // leaves the keys with the window.
+    NSWorkspace.shared.notificationCenter
+      .publisher(for: NSWorkspace.didActivateApplicationNotification)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.close() }
+      .store(in: &updates)
+    // What decides whether the ring may turn.
+    NSWorkspace.shared.notificationCenter
+      .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+      .merge(with: NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange))
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.update() }
+      .store(in: &updates)
   }
 
-  func menuWillOpen(_ menu: NSMenu) {
-    isMenuOpen = true
-    viewModel.refresh()
+  var isMenuOpen: Bool { panel?.isVisible == true }
+
+  @objc private func toggle() {
+    if isMenuOpen {
+      close()
+    } else {
+      open()
+    }
   }
 
-  func menuDidClose(_ menu: NSMenu) {
-    isMenuOpen = false
-    // The item that was clicked acts first: it can open a window.
+  private func open() {
+    let panel = panel ?? makePanel()
+    self.panel = panel
+    viewModel.menuOpened()
+    show(isOpen: true)
+    panel.layoutIfNeeded()
+    place(panel)
+    panel.makeKeyAndOrderFront(nil)
+    // The button takes its mark away when the press ends.
+    DispatchQueue.main.async { [weak self] in
+      guard let self else {
+        return
+      }
+      statusItem?.button?.highlight(isMenuOpen)
+    }
+  }
+
+  private func close() {
+    guard isMenuOpen else {
+      return
+    }
+    panel?.orderOut(nil)
+    statusItem?.button?.highlight(false)
+    show(isOpen: false)
+    viewModel.menuClosed()
+    // The control that was clicked acts first: it can open a window.
     DispatchQueue.main.async { [viewModel] in viewModel.goOnWithUpdate() }
   }
 
-  @objc private func choose(_ sender: NSMenuItem) {
-    if let id = sender.representedObject as? AccessibilityID.MenuItem {
-      viewModel.choose(id)
+  // MARK: The window
+
+  private func makePanel() -> MenuPanel {
+    let panel = MenuPanel()
+    panel.title = viewModel.localized("app_title")
+    panel.identifier = .init(AccessibilityID.menuWindow)
+    panel.setAccessibilityIdentifier(AccessibilityID.menuWindow)
+    panel.delegate = self
+    panel.onCancel = { [weak self] in self?.close() }
+    let host = NSHostingView(rootView: content(isOpen: false))
+    host.safeAreaRegions = []
+    panel.contentView = host
+    return panel
+  }
+
+  private func show(isOpen: Bool) {
+    (panel?.contentView as? NSHostingView<MenuPanelContent>)?.rootView = content(isOpen: isOpen)
+  }
+
+  private func content(isOpen: Bool) -> MenuPanelContent {
+    MenuPanelContent(
+      viewModel: viewModel, isOpen: isOpen,
+      choose: { [weak self] item in
+        self?.close()
+        self?.viewModel.choose(item)
+      },
+      resized: { [weak self] size in self?.resize(to: size) })
+  }
+
+  /// The window grows and shrinks at its lower edge, as a menu does.
+  private func resize(to size: CGSize) {
+    guard let panel, size.height > 0, panel.frame.size != size else {
+      return
+    }
+    let top = panel.frame.maxY
+    panel.setFrame(
+      CGRect(x: panel.frame.minX, y: top - size.height, width: size.width, height: size.height),
+      display: true)
+    panel.invalidateShadow()
+  }
+
+  /// Under the item, and never over the edge of its screen.
+  private func place(_ panel: MenuPanel) {
+    guard let button = statusItem?.button, let window = button.window else {
+      return
+    }
+    let item = window.convertToScreen(button.convert(button.bounds, to: nil))
+    let screen = (window.screen ?? NSScreen.main)?.visibleFrame ?? item
+    let size = panel.frame.size
+    let edge = Design.Space.small
+    let x = min(
+      max(item.midX - size.width / 2, screen.minX + edge), screen.maxX - size.width - edge)
+    panel.setFrameTopLeftPoint(CGPoint(x: x, y: min(item.minY, screen.maxY) - 6))
+  }
+
+  /// A click anywhere else. One on the item closes the window by itself.
+  func windowDidResignKey(_ notification: Notification) {
+    if let button = statusItem?.button, let window = button.window {
+      let item = window.convertToScreen(button.convert(button.bounds, to: nil))
+      if NSEvent.pressedMouseButtons != 0, item.contains(NSEvent.mouseLocation) {
+        return
+      }
+    }
+    close()
+  }
+
+  // MARK: The item
+
+  private func update() {
+    guard let button = statusItem?.button else {
+      return
+    }
+    button.setAccessibilityTitle(viewModel.menuBarItemTitle)
+    guard let icons, let ring else {
+      button.title = viewModel.localized("app_title")
+      return
+    }
+    let face = viewModel.state.menuBarFace
+    let turns = face == .syncing && mayMove
+    button.image = turns ? icons.syncingMark : icons.image(of: face)
+    if turns, let cell = button.cell as? NSButtonCell {
+      ring.show(in: cell.imageRect(forBounds: button.bounds))
+    } else {
+      ring.hide()
     }
   }
 
-  func update() {
-    let items = viewModel.menuContent.items
-    for (id, menuItem) in menuItems where items[id] == nil && menuItem.menu != nil {
-      menu.removeItem(menuItem)
-    }
-    var row = 0
-    for group in Self.groups {
-      for id in group {
-        guard let item = items[id], let menuItem = menuItems[id] else {
-          continue
-        }
-        // The item goes in with its title only. An open menu gets wider
-        // for a second line that comes after, not for one that an item
-        // brings along.
-        menuItem.title = item.title
-        if menuItem.menu == nil {
-          menuItem.subtitle = nil
-          menu.insertItem(menuItem, at: row)
-        }
-        menuItem.subtitle = item.detail
-        menuItem.toolTip = item.hint
-        menuItem.isEnabled = item.isEnabled
-        menuItem.state = item.isChecked ? .on : .off
-        row += 1
-      }
-      // The separator below the group.
-      row += 1
-    }
+  /// Without this the ring stands still in the image of the face.
+  private var mayMove: Bool {
+    !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      && !ProcessInfo.processInfo.isLowPowerModeEnabled
+  }
+}
 
-    let title = viewModel.menuBarItemTitle
-    statusItem?.button?.image =
-      icons?.image(of: viewModel.state.menuBarFace)
-      ?? NSImage(
-        systemSymbolName: MenuBarIcon.fallbackSystemImage, accessibilityDescription: title)
-    statusItem?.button?.setAccessibilityTitle(title)
+/// A window with no title bar over the other apps. It takes the keys and
+/// leaves the app in front where it is.
+private final class MenuPanel: NSPanel {
+  var onCancel: () -> Void = {}
+
+  init() {
+    super.init(
+      contentRect: CGRect(x: 0, y: 0, width: MenuPanelView.width, height: 200),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+    level = .popUpMenu
+    backgroundColor = .clear
+    isOpaque = false
+    hasShadow = true
+    hidesOnDeactivate = false
+    isReleasedWhenClosed = false
+    animationBehavior = .utilityWindow
+    collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace, .ignoresCycle, .transient]
+  }
+
+  override var canBecomeKey: Bool { true }
+
+  override func cancelOperation(_ sender: Any?) {
+    onCancel()
+  }
+}
+
+/// The view with its size, which the window takes.
+private struct MenuPanelContent: View {
+  let viewModel: AppShellViewModel
+  let isOpen: Bool
+  let choose: (AccessibilityID.MenuItem) -> Void
+  let resized: (CGSize) -> Void
+
+  var body: some View {
+    MenuPanelView(viewModel: viewModel, isOpen: isOpen, choose: choose)
+      .onGeometryChange(for: CGSize.self) {
+        $0.size
+      } action: {
+        resized($0)
+      }
+      .frame(maxHeight: .infinity, alignment: .top)
   }
 }

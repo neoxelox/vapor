@@ -45,7 +45,6 @@ struct VaporApp: App {
   @NSApplicationDelegateAdaptor private var appDelegate: VaporAppDelegate
   @Environment(\.openWindow) private var openWindow
   @Environment(\.dismissWindow) private var dismissWindow
-  @Environment(\.openSettings) private var openSettings
   @StateObject private var viewModel: AppShellViewModel
   private let logger = StructuredLogger(component: "app-lifecycle")
 
@@ -78,7 +77,6 @@ struct VaporApp: App {
   var body: some Scene {
     let _ = connectMainWindow()
     let _ = connectSetup()
-    let _ = connectSettings()
     Window(viewModel.localized("app_title"), id: Self.mainWindowID) {
       ContentView(viewModel: viewModel)
         .onAppear {
@@ -97,22 +95,63 @@ struct VaporApp: App {
     // window presentation, so this is the declarative fix.
     .defaultLaunchBehavior(.suppressed)
     .restorationBehavior(.disabled)
-    // Tall enough for the Overview of two profiles.
-    .defaultSize(width: 900, height: 640)
+    .defaultSize(Design.Size.window)
+    .commands {
+      // Settings is a place in the main window.
+      CommandGroup(replacing: .appSettings) {
+        Button(viewModel.localized("menubar_settings")) { viewModel.openSettings() }
+          .keyboardShortcut(",")
+      }
+      CommandGroup(replacing: .sidebar) {
+        Button(viewModel.localized(viewModel.sidebarIsHidden ? "sidebar_show" : "sidebar_hide")) {
+          viewModel.sidebarIsHidden.toggle()
+        }
+        .keyboardShortcut("s", modifiers: [.command, .control])
+      }
+      CommandMenu(viewModel.localized("menu_profile")) {
+        let profiles = viewModel.profileSelection.profiles ?? []
+        ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
+          let button = Button(profile.name) {
+            viewModel.openMainWindow(onProfile: profile.id, pane: nil)
+          }
+          if index < 9 {
+            button.keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
+          } else {
+            button
+          }
+        }
+        if !profiles.isEmpty {
+          Divider()
+        }
+        Button(viewModel.localized("setup_add_profile")) { viewModel.openSetup() }
+        // Home and the menu bar item pause the profile that they show.
+        if profiles.count > 1 {
+          let isPaused = viewModel.state.profiles.allSatisfy(\.isPaused)
+          Button(viewModel.localized(isPaused ? "menubar_resume_all" : "menubar_pause_all")) {
+            if isPaused {
+              viewModel.resumeSync()
+            } else {
+              viewModel.pauseSync()
+            }
+          }
+          .disabled(!viewModel.state.canSync)
+        }
+      }
+    }
+    // The surface goes to the top edge, and the page is a panel on it.
+    .windowStyle(.hiddenTitleBar)
 
     // The setup of a profile. It opens by itself only at the first start
-    // of an install with no profile; else the menu, the Overview, and
-    // the profile switcher open it.
+    // of an install with no profile; else the menu, Home, and Settings
+    // open it.
     Window(viewModel.localized("setup_window_title"), id: Self.setupWindowID) {
       SetupWindowContent(viewModel: viewModel)
     }
     .defaultLaunchBehavior(.suppressed)
     .restorationBehavior(.disabled)
     .windowResizability(.contentSize)
-
-    Settings {
-      SettingsView(viewModel: viewModel)
-    }
+    // The setup goes to the top edge of its window.
+    .windowStyle(.hiddenTitleBar)
   }
 
   /// Gives the view model the one way to the window. SwiftUI hands
@@ -126,14 +165,5 @@ struct VaporApp: App {
   private func connectSetup() {
     viewModel.presentSetup = { openWindow(id: Self.setupWindowID) }
     viewModel.dismissSetup = { dismissWindow(id: Self.setupWindowID) }
-  }
-
-  /// The same for Settings. With no window open the app is in the
-  /// background, and Settings would open behind the app in front.
-  private func connectSettings() {
-    viewModel.presentSettings = {
-      NSApp.activate()
-      openSettings()
-    }
   }
 }

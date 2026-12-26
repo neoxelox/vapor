@@ -18,6 +18,7 @@ pub mod keychain;
 pub mod login_item;
 pub mod menu;
 pub mod notifications;
+pub mod places;
 pub mod provider;
 pub mod settings;
 pub mod setup;
@@ -39,6 +40,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(menu::scenarios());
     list.extend(notifications::scenarios());
     list.extend(window::scenarios());
+    list.extend(places::scenarios());
     list.extend(decisions::scenarios());
     list.extend(diagnostics::scenarios());
     list.extend(trash::scenarios());

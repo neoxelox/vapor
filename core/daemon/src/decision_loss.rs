@@ -296,23 +296,19 @@ mod tests {
         for side in [RootSide::Local, RootSide::Cloud] {
             offered.push((KIND_ROOT_MISSING, missing_options(side, SyncMode::TwoWay)));
         }
-        for mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
-            offered.push((KIND_ROOT_REPLACED, replaced_options(mode).to_vec()));
-        }
+        offered.push((KIND_ROOT_REPLACED, replaced_options().to_vec()));
         for mode in [SyncMode::PullOnly, SyncMode::PushOnly] {
             offered.push((KIND_ONE_WAY_MODE, crate::one_way::options(mode).to_vec()));
         }
-        for one in [true, false] {
+        for is_folder in [true, false] {
             offered.push((
                 KIND_TYPE_MISMATCH,
-                crate::type_mismatch::options(one).to_vec(),
+                crate::type_mismatch::options(is_folder).to_vec(),
             ));
-            for other in [true, false] {
-                offered.push((
-                    KIND_TYPE_MISMATCH,
-                    crate::type_mismatch::options_about_a_link(one, other).to_vec(),
-                ));
-            }
+            offered.push((
+                KIND_TYPE_MISMATCH,
+                crate::type_mismatch::options_about_a_link(is_folder).to_vec(),
+            ));
         }
         let object = |folder| vapor_providers::UnlistedObject {
             id: "id-1".to_string(),

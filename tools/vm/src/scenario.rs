@@ -71,8 +71,8 @@ done) || exit 1
 [ "$states" = off ]
 "#;
 
-/// A press of the pointer button after which macOS closes a menu at the
-/// release. It does so after about half a second.
+/// A press of the pointer button that is as slow as the one of a person who
+/// takes their time.
 pub const LONG_PRESS: Duration = Duration::from_millis(900);
 
 /// The state of Vapor that a shared guest is put into before a
@@ -599,30 +599,29 @@ impl<'a> Ctx<'a> {
     fn menu_is_open(&self) -> Result<bool, Failure> {
         Ok(self
             .app()
-            .find(MENU_OPEN, Some(MENU_BAR_ITEM))?
+            .find(MENU_OPEN, None)?
             .is_some_and(|node| node.is_on_screen()))
     }
 
-    /// Holds the pointer button on the menu bar item until its menu is
-    /// open, and waits until the release has closed it again. The button
-    /// is down for a long press at least, so a slow guest changes
-    /// nothing. [`Ctx::open_menu`] leaves the pointer out, so this is
-    /// the step that proves that the pointer opens the menu.
-    pub fn hold_menu_open(&self) -> Result<Node, Failure> {
-        let pressed = self.app().holding(Some(LONG_PRESS)).click_until(
-            MENU_BAR_ITEM,
-            None,
-            Some(MENU_OPEN),
-        )?;
+    /// Opens the window of the menu bar item with a click of the pointer
+    /// that holds the button for a long press, and proves that the window
+    /// opens with the press and stays after the release.
+    /// [`Ctx::open_menu`] leaves the pointer out.
+    pub fn click_menu_open(&self) -> Result<Node, Failure> {
+        let pressed = self
+            .app()
+            .holding(Some(LONG_PRESS))
+            .click(MENU_BAR_ITEM, None)?;
         wait_until(
             ui::APPEAR_TIMEOUT,
-            &format!("the menu of Vapor to close after {}", pressed.press_text()),
-            || !self.menu_is_open().unwrap_or(true),
+            &format!("the menu of Vapor to open after {}", pressed.press_text()),
+            || self.menu_is_open().unwrap_or(false),
         )?;
         Ok(pressed)
     }
 
-    /// Opens the menu of the menu bar item, and waits for its items.
+    /// Opens the window of the menu bar item, which this harness calls the
+    /// menu, and waits for its controls.
     pub fn open_menu(&self) -> Result<(), Failure> {
         if self.menu_is_open()? {
             return Ok(());
@@ -641,25 +640,24 @@ impl<'a> Ctx<'a> {
             return Ok(());
         }
         let clicked = self.app().click(MENU_BAR_ITEM, None)?;
-        wait_until(
-            ui::APPEAR_TIMEOUT,
-            &format!("the menu of Vapor to close after {}", clicked.press_text()),
-            || !self.menu_is_open().unwrap_or(true),
-        )
+        self.wait_menu_closed(&clicked)
     }
 
-    /// Opens the menu, clicks an item, and waits until the menu has
-    /// closed. A menu fades, and until it is gone the next step would
-    /// take it for an open one. Quit takes the whole app away.
+    /// Opens the menu, clicks a control, and waits until the menu has
+    /// closed. Quit takes the whole app away.
     pub fn click_menu_item(&self, selector: &str) -> Result<Node, Failure> {
         self.open_menu()?;
-        let clicked = self.app().click(selector, Some(MENU_BAR_ITEM))?;
+        let clicked = self.app().click(selector, Some(MENU))?;
+        self.wait_menu_closed(&clicked)?;
+        Ok(clicked)
+    }
+
+    pub fn wait_menu_closed(&self, clicked: &Node) -> Result<(), Failure> {
         wait_until(
             ui::APPEAR_TIMEOUT,
             &format!("the menu of Vapor to close after {}", clicked.press_text()),
             || !self.menu_is_open().unwrap_or(false),
-        )?;
-        Ok(clicked)
+        )
     }
 
     /// Whether the app runs and shows no main window. An app that
@@ -810,114 +808,196 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    /// Fails unless the control is there and enabled, or there and
-    /// disabled.
-    pub fn expect_enabled(&self, selector: &str, enabled: bool) -> Result<(), Failure> {
-        let node = self.app().wait_for(selector, None)?;
-        ensure!(
-            node.is_enabled() == enabled,
-            "the control `{selector}` is {}, expected {}",
-            if node.is_enabled() {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            if enabled { "enabled" } else { "disabled" }
-        );
-        Ok(())
+    /// Opens Settings at a page, in the main window. It opens the window
+    /// when none is open.
+    pub fn open_settings(&self, page: SettingsPage) -> Result<(), Failure> {
+        if self.app().lacks(MAIN_WINDOW, None) {
+            self.open_main_window()?;
+        }
+        self.settings_page(page)
     }
 
-    /// Shows a tab of the open Settings window and waits for its
-    /// content. The window can open on the tab that was chosen last, so
-    /// a scenario chooses the one it needs.
-    pub fn settings_tab(&self, tab: SettingsTab) -> Result<(), Failure> {
-        let (key, content) = match tab {
-            SettingsTab::General => ("settings_tab_general", "id=settings.tab.general"),
-            SettingsTab::Profiles => ("settings_tab_profiles", "id=settings.tab.profiles"),
-            SettingsTab::IgnoreRules => {
-                ("settings_tab_ignore_rules", "id=settings.tab.ignore-rules")
-            }
-            SettingsTab::Trash => ("settings_tab_trash", "id=settings.tab.trash"),
+    /// Goes to a page of Settings in the open main window. Settings stays on
+    /// the page that was open last, so the way starts at the first one.
+    pub fn settings_page(&self, page: SettingsPage) -> Result<(), Failure> {
+        self.app().click(SIDEBAR_SETTINGS, Some(MAIN_WINDOW))?;
+        let first = self.copy.get("nav_settings")?.to_string();
+        let goes_back = || self.app().exists(SETTINGS_BACK, Some(MAIN_WINDOW));
+        wait_until(ui::APPEAR_TIMEOUT, "Settings to show", || {
+            goes_back()
+                || self
+                    .app()
+                    .find(PAGE_TITLE, Some(MAIN_WINDOW))
+                    .is_ok_and(|node| node.is_some_and(|node| node.text() == first))
+        })?;
+        if goes_back() {
+            self.app().click(SETTINGS_BACK, Some(MAIN_WINDOW))?;
+        }
+        self.wait_page("nav_settings")?;
+        let Some((row, title)) = page.row_and_title() else {
+            return Ok(());
         };
-        // A tab has no identifier: SwiftUI makes it a button of the
-        // toolbar of the window in front, with the name of the tab.
-        let button = format!("title={}", self.copy.get(key)?);
-        self.app().wait(
-            &button,
-            Some(SETTINGS_TABS),
-            PROCESS_TIMEOUT,
-            &format!("the Settings window to show the tab `{button}`"),
-            Node::is_on_screen,
-        )?;
-        self.app().click(&button, Some(SETTINGS_TABS))?;
+        self.app().click(row, Some(MAIN_WINDOW))?;
+        self.wait_page(title)
+    }
+
+    /// Opens the page of one profile in Settings.
+    pub fn profile_page(&self, id: &str) -> Result<(), Failure> {
+        self.open_settings(SettingsPage::First)?;
+        self.app()
+            .click(&format!("id=settings.profiles.row.{id}"), Some(MAIN_WINDOW))?;
         self.app()
             .wait(
-                content,
-                None,
-                PROCESS_TIMEOUT,
-                &format!("Settings to show the tab `{button}`"),
+                PROFILE_NAME,
+                Some(MAIN_WINDOW),
+                ui::APPEAR_TIMEOUT,
+                &format!("the page of the profile `{id}` to show"),
                 Node::is_on_screen,
+            )
+            .map(drop)
+    }
+
+    /// The top and the bottom of the part of the main window that shows a
+    /// page under its head.
+    fn visible_band(&self) -> Result<(i64, i64), Failure> {
+        let window = self.app().wait_for(MAIN_WINDOW, None)?;
+        let Some([_, y, _, height]) = window.frame else {
+            return Err(Failure::new("the main window has no size"));
+        };
+        // The head of the page is at the top, and the panel ends a little
+        // over the bottom of the window.
+        Ok((y + 68, y + height - 10))
+    }
+
+    /// Turns the wheel at the left margin of the page, outside any list,
+    /// until `selector` is in the window. A row that is far from the screen
+    /// may not be in the accessibility tree yet.
+    pub fn reveal(&self, selector: &str) -> Result<Node, Failure> {
+        let band = self.visible_band()?;
+        let is_visible = |node: &Node| {
+            node.frame
+                .is_some_and(|[_, y, _, height]| height > 0 && y >= band.0 && y + height <= band.1)
+        };
+        for _ in 0..30 {
+            let found = self.app().find(selector, Some(MAIN_WINDOW))?;
+            let lines = match &found {
+                Some(node) if is_visible(node) => return Ok(node.clone()),
+                Some(Node {
+                    frame: Some([_, y, _, _]),
+                    ..
+                }) if *y < band.0 => -3,
+                _ => 3,
+            };
+            self.app().scroll(PAGE, Some(MAIN_WINDOW), lines, true)?;
+        }
+        // From the bottom, a control above it is found on the way up.
+        for _ in 0..30 {
+            if let Some(node) = self.app().find(selector, Some(MAIN_WINDOW))?
+                && is_visible(&node)
+            {
+                return Ok(node);
+            }
+            self.app().scroll(PAGE, Some(MAIN_WINDOW), -3, true)?;
+        }
+        Err(Failure::new(format!(
+            "the wheel did not bring `{selector}` into the window"
+        )))
+    }
+
+    /// Waits until the page in the main window has the title of `key`.
+    pub fn wait_page(&self, key: &str) -> Result<(), Failure> {
+        let title = self.copy.get(key)?.to_string();
+        self.app()
+            .wait(
+                PAGE_TITLE,
+                Some(MAIN_WINDOW),
+                PROCESS_TIMEOUT,
+                &format!("the main window to show the page \"{title}\""),
+                |node| node.is_on_screen() && node.text() == title,
             )
             .map(drop)
     }
 }
 
-/// The tabs of the Settings window.
+/// A page of Settings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SettingsTab {
-    General,
-    Profiles,
-    IgnoreRules,
+pub enum SettingsPage {
+    /// The profiles, start at login, the language, and the way to the
+    /// others.
+    First,
+    Performance,
+    Ignored,
     Trash,
+    /// The files that cannot sync, what sync does now, and the restart.
+    Help,
 }
 
-// How a scenario names a control. A control in a window and an item of
-// the menu have an accessibility identifier; the source of truth for those is
+impl SettingsPage {
+    /// The row of the first page that opens it, and the key of its title.
+    fn row_and_title(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::First => return None,
+            Self::Performance => ("id=settings.page.performance", "settings_performance"),
+            Self::Ignored => ("id=settings.page.ignored", "settings_ignored"),
+            Self::Trash => ("id=settings.page.trash", "settings_trash"),
+            Self::Help => ("id=settings.page.help", "settings_help"),
+        })
+    }
+}
+
+// How a scenario names a control. A control in a window has an
+// accessibility identifier; the source of truth for those is
 // `apps/macos/Sources/VaporCore/AccessibilityID.swift`, and a test
 // below fails when an `id=` selector anywhere in this crate names an
 // identifier that is not in that file.
 
-/// The menu bar item itself. The app has exactly one. Its menu is
-/// searched inside it.
+/// The menu bar item itself. The app has exactly one.
 pub const MENU_BAR_ITEM: &str = "subrole=AXMenuExtra";
 /// How much of the menu bar a screenshot of the menu bar item shows on
 /// each side of the item, in screen points: its neighbours.
 const MENU_BAR_SHOT_MARGIN: i64 = 120;
-/// The items of that menu.
+/// The small window that the item opens, and its controls.
+pub const MENU: &str = "id=menu";
 pub const MENU_STATUS: &str = "id=menu.status";
 pub const MENU_STATE_ACTION: &str = "id=menu.state-action";
 pub const MENU_NOTICE: &str = "id=menu.notice";
 pub const MENU_PAUSE: &str = "id=menu.pause";
 pub const MENU_RESUME: &str = "id=menu.resume";
-pub const MENU_SYNC_NOW: &str = "id=menu.sync-now";
 pub const MENU_OPEN: &str = "id=menu.open-vapor";
-pub const MENU_SETTINGS: &str = "id=menu.settings";
-pub const MENU_START_AT_LOGIN: &str = "id=menu.start-at-login";
 pub const MENU_QUIT: &str = "id=menu.quit";
-/// The Settings item of the app menu. SwiftUI adds it and gives it no
-/// identifier; its title is the system's own.
+/// The Settings item of the app menu. It has no identifier.
 pub const APP_MENU_SETTINGS: &str = "title=Settings…";
 pub const MAIN_WINDOW: &str = "id=main-window";
 pub const SIDEBAR_OVERVIEW: &str = "id=sidebar.overview";
-pub const SIDEBAR_DIAGNOSTICS: &str = "id=sidebar.diagnostics";
+pub const SIDEBAR_DECISIONS: &str = "id=sidebar.decisions";
+pub const SIDEBAR_ACTIVITY: &str = "id=sidebar.activity";
+pub const SIDEBAR_SETTINGS: &str = "id=sidebar.settings";
+/// The title of the page in the main window. Home has none.
+pub const PAGE: &str = "id=page";
+pub const PAGE_TITLE: &str = "id=page.title";
 pub const OVERVIEW_STATUS: &str = "id=overview.status";
 pub const OVERVIEW_STATUS_DETAIL: &str = "id=overview.status-detail";
-pub const OVERVIEW_SYNC_DETAIL: &str = "id=overview.sync-detail";
+/// The one button of the headline.
+pub const OVERVIEW_ACTION: &str = "id=overview.action";
+pub const OVERVIEW_PAUSE: &str = "id=overview.pause";
+pub const OVERVIEW_RESUME: &str = "id=overview.resume";
 pub const OVERVIEW_SYNC_NOW: &str = "id=overview.sync-now";
-pub const OVERVIEW_AUTO_LAUNCH: &str = "id=overview.auto-launch";
 pub const OVERVIEW_OTHER_VOLUME: &str = "id=overview.other-volume";
 pub const OVERVIEW_STILL_WRITTEN: &str = "id=overview.still-written";
+/// The state on the page Help, and the reason in the words of the daemon.
+pub const DIAGNOSTICS_STATUS_DETAIL: &str = "id=diagnostics.status-detail";
 pub const DIAGNOSTICS_VERSION: &str = "id=diagnostics.version";
 pub const DIAGNOSTICS_RESTART: &str = "id=diagnostics.restart";
 pub const NOTICE_RESTART_REQUIRED: &str = "id=notice.restart-required";
-pub const NOTICE_DECISIONS: &str = "id=notice.decisions";
 pub const NOTICE_SIGN_IN_BUTTON: &str = "id=notice.sign-in-button";
 /// What start at login off means for sync, under the switch.
 pub const NOTICE_START_AT_LOGIN_OFF: &str = "id=notice.start-at-login-off";
 /// Why the last action did not work, next to its control.
 pub const NOTICE_ACTION_FAILURE: &str = "id=notice.action-failure";
-/// The toolbar of the window in front. The tabs of Settings are in it.
-pub const SETTINGS_TABS: &str = "role=AXToolbar";
+/// The way back from a page of Settings to the first one.
+pub const SETTINGS_BACK: &str = "id=settings.back";
+/// The name on the page of a profile in Settings.
+pub const PROFILE_NAME: &str = "id=settings.profile.name";
 pub const SETTINGS_USE_GITIGNORE: &str = "id=settings.use-gitignore";
 /// The window of the setup of a profile, and its Cancel button.
 pub const SETUP_WINDOW: &str = "id=setup-window";
@@ -927,7 +1007,7 @@ pub const SETTINGS_UNINSTALL: &str = "id=settings.uninstall";
 /// What Settings shows while `vapor uninstall` runs.
 pub const SETTINGS_UNINSTALLING: &str = "id=settings.uninstalling";
 /// The controls of the alerts of "Uninstall Vapor…", which are sheets on
-/// the Settings window.
+/// the main window.
 pub const UNINSTALL_CANCEL: &str = "id=settings.uninstall.cancel";
 pub const UNINSTALL_CONFIRM: &str = "id=settings.uninstall.confirm";
 pub const UNINSTALL_EMPTY_TRASH: &str = "id=settings.uninstall.empty-trash";

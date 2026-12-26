@@ -39,12 +39,14 @@
 ## Runtime components
 
 - **Main app window** (`Window` single-instance scene)
-  - Primary configuration and diagnostics UI.
+  - The whole UI: Home, the questions, what synced, the numbers, the
+    trash, and Settings.
   - Dock-visible while the window is open.
 - **Setup window** (`Window` single-instance scene, `setup-window`)
   - The setup of a profile: the first one, and "Add Profile…".
   - Dock-visible while it is open, as the main window.
-- **Menubar component** (`NSStatusItem` with a native `NSMenu`)
+- **Menubar component** (`NSStatusItem` with a small window of the app,
+  called the menu here)
   - Always-on quick status and control surface while the app process is
     running.
   - Owns user-facing lifecycle actions (`Open Vapor`, `Quit Vapor`).
@@ -64,8 +66,8 @@
 - Reopening from menubar focuses the existing main window when present, or
   restores it when closed. Everything that leads to the window goes
   through `AppShellViewModel.openMainWindow(onProfile:pane:byUser:)`.
-  The window stays on its pane when the caller names none, also after a
-  close. A pane that the build does not have gives the Overview.
+  The window stays on its place when the caller names none, also after a
+  close. A place that the build does not have gives Home.
 - A browser sign-in that the user started from the app and that ends well
   does the same, so the app is in front of the browser again.
 - A start of Vapor while it runs (Finder, Spotlight) opens the main
@@ -109,7 +111,7 @@
   bootstrap`, the start that the pause held back. The supervisor would
   do that start as well, at its next check, and the user waits for it
   now. With `autoLaunch` off neither of them starts anything: the pause
-  ends, and the state is Stopped. The pause outlives Quit Vapor: an app
+  ends, and sync is off. The pause outlives Quit Vapor: an app
   that starts again shows it. Pause and crash counters are reported by
   `vapor service status [--json]`. See `docs/operations/macos/launchagent-policy.md` for the
   full backoff schedule, plist policy, and validation scenarios.
@@ -117,11 +119,13 @@
 ## The profile that the window shows
 
 One profile of the install is selected,
-`AppShellViewModel.selectedProfile`, and a pane about a single profile
-shows that one. The user selects it in the switcher at the top of the
-sidebar. The Overview shows every profile, whatever is selected.
-Diagnostics shows the selected profile, with the limits, which are one
-budget for every profile, and the lifecycle of this Mac.
+`AppShellViewModel.selectedProfile`, and every place of the window shows
+that one. The user selects it in the switcher at the bottom of the
+sidebar. Home and the page Help also say what is of the whole install: a
+settings file that does not parse, a service that does not run, and the
+limits, which are one budget for every profile. The menu shows one
+profile too, which is its own choice: the first one that needs the user,
+or else the one of the window.
 
 A window that opens picks the profile in this order
 (`ProfileSelection`):
@@ -138,7 +142,7 @@ to a profile that needs the user a moment later. So a window that opened
 by this rule follows it until the daemon is ready, for 23 seconds at
 most, or until the user selects a profile. From then on the window stays
 on its profile, also when another one starts to need the user. The
-switcher marks that one with its state.
+switcher then has a dot, and its list says the state of each profile.
 
 The app keeps the last selection of the user between two starts in
 `<vapor_dir>/state/app.json`, which no other part of Vapor reads, with
@@ -186,8 +190,7 @@ to Notification Center.
 - While the main window is open and in front, a notification goes to
   Notification Center with no banner.
 - A click opens the window through `openMainWindow` on the profile of
-  the notification: at Decisions for a question, at the Overview for
-  the rest.
+  the notification: at Review for a question, at Home for the rest.
 - A notification names at most a file, by its name, and a count. A log
   line names the kind and the profile, never a file.
 - With notifications refused, the app posts nothing and remembers
@@ -203,13 +206,16 @@ One read is `vapor service status --json` and, when the daemon runs,
 `vapor status --json`. `DaemonHealthMonitor` owns the moments:
 
 - **At the start of the app**, once its launchd job is registered.
-  Until the first answer the menu and the Overview show `Checking`,
-  with no provider, because nothing is known yet.
-- **After each action** that the app starts: Sync Now, Pause Sync,
-  Resume Sync, Start Sync, Restart Sync, Sign In, the start-at-login
-  toggle, and the acknowledge action of a crash loop.
+  Until the first answer the menu and Home say "Checking", because
+  nothing is known yet.
+- **After each action** that the app starts: Sync Now, Pause, Resume,
+  Turn On, Restart, a sign-in, the start-at-login toggle, and Start Again
+  after a crash loop.
 - **When the menu or the main window opens**, so that a person who
   looks sees the state of now.
+- **Every 4 seconds while Home is on the screen and something syncs**,
+  because the count of a sync that moves is old after some seconds. A
+  window that is covered, minimized, or closed reads nothing for it.
 - **On a timer**, 30 seconds after the last read
   (`VaporConstants.Daemon.healthTickIntervalSeconds`), for a change
   that came from elsewhere: a terminal, an edit of `vapor.json`, the
@@ -229,7 +235,7 @@ alone: the command runs again only when that file is another one or
 changed (`SyncProfileReader`). A read at rest looks at the file and
 starts no process for the list. A command that failed for a reason
 outside the file, such as its time limit, runs again at the next read.
-The same answer has `removals`. Only the Profiles tab of Settings reads
+The same answer has `removals`. Only Settings reads
 them (below), because a removal of a profile ends with no change of
 `vapor.json`.
 
@@ -253,65 +259,69 @@ A read can be on its way when an action ends. It shows the daemon as it
 was before, so the app drops it and takes the read that the action
 asked for.
 
-The Activity pane asks for the events itself, with one `vapor timeline
---json`: when it comes on the screen, and with each read above, once
-for an action and the reads that follow it. One answer holds the events
-of every profile, so another selected profile starts no process. While
-the pane is not on the screen (another pane shows, or the window is
-closed, minimized, or covered), or with no profile, it starts nothing.
+Activity, Home, and the menu show what synced last. They ask for the
+events themselves, with one `vapor timeline --json` for all three: when
+one of them comes on the screen, and with each read above, once for an
+action and the reads that follow it. One answer holds the events of every
+profile, so another selected profile starts no process. While none of
+them is on the screen (another place shows, or the window is closed,
+minimized, or covered), or with no profile, the app asks nothing.
 
-The Decisions pane lists the questions itself, with one `vapor
+Analytics and Home ask for the numbers with `vapor stats --json`, by the
+same rule.
+
+Review lists the questions itself, with one `vapor
 decisions list --json`: when it comes on the screen, when another
 profile is selected, after an answer, and with a read above that no
 further one follows. While it is not on the screen it starts nothing.
 
-The Trash pane lists the trash itself, with one `vapor trash list
+Trash lists the trash itself, with one `vapor trash list
 --json`: when it comes on the screen, when another profile is selected,
 and with the last of several reads above that follow each other. After a
 restore or an Empty it is the first one too: Empty is off until that
-list is there. The trash commands need no daemon, so the pane works
+list is there. The trash commands need no daemon, so the page works
 while sync is stopped. An Empty carries the mark that the list gave for
 the place, so the CLI deletes the items that the user confirmed or
 nothing. When it refuses because the place changed, the app lists the
-trash again and asks again, also behind another window. The pane names
+trash again and asks again, also behind another window. The page names
 each trash folder that the CLI could not read, and each reason why the
 CLI could not tell every place, such as a `vapor.json` that cannot be
 read; with one of them, a list with no item is no empty trash. A row
 has Restore only when the list gives its item a `restoresTo`, and Empty
 asks only about a place that the list gives no `refusal`: the CLI
 decides what the sync mode of the profile allows, and the app has no
-rule of its own. While the pane is not on the screen it starts nothing
+rule of its own. While the page is not on the screen it starts nothing
 else.
 
-The Diagnostics pane takes the pace and the limits from the read above,
-and starts three reads of its own. `vapor diagnostics --json`, for the
-work in progress, runs when the pane comes on the screen and with a read
+The page Help takes the pace and the limits from the read above, and
+starts two reads of its own; the page Ignored starts a third.
+`vapor diagnostics --json`, for the
+work in progress, runs when the page comes on the screen and with a read
 above that no further one follows. It asks the daemon, so it runs only
 while the last read above had an answer of the daemon; with none the
-pane says that the work shows while sync runs. `vapor blocked --profile
+page says that the work shows while sync runs. `vapor blocked --profile
 <id> --json`, for the files that cannot sync, runs at the same times,
 but only while the status counts such a file for the profile, the
 profile does not run, or the daemon does not answer: the list is in the
 state database. `vapor ignored --profile <id> --json` walks the whole
-local folder, so it runs when the user opens the pane, when another
+local folder, so it runs when the user opens the page, when another
 profile is selected, when the count of the last full scan changes, when
 a wait for ignore rules that Vapor cannot read begins or ends, and
 at Refresh, and never with each read above. A window that was covered and
 shows again starts no walk, and a daemon that does not answer gives no
-count, which is no new one. One walk runs at a time, and the pane keeps
-the list that it has while it runs: an open of the pane while a walk
-runs starts no second one, Refresh ends the walk before it, and a pane
+count, which is no new one. One walk runs at a time, and the page keeps
+the list that it has while it runs: an open of the page while a walk
+runs starts no second one, Refresh ends the walk before it, and a page
 that leaves the screen ends it. A read that fails shows its reason in
-place of the list until a read succeeds. While the pane is not on the
+place of the list until a read succeeds. While the page is not on the
 screen it starts nothing.
 
 An action that the CLI refuses shows the CLI's own message at the
-place of the action: under its button or toggle, or as the second line
-of its menu item. A start or a restart in the crash-loop pause is a
+place of the action: under its button or toggle, or in the menu. A start or a restart in the crash-loop pause is a
 failure too, although the command ends with no error, because only the
 user ends the pause. A start that the guard holds for some seconds is
 not a failure: the supervisor does it when the wait ends, and the state
-says `Checking` and how long the start waits. The state itself always
+says "Checking" and how long the start waits. The state itself always
 comes from a read of the daemon, never from the failure of an action.
 
 The message goes when the user starts another action. It also goes
@@ -320,11 +330,11 @@ when a read shows that what failed has happened after all:
 | Failed action | The read that ends its message |
 |---|---|
 | the start of the daemon with the app | a daemon answers |
-| Restart Sync | a daemon answers again after a read with no answer |
-| Start Vapor at login | the setting changed |
-| Acknowledge and Resume | the pause is over |
+| Restart | a daemon answers again after a read with no answer |
+| Start at login | the setting changed |
+| Start Again | the pause is over |
 | Sync Now | a scan runs |
-| Pause Sync, Resume Sync | the profile is paused, or is not paused any more |
+| Pause, Resume | the profile is paused, or is not paused any more |
 | Sign In | that profile no longer waits for a sign-in |
 
 Each profile has its own Sign In, and more than one can fail. So that
@@ -336,7 +346,7 @@ An answer to a question runs next to the other actions, for minutes when
 it copies a large file to a trash. So its message shows at its question,
 it replaces no message of another action, and another action leaves it.
 It goes with the next answer to that question, with the question when
-that one closes later, and when the user leaves the pane. The app has
+that one closes later, and when the user leaves the page. The app has
 its own words for a question that changed and for one that is closed,
 because those of the CLI name a command, and shows the words of the CLI
 for each other cause.
@@ -346,36 +356,36 @@ action, because no read of the daemon speaks of it.
 
 ## Settings
 
-The Settings window is the `Settings` scene of SwiftUI: one window with
-a toolbar of four tabs, each a grouped form, as the settings of a Mac
-app are. General holds start at login, the language, the limits of the
-device, the background service, and, at its end, "Uninstall Vapor…".
-Ignore Rules and Trash hold their
-groups of `vapor.json`. Profiles has a list of the profiles on the left
-and the selected one on the right. An action with no undo, the removal
+Settings is a place in the main window, and "Settings…" in the app menu
+goes there. Its first page has the profiles, start at login, the
+language, and, at its end, "Uninstall Vapor…". The others are one step
+behind it, with a way back: Performance has the limits of the device,
+Ignored and Trash hold their groups of `vapor.json`, Help has the files
+that cannot sync and the restart, and each profile has a page of its own.
+Settings stays on the page that was open last. An action with no undo, the removal
 of a profile and the confirmation of a one-way mode, asks first in an
 alert whose button has the destructive style. A sign-out asks in a
 plain alert, because a sign-in brings back what it removes.
 
-A control of General, Ignore Rules, or Trash writes one field of its
+A control of Performance, Ignored, or Trash writes one field of its
 group of `vapor.json`, under the lock of the file, and keeps every other
-field. The daemon takes each of them live. When the window opens, the
+field. The daemon takes each of them live. When Settings opens, the
 app reads the file again if it changed since the last read, as it does
 with each read of the daemon.
 
 While "Uninstall Vapor…" runs its command, the whole window is off, and
-no read or change of a tab starts the CLI or writes a file: also not one
+no read or change of a page starts the CLI or writes a file: also not one
 that a read of the daemon, the end of another read, or a field that
 loses its focus starts. Each of them asks `mayUseTheRuntimeDirectory`
 of the view model first.
 
-A change in Profiles goes through the CLI: `vapor profiles rename|set`
+A change of a profile goes through the CLI: `vapor profiles rename|set`
 with the change on stdin, `enable`, `disable`, `remove`, and `vapor
-auth logout`, each with `--json`. A refusal shows its message at the
-tab, and a profile that is gone already (`profile-unknown`) is no
+auth logout`, each with `--json`. A refusal shows its message on the
+page, and a profile that is gone already (`profile-unknown`) is no
 failure. A change to a one-way mode comes back with the question of the
 daemon, and the app shows it at once. After Cancel the profile waits,
-and the tab offers the mode again or two-way.
+and its page offers the mode again or two-way.
 
 Change… of a folder takes the folder panel of macOS for a folder on
 the device, and the folder list of the setup in a sheet for a cloud
@@ -388,8 +398,8 @@ folder that macOS keeps Vapor out of goes through with the words of the
 setup: macOS asks for access when sync starts. The
 change itself is `vapor profiles set` with the path on stdin. A one-way
 profile then waits for its confirmation with no alert: the question
-about the folder in Decisions comes first. "Add Profile…" under the
-list opens the setup of a profile.
+about the folder in Review comes first. "Add Profile…" under the
+profiles opens the setup of a profile.
 
 Change… of the provider opens the setup window for the profile that
 exists, with four of its steps: the provider, the sign-in when that
@@ -406,7 +416,7 @@ removes only the sign-ins that this setup stored (`vapor auth logout
 --profile --provider`), and nothing else was written.
 
 While the setup of the change is open, the other settings of that
-profile wait, and the tab says so: the last step says what happens for
+profile wait, and its page says so: the last step says what happens for
 the folder and the mode that the profile had when the setup opened. The
 title of the window has the name of the profile, and "Change…" of any
 profile brings the open setup to the front. A folder in the cloud that
@@ -417,18 +427,17 @@ sign-ins that `vapor auth status` still lists as waiting: a terminal can
 have given the profile that provider in the meantime.
 
 **The Dock.** The main window and the setup put the app in the Dock, and
-Settings alone does not. The app leaves the Dock with its last window:
-the main window, Settings, or the setup, in any order. macOS puts another
+the menu does not. The app leaves the Dock with its last window: the main
+window or the setup, in any order. macOS puts another
 app in front when an app leaves the Dock, and can refuse it the front
 after that, so a window that is still open would be behind that app. The
 rule is in one place (`leaveDockWithLastWindow`), and the close of each
-window calls it. A setup that ends with only Settings open brings
-Settings to the front, after a Cancel too.
+window calls it.
 
-The Profiles tab reads more than a read of the daemon gives:
+Settings reads more than a read of the daemon gives:
 
 - The account of the selected profile, with `vapor auth account
-  --json`: one time for each profile while the window is open, and
+  --json`: one time for each profile while Settings is open, and
   again after a sign-in, a sign-out, or a change of the provider. A
   provider whose cloud folder is on the device (`cloudOnDevice` of
   `vapor providers --json`) has no account, and the app asks nothing.
@@ -437,7 +446,7 @@ The Profiles tab reads more than a read of the daemon gives:
   `rate-limited`, `no-answer`), the row gives the reason and still
   offers Sign Out, which needs no cloud.
 - The removals that are not over, from `vapor profiles list --json`:
-  when the tab opens, after a removal, and, while one is listed, with
+  when Settings opens, after a removal, and, while one is listed, with
   each read of the daemon that no further read follows. The app tries
   none again while a listed profile has its id: the command would remove
   that profile. The row then says that Vapor goes on by itself.

@@ -1,6 +1,5 @@
-//! Sync Now, from the Overview and from the menu: each click asks the
-//! daemon for one scan of everything, and the Activity pane says that
-//! the user asked.
+//! Sync Now on Home: each click asks the daemon for one scan of
+//! everything, and Activity says that the user asked.
 
 use std::time::{Duration, Instant};
 
@@ -13,10 +12,10 @@ use vapor_shared::constants::reconcile_state;
 use vapor_shared::constants::timeline::KIND_RECONCILE;
 
 use crate::scenario::{
-    Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_SYNC_NOW, OVERVIEW_SYNC_NOW, READ_TIMEOUT,
+    Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_SYNC_NOW, READ_TIMEOUT, SIDEBAR_OVERVIEW,
     STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::scenarios::activity::{open_activity, shown};
+use crate::scenarios::activity::{as_sentence, open_activity, shown};
 use crate::scenarios::window::wait_profile_state;
 use crate::ui::Node;
 
@@ -30,7 +29,7 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "V150",
         name: "sync-now",
-        proves: "Sync Now on the Overview and Sync Now in the menu each ask the daemon for one scan of everything: the timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and the Activity pane lists both requests",
+        proves: "each click on Sync Now on Home asks the daemon for one scan of everything: the timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and Activity lists both requests",
         guest: GuestKind::Shared(Start::Profile),
         run: sync_now,
     }]
@@ -110,7 +109,7 @@ fn wait_button(ctx: &Ctx) -> Result<Node, Failure> {
         OVERVIEW_SYNC_NOW,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "Sync Now on the Overview to be on",
+        "Sync Now on Home to be on",
         Node::is_enabled,
     )
 }
@@ -128,28 +127,24 @@ fn sync_now(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     ctx.open_main_window()?;
-    wait_button(ctx)?;
-    ctx.app().click(OVERVIEW_SYNC_NOW, Some(MAIN_WINDOW))?;
-    wait_scan(ctx, 1, "Sync Now on the Overview")?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+    for (requested, click) in [(1, "the first click"), (2, "the second click")] {
+        wait_no_scan(ctx)?;
+        wait_button(ctx)?;
+        ctx.app().click(OVERVIEW_SYNC_NOW, Some(MAIN_WINDOW))?;
+        wait_scan(ctx, requested, click)?;
+    }
     wait_button(ctx)?;
     ctx.shot("after-the-button")?;
 
-    wait_no_scan(ctx)?;
-    ctx.click_menu_item(MENU_SYNC_NOW)?;
-    wait_scan(ctx, 2, "Sync Now in the menu")?;
-
     open_activity(ctx)?;
+    let row = as_sentence(REQUESTED);
     let mut last = None;
-    let listed = wait_until(
-        READ_TIMEOUT,
-        "the Activity pane to list both requests",
-        || {
-            last = shown(ctx);
-            last.as_ref().is_some_and(|messages| {
-                messages.iter().filter(|text| *text == REQUESTED).count() == 2
-            })
-        },
-    );
+    let listed = wait_until(READ_TIMEOUT, "Activity to list both requests", || {
+        last = shown(ctx);
+        last.as_ref()
+            .is_some_and(|messages| messages.iter().filter(|text| *text == &row).count() == 2)
+    });
     ctx.shot("activity")?;
     listed.map_err(|failure| Failure::new(format!("{failure}; it lists {last:?}")))
 }

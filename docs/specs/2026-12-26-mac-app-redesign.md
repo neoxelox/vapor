@@ -1,0 +1,163 @@
+# The Mac app: a new design
+
+Status: agreed. The code is written. The first build, the tests, and the
+judgement of the owner are open.
+
+## Goal
+
+The owner tried the app in a guest on 2026-12-25. It was ugly, and it had
+too many words for a simple user. The owner asked for a complete new
+design: beautiful, like an app of Apple, with short texts. The states, the
+actions, and the rules of the app stay as `2026-11-29-mac-app-ux.md`
+records them. This spec records how the app looks, what each place is for,
+and which words it uses.
+
+## Facts
+
+Read from the tree at `ce5644fc9`, and from a tour of 64 screens of the
+app in a guest.
+
+- The app had five places, a Settings window with four tabs, and a setup
+  window. The catalog had 609 texts with 3,384 words. 63 texts had more
+  than 12 words.
+- Many screens showed the words of the daemon as they are: paths, states
+  of the engine, and commands for a terminal.
+- macOS 27.2 reports a corner of 16 points for each kind of window, with
+  and without a toolbar. The app asks AppKit and sets no radius itself.
+- `NavigationSplitView` draws a material behind the sidebar and a line
+  between its two sides. The app cannot turn either of them off.
+- The `List` of SwiftUI draws its own mark behind the selected row. The
+  app cannot turn it off.
+- A page of SwiftUI that needs more height than the window has moves the
+  whole content of the window. So the page lies on its panel, and the
+  panel alone has a size.
+- White text on the brand colour #FF4F00 has a contrast of 3.3 to 1. Near
+  black has 5.9 to 1. White on #C23B00 has 5.4 to 1.
+
+## What others do
+
+| Source | What we took |
+|---|---|
+| Human Interface Guidelines, Time Machine, System Settings | The words for places and dates, one button that matters on a screen, a setting as one row |
+| Apple Design Awards 2026, Things | One thing on each screen, much air, one accent |
+| The bento pages of Apple | Tiles of different sizes, one gap, one idea in each tile |
+| Linear, Vercel (Geist) | Greys in steps with a role for each, depth from steps and hairlines, headings in semibold, quiet rows that are not selected |
+| shadcn | The profile switcher at the bottom of the sidebar |
+
+## Decisions of the owner
+
+| # | Decision |
+|---|---|
+| D1 | The app gets a complete new design. It is modern, matte, and elegant, and it still feels like an app of Apple. Its texts are short (owner, 2026-12-25). |
+| D2 | Settings is a place in the main window, not a window of its own. It replaces D3 of `2026-11-29-mac-app-ux.md` (owner, 2026-12-25). |
+| D3 | The first profile shows as "Main". Its id stays `main`. The app, `vapor init`, and each command show that name. It replaces the name in D84 of `2026-11-29-mac-app-ux.md` (owner, 2026-12-25). |
+| D4 | Google Drive shows with its own logo, and its sign-in has the button "Sign in with Google" of Google. Both are the files of Google, unchanged. One place in the code says which icon a provider has (owner, 2026-12-25). |
+| D5 | The window is one grey surface. The sidebar lies on it with no line and no other colour. The page is a panel with rounded corners and a small gap around it. The selected row has the material of the panel (owner, 2026-12-25). |
+| D6 | The icons are quiet: thin lines in one grey, with no tile and no colour behind them (owner, 2026-12-25). D29 replaces the thin lines. |
+| D7 | The profile switcher always shows, also with one profile, at the bottom of the sidebar. A click opens a list of all profiles and "Add Profile…". Each profile has an orb of its own. It replaces D8 and D9 of `2026-11-29-mac-app-ux.md`, and it keeps D10 (owner, 2026-12-25). In the same evening the owner had first asked to hide it with one profile. |
+| D8 | Home and Analytics are bentos: tiles of different sizes on one grid (owner, 2026-12-25). |
+| D9 | The app has a place "Analytics". It says how Vapor does, in few tiles that a user understands at once, each with one good chart. The full numbers are in an export that the user can share (owner, 2026-12-25). |
+| D10 | All corners are continuous, with the generous radii of Apple (owner, 2026-12-25). |
+| D11 | The accent is the brand colour. The rest is matte neutral tones for a light and a dark theme, a little like Linear or Vercel. The app draws no Liquid Glass of its own (owner, 2026-12-25). D30 adds a hint of it to the tiles. |
+| D12 | The icons do not come from SF Symbols (owner, 2026-12-25). |
+| D29 | The icons are filled, in one grey (owner, 2026-12-25). |
+| D30 | The tiles are a little more special: a hint of glass, very translucent (owner, 2026-12-25). D43 replaces "a hint". |
+| D31 | The switcher names the provider of the profile in a smaller font, with the small icon of that provider (owner, 2026-12-25). |
+| D32 | The title of a place and of a page is one word: Home, Review, Activity, Analytics, Trash, Settings, Performance, Ignored, Help (owner, 2026-12-25). |
+| D33 | The menu bar item opens a small window in the design of the app, in place of a menu. It shows the state, the latest files, a button that opens the app, and one that quits it. It replaces D4 and D5 of `2026-11-29-mac-app-ux.md` (owner, 2026-12-25). |
+| D34 | The orbs are balls in the material of the mark: a figure with depth, light, and a glow (owner, 2026-12-25). |
+| D35 | The sign of the menu bar for "syncing" has no arrows. They were too close to each other (owner, 2026-12-25). |
+| D43 | Every card of the app has the look of glass, and not the main ones only: on Home, in Analytics, Review, Activity, Trash, Settings, and the setup, and in the window of the menu bar. It has the strongest of the three strengths that the owner saw next to each other, in the light and in the dark theme. It replaces the strength in D38 (owner, 2026-12-26). |
+
+## Decisions on the way
+
+The owner asked the coordinator to run this work. The report names these
+decisions to the owner, who judges them with the pictures.
+
+| # | Decision |
+|---|---|
+| D13 | The places are Home, Review, Activity, Analytics, Trash, and Settings. Review shows only while something waits for the user. What was in Diagnostics is the page Help in Settings, because nobody looks there on a normal day. It replaces D1 of `2026-11-29-mac-app-ux.md` (coordinator, 2026-12-26). |
+| D14 | Home shows the profile that the window shows, not all of them. The others are one click away in the switcher, and a dot on its orb says that one of them needs the user. A state of the whole install shows on each Home. It replaces the overview in D2 and D9 of `2026-11-29-mac-app-ux.md` (coordinator, 2026-12-26). |
+| D15 | Pause and Sync Now on Home are for the profile that it shows. The menu bar still pauses all profiles (coordinator, 2026-12-26). D36 replaces the second sentence. |
+| D16 | The split of the window is the app's own. The reason is in the facts: the one of the system draws what D5 takes away. The rows are an `NSTableView`, as the list of the system is one, so the arrow keys, the focus, and VoiceOver work as before (coordinator, 2026-12-26). |
+| D17 | The radii are one scale: panel 18, tile 16, card 12, row 10, small 6. The panel is rounder than "corner of the window minus the gap", because that gives 8, and 8 looks square. The gaps are one scale too: 4, 8, 12, 16, 24 (coordinator, 2026-12-26). |
+| D18 | The greys have a trace of warmth. Three temperatures were compared next to each other: with more warmth the dark theme looked brown, and with none the orange looked foreign (coordinator, 2026-12-26). |
+| D19 | The text on the accent is white in semibold. "Increase contrast" of macOS gives a darker orange, with 5.4 to 1. The accent is only for the one button that matters, for what needs the user, and for the part of a chart that a person should look at. Red is only for a loss that has no undo (coordinator, 2026-12-26). |
+| D20 | The icons are Lucide, at 18 points. The set was compared with Phosphor and Tabler in the same menu, and its forms are the calmest. The trash can is the one of release 0.468.0, which has no lines inside. The menu of the menu bar has no icons (coordinator, 2026-12-26). D37 replaces it. |
+| D21 | An orb comes from the id of its profile alone. Its hues are chosen in OKLCH, and none is near the orange of the mark. When two profiles of one device get the same colours, the later one takes the next free ones. The price is that such a profile can have another colour on another device (coordinator, 2026-12-26). |
+| D22 | The mark is grey only when nothing syncs. It moves only while something syncs and somebody sees it. "Reduce motion" and Low Power Mode stop it. It has a soft light on a dark tile, and none on a light one (coordinator, 2026-12-26). |
+| D23 | The app words a state, a question, and a file that cannot sync by its code, in its own short sentence. The words of the daemon stay one step away: in a tooltip, under "More", and on the page Help. The last window before a one-way mode shows the whole warning of the daemon (coordinator, 2026-12-26). |
+| D24 | The answers to a question have shorter labels: "Keep the Cloud's Version", "Make the Folder Again", "Use This Folder", "Enable Pull-Only". The daemon words them, so `vapor decisions` has them too. The question says what an answer removes (coordinator, 2026-12-26). |
+| D25 | The app offers only the answers that the daemon offers. Another way out, such as the settings of the profile, is a link and no answer (coordinator, 2026-12-26). |
+| D26 | The setup keeps the steps and the order of `vapor init`. Its sign-in has one button, and Continue comes after it. "Advanced" with the direction stays closed (coordinator, 2026-12-26). |
+| D27 | The limits have a page of their own, "Performance". It replaces the place of the limits in D27 of `2026-11-29-mac-app-ux.md` (coordinator, 2026-12-26). |
+| D28 | Analytics asks five questions: "Is everything fine?", "How fast?", "Is it gentle?", "Does it slow down?", "How much?". The core computes every number and every verdict. The app only words and draws them. A bar or a day in which Vapor did not run shows as empty, never as a zero (coordinator, 2026-12-26). |
+| D36 | A pause button does the same in both places: it holds the profile that the place shows. With more than one profile its words say which one: "Pause Main". "Pause All" is in the Profile menu of the app (coordinator, 2026-12-26). |
+| D37 | The icons are Phosphor in its filled form, release 2.1.1, at 18 points. It was compared with Phosphor Duotone, Heroicons Solid, and Tabler Filled in the same menu. It is the only one of them that has every icon in one weight. The signs of the menu bar stay Lucide (coordinator, 2026-12-26). |
+| D38 | The glass of a tile is light alone: a soft light from the upper left, and a fine bright line at the upper edge. It draws no blur, and it is flat with "Reduce transparency" and "Increase contrast". Three strengths were compared, and the middle one is in the app (coordinator, 2026-12-26). D43 replaces the strength. |
+| D39 | The orb has the light of the mark: a soft shine from the upper left, a broad deep valley, and an edge that glows. A small dark spot is wrong, because it makes an eye of the ball. The first twelve profiles differ in colour, and the next ones take the same colours, turned a little (coordinator, 2026-12-26). |
+| D40 | The sign for "syncing" is an open ring that turns slowly, with 1.4 points of air around it. A dot and a mark that flows were compared with it: the dot looks like a count of news, and the flow cannot be seen at 18 points (coordinator, 2026-12-26). |
+| D41 | The window of the menu bar shows one profile. What needs the user comes first, else it is the profile of the main window. The orbs above switch it, and the main window stays on its own profile. "Start at login" and Sync Now are no longer there: they are in Settings and on Home. The rules of the menu stay: Quit stops the sync, Open Vapor focuses the window that is open, Escape and a click elsewhere close it, and the arrow keys go through it (coordinator, 2026-12-26). |
+| D42 | The line of "How fast?" goes over the hours in which nothing synced. Such an hour has no value, and a broken line says that something was wrong (coordinator, 2026-12-26). |
+| D44 | One surface draws every card, so that no two look different. Its light has the same size on each card and does not stretch with it. A list draws one card over all its rows. With "Reduce transparency" and "Increase contrast" a card is flat, with a clear line around it. The panel of a page, the sidebar, and the menu bar window itself are no cards. The open list of the switcher lies over cards and has their edge (coordinator, 2026-12-26). |
+| D45 | A time has one short form in a list, "Just now", "12 sec", "6 min", "2 hr", and one long form in a sentence, "Last change 2 minutes ago" (coordinator, 2026-12-26). |
+| D46 | In the first minutes of a profile Home has its full height too: the place of the files says "Put a file into “Photos” and watch it sync." and has a button that opens the folder (coordinator, 2026-12-26). |
+| D47 | The second version of a file, which a conflict made, shows under the name of the file with the words "Second version kept". Its own name is in the tooltip (coordinator, 2026-12-26). |
+| D48 | The page Help uses the words of the app too: for a state that is well, for the pace, and for "Faster while you're away". The words of the daemon are in the tooltip. They stand on the page, whole, for a state that is not well, because only they say what is wrong. The speed of the link shows for a cloud, and not for a folder on a disk. The rules that win over all others have the name "Exceptions" (coordinator, 2026-12-26). It changes D23 for this page. |
+| D49 | The chart of "Is it gentle?" reaches up to the limit, which is a thin line. So a small share of the processor lies low and looks calm (coordinator, 2026-12-26). |
+| D50 | The window server moves what moves, and the app draws nothing for it. The sign on the mark says what the words next to it say. What else waits for the user, such as a restart, has a line of its own (coordinator, 2026-12-26). |
+
+## The places
+
+| Before | Now |
+|---|---|
+| Overview: the state, the reason, the profiles, the sign-ins | Home: the state in the large tile with one button, the two folders, the files of today, the last three files |
+| Overview: notices | One line under the tiles of Home |
+| Activity | Activity: the files. A filter shows what Vapor notes about itself too |
+| Decisions | Review: each question with a short title, pictures of what to choose from, and the answers |
+| Trash | Trash |
+| Diagnostics: limits and pace, files that cannot sync, work, version | Settings, Help |
+| Diagnostics: ignored paths | Settings, Ignored |
+| Settings, General | Settings: start at login, language; Performance: the limits |
+| Settings, Ignore rules | Settings, Ignored |
+| Settings, Profiles | Settings: one row for each profile, and its page |
+| Settings, Trash | Settings, Trash |
+| The menu of the menu bar: ten items | A small window: the state with one button, the last four files, Open Vapor, pause, Quit |
+| The setup: seven text screens | The setup: one decision on each screen, with the mark, the logo of the provider, or the orb |
+
+## The words
+
+- A title has two to four words. One short sentence can follow it.
+- No path, no word of the engine, and no command where a person did not
+  ask for it.
+- A sentence is true in each case that shows it. Where the app cannot tell
+  the cause, it does not name one.
+- The two texts that protect files keep their full length: the warning
+  before a one-way mode, and what an unreadable ignore file does.
+
+| Before | Now |
+|---|---|
+| "Idle", "No pending work" | "Up to date", "Last change 2 minutes ago" |
+| "Throttled", "Deferred because system is active" | "Syncing 3 items", "Going easy on this Mac." |
+| "Sync folder not found" | "Folder not found", "“Photos” was moved, or its disk isn't connected." |
+| "Nothing is lost: your changes wait and sync as soon as you are back in." | "Your changes are safe until then." |
+| "Applied last so you can add final excludes or !unignore overrides." | "These rules win over all others. !name brings a file back." |
+
+20 texts have more than 12 words now, before 63. The catalog has as many
+words as before, because Analytics, the questions, and the short sentence
+for each cause are new.
+
+## What the app cannot say yet
+
+The CLI gives no code for these, so the app shows a general sentence, with
+the words of the daemon next to it or in the tooltip:
+
+- why one file cannot sync (no permission, no room in the cloud);
+- why sync is slow at this moment;
+- why a mirror asks for its confirmation again.
+
+## Open
+
+- The owner judges the look with the pictures of a guest, and the points
+  D13, D14, D19, and D27 in particular.
+- Analytics needs `vapor stats`, which another change builds.

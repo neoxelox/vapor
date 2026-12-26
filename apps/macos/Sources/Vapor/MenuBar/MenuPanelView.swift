@@ -1,0 +1,305 @@
+import SwiftUI
+import VaporCore
+import VaporShell
+
+/// What the menu bar item opens: the state with the one thing that needs
+/// the user, the last files that synced, and the way to the app, to a
+/// pause, and out. It is a small window in the design of the app.
+struct MenuPanelView: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let isOpen: Bool
+  /// Closes the window and then acts.
+  let choose: (AccessibilityID.MenuItem) -> Void
+
+  /// The control under the arrow keys.
+  @State private var marked: MenuPanelControl?
+  @FocusState private var hasFocus: Bool
+
+  static let width: CGFloat = 330
+  static let radius: CGFloat = 24
+
+  var body: some View {
+    let content = viewModel.menuContent
+    VStack(spacing: Design.Space.small) {
+      if viewModel.menuProfiles.count > 1 {
+        profiles
+      }
+      state(content)
+      if let notice = content.items[.notice] {
+        note(notice)
+      }
+      files
+      reason((content.items[.pause] ?? content.items[.resume])?.detail)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Design.Space.medium)
+      footer(content)
+    }
+    .padding(Design.Space.small)
+    .frame(width: Self.width)
+    .background {
+      squircle(Self.radius)
+        .fill(Color.vaporSurface)
+        .strokeBorder(Color.vaporLine, lineWidth: 0.5)
+    }
+    .foregroundStyle(Color.vaporText)
+    .fixedSize(horizontal: false, vertical: true)
+    .focusable()
+    .focusEffectDisabled()
+    .focused($hasFocus)
+    .onKeyPress(.upArrow) { mark(-1, content) }
+    .onKeyPress(.downArrow) { mark(1, content) }
+    .onKeyPress(.leftArrow) { mark(-1, content) }
+    .onKeyPress(.rightArrow) { mark(1, content) }
+    .onKeyPress(keys: [.return, .space]) { _ in take(content) }
+    .onChange(of: isOpen, initial: true) {
+      marked = nil
+      hasFocus = isOpen
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(viewModel.localized("app_title"))
+  }
+
+  // MARK: The parts
+
+  /// Every profile as its orb. The names stand next to them while there is
+  /// room.
+  private var profiles: some View {
+    ViewThatFits(in: .horizontal) {
+      orbs(withNames: true)
+      orbs(withNames: false)
+      ScrollView(.horizontal, showsIndicators: false) { orbs(withNames: false) }
+    }
+    .padding(Design.Space.tight)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .tile()
+  }
+
+  private func orbs(withNames: Bool) -> some View {
+    HStack(spacing: 2) {
+      ForEach(viewModel.menuProfiles) { profile in
+        let isShown = profile.id == viewModel.menuProfileID
+        Button {
+          viewModel.showInMenu(profile.id)
+        } label: {
+          HStack(spacing: 7) {
+            Orb(
+              colors: viewModel.orb(of: profile.id), size: 20,
+              needsUser: viewModel.state(of: profile)?.needsUser == true)
+            if withNames {
+              Text(profile.name)
+                .font(Design.Font.rowTitle)
+                .lineLimit(1)
+                .fixedSize()
+            }
+          }
+          .padding(.horizontal, Design.Space.small)
+          .frame(height: 32)
+          .background(isShown ? Color.vaporRaised : .clear, in: squircle(Design.Radius.card))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .menuMark(marked == .profile(profile.id), radius: Design.Radius.card)
+        .help(profile.name)
+        .accessibilityLabel(
+          viewModel.localized(
+            "profile_switcher_label_format", profile.name, viewModel.stateText(of: profile))
+        )
+        .accessibilityAddTraits(isShown ? .isSelected : [])
+        .accessibilityIdentifier(AccessibilityID.menuProfile(profile.id))
+      }
+    }
+  }
+
+  private func state(_ content: MenuContent) -> some View {
+    let state = viewModel.menuState
+    let status = content.items[.status]
+    return VStack(spacing: Design.Space.medium) {
+      // The state leads to where the window says more of it.
+      Button {
+        choose(.status)
+      } label: {
+        HStack(spacing: Design.Space.medium) {
+          VaporMark(
+            mood: viewModel.markMood(of: state), sign: viewModel.markSign(of: state), width: 62,
+            isOnScreen: isOpen
+          )
+          .allowsHitTesting(false)
+          VStack(alignment: .leading, spacing: 1) {
+            Text(status?.title ?? "")
+              .font(.system(size: 17, weight: .semibold))
+              .tracking(-0.3)
+            if let detail = status?.detail {
+              Text(detail)
+                .font(Design.Font.tileDetail)
+                .foregroundStyle(Color.vaporSecondary)
+            }
+          }
+          .multilineTextAlignment(.leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help(status?.hint ?? "")
+      .accessibilityLabel(
+        Headline(title: status?.title ?? "", detail: status?.detail).spoken
+      )
+      .accessibilityIdentifier(AccessibilityID.MenuItem.status.rawValue)
+      if let action = content.items[.stateAction] {
+        VStack(alignment: .leading, spacing: 6) {
+          Button {
+            choose(.stateAction)
+          } label: {
+            Text(action.title).frame(maxWidth: .infinity)
+          }
+          .buttonStyle(.vaporProminent)
+          .disabled(!action.isEnabled)
+          .menuMark(marked == .item(.stateAction), radius: 15)
+          .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
+          reason(action.detail)
+        }
+      }
+    }
+    .padding(Design.Space.medium)
+    .tile()
+  }
+
+  /// What waits next to the state: a restart, or a login item that macOS
+  /// blocks.
+  private func note(_ item: MenuContent.Item) -> some View {
+    HStack(spacing: Design.Space.small) {
+      Text(item.detail ?? "")
+        .font(Design.Font.note)
+        .foregroundStyle(Color.vaporSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .help(item.hint ?? "")
+        .accessibilityIdentifier(AccessibilityID.menuNoticeText)
+      Spacer(minLength: 0)
+      Button(item.title) { choose(.notice) }
+        .buttonStyle(.vapor)
+        .disabled(!item.isEnabled)
+        .menuMark(marked == .item(.notice), radius: 14)
+        .accessibilityIdentifier(AccessibilityID.MenuItem.notice.rawValue)
+    }
+    .padding(Design.Space.medium)
+    .tile()
+  }
+
+  @ViewBuilder private var files: some View {
+    let recent = viewModel.menuFiles
+    if !recent.isEmpty {
+      VStack(alignment: .leading, spacing: 0) {
+        Text(viewModel.localized("home_recent"))
+          .font(Design.Font.tileTitle)
+          .foregroundStyle(Color.vaporSecondary)
+          .padding(.bottom, 2)
+          .accessibilityAddTraits(.isHeader)
+        ForEach(recent) { event in
+          if let file = event.file {
+            FileRow(
+              name: file.shownName, isFolder: file.isFolder, detail: viewModel.text(of: file),
+              hint: file.path
+            ) {
+              RowTime(text: viewModel.shortTimeAgo(event.date))
+            }
+            .frame(minHeight: Design.Size.row)
+            .overlay(alignment: .top) {
+              if event.id != recent.first?.id {
+                Hairline().padding(.leading, FileRowMetrics.text)
+              }
+            }
+            .accessibilityElement(children: .combine)
+          }
+        }
+      }
+      .padding(.horizontal, Design.Space.medium)
+      .padding(.top, Design.Space.medium)
+      .padding(.bottom, Design.Space.tight)
+      .tile()
+    }
+  }
+
+  private func footer(_ content: MenuContent) -> some View {
+    HStack(spacing: Design.Space.tight) {
+      // One button is the important one: the action of the state when there
+      // is one.
+      let open = Button(content.items[.openVapor]?.title ?? "") { choose(.openVapor) }
+        .accessibilityIdentifier(AccessibilityID.MenuItem.openVapor.rawValue)
+      Group {
+        if content.items[.stateAction] == nil {
+          open.buttonStyle(.vaporProminent)
+        } else {
+          open.buttonStyle(.vapor)
+        }
+      }
+      .menuMark(marked == .item(.openVapor), radius: 15)
+      Spacer()
+      ForEach([AccessibilityID.MenuItem.pause, .resume], id: \.self) { id in
+        if let item = content.items[id] {
+          Button(item.title, icon: id == .pause ? .pause : .resume) { choose(id) }
+            .buttonStyle(.vaporIcon)
+            .disabled(!item.isEnabled)
+            .menuMark(marked == .item(id), radius: Design.Radius.row)
+            .help(item.title)
+            .accessibilityIdentifier(id.rawValue)
+        }
+      }
+      if let quit = content.items[.quit] {
+        Button(viewModel.localized("menubar_quit")) { choose(.quit) }
+          .buttonStyle(VaporIconButtonStyle(isWide: true))
+          .font(Design.Font.rowTitle)
+          .disabled(!quit.isEnabled)
+          .menuMark(marked == .item(.quit), radius: Design.Radius.row)
+          .help(quit.title)
+          .accessibilityLabel(quit.title)
+          .accessibilityIdentifier(AccessibilityID.MenuItem.quit.rawValue)
+      }
+    }
+    .padding(.horizontal, Design.Space.tight)
+    .padding(.bottom, 2)
+  }
+
+  /// Why the last click did not work.
+  @ViewBuilder private func reason(_ text: String?) -> some View {
+    if let text {
+      Text(text)
+        .font(Design.Font.note)
+        .foregroundStyle(Color.vaporSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier(AccessibilityID.menuFailure)
+    }
+  }
+
+  // MARK: The keys
+
+  private func mark(_ step: Int, _ content: MenuContent) -> KeyPress.Result {
+    marked = MenuPanelControl.next(
+      after: marked, by: step, in: content, profiles: viewModel.menuProfiles.map(\.id))
+    return .handled
+  }
+
+  /// Return takes the marked control, and with none the important button.
+  private func take(_ content: MenuContent) -> KeyPress.Result {
+    switch marked {
+    case .profile(let id):
+      viewModel.showInMenu(id)
+    case .item(let id):
+      choose(id)
+    case nil:
+      choose(content.items[.stateAction] == nil ? .openVapor : .stateAction)
+    }
+    return .handled
+  }
+}
+
+extension View {
+  /// The ring around the control under the keys.
+  fileprivate func menuMark(_ isMarked: Bool, radius: CGFloat) -> some View {
+    overlay {
+      if isMarked {
+        squircle(radius).strokeBorder(Color.vaporText.opacity(0.7), lineWidth: 1.5).padding(-2.5)
+      }
+    }
+  }
+}

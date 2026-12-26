@@ -187,15 +187,9 @@ public enum VaporConstants {
       }
     }
 
-    /// The system symbol of a `provider` config value: what the cloud
-    /// side is, a folder on a disk or a cloud account.
-    public static func symbolName(forKind kind: String) -> String {
-      switch kind.trimmingCharacters(in: .whitespaces) {
-      case filesystem, "":
-        return "folder"
-      default:
-        return "cloud"
-      }
+    /// The cloud side is a folder on a disk, and not a cloud account.
+    public static func isFolderOnADisk(_ kind: String) -> Bool {
+      ["", filesystem].contains(kind.trimmingCharacters(in: .whitespaces))
     }
   }
 
@@ -350,6 +344,24 @@ public enum VaporConstants {
     public static let rootMissing = "root-missing"
     public static let rootReplaced = "root-replaced"
     public static let conflict = "conflict"
+    /// A file on one side is a folder, a link, or a special file on the
+    /// other.
+    public static let typeMismatch = "type-mismatch"
+    public static let unsyncableName = "unsyncable-name"
+    /// A folder that the user removed here holds files in the cloud that
+    /// never synced.
+    public static let cloudOnlyFiles = "cloud-only-files"
+    /// The answers of `type-mismatch` that keep one side.
+    public static let preferLocal = "prefer-local"
+    public static let preferCloud = "prefer-cloud"
+    /// The device of a version that another upload replaced, in the
+    /// evidence of a conflict.
+    public static let replacedVersion = "replaced"
+    /// What a side of `type-mismatch` is, in its evidence.
+    public static let sideFolder = "directory"
+    public static let sideFile = "file"
+    /// The side of a question about a sync folder, in its evidence.
+    public static let sideCloud = "cloud"
     /// The scope of a question about a whole profile.
     public static let profileScope = "profile"
 
@@ -536,6 +548,13 @@ public enum VaporConstants {
     public static let refused = "folder-refused"
     /// A mirror copies from this folder, and nothing is there.
     public static let missing = "folder-missing"
+    /// The path is no folder, or Vapor cannot use it.
+    public static let unusable = "folder-unusable"
+    /// One of the two folders lies in the other one.
+    public static let overlap = "folder-overlap"
+    /// Another profile syncs the folder in a way that does not go with
+    /// this one.
+    public static let shared = "folder-shared"
   }
 
   public enum ServiceHealth {
@@ -577,7 +596,7 @@ public enum VaporConstants {
     public static let accountNoAnswer = "no-answer"
   }
 
-  /// The groups of `vapor.json` that the Settings window writes field by
+  /// The groups of `vapor.json` that Settings writes field by
   /// field, with their defaults and ranges. Mirrors the
   /// `resource_limits`, `idle_boost`, and `trash` modules of
   /// `core/shared/src/constants.rs` per AGENTS.md §8.6.

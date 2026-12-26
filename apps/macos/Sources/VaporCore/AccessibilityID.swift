@@ -11,8 +11,23 @@ public enum AccessibilityID {
   public static let mainWindow = "main-window"
   /// The same for the setup window.
   public static let setupWindow = "setup-window"
+  /// The page that the main window shows, without the sidebar.
+  public static let page = "page"
+  /// The title at the head of that page.
+  public static let pageTitle = "page.title"
 
-  /// The items of the menu of the menu bar item.
+  /// The window that the menu bar item opens.
+  public static let menuWindow = "menu"
+
+  /// Why the last click in that window did not work, and what waits for
+  /// the user next to the state.
+  public static let menuFailure = "menu.failure"
+  public static let menuNoticeText = "menu.notice-text"
+
+  /// The orb of one profile in that window.
+  public static func menuProfile(_ id: String) -> String { "menu.profile.\(id)" }
+
+  /// The controls of that window.
   public enum MenuItem: String, CaseIterable, Sendable {
     case status = "menu.status"
     /// What the state needs from the user, with a title for each.
@@ -21,58 +36,88 @@ public enum AccessibilityID {
     case notice = "menu.notice"
     case pause = "menu.pause"
     case resume = "menu.resume"
-    case syncNow = "menu.sync-now"
     case openVapor = "menu.open-vapor"
-    case settings = "menu.settings"
-    case startAtLogin = "menu.start-at-login"
     case quit = "menu.quit"
   }
 
   public enum Sidebar {
+    /// Home.
     public static let overview = "sidebar.overview"
-    public static let activity = "sidebar.activity"
+    /// Review, which shows only while a question waits.
     public static let decisions = "sidebar.decisions"
+    public static let activity = "sidebar.activity"
+    public static let analytics = "sidebar.analytics"
+    /// Trash.
     public static let trash = "sidebar.trash"
-    public static let diagnostics = "sidebar.diagnostics"
+    public static let settings = "sidebar.settings"
+    /// Hides the sidebar and shows it again.
+    public static let toggle = "sidebar.toggle"
+    /// The profile at the bottom, which opens the list of all of them.
     public static let profileSwitcher = "sidebar.profile-switcher"
-    /// The last item of the menu of the switcher.
+    /// The last row of that list.
     public static let addProfile = "sidebar.add-profile"
 
-    /// The item of one profile in the menu of the switcher.
+    /// The row of one profile in that list.
     public static func profile(_ id: String) -> String { "sidebar.profile.\(id)" }
   }
 
+  /// Home.
   public enum Overview {
+    /// The headline, and the sentence under it.
     public static let status = "overview.status"
     public static let statusDetail = "overview.status-detail"
-    public static let syncDetail = "overview.sync-detail"
+    /// The one button of the headline, with a title for each state. The
+    /// one of a sign-in is `Notice.signInButton`.
+    public static let action = "overview.action"
     public static let syncNow = "overview.sync-now"
-    public static let scanWaiting = "overview.scan-waiting"
+    /// Pause and Resume of the profile that Home shows.
+    public static let pause = "overview.pause"
+    public static let resume = "overview.resume"
     public static let otherVolume = "overview.other-volume"
     public static let stillWritten = "overview.still-written"
-    public static let autoLaunch = "overview.auto-launch"
-    public static let runtimeDirectory = "overview.runtime-directory"
-    public static let configurationIssue = "overview.configuration-issue"
     public static let configurationIssueReason = "overview.configuration-issue-reason"
-    public static let noProfile = "overview.no-profile"
-    public static let setUp = "overview.set-up"
+    /// The same in Settings.
+    public static let configurationIssue = "overview.configuration-issue"
+    /// The tile with the files of today. It opens Analytics.
+    public static let today = "overview.today"
+    public static let recentFile = "overview.recent-file"
+    /// What stands there while there is none.
+    public static let noFiles = "overview.no-files"
+    public static let openFolder = "overview.open-folder"
+    public static let showActivity = "overview.show-activity"
 
-    // Each part of the row of a profile carries the id of its profile.
+    // The two folders of a profile carry its id.
     public static func profile(_ id: String) -> String { "overview.profile.\(id)" }
     public static func profileName(_ id: String) -> String { "overview.profile-name.\(id)" }
-    public static func profileProvider(_ id: String) -> String { "overview.profile-provider.\(id)" }
     public static func profileLocalFolder(_ id: String) -> String {
       "overview.profile-local-folder.\(id)"
     }
     public static func profileCloudFolder(_ id: String) -> String {
       "overview.profile-cloud-folder.\(id)"
     }
-    public static func profileState(_ id: String) -> String { "overview.profile-state.\(id)" }
-    public static func profileReason(_ id: String) -> String { "overview.profile-reason.\(id)" }
-    public static func profilePause(_ id: String) -> String { "overview.profile-pause.\(id)" }
+  }
+
+  /// Analytics.
+  public enum Analytics {
+    public static let pane = "analytics.pane"
+    /// The answer in the largest letters, and the sentence under it.
+    public static let title = "analytics.title"
+    public static let detail = "analytics.detail"
+    /// What the first tile offers when something is wrong.
+    public static let action = "analytics.action"
+    /// The line that says that the numbers are old.
+    public static let notRunning = "analytics.not-running"
+    public static let export = "analytics.export"
+    public static let copy = "analytics.copy"
+    public static let save = "analytics.save"
+
+    public static func range(_ range: String) -> String { "analytics.range.\(range)" }
+    public static func tile(_ question: String) -> String { "analytics.tile.\(question)" }
   }
 
   public enum Activity {
+    /// The choice between the files and everything.
+    public static let filter = "activity.filter"
     /// What the pane says when it has no event to show.
     public static let message = "activity.message"
     public static let messageDetail = "activity.message-detail"
@@ -80,9 +125,8 @@ public enum AccessibilityID {
     public static let eventKind = "activity.event-kind"
     public static let eventTime = "activity.event-time"
     public static let eventMessage = "activity.event-message"
-    /// A run of synced files: the label of its row, with the count and
-    /// the side as its label and the open state as its value. The
-    /// disclosure triangle of the row opens and closes it.
+    /// A run of synced files: a button that opens and closes it, with the
+    /// count and the side as its label and the open state as its value.
     public static let fileRun = "activity.file-run"
     /// The row of one synced file also has a time and a message.
     public static let fileName = "activity.file-name"
@@ -104,7 +148,23 @@ public enum AccessibilityID {
     public static let confirmAnswer = "decisions.confirm-answer"
     public static let cancelAnswer = "decisions.cancel-answer"
 
+    /// What the app calls the question, and the whole text of the daemon.
+    public static func title(_ number: Int64) -> String { "decisions.title.\(number)" }
     public static func question(_ number: Int64) -> String { "decisions.question.\(number)" }
+    /// The control that opens that text.
+    public static func more(_ number: Int64) -> String { "decisions.more.\(number)" }
+    /// The version of a file that an answer keeps, which opens in Quick
+    /// Look.
+    public static func version(_ key: String, of number: Int64) -> String {
+      "decisions.version.\(number).\(key)"
+    }
+    /// When it was changed, and its size.
+    public static func versionFacts(_ key: String, of number: Int64) -> String {
+      "decisions.version-facts.\(number).\(key)"
+    }
+    public static func profileSettings(_ number: Int64) -> String {
+      "decisions.profile-settings.\(number)"
+    }
     public static func option(_ key: String, of number: Int64) -> String {
       "decisions.option.\(number).\(key)"
     }
@@ -136,7 +196,6 @@ public enum AccessibilityID {
     public static let cancelEmpty = "trash.cancel-empty"
 
     public static func name(_ entry: String) -> String { "trash.name.\(entry)" }
-    public static func path(_ entry: String) -> String { "trash.path.\(entry)" }
     public static func facts(_ entry: String) -> String { "trash.facts.\(entry)" }
     public static func restore(_ entry: String) -> String { "trash.restore.\(entry)" }
   }
@@ -209,17 +268,15 @@ public enum AccessibilityID {
     public static func folderNote(_ name: String) -> String { "folders.folder-note.\(name)" }
   }
 
+  /// The page Help of Settings, and what the page Ignored lists.
   public enum Diagnostics {
+    /// The headline, and the reason in the words of the daemon.
     public static let status = "diagnostics.status"
     public static let statusDetail = "diagnostics.status-detail"
-    public static let autoLaunch = "diagnostics.auto-launch"
-    public static let provider = "diagnostics.provider"
     public static let version = "diagnostics.version"
     public static let build = "diagnostics.build"
     public static let runtimeDirectory = "diagnostics.runtime-directory"
     public static let restart = "diagnostics.restart"
-    /// The whole pane, which scrolls.
-    public static let pane = "diagnostics.pane"
 
     // The files that cannot sync.
     public static let cannotSyncCount = "diagnostics.cannot-sync-count"
@@ -262,7 +319,9 @@ public enum AccessibilityID {
     public static let noAnswer = "diagnostics.no-answer"
 
     // The work in progress.
-    public static let workFilter = "diagnostics.work-filter"
+    public static func workFilter(_ filter: String) -> String {
+      "diagnostics.work-filter.\(filter)"
+    }
     public static let workSearch = "diagnostics.work-search"
     public static let workNone = "diagnostics.work-none"
     public static let workNoAnswer = "diagnostics.work-no-answer"
@@ -287,7 +346,6 @@ public enum AccessibilityID {
     public static let ignoredNoDaemon = "diagnostics.ignored-no-daemon"
     public static let ignoredNotListed = "diagnostics.ignored-not-listed"
     public static let ignoredRefresh = "diagnostics.ignored-refresh"
-    public static let editRules = "diagnostics.edit-rules"
     /// The row of one path, by the path under the local folder.
     public static func ignoredPath(_ shownPath: String) -> String {
       "diagnostics.ignored.\(shownPath)"
@@ -330,15 +388,18 @@ public enum AccessibilityID {
     /// The alert after a removal that stopped, and its one button.
     public static let uninstallQuit = "settings.uninstall.quit"
 
-    public static let generalTab = "settings.tab.general"
-    public static let profilesTab = "settings.tab.profiles"
-    public static let ignoreRulesTab = "settings.tab.ignore-rules"
-    public static let trashTab = "settings.tab.trash"
+    /// The way from one of the pages back to the first one, and from an
+    /// answer back to Analytics.
+    public static let back = "settings.back"
+    /// The rows of the first page that open another one. A profile has
+    /// `profileRow`.
+    public static let performancePage = "settings.page.performance"
+    public static let ignoredPage = "settings.page.ignored"
+    public static let trashPage = "settings.page.trash"
+    public static let helpPage = "settings.page.help"
 
-    /// The field of a limit of `resourceLimits`, by its key, and the
-    /// stepper next to it.
+    /// The slider of a limit of `resourceLimits`, by its key.
     public static func limit(_ key: String) -> String { "settings.limit.\(key)" }
-    public static func limitStepper(_ key: String) -> String { "settings.limit.\(key).stepper" }
     public static let concurrentTransfers = "settings.limit.concurrent-transfers"
     public static let idleBoost = "settings.idle-boost"
 
@@ -348,7 +409,7 @@ public enum AccessibilityID {
     public static let useSystemTrash = "settings.trash.use-system"
     public static let trashOff = "settings.trash.off"
 
-    public static let profileList = "settings.profiles.list"
+    public static let setUp = "settings.set-up"
     public static let addProfile = "settings.profiles.add"
     public static func profileRow(_ profileId: String) -> String {
       "settings.profiles.row.\(profileId)"
@@ -389,7 +450,7 @@ public enum AccessibilityID {
     public static let mirrorOverwritten = "settings.profile.mirror-overwritten"
     public static let mirrorRemoved = "settings.profile.mirror-removed"
     public static let removeProfile = "settings.profile.remove"
-    /// The two buttons of what the tab asks: a one-way mode, a sign-out,
+    /// The two buttons of what the page asks: a one-way mode, a sign-out,
     /// a folder, a removal. A folder that cannot change has OK alone,
     /// with the identifier of Cancel.
     public static let confirmQuestion = "settings.profile.confirm"
@@ -405,7 +466,7 @@ public enum AccessibilityID {
     }
   }
 
-  /// Notices that the Overview, Diagnostics, and Settings share.
+  /// Notices that Home and Settings share.
   public enum Notice {
     public static let restartRequired = "notice.restart-required"
     public static let restart = "notice.restart"
@@ -417,8 +478,6 @@ public enum AccessibilityID {
     public static func signInProfile(_ profileId: String) -> String {
       "notice.sign-in-profile.\(profileId)"
     }
-    public static let decisions = "notice.decisions"
-    public static let showDecisions = "notice.show-decisions"
     public static let startAtLoginOff = "notice.start-at-login-off"
     public static let loginItemApproval = "notice.login-item-approval"
     public static let openLoginItemSettings = "notice.open-login-item-settings"

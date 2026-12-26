@@ -2751,30 +2751,17 @@ pub fn missing_options(
     }
     vec![crate::state_db::DecisionOption {
         key: OPTION_RECREATE.to_string(),
-        label: format!(
-            "Re-create the Folder Empty and Let the {} Fill It",
-            match side {
-                RootSide::Local => "Cloud",
-                RootSide::Cloud => "Device",
-            }
-        ),
+        label: "Make the Folder Again".to_string(),
     }]
 }
 
-/// What the question about a replaced root offers. A one-way profile
-/// confirms its mirror again, because the pair of roots is another one.
-pub fn replaced_options(sync_mode: vapor_shared::SyncMode) -> [crate::state_db::DecisionOption; 1] {
+/// What the question about a replaced root offers. The question says what
+/// follows: a merge, or in a one-way profile the confirmation of the mirror
+/// again, because the pair of roots is another one.
+pub fn replaced_options() -> [crate::state_db::DecisionOption; 1] {
     [crate::state_db::DecisionOption {
         key: OPTION_REATTACH.to_string(),
-        label: match sync_mode {
-            vapor_shared::SyncMode::TwoWay => {
-                "Reattach This Folder and Merge, Deleting Nothing".to_string()
-            }
-            mode => format!(
-                "Reattach This Folder, Then Confirm {} Again",
-                crate::one_way::mode_title(mode)
-            ),
-        },
+        label: "Use This Folder".to_string(),
     }]
 }
 

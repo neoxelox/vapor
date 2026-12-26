@@ -77,13 +77,9 @@ private struct Hold: CustomTestStringConvertible {
       begin: { $0.viewModel.openMainWindow() },
       end: { $0.viewModel.handleMainWindowClosed() }),
     Hold(
-      testDescription: "Settings is open",
-      begin: { $0.viewModel.settingsWindowOpened() },
-      end: { $0.viewModel.settingsWindowClosed() }),
-    Hold(
       testDescription: "Settings is on its way",
       begin: { $0.viewModel.openSettings() },
-      end: { $0.viewModel.handleWindowClosed() }),
+      end: { $0.viewModel.handleMainWindowClosed() }),
     Hold(
       testDescription: "the setup is on its way",
       begin: { app in

@@ -479,7 +479,7 @@ tests is the tree that merges, and the tag step checks it.
       - `Applications/Vapor.app/Contents/MacOS/Vapor`
       - `Applications/Vapor.app/Contents/MacOS/vapord`
       - `Applications/Vapor.app/Contents/Helpers/vapor`
-      - `Applications/Vapor.app/Contents/Resources/Acknowledgments.txt`, the licence notices of the work of other projects: the Lucide icons and each Rust crate in the two binaries
+      - `Applications/Vapor.app/Contents/Resources/Acknowledgments.txt`, the licence notices of the work of other projects: the Lucide and the Phosphor icons, and each Rust crate in the two binaries
       - `Applications/Vapor.app/Contents/Resources/Acknowledgments-RustStandardLibrary.html`, the notices of the Rust standard library, as the toolchain ships them
       - the `postinstall` script that links `/usr/local/bin/vapor`
     - Confirm release notes match `CHANGELOG.md` section for the tag.

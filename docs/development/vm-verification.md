@@ -44,18 +44,24 @@ contributor holds nothing of a test.
   scenario that changes the size puts it back, because the shared guest
   keeps it. macOS gives the whole text of a button also when the button
   shows a part of it, so a scenario that looks for a cut text compares
-  the size of the button, as `V164` does.
+  the size of the button, as `V164` does. It gives the guest the dark
+  or the light theme while the apps run (`theme`), which `V165` uses for
+  its pictures.
 - **A scenario** proves one behaviour. It acts through the driver and
   through the installed `vapor` CLI in the guest, and it keeps a
   screenshot of each step.
 
-A scenario finds a control in a window, and an item of the menu bar
-menu, by its accessibility identifier
+A scenario finds a control in a window, and in the small window of the
+menu bar item, which the harness calls the menu, by its accessibility
+identifier
 (`apps/macos/Sources/VaporCore/AccessibilityID.swift`), so a change of
 copy does not break it. A text that a scenario compares comes from
 `assets/locales/en.json`, never from a sentence in the scenario. The
-driver reads the second line of a menu item as a part of its title, and
-the checkmark of an item as its `mark`.
+app says a state in its own short words and keeps the words of the
+daemon in a tooltip and on the page Help. The driver reads a tooltip as
+the `help` of a control, so a scenario still compares them with what the
+CLI says. macOS gives the words of a heading as its description, and
+those of any other text as its value: `ctx.app().says()` looks for both.
 
 ## Safety contract (hard rules)
 
@@ -241,7 +247,7 @@ of the mark in white. No picture of a guest shows the 1x image, or the
 dark mark of a light menu bar.
 
 A scenario of the menu bar mark also reads the log of the app. With no
-image of the mark the app shows a system symbol, the item says the same
+image of the mark the app shows its name, the item says the same
 text, and the app writes a line at the WARNING level. So the scenario
 fails when the log holds a line that is not at the DEBUG or the INFO
 level. It goes by the level of a line and never by the message. `V94`
@@ -703,59 +709,59 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 
 | Id | Guest | Proves |
 |---|---|---|
-| V01 `install` | fresh | The installer puts `Vapor.app` in `/Applications` and `vapor` on the `PATH` at the version of the build, with the licence notices of the Lucide icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing. |
+| V01 `install` | fresh | The installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Lucide and the Phosphor icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing. |
 | V02 `first-start` | fresh | The first start of an install with a profile from a terminal registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
 | V03 `start-at-login` | fresh | After a restart of the Mac the app, the daemon, and the supervisor run again, and no window opens. |
 | V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |
-| V10 `menu` | shared | A press of the pointer on the menu bar item opens a menu with the state and every action, each found by its identifier and none of them dimmed; a click on the item closes it. |
-| V11 `main-window` | shared | Open Vapor shows the main window, a second Open Vapor focuses it, and closing it leaves the menu bar item and the daemon. |
-| V58 `second-start` | shared | A first start of Vapor shows no window. A start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only Settings open. |
+| V10 `menu` | shared | A press of the pointer on the menu bar item opens its small window, which stays after the release and has the state and every action, and a click on the item, Escape, and another app in front each close it. |
+| V11 `main-window` | shared | Open Vapor shows the main window, a second Open Vapor focuses the same window, closing it leaves the menu bar item and the daemon, and after a new start of the app it has the size that the user gave it. |
+| V58 `second-start` | shared | A first start of Vapor shows no window, and a start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only the setup open. |
 | V100 `open-vapor-comes-to-the-front` | shared | Open Vapor shows the main window in front of the other apps, also when another app takes the front before the window is there. The scenario stops the app between its request for the front and its window, and puts Finder in front. |
-| V12 `settings` | shared | A setting changed in the Settings window reaches `vapor.json`. |
+| V12 `settings` | shared | A setting changed in Settings reaches `vapor.json`, and the Settings item of the app menu shows Settings in the main window. |
 | V13 `quit` | shared | Quit Vapor stops the daemon and ends the app, and nothing starts them again. |
-| V20 `state-unconfigured` | shared | With no sync profile the app shows Not set up, with the daemon's reason. |
-| V21 `state-idle` | shared | With a profile and nothing to do the app shows Idle. |
-| V22 `state-syncing` | shared | Files that change in the local folder reach the cloud folder, and while the daemon works at the pace of an idle Mac the app shows the work as Syncing. |
-| V23 `state-paused` | shared | After `vapor pause` the app shows Paused. |
-| V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows Needs you with the question, and the action of the menu opens the window at it. |
+| V20 `state-unconfigured` | shared | With no sync profile Home and the menu say Welcome to Vapor, and Help has the daemon's reason in its tooltip. |
+| V21 `state-idle` | shared | With a profile and nothing to do the app says Up to date in the menu and on Home, and Help has the daemon's own words for it in its tooltip. |
+| V22 `state-syncing` | shared | Files that change in the local folder reach the cloud folder, and while the daemon works at the pace of an idle Mac Home says that it syncs, and nothing of its pace. |
+| V23 `state-paused` | shared | After `vapor pause` the menu and Home say Paused. |
+| V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows as Vapor needs you with what it is about, the menu has the whole question under the pointer, and the sidebar counts one question. |
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
-| V42 `state-checking` | shared | Until the daemon answers, an app that starts says Checking in the menu and on the Overview, with no provider. With a daemon that is up it shows the daemon's state right after its start. |
+| V42 `state-checking` | shared | Until the daemon answers, an app that starts says Checking in the menu and on Home, and no more. With a daemon that is up it shows the daemon's state right after its start and not at the next 30-second read. |
 | V43 `state-after-an-action` | shared | A click that switches the background service off and one that switches it on each show the new state of the daemon at once, both inside the time between two reads of the timer. |
-| V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause, which comes as a banner. The app shows Needs you, also after Quit Vapor and a new start, says why nothing starts, and offers no restart. Acknowledge and Resume ends the pause and starts the daemon. |
-| V47 `menu-folder-not-found` | shared | A local folder that is gone shows in the menu as Sync folder not found, with the start of the daemon's question, and Show the Question opens the window at that question in the Decisions pane. |
-| V48 `menu-sign-in` | shared | A profile with no sign-in comes as a banner that names its provider and shows Needs you in the menu, and the item that names its provider opens the window at the Sign In button. |
-| V49 `menu-files-cannot-sync` | shared | A file that the daemon cannot read comes as a banner that names it and shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs. A second such file changes the notification with no banner. |
-| V50 `menu-pause-and-resume` | shared | Pause Sync holds a new file back and becomes Resume Sync, which sends the file and becomes Pause Sync again. |
-| V51 `menu-start-at-login` | shared | The checkmark of Start Vapor at Login follows the setting, after a click on it and after a change from a terminal. |
-| V52 `diagnostics-restart` | shared | Restart Sync on the Diagnostics page replaces the daemon process, and the menu has no such item. |
-| V53 `menu-turned-off` | shared | With every profile switched off the menu says Turned off with the daemon's reason, and offers no pause and no scan. |
-| V54 `menu-start-sync` | shared | A daemon that was stopped from a terminal shows as Stopped, and Start Sync starts it again. |
-| V55 `menu-settings` | shared | Settings in the menu opens the Settings window in front of the other apps, with no main window, and a second click opens no second one. |
-| V56 `menu-two-profiles` | shared | With two profiles in different states the menu names the one that is worse off, and a click on the state opens the window at it. With both in one state the menu names none. |
-| V57 `menu-failed-click` | shared | A click on Pause Sync that the daemon does not answer shows why under that item, in a row that has room for it, and the item stays on for another try. |
-| V93 `icon-all-in-sync` | shared | With a profile and nothing to do the menu bar item says "Vapor, Idle" to assistive tools. |
-| V94 `icon-sync-in-progress` | shared | While files go to the cloud folder the menu bar item says "Vapor, Syncing", and "Vapor, Idle" again when they are there. |
-| V95 `icon-sync-does-not-run` | shared | After a pause the menu bar item says "Vapor, Paused", and after the resume it says "Vapor, Idle" again. |
-| V96 `icon-needs-you` | shared | A one-way mode that the user did not confirm makes the menu bar item say "Vapor, Needs you", and with the mode set back it says "Vapor, Idle" again. |
-| V98 `menu-start-at-login-off` | shared | Start Vapor at login off ends the daemon. The menu says Stopped and why, and a new start of the app starts no sync. The Overview and Settings say under the switch what off does. The one action of the menu turns the setting on and starts sync again. |
-| V99 `menu-restart-needed` | shared | A setting that needs a restart shows in the menu under Idle with the daemon's reason, and a click on it restarts the daemon and ends it. |
+| V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause, which comes as a banner and which the app still shows after Quit Vapor and a new start, with no restart on offer. Start Again ends the pause and starts the daemon. |
+| V47 `menu-folder-not-found` | shared | A local folder that is gone shows in the menu as its own state with the name of the folder, and with the question of the daemon under the pointer, and Show the Question opens the window at that question in Review. |
+| V48 `menu-sign-in` | shared | A profile with no sign-in comes as a banner that names its provider and shows in the menu as Sign in to Google Drive, and the action that names the provider opens the window at the Sign In button. |
+| V49 `menu-files-cannot-sync` | shared | A file that the daemon cannot read comes as a banner that names it and shows in the menu as 1 file can’t sync, with its name and the reason under the pointer, and never as Syncing, while another file syncs. A second such file changes the notification with no banner. |
+| V50 `menu-pause-and-resume` | shared | Pause Sync in the menu holds a new file back and becomes Resume Sync, which sends the file to the cloud folder and becomes Pause Sync again. |
+| V51 `start-at-login-switch` | shared | The switch of Start at login in Settings follows the setting, after a click on it and after a change from a terminal. |
+| V52 `help-restart` | shared | Restart on the page Help replaces the daemon process, and the menu has no such control. |
+| V53 `menu-turned-off` | shared | With every profile switched off the menu says that sync is off because of the profile, with the reason of the daemon under the pointer, and offers no pause. |
+| V54 `menu-start-sync` | shared | A daemon that was stopped from a terminal shows in the menu as Sync is off, and Turn On Sync starts it again. |
+| V55 `menu-state` | shared | A click on the state in the menu opens the window at Home in front of the other apps, with no window before and with one that shows Settings behind another app, and there is one window. |
+| V56 `menu-two-profiles` | shared | With two profiles the menu shows both and says the state of one: of the one that needs the user when it opens, or of the one of the window. A click on the other one shows that one and leaves the window as it is, a click on the state opens the window on the profile of the menu, and Pause names that profile and holds it alone. |
+| V57 `menu-failed-click` | shared | A click on Pause Sync that the daemon does not answer shows why in the menu, whole and on the screen, and the button stays on for another try. |
+| V93 `icon-all-in-sync` | shared | With a profile and nothing to do the menu bar item says Vapor, Up to date to assistive tools. |
+| V94 `icon-sync-in-progress` | shared | While files go to the cloud folder the menu bar item says Vapor, Syncing, and Vapor, Up to date again when they are there. |
+| V95 `icon-sync-does-not-run` | shared | After a pause the menu bar item says Vapor, Paused, and after the resume it says Vapor, Up to date again. |
+| V96 `icon-needs-you` | shared | A one-way mode that the user did not confirm makes the menu bar item say Vapor, Needs you, and with the mode set back it says Vapor, Up to date again. |
+| V98 `menu-start-at-login-off` | shared | Start at login off ends the daemon, the menu and Home say that sync is off and why, a new start of the app starts no sync, Settings says under the switch what off does, and the one action of the menu turns the setting on and starts sync again. |
+| V99 `menu-restart-needed` | shared | A setting that needs a restart shows in the menu next to Up to date with the reason of the daemon, and a click on it restarts the daemon and ends it. |
 | V103 `notifications-allow` | fresh | The first start of the app with a profile asks whether Vapor may notify. After Allow the question that waits comes as a banner, and a new start of the app asks nothing and tells that question no second time, with a banner or without. |
-| V104 `notification-click` | shared | A conflict comes as one banner that names the file, and a click on the banner opens the window at the question in the Decisions pane. |
-| V105 `notification-several` | shared | What came while the app did not run comes at its next start as one banner for all of it, and a click on the banner opens the window at the Overview. |
-| V106 `notifications-refused` | fresh | After Don't Allow the app posts nothing for a question that waits, and the menu still says Needs you. |
-| V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
-| V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Overview names its folder and says why. |
-| V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Overview says so while it waits, and the file syncs once its writes stop. |
-| V59 `profile-switcher` | shared | With two profiles the switcher at the top of the sidebar lists both, and a click on the other one makes the app select it and the window name it. |
-| V60 `overview-profiles` | shared | The Overview shows every profile with its provider, its two folders, and its state, whatever profile is selected. A disabled one says so and has no pause. |
+| V104 `notification-click` | shared | A conflict comes as one banner that names the file, and a click on the banner opens the window at the question in Review. |
+| V105 `notification-several` | shared | What came while the app did not run comes at its next start as one banner for all of it, and a click on the banner opens the window at Home. |
+| V106 `notifications-refused` | fresh | After Don't Allow the app posts nothing for a question that waits, and the menu still says Vapor needs you. |
+| V26 `state-throttled` | shared | While a person uses the Mac Home says of the same work that Vapor goes easy on this Mac, and the files still reach the cloud folder. |
+| V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and Home names its folder and says why. |
+| V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, Home says so while it waits, and the file syncs once its writes stop. |
+| V59 `profile-switcher` | shared | With two profiles the switcher at the bottom of the sidebar lists both in their order, and a click on the other one makes the app select it and the window name it. |
+| V60 `home-of-each-profile` | shared | Home shows the profile that the window shows, with its two folders, its provider, and its state, and shows the other one after the switcher. One that is disabled says so there and in the list, and has no pause. |
 | V61 `last-selected-profile` | shared | The window opens on the profile that the user selected last, also after a new start of the app, which keeps the selection in a file that only the user can read. |
-| V62 `profile-that-needs-you` | shared | The window opens on the profile that needs the user and not on the last selected one, and the switcher marks it with its state, which goes from the open menu too when the profile needs nobody any more. |
-| V63 `pause-one-profile` | shared | The pause of a profile on the Overview holds that profile alone, and its Resume starts it again. |
-| V64 `no-profile` | shared | With no profile the switcher is there and says so, and the Overview says so too. |
+| V62 `profile-that-needs-you` | shared | The window opens on the profile that needs the user and not on the last selected one, and the list of the switcher says its state, which changes in the open list too when the profile needs nobody any more. |
+| V63 `pause-one-profile` | shared | The pause on Home names its profile and holds that profile alone, and its Resume starts it again. |
+| V64 `no-profile` | shared | With no profile Home offers the setup, and there is no switcher and no folder. |
 | V160 `drive-setup` | drive | With a sign-in to Google Drive for no profile yet, Set Up Vapor… goes on at the folders. The cloud step lists the folders of the account one level at a time, with no file, also one that is below what the list shows. Use This Folder takes the open one, and Start gives a profile that brings the file of that folder to this Mac. |
-| V161 `drive-both-ways` | drive | A file of this Mac reaches Google Drive, and a file that another device puts there reaches this Mac, each with its bytes. The Activity pane names both, each with its direction. |
-| V162 `drive-sign-out` | drive | Settings names the account that Google gives, and Cancel of Sign Out… keeps it. Sign Out holds the profile at once, the list of profiles and the menu say Needs you, a new file waits, and no file goes on either side. The same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google. |
-| V163 `drive-sign-in-refused` | drive | A sign-in that Google refuses comes as a banner and shows as Needs you in the menu and as the Sign In button in the window, with no file gone on either side. A good sign-in ends all of that with no restart, and sends the file that waited. |
+| V161 `drive-both-ways` | drive | A file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, Activity names both, each with its direction, and Help gives the speed of the link. |
+| V162 `drive-sign-out` | drive | Settings names the account that Google gives, and Cancel of Sign Out… keeps it. Sign Out holds the profile at once, the list of profiles says Needs you and the menu Sign in to Google Drive, a new file waits, and no file goes on either side. The same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google. |
+| V163 `drive-sign-in-refused` | drive | A sign-in that Google refuses comes as a banner and shows as Sign in to Google Drive in the menu and with the button for it in the window, with no file gone on either side. A good sign-in ends all of that with no restart, and sends the file that waited. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |
 | V90 `uninstall-in-a-terminal` | fresh | `vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the login item of the app, the sign-in, the settings, the preferences, the record of the installer, the command, and the app. The synced folders and the trash stay as they were, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start. A copy of the CLI, another `HOME`, and `sudo`, also with the `HOME` of root, are refused before that, with nothing changed. |
@@ -764,90 +770,90 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V109 `uninstall-in-settings-changes-nothing-until-allowed` | fresh | "Uninstall Vapor…" in Settings asks in one alert that lists what goes and what stays, with Cancel as the default button and the box for the trash off. Return and Escape in the alert, and Don’t Allow in the password dialog after Uninstall, each leave everything as it was, and the app has its login item again. |
 | V110 `uninstall-in-settings` | fresh | Uninstall in the alert of Settings, with the box for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app. The synced folders stay, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start. |
 | V111 `uninstall-in-settings-refused` | fresh | When `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, an alert says why, and everything stays as it was, the login item of the app too. |
-| V142 `uninstall-in-settings-partly` | fresh | When a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on Settings says that and why, also when the person closed Settings while the password dialog waited. Quit in it ends the app, and `vapor.json` and the synced folders stay. |
+| V142 `uninstall-in-settings-partly` | fresh | When a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on the main window says that and why, also when the person closed the window while the password dialog waited. Quit in it ends the app, and `vapor.json` and the synced folders stay. |
 | V143 `update-and-rollback` | update | An install of this build over an older one, and of the older one over this one, each make the app that runs start itself again as the installed build, with no quit, no open, and no window, and leave the two jobs of Vapor from their two files and no other, running the installed build, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing. The same holds after Quit and an open. |
-| V153 `update-waits-for-window` | update | With the main window, Settings, or the setup of a profile open, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes. |
-| V154 `update-keeps-sync-stopped` | update | After `vapor service stop`, an install makes the app start itself again and starts no daemon, and Start Sync then runs the installed build. An app that is moved away and back stays the process that it was. |
+| V153 `update-waits-for-window` | update | With the main window open, at Home or at a page of Settings, or with the setup of a profile open alone, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes. |
+| V154 `update-keeps-sync-stopped` | update | After `vapor service stop`, an install makes the app start itself again and starts no daemon, and Turn On Sync then runs the installed build. An app that is moved away and back stays the process that it was. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
-| V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Overview says why under it. |
+| V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and after a refused toggle the switch shows the key and Settings says why under it. |
 | V45 `first-start-writes-no-default` | fresh | After the first start with a profile from a terminal `vapor.json` holds that profile and the identity of the device and no default, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
 | V32 `a-sandbox-never-changes-the-real-service` | fresh | No `vapor service` or `vapor config set autoLaunch` run with another `VAPOR_DIR` or another `HOME` removes, replaces, or stops the service of the real install. |
 | V39 `no-keychain-sign-in` | shared | With no login keychain in its home directory, a write of the secret store ends at once with the reason, `vapor auth login` gives the reason before it reads a token or opens the browser, `vapor auth status` says signed-out, and no keychain dialog opens. |
-| V40 `keychain-sign-in` | shared | With the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names only the daemon and the CLI of the app. Another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again. Over an item that another program made, a sign-in fails with what to do in Keychain Access, never says that it signed in, and keeps the item. On a locked keychain a sign-in says how to unlock it before it reads a token or opens the browser, and removes nothing; a daemon that starts then waits with that reason, which the app shows under its status, asks for no sign-in, and reads the sign-in once the keychain is unlocked. |
-| V44 `failed-sign-in-says-why` | shared | A Sign In of the app that fails shows the reason of the CLI under its button. The menu says Needs you with the daemon's reason, and its action opens the window at the Sign In button. A sign-in that works takes the notice and the reason away. |
+| V40 `keychain-sign-in` | shared | With the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names the daemon and the CLI of the app. Another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again. Over an item that another program made, a sign-in fails with what to do and keeps the item. On a locked keychain a sign-in says how to unlock before it reads a token or opens the browser and removes nothing, and the daemon waits with that reason, which Help shows at one click on Home, and reads the sign-in once the keychain is unlocked. |
+| V44 `failed-sign-in-says-why` | shared | A Sign In of the app that fails shows the reason of the CLI under its button, the menu says Sign in to Google Drive and leads to that button, and a sign-in that works takes the button and the reason away. |
 | V67 `sign-in-again-while-one-waits` | shared | While a sign-in waits for the browser the button stays active. A press ends the command that waits and starts a new one, so one command runs and no other. |
-| V68 `sign-in-brings-the-app-back` | shared | With the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed. The browser shows the page of Vapor that says so, and the notice of that profile goes once the daemon read the sign-in. The page of Google is a stand-in inside the guest (`tools/vm/src/scenarios/google.py`): the guest has no Internet, and a real consent needs a person. |
-| V69 `sign-ins-of-two-profiles` | shared | With two profiles that need a sign-in, each has its own button and both can wait at one time. A sign-in that fails says why under the button of its profile while the other still waits. |
+| V68 `sign-in-brings-the-app-back` | shared | With the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed. The browser shows the page that says so, and the button on Home of that profile goes once the daemon read the sign-in. |
+| V69 `sign-ins-of-two-profiles` | shared | With two profiles that need a sign-in, Home of each has its own button and both can wait at one time, and a sign-in that fails says why under the button of its profile while the other still waits. |
 | V70 `quit-ends-a-sign-in` | shared | Quit Vapor ends the sign-in that waits for the browser, so no command of it stays. |
-| V116 `setup-opens-at-first-start` | fresh | The first start of an install with no profile opens the setup window in front. The menu says Not set up and offers Set Up Vapor…, and nothing is registered or written before Start. After a Cancel the next start opens no window, and the menu opens the setup. |
+| V116 `setup-opens-at-first-start` | fresh | The first start of an install with no profile opens the setup window in front, the menu says Welcome to Vapor and offers Set Up Vapor…, nothing is registered or written before Start, and after a Cancel the next start opens no window and the menu opens the setup. |
 | V117 `setup-filesystem` | fresh | The setup of a filesystem profile with the suggested folders writes nothing until Start. Start makes the two folders, registers both jobs and the login item, opens the main window, and a file syncs. |
 | V118 `setup-google` | fresh | The setup of a Google Drive profile signs in through the browser of the stand-in for Google and comes back to the window. The cloud step says that Google Drive cannot be reached and keeps `/Vapor`, and Start writes the profile. |
 | V119 `setup-goes-on-at-the-folders` | fresh | After a sign-in and a quit at the folder step, Set Up Vapor… opens at that step with Google Drive and the sign-in kept. |
-| V120 `setup-sign-in-refused` | fresh | A sign-in that the user refuses in the browser says so on the sign-in step and keeps Continue off. After a second sign-in that the user accepts, Continue goes on to the local folder. |
+| V120 `setup-sign-in-refused` | fresh | A sign-in that the user refuses in the browser says so on the sign-in step and offers no Continue, and after a second sign-in that the user accepts Continue goes on to the local folder. |
 | V121 `setup-local-folder-panel` | shared | Choose… on the local step opens the folder panel of macOS. Cancel there keeps the path, and a folder chosen in the panel is the path, which the step says exists. |
 | V122 `setup-folder-problems` | shared | A typed path to a file shows its problem on the local step, and a local folder inside the cloud folder shows the problem of the pair on the cloud step, each with Continue off. On the way back the local step keeps the answer of its own check, with Continue on. |
-| V158 `setup-mirror-needs-its-folder` | shared | A local folder that does not exist shows as a problem on the cloud step once Push-only is chosen under Advanced, with Continue off. The local step then says that Vapor does not make the folder, and a folder that exists turns Continue on. No folder is made, and the cloud folder keeps its file. Once the user makes the missing folder, Try Again on the cloud step turns Continue on. |
-| V124 `setup-one-way-cancel` | shared | Pull-only under Advanced asks its warning after Start. After its Cancel, Enable Pull-Only… shows the warning again. Cancel there and then Use Two-Way give a profile that syncs two-way. |
+| V158 `setup-mirror-needs-its-folder` | shared | A local folder that does not exist shows as a problem on the cloud step once push-only is chosen under Advanced, with Continue off. The local step then says that the folder does not exist, and a folder that exists turns Continue on. No folder is made and the cloud folder keeps its file. Once the user makes the missing folder, Try Again on the cloud step turns Continue on. |
+| V124 `setup-one-way-cancel` | shared | Pull-only under Advanced asks its warning after Start, Enable Pull-Only after its Cancel shows the warning again, and Cancel there then Use Two-Way gives a profile that syncs two-way. |
 | V125 `setup-one-way-enable` | shared | Pull-only under Advanced asks its warning after Start, and Enable there gives a profile that runs pull-only. |
 | V126 `add-profile` | shared | Add Profile… in the switcher asks a name, says that a local folder of another profile also syncs with it, and adds a profile that runs next to the first with no restart of the daemon. |
 | V127 `add-profile-cancel` | shared | Cancel of Add Profile… at the cloud step leaves no profile and no folder. |
 | V41 `finder-puts-back-a-trashed-file` | shared | With `trash.useSystem` on (the default trash is Vapor's own folder), a file that a deletion in the cloud folder sends to the trash of macOS has Put Back in Finder, and the file that Put Back returns reaches the cloud folder again, with nothing else changed. |
 | V71 `menu-on-a-slow-mac` | shared | The steps of the harness reach the app also when every click is a press of 900 ms, as on a Mac that stands still in the middle of a click: the menu opens, its item acts, a control of the window acts, and the menu closes. |
-| V72 `activity-of-a-file` | shared | The Activity pane lists the events of the daemon, the newest first, and names a file that reached the cloud folder. After its deletion on this Mac the two rows of the file are one closed group that says what they did, and it opens to the deletion above the upload. |
-| V73 `activity-of-one-profile` | shared | With no profile the Activity pane says so. With two it lists the events of the selected one, and another selection changes the list. A change of the settings is in both, marked as one of all profiles. |
-| V74 `activity-with-no-daemon` | shared | When the daemon stops answering, the Activity pane keeps its list under a notice with the reason of the CLI. A pane that opens then shows the reason alone, and the list comes back with the daemon. |
-| V75 `activity-off-the-screen` | shared | The app asks for the timeline with each read of the daemon while the Activity pane is on the screen, and never while another pane shows or the window is minimized or closed. |
+| V72 `activity-of-a-file` | shared | Activity names a file that reached the cloud folder and leaves out what Vapor notes about itself, and with Everything it lists the events of the daemon with the newest first. After its deletion on this Mac the two rows of the file are one closed group that says what they did, and it opens to the deletion above the upload. |
+| V73 `activity-of-one-profile` | shared | With no profile Activity says so. With two it lists the events of the selected one, and another selection changes the list. A change of the settings is in both, marked as one of all profiles. |
+| V74 `activity-with-no-daemon` | shared | When the daemon stops answering Activity keeps its list under a notice with the reason of the CLI, a pane that opens then shows the reason alone, and the list comes back with the daemon. |
+| V75 `activity-off-the-screen` | shared | The app asks for the timeline with each read of the daemon while Activity is on the screen, and never while Settings shows, the window is minimized, or it is closed. |
 | V107 `activity-of-a-group-of-files` | shared | Files that sync one after the other are one row that gives their number, their direction, and what they did. It opens to the files and closes again through accessibility, and it stays open while more files join it. |
-| V108 `activity-of-a-file-alone` | shared | A file alone is a plain row with its name, its size, and the words of the daemon, and the row of a move names the old place. When the timeline no longer has older files of the profile, the group of the oldest listed file says "At least" and the line under the list gives their number. |
-| V76 `conflict-answer` | shared | A file with an accent in its name that changed on both sides is a row of the Decisions pane. The button of one version keeps that version on both sides, the row goes, and the profile syncs on. |
-| V77 `decisions-count` | shared | The sidebar counts the questions of the profile, one less right after an answer, and shows no count when none is left. |
-| V78 `one-way-confirmation` | shared | A one-way mode starts from the pane only after its confirmation, which shows the warning of the CLI. A cancel runs nothing, and the profile stays held with its files. |
-| V79 `decisions-of-one-profile` | shared | The pane follows the selected profile. With two profiles the pane and the count show the questions of the selected one only, and with no profile, or with one that is switched off, the pane says so. |
-| V80 `conflict-in-finder` | shared | Reveal in Finder at a conflict opens the folder of its files. |
-| V81 `notice-leads-to-decisions` | shared | The notice about a waiting question opens the Decisions pane on the profile that has it. |
-| V82 `questions-not-read` | shared | For a profile whose records do not open, and for a `vapor.json` that cannot be read, the pane says that the questions could not be read, never that there is none. For the file it gives the reason of the CLI. Try Again reads them once they can be. |
-| V83 `refused-answer` | shared | An answer about files that changed after the question is refused with the reason at its row and moves nothing, and the row shows the versions there are now. The reason goes with a question that closes by itself, and the next answer about the new versions works. An answer that loses more than the pane shows, because the trash went off, is refused and asks first from then on. The reason of an answer whose question is gone shows in a window that keeps its size. All with the daemon stopped. |
-| V157 `type-mismatch-answers` | shared | A name that is a folder on this Mac and a file in the cloud asks in the Decisions pane. Each of its three answers, which are among the longest that the daemon has, is a button with the words of the CLI, and is whole inside the window. Keep Both brings the file down and keeps the folder under a conflict name. |
-| V164 `answers-in-the-smallest-window` | shared | In the smallest main window each of three answers, one of them among the longest that the daemon has, shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window. |
-| V84 `trash-restore` | shared | A file that sync removes on this Mac is a row of the Trash pane, with its old path, its reason, and its place. Restore puts it back, and puts it next to its old path, and says so, when that path is taken. The old version of a file that a program has open when a new one comes from the cloud is a row with its own reason. |
+| V108 `activity-of-a-file-alone` | shared | A file alone is a plain row with its name, what happened to it, its size, and the words of the daemon under the pointer. Those of a move name the old place. When the timeline no longer has older files, the group of the oldest one says "At least" and the line under the list gives their number. |
+| V76 `conflict-answer` | shared | A file with an accent in its name that changed on both sides is a card in Review, the button of one version keeps that version on both sides, the card goes, and the profile syncs on. |
+| V77 `decisions-count` | shared | The sidebar has Review with the count of the questions of the profile, one less right after an answer, with no count when none is left, and no Review once the user leaves it. |
+| V78 `one-way-confirmation` | shared | A one-way mode starts from Review only after its confirmation, which shows the warning of the CLI. A cancel runs nothing and the profile stays held with its files. |
+| V79 `decisions-of-one-profile` | shared | Review follows the selected profile: with two profiles the page and the count show the questions of the selected one only, with one that is switched off the page says so, and with no profile there is no Review. |
+| V80 `conflict-in-finder` | shared | Show in Finder at a conflict opens the folder of its files. |
+| V81 `home-leads-to-the-question` | shared | With a question of another profile the switcher says that another profile needs the user. Home of that profile says what the question is about, and its button opens the question in Review. |
+| V82 `questions-not-read` | shared | For a profile whose records do not open, and for a `vapor.json` that cannot be read, Review says that the questions could not be read, never that there is none, with the reason of the CLI for the file, and Try Again reads them once they can be. |
+| V83 `refused-answer` | shared | An answer about files that changed after the question is refused with the reason at its card and moves nothing, the card shows the versions there are now, the reason goes with a question that closes by itself, the next answer about the new versions works, an answer that loses more than the card shows is refused and asks first from then on, and the reason of an answer whose question is gone shows in a window that keeps its size, all with the daemon stopped. |
+| V157 `type-mismatch-answers` | shared | A name that is a folder on this Mac and a file in the cloud asks in Review. Each of its three answers is a button with the words of the CLI and is whole inside the window. Keep Both brings the file down and keeps the folder under a conflict name. |
+| V164 `answers-in-the-smallest-window` | shared | In the smallest main window each of three answers shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window. |
+| V84 `trash-restore` | shared | A file that sync removes on this Mac shows in Trash with its reason, and with its old path and its trash under the pointer. Restore puts it back, and puts it next to its old path, and says so, when that path is taken. The old version of a file that a program has open when a new one comes from the cloud is a row with its own reason. |
 | V102 `trash-of-a-mirror` | shared | In `push-only`, Restore puts an item of the cloud folder in the local folder and says so, and the mirror sends it. In `pull-only` no row has a Restore, one line says why, and Empty asks about the trash of this Mac alone and leaves the one of the cloud folder. |
 | V85 `trash-empty` | shared | Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each. A cancel and the Escape key delete nothing. After both confirmations the list is empty and the files are gone. |
-| V86 `trash-of-one-profile` | shared | With no profile the Trash pane says so. With two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only. |
-| V87 `trash-with-no-daemon` | shared | With the daemon stopped the Trash pane lists the trash, and says that it could not read the one of a cloud folder that is not there. A restore and an Empty that do not work each show the reason, and both work once nothing is in their way. |
-| V130 `settings-tabs` | shared | Settings has four tabs: General, Profiles, Ignore Rules, and Trash. Each shows its own controls, and Profiles lists the profile with its name. |
-| V131 `general-limits` | shared | A step of a limit, a choice of transfers, and the idle switch in General each write their one field of `resourceLimits` or `idleBoost` in `vapor.json`. Automatic removes the field of transfers. |
-| V132 `trash-settings` | shared | Each control of the Trash tab writes its field of `trash` in `vapor.json`. With the trash off, the tab says what that means and disables the other two controls. |
-| V133 `profile-rename` | shared | The first profile, which has no name, takes a name with an accented letter from the Name field. `vapor.json` and `vapor profiles list` have the letters as they were typed. |
-| V134 `profile-enabled` | shared | The Enabled switch of a profile disables it in `vapor.json`, the tab says what that means, and the status has no row for it. On again, the profile runs. |
-| V135 `profile-mode-cancel` | shared | A one-way mode asks with the words of the daemon. Cancel keeps the profile waiting, and the tab says so. Use Two-Way ends the question, and the profile runs. |
-| V136 `profile-mode-enable` | shared | A one-way mode that the user enables answers the question of the daemon. The profile runs in that mode, and the tab counts what the mirror removed. |
-| V137 `cloud-folder-change` | shared | Change… of the cloud folder takes a folder from the folder panel and says first what the daemon does with a folder that exists. Cancel writes nothing. Change writes the path, and the daemon asks about the folder in Decisions. |
-| V138 `local-folder-change` | shared | Change… of the folder on this Mac says first what the daemon does, with the way back and the case of a moved folder. Change writes the path, the daemon asks about the folder in Decisions, and the old folder keeps its files. |
+| V86 `trash-of-one-profile` | shared | With no profile Trash says so. With two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only. |
+| V87 `trash-with-no-daemon` | shared | With the daemon stopped Trash lists the trash and says that it could not read the one of a cloud folder that is not there. A restore and an Empty that do not work each show the reason, and both work once nothing is in their way. |
+| V130 `settings-pages` | shared | The first page of Settings lists the profile with its name, start at login, and the language, and each other page and the page of the profile opens from it with its own controls and leads back. |
+| V131 `general-limits` | shared | A move of a limit, a choice of transfers, and the idle switch in Performance each write their one field of `resourceLimits` or `idleBoost` in `vapor.json`. Automatic removes the field of transfers. |
+| V132 `trash-settings` | shared | Each control of the page Trash in Settings writes its field of trash in `vapor.json`. With the trash off the page says what that means and takes the other two controls away. |
+| V133 `profile-rename` | shared | The first profile, which has no name, shows as Main and takes a name with an accented letter from the Name field, and `vapor.json` and `profiles list` have the letters as they were typed. |
+| V134 `profile-enabled` | shared | The switch of a profile disables it in `vapor.json`, its page says what that means, and the status has no row for it. On again, the profile runs. |
+| V135 `profile-mode-cancel` | shared | A one-way mode asks with the whole warning of the daemon. Cancel keeps the profile waiting and its page says so. Use Two-Way ends the question and the profile runs. |
+| V136 `profile-mode-enable` | shared | A one-way mode that the user enables answers the question of the daemon, the profile runs in that mode, and its page counts what the mirror removed. |
+| V137 `cloud-folder-change` | shared | Change… of the cloud folder takes a folder from the folder panel and says first what the daemon does with a folder that exists. Cancel writes nothing. Change writes the path, and the daemon asks about the folder in Review. |
+| V138 `local-folder-change` | shared | Change… of the folder on this Mac says first what the daemon does, with the way back and the case of a moved folder. Change writes the path, the daemon asks about the folder in Review, and the old folder keeps its files. |
 | V139 `profile-remove` | shared | Remove Profile asks first, and Cancel keeps the profile. Remove takes it out of `vapor.json` and of the list, keeps the files of both folders, and names the trash folders that still hold files of the profile. |
-| V140 `profile-removal-waits` | shared | A removal that cannot delete the sync state stays in the list of profiles with its name and what it waits for. Once nothing is in its way, Try Again ends it, and the tab still names the profile and both folders whose files stay. |
-| V141 `profile-account` | fresh | A profile whose cloud folder is on a disk has no account. A Google Drive profile with no sign-in says so and offers Sign In. Add Profile… opens the setup. Cancel of that setup leaves the `vapor.json` entry and the sign-in state of the profile as they were, with Settings in front again. |
-| V146 `sign-in-and-out-in-settings` | shared | In the Profiles tab, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in. While Google Drive cannot be reached, the account row says so and still offers Sign Out. With Drive there, the row names the account, and Sign Out asks first, signs the profile out, and offers Sign In again. The pages of Google and the account of Drive are the stand-in of `V68`. |
-| V147 `configuration-issue` | shared | A `vapor.json` that stops parsing while the app runs, with a comma at its end that macOS takes and the daemon does not, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu. Each profile still shows what the daemon does, also after a pause and a resume from a terminal. The app leaves the file as it is, and the last control of General stays in reach. When the user repairs the file by hand, the box and the state go with no new start of the app, the daemon that the broken file kept from its start runs, and Settings shows the rules of the file. A value of the wrong type is named, and a change of that setting ends the box too. |
-| V148 `ignore-rules` | shared | Rules that the user writes in both editors of Ignore Rules reach `vapor.json` with Save and the daemon with no restart. A new file that a baseline rule names stays out of the cloud folder, and one that an override rule takes back syncs. With `.vaporignore` patterns off, a file that a `.vaporignore` kept out syncs. When the same list changed in the file since the edit began, the first Save writes nothing and says so, and the second one replaces it. |
+| V140 `profile-removal-waits` | shared | A removal that cannot delete the sync state stays in the list of profiles with its name and what it waits for. Once nothing is in its way, Try Again ends it, and Settings still names the profile and both folders whose files stay. |
+| V141 `profile-account` | fresh | A profile whose cloud folder is on a disk shows no account. A Google Drive profile with no sign-in says so and offers Sign In. Add Profile… opens the setup, and its Cancel leaves the entry and the sign-in state of that profile as they were, with Settings in front again. |
+| V146 `sign-in-and-out-in-settings` | shared | On the page of a profile in Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in. While Drive cannot be reached the account row says so and still offers Sign Out. With Drive there it names the account, and Sign Out asks first, signs the profile out, and offers Sign In again. |
+| V147 `configuration-issue` | shared | A `vapor.json` that stops parsing while the app runs, with a comma at its end that macOS takes and the daemon does not, and one that does not parse at its start, shows within one read of the daemon on Home and in Settings with the reason, and in the menu, and the switcher still shows what the daemon does with the profile, also after a pause and a resume from a terminal. The app leaves the file as it is, and the last control of Settings stays in reach. When the user repairs the file by hand all of it goes with no new start of the app, and the daemon that the broken file kept from its start runs, and Settings shows the rules of the file. A value of the wrong type is named, and a change of that setting ends it too. |
+| V148 `ignore-rules` | shared | Rules that the user writes in both editors of the page Ignored reach `vapor.json` with Save and the daemon with no restart: a new file that a baseline rule names stays out of the cloud folder, and one that an override rule takes back syncs. With `.vaporignore` patterns off, a file that a `.vaporignore` kept out syncs. When the same list changed in the file since the edit began, the first Save writes nothing and says so, and the second one replaces it. |
 | V149 `language-with-no-catalog` | shared | With a language in `vapor.json` that Vapor has no catalog for, the app speaks English and the picker of Settings shows the language in use. The file keeps its value until the user chooses a language. |
-| V150 `sync-now` | shared | Sync Now on the Overview and Sync Now in the menu each ask the daemon for one scan of everything. The timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and the Activity pane lists both requests. |
-| V151 `login-item-switched-off` | fresh | When a person switches Vapor off in Login Items of System Settings, the Overview and the menu say that macOS keeps Vapor from starting at login. The button opens that page of System Settings, and the hint goes once Vapor is on again, all with no new start of the app. With no window open, where macOS ends the app at the switch, the daemon still syncs and the next start says the same. |
+| V150 `sync-now` | shared | Each click on Sync Now on Home asks the daemon for one scan of everything: the timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and Activity lists both requests. |
+| V151 `login-item-switched-off` | fresh | When a person switches Vapor off in Login Items of System Settings, Home and the menu say that macOS keeps Vapor from starting at login, the button opens that page of System Settings, and the hint goes once Vapor is on again, all with no new start of the app. With no window open, where macOS ends the app at the switch, the daemon still syncs and the next start says the same. |
+| V165 `every-place` | shared | Each place opens from the sidebar with its own title, each page of Settings opens and goes back, the list of the switcher and the menu open and close, and Review shows while a question waits, in the light and in the dark theme, which the app follows while it runs. |
 | V101 `click-on-a-covered-control` | shared | The harness clicks a control only where macOS has that control. A control under a notification of macOS gets its click after the notification is closed. A click on a control under a window of another app fails and names that app. |
-| V112 `diagnostics-pace-and-limits` | shared | The Diagnostics pane shows the pace of the profile and the limits of the processor, the memory, and the network that `vapor status --json` gives, in the texts of the catalog, and says that the limits are one budget for all profiles. |
-| V113 `diagnostics-files-that-cannot-sync` | shared | The Diagnostics pane names each of twelve files that the daemon cannot read, more than the ten of the status, with the reason of the daemon. Show in Finder opens the folder of a file. After one file can be read again, Try Again Now syncs it, and it leaves the list. |
-| V114 `diagnostics-ignored-paths` | shared | The Diagnostics pane gives the count of the last full scan and lists each path that an ignore rule keeps out, with its rule, as `vapor ignored` gives them. Edit Rules opens Settings, and a file that a rule keeps out after the scan shows when the user opens the pane again, with no Refresh. |
-| V115 `diagnostics-work-that-waits` | shared | Under a pause the Diagnostics pane lists each of twelve files that wait, in rows of the pane that the wheel scrolls with it, so none is out of reach. Each row reads as one, with the name and the work, and says that it is closed. The search keeps one file, whose row is open, and its details give the whole path and the reason of the daemon. |
-| V144 `provider-change-to-disk` | shared | Change… of the provider of a Google Drive profile opens the setup with that provider off, and with the name of the profile in the title of its window. The other settings of the profile wait for the end of the setup. It asks for no sign-in and no local folder, and says on the last step what happens. `vapor.json` and the sign-in stay as they are until Change Provider, which gives the profile a new folder on a disk with the files of this Mac, leaves no sign-in, and brings Settings back to the front. |
-| V145 `provider-change-cancel` | fresh | A profile on a disk folder signs in to Google Drive in the setup of the change and syncs on. A cloud folder that nobody can look at stops the change, and Try Again looks at it again. Cancel removes that sign-in, and leaves `vapor.json` and the sync as they were, with Settings back in front of the browser and the settings of the profile on again. When a terminal finishes the change while a second setup is open, the close of its window leaves the sign-in that the profile uses now. |
-| V156 `main-window-closes-next-to-settings` | shared | With the main window and Settings open, a close of the main window leaves Settings in front of a window of Finder, and Vapor in the Dock. The close of Settings, the last window, takes Vapor out of the Dock. The same holds with Settings opened a second time. |
-| V159 `diagnostics-unread-ignore-file` | shared | A folder whose ignore file Vapor cannot read shows as "Some files cannot sync", with no count, in a banner, the menu, and the Overview, while another file syncs. The Diagnostics pane names the folder with what helps, and never says that nothing is ignored. Once the file can be read, all of it goes with no Refresh. The ignore file at the top holds the whole profile, and no list says that every file can sync. |
+| V112 `diagnostics-pace-and-limits` | shared | Help shows the pace of the profile and the limits of the processor, the memory, and the network that `vapor status --json` gives, in the texts of the catalog, says that the limits are one budget for all profiles, and gives no speed of a link for a cloud folder on a disk. |
+| V113 `diagnostics-files-that-cannot-sync` | shared | Help names each of twelve files that the daemon cannot read, more than the ten of the status, in a row that opens to the reason of the daemon. Show in Finder opens the folder of a file, and after one file can be read again, Try Again Now syncs it and it leaves the list. |
+| V114 `diagnostics-ignored-paths` | shared | The page Ignored has the rules of the user, gives the count of the last full scan, and lists each path that an ignore rule keeps out, with its rule, as `vapor ignored` gives them. A file that a rule keeps out after the scan shows when the user opens the page again, with no Refresh. |
+| V115 `diagnostics-work-that-waits` | shared | Under a pause Help lists each of twelve files that wait, in rows of the page that the wheel scrolls with it, each read as one row that is closed. The search keeps one file, whose row is open, and its details give the whole path and the reason of the daemon. |
+| V144 `provider-change-to-disk` | shared | Change… of the provider of a Google Drive profile opens the setup with that provider off and the name of the profile in the title of its window, while the other settings of the profile wait. The setup asks for no sign-in and no local folder, and says on the last step what happens. Vapor.json and the sign-in stay as they are until Change, which gives the profile a new folder on a disk with the files of this Mac, leaves no sign-in, and leaves the page of the profile in front. |
+| V145 `provider-change-cancel` | fresh | A profile on a disk folder signs in to Google Drive in the setup of the change and syncs on, a cloud folder that nobody can look at stops the change and Try Again looks at it again, and Cancel removes that sign-in and leaves `vapor.json` and the sync as they were, with the page of the profile back in front of the browser and the settings of the profile on again. When a terminal finishes the change while a second setup is open, the close of its window leaves the sign-in that the profile uses now. |
+| V156 `main-window-closes-next-to-the-setup` | shared | With the main window and the setup open, a close of the main window leaves the setup in front of a window of Finder and Vapor in the Dock. The close of the setup, the last window, takes Vapor out of the Dock. The same again with the setup opened a second time. |
+| V159 `diagnostics-unread-ignore-file` | shared | A folder whose ignore file Vapor cannot read shows as Some files can’t sync, with no count, in a banner, the menu, and on Home, while another file syncs. Help says that something waits for its rules, and the page Ignored names the folder with what helps and never says that nothing is ignored, and once the file can be read all of it goes with no Refresh. The ignore file at the top holds the whole profile, and no list says that every file can sync. |
 
-The Settings window can open on the tab that was chosen last. A
-scenario that opens Settings chooses its tab first
-(`Ctx::settings_tab`), so it does not depend on the scenario before
-it. A tab has no accessibility identifier: SwiftUI makes each tab a
-button of the toolbar from `tabItem`, which takes only a text and an
-image. So the harness finds a tab by its name in the English catalog.
+Settings stays on the page that was open last. A scenario that opens it
+goes back to the first page and from there to its own
+(`Ctx::settings_page`), so it does not depend on the scenario before it.
+A control at the end of a page can be under the edge of the window:
+`Ctx::reveal` turns the wheel until it shows.
 
 The app reads the daemon's state when it starts, after each action in
 the app, and on a 30-second timer. A scenario that changes the state
@@ -924,7 +930,7 @@ then asserts:
 - the app on disk, `vapor --version`, and the daemon are the installed
   build, and `vapor service status` says that the service runs and
   counts no crash;
-- Diagnostics of the app names the installed build;
+- the page Help of the app names the installed build;
 - `~/Library/LaunchAgents` holds the two job files of Vapor, and no
   folder of launchd holds another one. Each file runs a program inside
   the app, and launchd has the two jobs, which run;
@@ -1048,9 +1054,10 @@ button. The driver sends them 60 ms apart. A guest on a loaded Mac can
 stand still between the two, so a click can last longer. Measured on
 2026-12-11 in a manual guest:
 
-- macOS keeps a menu open after a press of up to 430 ms, and closes it
-  at the release after a press of 590 ms or more. Event times that the
-  driver sets itself change nothing.
+- macOS kept the menu that Vapor had then open after a press of up to
+  430 ms, and closed it at the release after a press of 590 ms or more.
+  Event times that the driver sets itself change nothing. The small
+  window that the app has now opens with the press and stays.
 - On a Mac that compiled at the same time, one click of 60 ms lasted
   306 ms, and the driver stood still for 1.2 seconds once, in 45
   starts of the app.
@@ -1099,13 +1106,9 @@ answer the press that opens its menu.
 
 Seen in guests with macOS 27.2:
 
-- A press through accessibility on a disclosure row does not run the
-  action of a control in the label of the row. Click it, or use the
-  triangle of the row (`role=AXDisclosureTriangle`).
 - The element of a SwiftUI `DisclosureGroup` covers its content too. A
-  check of what is at a point then finds the group. A control that a
-  scenario clicks goes under the group and not in it.
-- The value of a native triangle is "0" or "1".
+  check of what is at a point then finds the group, so the app has none:
+  a row that opens is a button, and its value says that it is open.
 - A button of an alert can have its text in the description and not in
   the title. Find it by its identifier.
 - A button of an `NSAlert` holds one key. AppKit gives Escape to a

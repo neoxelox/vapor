@@ -138,14 +138,14 @@ func whileTheCommandRunsTheAppRunsNoCLIAndWritesNoFile() async throws {
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
       status: .sample()))
-  #expect(app.viewModel.menuContent.items[.syncNow]?.isEnabled == true)
+  #expect(app.viewModel.menuContent.items[.pause]?.isEnabled == true)
   #expect(app.viewModel.selectedProfile?.isEnabled == true)
   try await app.ask()
 
   app.viewModel.uninstall(emptyTrash: false)
   let on = app.viewModel.menuContent.items.filter(\.value.isEnabled).map(\.key)
-  #expect(Set(on) == [.status, .openVapor, .settings])
-  app.viewModel.choose(.syncNow)
+  #expect(Set(on) == [.status, .openVapor])
+  app.viewModel.choose(.pause)
   app.viewModel.setUseGitignore(!app.viewModel.configuration.useGitignore)
   // A pane that comes on the screen reads nothing.
   app.viewModel.setActivityOnScreen(true)
@@ -173,10 +173,10 @@ func whileTheCommandRunsSettingsReadsNothingAndChangesNothing() async throws {
   try await app.ask()
 
   app.viewModel.uninstall(emptyTrash: false)
-  // The Profiles tab comes on the screen, a read of the daemon finds a
+  // Settings comes on the screen, a read of the daemon finds a
   // removal that is not over, a sign-out ends, and two fields lose their
   // focus.
-  app.viewModel.profilesTabAppeared()
+  app.viewModel.settingsAppeared()
   app.viewModel.profilesPane.removals = [
     OpenRemoval(
       id: "work", name: "Work",
@@ -196,7 +196,7 @@ func whileTheCommandRunsSettingsReadsNothingAndChangesNothing() async throws {
   var shown = app.viewModel.trashSettings
   shown.retentionDays += 23
   app.viewModel.trashSettings = shown
-  app.viewModel.settingsWindowOpened()
+  app.viewModel.settingsAppeared()
   #expect(app.viewModel.trashSettings == shown)
   await app.settle()
   await app.settle()

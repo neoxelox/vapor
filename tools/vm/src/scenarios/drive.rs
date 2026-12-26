@@ -16,20 +16,19 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::timeline::{ACTION_ADDED, DIRECTION_DOWN, DIRECTION_UP};
 use vapor_shared::constants::{auth, provider};
 
-use super::activity::{fresh_timeline, message, open_activity, wait_file_within, wait_list};
-use super::menu::{expect_item, expect_status};
-use super::settings::{
-    ACCOUNT, CANCEL, CONFIRM, DEFAULT, QUESTION, open_settings, profile_row, sign_in_state,
-};
+use super::activity::{fresh_timeline, open_activity, wait_file_within, wait_list, words};
+use super::diagnostics::expect_link_speed;
+use super::menu::{expect_item, expect_state, expect_status};
+use super::settings::{ACCOUNT, CANCEL, CONFIRM, DEFAULT, QUESTION, profile_row, sign_in_state};
 use super::setup::{
-    ADVANCED, CLOUD_PATH, CLOUD_RESULT, LOCAL_PATH, LOCAL_RESULT, expect_go_on, go_on, home,
-    is_new, open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
+    ADVANCED, CLOUD_PATH, CLOUD_RESULT, LOCAL_PATH, LOCAL_RESULT, exists, expect_go_on, go_on,
+    home, is_new, open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
 };
 use super::window::wait_profile_state;
 use crate::account::TestAccount;
 use crate::scenario::{
     CLI_PATH, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_STATE_ACTION, NOTICE_SIGN_IN_BUTTON,
-    READ_TIMEOUT, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsTab,
+    READ_TIMEOUT, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsPage,
 };
 use crate::ui::Node;
 
@@ -56,21 +55,21 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V161",
             name: "drive-both-ways",
-            proves: "a file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, and the Activity pane names both, each with its direction",
+            proves: "a file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, Activity names both, each with its direction, and Help gives the speed of the link",
             guest: GuestKind::Drive,
             run: both_ways,
         },
         Scenario {
             id: "V162",
             name: "drive-sign-out",
-            proves: "Settings names the account that Google gives, and Cancel of Sign Out… keeps it; Sign Out holds the profile at once, the list of profiles and the menu say Needs you, a new file waits, and no file goes on either side; the same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google",
+            proves: "Settings names the account that Google gives, and Cancel of Sign Out… keeps it; Sign Out holds the profile at once, the list of profiles says Needs you and the menu Sign in to Google Drive, a new file waits, and no file goes on either side; the same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google",
             guest: GuestKind::Drive,
             run: sign_out,
         },
         Scenario {
             id: "V163",
             name: "drive-sign-in-refused",
-            proves: "a sign-in that Google refuses comes as a banner and shows as Needs you in the menu and as the Sign In button in the window, with no file gone on either side; a good sign-in ends all of that with no restart, and sends the file that waited",
+            proves: "a sign-in that Google refuses comes as a banner and shows as Sign in to Google Drive in the menu and with the button for it in the window, with no file gone on either side; a good sign-in ends all of that with no restart, and sends the file that waited",
             guest: GuestKind::Drive,
             run: sign_in_refused,
         },
@@ -315,10 +314,10 @@ fn setup(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_local_title", &[])?;
     ctx.shot("goes-on-at-the-folders")?;
     let local = format!("{}/{LOCAL_ROOT}", home(ctx)?);
-    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &is_new(ctx, &local)?)?;
+    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
 
-    wait_step(ctx, "setup_cloud_title", &[])?;
+    wait_step(ctx, "setup_cloud_title_format", &[GOOGLE_DRIVE])?;
     open_folder(ctx, account.folder(), &format!("/{}", account.folder()))?;
     open_folder(ctx, ID, &root)?;
     // A file named so would be the first row.
@@ -346,10 +345,7 @@ fn setup(ctx: &mut Ctx) -> Result<(), Failure> {
         Some(SETUP_WINDOW),
         DRIVE_TIMEOUT,
         "the step to say that the folder exists",
-        |node| {
-            text(ctx, "setup_folder_exists_format", &[&chosen])
-                .is_ok_and(|exists| node.text() == exists)
-        },
+        |node| exists(ctx).is_ok_and(|exists| node.text() == exists),
     )?;
     expect_go_on(ctx, true)?;
     ctx.shot("the-chosen-folder")?;
@@ -388,21 +384,25 @@ fn both_ways(ctx: &mut Ctx) -> Result<(), Failure> {
     let shown = wait_list(ctx, DEFAULT)?;
     for row in [&up, &down] {
         ensure!(
-            shown.iter().any(|line| line == message(row)),
+            shown.contains(&words(row)),
             "the pane does not show \"{}\": {shown:?}",
-            message(row)
+            words(row)
         );
     }
     ensure!(
-        message(&up).replace(UP, "") != message(&down).replace(DOWN, ""),
+        words(&up).replace(UP, "") != words(&down).replace(DOWN, ""),
         "the pane says the same for both directions: \"{}\"",
-        message(&up)
+        words(&up)
     );
     note_requests(ctx);
-    ctx.shot("both-files-in-the-activity")
+    ctx.shot("both-files-in-the-activity")?;
+
+    ctx.settings_page(SettingsPage::Help)?;
+    expect_link_speed(ctx)?;
+    ctx.shot("help")
 }
 
-/// Waits until the Profiles tab shows `expected` as the account. `what`
+/// Waits until the page of the profile shows `expected` as the account. `what`
 /// has no address. The last text that the harness read can have one, and
 /// loses it before the failure prints.
 fn wait_account(ctx: &Ctx, expected: &str, what: &str) -> Result<(), Failure> {
@@ -420,16 +420,11 @@ fn sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     let cloud = drive_profile(ctx, "V162")?;
     reaches_drive(ctx, &cloud, SYNCED)?;
 
-    open_settings(ctx, SettingsTab::Profiles)?;
-    let signed_in = text(
-        ctx,
-        "profiles_settings_signed_in_format",
-        &[account.address()],
-    )?;
+    ctx.profile_page(DEFAULT)?;
     wait_account(
         ctx,
-        &signed_in,
-        "the tab to name the account that Google gives",
+        account.address(),
+        "the page to name the account that Google gives",
     )?;
     ctx.shot("the-account")?;
     ctx.app().click(SIGN_OUT, None)?;
@@ -446,17 +441,14 @@ fn sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().wait_for(QUESTION, None)?;
     ctx.app().click(CONFIRM, Some(QUESTION))?;
     let signed_out = text(ctx, "profiles_settings_signed_out_format", &[GOOGLE_DRIVE])?;
-    wait_account(ctx, &signed_out, "the tab to say that nobody is signed in")?;
+    wait_account(ctx, &signed_out, "the page to say that nobody is signed in")?;
     ensure!(
         asks_for_a_sign_in(ctx),
         "the daemon still runs the profile after the sign-out"
     );
     // The app reads the daemon right after the command.
-    let needs_you = text(
-        ctx,
-        "profiles_settings_row_detail_format",
-        &[GOOGLE_DRIVE, ctx.copy.get("sync_state_needs_you_label")?],
-    )?;
+    ctx.settings_page(SettingsPage::First)?;
+    let needs_you = ctx.copy.get("sync_state_needs_you_label")?.to_string();
     ctx.app().wait(
         &profile_row(DEFAULT),
         None,
@@ -470,7 +462,8 @@ fn sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
     ctx.shot("signed-out")?;
-    expect_status(ctx, "sync_state_needs_you_label", "", "needs-you")?;
+    let state = text(ctx, "headline_sign_in_format", &[GOOGLE_DRIVE])?;
+    expect_state(ctx, &state, "", "needs-you")?;
     ctx.close_menu()?;
     waits_here(ctx, &cloud, WAITS)?;
     is_on_both_sides(ctx, &cloud, SYNCED)?;
@@ -506,7 +499,8 @@ fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     let banner = text(ctx, "notification_sign_in_title_format", &[GOOGLE_DRIVE])?;
     ctx.wait_banner(&banner)?;
     ctx.shot_with_notifications("the-banner")?;
-    expect_status(ctx, "sync_state_needs_you_label", "", "needs-you")?;
+    let state = text(ctx, "headline_sign_in_format", &[GOOGLE_DRIVE])?;
+    expect_state(ctx, &state, "", "needs-you")?;
     let item = text(ctx, "menubar_sign_in_format", &[GOOGLE_DRIVE])?;
     expect_item(ctx, MENU_STATE_ACTION, &item)?;
     ctx.click_menu_item(MENU_STATE_ACTION)?;

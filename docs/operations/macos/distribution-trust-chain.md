@@ -191,7 +191,8 @@ to the Google Drive OAuth client (`VAPOR_GDRIVE_CLIENT_ID`,
   runners).
 - The installer holds the licence notices of the work of other
   projects in the app, `Contents/Resources/Acknowledgments.txt`: the
-  Lucide icons, and each Rust crate that `vapor` and `vapord` link
+  Lucide and the Phosphor icons, and each Rust crate that `vapor` and
+  `vapord` link
   (`apps/macos/scripts/verify-package.sh`). The package build writes
   the crate notices from the sources that it fetched, with no network,
   and stops for a crate with no licence text (`tools/notices`).

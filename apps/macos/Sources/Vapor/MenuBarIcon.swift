@@ -13,9 +13,9 @@ import VaporCore
 /// colour. That one is deliberately not a template, so AppKit leaves the
 /// colour alone whatever the menu bar appearance.
 enum MenuBarIcon {
-  /// The SF Symbol shown when the resource bundle lacks the images, which
-  /// only happens in a checkout where the resource sync has not run.
-  static let fallbackSystemImage = "wind"
+  /// The two parts of the face of a sync, whose ring turns.
+  static let syncingMark = "VaporMenuBarSyncingMarkTemplate"
+  static let ring = "VaporMenuBarRingTemplate"
 
   static func resourceName(of face: MenuBarFace) -> String {
     switch face {
@@ -31,11 +31,15 @@ enum MenuBarIcon {
   }
 
   /// The template image of a face. `nil` when the resource is missing or
-  /// holds no pixels (a truncated file), so the caller falls back to the
-  /// system symbol instead of showing an empty status item.
+  /// holds no pixels (a truncated file), so the caller shows the name of
+  /// the app instead of an empty status item.
   static func load(_ face: MenuBarFace) -> NSImage? {
+    load(resourceName(of: face))
+  }
+
+  static func load(_ name: String) -> NSImage? {
     let bundle = VaporResourceBundle.resolve(containing: contains(_:))
-    guard let image = bundle.image(forResource: resourceName(of: face)),
+    guard let image = bundle.image(forResource: name),
       !image.representations.isEmpty
     else {
       return nil
@@ -43,7 +47,7 @@ enum MenuBarIcon {
     return image
   }
 
-  /// Every face as the status item shows it, or `nil` when one is
+  /// Every face as the status item shows it, or `nil` when a file is
   /// missing.
   static func loadSet() -> MenuBarIconSet? {
     var images: [MenuBarFace: NSImage] = [:]
@@ -53,7 +57,10 @@ enum MenuBarIcon {
       }
       images[face] = face == .needsYou ? attention(from: template) : template
     }
-    return MenuBarIconSet(images: images)
+    guard let syncingMark = load(Self.syncingMark), let ring = load(Self.ring) else {
+      return nil
+    }
+    return MenuBarIconSet(images: images, syncingMark: syncingMark, ring: ring)
   }
 
   /// The shape of a template filled with `fill`, rasterised once per
@@ -105,6 +112,9 @@ enum MenuBarIcon {
 /// has them all.
 struct MenuBarIconSet {
   fileprivate let images: [MenuBarFace: NSImage]
+  /// The mark behind the ring, and the ring that turns.
+  let syncingMark: NSImage
+  let ring: NSImage
 
   func image(of face: MenuBarFace) -> NSImage? {
     images[face]

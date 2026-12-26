@@ -16,14 +16,14 @@ func theFirstAnswerOfTheDaemonReplacesChecking() async throws {
   let app = try AppFixture()
   app.controller.statuses = [.sample(provider: "gdrive", queued: 2)]
   #expect(app.viewModel.state.syncState == .checking)
-  #expect(app.viewModel.statusLine == "Checking", "no provider before the daemon names it")
+  #expect(app.viewModel.statusLine == "Checking")
 
   app.viewModel.bootstrapDaemonLifecycleIfNeeded()
   await app.settle()
 
   #expect(app.controller.operations == ["bootstrap", "service-status", "status"])
   #expect(app.viewModel.state.syncState == .syncing)
-  #expect(app.viewModel.statusLine.contains("Google Drive"))
+  #expect(app.viewModel.statusLine == "Syncing 2 items")
 }
 
 @MainActor
@@ -113,7 +113,7 @@ func theBackgroundServiceOffAndOnShowsEachStateAtOnce() async throws {
   #expect(app.viewModel.state.syncState == .stopped)
   #expect(!app.viewModel.state.autoLaunchEnabled)
   #expect(
-    app.viewModel.statusReason == "Sync does not run while Start Vapor at login is off.")
+    app.viewModel.statusReason == "Sync runs only while Start at Login is on.")
 
   app.controller.healths = [.running]
   app.viewModel.toggleAutoLaunch()
@@ -315,21 +315,54 @@ func theStatusLineNamesTheProfileThatTheStateIsAbout() throws {
   }
   let home = ProfileStatusSnapshot.sample(id: "home", name: "Home", provider: "gdrive")
 
-  #expect(line([home]) == "Idle · Google Drive", "there is one profile")
-  #expect(line([home, .sample(id: "work")]) == "Idle", "the line is about all of them")
+  #expect(line([home]) == "Up to date", "there is one profile")
+  #expect(line([home, .sample(id: "work")]) == "Up to date", "the line is about all of them")
   #expect(line([home, .sample(id: "work", runState: "paused")]) == "Paused · work")
   #expect(
-    line([home, .sample(id: "work", name: "Work", blocked: 3)]) == "3 files cannot sync · Work")
-  #expect(line([.sample(provider: "gdrive", blocked: 1)]) == "1 file cannot sync · Google Drive")
+    line([home, .sample(id: "work", name: "Work", blocked: 3)]) == "3 files can’t sync · Work")
+  #expect(line([.sample(provider: "gdrive", blocked: 1)]) == "1 file can’t sync")
   // One of the two is a folder, and nobody counts the files in it.
   #expect(
     line([.sample(provider: "gdrive", blocked: 2, unreadRules: 1)])
-      == "Some files cannot sync · Google Drive")
+      == "Some files can’t sync")
 
   app.viewModel.apply(
     reading(.sample(runState: "unconfigured", runReason: "no sync profile yet", profiles: [])))
-  #expect(app.viewModel.statusLine == "Not set up", "there is no provider to name")
+  #expect(app.viewModel.statusLine == "Welcome to Vapor")
   #expect(app.viewModel.statusReason == "no sync profile yet")
+}
+
+/// Help has a sentence of the app while all is well. What is wrong stands
+/// there in the words of the daemon.
+@MainActor
+@Test
+func helpHasTheWordsOfTheDaemonForWhatIsWrong() throws {
+  let app = try AppFixture()
+  func help(_ runState: String, _ reason: String) -> String {
+    app.viewModel.apply(
+      reading(
+        .sample(
+          runState: runState, runReason: reason,
+          profiles: [.sample(id: "home", runState: runState, runReason: reason)])))
+    return app.viewModel.helpDetail
+  }
+
+  #expect(help("running", "watching the folder") == "Vapor watches your folders.")
+  #expect(help("error", "the keychain is locked") == "the keychain is locked")
+}
+
+/// The sign on the mark says what the words next to it say. The item in the
+/// menu bar has no words, so it shows what else waits too.
+@MainActor
+@Test
+func theMarkOfAProfileThatIsWellHasNoSign() throws {
+  let app = try AppFixture()
+  var status = DaemonStatusSnapshot.sample(profiles: [.sample(id: "home")])
+  status.restartRequired = "syncMode changed"
+  app.viewModel.apply(reading(status))
+
+  #expect(app.viewModel.state.menuBarFace == .needsYou)
+  #expect(app.viewModel.markSign(of: app.viewModel.homeState) == nil)
 }
 
 @MainActor

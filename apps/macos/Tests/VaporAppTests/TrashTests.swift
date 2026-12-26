@@ -5,7 +5,7 @@ import VaporTestSupport
 @testable import VaporCore
 @testable import VaporShell
 
-// The Trash pane: which items it shows, when it starts a process, and
+// Trash: which items it shows, when it starts a process, and
 // what a restore and an empty do before and after the CLI answers.
 
 private func item(
@@ -22,7 +22,7 @@ private func refusal(_ reason: String) -> VaporCLIServiceError {
   .commandFailed(arguments: [], exitCode: 1, standardError: "vapor: \(reason)\n")
 }
 
-/// An app whose window shows the Trash pane of the profile `home`.
+/// An app whose window shows Trash of the profile `home`.
 @MainActor
 private struct TrashApp {
   let fixture: AppFixture

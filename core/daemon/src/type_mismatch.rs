@@ -491,17 +491,15 @@ pub fn options(local_is_dir: bool) -> [DecisionOption; 3] {
     [
         DecisionOption {
             key: OPTION_KEEP_BOTH.to_string(),
-            label: format!(
-                "Keep Both: Move This Device's {local} to a Conflict Name, Bring the Cloud's {cloud} Down"
-            ),
+            label: "Keep Both".to_string(),
         },
         DecisionOption {
             key: OPTION_PREFER_LOCAL.to_string(),
-            label: format!("Keep This Device's {local}; Remove the Cloud's {cloud}"),
+            label: format!("Keep This Device's {local}"),
         },
         DecisionOption {
             key: OPTION_PREFER_CLOUD.to_string(),
-            label: format!("Keep the Cloud's {cloud}; Remove This Device's {local}"),
+            label: format!("Keep the Cloud's {cloud}"),
         },
     ]
 }
@@ -526,19 +524,16 @@ pub fn question_about_a_link(path: &Path, is_link: bool, cloud_is_folder: bool) 
     )
 }
 
-pub fn options_about_a_link(is_link: bool, cloud_is_folder: bool) -> [DecisionOption; 2] {
-    let here = if is_link { "Link" } else { "Special File" };
+pub fn options_about_a_link(cloud_is_folder: bool) -> [DecisionOption; 2] {
     let there = if cloud_is_folder { "Folder" } else { "File" };
     [
         DecisionOption {
             key: OPTION_KEEP_BOTH.to_string(),
-            label: format!(
-                "Keep Both: Move This Device's {here} to a Conflict Name, Bring the Cloud's {there} Down"
-            ),
+            label: "Keep Both".to_string(),
         },
         DecisionOption {
             key: OPTION_PREFER_CLOUD.to_string(),
-            label: format!("Keep the Cloud's {there}; Remove This Device's {here}"),
+            label: format!("Keep the Cloud's {there}"),
         },
     ]
 }
@@ -597,7 +592,7 @@ impl Asking {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
         Self {
             question: question_about_a_link(path, is_link, cloud_is_folder),
-            options: options_about_a_link(is_link, cloud_is_folder).into(),
+            options: options_about_a_link(cloud_is_folder).into(),
             evidence: evidence_about_a_link(cloud_is_folder),
         }
     }
@@ -696,13 +691,13 @@ mod tests {
             ),
             (
                 question_about_a_link(path, true, true),
-                options_about_a_link(true, true).to_vec(),
+                options_about_a_link(true).to_vec(),
                 "Folder",
                 "Link",
             ),
             (
                 question_about_a_link(path, false, false),
-                options_about_a_link(false, false).to_vec(),
+                options_about_a_link(false).to_vec(),
                 "File",
                 "Special File",
             ),
@@ -710,9 +705,11 @@ mod tests {
             assert!(question.ends_with("is removed)?"), "{question}");
             let prefer_cloud = options.last().expect("options");
             assert_eq!(prefer_cloud.key, OPTION_PREFER_CLOUD);
-            assert_eq!(
-                prefer_cloud.label,
-                format!("Keep the Cloud's {kept}; Remove This Device's {removed}")
+            assert_eq!(prefer_cloud.label, format!("Keep the Cloud's {kept}"));
+            // The label names what stays, and the question what goes.
+            assert!(
+                question.to_lowercase().contains(&removed.to_lowercase()),
+                "{question}"
             );
             for text in options
                 .iter()

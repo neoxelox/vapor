@@ -1,5 +1,5 @@
-//! The Trash pane: what Vapor removed for the selected profile, the way
-//! back, and Empty. Sync makes each item: a file goes to the trash of
+//! Trash: what Vapor removed for the selected profile, the way back, and
+//! Empty. Sync makes each item: a file goes to the trash of
 //! this Mac when it is deleted in the cloud folder, and to the trash of
 //! the cloud folder when it is deleted on this Mac. The installed `vapor
 //! trash list --json` gives every expected row, so a scenario compares
@@ -17,11 +17,11 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
     READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::ui::Node;
+use crate::scenarios::window::select_profile;
 
 const SIDEBAR_TRASH: &str = "id=sidebar.trash";
 const SWITCHER: &str = "id=sidebar.profile-switcher";
-/// What the pane says when it has no item to show.
+/// What the page says when it has no item to show.
 const MESSAGE: &str = "id=trash.message";
 const COUNT: &str = "id=trash.count";
 const EMPTY: &str = "id=trash.empty";
@@ -77,7 +77,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V84",
             name: "trash-restore",
-            proves: "a file that sync removes on this Mac shows in the Trash pane with its old path and its reason; Restore puts it back, and puts it next to its old path, and says so, when that path is taken; the old version of a file that a program has open when a new one comes from the cloud is a row with its own reason",
+            proves: "a file that sync removes on this Mac shows in Trash with its reason, and with its old path and its trash under the pointer; Restore puts it back, and puts it next to its old path, and says so, when that path is taken; the old version of a file that a program has open when a new one comes from the cloud is a row with its own reason",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_restore,
         },
@@ -91,14 +91,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V86",
             name: "trash-of-one-profile",
-            proves: "with no profile the Trash pane says so; with two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only",
+            proves: "with no profile Trash says so; with two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: trash_of_one_profile,
         },
         Scenario {
             id: "V87",
             name: "trash-with-no-daemon",
-            proves: "with the daemon stopped the Trash pane lists the trash and says that it could not read the one of a cloud folder that is not there; a restore and an Empty that do not work each show the reason, and both work once nothing is in their way",
+            proves: "with the daemon stopped Trash lists the trash and says that it could not read the one of a cloud folder that is not there; a restore and an Empty that do not work each show the reason, and both work once nothing is in their way",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_with_no_daemon,
         },
@@ -189,7 +189,7 @@ fn content(ctx: &Ctx, path: &str) -> Option<String> {
     Some(text.trim().to_string())
 }
 
-// -- The pane ---------------------------------------------------------
+// -- The page ---------------------------------------------------------
 
 fn open_trash(ctx: &Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
@@ -204,41 +204,38 @@ fn row(part: &str, item: &Value) -> String {
 fn wait_row(ctx: &Ctx, item: &Value) -> Result<(), Failure> {
     let path = text(item, "originalPath");
     let file = path.rsplit('/').next().unwrap_or_default();
-    ctx.app().wait(
+    let shown = ctx.app().wait(
         &row("name", item),
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        &format!("the pane to list `{file}`"),
+        &format!("the page to list `{file}`"),
         |node| node.text() == file,
     )?;
 
     let home = ctx.guest.sh_ok("printf %s \"$HOME\"")?;
     let expected = path.replacen(home.trim(), "~", 1);
-    let shown = ctx.app().wait_for(&row("path", item), Some(MAIN_WINDOW))?;
-    ensure!(
-        shown.text() == expected,
-        "the row shows the path `{}`, the CLI gives `{expected}`",
-        shown.text()
-    );
-
-    let facts = ctx.app().wait_for(&row("facts", item), Some(MAIN_WINDOW))?;
-    let mut parts = vec![ctx.copy.get(if item["location"] == DEVICE {
+    let place = ctx.copy.get(if item["location"] == DEVICE {
         "trash_place_device"
     } else {
         "trash_place_cloud"
-    })?];
-    match text(item, "reason") {
-        "" => {}
-        REPLACED => parts.push(ctx.copy.get("trash_reason_replaced")?),
-        _ => parts.push(ctx.copy.get("trash_reason_cloud_delete")?),
-    }
-    for part in parts {
-        ensure!(
-            facts.text().contains(part),
-            "the row says `{}`, which has no \"{part}\"",
-            facts.text()
-        );
-    }
+    })?;
+    let explained = shown.help.unwrap_or_default();
+    ensure!(
+        explained.starts_with(&format!("{expected} · ")) && explained.ends_with(place),
+        "the row explains `{explained}`, the CLI gives `{expected}` in the trash \"{place}\""
+    );
+
+    let facts = ctx.app().wait_for(&row("facts", item), Some(MAIN_WINDOW))?;
+    let reason = match text(item, "reason") {
+        "" => place,
+        REPLACED => ctx.copy.get("trash_reason_replaced")?,
+        _ => ctx.copy.get("trash_reason_cloud_delete")?,
+    };
+    ensure!(
+        facts.text().starts_with(reason),
+        "the row says `{}`, not \"{reason}\" first",
+        facts.text()
+    );
     Ok(())
 }
 
@@ -266,15 +263,11 @@ fn restore(ctx: &Ctx, item: &Value) -> Result<(), Failure> {
 /// count.
 fn wait_question(ctx: &Ctx, key: &str, count: usize) -> Result<(), Failure> {
     let expected = ctx.copy.get(key)?.replace("%lld", &count.to_string());
-    ctx.app()
-        .wait(
-            &format!("value={expected}"),
-            Some(QUESTION),
-            READ_TIMEOUT,
-            &format!("the question \"{expected}\""),
-            Node::is_on_screen,
-        )
-        .map(drop)
+    wait_until(
+        READ_TIMEOUT,
+        &format!("the question \"{expected}\""),
+        || ctx.app().says(&expected, Some(QUESTION)),
+    )
 }
 
 /// Clicks a button of the question. Another question can follow it, so
@@ -285,23 +278,6 @@ fn answer(ctx: &Ctx, button: &str) -> Result<(), Failure> {
 
 fn wait_no_question(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().wait_gone(QUESTION, None)
-}
-
-/// Selects a profile in the switcher.
-fn select_profile(ctx: &Ctx, profile: &Folders) -> Result<(), Failure> {
-    let item = format!("id=sidebar.profile.{}", profile.id);
-    ctx.app().click(SWITCHER, Some(MAIN_WINDOW))?;
-    ctx.app().click(&item, None)?;
-    ctx.app().wait_gone(&item, None)?;
-    ctx.app()
-        .wait(
-            SWITCHER,
-            Some(MAIN_WINDOW),
-            READ_TIMEOUT,
-            &format!("the switcher to name \"{}\"", profile.name),
-            |node| node.text() == profile.name,
-        )
-        .map(drop)
 }
 
 // -- The scenarios ----------------------------------------------------
@@ -326,7 +302,7 @@ fn trash_restore(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_message(ctx, "trash_empty_title")?;
     ensure!(
         ctx.app().lacks(RESTORED_ELSEWHERE, Some(MAIN_WINDOW)),
-        "the pane says that the file is next to its old path, and it is at it"
+        "the page says that the file is next to its old path, and it is at it"
     );
     wait_until(
         SYNC_TIMEOUT,
@@ -347,11 +323,11 @@ fn trash_restore(ctx: &mut Ctx) -> Result<(), Failure> {
         RESTORED_ELSEWHERE,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
-        &format!("the pane to name `{beside}`"),
+        &format!("the page to name `{beside}`"),
         |node| node.text().contains(&beside),
     )?;
     ctx.shot("restored-next-to-its-old-path")?;
-    ctx.note(format!("the pane says: {}", notice.text()));
+    ctx.note(format!("the page says: {}", notice.text()));
     let with_the_message = window_size(ctx)?;
     ensure!(
         with_the_message == size,
@@ -433,8 +409,8 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
         .replace("%lld", &FILES.len().to_string());
     let shown = ctx.app().wait_for(COUNT, Some(MAIN_WINDOW))?;
     ensure!(
-        shown.text() == count,
-        "the pane counts `{}`, not `{count}`",
+        shown.text().starts_with(&count),
+        "the page counts `{}`, not `{count}`",
         shown.text()
     );
     ctx.shot("both-places")?;
@@ -468,7 +444,7 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("emptied")?;
     ensure!(
         items(ctx, &DEFAULT)?.is_empty() && payloads(ctx)? == 0,
-        "the pane says that the trash is empty, and {} file(s) are in it",
+        "the page says that the trash is empty, and {} file(s) are in it",
         payloads(ctx)?
     );
     Ok(())
@@ -476,7 +452,7 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn trash_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     open_trash(ctx)?;
-    wait_message(ctx, "profile_switcher_empty")?;
+    wait_message(ctx, "no_profile_title")?;
     ctx.shot("no-profile")?;
 
     for Folders {
@@ -504,16 +480,20 @@ fn trash_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
         "the switcher to name a profile",
-        |node| [WORK.name, HOME.name].contains(&node.text()),
+        |node| {
+            [WORK.name, HOME.name]
+                .iter()
+                .any(|name| node.text().contains(name))
+        },
     )?;
     for (shown, other) in [(1, 0), (0, 1)] {
         let (profile, item) = &rows[shown];
-        select_profile(ctx, profile)?;
+        select_profile(ctx, (profile.id, profile.name))?;
         wait_row(ctx, item)?;
         ensure!(
             ctx.app()
                 .lacks(&row("name", &rows[other].1), Some(MAIN_WINDOW)),
-            "the pane of `{}` lists an item of `{}`",
+            "the page of `{}` lists an item of `{}`",
             profile.id,
             rows[other].0.id
         );
@@ -531,17 +511,17 @@ fn trash_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Waits until the pane says that an action did not work, and why.
+/// Waits until the page says that an action did not work, and why.
 fn wait_failure(ctx: &mut Ctx, sentence: &str, reason: &str) -> Result<(), Failure> {
     let expected = ctx.copy.get(sentence)?.replace("%@", ctx.copy.get(reason)?);
     ctx.app().wait(
         NOTICE_ACTION_FAILURE,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
-        &format!("the pane to say \"{expected}\""),
+        &format!("the page to say \"{expected}\""),
         |node| node.text() == expected,
     )?;
-    ctx.note(format!("the pane says: {expected}"));
+    ctx.note(format!("the page says: {expected}"));
     Ok(())
 }
 
@@ -601,7 +581,7 @@ fn trash_with_no_daemon(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().wait_for(&row("name", item), Some(MAIN_WINDOW))?;
     ensure!(
         ctx.app().lacks(UNREAD_CLOUD, Some(MAIN_WINDOW)),
-        "the cloud folder is back, and the pane says that it could not read its trash"
+        "the cloud folder is back, and the page says that it could not read its trash"
     );
     ctx.shot("a-restore-that-was-refused")?;
 
@@ -617,7 +597,7 @@ fn trash_with_no_daemon(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     // The trash folder of the profile takes no change. It takes one again
-    // whatever the pane says, so that the next scenario can remove it.
+    // whatever the page says, so that the next scenario can remove it.
     let trash = format!("~/.vapor/trash/{}", DEFAULT.id);
     ctx.guest.sh_ok(&format!("chmod 500 {trash}"))?;
     let said = empty_the_trash_of_this_mac(ctx).and_then(|()| {
@@ -636,7 +616,7 @@ fn trash_with_no_daemon(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_message(ctx, "trash_empty_title")?;
     ensure!(
         items(ctx, &DEFAULT)?.is_empty(),
-        "the pane says that the trash is empty, and the CLI lists an item"
+        "the page says that the trash is empty, and the CLI lists an item"
     );
     ensure!(
         ctx.app().lacks(NOTICE_ACTION_FAILURE, Some(MAIN_WINDOW)),
@@ -693,7 +673,7 @@ fn trash_of_a_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
         RESTORED_ELSEWHERE,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
-        &format!("the pane to say \"{expected}\""),
+        &format!("the page to say \"{expected}\""),
         |node| node.text() == expected,
     )?;
     ctx.shot("restored-to-the-local-folder")?;
@@ -742,7 +722,7 @@ fn trash_of_a_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ensure!(
         ctx.app().lacks(EMPTY, Some(MAIN_WINDOW)),
-        "the pane offers Empty for the trash of the cloud folder alone"
+        "the page offers Empty for the trash of the cloud folder alone"
     );
     ctx.shot("pull-only-after-empty")?;
     let left = items(ctx, &DEFAULT)?;

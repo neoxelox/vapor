@@ -8,106 +8,141 @@ struct TrashView: View {
   @ObservedObject var viewModel: AppShellViewModel
 
   var body: some View {
-    content
-      // Without a smallest size, a message that can wrap makes the window
-      // as tall as that message is at one letter for each line.
-      .frame(minWidth: 460, maxWidth: .infinity, minHeight: 320, maxHeight: .infinity)
-      .onDisappear { viewModel.leaveTrash() }
-      .onPaneVisibilityChange { viewModel.setTrashOnScreen($0) }
-      .onChange(of: viewModel.selectedProfile?.id) {
-        viewModel.leaveTrash()
-        viewModel.readTrash()
+    VStack(spacing: 0) {
+      PageHeader(viewModel.localized("nav_trash")) { emptyButton }
+      content
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .onDisappear { viewModel.leaveTrash() }
+    .onPaneVisibilityChange { viewModel.setTrashOnScreen($0) }
+    .onChange(of: viewModel.selectedProfile?.id) {
+      viewModel.leaveTrash()
+      viewModel.readTrash()
+    }
+    .alert(
+      questionTitle, isPresented: isAsking, presenting: viewModel.trash.question
+    ) { _ in
+      Button(viewModel.localized("trash_confirm_delete"), role: .destructive) {
+        viewModel.emptyTrash()
       }
-      .alert(
-        questionTitle, isPresented: isAsking, presenting: viewModel.trash.question
-      ) { _ in
-        Button(viewModel.localized("trash_confirm_delete"), role: .destructive) {
-          viewModel.emptyTrash()
-        }
-        .accessibilityIdentifier(AccessibilityID.Trash.confirmEmpty)
-        Button(viewModel.localized("trash_confirm_cancel"), role: .cancel) {
-          viewModel.keepTrash()
-        }
-        .accessibilityIdentifier(AccessibilityID.Trash.cancelEmpty)
-      } message: { question in
-        Text(
-          viewModel.localized(
-            question.isAskedAgain
-              ? "trash_confirm_changed_detail_format" : "trash_confirm_detail_format",
-            viewModel.selectedProfile?.name ?? ""))
+      .accessibilityIdentifier(AccessibilityID.Trash.confirmEmpty)
+      Button(viewModel.localized("cancel"), role: .cancel) {
+        viewModel.keepTrash()
       }
+      .accessibilityIdentifier(AccessibilityID.Trash.cancelEmpty)
+    } message: { question in
+      Text(confirmation(of: question))
+    }
+  }
+
+  @ViewBuilder private var emptyButton: some View {
+    if case .items(let items, _, _) = viewModel.trashContent,
+      viewModel.trash.canDelete(anyOf: items)
+    {
+      Button(viewModel.localized("trash_empty_action")) { viewModel.askToEmptyTrash() }
+        .buttonStyle(.vapor)
+        .disabled(!viewModel.trash.canBeEmptied)
+        .accessibilityIdentifier(AccessibilityID.Trash.empty)
+    }
   }
 
   @ViewBuilder
   private var content: some View {
     switch viewModel.trashContent {
     case .reading:
-      ProgressView(viewModel.localized("trash_reading"))
+      ProgressView()
+        .controlSize(.small)
+        .accessibilityLabel(viewModel.localized("trash_reading"))
     case .noProfile:
-      TrashMessage(
-        title: viewModel.localized("profile_switcher_empty"),
-        symbolName: "folder.badge.questionmark",
-        detail: viewModel.localized("trash_no_profile_detail"))
+      message(
+        .folder, viewModel.localized("no_profile_title"),
+        viewModel.localized("trash_empty_detail"))
     case .unreadable(let reason):
-      TrashMessage(
-        title: viewModel.localized("trash_unreadable_title"),
-        symbolName: "exclamationmark.triangle", detail: reason
+      EmptyPage(
+        icon: .warning,
+        title: viewModel.localized("trash_unreadable_title"), detail: reason,
+        titleID: AccessibilityID.Trash.message, detailID: AccessibilityID.Trash.messageDetail
       ) {
-        Button(viewModel.localized("trash_try_again")) { viewModel.readTrashAgain() }
+        Button(viewModel.localized("try_again")) { viewModel.readTrashAgain() }
           .accessibilityIdentifier(AccessibilityID.Trash.tryAgain)
       }
     case .items(let items, let unread, let problems):
-      VStack(alignment: .leading, spacing: 0) {
-        if !items.isEmpty {
-          header(of: items)
-        }
-        TrashNotices(viewModel: viewModel, items: items, unread: unread, problems: problems)
-        if viewModel.trashContent.isEmptyTrash {
-          TrashMessage(
-            title: viewModel.localized("trash_empty_title"), symbolName: "trash",
-            detail: viewModel.localized("trash_empty_detail"))
-        } else if items.isEmpty {
-          TrashMessage(
-            title: viewModel.localized("trash_no_item_title"), symbolName: "trash",
-            detail: viewModel.localized("trash_no_item_detail"))
-        } else {
-          List(items) { item in
-            TrashRow(viewModel: viewModel, item: item)
-              .padding(.vertical, 6)
-          }
-        }
+      if viewModel.trashContent.isEmptyTrash, !hasNotice(items, unread, problems) {
+        message(
+          .deleted, viewModel.localized("trash_empty_title"),
+          viewModel.localized("trash_empty_detail"))
+      } else {
+        list(of: items, unread: unread, problems: problems)
       }
     }
   }
 
-  /// The count and the one action on all of them, above the list, as the
-  /// Trash of the Finder has them.
+  private func list(of items: [TrashItem], unread: [UnreadTrash], problems: [String])
+    -> some View
+  {
+    PageScroll {
+      LazyVStack(alignment: .leading, spacing: 0) {
+        header(of: items)
+        TrashNotices(viewModel: viewModel, items: items, unread: unread, problems: problems)
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+          TrashRow(viewModel: viewModel, item: item)
+            .groupedRow(RowPlace(index, of: items.count))
+        }
+      }
+      .pageColumn()
+      .padding(.bottom, Design.Space.large)
+    }
+  }
+
+  /// How many there are, and how long they stay.
   private func header(of items: [TrashItem]) -> some View {
-    let count = items.count
-    return HStack {
-      Text(
-        count == 1
-          ? viewModel.localized("trash_count_one")
-          : viewModel.localized("trash_count_format", Int64(count))
-      )
-      .foregroundStyle(.secondary)
-      .accessibilityIdentifier(AccessibilityID.Trash.count)
+    HStack(spacing: 8) {
+      Text(countText(of: items))
+        .accessibilityIdentifier(AccessibilityID.Trash.count)
       Spacer()
       if viewModel.trash.isEmptying {
         ProgressView()
           .controlSize(.small)
         Text(viewModel.localized("trash_emptying"))
-          .foregroundStyle(.secondary)
           .accessibilityIdentifier(AccessibilityID.Trash.emptying)
       }
-      if viewModel.trash.canDelete(anyOf: items) {
-        Button(viewModel.localized("trash_empty_action")) { viewModel.askToEmptyTrash() }
-          .disabled(!viewModel.trash.canBeEmptied)
-          .accessibilityIdentifier(AccessibilityID.Trash.empty)
-      }
     }
-    .padding(.horizontal)
-    .padding(.vertical, 10)
+    .font(Design.Font.note)
+    .foregroundStyle(Color.vaporSecondary)
+    .padding(.horizontal, 2)
+    .padding(.bottom, Design.Space.medium)
+  }
+
+  /// The time is a promise only for the trash of this device, and the
+  /// longest one: a full disk ends it earlier.
+  private func countText(of items: [TrashItem]) -> String {
+    let count =
+      items.count == 1
+      ? viewModel.localized("trash_count_one")
+      : viewModel.localized("trash_count_format", Int64(items.count))
+    let settings = viewModel.trashSettings
+    guard settings.isEnabled, !items.isEmpty else {
+      return count
+    }
+    return viewModel.localized("facts_format", count, viewModel.daysText(settings.retentionDays))
+  }
+
+  private func message(_ icon: Pictogram, _ title: String, _ detail: String) -> some View {
+    EmptyPage(
+      icon: icon, title: title, detail: detail,
+      titleID: AccessibilityID.Trash.message, detailID: AccessibilityID.Trash.messageDetail)
+  }
+
+  /// Something to say besides the items: an item came back at another
+  /// place, or something did not work.
+  private func hasNotice(_ items: [TrashItem], _ unread: [UnreadTrash], _ problems: [String])
+    -> Bool
+  {
+    let profile = viewModel.selectedProfile?.id
+    return !unread.isEmpty || !problems.isEmpty
+      || viewModel.trash.refused.contains { $0.item.id.profileId == profile }
+      || viewModel.trash.restoredElsewhere.contains { $0.item.id.profileId == profile }
+      || viewModel.state.actionFailure?.action == .emptyTrash
   }
 
   /// Names the place and the count.
@@ -122,6 +157,11 @@ struct TrashView: View {
     case .cloud where count == 1: viewModel.localized("trash_confirm_cloud_one")
     case .cloud: viewModel.localized("trash_confirm_cloud_format", Int64(count))
     }
+  }
+
+  private func confirmation(of question: TrashPane.EmptyQuestion) -> String {
+    let changed = question.isAskedAgain ? viewModel.localized("trash_confirm_changed") : nil
+    return [changed, viewModel.localized("cannot_undo")].compactMap { $0 }.joined(separator: " ")
   }
 
   /// The two buttons answer the question, and nothing else does. SwiftUI
@@ -143,48 +183,50 @@ private struct TrashNotices: View {
   let problems: [String]
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      Group {
-        if !problems.isEmpty {
-          missing(
-            "trash_unread_part", id: AccessibilityID.Trash.unreadPart,
-            reason: problems.joined(separator: "\n"))
-        }
-        ForEach(unread, id: \.self) { folder in
-          let reason = "\(shortened(folder.path)): \(folder.reason)"
-          switch folder.place.location {
-          case .device:
-            missing(
-              "trash_unread_device", id: AccessibilityID.Trash.unreadDevice, reason: reason)
-          case .cloud:
-            missing("trash_unread_cloud", id: AccessibilityID.Trash.unreadCloud, reason: reason)
-          }
-        }
-        if items.contains(where: \.isPulledOnly) {
-          result(
-            viewModel.localized(
-              keepsACloudItem ? "trash_pull_only_cloud" : "trash_pull_only"),
-            id: AccessibilityID.Trash.pullOnly)
-        }
-        ActionFailureNotice(viewModel: viewModel, actions: [.emptyTrash], profile: profile)
-        ForEach(refusedWithNoRow, id: \.item.id) { refused in
-          result(
-            viewModel.localized(
-              "trash_not_restored_format", refused.item.name, refused.reason),
-            id: AccessibilityID.Trash.notRestored)
-        }
-        ForEach(restoredElsewhere, id: \.item.id) { restored in
-          result(
-            viewModel.localized(
-              restored.isBeside ? "trash_restored_beside_format" : "trash_restored_here_format",
-              restored.item.name, shortened(restored.path)),
-            id: AccessibilityID.Trash.restoredElsewhere)
-        }
+    VStack(alignment: .leading, spacing: 8) {
+      if !problems.isEmpty {
+        missing(
+          "trash_unread_part", id: AccessibilityID.Trash.unreadPart,
+          reason: problems.joined(separator: "\n"))
       }
-      .padding(.vertical, 8)
+      ForEach(unread, id: \.self) { folder in
+        let isOfTheDevice = folder.place.location == .device
+        missing(
+          isOfTheDevice ? "trash_unread_device" : "trash_unread_cloud",
+          id: isOfTheDevice
+            ? AccessibilityID.Trash.unreadDevice : AccessibilityID.Trash.unreadCloud,
+          reason: "\(shortened(folder.path)): \(folder.reason)")
+      }
+      if items.contains(where: \.isPulledOnly) {
+        HomeNote(
+          icon: .cloud,
+          text: viewModel.localized(keepsACloudItem ? "trash_pull_only_cloud" : "trash_pull_only"),
+          identifier: AccessibilityID.Trash.pullOnly)
+      }
+      ActionFailureNotice(viewModel: viewModel, actions: [.emptyTrash], profile: profile)
+      ForEach(refusedWithNoRow, id: \.item.id) { refused in
+        HomeNote(
+          icon: .warning,
+          text: viewModel.localized(
+            "trash_not_restored_format", refused.item.name, refused.reason),
+          identifier: AccessibilityID.Trash.notRestored)
+      }
+      ForEach(restoredElsewhere, id: \.item.id) { restored in
+        HomeNote(
+          icon: .check,
+          text: viewModel.localized(
+            restored.isBeside ? "trash_restored_beside_format" : "trash_restored_here_format",
+            restored.item.name, shortened(restored.path)),
+          identifier: AccessibilityID.Trash.restoredElsewhere)
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.horizontal)
+    .padding(.bottom, isEmpty ? 0 : 14)
+  }
+
+  private var isEmpty: Bool {
+    problems.isEmpty && unread.isEmpty && !items.contains(where: \.isPulledOnly)
+      && refusedWithNoRow.isEmpty && restoredElsewhere.isEmpty
   }
 
   private var profile: String? { viewModel.selectedProfile?.id }
@@ -207,62 +249,13 @@ private struct TrashNotices: View {
 
   /// A part of the trash that the list does not have, and why.
   private func missing(_ sentence: String, id: String, reason: String) -> some View {
-    VStack(alignment: .leading, spacing: 2) {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Image(systemName: "exclamationmark.triangle")
-          .accessibilityHidden(true)
-        Text(viewModel.localized(sentence))
-          .accessibilityIdentifier(id)
-      }
-      .font(.callout)
-      Text(reason)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .textSelection(.enabled)
-    }
-    .fixedSize(horizontal: false, vertical: true)
-  }
-
-  private func result(_ text: String, id: String) -> some View {
-    Text(text)
-      .font(.callout)
-      .fixedSize(horizontal: false, vertical: true)
-      .textSelection(.enabled)
-      .accessibilityIdentifier(id)
+    HomeNote(
+      icon: .warning, text: viewModel.localized(sentence), identifier: id
+    )
+    .help(reason)
   }
 
   private func shortened(_ path: String) -> String {
     (path as NSString).abbreviatingWithTildeInPath
-  }
-}
-
-/// What the pane says when it has no item to show, and why.
-private struct TrashMessage<Actions: View>: View {
-  let title: String
-  let symbolName: String
-  let detail: String
-  @ViewBuilder var actions: Actions
-
-  init(
-    title: String, symbolName: String, detail: String,
-    @ViewBuilder actions: () -> Actions = { EmptyView() }
-  ) {
-    self.title = title
-    self.symbolName = symbolName
-    self.detail = detail
-    self.actions = actions()
-  }
-
-  var body: some View {
-    ContentUnavailableView {
-      Label(title, systemImage: symbolName)
-        .accessibilityIdentifier(AccessibilityID.Trash.message)
-    } description: {
-      Text(detail)
-        .accessibilityIdentifier(AccessibilityID.Trash.messageDetail)
-    } actions: {
-      actions
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 }

@@ -23,16 +23,16 @@ stable and are never reused.
 What already ships: the app reads the daemon at its start, after each
 action, and on the health tick, and gives each profile and the whole
 install a state with the reason of the daemon
-(`apps/macos/README.md` §The states). The menu of the menu bar item
-says the worst state, and offers its one action, Pause Sync and Resume
-Sync, Sync Now, and Start Vapor at Login. Every action drives the CLI
+(`apps/macos/README.md` §The states). The window of the menu bar item
+says the state of a profile, and offers its one action, Pause and Resume.
+Every action drives the CLI
 and shows its reason when it fails. The menu bar mark has a sign while
 sync is in progress and while sync does not run, and it has a sign and
 the brand colour while something waits for the user. A notification of
 macOS tells the user, with a click that opens the window at that thing.
-The Diagnostics pane shows, for the selected profile, each file that
-cannot sync, the pace and the limits, the work in progress, and the
-ignored paths.
+The page Help shows, for the selected profile, each file that cannot
+sync, the pace and the limits, and the work in progress, and the page
+Ignored lists the ignored paths.
 
 Exit gate:
 
@@ -91,7 +91,7 @@ after each id is the kind of the task (`README.md`). M5-1 and M5-7 wait
 for the two Apple certificates. The first release is a prerelease, which
 ships unsigned (`AGENTS.md` §7.1).
 
-- [ ] M3-26 (gap) A button in the Diagnostics pane makes the report of
+- [ ] M3-26 (gap) A button on the page Help makes the report of
       `vapor report`, shows the folder in the Finder, and says to read
       it before it goes into an issue. Today a person needs a terminal
       for it. Done when a person can make it with no terminal, and a
@@ -131,7 +131,7 @@ is not counted as open work (`README.md`).
       process for each health tick.
 - [ ] M3-24 (idea) The trash of a profile that left `vapor.json`. Vapor
       keeps its items for the retention time, and `vapor trash list`
-      shows them. The Trash pane shows the items of the selected
+      shows them. Trash shows the items of the selected
       profile, so it shows them nowhere.
 - [ ] MT-8 A place that any guest can take. A guest asks for one of
       the two places by name: the scenarios of the installed app and a

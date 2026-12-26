@@ -7115,7 +7115,7 @@ impl DaemonRuntime {
         self.withdraw_root_decisions(side, crate::root_identity::MISSING_DECISION_KIND, now)?;
         let root = self.root_text(side);
         let mode = self.sync_scope.sync_mode;
-        let options = replaced_options(mode);
+        let options = replaced_options();
         let decision_id = self.root_question(
             DECISION_KIND,
             side,

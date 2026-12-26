@@ -145,9 +145,9 @@ enabled profile. A conflict reads `kind: "conflict"`, `scope: "path"`,
 | `sizeBytes` | its size |
 | `modifiedAtMs` | its modification time |
 
-Option labels say whose edit each version is: "Keep the Version Already
-Under the Name", "Keep This Device's Edit", "Keep the Edit Made on
-mac-studio", "Keep the Version That Another Upload Replaced". Each
+Option labels say whose version each one is: "Keep the Cloud's Version"
+for the file under the name, "Keep This Device's Version", "Keep the
+Version from mac-studio", "Keep the Replaced Version". Each
 option also has a `loss`, which says whether the versions not kept go to
 the trash or are gone for good (`data-flow.md` §Decisions). The list
 reads the profile state databases directly, so it works with the daemon
@@ -258,7 +258,7 @@ stranded.
 | Surface | Notify | List | Resolve |
 |---|---|---|---|
 | `vapor` CLI (shipped) | `vapor timeline` / the `decisions` count in `vapor status` | `vapor decisions list [--json]` | `vapor decisions resolve <id> --choose <file>` |
-| macOS app | the menu bar mark in the brand colour while `decisions` is non-zero, and the question in the menu, with Show the Question, which opens the window on the Decisions pane (shipped); a native notification on `conflict` and `decision` timeline events (planned, `docs/tasks/macos.md`) | the Decisions pane, with the questions of the selected profile from `vapor decisions list --json` | one button per version, with its size and its time, driving `vapor decisions resolve --json`; Reveal in Finder selects the versions |
+| macOS app | the menu bar mark in the brand colour while `decisions` is non-zero, and the question in the menu, with Show the Question, which opens the window at Review (shipped); a native notification on `conflict` and `decision` timeline events (planned, `docs/tasks/macos.md`) | Review, with the questions of the selected profile from `vapor decisions list --json` | one button per version, with its size and its time, driving `vapor decisions resolve --json`; Show in Finder selects the versions, and a click on one shows the file |
 | Windows / Linux apps (future) | same model over the same CLI | same | same |
 
 App shells never reimplement matching or resolution logic; the CLI and

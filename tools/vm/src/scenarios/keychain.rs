@@ -15,11 +15,13 @@ use vapor_shared::constants::{
 };
 
 use crate::scenario::{
-    APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, MENU_STATE_ACTION, NOTICE_ACTION_FAILURE,
-    NOTICE_SIGN_IN_BUTTON, OVERVIEW_SYNC_DETAIL, PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
+    APP_PATH, CLI_PATH, Ctx, DIAGNOSTICS_STATUS_DETAIL, GuestKind, MAIN_WINDOW, MENU_STATE_ACTION,
+    NOTICE_ACTION_FAILURE, NOTICE_SIGN_IN_BUTTON, OVERVIEW_ACTION, PROCESS_TIMEOUT, STATUS_TIMEOUT,
+    Scenario, Start,
 };
+use crate::scenarios::activity::as_sentence;
 use crate::scenarios::app::CLOSE_BUTTON;
-use crate::scenarios::menu::{daemon_reason, expect_item, expect_status};
+use crate::scenarios::menu::{daemon_reason, expect_item, expect_reason, expect_state};
 use crate::ui::{self, Node, Ui};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -34,14 +36,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V40",
             name: "keychain-sign-in",
-            proves: "with the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names the daemon and the CLI of the app; another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again; over an item that another program made, a sign-in fails with what to do and keeps the item; on a locked keychain a sign-in says how to unlock before it reads a token or opens the browser and removes nothing, and the daemon waits with that reason, which the app shows, and reads the sign-in once the keychain is unlocked",
+            proves: "with the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names the daemon and the CLI of the app; another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again; over an item that another program made, a sign-in fails with what to do and keeps the item; on a locked keychain a sign-in says how to unlock before it reads a token or opens the browser and removes nothing, and the daemon waits with that reason, which Help shows at one click on Home, and reads the sign-in once the keychain is unlocked",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: keychain_sign_in,
         },
         Scenario {
             id: "V44",
             name: "failed-sign-in-says-why",
-            proves: "a Sign In of the app that fails shows the reason of the CLI under its button, the menu says Needs you and leads to that button, and a sign-in that works takes the notice and the reason away",
+            proves: "a Sign In of the app that fails shows the reason of the CLI under its button, the menu says Sign in to Google Drive and leads to that button, and a sign-in that works takes the button and the reason away",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: failed_sign_in_says_why,
         },
@@ -317,7 +319,7 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         NOTICE_SIGN_IN_BUTTON,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Overview to offer Sign In",
+        "Home to offer the sign-in",
         Node::is_enabled,
     )?;
     shot_with_no_dialog(ctx, "sign-in-required")?;
@@ -337,7 +339,7 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         NOTICE_ACTION_FAILURE,
         Some(MAIN_WINDOW),
         PROCESS_TIMEOUT,
-        &format!("the Overview to show \"{expected}\""),
+        &format!("Home to show \"{expected}\""),
         |node| node.text() == expected,
     )?;
     ctx.note(format!("under the button: {}", shown.text()));
@@ -345,19 +347,19 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         NOTICE_SIGN_IN_BUTTON,
         Some(MAIN_WINDOW),
         PROCESS_TIMEOUT,
-        "the Overview to offer Sign In again",
+        "Home to offer the sign-in again",
         Node::is_enabled,
     )?;
     shot_with_no_dialog(ctx, "sign-in-failed")?;
     // A sign-in starts in the window, so the menu says what is missing
     // and leads there.
-    let reason = daemon_reason(ctx)?;
-    expect_status(
-        ctx,
-        "sync_state_needs_you_label",
-        &reason,
-        "sign-in-failed-menu",
-    )?;
+    let state = ctx
+        .copy
+        .get("headline_sign_in_format")?
+        .replace("%@", "Google Drive");
+    let detail = ctx.copy.get("sign_in_required_detail")?.to_string();
+    expect_state(ctx, &state, &detail, "sign-in-failed-menu")?;
+    expect_reason(ctx, &daemon_reason(ctx)?)?;
     ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
     ctx.app().wait_gone(MAIN_WINDOW, None)?;
     let title = ctx
@@ -552,14 +554,26 @@ fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     note_profile_on_failure(ctx, &waits);
     waits?;
     ctx.open_main_window()?;
+    ctx.wait_text(
+        OVERVIEW_ACTION,
+        Some(MAIN_WINDOW),
+        "home_see_why",
+        STATUS_TIMEOUT,
+    )?;
+    ctx.app().click(OVERVIEW_ACTION, Some(MAIN_WINDOW))?;
+    ctx.wait_page("settings_help")?;
     let detail = ctx.app().wait(
-        OVERVIEW_SYNC_DETAIL,
+        DIAGNOSTICS_STATUS_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Overview to show how to unlock the keychain",
-        |node| node.text().contains(LOCKED_LOGIN_KEYCHAIN),
+        "Help to say how to unlock the keychain",
+        |node| {
+            let text = node.text();
+            text.contains(LOCKED_LOGIN_KEYCHAIN)
+                || text.starts_with(&as_sentence(LOCKED_LOGIN_KEYCHAIN))
+        },
     )?;
-    ctx.note(format!("the Overview shows: {}", detail.text()));
+    ctx.note(format!("Help says: {}", detail.text()));
     shot_with_no_dialog(ctx, "app-waits-for-the-keychain")?;
 
     // The user unlocks it. At its next check of the cloud folder the

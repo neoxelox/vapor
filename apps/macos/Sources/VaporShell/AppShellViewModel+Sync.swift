@@ -34,6 +34,29 @@ extension AppShellViewModel {
     }
   }
 
+  /// The buttons of Home.
+  public func syncHome() { syncNow(profile: homeProfileID) }
+  public func pauseHome() { pauseSync(profile: homeProfileID) }
+  public func resumeHome() { resumeSync(profile: homeProfileID) }
+
+  /// Home pauses the profile that it shows and no other one.
+  public var homePausesOneOfSeveral: Bool { homeProfileID != nil }
+
+  /// What the pause button of Home does, with the name of the profile when
+  /// there is more than one.
+  public var homePauseTitle: String {
+    pauseTitle(
+      isPaused: homeState.isPaused, profile: homePausesOneOfSeveral ? selectedProfile : nil)
+  }
+
+  /// With `nil` there is one profile, and nobody has to say which one.
+  func pauseTitle(isPaused: Bool, profile: SyncProfile?) -> String {
+    guard let profile else {
+      return localized(isPaused ? "menubar_resume" : "menubar_pause")
+    }
+    return localized(isPaused ? "home_resume_format" : "home_pause_format", profile.name)
+  }
+
   /// The daemon takes a pause and a resume a moment after it accepted
   /// them.
   nonisolated static func isPaused(
@@ -61,7 +84,7 @@ extension AppShellViewModel {
   }
 
   /// Stop and start the daemon. Offered whenever the daemon reports a
-  /// restart-required configuration change, and always in Diagnostics
+  /// restart-required configuration change, and always on the page Help
   /// while `AppShellState.canRestart` holds. With auto-launch off there is
   /// no service to restart; the CLI says so, and the read after it shows
   /// the daemon as stopped rather than failed.

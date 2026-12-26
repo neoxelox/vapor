@@ -45,7 +45,7 @@ The contact sheets here, both produced by `tools/make-previews.cjs`:
 No image model made these, so they have no prompt. `tools/menubar.cjs`
 holds every number: the place of the mark on the 22 × 18 canvas, the
 disc of a sign (9 points wide, centred at 17.5, 13.5, with a clear band
-of 1.1 points cut out of the mark), and the glyph that is cut out of
+of 1.4 points cut out of the mark), and the glyph that is cut out of
 the disc. `rsvg-convert` (librsvg 2.63.4) rendered the PNGs in the tree.
 
 Vapor draws no glyph. The three are icons of the Lucide icon set,
@@ -55,7 +55,7 @@ of that tag, unchanged.
 
 | Sign | Lucide icon | What the tool takes | Scale | What the tool changes |
 |---|---|---|---|---|
-| sync in progress | `refresh-cw` | its four paths | 0.275 | the line is 1 point wide |
+| sync in progress | `loader-circle` | its path | 0.367 | the line is 1.5 points wide, and there is no disc |
 | sync does not run | `pause` | its two rectangles | 0.286 | the bars are solid, with no line |
 | Vapor needs you | `circle-exclamation-point`, which earlier releases name `circle-alert` | its two lines, and not its circle | 0.5 | the line is 1.25 points wide |
 
@@ -63,16 +63,18 @@ The scale is the size in points of one unit of an icon, which is 24
 units wide. The tool puts the centre of the icon on the centre of the
 disc and changes no shape.
 
-- Lucide draws a line of 2 units. For the arrows that is about half a
-  point, which does not show at 1x, so the tool draws 1 point.
+- The sign of a sync was the two arrows of `refresh-cw`. The owner found
+  them too close to each other: at 18 points nothing breathes between
+  them. The ring has one opening, which is wider than its line, and at
+  1x every gap has at least one whole pixel. A dot and a mark that flows
+  were compared with it.
+- The app turns the ring. So the tool writes the ring alone, on 9 × 9
+  points, and the mark with the band cut out, next to the whole face.
 - The outline of a bar of `pause` closes up at this size, so the bars
   are solid.
-- The corners of the arrows come as near to the edge of the disc as
-  half a point.
-- The exclamation mark has less line than the arrows, and with a line
-  of 1 point it looked thin next to them and next to the bars. The owner
-  asked for a line that is a little heavier, so it is 1.25 points: more
-  than the line of the arrows, and less than the width of a bar.
+- The exclamation mark has little line, and with a line of 1 point it
+  looked thin next to the bars. The owner asked for a line that is a
+  little heavier, so it is 1.25 points, less than the width of a bar.
 - The scale of the exclamation mark makes it as tall as the two bars.
   That keeps three quarters of a point between its line and its dot,
   so the dot stays apart from the line at 2x and at 1x.

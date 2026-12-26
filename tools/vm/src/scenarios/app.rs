@@ -7,25 +7,25 @@ use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::install::MACOS_BUNDLE_ID;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS};
 
 use crate::scenario::{
     APP_MENU_SETTINGS, Ctx, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT, LONG_PRESS, MAIN_WINDOW,
-    MENU_BAR_ITEM, MENU_OPEN, MENU_PAUSE, MENU_QUIT, MENU_SETTINGS, MENU_START_AT_LOGIN,
-    MENU_STATUS, MENU_SYNC_NOW, OVERVIEW_AUTO_LAUNCH, OVERVIEW_STATUS, PROCESS_TIMEOUT,
-    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW,
-    STATUS_TIMEOUT, Scenario, SettingsTab, Start,
+    MENU, MENU_OPEN, MENU_PAUSE, MENU_QUIT, MENU_STATUS, OVERVIEW_STATUS, PROCESS_TIMEOUT,
+    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_WINDOW, SIDEBAR_OVERVIEW, STATUS_TIMEOUT,
+    Scenario, SettingsPage, Start,
 };
+use crate::scenarios::decisions::window_size;
 use crate::scenarios::menu::in_front;
+use crate::scenarios::setup::open_add_profile;
 use crate::scenarios::sign_in::wait_for_the_app_in_front;
 use crate::scenarios::states::wait_run_state;
-use crate::ui::{self, Node};
+use crate::ui::{self, APPEAR_TIMEOUT, Node};
 
 /// The close button of a window, a control of macOS.
 pub const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
-/// The provider line of the Diagnostics page.
-const DIAGNOSTICS_PROVIDER: &str = "id=diagnostics.provider";
 /// The name that the app gives the `gdrive` provider. It is a constant
 /// of the app (`VaporConstants.Provider.displayName`), which no catalog
 /// holds.
@@ -38,21 +38,21 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V10",
             name: "menu",
-            proves: "a press of the pointer on the menu bar item opens a menu, which has a status line and every action, and a click on the item closes it",
+            proves: "a press of the pointer on the menu bar item opens its small window, which stays after the release and has the state and every action, and a click on the item, Escape, and another app in front each close it",
             guest: GuestKind::Shared(Start::Profile),
             run: menu,
         },
         Scenario {
             id: "V11",
             name: "main-window",
-            proves: "Open Vapor shows the main window, a second Open Vapor focuses the same window, and closing it leaves the menu bar item and the daemon",
+            proves: "Open Vapor shows the main window, a second Open Vapor focuses the same window, closing it leaves the menu bar item and the daemon, and after a new start of the app it has the size that the user gave it",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: main_window,
         },
         Scenario {
             id: "V58",
             name: "second-start",
-            proves: "a first start of Vapor shows no window, and a start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only Settings open",
+            proves: "a first start of Vapor shows no window, and a start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only the setup open",
             guest: GuestKind::Shared(Start::Profile),
             run: second_start,
         },
@@ -66,7 +66,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V12",
             name: "settings",
-            proves: "a setting changed in the Settings window reaches vapor.json",
+            proves: "a setting changed in Settings reaches vapor.json, and the Settings item of the app menu shows Settings in the main window",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: settings,
         },
@@ -98,32 +98,27 @@ fn menu(ctx: &mut Ctx) -> Result<(), Failure> {
     // A daemon that runs a profile can do everything that the menu
     // offers.
     wait_run_state(ctx, "running")?;
-    let pressed = ctx.hold_menu_open()?;
+    let pressed = ctx.click_menu_open()?;
     ctx.note(format!("the menu opened under {}", pressed.press_text()));
-    ctx.open_menu()?;
-    // The status line joins the state and the provider with the
-    // separator of the catalog. The app that just started says
-    // Checking, with no provider, until the daemon answers it too.
-    let separator = ctx.copy.get("status_line_format")?.replace("%@", "");
+    // The app that just started says Checking until the daemon answers
+    // it too.
+    let idle = ctx.copy.get("sync_state_idle_label")?;
     let status = ctx.app().wait(
         MENU_STATUS,
-        Some(MENU_BAR_ITEM),
+        Some(MENU),
         STATUS_TIMEOUT,
-        "the status line of the menu to name the state and the provider",
-        |node| node.is_on_screen() && node.text().contains(&separator),
+        &format!("the menu to say \"{idle}\""),
+        |node| node.is_on_screen() && node.text().starts_with(idle),
     )?;
     for (selector, key) in [
         (MENU_PAUSE, "menubar_pause"),
-        (MENU_SYNC_NOW, "menubar_sync_now"),
         (MENU_OPEN, "menubar_open_vapor"),
-        (MENU_SETTINGS, "menubar_settings"),
-        (MENU_START_AT_LOGIN, "menubar_start_at_login"),
         (MENU_QUIT, "menubar_quit_vapor"),
     ] {
-        let node = ctx.app().wait_for(selector, Some(MENU_BAR_ITEM))?;
+        let node = ctx.app().wait_for(selector, Some(MENU))?;
         ensure!(
             node.is_on_screen() && node.is_enabled() && node.text() == ctx.copy.get(key)?,
-            "the menu item `{}` must be on the screen, enabled, and named `{}`",
+            "the control `{}` of the menu must be on the screen, enabled, and named `{}`",
             node.text(),
             ctx.copy.get(key)?
         );
@@ -133,13 +128,26 @@ fn menu(ctx: &mut Ctx) -> Result<(), Failure> {
         "the status line `{}` is dimmed, and it is the one to read",
         status.text()
     );
-    ctx.note(format!("the menu's status line reads: {}", status.text()));
+    ctx.note(format!("the menu says: {}", status.text()));
     ctx.shot("menu")?;
+    ctx.close_menu()?;
 
-    ctx.close_menu()
+    ctx.open_menu()?;
+    ui::press_escape(ctx.guest)?;
+    wait_until(APPEAR_TIMEOUT, "Escape to close the menu", || {
+        ctx.app().lacks(MENU_OPEN, None)
+    })?;
+
+    // Vapor is in front, so that Finder comes there with no click.
+    ctx.open_main_window()?;
+    ctx.open_menu()?;
+    finder_to_the_front(ctx)?;
+    wait_until(APPEAR_TIMEOUT, "another app to close the menu", || {
+        ctx.app().lacks(MENU_OPEN, None)
+    })
 }
 
-fn main_window_count(ctx: &Ctx) -> Result<usize, Failure> {
+pub fn main_window_count(ctx: &Ctx) -> Result<usize, Failure> {
     let identifier = MAIN_WINDOW.trim_start_matches("id=");
     Ok(ctx
         .app()
@@ -157,7 +165,6 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     let app = ctx.app();
     app.wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))?;
-    app.wait_for(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
     ctx.shot("overview")?;
 
     // A second Open Vapor must not make a second window.
@@ -167,15 +174,15 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
         "Open Vapor made a second main window"
     );
 
-    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
+    ctx.settings_page(SettingsPage::Help)?;
     let version = ctx.app().wait_for(DIAGNOSTICS_VERSION, Some(MAIN_WINDOW))?;
     ensure!(
         version.text().contains(&ctx.build.version),
-        "Diagnostics shows `{}`, the build is {}",
+        "Help shows `{}`, the build is {}",
         version.text(),
         ctx.build.version
     );
-    ctx.shot("diagnostics")?;
+    ctx.shot("help")?;
     ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
     ctx.app().wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))?;
 
@@ -190,7 +197,30 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
         || ctx.process_runs("Vapor") && ctx.job_runs(DAEMON_LABEL),
     )?;
     ctx.wait_menu_bar_item()?;
-    ctx.shot("window-closed")
+    ctx.shot("window-closed")?;
+
+    ctx.open_main_window()?;
+    let first = window_size(ctx)?;
+    let other = [first[0] + 80, first[1] + 40];
+    ctx.app().resize_window(MAIN_WINDOW, other)?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "macOS to save the frame of the window",
+        || {
+            ctx.guest.succeeds(&format!(
+                "defaults read {MACOS_BUNDLE_ID} 'NSWindow Frame main-window' | grep -q ' {} {} '",
+                other[0], other[1]
+            ))
+        },
+    )?;
+    ctx.restart_app()?;
+    ctx.open_main_window()?;
+    let kept = wait_until(APPEAR_TIMEOUT, "the window to have its last size", || {
+        window_size(ctx).is_ok_and(|size| size == other)
+    });
+    // The guest is shared: the next scenario gets the first size.
+    ctx.app().resize_window(MAIN_WINDOW, first)?;
+    kept
 }
 
 fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -200,12 +230,7 @@ fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
         "a first start shows no window",
         || ctx.no_window_open(),
     )?;
-    for step in ["second-start", "after-a-close", "with-settings-open"] {
-        if step == "with-settings-open" {
-            ctx.click_menu_item(MENU_SETTINGS)?;
-            ctx.settings_tab(SettingsTab::General)?;
-            ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
-        }
+    for step in ["second-start", "after-a-close"] {
         finder_to_the_front(ctx)?;
         ctx.launch_app()?;
         ctx.app().wait_for(MAIN_WINDOW, None)?;
@@ -222,7 +247,24 @@ fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
         ctx.app().wait_gone(MAIN_WINDOW, None)?;
     }
-    Ok(())
+
+    // With the setup open and no main window, the setup comes to the
+    // front: it is what the user was at.
+    open_add_profile(ctx)?;
+    ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+    ctx.app().wait_gone(MAIN_WINDOW, None)?;
+    finder_to_the_front(ctx)?;
+    ctx.launch_app()?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "Vapor to be in front of the other apps",
+        || in_front(ctx, "Vapor"),
+    )?;
+    ensure!(
+        ctx.app().exists(SETUP_WINDOW, None) && ctx.main_window_absent(),
+        "the start of a Vapor with its setup open must show the setup alone"
+    );
+    ctx.shot("with-the-setup-open")
 }
 
 /// The time between the request for the front and the window is some
@@ -237,7 +279,7 @@ fn comes_to_the_front(ctx: &mut Ctx) -> Result<(), Failure> {
         finder_to_the_front(ctx)?;
         ctx.open_menu()?;
         ctx.app()
-            .click_and_stop_at(MENU_OPEN, Some(MENU_BAR_ITEM), WINDOW_OPENS)?;
+            .click_and_stop_at(MENU_OPEN, Some(MENU), WINDOW_OPENS)?;
         let taken = take_the_front(ctx);
         // Also after a failure: a stopped app does not end, and the
         // next scenario starts it again.
@@ -286,10 +328,11 @@ fn settings(ctx: &mut Ctx) -> Result<(), Failure> {
     // The app menu is on the screen only while the app has a window.
     ctx.open_main_window()?;
     ctx.app().press(APP_MENU_SETTINGS, None)?;
-    ctx.settings_tab(SettingsTab::General)?;
-    ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
+    ctx.wait_page("nav_settings")?;
+    ctx.app()
+        .wait_for(SETTINGS_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
     ctx.shot("settings")?;
-    ctx.settings_tab(SettingsTab::IgnoreRules)?;
+    ctx.settings_page(SettingsPage::Ignored)?;
     let toggle = ctx.app().wait_for(SETTINGS_USE_GITIGNORE, None)?;
 
     let key = "useGitignore";
@@ -376,17 +419,12 @@ fn provider_after_the_move(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     ctx.launch_app()?;
     ctx.open_main_window()?;
-    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
-    let expected = ctx
-        .copy
-        .get("diagnostics_provider_format")?
-        .replace("%@", GDRIVE_DISPLAY_NAME);
     let shown = ctx.app().wait(
-        DIAGNOSTICS_PROVIDER,
+        &format!("id=overview.profile-cloud-folder.{DEFAULT_PROFILE_ID}"),
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        &format!("Diagnostics to show \"{expected}\""),
-        |node| node.text() == expected,
+        &format!("Home to name \"{GDRIVE_DISPLAY_NAME}\" for the cloud folder"),
+        |node| node.text().contains(GDRIVE_DISPLAY_NAME),
     );
     ctx.shot("provider-after-the-move")?;
     let shown = shown?;
@@ -394,7 +432,7 @@ fn provider_after_the_move(ctx: &mut Ctx) -> Result<(), Failure> {
         !ctx.process_runs("vapord"),
         "a daemon ran, so the label may come from it and not from the file"
     );
-    ctx.note(format!("Diagnostics shows: {}", shown.text()));
+    ctx.note(format!("Home shows: {}", shown.text()));
     Ok(())
 }
 
@@ -409,7 +447,7 @@ fn menu_on_a_slow_mac(ctx: &mut Ctx) -> Result<(), Failure> {
         clicked.press_text()
     );
     ctx.app().wait_for(MAIN_WINDOW, None)?;
-    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
+    ctx.settings_page(SettingsPage::Help)?;
     ctx.app().wait_for(DIAGNOSTICS_VERSION, Some(MAIN_WINDOW))?;
     ctx.open_menu()?;
     ctx.shot("menu-after-slow-clicks")?;

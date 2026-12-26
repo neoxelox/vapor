@@ -1,26 +1,35 @@
 import Foundation
 import VaporCore
 
-/// What the Activity pane holds. It lives as long as the pane is on the
-/// screen, and nothing writes it anywhere.
+/// A place that shows what synced of late.
+public enum ActivityViewer: Hashable, Sendable {
+  case home
+  case activity
+  case menu
+}
+
+/// What Home and Activity show of the activity. It lives as long
+/// as one of them is on the screen, and nothing writes it anywhere.
 struct ActivityPane: Equatable {
   /// The last answer of the daemon, with the events of every profile.
   var answer: TimelineEventList?
   var answeredAt: Date?
   /// Why the read after that answer did not work.
   var failure: String?
-  var isOnScreen = false
+  /// The places on the screen that show it.
+  var viewers: Set<ActivityViewer> = []
+  var isOnScreen: Bool { !viewers.isEmpty }
   var isReading = false
   /// The file entries of each run that the user opened. A run in a later
   /// answer is open when it has one of them.
   var openRuns: [Set<UInt64>] = []
 }
 
-/// The Activity pane: what Vapor did of late in the selected profile.
+/// Activity: what Vapor did of late in the selected profile.
 ///
-/// A read is one `vapor` process. One runs when the pane comes on the
-/// screen and one with each read of the daemon, and none while the pane
-/// is not on the screen or there is no profile. An answer holds the
+/// A read is one `vapor` process. One runs when the pane or Home comes on
+/// the screen and one with each read of the daemon, and none while neither
+/// is on the screen or there is no profile. An answer holds the
 /// events of every profile, so another profile needs no read.
 extension AppShellViewModel {
   public enum ActivityContent: Equatable {
@@ -136,18 +145,27 @@ extension AppShellViewModel {
 
   /// A pane whose window is covered or minimized is not on the screen
   /// and keeps its events; one that is closed (`closeActivity`) does not.
-  public func setActivityOnScreen(_ isOnScreen: Bool) {
-    guard activity.isOnScreen != isOnScreen else {
-      return
+  public func setActivityOnScreen(_ isOnScreen: Bool, for viewer: ActivityViewer = .activity) {
+    let changed =
+      isOnScreen
+      ? activity.viewers.insert(viewer).inserted : activity.viewers.remove(viewer) != nil
+    if changed {
+      readActivity()
     }
-    activity.isOnScreen = isOnScreen
-    readActivity()
   }
 
-  public func closeActivity() {
-    // A read that still runs stays on record, so a pane that comes back
-    // starts no second one next to it.
-    activity = ActivityPane(isReading: activity.isReading)
+  /// The window goes from Home to the pane and back, and the new view can
+  /// come before the old one goes: the events stay for the one that shows.
+  public func closeActivity(for viewer: ActivityViewer = .activity) {
+    activity.viewers.remove(viewer)
+    if viewer == .activity {
+      activity.openRuns = []
+    }
+    if !activity.isOnScreen {
+      // A read that still runs stays on record, so a pane that comes back
+      // starts no second one next to it.
+      activity = ActivityPane(isReading: activity.isReading)
+    }
   }
 
   /// With each read of the daemon, and with the last one of several.

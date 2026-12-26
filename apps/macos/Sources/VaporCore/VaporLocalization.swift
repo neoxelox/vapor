@@ -23,6 +23,11 @@ public struct VaporLocalizedCatalog: Equatable, Sendable {
     values[key] ?? fallbackValues[key] ?? key
   }
 
+  /// For a code of the core that a newer one can add to.
+  public func has(_ key: String) -> Bool {
+    values[key] != nil || fallbackValues[key] != nil
+  }
+
   public func formatted(_ key: String, _ arguments: CVarArg...) -> String {
     formatted(key, arguments)
   }

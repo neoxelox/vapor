@@ -21,7 +21,7 @@ struct RuleWaits: Equatable {
   var reasons: Set<String> = []
 }
 
-/// What the Diagnostics pane holds. It lives as long as the app, so a
+/// What the pages Help and Ignored hold. It lives as long as the app, so a
 /// pane that comes back shows what it had, and nothing writes it
 /// anywhere.
 struct DiagnosticsPane: Equatable {
@@ -40,7 +40,7 @@ struct DiagnosticsPane: Equatable {
   var ignoredWalkIsDue = false
 }
 
-/// The Diagnostics pane: the pace and the limits, the files that cannot
+/// The pages Help and Ignored: the pace and the limits, the files that cannot
 /// sync, the work that waits, and what does not sync, of the selected
 /// profile.
 ///

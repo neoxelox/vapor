@@ -194,7 +194,7 @@ public struct TrashChanged: Error, Equatable {
   public init() {}
 }
 
-/// What the Trash pane knows: the items of the last read, the actions
+/// What Trash knows: the items of the last read, the actions
 /// that run, and the place that Empty asks about.
 public struct TrashPane: Equatable, Sendable {
   /// What the last read of the trash gave.
