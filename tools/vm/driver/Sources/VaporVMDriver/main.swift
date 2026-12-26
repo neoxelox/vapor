@@ -603,6 +603,7 @@ case "click":
   // `--stop-at` the click stops the app, at the moment the app adds the
   // text to the file, and SIGCONT lets it go on.
   let element = locate(rest)
+  let closesAWindow = text(element, kAXSubroleAttribute) == kAXCloseButtonSubrole
   let hold = milliseconds("--hold", of: rest, standard: clickHoldMilliseconds, most: 10_000)
   let limit = milliseconds("--limit", of: rest, standard: pointLimitMilliseconds, most: 60_000)
   var until: Selector?
@@ -652,6 +653,15 @@ case "click":
     // A stopped app answers no question about its controls.
     printJSON(["pressMs": pressed])
     break
+  }
+  if closesAWindow {
+    // The window behind can have its green button at this point. macOS opens
+    // a panel over it where the pointer rests, and the next click only closes
+    // that panel. The left edge of the screen has nothing on it.
+    CGEvent(
+      mouseEventSource: nil, mouseType: .mouseMoved,
+      mouseCursorPosition: CGPoint(x: 2, y: CGDisplayBounds(CGMainDisplayID()).midY),
+      mouseButton: .left)?.post(tap: .cghidEventTap)
   }
   // The app needs a moment with the release before its state is read.
   usleep(clickHoldMilliseconds * 1000)
