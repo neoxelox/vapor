@@ -121,11 +121,11 @@ impl TestAccount {
         clean(result, &self.run.guard);
     }
 
-    /// Ends the run in the account: its folder goes to the trash, and
-    /// what the run left in `dir` is searched. Gives what is wrong.
-    pub(crate) fn close(&self, dir: &Path) -> Vec<String> {
+    /// Ends the run in the account ([`DriveRun::finish`]), and searches
+    /// what the run left in `dir`. Gives what is wrong.
+    pub(crate) fn close(&self, dir: &Path, green: bool) -> Vec<String> {
         let mut faults = Vec::new();
-        if let Err(failure) = self.run.finish() {
+        if let Err(failure) = self.run.finish(green) {
             faults.push(self.scrub(&failure.message));
         }
         // The provider in the harness logs into the second one.

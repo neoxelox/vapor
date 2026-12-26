@@ -3413,26 +3413,44 @@ fn idle_profile_checks_its_root_through_the_feed(ctx: &mut Ctx) -> Result<(), Fa
 /// A poll of the changes feed, and a look at a folder by its name.
 const POLL: &str = "GET drive/v3/changes";
 const LOOKUP: &str = "GET drive/v3/files";
+/// A look at the root is one request for each folder on the way to it, the
+/// folder of the run and the one of the scenario. They come one after the
+/// other, within this time.
+const REQUESTS_OF_ONE_LOOK: usize = 2;
+const ONE_LOOK_MS: u64 = 1_000;
 /// A new file on its way up.
 const UPLOAD: &str = "POST upload/drive/v3/files";
 
 /// How many polls of `requests` came at the cadence of an idle profile, and
 /// when it looked up files between two such polls. While a page of the feed is
 /// left to read, the next poll comes at once. The feed says nothing sure about
-/// the cloud root then, so a look at the root is right.
+/// the cloud root then, so a look at the root is right. Such a look is one
+/// request for each folder on the way, and a page of the feed can come between
+/// two of them: the rest of it belongs to the time in which it began.
 fn what_an_idle_profile_asks(requests: &[(u64, String)]) -> (usize, Vec<u64>) {
     let (mut idle_polls, mut lookups) = (0, Vec::new());
     let (mut last_poll, mut since) = (None, Vec::new());
+    // When the last request of a look came that a page of the feed cut in two.
+    let mut cut: Option<u64> = None;
     for (at, what) in requests {
         if what == LOOKUP {
-            since.push(*at);
+            let is_the_rest = cut
+                .take()
+                .is_some_and(|began| at.saturating_sub(began) < ONE_LOOK_MS);
+            if !is_the_rest {
+                since.push(*at);
+            }
         } else if what == POLL {
-            let had_nothing_left = last_poll.is_none_or(|last| {
+            let had_nothing_left = last_poll.map(|last| {
                 at.saturating_sub(last) >= constants::engine::REMOTE_POLL_IDLE_SECONDS * 1_000
             });
-            if had_nothing_left {
+            // The first poll does not say what the feed held before it.
+            if had_nothing_left == Some(true) {
                 idle_polls += 1;
+                cut = None;
                 lookups.append(&mut since);
+            } else if since.len() % REQUESTS_OF_ONE_LOOK != 0 {
+                cut = since.last().copied();
             }
             since.clear();
             last_poll = Some(*at);
@@ -5247,7 +5265,30 @@ mod tests {
             (11_771, POLL),
             (17_040, POLL),
         ];
-        assert_eq!(asks(&busy), (2, Vec::new()));
+        assert_eq!(asks(&busy), (1, Vec::new()));
+        // A look that began before the last page and ended after it, while the
+        // feed told of 904 objects of other runs that were removed for good.
+        let across_a_page = [
+            (8_873, POLL),
+            (10_115, LOOKUP),
+            (10_115, POLL),
+            (10_356, LOOKUP),
+            (15_628, POLL),
+        ];
+        assert_eq!(asks(&across_a_page), (1, Vec::new()));
+        // Two pages in one look, and a look that began before the first poll.
+        let across_two_pages = [
+            (9_900, LOOKUP),
+            (10_000, POLL),
+            (10_050, LOOKUP),
+            (11_000, POLL),
+            (11_100, LOOKUP),
+            (11_200, POLL),
+            (11_400, POLL),
+            (11_500, LOOKUP),
+            (16_500, POLL),
+        ];
+        assert_eq!(asks(&across_two_pages), (1, Vec::new()));
         // The same looks of a profile that has nothing left to read.
         let idle = [
             (10_000, POLL),
@@ -5255,7 +5296,40 @@ mod tests {
             (13_000, LOOKUP),
             (15_240, POLL),
         ];
-        assert_eq!(asks(&idle), (2, vec![13_000]));
+        assert_eq!(asks(&idle), (1, vec![13_000]));
+        // A look that began with nothing left to read counts, whatever comes
+        // between its requests.
+        let idle_across_a_poll = [
+            (10_000, POLL),
+            (15_200, LOOKUP),
+            (15_240, POLL),
+            (15_400, LOOKUP),
+            (20_500, POLL),
+        ];
+        assert_eq!(asks(&idle_across_a_poll), (2, vec![15_200, 15_400]));
+        // A whole look while pages were left, and a new one right after them.
+        let a_new_look = [
+            (10_000, POLL),
+            (10_200, LOOKUP),
+            (10_450, LOOKUP),
+            (10_800, POLL),
+            (11_200, LOOKUP),
+            (11_450, LOOKUP),
+            (15_800, POLL),
+        ];
+        assert_eq!(asks(&a_new_look), (1, vec![11_200, 11_450]));
+        // A device that never stops looking: only the rest of the one look
+        // that a page cut in two is left out.
+        let never_stops = [
+            (10_000, POLL),
+            (11_000, LOOKUP),
+            (11_200, POLL),
+            (11_800, LOOKUP),
+            (12_500, LOOKUP),
+            (13_200, LOOKUP),
+            (16_200, POLL),
+        ];
+        assert_eq!(asks(&never_stops), (1, vec![12_500, 13_200]));
     }
 
     #[test]
