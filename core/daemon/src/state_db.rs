@@ -3174,9 +3174,10 @@ pub struct SyncIndexEntry {
     /// Local mtime at the moment the transfer completed; the cheap
     /// pre-filter for local-divergence checks (rsync-style quick check).
     pub local_modified_at: Option<SystemTime>,
-    /// The number of the file with that time ([`LocalVersion::number`]).
-    /// `None` when the row has none yet, and on a volume that keeps no
-    /// numbers: it says nothing then.
+    /// The number of the file with that time ([`LocalVersion::number`]). It
+    /// can stay when a report took the time off the row. `None` when the row
+    /// has none yet, and on a volume that keeps no numbers: it says nothing
+    /// then.
     pub local_number: Option<u64>,
     /// The time of the last change of that file ([`LocalVersion::changed_at`]).
     /// `None` like the number: the row has none yet, or the volume keeps none.
@@ -3524,6 +3525,15 @@ impl SyncIndexEntry {
     /// a look.
     pub fn is_the_same_file(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
         self.has_the_size_and_the_time(size_bytes, version) && !self.is_of_another_file(version)
+    }
+
+    /// Whether this is the row of the file by its number alone. Something can have
+    /// changed the file since, or a report of that took the time off the row
+    /// ([`DurableStateDb::compare_the_content_of`]). The number says nothing about the
+    /// content, so only a caller that compared it asks here.
+    pub fn has_the_number_of(&self, version: Option<LocalVersion>) -> bool {
+        self.local_number.is_some()
+            && self.local_number == version.and_then(|version| version.number)
     }
 
     /// Whether only its content says if the file is as it was synced. It has the
@@ -3985,8 +3995,8 @@ impl DurableStateDb {
     /// The synced paths whose last transfer had this content, at most 16, for
     /// move detection (a file that vanished at one path and appeared at
     /// another with the same bytes). A tree can hold one content many times (a
-    /// licence, empty files), so the rows that can be of `file` itself come first
-    /// ([`SyncIndexEntry::is_the_same_file`]). At most `rows_to_read` rows of the
+    /// licence, empty files), so the rows that can be of `file` itself come first: the
+    /// one with its number, then the ones with its time. At most `rows_to_read` rows of the
     /// content are read: the query runs on the tick thread.
     pub fn sync_index_by_content(
         &self,
@@ -3999,7 +4009,7 @@ impl DurableStateDb {
             "SELECT path_text FROM (
                  SELECT rowid AS written, path_text, local_modified_at_ms, local_number
                  FROM sync_index WHERE content_hash = ?1 AND size_bytes = ?2 LIMIT ?5)
-             ORDER BY local_modified_at_ms IS NOT ?3, local_number IS NOT ?4, written
+             ORDER BY local_number IS NOT ?4, local_modified_at_ms IS NOT ?3, written
              LIMIT 16",
         )?;
         // A time that no row can hold finds no row of the file.
@@ -5201,12 +5211,13 @@ impl DurableStateDb {
         Ok(())
     }
 
-    /// [`Self::compare_the_content_at_and_under`] for the row of one file.
+    /// [`Self::compare_the_content_at_and_under`] for the row of one file. The row
+    /// keeps the number: with no time it says nothing about the content, and it still
+    /// says which file it was ([`SyncIndexEntry::has_the_number_of`]).
     pub(crate) fn compare_the_content_of(&mut self, file: &Path) -> Result<(), StateDbError> {
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET local_modified_at_ms = NULL, local_number = NULL
-                 WHERE path_text = ?",
+                "UPDATE sync_index SET local_modified_at_ms = NULL WHERE path_text = ?",
             )?
             .execute(params![path_to_text(file)?])?;
         Ok(())
@@ -5214,7 +5225,8 @@ impl DurableStateDb {
 
     /// [`Self::compare_the_content_of`] for a path that another file can have
     /// taken. A row with the number of its file needs none: another file has
-    /// another number. Returns whether the row cannot tell the two apart.
+    /// another number. One with no time waits for a comparison in any case.
+    /// Returns whether the row cannot tell the two apart.
     pub(crate) fn compare_a_file_with_no_number(
         &mut self,
         path: &Path,
@@ -5223,7 +5235,8 @@ impl DurableStateDb {
             .connection
             .prepare_cached(
                 "UPDATE sync_index SET local_modified_at_ms = NULL
-                 WHERE path_text = ? AND local_number IS NULL",
+                 WHERE path_text = ?
+                   AND (local_number IS NULL OR local_modified_at_ms IS NULL)",
             )?
             .execute(params![path_to_text(path)?])?;
         Ok(changed > 0)
@@ -9243,6 +9256,37 @@ mod tests {
         look(&mut state_db, 124, [false, true]);
         look(&mut state_db, 125, [false, false]);
         assert!(!state_db.any_upload_asked().expect("read"));
+    }
+
+    /// The number tells one file at a path from another. A row that waits for a comparison
+    /// tells nothing of what is there now, also when it kept the number.
+    #[test]
+    fn a_row_that_waits_for_its_comparison_cannot_tell_another_file() {
+        for (number, waits, cannot_tell) in [
+            (Some(7), false, false),
+            (Some(7), true, true),
+            (None, false, true),
+        ] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let file = temp_dir.path().join("a.txt");
+            let mut state_db =
+                DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+            state_db.keep_the_numbers_of_files(true);
+            (state_db.set_sync_index(&file, "hash", 1, None, None, "op1", hour(1))).expect("a row");
+            let version = LocalVersion {
+                modified_at: hour(1),
+                number,
+                changed_at: None,
+            };
+            (state_db.set_sync_index_local_version(&file, version)).expect("its version");
+            if waits {
+                (state_db.compare_the_content_of(&file)).expect("a write is reported");
+            }
+            let row = state_db.sync_index(&file).expect("read").expect("the row");
+            assert_eq!(row.has_the_number_of(Some(version)), number.is_some());
+            let answer = (state_db.compare_a_file_with_no_number(&file)).expect("asked");
+            assert_eq!(answer, cannot_tell, "number {number:?}, waits {waits}");
+        }
     }
 
     /// An upload that landed after its object got another name counts for the text that it
