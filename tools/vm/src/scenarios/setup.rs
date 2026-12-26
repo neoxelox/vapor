@@ -30,7 +30,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V116",
             name: "setup-opens-at-first-start",
-            proves: "the first start of an install with no profile opens the setup window in front, the menu says Welcome to Vapor and offers Set Up Vapor…, nothing is registered or written before Start, and after a Cancel the next start opens no window and the menu opens the setup",
+            proves: "the first start of an install with no profile opens the setup window in front and at the size that it keeps when the list of providers comes, the menu says Welcome to Vapor and offers Set Up Vapor…, nothing is registered or written before Start, and after a Cancel the next start opens no window and the menu opens the setup",
             guest: GuestKind::Fresh,
             run: opens_at_first_start,
         },
@@ -231,10 +231,14 @@ pub(super) fn open_from_the_menu(ctx: &Ctx) -> Result<(), Failure> {
     wait_window(ctx).map(drop)
 }
 
+fn provider_card(provider: &str) -> String {
+    format!("id=setup.provider.{provider}")
+}
+
 /// Chooses a provider and goes on. The title of the step depends on what
 /// the setup is for.
 fn choose_provider(ctx: &Ctx, provider: &str) -> Result<(), Failure> {
-    let card = format!("id=setup.provider.{provider}");
+    let card = provider_card(provider);
     ctx.app().wait_for(&card, Some(SETUP_WINDOW))?;
     ctx.app().click(&card, Some(SETUP_WINDOW))?;
     go_on(ctx)
@@ -401,7 +405,16 @@ pub(super) fn accept_in_the_browser(ctx: &mut Ctx) -> Result<(), Failure> {
 fn opens_at_first_start(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
     ctx.launch_app()?;
-    wait_window(ctx)?;
+    let first = wait_window(ctx)?.frame;
+    ctx.app()
+        .wait_for(&provider_card("filesystem"), Some(SETUP_WINDOW))?;
+    // A window that grows moves Cancel away under the pointer.
+    std::thread::sleep(Duration::from_millis(500));
+    let last = wait_window(ctx)?.frame;
+    ensure!(
+        first == last,
+        "the setup window opened with the frame {first:?} and has {last:?} with its providers"
+    );
     wait_for_the_front(ctx, APP_BUNDLE_ID)?;
     wait_step(ctx, "setup_welcome_title", &[])?;
     expect_go_on(ctx, false)?;
