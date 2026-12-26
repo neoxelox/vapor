@@ -3278,20 +3278,48 @@ impl ReconcileWalker {
                                         &|file| self.ignores(file, false),
                                     )?
                                 };
-                            // While the user is asked about the name,
-                            // the walk decides nothing for it.
+                            // The cloud had an object of each kind with
+                            // the name, and one of them has it now. An empty
+                            // synced folder has nothing to lose to a file.
+                            let was_shared = !self.merge_without_deletions
+                                && !shown_in_part.contains(&name)
+                                && (crate::unsyncable::asks_about_the_cloud(
+                                    state_db,
+                                    &local_path,
+                                )? || state_db.is_displaced(&local_path)?
+                                    || state_db.holds_files_with_no_path(&local_path)?);
                             let swap = match swap {
-                                Some(_)
-                                    if state_db
-                                        .open_decision_question(
-                                            crate::type_mismatch::DECISION_KIND,
-                                            &local_path,
-                                        )?
-                                        .is_some() =>
+                                None if local.is_dir
+                                    && remote.kind == RemoteEntryKind::File
+                                    && !self.merge_without_deletions
+                                    && !shown_in_part.contains(&name)
+                                    && crate::executor::is_empty_folder(&local_path)
+                                    && (was_shared
+                                        || state_db.synced_folder_id(&local_path)?.is_some())
+                                    && state_db.is_the_folder_of_the_index(&local_path)?
+                                        != Some(false) =>
                                 {
-                                    None
+                                    Some(OneSidedSwap::FileInCloudOverSyncedFolder(Vec::new()))
                                 }
                                 other => other,
+                            };
+                            // While the user is asked about the name,
+                            // the walk decides nothing for it, and an answer
+                            // acts alone. A question that came with the
+                            // shared name ends with it.
+                            let asked = match &swap {
+                                Some(_) => state_db.open_decision_question(
+                                    crate::type_mismatch::DECISION_KIND,
+                                    &local_path,
+                                )?,
+                                None => None,
+                            };
+                            let (swap, question_ends) = match asked {
+                                Some(asked) if was_shared && !asked.answered => {
+                                    (swap, Some(asked.id))
+                                }
+                                Some(_) => (None, None),
+                                None => (swap, None),
                             };
                             // A cloud folder that holds a mounted disk
                             // stays whatever is removed from it, so
@@ -3311,6 +3339,11 @@ impl ReconcileWalker {
                                 }
                                 other => other,
                             };
+                            if let Some(id) = question_ends.filter(|_| swap.is_some())
+                                && !self.questions_gone.contains(&id)
+                            {
+                                self.questions_gone.push(id);
+                            }
                             match swap {
                                 // The index vouches for the side that
                                 // did not change, so the change of the
@@ -3941,10 +3974,14 @@ fn swap_made_by_one_side(
         (true, Some(row), false) if row.matches_remote(remote.size_bytes, remote.modified_at) => {
             Some(OneSidedSwap::FolderHereOverSyncedFile)
         }
-        (true, None, true) => local_folder_as_synced(state_db, local_path, is_hidden)?
+        (true, None, true) => local_folder_as_synced(state_db, local_path, remote, is_hidden)?
             .map(OneSidedSwap::FileInCloudOverSyncedFolder),
         // A file here, a folder in the cloud.
-        (false, Some(row), false) if row.is_the_version(local.size_bytes, local.version) => {
+        // A row that does not vouch for the file lets no removal go on, so the user is asked.
+        (false, Some(row), false)
+            if row.is_the_version(local.size_bytes, local.version)
+                && state_db.row_behind_a_cloud_removal(local_path)?.is_some() =>
+        {
             Some(OneSidedSwap::FolderInCloudOverSyncedFile)
         }
         (false, None, true) => Some(OneSidedSwap::FileHereOverSyncedFolder),
@@ -3959,6 +3996,7 @@ fn swap_made_by_one_side(
 fn local_folder_as_synced(
     state_db: &DurableStateDb,
     folder: &Path,
+    in_the_cloud: &RemoteEntry,
     is_hidden: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<Vec<PathBuf>>, WalkError> {
     let rows = state_db.sync_index_rows_under(folder)?;
@@ -3974,9 +4012,18 @@ fn local_folder_as_synced(
         {
             return Ok(None);
         }
+        // A row that is older than its folder lets no removal go on.
+        if state_db.row_behind_a_cloud_removal(&row.path)?.is_none() {
+            return Ok(None);
+        }
         let unchanged = fs::symlink_metadata(&row.path)
             .is_ok_and(|metadata| metadata.is_file() && row.is_the_file(&metadata));
-        if !unchanged {
+        // The file of the cloud can be one of these, from deeper in the folder. It has no room
+        // at its new name while the folders between the two are here.
+        let is_from_deeper = row.remote_id.is_some()
+            && row.remote_id == in_the_cloud.id
+            && row.path.parent() != Some(folder);
+        if !unchanged || is_from_deeper {
             return Ok(None);
         }
     }
@@ -8806,6 +8853,94 @@ mod tests {
             }
         }
         walker
+    }
+
+    /// The cloud has a file at the name of a synced folder. While the user is asked about it, the
+    /// scan decides nothing, and an answer that waits to act does it alone. Only a question that
+    /// came with a name that two entries of the cloud shared ends with that name.
+    #[test]
+    fn a_scan_ends_only_a_question_that_came_with_a_shared_name() {
+        // The question, whether it is answered, the question about the name (`open`, `skipped`),
+        // and whether the removal of the file is queued.
+        for (case, asked, answered, name, goes) in [
+            ("no question", false, false, None, true),
+            ("a shared name", true, false, Some("open"), true),
+            ("an answer that waits", true, true, Some("open"), false),
+            ("both sides changed once", true, false, None, false),
+            ("an old skip", true, false, Some("skipped"), false),
+        ] {
+            let mut fixture = Fixture::new();
+            let file = seed_synced_on_both_sides(&mut fixture, "lib/one.txt", b"synced");
+            let lib = fixture.local_root.join("lib");
+            std::fs::remove_dir_all(fixture.cloud_root.join("lib")).expect("the folder goes");
+            std::fs::write(fixture.cloud_root.join("lib"), b"a file").expect("the file");
+            if let Some(state) = name {
+                let kind = crate::unsyncable::DECISION_KIND;
+                let evidence = serde_json::json!({ "side": "cloud" });
+                let options = crate::unsyncable::options();
+                let scope = crate::state_db::DecisionScope::Path;
+                let id = (fixture.state_db)
+                    .create_decision(
+                        kind,
+                        scope,
+                        Some(&lib),
+                        "a name",
+                        &options,
+                        &evidence,
+                        ts(0),
+                    )
+                    .expect("the question about the name");
+                if state == "skipped" {
+                    let skip = crate::unsyncable::OPTION_SKIP;
+                    (fixture.state_db.resolve_decision(id, skip, ts(0))).expect("the skip");
+                    (fixture.state_db.mark_decision_applied(id, ts(0))).expect("applied");
+                }
+            }
+            let question = asked.then(|| ask_about(&mut fixture, &lib, before_the_walk()));
+            if answered {
+                let choice = crate::type_mismatch::OPTION_PREFER_LOCAL;
+                let id = question.expect("the question");
+                (fixture.state_db.resolve_decision(id, choice, ts(0))).expect("the answer");
+            }
+
+            let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+            let removal = (file, PendingIntentKind::ApplyRemoteDelete);
+            assert_eq!(fixture.queued_kinds().contains(&removal), goes, "{case}");
+            let ends = question.filter(|_| goes).into_iter().collect::<Vec<_>>();
+            assert_eq!(walker.take_questions_gone(), ends, "{case}");
+        }
+    }
+
+    /// The user made the folder of a synced file again, so the row says nothing about the file that
+    /// is there, and each removal of it is refused. The user is asked, whichever side has the folder.
+    #[test]
+    fn a_row_that_vouches_for_no_file_is_a_question_and_no_removal() {
+        for name in ["lib/one.txt", "lib"] {
+            let mut fixture = Fixture::new();
+            let file = seed_synced_on_both_sides(&mut fixture, "lib/one.txt", b"synced");
+            let lib = fixture.local_root.join("lib");
+            let another = Some("another folder".to_string());
+            let folders = &mut fixture.state_db;
+            (folders.record_synced_folder_as(&lib, "lib-id", another, before_the_walk()))
+                .expect("the folder that synced");
+            (folders.record_synced_folder(&lib, "lib-id", ts(0))).expect("the one that is there");
+            let at = fixture.cloud_root.join(name);
+            if name == "lib" {
+                std::fs::remove_dir_all(&at).expect("the folder goes");
+                std::fs::write(&at, b"a file").expect("the file");
+            } else {
+                std::fs::remove_file(&at).expect("the file goes");
+                std::fs::create_dir(&at).expect("the folder");
+                std::fs::write(at.join("new.txt"), b"new").expect("its file");
+            }
+
+            let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+            let removal = (file, PendingIntentKind::ApplyRemoteDelete);
+            assert!(!fixture.queued_kinds().contains(&removal), "{name}");
+            let asked = walker.take_type_mismatches();
+            let asked: Vec<PathBuf> = asked.into_iter().map(|(path, _)| path).collect();
+            assert_eq!(asked, [fixture.local_root.join(name)], "{name}");
+        }
     }
 
     #[test]

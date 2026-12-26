@@ -1022,6 +1022,10 @@ impl Book {
         self.note_the_places();
     }
 
+    fn is_a_file(&self, id: &str) -> bool {
+        self.objects.get(id).is_some_and(|object| !object.folder)
+    }
+
     fn children(&self, parent: &str) -> Vec<&Object> {
         let of = |object: &&Object| object.parent == parent;
         self.objects.values().filter(of).collect()
@@ -1340,6 +1344,12 @@ fn properties_of(said: &Value) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// What Google Drive answers to a create or a move into a file.
+fn a_file_is_no_parent() -> HttpResponse {
+    let errors = json!([{"domain": "global", "reason": "parentNotAFolder"}]);
+    json_answer(403, &json!({"error": {"code": 403, "errors": errors}}))
+}
+
 fn json_answer(status: u16, body: &Value) -> HttpResponse {
     HttpResponse {
         status,
@@ -1605,6 +1615,9 @@ impl Drive {
                     ),
                 };
                 let parent = said["parents"][0].as_str().expect("a parent").to_string();
+                if book.is_a_file(&parent) {
+                    return a_file_is_no_parent();
+                }
                 let name = said["name"].as_str().expect("a name").to_string();
                 let folder = said["mimeType"].as_str() == Some(FOLDER);
                 let id = book.make(&parent, &name, folder, body, properties_of(&said));
@@ -1639,6 +1652,9 @@ impl Drive {
                     book.writes.push(format!("refused: {id} into itself"));
                     let errors = json!([{"domain": "global", "reason": "badRequest"}]);
                     return json_answer(400, &json!({"error": {"code": 400, "errors": errors}}));
+                }
+                if parameter(query, "addParents").is_some_and(|parent| book.is_a_file(&parent)) {
+                    return a_file_is_no_parent();
                 }
                 let was_gone = book.objects[&id].trashed;
                 let was_marked = book.reads_as_trashed(&id);
@@ -10540,6 +10556,308 @@ fn no_text_leaves_when_a_file_in_the_cloud_gets_a_name_in_use() {
     assert!(wrong.concat().is_empty(), "{}", wrong.concat());
 }
 
+fn what_a_name_in_use_does(story: (&str, &str, bool, bool)) -> String {
+    a_name_in_use_until(story, NameEnd::ItGetsAFreeName, Moment::Later)
+}
+
+/// What somebody does with the entry that got the name of another one (`It`), or with that
+/// other one, to end the shared name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameEnd {
+    ItGetsAFreeName,
+    TheOtherGetsAFreeName,
+    ItIsRemoved,
+    TheOtherIsRemoved,
+}
+
+/// Somebody ends a shared name with the entry that had it first: it gets another name, or it goes.
+/// What had to stay until then follows the cloud, and no question stays.
+#[test]
+fn a_shared_name_ends_when_the_other_entry_leaves_it() {
+    let wrong = [
+        (
+            "notes.txt",
+            "lib/b",
+            true,
+            Moment::Later,
+            NameEnd::TheOtherGetsAFreeName,
+        ),
+        (
+            "src/util.rs",
+            "lib/a",
+            false,
+            Moment::AtOnce,
+            NameEnd::TheOtherIsRemoved,
+        ),
+        (
+            "lib/b/LICENSE",
+            "lib/b",
+            false,
+            Moment::AtOnce,
+            NameEnd::TheOtherIsRemoved,
+        ),
+        (
+            "lib/b",
+            "notes.txt",
+            true,
+            Moment::Later,
+            NameEnd::TheOtherIsRemoved,
+        ),
+        (
+            "theirs",
+            "lib/b/LICENSE",
+            true,
+            Moment::Later,
+            NameEnd::TheOtherGetsAFreeName,
+        ),
+    ]
+    .map(|(from, to, is_older, moment, end)| {
+        a_name_in_use_until((from, to, is_older, true), end, moment)
+    });
+    assert!(wrong.concat().is_empty(), "{}", wrong.concat());
+}
+
+/// A device whose file `lib/b/index.js` has the name `lib/b` in the cloud and is alone in its folder
+/// here, with the question about a file against a folder. Gives the id of the file.
+fn with_a_file_alone_in_the_folder_of_its_name() -> (Run, String) {
+    let mut run = Run::in_sync();
+    let file = the_older_of(&mut run, "lib/b/index.js", "lib/b");
+    grow_old(&mut run);
+    somebody_gives_the_path(&mut run, &file, "lib/b");
+    run.run_for(60_000);
+    run.asks_for_a_scan();
+    run.run_for(60_000);
+    let neighbour = Step::Remove("lib/b/LICENSE".to_string());
+    run.step(Who::Here, &neighbour);
+    run.run_for(60_000);
+    (run, file)
+}
+
+/// The user answers that the folder of this device stays, while a removal of the file in it is in
+/// work. The file stays: the answer removes the one in the cloud, and the text would be nowhere.
+#[test]
+fn a_file_stays_while_an_answer_about_its_folder_waits() {
+    let (mut run, file) = with_a_file_alone_in_the_folder_of_its_name();
+    let kind = crate::type_mismatch::DECISION_KIND;
+    let questions = open_questions(&run.device);
+    let asked = questions.iter().find(|one| one.kind == kind);
+    let asked = asked.expect("the question").id;
+    let (path, now) = (run.device.local("lib/b/index.js"), run.now());
+    let removal = [(path.clone(), PendingIntentKind::ApplyRemoteDelete, now)];
+    let fresh = crate::safeguards::IntentSource::Fresh;
+    let database = run.device.running().runtime.state_db_mut();
+    (database.enqueue_intents_coalesced(&removal, fresh)).expect("the removal");
+    run.reaches(&format!("GET files/{file}"), None, 250);
+    let keeps = crate::type_mismatch::OPTION_PREFER_LOCAL;
+    let database = run.device.running().runtime.state_db_mut();
+    (database.resolve_decision(asked, keeps, now)).expect("the answer");
+    // The removal gets all its answers before the next tick, which starts the look of the answer.
+    while run.let_others_go(None, None) || run.waits_for_a_worker(None) {}
+    for _ in 0..4 {
+        run.tick(250);
+    }
+    assert!(path.exists(), "{:#?}", run.told);
+    run.rest("the answer");
+    let (here, _) = run.both_sides();
+    let kept = ("lib/b/index.js".to_string(), "own s00002".to_string());
+    assert!(here.contains(&kept), "{here:?}");
+}
+
+/// A file is alone in its folder and takes the name of that folder in the cloud, and the user saves
+/// it here at about the same moment. By its path the save would go into the file of the cloud as into
+/// a folder, which Google Drive refuses. It waits with its reason, or for the answer to the question.
+#[test]
+fn a_save_of_a_file_alone_in_the_folder_of_its_name_waits() {
+    for later_ms in [0, 1_000, 3_000, 6_000, 9_000] {
+        let mut run = Run::in_sync();
+        let neighbour = Step::Remove("lib/b/LICENSE".to_string());
+        run.step(Who::Here, &neighbour);
+        run.run_for(60_000);
+        let file = the_older_of(&mut run, "lib/b/index.js", "lib/b");
+        grow_old(&mut run);
+        somebody_gives_the_path(&mut run, &file, "lib/b");
+        run.run_for(later_ms);
+        if !run.device.local("lib/b/index.js").exists() {
+            continue;
+        }
+        run.step(Who::Here, &write("lib/b/index.js", "own h00001"));
+        run.run_for(60_000);
+        let database = run.device.runtime().state_db();
+        let failed = database.failed_depth().expect("failed");
+        assert_eq!(failed, 0, "{later_ms}: {:#?}", run.told);
+        let waits = database.list_queue_intents(10).expect("the queue");
+        let reason = vapor_shared::constants::engine::CLOUD_NAME_WAIT_REASON;
+        let waits = waits
+            .iter()
+            .any(|one| one.last_error.as_deref() == Some(reason));
+        let (here, there) = run.both_sides();
+        let has = |files: &Files| files.iter().any(|(_, text)| text == "own h00001");
+        let asked = open_questions(&run.device);
+        assert!(has(&here), "{later_ms}: {here:?}");
+        assert!(
+            waits || !asked.is_empty() || has(&there),
+            "{later_ms}: {:#?}",
+            run.told
+        );
+    }
+}
+
+/// A file takes the name of a folder two levels above it, and that folder goes. The folders between
+/// the two are here, so the file has no room at its new name. It stays, and the user is asked.
+#[test]
+fn a_file_from_deeper_in_the_folder_of_its_name_is_a_question() {
+    let mut run = Run::in_sync();
+    let file = the_older_of(&mut run, "lib/b/index.js", "lib");
+    let folder = run.drive.book().at("lib").expect("the folder");
+    grow_old(&mut run);
+    somebody_gives_the_path(&mut run, &file, "lib");
+    run.run_for(60_000);
+    somebody_removes(&mut run, &folder);
+    run.run_for(60_000);
+    for _ in 0..2 {
+        run.asks_for_a_scan();
+        run.run_for(60_000);
+        run.rest("a scan");
+        let (here, there) = run.both_sides();
+        let has = |files: &Files| files.iter().any(|(_, text)| text == "own s00002");
+        assert!(has(&here) && has(&there), "{here:?} {there:?}");
+        let asked = open_questions(&run.device);
+        assert!(here == there || !asked.is_empty(), "{here:?} {there:?}");
+    }
+}
+
+/// Somebody gives a file the name of its own folder, and removes that folder later, while the daemon
+/// runs. When the last neighbour of the file has left here, the folder above is scanned at once, so
+/// both sides are the same in a minute, and not only with the next whole scan.
+#[test]
+fn the_folder_above_is_scanned_when_a_file_with_the_name_of_its_folder_is_alone() {
+    for (is_older, later_ms) in [(true, 0), (true, 60_000), (false, 0), (false, 60_000)] {
+        let case = format!("older {is_older}, {later_ms} ms");
+        let mut run = Run::in_sync();
+        let (older, other) = match is_older {
+            true => ("lib/b/index.js", "lib/b"),
+            false => ("lib/b", "lib/b/index.js"),
+        };
+        the_older_of(&mut run, older, other);
+        let [file, folder] = ["lib/b/index.js", "lib/b"].map(|path| run.drive.book().at(path));
+        grow_old(&mut run);
+        somebody_gives_the_path(&mut run, &file.expect("the file"), "lib/b");
+        run.run_for(later_ms);
+        somebody_removes(&mut run, &folder.expect("the folder"));
+        run.told.lock().expect("lines").clear();
+        run.run_for(120_000);
+        let (here, there) = run.both_sides();
+        assert_eq!(here, there, "{case}: {:#?}", run.told);
+        // The question about the shared name ends with the next whole scan.
+        let kind = crate::type_mismatch::DECISION_KIND;
+        let questions = open_questions(&run.device);
+        assert!(questions.iter().all(|one| one.kind != kind), "{case}");
+    }
+}
+
+/// The user puts a copy of a folder back in its place, so each file in it is another one than the one
+/// of its row, with the same text. In the same seconds a folder in the cloud gets the name of one of
+/// them, and that file gets another name there. The row lets no removal of the file here go on. The
+/// two sides are the same at the end, or the user is asked.
+#[test]
+fn a_file_of_a_copy_that_was_put_back_is_no_silent_difference() {
+    let mut wrong = String::new();
+    for (copied_ms, second_ms) in [
+        (1_000, 3_000),
+        (1_000, 5_500),
+        (1_000, 9_000),
+        (15_000, 3_000),
+        (15_000, 5_500),
+        (15_000, 9_000),
+    ] {
+        let mut run = Run::in_sync();
+        grow_old(&mut run);
+        let file = run.drive.book().at("lib/b/LICENSE").expect("the file");
+        let theirs = {
+            let mut book = run.drive.book();
+            let folder = book.make(ROOT, "theirs", true, Vec::new(), BTreeMap::new());
+            let text = b"own c00003".to_vec();
+            let inside = book.make(&folder, "new.txt", false, text, BTreeMap::new());
+            book.other_makes(&inside);
+            folder
+        };
+        let [folder, copy] = ["lib/b", "backup"].map(str::to_string);
+        run.step(Who::Here, &Step::Copy(folder.clone(), copy.clone()));
+        run.run_for(copied_ms);
+        run.step(Who::Here, &Step::Remove(folder.clone()));
+        run.tick(20);
+        run.step(Who::Here, &Step::Rename(copy, folder));
+        somebody_gives_the_path(&mut run, &theirs, "lib/b/LICENSE");
+        run.run_for(second_ms);
+        somebody_gives_the_path(&mut run, &file, "zfree");
+        for _ in 0..2 {
+            run.run_for(60_000);
+            run.asks_for_a_scan();
+        }
+        run.rest("a scan");
+        let (here, there) = run.both_sides();
+        if here != there && open_questions(&run.device).is_empty() {
+            wrong += &format!("\n{copied_ms}, {second_ms}: here {here:?}, there {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Somebody gives a file the name of its own folder, and removes the folder while no daemon runs. The
+/// scan finds both files of the folder to remove, and the look at the other one takes longer. The
+/// file goes last, so one scan is enough.
+#[test]
+fn a_file_that_takes_the_name_of_its_folder_goes_after_the_others() {
+    let mut run = Run::in_sync();
+    let file = the_older_of(&mut run, "lib/b/index.js", "lib/b");
+    let [folder, other] = ["lib/b", "lib/b/LICENSE"].map(|path| run.drive.book().at(path));
+    let (folder, other) = (folder.expect("the folder"), other.expect("the other file"));
+    grow_old(&mut run);
+    somebody_gives_the_path(&mut run, &file, "lib/b");
+    run.run_for(60_000);
+    run.drive.gate.set_open(true);
+    run.device.stop();
+    somebody_removes(&mut run, &folder);
+    run.start();
+    let look = format!("GET files/{other}");
+    for _ in 0..60 {
+        run.passes(1_000, &|_, words| words.contains(&look));
+    }
+    assert!(!run.all_waiting(&look).is_empty(), "{:#?}", run.told);
+    run.rest("the scan");
+    let (here, there) = run.both_sides();
+    assert_eq!(here, there, "{:#?}", run.told);
+}
+
+/// The user made the folder of a file again, so the row of the file says nothing about the one that
+/// is there. When the cloud has a folder at its name, the file stays, and the user is asked.
+#[test]
+fn a_file_that_no_row_vouches_for_is_a_question() {
+    let mut run = Run::in_sync();
+    grow_old(&mut run);
+    let rename = Step::Rename("lib/b".to_string(), "backup".to_string());
+    run.step(Who::Here, &rename);
+    run.step(Who::Here, &write("lib/b/LICENSE", "the licence of all"));
+    let file = run.drive.book().at("lib/b/LICENSE").expect("the file");
+    somebody_gives_the_path(&mut run, &file, "zfree");
+    let theirs = {
+        let mut book = run.drive.book();
+        let above = book.at("lib/b").expect("the folder above");
+        let folder = book.make(&above, "LICENSE", true, Vec::new(), BTreeMap::new());
+        let text = b"own c00003".to_vec();
+        let file = book.make(&folder, "new.txt", false, text, BTreeMap::new());
+        book.other_makes(&file);
+        folder
+    };
+    let texts = ["the licence of all".to_string()].into();
+    let mut wrong = texts_that_left(&mut run, &texts);
+    let (here, there) = run.both_sides();
+    if here != there && open_questions(&run.device).is_empty() {
+        wrong += &format!("\nhere {here:?}, there {there:?}, and no question");
+    }
+    assert!(wrong.is_empty(), "{theirs}: {wrong}\n{:#?}", run.told);
+}
+
 /// A folder in the cloud has the name of a synced file, and a rule hides it. The question names that
 /// folder, and an edit of the file ends with it: nothing waits.
 #[test]
@@ -10572,7 +10890,79 @@ fn an_edit_under_the_name_of_a_hidden_folder_ends_with_the_question() {
     assert!(hidden(&run), "{:#?}", open_questions(&run.device));
 }
 
-fn what_a_name_in_use_does(story: (&str, &str, bool, bool)) -> String {
+/// Each end of each shared name, at each moment.
+#[test]
+#[ignore = "a table of 288 runs"]
+fn each_end_of_a_shared_name() {
+    let names = [
+        ("lib/b", "docs"),
+        ("lib", "src"),
+        ("lib/a", "lib/b"),
+        ("src/main.rs", "src/util.rs"),
+        ("lib/b", "notes.txt"),
+        ("notes.txt", "lib/b"),
+        ("lib/b/LICENSE", "lib/b"),
+        ("lib/a", "lib/b/LICENSE"),
+        ("theirs", "lib/b/LICENSE"),
+        ("theirs", "notes.txt"),
+        ("theirs", "lib/b"),
+        ("src/util.rs", "lib/a"),
+    ];
+    let ends = [
+        NameEnd::ItGetsAFreeName,
+        NameEnd::TheOtherGetsAFreeName,
+        NameEnd::ItIsRemoved,
+        NameEnd::TheOtherIsRemoved,
+    ];
+    let of_a_name = |(from, to): (&'static str, &'static str)| {
+        let mut wrong = String::new();
+        let moments = [Moment::AtOnce, Moment::Later, Moment::WhileNoDaemonRuns];
+        let ends = ends.iter().flat_map(|end| [(*end, true), (*end, false)]);
+        let runs = ends.flat_map(|(end, older)| moments.map(|moment| (end, older, moment)));
+        for (end, is_older, moment) in runs {
+            let found = a_name_in_use_until((from, to, is_older, true), end, moment);
+            let state = if found.is_empty() { "ok " } else { "RED" };
+            eprintln!("{state} {from} gets {to}, older {is_older}, {moment:?}, {end:?}");
+            wrong += &found;
+        }
+        wrong
+    };
+    let wrong: String = std::thread::scope(|all| {
+        let runs = names.map(|name| all.spawn(move || of_a_name(name)));
+        let ends = runs.into_iter().map(|run| run.join().expect("a run"));
+        ends.collect()
+    });
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Somebody puts the object `id` into the trash, with what it holds. Gives the texts of it.
+fn somebody_removes(run: &mut Run, id: &str) -> BTreeSet<String> {
+    run.tell(format!("Cloud removes {id}"));
+    let mut book = run.drive.book();
+    let mut texts = BTreeSet::new();
+    for each in book.tree(id) {
+        if !book.objects[&each].folder {
+            texts.insert(String::from_utf8_lossy(&book.objects[&each].body).into_owned());
+            book.other_takes(&each);
+        }
+    }
+    book.objects.get_mut(id).expect("an object").trashed = true;
+    let now = book.now_ms;
+    book.gone_at.insert(id.to_string(), now);
+    book.note_tree(id);
+    texts
+}
+
+/// When somebody ends a shared name: right after it began, or when all the work for it is done, with
+/// the daemon running or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moment {
+    AtOnce,
+    Later,
+    WhileNoDaemonRuns,
+}
+
+fn a_name_in_use_until(story: (&str, &str, bool, bool), end: NameEnd, moment: Moment) -> String {
     let (from, to, is_older, daemon_runs) = story;
     let mut wrong = String::new();
     let case = format!("\n{from} gets the name {to}, older {is_older}, running {daemon_runs}");
@@ -10581,16 +10971,29 @@ fn what_a_name_in_use_does(story: (&str, &str, bool, bool)) -> String {
         run.step(Who::Here, &write(&format!("{new}/new.txt"), "own h00001"));
     }
     run.run_for(5_000);
+    if from == "theirs" {
+        grow_old(&mut run);
+        let mut book = run.drive.book();
+        let folder = book.make(ROOT, from, true, Vec::new(), BTreeMap::new());
+        let text = b"own c00003".to_vec();
+        let file = book.make(&folder, "new.txt", false, text, BTreeMap::new());
+        book.other_makes(&file);
+    }
     if !to.starts_with('=') {
         let (older, other) = if is_older { (from, to) } else { (to, from) };
         the_older_of(&mut run, older, other);
     }
-    grow_old(&mut run);
+    if from != "theirs" {
+        grow_old(&mut run);
+    }
     let (here, _) = run.both_sides();
     let texts: BTreeSet<String> = here.into_iter().map(|(_, body)| body).collect();
     let moves = run.drive.book().at(from).expect("the object");
-    let is_taken = to.starts_with('=') || run.drive.book().at(to).is_some();
-    assert!(is_taken, "{case}: the name is in use");
+    let the_other = run.drive.book().at(to);
+    assert!(
+        to.starts_with('=') || the_other.is_some(),
+        "{case}: the name is in use"
+    );
     if !daemon_runs {
         run.drive.gate.set_open(true);
         run.device.stop();
@@ -10599,13 +11002,36 @@ fn what_a_name_in_use_does(story: (&str, &str, bool, bool)) -> String {
     if !daemon_runs {
         run.start();
     }
-    wrong += &tagged(&case, texts_that_left(&mut run, &texts));
-    if !asks_about_a_name(&run) {
-        wrong += &format!("{case}: nobody asks about the name");
+    if moment != Moment::AtOnce {
+        wrong += &tagged(&case, texts_that_left(&mut run, &texts));
+        if !asks_about_a_name(&run) {
+            wrong += &format!("{case}: nobody asks about the name");
+        }
+    } else {
+        run.run_for(20_000);
     }
     // A name after the shared one: then the folder with the shared name is compared first.
-    somebody_gives_the_path(&mut run, &moves, "zfree");
-    let case = format!("{case}, a free name");
+    let mut texts = texts;
+    let the_one = match end {
+        NameEnd::ItGetsAFreeName | NameEnd::ItIsRemoved => moves,
+        NameEnd::TheOtherGetsAFreeName | NameEnd::TheOtherIsRemoved => {
+            the_other.expect("the other one")
+        }
+    };
+    if moment == Moment::WhileNoDaemonRuns {
+        run.drive.gate.set_open(true);
+        run.device.stop();
+    }
+    if matches!(end, NameEnd::ItIsRemoved | NameEnd::TheOtherIsRemoved) {
+        let removed = somebody_removes(&mut run, &the_one);
+        texts.retain(|text| !removed.contains(text));
+    } else {
+        somebody_gives_the_path(&mut run, &the_one, "zfree");
+    }
+    if moment == Moment::WhileNoDaemonRuns {
+        run.start();
+    }
+    let case = format!("{case}, {moment:?}, {end:?}");
     wrong += &tagged(&case, texts_that_left(&mut run, &texts));
     let (here, there) = run.both_sides();
     if here != there || asks_about_a_name(&run) {
@@ -10623,15 +11049,8 @@ fn an_older_file_with_the_name_of_a_folder_waits_for_the_name() {
     grow_old(&mut run);
     let (here, _) = run.both_sides();
     let mut texts: BTreeSet<String> = here.into_iter().map(|(_, body)| body).collect();
-    let file = {
-        let mut book = run.drive.book();
-        let above = book.at("lib").expect("the folder above");
-        let body = b"own c00001".to_vec();
-        let id = book.make(&above, "a", false, body, BTreeMap::new());
-        book.objects.get_mut(&id).expect("it").made_ms -= 86_400_000;
-        book.other_makes(&id);
-        id
-    };
+    let above = run.drive.book().at("lib").expect("the folder above");
+    let file = an_older_file(&mut run, &above, "a");
     let mut wrong = tagged("\nthe file is there", texts_that_left(&mut run, &texts));
     if !asks_about_a_name(&run) {
         wrong += "\nnobody asks about the name";
@@ -10653,6 +11072,57 @@ fn an_older_file_with_the_name_of_a_folder_waits_for_the_name() {
         wrong += &format!("\na free name: here {here:?}, there {there:?}, or a question stays");
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Somebody brings a file into the cloud folder `above` that is a day older than all that is there.
+fn an_older_file(run: &mut Run, above: &str, name: &str) -> String {
+    let mut book = run.drive.book();
+    let id = book.make(above, name, false, b"own c00001".to_vec(), BTreeMap::new());
+    book.objects.get_mut(&id).expect("it").made_ms -= 86_400_000;
+    book.other_makes(&id);
+    id
+}
+
+/// The scan finds a file with the name of a folder here and asks the user, and only then the feed
+/// tells of the file. The index does not know which cloud folder the folder is. The download ends
+/// with the question: nothing takes the files away before the answer. With the answer it comes down.
+#[test]
+fn a_download_ends_when_the_user_is_asked_about_its_name() {
+    let mut run = Run::in_sync();
+    grow_old(&mut run);
+    let (folder, now) = (run.device.local("lib"), run.now());
+    let database = run.device.running().runtime.state_db_mut();
+    (database.forget_synced_folder_id(&folder, now)).expect("the id goes");
+    let file = an_older_file(&mut run, ROOT, "lib");
+    run.asks_for_a_scan();
+    for _ in 0..30 {
+        run.passes(1_000, &|_, words| words.contains("GET changes"));
+    }
+    let kind = crate::type_mismatch::DECISION_KIND;
+    let asked = |run: &Run| {
+        let questions = open_questions(&run.device);
+        questions
+            .iter()
+            .find(|one| one.kind == kind)
+            .map(|one| one.id)
+    };
+    let question = asked(&run).expect("the question");
+    run.run_for(60_000);
+    run.told.lock().expect("lines").clear();
+    run.run_for(600_000);
+    let told = run.told.lock().expect("lines").clone();
+    let looks = told.iter().filter(|line| line.contains(&file)).count();
+    let waits = (run.device.runtime().state_db()).list_queue_intents(10);
+    let waits = waits.expect("the queue");
+    assert!(waits.is_empty() && looks == 0, "{looks}: {waits:#?}");
+
+    let (now, takes) = (run.now(), crate::type_mismatch::OPTION_PREFER_CLOUD);
+    let database = run.device.running().runtime.state_db_mut();
+    (database.resolve_decision(question, takes, now)).expect("the answer");
+    run.run_for(120_000);
+    let (here, _) = run.both_sides();
+    let came = ("lib".to_string(), "own c00001".to_string());
+    assert!(here.contains(&came), "{here:?}");
 }
 
 fn asks_about_a_name(run: &Run) -> bool {

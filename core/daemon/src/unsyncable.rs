@@ -201,6 +201,13 @@ pub fn freed_by<'a>(
         .map(|(name, _)| name)
 }
 
+/// Whether the user is asked about the name at `path` for an entry of the cloud, such as the second
+/// one of a name.
+pub fn asks_about_the_cloud(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
+    let asked = state_db.open_decision(DECISION_KIND, Some(path))?;
+    Ok(asked.is_some_and(|asked| asked.evidence["side"] == "cloud"))
+}
+
 /// Whether the user is asked about the name at `path`, or answered that
 /// they want to hear no more of it.
 pub fn was_told(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
