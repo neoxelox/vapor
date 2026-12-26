@@ -159,7 +159,9 @@ struct MenuPanelView: View {
         .accessibilityIdentifier(AccessibilityID.menuProfile(profile.id))
       }
     }
-    .selectionGround(of: viewModel.shownMenuProfileID) { SelectedGlass() }
+    .selectionGround(of: viewModel.shownMenuProfileID) {
+      CardSurface(radius: Design.Radius.card, isSelected: true)
+    }
   }
 
   /// The state leads to where the window says more of it. With no other

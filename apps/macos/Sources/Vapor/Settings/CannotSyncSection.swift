@@ -111,7 +111,7 @@ private struct CannotSyncRow: View {
           FileRow(name: name, isFolder: file.isFolder, detail: shortReason) {}
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.row)
         .accessibilityOpens(
           "\(name), \(shortReason)",
           state: viewModel.localized(isOpen ? "row_open" : "row_closed"),

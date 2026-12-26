@@ -224,7 +224,12 @@ private struct FolderRow: View {
       }
       .padding(.horizontal, Design.Space.medium)
       .frame(minHeight: 38)
-      .background(isChosen ? Color.vaporAccentTint : .clear)
+      .background {
+        if isChosen {
+          CardSurface(radius: Design.Radius.row, isSelected: true)
+            .padding(3)
+        }
+      }
       .contentShape(Rectangle())
     }
     .buttonStyle(RowButtonStyle(edge: EdgeInsets()))

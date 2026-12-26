@@ -236,7 +236,7 @@ private struct ProfileListRow: View {
     .frame(height: 44)
     .background {
       if isSelected {
-        SelectedGlass(light: isMarked ? 1 : 0)
+        CardSurface(radius: Design.Radius.card, isSelected: true, light: isMarked ? 1 : 0)
       } else if isMarked {
         squircle(Design.Radius.card)
           .fill(colorScheme == .dark ? Color.vaporPressed : Color.vaporRaised)

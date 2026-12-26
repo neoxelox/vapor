@@ -50,13 +50,12 @@ extension Color {
   static let vaporAccentPressed = theme(
     light: 0xE64700, dark: 0xFF6A26, highContrastLight: 0x9E3000, highContrastDark: 0x9E3000)
   static let vaporOnAccent = Color.white
-  /// Lies over the ground of what a person selected. Text keeps its colour
-  /// on it.
-  static let vaporAccentTint = Color(
-    nsColor: NSColor(name: nil) { appearance in
-      let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-      return NSColor.vaporPrimary.withAlphaComponent(isDark ? 0.17 : 0.1)
-    })
+  /// The word of a small choice that is selected, on glass in the tint of the
+  /// brand colour. It has 4.5 to 1 on the deepest part of it.
+  static let vaporOnTint = theme(
+    light: 0xA93300, dark: 0xFFA57E, highContrastLight: 0x7A2500, highContrastDark: 0xFFC4A8)
+  /// The ground of a track, which lies lower than the page.
+  static let vaporTrack = theme(light: 0xF1EFEE, dark: 0x0B0A0A)
   /// The accent as a small sign or a number.
   static let vaporAccentText = theme(
     light: 0xC23B00, dark: 0xFF6E30, highContrastLight: 0x9E3000, highContrastDark: 0xFF9466)

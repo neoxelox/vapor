@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// A few choices next to each other, with the chosen one raised and in the
-/// brand colour, as every other thing that a person selects.
+/// A few choices next to each other on a track, with the chosen one on glass
+/// in the tint of the brand colour, as every other thing that a person
+/// selects.
 struct ChoiceBar<Choice: Hashable>: View {
   let choices: [Choice]
   let selected: Choice
@@ -16,7 +17,7 @@ struct ChoiceBar<Choice: Hashable>: View {
         Button(title(choice)) { choose(choice) }
           .buttonStyle(.plain)
           .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(isSelected ? Color.vaporAccentText : Color.vaporSecondary)
+          .foregroundStyle(isSelected ? Color.vaporOnTint : Color.vaporSecondary)
           .padding(.horizontal, 11)
           .frame(height: 24)
           .standsOnSelection(isSelected)
@@ -25,14 +26,9 @@ struct ChoiceBar<Choice: Hashable>: View {
           .accessibilityIdentifier(identifier(choice))
       }
     }
-    .selectionGround(of: selected) {
-      Capsule(style: .continuous)
-        .fill(Color.vaporPanel)
-        .fill(Color.vaporAccentTint)
-        .strokeBorder(Color.vaporAccent.opacity(0.5), lineWidth: 1)
-    }
+    .selectionGround(of: selected) { CardSurface(radius: 12, isSelected: true) }
     .padding(2)
-    .background(Color.vaporRaised, in: Capsule(style: .continuous))
+    .background { GlassTrack() }
     .animation(Design.Motion.touch, value: selected)
   }
 }

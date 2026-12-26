@@ -124,7 +124,7 @@ struct WorkSection: View {
         }
         .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(.row)
       .accessibilityOpens(
         "\(path), \(work)", state: viewModel.localized(isOpen ? "row_open" : "row_closed"),
         identifier: AccessibilityID.Diagnostics.workFile(item.id), toggle: toggle)

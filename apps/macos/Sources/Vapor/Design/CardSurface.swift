@@ -11,7 +11,7 @@ import SwiftUI
 struct CardSurface: View, Animatable {
   var radius = Design.Radius.tile
   var fill = Color.vaporTile
-  /// A person selected this card.
+  /// A person selected it: the same glass with a tint of the brand colour.
   var isSelected = false
   /// How much lighter the glass is, from 0 to 1: the pointer is over a card
   /// that a click opens.
@@ -61,22 +61,40 @@ struct CardSurface: View, Animatable {
         context.fill(shape, with: .color(fill))
         context.fill(shape, with: .color(.vaporRaised.opacity(light)))
         if isSelected {
-          select(card, in: context)
+          context.fill(shape, with: .color(.vaporAccent.opacity(look.tintDepth)))
+          context.stroke(path(in: card, inset: 1), with: .color(.vaporAccent), lineWidth: 2)
         } else {
           context.stroke(path(in: card, inset: 0.5), with: .color(.vaporLine), lineWidth: 1)
         }
         return
       }
       context.drawLayer { layer in
-        layer.addFilter(.shadow(color: look.shadow, radius: 1, x: 0, y: 1))
-        layer.fill(shape, with: .color(fill))
+        layer.addFilter(
+          .shadow(color: isSelected ? look.tintShadow : look.shadow, radius: 1, x: 0, y: 1))
+        // A tint needs a clean ground, or it gets muddy.
+        layer.fill(shape, with: .color(isSelected && colorScheme == .light ? .white : fill))
+      }
+      if isSelected {
+        // The colour lies in the glass: thin where the light falls in, and
+        // deep on the other side. It takes the size of the card, so that a
+        // small one shows it too.
+        context.fill(
+          shape,
+          with: .linearGradient(
+            Gradient(colors: [
+              .vaporAccent.opacity(look.tint), .vaporAccent.opacity(look.tintDepth),
+            ]),
+            startPoint: card.origin, endPoint: CGPoint(x: card.maxX, y: card.maxY)))
       }
       let start = card.origin
       context.fill(
         shape,
         with: .linearGradient(
-          Gradient(colors: [.white.opacity(look.light), .white.opacity(0)]), startPoint: start,
-          endPoint: start.moved(along: Self.direction, by: Self.lightReach)))
+          Gradient(colors: [
+            .white.opacity(isSelected ? look.tintLight : look.light), .white.opacity(0),
+          ]),
+          startPoint: start, endPoint: start.moved(along: Self.direction, by: lightReach(on: card)))
+      )
       let end = CGPoint(x: card.maxX, y: card.maxY)
       context.fill(
         shape,
@@ -87,18 +105,14 @@ struct CardSurface: View, Animatable {
         context.fill(shape, with: .color(.white.opacity(look.touch * light)))
       }
       edge(of: card, look: look, in: context)
-      if isSelected {
-        select(card, in: context)
-      }
     }
     .padding(-Self.margin)
     .accessibilityHidden(true)
   }
 
-  /// The brand colour lies over the glass and around it.
-  private func select(_ card: CGRect, in context: GraphicsContext) {
-    context.fill(path(in: card), with: .color(.vaporAccentTint))
-    context.stroke(path(in: card, inset: 1), with: .color(.vaporAccent), lineWidth: 2)
+  /// On a tinted card the light ends on the card.
+  private func lightReach(on card: CGRect) -> CGFloat {
+    isSelected ? min((card.width + card.height) * 0.4, Self.lightReach) : Self.lightReach
   }
 
   /// The outline of the card, or a line that runs `inset` inside it.
@@ -110,7 +124,9 @@ struct CardSurface: View, Animatable {
   private func edge(of card: CGRect, look: Look, in context: GraphicsContext) {
     // One line around the card holds it on a ground of nearly its colour.
     let place: CGFloat = look.isLineInside ? 0.25 : -0.25
-    context.stroke(path(in: card, inset: place), with: .color(look.line), lineWidth: 0.5)
+    context.stroke(
+      path(in: card, inset: place), with: .color(isSelected ? look.tintLine : look.line),
+      lineWidth: isSelected ? 0.75 : 0.5)
     let inner = path(in: card, inset: 0.25)
     context.stroke(
       inner,
@@ -159,6 +175,13 @@ struct CardSurface: View, Animatable {
     let shadow: Color
     /// The light that the pointer adds.
     let touch: Double
+    /// The brand colour in the glass, from the side of the light to the other
+    /// one, with the light over it, its line, and its shadow.
+    let tint: Double
+    let tintDepth: Double
+    let tintLight: Double
+    let tintLine: Color
+    let tintShadow: Color
 
     init(isDark: Bool) {
       light = isDark ? 0.12 : 1
@@ -171,19 +194,42 @@ struct CardSurface: View, Animatable {
       shadow =
         isDark ? .clear : Color(red: 0.24, green: 0.16, blue: 0.08, opacity: 0.07)
       touch = isDark ? 0.045 : 0.6
+      tint = isDark ? 0.12 : 0.07
+      tintDepth = isDark ? 0.26 : 0.17
+      tintLight = isDark ? 0.16 : 0.9
+      tintLine = .vaporAccent.opacity(isDark ? 0.4 : 0.38)
+      tintShadow = isDark ? .clear : .vaporAccent.opacity(0.2)
     }
   }
 }
 
-/// The ground of the selected one of a few small things on a card: glass in
-/// the brand colour.
-struct SelectedGlass: View {
-  var radius = Design.Radius.card
-  var light: CGFloat = 0
+/// The track under a few choices: glass that lies lower than the page, so the
+/// light falls on its lower edge and its upper edge throws the shadow.
+struct GlassTrack: View {
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceTransparency) private var reducesTransparency
 
   var body: some View {
-    CardSurface(radius: radius, light: light)
-      .overlay { squircle(radius).fill(Color.vaporAccentTint) }
+    let isDark = colorScheme == .dark
+    let isFlat = contrast == .increased || reducesTransparency
+    let track = Capsule(style: .continuous)
+    if isFlat {
+      track.fill(Color.vaporRaised)
+        .strokeBorder(Color.vaporLine, lineWidth: 1)
+    } else {
+      track
+        .fill(
+          Color.vaporTrack.shadow(
+            .inner(color: .black.opacity(isDark ? 0.7 : 0.13), radius: 1.5, x: 0, y: 1))
+        )
+        .strokeBorder(
+          LinearGradient(
+            colors: isDark
+              ? [.black.opacity(0.5), .white.opacity(0.16)]
+              : [.black.opacity(0.1), .black.opacity(0.03)],
+            startPoint: .top, endPoint: .bottom), lineWidth: 0.5)
+    }
   }
 }
 

@@ -267,6 +267,9 @@ band around it.
   marks itself with `standsOnSelection`, and the container draws the ground
   with `selectionGround`. The rows of the sidebar are views of AppKit, so
   its ground takes its place from `SelectionMetrics`.
+- What is selected stands on `CardSurface(isSelected: true)`, the glass of
+  the cards in the tint of the brand colour. No view tints a ground of its
+  own.
 - A card that a click opens or selects is a `Button` with
   `CardButtonStyle`, and a row that opens something has `RowButtonStyle`.
   The arrow on either is a `LeadSign`. A card with none of them does
