@@ -2317,9 +2317,9 @@ impl DurableStateDb {
         self.end_upload_of_record(path, op_id, false)
     }
 
-    /// The upload `op_id` of `path` landed, and its folder left the cloud after that.
-    /// The record keeps only what it sent, with no op-id: its outcome is known, so it is
-    /// no evidence for a removal, and the provider has nothing to look for.
+    /// The upload `op_id` of `path` landed, and its folder left the cloud after that, or
+    /// it was a move, which sends nothing. The record keeps only the content, with no
+    /// op-id: it is no evidence for a removal, and the provider has nothing to look for.
     pub fn keep_what_an_upload_sent(
         &mut self,
         path: &Path,
@@ -2792,6 +2792,20 @@ impl DurableStateDb {
                 Some(landed) => *landed == row.content_hash,
                 None => sent.request.content_hash != row.content_hash,
             })
+        }))
+    }
+
+    /// Whether an upload into the cloud object `id` has no known outcome, other than
+    /// the ones in `known`.
+    pub(crate) fn another_upload_is_asked(
+        &self,
+        id: &str,
+        known: &UploadRecord,
+    ) -> Result<bool, StateDbError> {
+        let is_known = |op_id: &str| known.uploads.iter().any(|(upload, _)| upload == op_id);
+        let asked = self.on_record::<AskedUpload>(id)?;
+        Ok(asked.is_some_and(|asked| {
+            (asked.requests.iter()).any(|sent| !is_known(sent.request.op_id()))
         }))
     }
 
@@ -3441,7 +3455,8 @@ pub struct UploadRecord {
     /// what it sent.
     pub uploads: Vec<(String, String)>,
     /// The content hash of each upload that landed in a folder which left the cloud after
-    /// that ([`DurableStateDb::keep_what_an_upload_sent`]).
+    /// that, and of each file whose object a move was to bring to the path
+    /// ([`DurableStateDb::keep_what_an_upload_sent`]).
     pub landed: Vec<String>,
     /// When the last of them was recorded.
     pub recorded_at: SystemTime,

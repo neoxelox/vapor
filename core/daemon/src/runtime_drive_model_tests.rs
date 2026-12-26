@@ -3257,6 +3257,37 @@ impl Run {
         }
     }
 
+    /// Lets `ms` go by with no connection: no request gets to Google Drive.
+    fn run_offline_for(&mut self, ms: u64) {
+        let until = self.device.now_ms + ms;
+        while self.device.now_ms < until {
+            loop {
+                let first = self.drive.gate.state().waiting.keys().next().copied();
+                let Some(ticket) = first else { break };
+                self.let_go(ticket, Fault::NotMade);
+            }
+            if self.waits_for_a_worker(None) {
+                continue;
+            }
+            self.tick((until - self.device.now_ms).min(250));
+        }
+    }
+
+    /// A device in sync whose user moved `src/main.rs` to `to`. Google Drive made the
+    /// move, and the connection goes with its answer, or right after it with `fault`
+    /// `None`. There the last look at the new folder does not come through.
+    fn in_sync_with_a_move_that_nobody_heard_of(to: &str, fault: Fault) -> Self {
+        let mut run = Self::in_sync();
+        let object = run.drive.book().at("src/main.rs").expect("an object");
+        let rename = Step::Rename("src/main.rs".to_string(), to.to_string());
+        run.step(Who::Here, &rename);
+        let change = format!("PATCH files/{object}");
+        run.reaches(&change, None, 250);
+        run.let_go(run.waiting(&change), fault);
+        assert_eq!(run.drive.book().at(to), Some(object), "the move landed");
+        run
+    }
+
     /// Lets everything happen that a late write leads to. The check for it gives the
     /// engine a minute.
     fn run_past_the_check(&mut self) {
@@ -4311,6 +4342,8 @@ fn the_whole_table_of_orders_on_google_drive() {
     a_file_that_nobody_removed_counts(Part::All);
     what_goes_into_a_cloud_folder_that_leaves(Part::All);
     two_files_stay_when_a_move_has_no_answer(Part::All);
+    a_save_after_a_move_with_no_answer(Part::All);
+    more_happens_after_a_move_with_no_answer(Part::All);
     a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
     a_list_and_a_rename_of_this_device(Part::All);
     a_save_with_no_answer_that_lands_in_the_trash(Part::All);
@@ -6213,6 +6246,176 @@ fn two_files_stay_when_a_move_has_no_answer(part: Part) {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user moves a file, and the connection goes while Vapor carries the move. Google
+/// Drive made it, and Vapor does not hear so. The user saves the file before the next
+/// try. Its content does not tell any more that it is the file that moved, and the save
+/// is an edit of it all the same: no name gets a conflict copy.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_after_a_move_with_no_answer_goes_over_the_moved_object() {
+    a_save_after_a_move_with_no_answer(Part::TierOne);
+}
+
+fn a_save_after_a_move_with_no_answer(part: Part) {
+    let mut wrong = String::new();
+    let mut case = 0;
+    // How long after the move the save comes, and then the connection. The try of the
+    // move comes first in some of them, and the news of the feed in others.
+    let times = [
+        (0, 3_000),
+        (0, 40_000),
+        (6_000, 13_000),
+        (6_000, 120_000),
+        (40_000, 2_000),
+    ];
+    for fault in [Fault::AnswerLost, Fault::None] {
+        for to in ["lib/main.rs", "main.rs", "src/new.rs"] {
+            for (save_ms, back_ms) in times {
+                for in_place in [false, true] {
+                    case += 1;
+                    if !part.takes(case, 11) {
+                        continue;
+                    }
+                    let mut run = Run::in_sync_with_a_move_that_nobody_heard_of(to, fault);
+                    run.run_offline_for(save_ms);
+                    let (path, body) = (to.to_string(), "own h00001".to_string());
+                    let save = match in_place {
+                        true => Step::WriteInto { path, body },
+                        false => write(to, "own h00001"),
+                    };
+                    run.step(Who::Here, &save);
+                    run.run_offline_for(back_ms);
+                    let what = format!("{fault:?}, {to}, {save_ms} ms, {back_ms} ms, {in_place}");
+                    for line in run.judge() {
+                        wrong += &format!("\n{what}: {line}");
+                    }
+                    let (here, there) = run.both_sides();
+                    let at = |body: &str| -> Vec<&str> {
+                        let with_it = here.iter().filter(|(_, held)| held == body);
+                        with_it.map(|(name, _)| name.as_str()).collect()
+                    };
+                    if here != there || at("own h00001") != [to] || !at("own s00004").is_empty() {
+                        wrong += &format!("\n{what}: here {here:?}, there {there:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same move, and more than one save happens before Vapor hears of it. Each text that
+/// nobody replaced stays, also the one of another device that saved the moved file.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn what_else_happens_after_a_move_with_no_answer_loses_nothing() {
+    more_happens_after_a_move_with_no_answer(Part::TierOne);
+}
+
+fn more_happens_after_a_move_with_no_answer(part: Part) {
+    use Who::{Cloud, Here};
+    let to = "lib/main.rs";
+    let goes_to = |new: &str| Step::Rename(to.to_string(), new.to_string());
+    let (ours, theirs, synced) = ("own h00001", "own c00001", "own s00004");
+    let orders = [
+        (
+            vec![(Cloud, write(to, theirs)), (Here, write(to, ours))],
+            [ours, theirs],
+        ),
+        (
+            vec![(Here, write(to, ours)), (Cloud, write(to, theirs))],
+            [ours, theirs],
+        ),
+        // Another file has the name now, and the moved one is somewhere else.
+        (
+            vec![(Here, goes_to("lib/x.txt")), (Here, write(to, ours))],
+            [ours, synced],
+        ),
+        (
+            vec![(Here, goes_to("src/main.rs")), (Here, write(to, ours))],
+            [ours, synced],
+        ),
+        (
+            vec![(Cloud, goes_to("lib/x.txt")), (Here, write(to, ours))],
+            [ours, ours],
+        ),
+        (
+            vec![
+                (Cloud, write("src/main.rs", theirs)),
+                (Here, write(to, ours)),
+            ],
+            [ours, theirs],
+        ),
+    ];
+    let mut wrong = String::new();
+    let mut case = 0;
+    for (steps, stay) in &orders {
+        for (gap_ms, back_ms) in [(250, 3_000), (3_000, 40_000)] {
+            case += 1;
+            if !part.takes(case, 3) {
+                continue;
+            }
+            let mut run = Run::in_sync_with_a_move_that_nobody_heard_of(to, Fault::AnswerLost);
+            for (who, step) in steps {
+                run.step(*who, step);
+                run.run_offline_for(gap_ms);
+            }
+            run.run_offline_for(back_ms);
+            let what = format!("{steps:?}, {gap_ms} ms, {back_ms} ms");
+            for line in run.judge() {
+                wrong += &format!("\n{what}: {line}");
+            }
+            let (here, there) = run.both_sides();
+            let holds = |body: &&str| here.iter().any(|(_, held)| held == body);
+            if here != there || !stay.iter().all(holds) {
+                wrong += &format!("\n{what}: here {here:?}, there {there:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The moved file has a row at its new name, and somebody removes it on the web page. It
+/// goes here too, and the user makes a new file with its name. Then the old one comes out
+/// of the trash. The move is still on record, because a new file is at the old name. It
+/// says nothing about the new file at the new name, so both texts stay.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_from_the_trash_is_not_the_older_state_of_a_new_file() {
+    let to = "lib/main.rs";
+    for new_file_first in [true, false] {
+        let mut run = Run::in_sync_with_a_move_that_nobody_heard_of(to, Fault::AnswerLost);
+        run.step(Who::Here, &write("src/main.rs", "own h00002"));
+        run.run_for(80_000);
+        let object = run.drive.book().at(to).expect("the moved object");
+        let lies_in_the_trash = |run: &Run, trashed: bool| {
+            let mut book = run.drive.book();
+            book.objects.get_mut(&object).expect("the object").trashed = trashed;
+            book.note(&object);
+        };
+        lies_in_the_trash(&run, true);
+        run.run_for(200_000);
+        assert!(!run.device.local(to).exists(), "the removal comes here");
+        if new_file_first {
+            run.step(Who::Here, &write(to, "own h00001"));
+            lies_in_the_trash(&run, false);
+        } else {
+            lies_in_the_trash(&run, false);
+            run.step(Who::Here, &write(to, "own h00001"));
+        }
+        run.run_for(400_000);
+        let (here, there) = run.both_sides();
+        assert_eq!(here, there, "the new file first: {new_file_first}");
+        for body in ["own s00004", "own h00001", "own h00002"] {
+            let stays = there.iter().any(|(_, held)| held == body);
+            assert!(
+                stays,
+                "{body}, the new file first: {new_file_first}: {there:?}"
+            );
+        }
+    }
 }
 
 /// The user gives a file another place. Vapor looks for its object at the old
