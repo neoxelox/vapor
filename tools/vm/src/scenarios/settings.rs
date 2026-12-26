@@ -127,7 +127,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V135",
             name: "profile-mode-cancel",
-            proves: "a one-way mode asks with the whole warning of the daemon; Cancel keeps the profile waiting and its page says so; Use Two-Way ends the question and the profile runs",
+            proves: "a one-way mode asks in a sheet that says which folder is replaced and that its other files are deleted; Cancel keeps the profile waiting and its page says so; Use Two-Way ends the question and the profile runs",
             guest: GuestKind::Shared(Start::Profile),
             run: profile_mode_cancel,
         },
@@ -759,6 +759,13 @@ fn dark_on_a_light_mac(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
+    // The mirror has something to copy, so its question is the plain one.
+    ctx.guest
+        .sh_ok(&format!("echo mine > ~/{LOCAL_ROOT}/mine.txt"))?;
+    wait_until(STATUS_TIMEOUT, "the file to reach the cloud folder", || {
+        ctx.guest
+            .succeeds(&format!("test -f ~/{CLOUD_ROOT}/mine.txt"))
+    })?;
     ctx.profile_page(DEFAULT)?;
     let pull_only = ctx
         .copy
@@ -766,16 +773,14 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         .to_string();
     choose(ctx, MODE, &pull_only)?;
     wait_question(ctx, ctx.copy.get("mirror_pull_title")?)?;
-    let question = mode_question(ctx, DEFAULT)?
-        .ok_or_else(|| Failure::new("the app asks, and the daemon has no question"))?;
-    let words = question["question"].as_str().unwrap_or_default();
     ensure!(
-        ctx.app().exists(&format!("value={words}"), Some(QUESTION)),
-        "the question does not say what the daemon says: \"{words}\""
+        mode_question(ctx, DEFAULT)?.is_some(),
+        "the app asks, and the daemon has no question"
     );
-    let title = ctx.copy.get("mode_title_pull_only")?.to_string();
-    let enable = format(ctx, "mirror_enable_format", &[title.as_str()])?;
-    wait_button(ctx, CONFIRM, Some(QUESTION), &enable)?;
+    ctx.app()
+        .wait_says(ctx.copy.get("mirror_pull_detail")?, Some(QUESTION))?;
+    let replace = ctx.copy.get("mirror_replace")?.to_string();
+    wait_button(ctx, CONFIRM, Some(QUESTION), &replace)?;
     ctx.shot("the-question")?;
 
     answer(ctx, CANCEL)?;
@@ -791,6 +796,7 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         mode_question(ctx, DEFAULT)?.is_some(),
         "Cancel answered the question of the daemon"
     );
+    let title = ctx.copy.get("mode_title_pull_only")?.to_string();
     let enable = format(
         ctx,
         "profiles_settings_enable_mode_format",

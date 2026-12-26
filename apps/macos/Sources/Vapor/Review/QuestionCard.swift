@@ -18,17 +18,6 @@ struct QuestionCard: View {
     let choices = viewModel.choices(of: question)
     let selected = choices.first { $0.key == selectedKey } ?? viewModel.proposal(of: question)
     VStack(alignment: .leading, spacing: 0) {
-      // Which profile asks, when there is more than one.
-      if let profile = viewModel.profileToName(for: question) {
-        HStack(spacing: 7) {
-          Orb(colors: viewModel.orb(of: profile.id), size: 16)
-          Text(profile.name)
-        }
-        .font(Design.Font.tileTitle)
-        .foregroundStyle(Color.vaporSecondary)
-        .padding(.bottom, Design.Space.small)
-        .accessibilityElement(children: .combine)
-      }
       Text(words.title)
         .font(Design.Font.question)
         .tracking(-0.3)

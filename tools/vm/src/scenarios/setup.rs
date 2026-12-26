@@ -804,15 +804,17 @@ fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("start-with-pull-only")?;
 
     go_on(ctx)?;
-    let mode = ctx.copy.get("mode_title_pull_only")?;
-    let enable = text(ctx, "mirror_enable_format", &[mode])?;
+    let replace = ctx.copy.get("mirror_replace")?;
     ctx.app().wait(
         ONE_WAY_ENABLE,
         Some(SHEET),
         START_TIMEOUT,
-        &format!("the warning of pull-only after Start, with \"{enable}\""),
-        |node| node.is_on_screen() && node.text() == enable,
+        &format!("the warning of pull-only after Start, with \"{replace}\""),
+        |node| node.is_on_screen() && node.text() == replace,
     )?;
+    for key in ["mirror_pull_title", "mirror_pull_detail"] {
+        ctx.app().wait_says(ctx.copy.get(key)?, Some(SHEET))?;
+    }
     ctx.shot("the-warning")
 }
 

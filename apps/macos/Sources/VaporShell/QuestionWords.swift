@@ -388,14 +388,3 @@ extension AppShellViewModel {
     return facts.joined(separator: "\n")
   }
 }
-
-extension AppShellViewModel {
-  /// The profile to name with a question: with one profile there is
-  /// nothing to tell apart.
-  public func profileToName(for question: OpenQuestion) -> SyncProfile? {
-    guard let profiles = profileSelection.profiles, profiles.count > 1 else {
-      return nil
-    }
-    return profiles.first { $0.id == question.profileId }
-  }
-}

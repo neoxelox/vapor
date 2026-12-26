@@ -39,6 +39,9 @@ pub(super) const DEFAULT: &str = DEFAULT_PROFILE_ID;
 
 const CONFLICT: &str = "conflict";
 pub(super) const ONE_WAY_MODE: &str = "one-way-mode";
+/// Why the question of a mirror is another one: the folder that it copies
+/// from has no file that syncs.
+const NOTHING_SYNCS: &str = "nothing-syncs";
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -251,6 +254,9 @@ fn title_key(question: &Value) -> Option<&'static str> {
     match question["kind"].as_str()? {
         CONFLICT => Some("question_conflict"),
         KIND_TYPE_MISMATCH => Some("question_type"),
+        ONE_WAY_MODE if question["evidence"]["asksAgain"] == NOTHING_SYNCS => {
+            Some("mirror_pull_empty_title")
+        }
         ONE_WAY_MODE => Some("mirror_pull_title"),
         _ => None,
     }
@@ -495,14 +501,24 @@ fn decisions_count(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn one_way_confirmation(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
-    ctx.vapor_ok("config set syncMode pull-only")?;
-    let question = wait_question(ctx, DEFAULT, ONE_WAY_MODE)?;
-    expect_loss(&question, "enable", "permanent")?;
-    wait_profile_state(ctx, DEFAULT, "error")?;
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT, "paused")?;
     // What the mirror removes, and what it brings.
     ctx.guest.sh_ok(&format!(
         "echo mine > ~/{LOCAL_ROOT}/only-here.txt && echo theirs > ~/{CLOUD_ROOT}/only-there.txt"
     ))?;
+    ctx.vapor_ok("config set syncMode pull-only")?;
+    ctx.vapor_ok("resume")?;
+    let question = wait_for(
+        STATUS_TIMEOUT,
+        "the plain question about the mirror",
+        || {
+            let asked = wait_question(ctx, DEFAULT, ONE_WAY_MODE).ok()?;
+            asked["evidence"]["asksAgain"].is_null().then_some(asked)
+        },
+    )?;
+    expect_loss(&question, "enable", "permanent")?;
+    wait_profile_state(ctx, DEFAULT, "error")?;
 
     open_decisions(ctx)?;
     wait_row(ctx, &question)?;
@@ -546,7 +562,7 @@ fn one_way_from_an_empty_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "the daemon to say that the cloud folder has nothing to copy",
         || {
             let asked = wait_question(ctx, DEFAULT, ONE_WAY_MODE).ok()?;
-            (asked["evidence"]["asksAgain"] == "nothing-syncs").then_some(asked)
+            (asked["evidence"]["asksAgain"] == NOTHING_SYNCS).then_some(asked)
         },
     )?;
 
