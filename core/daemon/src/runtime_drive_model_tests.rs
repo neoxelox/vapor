@@ -11758,6 +11758,149 @@ fn an_older_file(run: &mut Run, above: &str, name: &str) -> String {
     id
 }
 
+/// While no daemon runs, somebody removes a folder, and an older file gets its name. The scan takes the
+/// files of the folder away, and the user saves one before the look at it ends. No file has a mark, and
+/// nothing leaves the folder any more. The user is asked, with no other scan, and the save stays.
+#[test]
+fn a_download_over_a_folder_with_a_late_save_asks_with_no_scan() {
+    let mut run = Run::in_sync();
+    let ids = ["lib", "lib/b", "lib/b/LICENSE"].map(|path| run.drive.book().at(path));
+    let [above, folder, other] = ids.map(|id| id.expect("it is in the cloud"));
+    grow_old(&mut run);
+    run.drive.gate.set_open(true);
+    run.device.stop();
+    somebody_removes(&mut run, &folder);
+    an_older_file(&mut run, &above, "b");
+    run.start();
+    let look = format!("GET files/{other}");
+    for _ in 0..60 {
+        run.passes(1_000, &|_, words| words.contains(&look));
+    }
+    assert!(!run.all_waiting(&look).is_empty(), "{:#?}", run.told);
+    run.step(Who::Here, &write("lib/b/LICENSE", "own h00001"));
+    run.run_for(600_000);
+    let asked = the_question_about_the_folder(&run);
+    assert!(asked.is_some(), "{:#?}", run.told);
+    let (here, _) = run.both_sides();
+    let save = ("lib/b/LICENSE".to_string(), "own h00001".to_string());
+    assert!(here.contains(&save), "{here:?}");
+}
+
+/// The scan finds a file with the name of a folder here and asks the user, and only then the feed
+/// tells of the file. The index does not know which cloud folder the folder is. The download ends
+/// with the question: nothing takes the files away before the answer. With the answer it comes down.
+#[test]
+fn a_download_ends_when_the_user_is_asked_about_its_name() {
+    let mut run = Run::in_sync();
+    grow_old(&mut run);
+    let (folder, now) = (run.device.local("lib"), run.now());
+    let database = run.device.running().runtime.state_db_mut();
+    (database.forget_synced_folder_id(&folder, now)).expect("the id goes");
+    let file = an_older_file(&mut run, ROOT, "lib");
+    run.asks_for_a_scan();
+    for _ in 0..30 {
+        run.passes(1_000, &|_, words| words.contains("GET changes"));
+    }
+    let kind = crate::type_mismatch::DECISION_KIND;
+    let asked = |run: &Run| {
+        let questions = open_questions(&run.device);
+        questions
+            .iter()
+            .find(|one| one.kind == kind)
+            .map(|one| one.id)
+    };
+    let question = asked(&run).expect("the question");
+    run.run_for(60_000);
+    run.told.lock().expect("lines").clear();
+    run.run_for(600_000);
+    let told = run.told.lock().expect("lines").clone();
+    let looks = told.iter().filter(|line| line.contains(&file)).count();
+    let waits = (run.device.runtime().state_db()).list_queue_intents(10);
+    let waits = waits.expect("the queue");
+    assert!(waits.is_empty() && looks == 0, "{looks}: {waits:#?}");
+
+    let (now, takes) = (run.now(), crate::type_mismatch::OPTION_PREFER_CLOUD);
+    let database = run.device.running().runtime.state_db_mut();
+    (database.resolve_decision(question, takes, now)).expect("the answer");
+    run.run_for(120_000);
+    let (here, _) = run.both_sides();
+    let came = ("lib".to_string(), "own c00001".to_string());
+    assert!(here.contains(&came), "{here:?}");
+}
+
+/// The user saves both files of a folder. While the saves are on their way, one of the files takes
+/// the name of the folder in the cloud, and the folder goes. Nothing takes the two files away here,
+/// so the download of the file does not wait for that. The user is asked, and the save stays.
+#[test]
+fn a_download_over_a_folder_with_two_saves_is_a_question() {
+    for held_ms in [250, 1_000, 5_000] {
+        let mut run = Run::in_sync();
+        the_older_of(&mut run, "lib/b/index.js", "lib/b");
+        let [file, folder] = ["lib/b/index.js", "lib/b"].map(|path| run.drive.book().at(path));
+        grow_old(&mut run);
+        run.step(Who::Here, &write("lib/b/index.js", "own h00001"));
+        run.step(Who::Here, &write("lib/b/LICENSE", "own h00002"));
+        run.reaches("PATCH ", None, 250);
+        somebody_gives_the_path(&mut run, &file.expect("the file"), "lib/b");
+        somebody_removes(&mut run, &folder.expect("the folder"));
+        for _ in 0..held_ms / 250 {
+            run.passes(250, &|_, words| words.contains("PATCH "));
+        }
+        // The save of the neighbour finds no folder in the cloud, and work there waits for news of
+        // it for some minutes.
+        run.run_for(900_000);
+        let queue = run.device.runtime().state_db().list_queue_intents(20);
+        let waits = queue.expect("the queue").into_iter().filter(|one| {
+            one.kind == PendingIntentKind::Download && one.path == run.device.local("lib/b")
+        });
+        assert_eq!(waits.count(), 0, "{held_ms}: {:#?}", run.told);
+        let (here, there) = run.both_sides();
+        let asked = !open_questions(&run.device).is_empty();
+        assert!(here == there || asked, "{held_ms}: {here:?} {there:?}");
+        let is_here = here.iter().any(|(_, body)| body == "own h00001");
+        assert!(is_here, "{held_ms}: {here:?}");
+    }
+}
+
+/// Somebody removes a file, an older file comes with the name of a folder above it, and the first file
+/// comes back out of the trash in the same seconds. The user does nothing here. No removal is on its
+/// way at the end, so the download of the file does not wait for one, and the user is asked.
+#[test]
+fn a_download_over_a_folder_whose_file_comes_back_is_a_question() {
+    for (first_ms, second_ms) in [
+        (0, 0),
+        (0, 3_000),
+        (3_000, 0),
+        (3_000, 3_000),
+        (8_000, 3_000),
+    ] {
+        let case = format!("{first_ms}, {second_ms}");
+        let mut run = Run::in_sync();
+        grow_old(&mut run);
+        let file = run.drive.book().at("lib/a/LICENSE").expect("the file");
+        somebody_removes(&mut run, &file);
+        run.run_for(first_ms);
+        an_older_file(&mut run, ROOT, "lib");
+        run.run_for(second_ms);
+        {
+            let mut book = run.drive.book();
+            book.objects.get_mut(&file).expect("it").trashed = false;
+            book.gone_at.remove(&file);
+            book.other_makes(&file);
+            book.note(&file);
+        }
+        run.run_for(300_000);
+        let queue = run.device.runtime().state_db().list_queue_intents(20);
+        let waits = queue.expect("the queue").into_iter().filter(|one| {
+            one.kind == PendingIntentKind::Download && one.path == run.device.local("lib")
+        });
+        assert_eq!(waits.count(), 0, "{case}: {:#?}", run.told);
+        let (here, there) = run.both_sides();
+        let asked = !open_questions(&run.device).is_empty();
+        assert!(here == there || asked, "{case}: {here:?} {there:?}");
+    }
+}
+
 fn asks_about_a_name(run: &Run) -> bool {
     let kind = vapor_shared::constants::decision::KIND_UNSYNCABLE_NAME;
     open_questions(&run.device)
