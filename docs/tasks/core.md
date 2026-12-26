@@ -312,26 +312,11 @@ runners. What remains before Linux ships a surface:
 
 ## Tests and tools
 
-- [ ] TR-8 Adopt the Drive budgets from three rounds on the daemon of
-      the release. The budgets of the class `maintainer-mac-gdrive`
-      came from a daemon before small files moved through Google Drive
-      with fewer requests and before a rename in Google Drive came down
-      as one rename, so they hold figures but not those of the release.
-      The three rounds run again on `main` once the core and CLI work
-      before the release is merged, on the maintainer's Mac with no
-      other build or test on it, and `vapor-soak perf-adopt` replaces
-      the class with them.
 - [ ] TR-10 The rest of the Linux soak: a `tmpfs`-backed cloud volume
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for
       `perf.yml`, and a run of the Google Drive soak mode on Linux,
       which has run on macOS only.
-- [ ] TR-12 The Google Drive leg of the release gate has not run
-      inside the gate yet. Its scenarios are there and ran by
-      themselves (`./scripts/e2e.sh --provider gdrive`); the first
-      release after 2026-11-29 runs `./scripts/release.sh` with the
-      leg for real. The gate stops at its start when the sign-in of
-      the test account is missing or over.
 
 ## After the first release
 
@@ -623,6 +608,35 @@ Vapor's trash off, such a file is gone at once.
       `9adf73678` (`168012067:823277641:0:true4:all`), and in no new one. One
       rule covers both: no save goes into an object while a request of this
       device into it, an upload or a move, has no known outcome. 2026-12-25.
+      Third face, with a move of this device whose answer is lost. No other
+      device takes part:
+      1. The user moves `src/main.rs` to `lib/main.rs`. The request gets no
+         answer, and Google Drive makes the move 4 s later.
+      2. The user makes a new `src/main.rs` with the text A. Its upload finds
+         the object at the old name, does its last look, and is on its way.
+      3. The move lands. The object is at `lib/main.rs`, and its row too.
+      4. The user saves `lib/main.rs` with the text B. B goes into the same
+         object, and the row says so.
+      5. The upload of A ends 20 s or more after its last look, in the same
+         object, over B.
+      6. The feed tells of A at `lib/main.rs`. The file there is as its row
+         says, so A comes down over it. B is on neither side. The version
+         history of Google Drive has it. The check after the upload makes no
+         copy, because B is a write of this device.
+      Forced on the model of Google Drive at `d364a17ad`: B was gone in 5 of
+      45 orders (the move lands after 4 or 8 s, the save of B 0 to 10 s
+      after that, the upload of A 5 to 180 s after B). The rule of this row
+      covers it: no save goes into an object while a request of this device
+      into it has no known outcome. 2026-12-26.
+      A fourth face, with a text of ANOTHER device: the user saves a file,
+      and the answer of the upload comes about 6 seconds late. In that time
+      another device writes a new text into the file and lets it trade its
+      name with a second one. The slow upload lands in the object, over the
+      text of the other device, and Vapor reads the versions of the object
+      and brings nothing back. That text is only in the version history of
+      Google Drive then. Seen in 1 of 1,116,418 new random programs
+      (`542023042:542023042:0:true:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25`),
+      and in none of 4,000 more orders of it. 2026-12-26.
 - [ ] P-285 (fault) Keep both saves of one text when two files trade their names
       while an upload runs. Google Drive only. A user sees one of the two files with
       its older text again, on both sides, with no word about it. The saved text
@@ -946,6 +960,61 @@ Vapor's trash off, such a file is gone at once.
       for the time after the first release, because it is rarer than 1 in
       500,000 random programs (coordinator, 2026-12-25). Done when a test
       forces the order, and the save is on both sides. 2026-12-25.
+- [ ] P-291 (fault) Send no file over an upload of this device that is newer than
+      it. The user saves a file, and while the upload is on its way another device
+      gives the file a new name. At the end the file has its old text under the new
+      name, on both sides, with no word about it.
+      The order (222020970, no fault of the network, times in seconds):
+      1. 147: the user saves `lib/a/LICENSE`. The upload begins, in two parts, as
+         the one of a large file does.
+      2. 163: the other device gives the file the name `lib/a/c2.txt`.
+      3. 177 to 192: this device takes `lib/a/c2.txt`. It still has the old text,
+         because the save has not landed. The row now names the object there.
+      4. 205: the save lands in the object, at `lib/a/c2.txt`. That is right.
+      5. 215: the feed tells of the change. Vapor finds its own upload in the object,
+         with no record of its end, and takes the file here for a newer save: "The
+         cloud holds an earlier upload of this device that the index did not record;
+         the newer local save goes over it", for `lib/a/c2.txt`.
+      6. 224: the old text goes over the save. Then `lib/a/LICENSE` is removed here
+         ("Cloud copy is gone and the local copy is unchanged since the last sync").
+      Where the text is then: in the version history of Google Drive, and in the
+      trash of this device under the old name. No file has it.
+      Seen in 1 of 1 075 959 new random programs of the usual share, on the branch
+      of #328 (`37911f069`). It did not come again in 5 000 orders of that program,
+      and also not in 5 000 orders on `main` `473c3a1bc`. So no program shows it
+      each time, and a test has to force the order.
+      `main` has the same step. In an old red program (`13037833:15326424:0:true4:all`,
+      engine `3b8e74cf8`) an old text goes over a late upload in the same way, with
+      the same two lines in the log. There the text stands in another file too, so
+      nothing was lost.
+      An idea for the repair, from the logs and not tested: only a file that is really
+      newer goes over an upload that is not recorded. Here the file has the text of its
+      row, so it is no save at all, and the upload in the cloud comes down.
+      The words: `222020970:222020970:0:false+parts:all`. The logs:
+      Done when a test holds the upload of step 1 until this device has the file
+      under the new name, and the save is there at the end on both sides. A second
+      test saves the file again under the new name, and that save still goes over the
+      earlier upload. 2026-12-26.
+- [ ] P-301 (fault) Keep the conflict copy of a save in the folder of the file, also when
+      another folder has the name now. Google Drive only. Google Drive can hold two
+      folders of one name, and Vapor syncs the one that was made first.
+      The order: the user saves `lib/a/index.js`. In the same seconds somebody gives an
+      older folder the name `lib/a`. That folder has an `index.js` too. The save becomes a
+      conflict copy, and it goes up into the older folder. Later somebody removes the
+      older folder, for example to clean up the two names.
+      What a user sees: the copy goes with that folder. `lib/a` is the folder of the user
+      again, and its `index.js` has the text from before the save, with no word about it.
+      The save is only in the trash of Vapor on this device, for 7 days
+      (`trash.retentionDays`).
+      It counts as no loss by the rule, because a person removed the folder with the copy
+      in it. But the save belonged to the other folder.
+      Seen in 1 of 24 forced orders on `f38970dd9`, and in 2 of 24 on `d364a17ad`. The save
+      has to be on its way in the moment of the rename: with everything at rest, or with
+      the save after it, it is 0 of 24. The log:
+      An idea, not tried: the save goes into the folder that its row names, as an edit
+      there does that waits for a name of its own.
+      Done when a test saves the file while the older folder takes the name, removes the
+      older folder, and finds the save on both sides. 2026-12-26.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
@@ -1686,6 +1755,40 @@ Vapor's trash off, such a file is gone at once.
       after its return, also when the folder of the file gets another name
       at that moment, and a removal that only the outage caused removes
       nothing. 2026-12-25.
+- [ ] P-292 (fault) Keep a new folder under its name when the old one got another name
+      at the same moment. The user installs a new version of a folder, as a package
+      tool does: the old `lib/b` gets the name `lib/b.old-h4`, the new one gets the
+      name `lib/b`, and the old one is removed.
+      What a user sees: there is no `lib/b` at the end. Its new files stand in
+      `lib/b.old-h4`, the folder that the user removed, on both sides and with no word
+      about it. No text is lost. To repair it, give the folder its name back.
+      The order (247019135, times in seconds): 160.8: the request that gives the cloud
+      folder the name `b.old-h4` goes out, and its answer comes late. 162.9: Vapor
+      works file by file. 167.7: the new files of `lib/b` go into the old cloud folder,
+      because it still stands at `lib/b`. Then the late rename lands. 170.7: Vapor
+      follows the objects ("Renamed the local file instead of downloading a moved cloud
+      object", from `lib/b/index.js` to `lib/b.old-h4/index.js`).
+      Close to the second order of P-280, where the file is deleted in place of moved.
+      Seen in 1 of 1 785 458 new random programs, one of four writes gets no answer.
+      The words: `247019135:247019135:8000:true4:all`.
+      Done when a test holds that rename until the new files are up, and at the end
+      `lib/b` has the new files and `lib/b.old-h4` is gone, on both sides. 2026-12-26.
+- [ ] P-303 (fault) Leave no second folder in Google Drive when a synced folder gets its
+      name back. The order, seen on the test account:
+      1. Somebody gives the synced folder `lib` a name that another folder has. Its
+         files stay on this device.
+      2. The user makes a new file in `lib` here. The cloud has no folder at that path
+         now, so Vapor makes one, and the new file goes into it.
+      3. Somebody gives the first folder its name `lib` back. Now two folders have the
+         name, and a path stands for the older one.
+      What a user sees: all files are on this device. The new file is in the second
+      folder in Google Drive, and another device does not get it. The question about
+      the name comes with the next whole scan only, because Vapor made both folders
+      and the second one is less than 10 minutes old. Three minutes after a scan it
+      was not there. That the next scan asks is read in the code and not seen.
+      It takes a new file in the minutes between the two names, so it is rare.
+      A way to look at: join the folder that Vapor made for the upload into the older
+      one, as for two devices that make one folder at the same moment.
 
 ### A change comes late, waits, or goes file by file
 
@@ -1997,6 +2100,58 @@ Vapor's trash off, such a file is gone at once.
       the same cache. Done when each order of the first sync leaves an id at
       each folder, and a rename of `lib` in the cloud is one rename here.
       2026-12-25.
+- [ ] P-300 (improvement) Name a save that waits for a locked file, and send it when the
+      lock goes. Google Drive only. A person can lock a file on the web page of Google
+      Drive ("Lock"). Google Drive then refuses new content and a new name, and it
+      still takes a move and the trash (measured on the real one, 2026-12-26: 403 with
+      the reason `contentRestrictionViolation`).
+      What happens now: the user saves the file here. The upload fails for good
+      ("Intent failed terminally ... Drive denied the operation (403):
+      contentRestrictionViolation"), and only the next whole scan tries it again. The
+      save stays on this device, and the cloud keeps the older text. No text is lost,
+      and after the unlock a scan sends the save. But no question says it, and until
+      then the other devices have the old text. Not checked: what the app and
+      `vapor status` show for the failed upload.
+      Seen in 48 of 48 forced runs on the model of Google Drive (d364a17ad: the user
+      saves with the daemon running, or while none runs). When the user gives a
+      locked file another name here, its text is on both sides at the end in 48 of 48.
+      Not checked: which name the cloud has then.
+      Done when the status names the file with the reason "somebody locked it in Google
+      Drive", the save waits and costs no attempt, and it goes up soon after the unlock
+      with no whole scan. A test locks a file, saves it, unlocks it, and sees the save
+      in the cloud. 2026-12-26.
+- [ ] P-304 (fault) Let a new file wait when a file in the cloud has the name of its
+      folder. Google Drive only. Google Drive can hold a file and a folder of one name,
+      and the name stands for the one that was made first.
+      The order: an older FILE gets the name of a folder of the user, `lib/b`. The user
+      makes a new file in that folder here. Vapor sends it with the id of the file
+      `lib/b` as its folder. Google Drive refuses that for a create, a move, and a new
+      folder (measured on the real one, 2026-12-26: 403, reason `parentNotAFolder`).
+      What a user sees: a failed piece of work, and the new file is not in the cloud
+      until the next whole scan. The file stays on this device. The question about the
+      name is open next to it, and does not name the new file. No text is lost.
+      Seen in the random programs with a person on the web page: 77 of 17 847 on
+      `f38970dd9` and 78 on `d364a17ad`, so it is old. In 480 orders of 8 chosen
+      programs it is 166 and 187. A program to try:
+      `500003024:500003024:0:false+page:0,1,2,3,4,5,6,7,8,9,10,11,12,13`.
+      From reading the code (the worker of P-294): an upload takes the object that the
+      name stands for as its folder, also a file (`ensure_folders`,
+      `OnTheWay::TheNamedObject`).
+      Done when a new file in such a folder waits with the reason of the shared name, as
+      an edit there does, costs no try, and goes up when the name is free again, and a
+      test with an older file of the folder's name proves it. 2026-12-26.
+- [ ] P-309 (system) Find why an upload to a network share fails six times
+      in a row. Two devices share one SMB folder, and one of them saves ten
+      files at one time. Eight reached the share at once. Two did not: Vapor
+      wrote its temporary file and removed it again in the tries 0 to 5,
+      each time later, and the first of the two went through at the seventh
+      try, 118 seconds after the first. Nothing was lost. The two are the
+      only ones of the ten that the other device had taken already in its
+      first scan. Seen in S298 on a Mac runner on 2026-12-26, one red run of
+      14, and one more run that was slow. The log has no line that says why
+      a try failed. First write that reason into the log of the daemon, for
+      each provider. Done when a run names the reason, and the edits of S298
+      arrive with no wait of minutes. 2026-12-26.
 
 ### A question, the status, or an ignore rule is not right
 
@@ -2111,6 +2266,74 @@ Vapor's trash off, such a file is gone at once.
       one has a test or a measured budget, and the numbers of a week of a
       real user set the limits of the rules `slower-than-needed` and
       `slow-bytes`, or remove them. 2026-12-25.
+- [ ] P-293 (improvement) Show a save that stays in the backup of another program as
+      a second version. Google Drive only. A program on another device saves with a
+      backup: it gives `notes.txt` the name `notes.txt.old`, writes a new
+      `notes.txt`, and removes the backup some seconds later. The user saves
+      `notes.txt` here in that moment. The save lands in the backup, and when the
+      other program removes that file, it comes back one time with the save in it.
+      What a user sees: `notes.txt` has the text of the other device, and the save
+      stands in `notes.txt.old`, on both sides. No text is lost. But the name does
+      not say that it is a second version, and in most cases Vapor asks nothing and
+      tells nothing.
+      Seen in the random search on 37911f069: 123 of 97 717 programs with a save and
+      a backup, each in its own order, and 120 of them with no question. That is
+      about 1 in 93 000 new programs. The program to try:
+      `415184262:415184262:2000:true4:0,1,2,3,4,5,6,7,8,9,10,11,12,13`.
+      Done when the save is a conflict copy with a question, or a notice names the
+      file that holds it, and a test with a save and a backup proves it. A backup
+      that holds no save of this device gives no question and no notice.
+      2026-12-26.
+- [ ] P-295 (improvement) Say in the question about two cloud files of one name when
+      they hold the same. Google Drive only. Two files in one folder of Google Drive
+      can have one name. Vapor syncs one of them and asks about the name.
+      What a user sees: "main.rs in the cloud folder cannot be synced: a second file in
+      that folder has this name, and a device holds one file for each name; Vapor syncs
+      the other one." With two equal files that sounds like a loss, and nothing is
+      missing. The one answer, "Skip This Name; Stop Asking", changes no file.
+      Two parts:
+      - The words say that the second file holds the same. The listing has the hash
+        of both at that place (`UnsyncableRemoteName` in
+        `core/providers/src/gdrive/mod.rs`). The words are for the user to decide one
+        thing: remove one of the two in Google Drive, or leave both.
+      - Nothing waits for the answer. So it can be a line in the list, and no "Vapor
+        Needs You".
+      The question comes more often since a new file is no double of an older one any
+      more: both stay then, and it opens 10 minutes later.
+      Done when a test with two equal files and one with two different ones show the
+      two texts, and the equal pair raises no notification. 2026-12-26.
+- [ ] P-307 (fault) Remove no file here while a question about a folder above it is open. The
+      order, read in the code by the reviewer of P-305 and not forced:
+      1. A file in the cloud has the name of the folder `lib/b`. A scan queues the removal
+         of `lib/b/LICENSE`, which the cloud does not have any more. The removal waits, for
+         example for the end of a scan.
+      2. The user puts a new file into `lib/b`. The next scan asks about the file against
+         the folder.
+      3. The removal runs. It does not look at the question.
+      4. The user answers "keep the folder of this device".
+      What a user sees: `LICENSE` is not in the folder that they wanted to keep. It is in
+      the trash of Vapor on this device and in the trash of Google Drive. `main` does this
+      too.
+      A way to do it: a removal by the word of the cloud ends while such a question is
+      open above its path, as an upload does (`a_question_above`), and asks for the walk
+      of that folder. A removal that an answer of the user queued goes on.
+      Done when a test forces the order, and the file is there after the answer.
+- [ ] P-308 (fault) Say what is wrong when a folder in the cloud has the name of a file
+      that Vapor sends or fetches. Google Drive only. Google Drive can hold a file and a
+      folder of one name.
+      The order: somebody gives an older FOLDER the name of the file `lib/b/index.js`
+      while work for that file is under way here. The name then stands for the folder.
+      Vapor reads the md5 of it, and a folder has none.
+      What a user sees: a failed piece of work with "Drive reports no md5 for
+      lib/b/index.js (Google-native document types cannot sync as files)". It is no
+      Google document. In the log that was read, the right question, a file against a
+      folder, was asked some seconds before, so nothing else is missing. No text is lost.
+      Seen in 2 of 9 283 random programs with a person on the web page on the repair of
+      P-305, and in 2 of 9 213 on `main` (`4171065b4`). The programs: 620002803,
+      620008629, 620008341. The message is in `core/providers/src/gdrive/mod.rs`.
+      Done when such work ends or waits with the question about the file and the folder,
+      with no failed piece of work, and a test with an older folder proves it. The
+      message stays for a real Google document. 2026-12-26.
 
 ### Speed
 
@@ -2492,6 +2715,10 @@ Vapor's trash off, such a file is gone at once.
         it is not shown to be the cause. The repair of P-109 for Windows
         (`MoveFileExW`, one call) makes no empty folder, so it ends this too.
       - The case does not run on Windows until then. The two other cases do.
+      - The third end, on Linux: only `in/a.txt` is a conflict copy. `in/x.raw` and
+        the files of `in/in/` are right, and no `pics/in/` is left. One time in 44
+        jobs, 2026-12-26. So the cause is not only the empty folder of the move on
+        Windows.
       - Done when a forced order gives the end of the Windows run, the product or
         the test is repaired, and the case runs on Windows again. 2026-12-24.
 - [ ] P-215 (system) Ask for a report also for a file with no row at the
@@ -2681,6 +2908,61 @@ Vapor's trash off, such a file is gone at once.
       (`login_item_saved_as_off` in `tools/vm/src/scenario.rs`). Done when a
       removal with a restart at once leaves no login item that is on, or when
       `docs/product/install.md` names the limit. 2026-12-25.
+- [ ] P-310 (test) S148 calls a look at the cloud folder a fault while a flood
+      of removals of others passes by. S148 watches an idle device for two
+      minutes and permits no look at files. On 2026-12-26 at 10:23 the changes
+      feed of the test account told of 904 objects that were removed for good
+      in two minutes. In the five runs before it, it was 2 to 5. The device
+      knew none of them and skipped each one, but it had to read page after
+      page. The normal check of its cloud folder was due in the middle, and
+      one of its two requests fell behind the last full page. S148 takes a
+      look at that place for a look of an idle device.
+      Nobody of the project emptied the trash of the account. Google removes
+      what is in the trash for 30 days, and the heavy runs in this account
+      began at the end of November. So it can come each day now, at the hours
+      of those runs. That is the likely cause and not proved.
+      S148 has a rule for a busy feed already: it tries another window when
+      the feed had much to tell. The look comes before that rule. It should
+      count a window with many foreign entries as no window, and say so in its
+      note. `docs/development/e2e-verification.md` gets a paragraph about the
+      30 days, next to the one about the trash of the account.
+      Done when S148 has a test with the requests of this run, which is red
+      before the change and green after it, and a look of an idle device with a
+      quiet feed is still red. 2026-12-26.
+
+      For the product, only a thought: a user who empties a large trash of
+      Google Drive gives Vapor the same flood. What it cost here, from the log:
+      904 entries came on 26 polls in 118 s, at most 50 on a page, although
+      Vapor asks for up to 256. With more left to read, the next page came
+      after 1.25 s. In that time the device sent 34 polls and 17 other
+      requests; an idle one sends about 22 polls. So 904 entries cost about 12
+      requests more. By the same rate 10 000 objects are about 200 pages and 4
+      minutes, and 100 000 about 40 minutes. In that time a change that the user
+      makes in the cloud waits behind the entries before it. Nothing is lost.
+      A shorter pause between two full pages would make it faster.
+- [ ] TR-8 Adopt the Drive budgets from three rounds on the daemon of
+      the release. The budgets of the class `maintainer-mac-gdrive`
+      came from a daemon before small files moved through Google Drive
+      with fewer requests and before a rename in Google Drive came down
+      as one rename, so they hold figures but not those of the release.
+      The three rounds run again on `main` once the core and CLI work
+      before the release is merged, on the maintainer's Mac with no
+      other build or test on it, and `vapor-soak perf-adopt` replaces
+      the class with them.
+      It comes after the first prerelease (owner, 2026-12-26). The latency
+      cases of the release gate wait for it too: they need a link of 60
+      Mbit/s in each direction, and the Wi-Fi of that Mac gave less at each
+      look. A network cable to the router is the first thing to try. Eight
+      of the ten figures do not depend on the link, and they were inside the
+      budgets of now in three rounds on 2026-12-26. An edit was 0.5 s and a
+      deletion 0.3 s slower on the way up than on 2026-12-07: look if that
+      is the link or the code.
+- [ ] TR-12 The Google Drive leg of the release gate has not run
+      inside the gate yet. Its scenarios are there and ran by
+      themselves (`./scripts/e2e.sh --provider gdrive`); the first
+      release after 2026-11-29 runs `./scripts/release.sh` with the
+      leg for real. The gate stops at its start when the sign-in of
+      the test account is missing or over.
 
 ## Backlog
 
