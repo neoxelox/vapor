@@ -1016,7 +1016,7 @@ impl Driver {
             || self.rounds.iter().any(|round| !round.beside.is_empty())
             || self.cfg.keep;
         if let Some(drive) = &self.drive {
-            match drive.finish(preserve) {
+            match drive.finish(preserve, !preserve) {
                 Ok(()) => {}
                 Err(error) => println!("[soak] {}", drive.scrub(&error.message).0),
             }

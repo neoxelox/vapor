@@ -1103,18 +1103,6 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     results.extend(not_run);
     results.sort_by(|a, b| a.id.cmp(&b.id));
 
-    if let Some(account) = &account {
-        let faults = account.close(&dir);
-        if !faults.is_empty() {
-            results.push(fault_of_the_run(
-                "account-closed",
-                "a run leaves no folder in the test account and nothing of its sign-in on this Mac",
-                faults,
-                &dir,
-            ));
-        }
-    }
-
     // A run leaves no VM of its own, except a guest that --keep asked for.
     let kept = options.keep && results.iter().any(|result| result.verdict.is_red());
     if !kept {
@@ -1123,6 +1111,21 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
             &paths.guest_name(&format!("run-{id}-")),
             &dir,
         ));
+    }
+
+    if let Some(account) = &account {
+        let green = !options.keep
+            && !stop_requested()
+            && !results.iter().any(|result| result.verdict.is_red());
+        let faults = account.close(&dir, green);
+        if !faults.is_empty() {
+            results.push(fault_of_the_run(
+                "account-closed",
+                "a run leaves no folder in the test account and nothing of its sign-in on this Mac",
+                faults,
+                &dir,
+            ));
+        }
     }
 
     let report = Report {

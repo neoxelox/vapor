@@ -288,7 +288,10 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
             match DriveRun::start(&options.repo_root, &run_root, &run_id) {
                 Ok(drive) => Some(drive),
                 Err(error) => {
-                    let _ = sandbox::remove_tree(&run_root);
+                    // A folder that is still in the account keeps its record.
+                    if !run_root.join(crate::drive::RECORD_FILE).exists() {
+                        let _ = sandbox::remove_tree(&run_root);
+                    }
                     return Err(error);
                 }
             }
@@ -351,10 +354,11 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
             .push("the run was stopped before its end".to_string());
     }
     if let Some(drive) = &drive {
-        // The folder of the run leaves the account whatever the
+        // The folder of the run ends in the account whatever the
         // verdict. Then everything the run leaves on this machine is
         // searched for the sign-in.
-        if let Err(error) = drive.finish() {
+        report.recompute_summary(started.elapsed().as_secs_f64());
+        if let Err(error) = drive.finish(report.is_green() && !keep_root) {
             report.run_findings.push(error.message);
             // The record of the folder is in the run directory, and
             // the next run removes the folder by it.

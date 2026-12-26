@@ -479,14 +479,14 @@ impl DriveCloud {
             .collect()
     }
 
-    /// Moves the run folder to the trash, or keeps it for a person to
-    /// look at.
-    pub fn finish(&self, keep: bool) -> Result<(), Failure> {
+    /// Keeps the run folder for a person to look at, or ends it in the
+    /// account: for good after a `green` run, else in the trash.
+    pub fn finish(&self, keep: bool, green: bool) -> Result<(), Failure> {
         if keep {
             self.run.keep();
             Ok(())
         } else {
-            self.run.finish()
+            self.run.finish(green)
         }
     }
 

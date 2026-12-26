@@ -315,7 +315,9 @@ impl Bench {
         let Some(drive) = &self.drive else {
             return Ok(());
         };
-        let ended = drive.finish(keep);
+        // The figures are held against their budgets after the last round, so
+        // nothing says here that the run is green.
+        let ended = drive.finish(keep, false);
         let leaks = drive.leaks(&[&self.root, &self.log_dir]);
         for leak in &leaks {
             let _ = fs::remove_file(&leak.path);
