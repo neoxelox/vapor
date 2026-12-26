@@ -11,6 +11,11 @@ final class VaporAppDelegate: NSObject, NSApplicationDelegate {
   private var statusItemController: StatusItemController?
   private var uninstallAlerts: UninstallAlerts?
   private var updateRestart: UpdateRestart?
+  private var theme: AppTheme?
+
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    theme = viewModel.map(AppTheme.init)
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     guard let viewModel else {

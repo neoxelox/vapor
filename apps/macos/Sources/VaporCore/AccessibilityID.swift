@@ -151,8 +151,10 @@ public enum AccessibilityID {
     /// What the app calls the question, and the whole text of the daemon.
     public static func title(_ number: Int64) -> String { "decisions.title.\(number)" }
     public static func question(_ number: Int64) -> String { "decisions.question.\(number)" }
-    /// The control that opens that text.
-    public static func more(_ number: Int64) -> String { "decisions.more.\(number)" }
+    /// The button that keeps the selected version or side.
+    public static func keep(_ number: Int64) -> String { "decisions.keep.\(number)" }
+    /// The text of a question over a window.
+    public static let sheetText = "question.text"
     /// The version of a file that an answer keeps, which opens in Quick
     /// Look.
     public static func version(_ key: String, of number: Int64) -> String {
@@ -237,6 +239,7 @@ public enum AccessibilityID {
     public static let summaryBefore = "setup.summary-before"
     public static let changeEffect = "setup.change-effect"
     public static let startAtLogin = "setup.start-at-login"
+    public static let language = "setup.language"
     public static let notifications = "setup.notifications"
     /// The alert of a one-way mode after Start, and what the screen
     /// offers after its Cancel.
@@ -376,6 +379,10 @@ public enum AccessibilityID {
     public static let postIgnoreRules = "settings.post-ignore-rules"
     public static let saveIgnoreRules = "settings.save-ignore-rules"
     public static let language = "settings.language"
+    public static let appearance = "settings.appearance"
+    /// The orb of the profile, which opens the list of all of them.
+    public static let profileOrb = "settings.profile-orb"
+    public static func orb(_ name: String) -> String { "settings.orb.\(name)" }
     public static let uninstall = "settings.uninstall"
     /// What the section says while the command runs.
     public static let uninstalling = "settings.uninstalling"

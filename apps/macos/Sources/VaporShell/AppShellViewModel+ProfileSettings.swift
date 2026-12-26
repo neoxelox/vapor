@@ -201,39 +201,52 @@ extension AppShellViewModel {
     }
   }
 
-  /// A mode as an item of a menu, and as a value in the title of a
-  /// button: both take the capitals of a title. A sentence names the
-  /// mode as `vapor.json` does.
+  /// The name of a mode as a label, a choice, or a value. A sentence of the
+  /// daemon names the mode as `vapor.json` does.
+  public func modeName(_ mode: String) -> String {
+    text(
+      of: mode, "profiles_settings_mode_two_way", "profiles_settings_mode_pull_only",
+      "profiles_settings_mode_push_only") ?? mode
+  }
+
+  /// The name of a one-way mode in the title of a button.
   public func modeTitle(_ mode: String) -> String {
-    switch mode {
-    case VaporConstants.SyncModes.twoWay:
-      return localized("profiles_settings_mode_two_way")
-    case VaporConstants.SyncModes.pullOnly:
-      return localized("profiles_settings_mode_pull_only")
-    case VaporConstants.SyncModes.pushOnly:
-      return localized("profiles_settings_mode_push_only")
-    default:
-      return mode
-    }
+    text(of: mode, nil, "mode_title_pull_only", "mode_title_push_only") ?? modeName(mode)
   }
 
   /// One sentence about a mode.
   public func modeDetail(_ mode: String, providerKind: String?) -> String {
-    switch mode {
-    case VaporConstants.SyncModes.pullOnly:
-      localized("setup_mode_pull_only_detail", forKind: providerKind)
-    case VaporConstants.SyncModes.pushOnly:
-      localized("setup_mode_push_only_detail", forKind: providerKind)
-    default: localized("setup_mode_two_way_detail")
-    }
+    text(
+      of: mode, "setup_mode_two_way_detail", "setup_mode_pull_only_detail",
+      "setup_mode_push_only_detail", forKind: providerKind) ?? ""
   }
 
-  /// The question before a one-way mode, by the folder that becomes a
-  /// copy.
-  public func mirrorQuestion(_ mode: String, providerKind: String) -> String {
-    localized(
-      mode == VaporConstants.SyncModes.pullOnly ? "mirror_pull_title" : "mirror_push_title",
-      forKind: providerKind)
+  /// The name and the sentence in one, on the last page of the setup.
+  public func modeSummary(_ mode: String, providerKind: String?) -> String {
+    text(
+      of: mode, "setup_start_two_way", "setup_start_pull_only", "setup_start_push_only",
+      forKind: providerKind) ?? ""
+  }
+
+  /// What a new profile does with its two folders from now on.
+  public func modePromise(_ mode: String, providerKind: String?) -> String {
+    text(
+      of: mode, "setup_add_two_way_message", "setup_add_pull_only_message",
+      "setup_add_push_only_message", forKind: providerKind) ?? ""
+  }
+
+  private func text(
+    of mode: String, _ twoWay: String?, _ pullOnly: String, _ pushOnly: String,
+    forKind kind: String? = nil
+  ) -> String? {
+    let key: String? =
+      switch mode {
+      case VaporConstants.SyncModes.twoWay: twoWay
+      case VaporConstants.SyncModes.pullOnly: pullOnly
+      case VaporConstants.SyncModes.pushOnly: pushOnly
+      default: nil
+      }
+    return key.map { localized($0, forKind: kind) }
   }
 
   // MARK: The changes

@@ -56,16 +56,26 @@ extension Color {
     light: 0xA93300, dark: 0xFFA57E, highContrastLight: 0x7A2500, highContrastDark: 0xFFC4A8)
   /// The ground of a track, which lies lower than the page.
   static let vaporTrack = theme(light: 0xF1EFEE, dark: 0x0B0A0A)
-  /// The accent as a small sign or a number.
-  static let vaporAccentText = theme(
-    light: 0xC23B00, dark: 0xFF6E30, highContrastLight: 0x9E3000, highContrastDark: 0xFF9466)
-  /// The mark in the menu bar when an error keeps files from syncing.
-  static let vaporErrorOnLight = Color(nsColor: color(0xD9202B))
-  static let vaporErrorOnDark = Color(nsColor: color(0xFF4A50))
-  static let vaporError = theme(light: 0xD9202B, dark: 0xFF4A50)
-  /// Only before something that nobody can undo.
+
+  // The red. It is a rose, so that nobody takes it for the brand colour, and
+  // it is for an error and for what nobody can undo.
+
+  /// The ground of a button that takes something away for good.
+  static let vaporLossGround = theme(light: 0xFFE1E6, dark: 0x43202A)
+  static let vaporLossPressed = theme(light: 0xFFCDD6, dark: 0x562A36)
+  /// Its words.
   static let vaporLoss = theme(
-    light: 0xC4262E, dark: 0xFF5C61, highContrastLight: 0x9C141C, highContrastDark: 0xFF8A8D)
+    light: 0xD42247, dark: 0xFF7E95, highContrastLight: 0x9E0F2E, highContrastDark: 0xFFB3C0)
+  /// The mark and a sign when an error keeps files from syncing. The picture
+  /// behind the menu bar and not the theme gives the one of the menu bar.
+  static let vaporErrorOnLight = Color(nsColor: color(0xE6304F))
+  static let vaporErrorOnDark = Color(nsColor: color(0xFF5470))
+  static let vaporError = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      NSColor(
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+          ? vaporErrorOnDark : vaporErrorOnLight)
+    })
 
   private static func theme(
     light: Int, dark: Int, highContrastLight: Int? = nil, highContrastDark: Int? = nil

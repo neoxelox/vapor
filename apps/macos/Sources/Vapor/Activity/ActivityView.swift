@@ -278,19 +278,21 @@ private struct ActivityRow: View {
       }
     } else {
       let kind = ActivityKind(event.kind)
+      let question = viewModel.words(for: event)
       HStack(spacing: FileRowMetrics.gap) {
         IconImage(kind.icon)
-          .foregroundStyle(kind.needsUser ? Color.vaporAccentText : Color.vaporIcon)
+          .foregroundStyle(kind.needsUser ? Color.vaporAccent : Color.vaporIcon)
           .frame(width: Design.Size.rowIcon - FileRowMetrics.iconMargin, alignment: .leading)
         VStack(alignment: .leading, spacing: 1) {
-          Text(title(of: kind))
+          Text(question?.title ?? title(of: kind))
             .font(Design.Font.rowTitle)
             .accessibilityIdentifier(AccessibilityID.Activity.eventKind)
-          Text(event.message.asSentence)
+          Text(question?.detail ?? event.message.asSentence)
             .font(Design.Font.rowDetail)
             .foregroundStyle(Color.vaporSecondary)
+            .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
+            .help(event.message.asSentence)
             .accessibilityIdentifier(AccessibilityID.Activity.eventMessage)
         }
         Spacer(minLength: 12)

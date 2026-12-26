@@ -708,7 +708,23 @@ public final class SetupModel: ObservableObject {
       let result = Result {
         try manager.answer(oneWay.question, with: VaporConstants.Decision.enable)
       }
-      DispatchQueue.main.async { self?.oneWayEnded(result, oneWay) }
+      // The daemon looked into the folder while the user read, and asks
+      // something else now. An answer to the old words never counts.
+      var now: OpenQuestion?
+      if case .failure(let error as AnswerRefused) = result,
+        error.code == VaporConstants.Decision.refusalVersionsChanged
+      {
+        now = try? manager.openQuestions().questions.first {
+          $0.profileId == oneWay.profileId && $0.kind == VaporConstants.Decision.oneWayMode
+        }
+      }
+      DispatchQueue.main.async { [now] in
+        if let now {
+          self?.flow.asks(SetupFlow.OneWay(profileId: oneWay.profileId, question: now))
+        } else {
+          self?.oneWayEnded(result, oneWay)
+        }
+      }
     }
   }
 

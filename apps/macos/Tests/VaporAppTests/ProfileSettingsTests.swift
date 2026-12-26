@@ -225,10 +225,54 @@ func aRenameSendsTheNameOnceAndNeverAnEmptyOne() async throws {
 
 @MainActor
 @Test
-func aModeInATitleHasTheCapitalsOfATitle() throws {
-  let app = try AppFixture()
-  let titles = VaporConstants.SyncModes.all.map { app.viewModel.modeTitle($0) }
-  #expect(titles == ["Two-Way", "Pull-Only", "Push-Only"])
+func aModeHasTheCapitalsOfATitleOnlyInAButton() throws {
+  let viewModel = try AppFixture().viewModel
+  let modes = VaporConstants.SyncModes.self
+  #expect(modes.all.map(viewModel.modeName) == ["Two-way", "Pull only", "Push only"])
+  #expect([modes.pullOnly, modes.pushOnly].map(viewModel.modeTitle) == ["Pull Only", "Push Only"])
+}
+
+@MainActor
+@Test
+func theLastPageOfTheSetupSaysTheWayOfTheChanges() throws {
+  let viewModel = try AppFixture().viewModel
+  let modes = VaporConstants.SyncModes.all
+  let drive = VaporConstants.Provider.gdrive
+  #expect(
+    modes.map { viewModel.modeSummary($0, providerKind: "filesystem") } == [
+      "Two-way, changes go to both folders.",
+      "Pull only, changes come only from the disk.",
+      "Push only, changes go only to the disk.",
+    ])
+  #expect(
+    modes.map { viewModel.modePromise($0, providerKind: drive) } == [
+      "These two stay the same from now on.",
+      "The folder on this Mac follows the one in Google Drive.",
+      "The folder in Google Drive follows the one on this Mac.",
+    ])
+}
+
+@MainActor
+@Test
+func theLineUnderAProfileNamesBothFoldersAndSaysTheWayInWords() throws {
+  let viewModel = try AppFixture().viewModel
+  func places(_ mode: String, cloud: String? = "/cloud/Backup") -> ProfilePlaces {
+    viewModel.places(
+      of: SyncProfile(
+        id: "work", name: "Work", providerKind: "filesystem", localRoot: "/Users/sam/Clients",
+        cloudRoot: cloud, syncMode: mode))
+  }
+  let modes = VaporConstants.SyncModes.self
+
+  #expect(places(modes.twoWay).local == "Clients")
+  #expect(places(modes.twoWay).cloud == "Backup")
+  #expect(
+    modes.all.map { places($0).spoken } == [
+      "Clients on this Mac, both ways with Backup on the disk",
+      "Clients on this Mac, from Backup on the disk",
+      "Clients on this Mac, to Backup on the disk",
+    ])
+  #expect(places(modes.twoWay, cloud: nil).cloud == "Not set")
 }
 
 @MainActor

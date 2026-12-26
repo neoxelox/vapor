@@ -146,7 +146,9 @@ switcher then has a dot, and its list says the state of each profile.
 
 The app keeps the last selection of the user between two starts in
 `<vapor_dir>/state/app.json`, which no other part of Vapor reads, with
-what its notifications told (below). It writes the file when one of
+what its notifications told (below), the orb that the user chose for a
+profile, and the appearance of the app (`auto`, `light`, or `dark`). It
+gives its windows that appearance before the first one shows. It writes the file when one of
 them changes, through a temporary file with the mode `0600` and a
 rename, and it makes no directory for it. A file that is missing,
 damaged, or about a profile that is gone means that there is no last

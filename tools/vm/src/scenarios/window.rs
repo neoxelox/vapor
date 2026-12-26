@@ -8,7 +8,8 @@ use vapor_e2e::{Failure, ensure};
 
 use crate::scenario::{
     Ctx, GuestKind, MAIN_WINDOW, OVERVIEW_ACTION, OVERVIEW_PAUSE, OVERVIEW_RESUME, OVERVIEW_STATUS,
-    PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_SETTINGS, STATUS_TIMEOUT, Scenario, Start,
+    OVERVIEW_SYNC_NOW, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_SETTINGS, STATUS_TIMEOUT, Scenario,
+    Start,
 };
 use crate::scenarios::app::CLOSE_BUTTON;
 use crate::ui::{self, APPEAR_TIMEOUT, Node};
@@ -53,7 +54,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V63",
             name: "pause-one-profile",
-            proves: "the pause on Home names its profile and holds that profile alone, and its Resume starts it again",
+            proves: "the pause on Home names its profile and holds that profile alone, Home offers no sync by hand meanwhile, and its Resume starts it again",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: pause_one_profile,
         },
@@ -127,7 +128,7 @@ pub fn wait_switcher(ctx: &Ctx, name: &str) -> Result<Node, Failure> {
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
         &format!("the switcher to say \"{lead}…\""),
-        |node| node.text().starts_with(&lead),
+        |node| node.label().starts_with(&lead),
     )
 }
 
@@ -141,7 +142,7 @@ pub fn wait_switcher_state(ctx: &Ctx, key: &str) -> Result<(), Failure> {
             Some(MAIN_WINDOW),
             STATUS_TIMEOUT,
             &format!("the switcher to say \"{state}\""),
-            |node| node.text().ends_with(&state),
+            |node| node.label().ends_with(&state),
         )
         .map(drop)
 }
@@ -377,11 +378,15 @@ fn pause_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         profile_state(ctx, WORK.0).as_deref() == Some("running"),
         "the pause of one profile held the other one"
     );
+    ctx.app().wait_gone(OVERVIEW_SYNC_NOW, Some(MAIN_WINDOW))?;
     ctx.shot("home-paused")?;
 
     ctx.app().click(OVERVIEW_RESUME, Some(MAIN_WINDOW))?;
     wait_profile_state(ctx, HOME.0, "running")?;
-    wait_pause(ctx, OVERVIEW_PAUSE, "home_pause_format", HOME.1)
+    wait_pause(ctx, OVERVIEW_PAUSE, "home_pause_format", HOME.1)?;
+    ctx.app()
+        .wait_for(OVERVIEW_SYNC_NOW, Some(MAIN_WINDOW))
+        .map(drop)
 }
 
 fn no_profile(ctx: &mut Ctx) -> Result<(), Failure> {

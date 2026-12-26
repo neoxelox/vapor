@@ -46,6 +46,23 @@ func moreProfilesThanHarmoniesStillHaveAnOrb() {
   #expect(Set(orbs.values).count == 30)
 }
 
+@Test
+func aChosenOrbStaysAndTheOthersGoAroundIt() throws {
+  let violet = try #require(OrbColors.choices.first { $0.id == "violet" }).colors
+  #expect(OrbColors(id: "main") == violet)
+
+  let orbs = OrbColors.all(for: ["main", "work"], chosen: ["work": "violet"])
+
+  #expect(orbs["work"] == violet)
+  #expect(orbs["main"] != violet, "a profile with no choice takes one that is free")
+}
+
+@Test
+func anOrbThatThisBuildDoesNotKnowIsNoChoice() {
+  let ids = ["main", "work"]
+  #expect(OrbColors.all(for: ids, chosen: ["work": "plaid"]) == OrbColors.all(for: ids))
+}
+
 /// The light of the ball: the shine at the upper left is the lightest
 /// place, and the heart below the middle the deepest.
 @Test

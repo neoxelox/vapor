@@ -23,10 +23,13 @@ use crate::scenario::{
     PROCESS_TIMEOUT, PROFILE_NAME, READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
     SETUP_CANCEL, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsPage, Start,
 };
+use crate::scenarios::places::wait_theme;
 use crate::scenarios::window::{profile_state, wait_profile_state};
 use crate::ui::{self, Node};
 
 const LANGUAGE: &str = "id=settings.language";
+const APPEARANCE: &str = "id=settings.appearance";
+const PROFILE_ORB: &str = "id=settings.profile-orb";
 const IDLE_BOOST: &str = "id=settings.idle-boost";
 const TRANSFERS: &str = "id=settings.limit.concurrent-transfers";
 const TRASH_ENABLED: &str = "id=settings.trash.enabled";
@@ -75,7 +78,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V130",
             name: "settings-pages",
-            proves: "the first page of Settings lists the profile with its name, start at login, and the language, and each other page and the page of the profile opens from it with its own controls and leads back",
+            proves: "the first page of Settings lists the profile with its name, start at login, the language, and the appearance, and each other page and the page of the profile opens from it with its own controls and leads back",
             guest: GuestKind::Shared(Start::Profile),
             run: settings_pages,
         },
@@ -99,6 +102,20 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "the first profile, which has no name, shows as Main and takes a name with an accented letter from the Name field, and vapor.json and `profiles list` have the letters as they were typed",
             guest: GuestKind::Shared(Start::Profile),
             run: profile_rename,
+        },
+        Scenario {
+            id: "V166",
+            name: "profile-orb",
+            proves: "the page of a profile offers every orb, a click takes one and closes the choice, Escape closes it with no change, and the app shows the orb after its next start too",
+            guest: GuestKind::Shared(Start::Profile),
+            run: profile_orb,
+        },
+        Scenario {
+            id: "V167",
+            name: "appearance",
+            proves: "Dark in Settings gives the open window and the setup the dark theme on a light macOS, also after the next start of the app, and Auto follows macOS again",
+            guest: GuestKind::Shared(Start::Profile),
+            run: appearance,
         },
         Scenario {
             id: "V134",
@@ -483,6 +500,7 @@ fn settings_pages(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_settings(SettingsPage::First)?;
     ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
     ctx.app().wait_for(LANGUAGE, None)?;
+    ctx.app().wait_for(APPEARANCE, None)?;
     ctx.app().wait(
         &profile_row(DEFAULT),
         None,
@@ -671,6 +689,74 @@ fn profile_enabled(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("enabled-again")
 }
 
+fn profile_orb(ctx: &mut Ctx) -> Result<(), Failure> {
+    const NAME: &str = "rose";
+    let choice = format!("id=settings.orb.{NAME}");
+    let rose = ctx.copy.get(&format!("orb_{NAME}"))?.to_string();
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.profile_page(DEFAULT)?;
+    let first = ctx.app().wait_for(PROFILE_ORB, None)?.text().to_string();
+    ensure!(
+        first != rose,
+        "the profile has the orb Rose before the choice"
+    );
+
+    ctx.app().click(PROFILE_ORB, None)?;
+    ctx.app().wait_for(&choice, None)?;
+    ctx.shot("the-orbs")?;
+    ui::press_escape(ctx.guest)?;
+    ctx.app().wait_gone(&choice, None)?;
+    wait_orb(ctx, &first)?;
+
+    ctx.app().click(PROFILE_ORB, None)?;
+    ctx.app().click(&choice, None)?;
+    ctx.app().wait_gone(&choice, None)?;
+    wait_orb(ctx, &rose)?;
+    ctx.shot("rose")?;
+
+    ctx.restart_app()?;
+    ctx.profile_page(DEFAULT)?;
+    wait_orb(ctx, &rose)
+}
+
+fn wait_orb(ctx: &Ctx, name: &str) -> Result<(), Failure> {
+    ctx.app()
+        .wait(
+            PROFILE_ORB,
+            None,
+            READ_TIMEOUT,
+            &format!("the page to show the orb \"{name}\""),
+            |node| node.text() == name,
+        )
+        .map(drop)
+}
+
+fn appearance(ctx: &mut Ctx) -> Result<(), Failure> {
+    let result = dark_on_a_light_mac(ctx);
+    // The guest is shared: the next scenario gets the theme that it had.
+    result.and(ui::set_dark(ctx.guest, false))
+}
+
+fn dark_on_a_light_mac(ctx: &mut Ctx) -> Result<(), Failure> {
+    let dark = ctx.copy.get("appearance_dark")?.to_string();
+    let auto = ctx.copy.get("appearance_auto")?.to_string();
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    wait_theme(ctx, false)?;
+    ctx.open_settings(SettingsPage::First)?;
+    choose(ctx, APPEARANCE, &dark)?;
+    wait_theme(ctx, true)?;
+    ctx.shot("dark")?;
+    ctx.restart_app()?;
+    wait_theme(ctx, true)?;
+
+    ctx.open_settings(SettingsPage::First)?;
+    choose(ctx, APPEARANCE, &auto)?;
+    wait_theme(ctx, false)?;
+    ui::set_dark(ctx.guest, true)?;
+    wait_theme(ctx, true)?;
+    ctx.shot("auto-on-a-dark-mac")
+}
+
 fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.profile_page(DEFAULT)?;
@@ -687,7 +773,8 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().exists(&format!("value={words}"), Some(QUESTION)),
         "the question does not say what the daemon says: \"{words}\""
     );
-    let enable = format(ctx, "mirror_enable_format", &[pull_only.as_str()])?;
+    let title = ctx.copy.get("mode_title_pull_only")?.to_string();
+    let enable = format(ctx, "mirror_enable_format", &[title.as_str()])?;
     wait_button(ctx, CONFIRM, Some(QUESTION), &enable)?;
     ctx.shot("the-question")?;
 
@@ -707,7 +794,7 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     let enable = format(
         ctx,
         "profiles_settings_enable_mode_format",
-        &[pull_only.as_str()],
+        &[title.as_str()],
     )?;
     wait_button(ctx, ENABLE_MODE, None, &enable)?;
     ctx.shot("waits")?;

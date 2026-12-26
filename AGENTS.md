@@ -535,7 +535,7 @@ variable turns the rule off, and none is to be added.
 - Runtime artifacts must live under a single vapor directory root (`vapor_dir`): config, logs, and durable state.
 - Configuration file path is `vapor_dir/vapor.json`.
 - Logs are written under `vapor_dir/logs/`.
-- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `statistics.sqlite` for what Vapor counted about its own work, `app.json` for the profile that the user selected last in the Mac app).
+- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `statistics.sqlite` for what Vapor counted about its own work, `app.json` for the profile that the user selected last in the Mac app and for how that app looks).
 - Runtime directory selection is code-defined and env-overridable only; it is not a user-configurable `vapor.json` field.
 - Runtime directory resolution order is:
   1. `VAPOR_DIR` environment variable (explicit override)
@@ -575,6 +575,9 @@ variable turns the rule off, and none is to be added.
   question are buttons of the app too. The daemon words them, so they
   follow the same rule there and in `vapor decisions`. A file name or a
   device name in an answer stays as it is (owner, 2026-12-23).
+  The directions of a profile are values: "Two-way", "Pull only", and
+  "Push only" stay in sentence case in a pop-up too, and only the title
+  of a button has "Pull Only" (owner, 2026-12-26).
   `./scripts/lint.sh` checks the titles of the app, and a test of the
   daemon checks the answers. Lint does not see a label or a sentence in
   title case, the title of a sheet, a control that is made in a new way,

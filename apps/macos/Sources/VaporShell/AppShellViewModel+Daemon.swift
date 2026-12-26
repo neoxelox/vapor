@@ -152,6 +152,7 @@ extension AppShellViewModel {
     knowsTheState = knowsTheState || status != nil || state.syncState != .checking
     state.daemonIsReachable = status != nil
     applyProfiles(of: reading)
+    remember(reading.questions)
     offerSetupAtFirstStart(reading)
     startWithFirstProfile(reading)
     readActivity(after: reading)

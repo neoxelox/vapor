@@ -17,10 +17,6 @@ struct ProfilePage: View {
     let isBusy = viewModel.profilesPane.isBusy(profile.id)
     let changesProvider = viewModel.changesProvider(of: profile)
     SettingsScreen(viewModel: viewModel, title: profile.name) {
-      // The orb stands for the profile. It is large only here.
-      Orb(colors: viewModel.orb(of: profile.id), size: 64)
-        .frame(maxWidth: .infinity)
-        .padding(.bottom, Design.Space.tight)
       if changesProvider {
         SettingsCaption(
           text: viewModel.localized("profiles_settings_provider_changes"),
@@ -43,6 +39,7 @@ struct ProfilePage: View {
             .accessibilityIdentifier(AccessibilityID.Settings.profileName)
         }
         .disabled(changesProvider)
+        OrbRow(viewModel: viewModel, profile: profile)
         ProviderRow(viewModel: viewModel, profile: profile)
         AccountRow(viewModel: viewModel, profile: profile)
           .disabled(changesProvider)
@@ -351,7 +348,7 @@ private struct ModeRows: View {
     LabeledContent {
       Picker(viewModel.localized("profiles_settings_mode"), selection: modeBinding) {
         ForEach(VaporConstants.SyncModes.all, id: \.self) { mode in
-          Text(viewModel.modeTitle(mode)).tag(mode)
+          Text(viewModel.modeName(mode)).tag(mode)
         }
       }
       .rowPicker()

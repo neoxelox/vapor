@@ -14,6 +14,8 @@ enum Pictogram: String, CaseIterable {
   case analytics = "chart-bar-fill"
   case attention = "warning-circle-fill"
   case back = "caret-left-bold"
+  case bothWays = "arrows-left-right-bold"
+  case broken = "link-break-bold"
   case check = "check-bold"
   case choose = "caret-up-down-bold"
   case cloud = "cloud-fill"
@@ -24,6 +26,7 @@ enum Pictogram: String, CaseIterable {
   case filter = "funnel-fill"
   case folder = "folder-fill"
   case forward = "caret-right-bold"
+  case from = "arrow-left-bold"
   case help = "lifebuoy-fill"
   case home = "house-fill"
   case ignored = "eye-slash-fill"
@@ -40,8 +43,18 @@ enum Pictogram: String, CaseIterable {
   case signIn = "sign-in-fill"
   case sync = "arrows-clockwise-bold"
   case to = "arrow-right-bold"
-  case turning = "circle-notch-bold"
+  case unknown = "question-bold"
   case warning = "warning-fill"
+
+  /// The way that the changes of a profile go, from the folder on this Mac on
+  /// the left to the one in the cloud on the right.
+  static func way(of mode: String) -> Pictogram {
+    switch mode {
+    case VaporConstants.SyncModes.pullOnly: .from
+    case VaporConstants.SyncModes.pushOnly: .to
+    default: .bothWays
+    }
+  }
 
   /// The name of the file in the resource bundle, where every resource
   /// lies in one folder.

@@ -19,6 +19,7 @@ struct ProfileSwitcher: View {
       }
       .buttonStyle(CardButtonStyle(radius: Design.Radius.card, isOpen: isOpen))
       .accessibilityLabel(label(of: profile))
+      .accessibilityValue(viewModel.places(of: profile).spoken)
       .accessibilityHint(viewModel.localized("profile_switcher_hint"))
       .accessibilityIdentifier(AccessibilityID.Sidebar.profileSwitcher)
     }
@@ -41,16 +42,11 @@ struct ProfileSwitcher: View {
         Text(profile.name)
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(Color.vaporText)
-        HStack(spacing: Design.Space.tight) {
-          ProviderIcon(kind: profile.providerKind, size: 12)
-          Text(viewModel.shortProviderName(forKind: profile.providerKind))
-        }
-        .font(.system(size: 11))
-        .foregroundStyle(Color.vaporSecondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        PlacesLine(viewModel: viewModel, profile: profile)
       }
-      .lineLimit(1)
-      .truncationMode(.middle)
-      Spacer(minLength: 0)
+      .frame(maxWidth: .infinity, alignment: .leading)
       IconImage(.choose, size: 14)
         .foregroundStyle(Color.vaporIcon)
         .rotationEffect(.degrees(isOpen ? 180 : 0))
@@ -78,6 +74,8 @@ struct ProfileList: View {
   @FocusState private var hasFocus: Bool
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.accessibilityReduceMotion) private var reducesMotion
+  /// Between the edge of the card and its rows.
+  private static let margin: CGFloat = 5
 
   var body: some View {
     ZStack(alignment: .bottomLeading) {
@@ -128,6 +126,10 @@ struct ProfileList: View {
               }
             }
             .scrollBounceBehavior(.basedOnSize)
+            // The rows scroll to the edges of the card, so that nothing cuts
+            // the edge and the shadow of the selected one.
+            .safeAreaPadding([.horizontal, .top], Self.margin)
+            .safeAreaPadding(.bottom, Design.Space.tight)
             .onChange(of: steps, initial: true) {
               if let marked, profiles.indices.contains(marked) {
                 rows.scrollTo(profiles[marked].id)
@@ -136,13 +138,16 @@ struct ProfileList: View {
           }
         }
         // A scroll view next to a title bar draws its rows under it.
-        .clipped()
+        .clipShape(
+          UnevenRoundedRectangle(
+            topLeadingRadius: Design.Radius.tile, topTrailingRadius: Design.Radius.tile,
+            style: .continuous))
         Hairline()
-          .padding(.horizontal, 9)
-          .padding(.vertical, 5)
+          .padding(.horizontal, 9 + Self.margin)
+          .padding(.bottom, 5)
         addRow(isMarked: marked == profiles.count, index: profiles.count, profiles: profiles)
+          .padding([.horizontal, .bottom], Self.margin)
       }
-      .padding(5)
       .frame(width: 248)
       .background {
         // It lies over the cards, with the edge that they have.

@@ -1,8 +1,8 @@
-//! Review: a question of the selected profile as a card, its answers as
-//! buttons, and what the app and the daemon do after a click. A card says
-//! in a few words what the question is about, and More gives the text of
-//! the daemon. Each question is one that the daemon asks about the two sync
-//! folders of the guest, and that text and the answers are the CLI's own.
+//! Review: a question of the selected profile as a card, with what there is
+//! to choose from, and what the app and the daemon do after a click. A card
+//! has short words of the app. A click selects a version or a side, and only
+//! a button answers. Each question is one that the daemon asks about the two
+//! sync folders of the guest, and its answers are the CLI's own.
 
 use std::time::Duration;
 
@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
-use vapor_shared::constants::decision::{KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH};
+use vapor_shared::constants::decision::{
+    KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL,
+};
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
@@ -43,7 +45,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V76",
             name: "conflict-answer",
-            proves: "a file with an accent in its name that changed on both sides is a card in Review, the button of one version keeps that version on both sides, the card goes, and the profile syncs on",
+            proves: "a file with an accent in its name that changed on both sides is a card in Review, a click selects one version and changes no file, Keep This One keeps that version on both sides, the card goes, and the profile syncs on",
             guest: GuestKind::Shared(Start::Profile),
             run: conflict_answer,
         },
@@ -57,7 +59,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V78",
             name: "one-way-confirmation",
-            proves: "a one-way mode starts from Review only after its confirmation, which shows the warning of the CLI; a cancel runs nothing and the profile stays held with its files",
+            proves: "the card of a one-way mode says that the other files are deleted and that nothing brings them back, the profile stays held with its files until a click on Replace, and that one click starts the mirror",
             guest: GuestKind::Shared(Start::Profile),
             run: one_way_confirmation,
         },
@@ -99,14 +101,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V157",
             name: "type-mismatch-answers",
-            proves: "a name that is a folder on this Mac and a file in the cloud asks in Review; each of its three answers is a button with the words of the CLI and is whole inside the window; Keep Both brings the file down and keeps the folder under a conflict name",
+            proves: "a name that is a folder on this Mac and a file in the cloud asks in Review with a card for each side; both cards and both buttons are whole inside the window; Keep Both brings the file down and keeps the folder under a conflict name",
             guest: GuestKind::Shared(Start::Profile),
             run: type_mismatch_answers,
         },
         Scenario {
             id: "V164",
             name: "answers-in-the-smallest-window",
-            proves: "in the smallest main window each of three answers shows its whole text and stays inside the window, and an answer that names a device with a long name takes more lines",
+            proves: "in the smallest main window every card and every button of a question stays inside the window, also with three versions of which one names a device with a long name",
             guest: GuestKind::Shared(Start::Profile),
             run: answers_in_the_smallest_window,
         },
@@ -237,9 +239,18 @@ fn open_decisions(ctx: &Ctx) -> Result<(), Failure> {
         .map(drop)
 }
 
+/// The key of the title that the card of a question has.
+fn title_key(question: &Value) -> Option<&'static str> {
+    match question["kind"].as_str()? {
+        CONFLICT => Some("question_conflict"),
+        KIND_TYPE_MISMATCH => Some("question_type"),
+        ONE_WAY_MODE => Some("mirror_pull_title"),
+        _ => None,
+    }
+}
+
 /// Waits for the card of a question, which can be under the ones that show,
-/// and for the words of the CLI in it. More shows them, but for a kind that
-/// the app has no words for.
+/// with the title of its kind.
 pub fn wait_row(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     let title = part("title", question);
     let shows = ctx.app().wait(
@@ -252,20 +263,24 @@ pub fn wait_row(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     if shows.is_err() {
         ctx.reveal(&title)?;
     }
-    let whole = part("question", question);
-    if ctx.app().lacks(&whole, Some(MAIN_WINDOW)) {
-        let more = part("more", question);
-        ctx.reveal(&more)?;
-        ctx.app().click(&more, Some(MAIN_WINDOW))?;
+    match title_key(question) {
+        Some(key) => ctx
+            .wait_text(&title, Some(MAIN_WINDOW), key, READ_TIMEOUT)
+            .map(drop),
+        None => Ok(()),
     }
-    let text = field(question, "question")?;
+}
+
+/// Waits until the card says the text of `key` in its sentences.
+fn wait_words(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
+    let words = ctx.copy.get(key)?;
     ctx.app()
         .wait(
-            &whole,
+            &part("question", question),
             Some(MAIN_WINDOW),
             READ_TIMEOUT,
-            &format!("Review to ask \"{text}\""),
-            |node| node.text() == text,
+            &format!("the card to say \"{words}\""),
+            |node| node.text().contains(words),
         )
         .map(drop)
 }
@@ -295,11 +310,24 @@ pub fn wait_count(ctx: &Ctx, count: usize, limit: Duration) -> Result<(), Failur
         .map(drop)
 }
 
-/// Clicks one answer of a question.
+/// Whether an answer keeps one of the cards of the question.
+fn is_on_a_card(question: &Value, key: &str) -> bool {
+    question["kind"] == CONFLICT || [OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD].contains(&key)
+}
+
+fn click(ctx: &Ctx, control: &str) -> Result<(), Failure> {
+    ctx.reveal(control)?;
+    ctx.app().click(control, Some(MAIN_WINDOW)).map(drop)
+}
+
+/// Clicks one answer of a question: its button, or its card and then the
+/// button that keeps the selected one.
 fn click_answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
-    let button = format!("{}.{key}", part("option", question));
-    ctx.reveal(&button)?;
-    ctx.app().click(&button, Some(MAIN_WINDOW)).map(drop)
+    click(ctx, &format!("{}.{key}", part("option", question)))?;
+    if is_on_a_card(question, key) {
+        click(ctx, &part("keep", question))?;
+    }
+    Ok(())
 }
 
 /// What the button of an answer says. The daemon words an answer for every
@@ -311,17 +339,9 @@ fn shown_label(option: &Value) -> Result<String, Failure> {
         .replace("the Cloud's", "the Disk\u{2019}s"))
 }
 
-/// Waits for the confirmation. The one of a mirror has the whole question of
-/// the daemon, and each other one names the answer and says that it has no
-/// undo.
+/// Waits for the second look at an answer, which names it and says that it
+/// has no undo.
 fn wait_confirmation(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
-    if question["kind"] == ONE_WAY_MODE {
-        ctx.app()
-            .wait_says(ctx.copy.get("mirror_pull_title")?, Some(CONFIRMATION))?;
-        return ctx
-            .app()
-            .wait_says(field(question, "question")?, Some(CONFIRMATION));
-    }
     let title = ctx
         .copy
         .get("decisions_confirm_title_format")?
@@ -416,7 +436,18 @@ fn conflict_answer(ctx: &mut Ctx) -> Result<(), Failure> {
 
     open_decisions(ctx)?;
     wait_row(ctx, &question)?;
+    wait_words(ctx, &question, "loss_other_trash_one")?;
     ctx.shot("a-conflict")?;
+    // A click on a card is no answer.
+    let files = format!("ls ~/{LOCAL_ROOT}");
+    let before = ctx.guest.sh_ok(&files)?;
+    click(ctx, &format!("{}.{kept}", part("option", &question)))?;
+    ctx.shot("selected")?;
+    ensure!(
+        wait_question(ctx, DEFAULT, CONFLICT)?["id"] == question["id"]
+            && ctx.guest.sh_ok(&files)? == before,
+        "a click on the card of a version answered the question"
+    );
     answer(ctx, &question, &kept)?;
     wait_message(ctx, "decisions_empty_title")?;
     ctx.shot("answered")?;
@@ -468,37 +499,18 @@ fn one_way_confirmation(ctx: &mut Ctx) -> Result<(), Failure> {
 
     open_decisions(ctx)?;
     wait_row(ctx, &question)?;
+    wait_words(ctx, &question, "mirror_pull_detail")?;
     ctx.shot("the-question")?;
+    ensure!(
+        profile_state(ctx, DEFAULT).as_deref() == Some("error")
+            && ctx.guest.succeeds(&format!(
+                "test -f ~/{LOCAL_ROOT}/only-here.txt && test ! -e ~/{LOCAL_ROOT}/only-there.txt"
+            )),
+        "the mirror ran before the answer"
+    );
+    let replace = format!("{}.enable", part("option", &question));
+    ctx.wait_text(&replace, Some(MAIN_WINDOW), "mirror_replace", READ_TIMEOUT)?;
     click_answer(ctx, &question, "enable")?;
-    wait_confirmation(ctx, &question, "enable")?;
-    ctx.shot("the-confirmation")?;
-    let cancel = ctx.copy.get("cancel")?.to_string();
-    close_confirmation(ctx, CANCEL_ANSWER, &cancel)?;
-
-    ensure!(
-        wait_question(ctx, DEFAULT, ONE_WAY_MODE)?["id"] == question["id"],
-        "a cancelled answer closed the question"
-    );
-    ensure!(
-        profile_state(ctx, DEFAULT).as_deref() == Some("error"),
-        "a cancelled answer started the profile"
-    );
-    ensure!(
-        ctx.guest.succeeds(&format!(
-            "test -f ~/{LOCAL_ROOT}/only-here.txt && test ! -e ~/{LOCAL_ROOT}/only-there.txt"
-        )),
-        "a cancelled answer changed the local folder"
-    );
-    wait_row(ctx, &question)?;
-    ctx.shot("cancelled")?;
-
-    click_answer(ctx, &question, "enable")?;
-    wait_confirmation(ctx, &question, "enable")?;
-    let enable = ctx
-        .copy
-        .get("mirror_enable_format")?
-        .replace("%@", ctx.copy.get("profiles_settings_mode_pull_only")?);
-    close_confirmation(ctx, CONFIRM_ANSWER, &enable)?;
     wait_message(ctx, "decisions_empty_title")?;
     wait_profile_state(ctx, DEFAULT, "running")?;
     wait_until(
@@ -684,11 +696,11 @@ fn refuse(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
         .sh_ok(&format!("stat -f %z ~/{LOCAL_ROOT}/{file}"))?;
     let now = format!("{} bytes", size.trim());
     ctx.app().wait(
-        &format!("{}.{file}", part("version-facts", question)),
+        &format!("{}.{file}", part("option", question)),
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
         &format!("the card of {file} to say \"{now}\""),
-        |node| node.text().contains(&now),
+        |node| node.label().contains(&now),
     )?;
     ensure!(
         ctx.guest.sh_ok(&files)? == before,
@@ -771,17 +783,7 @@ fn refuse_after_the_trash_went_off(ctx: &mut Ctx) -> Result<Value, Failure> {
 
     let now = wait_question(ctx, DEFAULT, CONFLICT)?;
     expect_loss(&now, file, "permanent")?;
-    let asks_first = ctx
-        .copy
-        .get("decisions_confirm_option_format")?
-        .replace("%@", &shown_label(option(&now, file)?)?);
-    ctx.app().wait(
-        &format!("{}.{file}", part("option", &now)),
-        Some(MAIN_WINDOW),
-        READ_TIMEOUT,
-        &format!("the button to say \"{asks_first}\""),
-        |node| node.text() == asks_first,
-    )?;
+    wait_words(ctx, &now, "loss_other_for_good_one")?;
     ctx.shot("loses-more-now")?;
     Ok(now)
 }
@@ -791,10 +793,23 @@ fn refuse_after_the_trash_went_off(ctx: &mut Ctx) -> Result<Value, Failure> {
 fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
     let file = file_of(question)?;
     let size = window_size(ctx)?;
+    let files = format!("ls ~/{LOCAL_ROOT}");
+    let before = ctx.guest.sh_ok(&files)?;
+    click_answer(ctx, question, file)?;
+    wait_confirmation(ctx, question, file)?;
+    ctx.shot("the-second-look")?;
+    let cancel = ctx.copy.get("cancel")?.to_string();
+    close_confirmation(ctx, CANCEL_ANSWER, &cancel)?;
+    wait_row(ctx, question)?;
+    ensure!(
+        ctx.guest.sh_ok(&files)? == before,
+        "Cancel in the second look answered the question"
+    );
+
     click_answer(ctx, question, file)?;
     wait_confirmation(ctx, question, file)?;
     remove_copies(ctx, question)?;
-    let keep = shown_label(option(question, file)?)?;
+    let keep = ctx.copy.get("answer_keep_selected")?.to_string();
     close_confirmation(ctx, CONFIRM_ANSWER, &keep)?;
     ctx.app()
         .wait_gone(&part("title", question), Some(MAIN_WINDOW))?;
@@ -837,43 +852,39 @@ fn open_a_type_mismatch(ctx: &Ctx) -> Result<Value, Failure> {
     Ok(question)
 }
 
-/// The label and the size of the button of each answer to a type
-/// mismatch. Each one has the words of the CLI and is inside the window.
-fn answer_sizes(ctx: &Ctx, question: &Value) -> Result<Vec<(String, [i64; 2])>, Failure> {
+/// Fails when a card or a button of the question runs out of the window.
+fn everything_is_inside(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     let options = question["options"].as_array().cloned().unwrap_or_default();
     ensure!(
         options.len() == 3,
         "the question must have three answers: {question}"
     );
     let window = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
-    let mut sizes = Vec::new();
+    let mut controls = vec![part("keep", question)];
     for option in &options {
-        let (key, label) = (field(option, "key")?, shown_label(option)?);
-        let selector = format!("{}.{key}", part("option", question));
-        ctx.reveal(&selector)?;
-        let button = ctx.app().wait(
-            &selector,
-            Some(MAIN_WINDOW),
-            READ_TIMEOUT,
-            &format!("the button to say \"{label}\""),
-            |node| node.is_on_screen() && node.text() == label,
-        )?;
-        let answer = button.area()?;
+        controls.push(format!(
+            "{}.{}",
+            part("option", question),
+            field(option, "key")?
+        ));
+    }
+    for control in &controls {
+        ctx.reveal(control)?;
+        let area = ctx.app().wait_for(control, Some(MAIN_WINDOW))?.area()?;
         ensure!(
             (0..2).all(|side| {
-                answer[side] >= window[side]
-                    && answer[side] + answer[side + 2] <= window[side] + window[side + 2]
+                area[side] >= window[side]
+                    && area[side] + area[side + 2] <= window[side] + window[side + 2]
             }),
-            "the answer \"{label}\" runs out of the window: {answer:?} in {window:?}"
+            "`{control}` runs out of the window: {area:?} in {window:?}"
         );
-        sizes.push((label.to_string(), [answer[2], answer[3]]));
     }
-    Ok(sizes)
+    Ok(())
 }
 
 fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
     let question = open_a_type_mismatch(ctx)?;
-    answer_sizes(ctx, &question)?;
+    everything_is_inside(ctx, &question)?;
     ctx.shot("three-answers")?;
 
     expect_loss(&question, OPTION_KEEP_BOTH, "none")?;
@@ -893,14 +904,12 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {
     let question = open_a_type_mismatch(ctx)?;
-    let in_one_line = answer_sizes(ctx, &question)?;
     let size = window_size(ctx)?;
-
     // Smaller than any window: the main window takes its smallest size.
     let resized = ctx.app().resize_window(MAIN_WINDOW, [1, 1]);
     let shown = resized
-        .and_then(|_| answers_show_their_whole_text(ctx, &question, &in_one_line, size))
-        .and_then(|()| a_long_answer_takes_more_lines(ctx));
+        .and_then(|_| everything_is_inside(ctx, &question))
+        .and_then(|()| three_versions_are_inside(ctx));
     let shot = ctx.shot("the-smallest-window");
     // The next scenario in this guest gets the window as it was, also
     // after a failure.
@@ -911,9 +920,7 @@ fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {
 /// The id of a device that no line of the smallest window can hold.
 const LONG_DEVICE: &str = "the-macbook-of-the-whole-family-in-the-living-room-on-the-first-floor";
 
-/// Asks about a file with a version of another device, whose answer names
-/// it, and fails when that answer is no higher than one of one line.
-fn a_long_answer_takes_more_lines(ctx: &mut Ctx) -> Result<(), Failure> {
+fn three_versions_are_inside(ctx: &Ctx) -> Result<(), Failure> {
     make_conflicts(ctx, &["trip.txt"])?;
     let copy = format!("trip~conflict-{LONG_DEVICE}-1750000000456.txt");
     ctx.guest.sh_ok(&format!(
@@ -929,49 +936,5 @@ fn a_long_answer_takes_more_lines(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
     wait_row(ctx, &question)?;
-    let sizes = answer_sizes(ctx, &question)?;
-    ctx.note(format!("with a long name: {sizes:?}"));
-    let height = |is_long: bool| {
-        sizes
-            .iter()
-            .filter(|(label, _)| label.contains(LONG_DEVICE) == is_long)
-            .map(|(_, [_, height])| *height)
-            .max()
-    };
-    ensure!(
-        height(true) > height(false).map(|line| line + line / 2),
-        "the answer with a long name has one line: {sizes:?}"
-    );
-    Ok(())
-}
-
-/// Fails for an answer that got narrower than its one line and did not
-/// get higher. Its text proves nothing: macOS gives the whole text of a
-/// button also when the button shows a part of it.
-fn answers_show_their_whole_text(
-    ctx: &mut Ctx,
-    question: &Value,
-    in_one_line: &[(String, [i64; 2])],
-    before: [i64; 2],
-) -> Result<(), Failure> {
-    wait_until(
-        APPEAR_TIMEOUT,
-        "the main window to take its smallest size",
-        || window_size(ctx).is_ok_and(|[width, height]| width < before[0] && height < before[1]),
-    )?;
-    let narrowed = answer_sizes(ctx, question)?;
-    let window = window_size(ctx)?;
-    ctx.note(format!(
-        "window {window:?}: {narrowed:?}; in one line: {in_one_line:?}"
-    ));
-    for ((label, [full, line]), (_, [width, height])) in in_one_line.iter().zip(&narrowed) {
-        let lines = (full + width - 1) / width;
-        // Each further line adds more than half of a button of one line.
-        ensure!(
-            *height >= line + (lines - 1) * line / 2,
-            "the answer \"{label}\" is cut: it needs {full} points in one line, and has \
-             {width} and a height of {height}"
-        );
-    }
-    Ok(())
+    everything_is_inside(ctx, &question)
 }

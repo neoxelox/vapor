@@ -354,6 +354,11 @@ public enum VaporConstants {
     /// The answers of `type-mismatch` that keep one side.
     public static let preferLocal = "prefer-local"
     public static let preferCloud = "prefer-cloud"
+    /// The one that keeps both.
+    public static let keepBoth = "keep-both"
+    /// The answers of `cloud-only-files`.
+    public static let keep = "keep"
+    public static let remove = "remove"
     /// The device of a version that another upload replaced, in the
     /// evidence of a conflict.
     public static let replacedVersion = "replaced"
@@ -373,6 +378,11 @@ public enum VaporConstants {
     /// The confirmation of a one-way mode, which holds its profile, and
     /// its one answer.
     public static let oneWayMode = "one-way-mode"
+    /// Why it asks more than the plain question, in `asksAgain` of its
+    /// evidence: the folder that the mirror copies from has no file that
+    /// syncs, or it is not the one that the user confirmed.
+    public static let nothingSyncs = "nothing-syncs"
+    public static let anotherFolder = "another-folder"
     public static let enable = "enable"
 
     /// How long the app waits for `vapor decisions resolve`. The answer

@@ -68,6 +68,11 @@ impl Node {
             .unwrap_or_default()
     }
 
+    /// The name of the control for assistive tools, next to its value.
+    pub fn label(&self) -> &str {
+        self.desc.as_deref().unwrap_or_default()
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
     }

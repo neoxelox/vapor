@@ -74,6 +74,14 @@ extension OpenQuestion {
     evidence["takenBy"]?.string
   }
 
+  /// The names of the files and folders that only the cloud has.
+  public var namesInTheCloud: [String] {
+    guard case .array(let objects)? = evidence["objects"] else {
+      return []
+    }
+    return objects.compactMap { $0["name"]?.string }
+  }
+
   /// A question about a sync folder names its side.
   public var isAboutTheCloudFolder: Bool {
     evidence["side"]?.string == VaporConstants.Decision.sideCloud
@@ -88,7 +96,8 @@ extension OpenQuestion {
     }
     return Mirror(
       mode: mode, localRoot: evidence["localRoot"]?.string,
-      cloudRoot: evidence["cloudRoot"]?.string, provider: evidence["provider"]?.string ?? "")
+      cloudRoot: evidence["cloudRoot"]?.string, provider: evidence["provider"]?.string ?? "",
+      asksAgain: evidence["asksAgain"]?.string)
   }
 
   public struct Mirror: Equatable, Sendable {
@@ -96,6 +105,25 @@ extension OpenQuestion {
     public var localRoot: String?
     public var cloudRoot: String?
     public var provider: String
+    /// Why the daemon asks more than the plain question, in its own word.
+    public var asksAgain: String?
+
+    public init(
+      mode: String, localRoot: String?, cloudRoot: String?, provider: String,
+      asksAgain: String? = nil
+    ) {
+      self.mode = mode
+      self.localRoot = localRoot
+      self.cloudRoot = cloudRoot
+      self.provider = provider
+      self.asksAgain = asksAgain
+    }
+
+    /// The folder that the mirror copies from has no file that syncs, so the
+    /// other one loses every file that it has.
+    public var sourceIsEmpty: Bool {
+      asksAgain == VaporConstants.Decision.nothingSyncs
+    }
   }
 
   /// The version that an option of a conflict keeps: its key is the name

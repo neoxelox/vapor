@@ -49,8 +49,13 @@ public final class AppShellViewModel: ObservableObject {
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore
   let memoryStore: AppMemoryStore
+  /// The questions since the start of the app, each by its text. The daemon
+  /// puts the text into the row of Activity, and the app has shorter words.
+  @Published var askedQuestions: [String: OpenQuestion] = [:]
+  /// The ones that still wait.
+  var waitingQuestions: Set<OpenQuestion.ID> = []
   /// What the app remembers between two starts. It is saved whole.
-  var memory: AppMemory
+  @Published var memory: AppMemory
   /// The notifications of macOS. The app sets it; with none, the app
   /// notifies nothing.
   public var notifier: (any UserNotifying)?
@@ -183,7 +188,8 @@ public final class AppShellViewModel: ObservableObject {
     self.localizationStore = localizationStore
     self.memoryStore = AppMemoryStore(
       vaporDirectoryURL: configurationStore.resolveVaporDirectoryURL())
-    self.memory = memoryStore.load()
+    let memory = memoryStore.load()
+    self.memory = memory
     self.profileSelection = ProfileSelection(lastChosenID: memory.selectedProfile)
     self.configuration = resolvedConfiguration
     self.localization = localizationStore.resolve(languageCode: resolvedConfiguration.language)

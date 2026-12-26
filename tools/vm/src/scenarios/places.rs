@@ -105,7 +105,7 @@ const FIRST_POINT: &str = "import struct; d = open('/tmp/ground.bmp', 'rb').read
 
 /// Waits until the window, which is open since the last theme, has the ground
 /// of this one: a point under the places in the sidebar is dark or light.
-fn wait_theme(ctx: &Ctx, is_dark: bool) -> Result<(), Failure> {
+pub(super) fn wait_theme(ctx: &Ctx, is_dark: bool) -> Result<(), Failure> {
     ctx.open_main_window()?;
     let [x, y, _, height] = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
     let point = format!("{},{},1,1", x + 90, y + height - 100);

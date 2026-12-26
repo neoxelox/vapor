@@ -29,7 +29,7 @@ struct ActionFailureText: View {
   var body: some View {
     HStack(alignment: .top, spacing: 6) {
       IconImage(.attention, size: 15)
-        .foregroundStyle(Color.vaporAccentText)
+        .foregroundStyle(Color.vaporAccent)
       Text(viewModel.localized(failure.action.failureLocalizationKey, failure.reason))
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)

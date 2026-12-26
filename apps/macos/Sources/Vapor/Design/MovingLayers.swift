@@ -19,10 +19,10 @@ private enum Motion {
     return endless(animation)
   }
 
-  static func endless(_ animation: CAAnimation) -> CAAnimation {
+  static func endless(_ animation: CAAnimation, at rate: CAFrameRateRange = calm) -> CAAnimation {
     animation.repeatCount = .infinity
     animation.isRemovedOnCompletion = false
-    animation.preferredFrameRateRange = calm
+    animation.preferredFrameRateRange = rate
     return animation
   }
 }
@@ -429,20 +429,22 @@ struct MarkShadow: View {
   }
 }
 
-/// The open ring that turns while something syncs.
-struct TurningRing: View {
-  var size = Design.Size.icon
-  var isOnScreen = true
+/// The two arrows of the refresh button. They turn as there while something
+/// syncs.
+struct TurningArrows: View {
+  let size: CGFloat
+  let color: Color
+  let isOnScreen: Bool
   @Environment(\.accessibilityReduceMotion) private var reducesMotion
   @State private var savesPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
   var body: some View {
     Group {
       if isOnScreen, !reducesMotion, !savesPower {
-        TurningLayer(size: size)
+        TurningLayer(size: size, color: color)
           .frame(width: size, height: size)
       } else {
-        IconImage(.turning, size: size)
+        IconImage(.sync, size: size)
       }
     }
     .onPowerModeChange { savesPower = $0 }
@@ -463,28 +465,42 @@ extension View {
 
 private struct TurningLayer: NSViewRepresentable {
   let size: CGFloat
+  let color: Color
 
-  func makeNSView(context: Context) -> NSView { TurningView(size: size) }
+  func makeNSView(context: Context) -> NSView { TurningView(size: size, color: color) }
   func updateNSView(_ view: NSView, context: Context) {}
 }
 
 private final class TurningView: MovingView {
+  /// The arrows are small and fast. With fewer pictures their steps show.
+  private static let rate = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
   private let size: CGFloat
+  private let color: Color
 
-  init(size: CGFloat) {
+  init(size: CGFloat, color: Color) {
     self.size = size
+    self.color = color
     super.init(frame: .zero)
   }
 
   override func draw(in bounds: CGSize) {
-    let ring = add(
-      picture(of: IconImage(.turning, size: size).foregroundStyle(Color.vaporIcon)),
+    let arrows = add(
+      picture(of: IconImage(.sync, size: size).foregroundStyle(color)),
       size: CGSize(width: size, height: size),
       at: CGPoint(x: bounds.width / 2, y: bounds.height / 2))
+    // The layers count from the bottom, so the way of the clock is down.
+    let first = CABasicAnimation(keyPath: "transform.rotation.z")
+    first.fromValue = 0
+    first.toValue = -Double.pi
+    first.duration = HalfTurn.end
+    first.timingFunction = HalfTurn.faster.timing
+    first.preferredFrameRateRange = Self.rate
+    arrows.add(first, forKey: "first")
     let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+    turn.beginTime = arrows.convertTime(CACurrentMediaTime(), from: nil) + HalfTurn.end
     turn.fromValue = 0
     turn.toValue = -2 * Double.pi
-    turn.duration = 1.2
-    ring.add(Motion.endless(turn), forKey: "turn")
+    turn.duration = 2 * HalfTurn.between
+    arrows.add(Motion.endless(turn, at: Self.rate), forKey: "turn")
   }
 }

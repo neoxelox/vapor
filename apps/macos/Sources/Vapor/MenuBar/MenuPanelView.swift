@@ -121,7 +121,30 @@ struct MenuPanelView: View {
     ViewThatFits(in: .horizontal) {
       orbs(withNames: true)
       orbs(withNames: false)
-      ScrollView(.horizontal, showsIndicators: false) { orbs(withNames: false) }
+      ScrollViewReader { row in
+        ScrollView(.horizontal, showsIndicators: false) { orbs(withNames: false) }
+          // It reaches the edge of the tile, so that it cuts no mark.
+          .safeAreaPadding(Design.Space.tight)
+          .clipShape(squircle(Design.Radius.tile))
+          .padding(-Design.Space.tight)
+          // The window opens on the profile that it shows, with the ones next
+          // to it. After that the row moves only for one that is out of sight.
+          .onChange(of: isOpen, initial: true) {
+            if isOpen, let shown = viewModel.shownMenuProfileID {
+              row.scrollTo(shown, anchor: .center)
+            }
+          }
+          .onChange(of: viewModel.shownMenuProfileID) { _, shown in
+            if let shown {
+              row.scrollTo(shown)
+            }
+          }
+          .onChange(of: marked) {
+            if case .profile(let id) = marked {
+              row.scrollTo(id)
+            }
+          }
+      }
     }
     .padding(Design.Space.tight)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -152,7 +175,7 @@ struct MenuPanelView: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .menuMark(marked == .profile(profile.id), radius: Design.Radius.card)
+        .keyMark(marked == .profile(profile.id), radius: Design.Radius.card)
         .help(profile.name)
         .accessibilityLabel(
           viewModel.localized(
@@ -183,7 +206,7 @@ struct MenuPanelView: View {
           }
           .buttonStyle(.vaporProminent)
           .disabled(!action.isEnabled)
-          .menuMark(marked == .item(.stateAction), radius: 15)
+          .keyMark(marked == .item(.stateAction), radius: 15)
           .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
           reason(action.detail)
         }
@@ -252,7 +275,7 @@ struct MenuPanelView: View {
       Button(item.title) { choose(.notice) }
         .buttonStyle(.vapor)
         .disabled(!item.isEnabled)
-        .menuMark(marked == .item(.notice), radius: 14)
+        .keyMark(marked == .item(.notice), radius: 14)
         .accessibilityIdentifier(AccessibilityID.MenuItem.notice.rawValue)
     }
     .padding(Design.Space.medium)
@@ -318,14 +341,14 @@ struct MenuPanelView: View {
           open.buttonStyle(.vapor)
         }
       }
-      .menuMark(marked == .item(.openVapor), radius: 15)
+      .keyMark(marked == .item(.openVapor), radius: 15)
       Spacer()
       ForEach([AccessibilityID.MenuItem.pause, .resume], id: \.self) { id in
         if let item = content.items[id] {
           Button(item.title, icon: id == .pause ? .pause : .resume) { choose(id) }
             .buttonStyle(.vaporIcon)
             .disabled(!item.isEnabled)
-            .menuMark(marked == .item(id), radius: Design.Radius.row)
+            .keyMark(marked == .item(id), radius: Design.Radius.row)
             .help(item.title)
             .accessibilityIdentifier(id.rawValue)
         }
@@ -335,7 +358,7 @@ struct MenuPanelView: View {
           .buttonStyle(VaporIconButtonStyle(isWide: true))
           .font(Design.Font.rowTitle)
           .disabled(!quit.isEnabled)
-          .menuMark(marked == .item(.quit), radius: Design.Radius.row)
+          .keyMark(marked == .item(.quit), radius: Design.Radius.row)
           .help(quit.title)
           .accessibilityLabel(quit.title)
           .accessibilityIdentifier(AccessibilityID.MenuItem.quit.rawValue)
@@ -445,16 +468,5 @@ private struct WaitingCard: View {
     Capsule(style: .continuous)
       .fill(Self.ink)
       .frame(width: width, height: height)
-  }
-}
-
-extension View {
-  /// The ring around the control under the keys.
-  fileprivate func menuMark(_ isMarked: Bool, radius: CGFloat) -> some View {
-    overlay {
-      if isMarked {
-        squircle(radius).strokeBorder(Color.vaporAccent, lineWidth: 1.5).padding(-2.5)
-      }
-    }
   }
 }

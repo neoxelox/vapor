@@ -41,12 +41,6 @@ extension AppShellViewModel {
       && state.profiles.contains { $0.id != selectedProfile?.id && $0.needsUser }
   }
 
-  /// The orb of a profile, or of one that the setup makes now.
-  public func orb(of id: SyncProfile.ID) -> OrbColors {
-    let ids = (profileSelection.profiles ?? []).map(\.id)
-    return OrbColors.all(for: ids + [id])[id] ?? OrbColors(id: id)
-  }
-
   /// The user selects a profile in the switcher. The window opens on it
   /// the next time, also after a new start of the app, unless another
   /// one needs the user then.
@@ -98,6 +92,7 @@ extension AppShellViewModel {
     guard let list = reading.profiles else {
       return
     }
+    forgetOrbs(except: list)
     let isFirstList = profileSelection.profiles == nil
     profileSelection.update(
       profiles: list, states: state.profiles, isFinal: !reading.isFollowedUp)

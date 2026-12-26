@@ -358,7 +358,7 @@ struct CloudFolderScreen: View {
     RadioChoices(
       choices: VaporConstants.SyncModes.all.map { mode in
         .init(
-          id: mode, title: viewModel.modeTitle(mode),
+          id: mode, title: viewModel.modeName(mode),
           detail: viewModel.modeDetail(mode, providerKind: setup.flow.providerId),
           accessibilityID: AccessibilityID.Setup.mode(mode))
       },
@@ -371,7 +371,8 @@ struct CloudFolderScreen: View {
   }
 }
 
-/// The two places next to each other, with the way between them.
+/// The two places next to each other, with an arrow the way that the changes
+/// go.
 struct SetupPlaces: View {
   @ObservedObject var viewModel: AppShellViewModel
   let local: String
@@ -384,12 +385,8 @@ struct SetupPlaces: View {
       place(
         local, viewModel.localized("place_mac"), AccessibilityID.Setup.summaryLocal
       ) { FileIcon(name: "", isFolder: true, size: 36) }
-      HStack(spacing: Design.Space.tight) {
-        ForEach(0..<7, id: \.self) { _ in
-          Circle().fill(Color.vaporFaint).frame(width: 2.5, height: 2.5)
-        }
-      }
-      .accessibilityHidden(true)
+      IconImage(.way(of: mode), size: 18)
+        .foregroundStyle(Color.vaporIcon)
       place(
         cloud, viewModel.placeName(forKind: providerKind), AccessibilityID.Setup.summaryCloud
       ) { ProviderIcon(kind: providerKind, size: 34) }
@@ -433,40 +430,26 @@ struct StartScreen: View {
       SetupPlaces(
         viewModel: viewModel, local: flow.chosenLocal ?? "", cloud: flow.chosenCloud ?? "",
         providerKind: flow.providerId ?? "", mode: flow.mode)
+      Text(viewModel.modeSummary(flow.mode, providerKind: flow.providerId))
+        .font(Design.Font.note)
+        .foregroundStyle(Color.vaporSecondary)
+        .accessibilityIdentifier(AccessibilityID.Setup.summaryMode)
       if case .signedIn(let account?) = flow.signIn {
         Text(account)
           .font(Design.Font.note)
           .foregroundStyle(Color.vaporSecondary)
           .accessibilityIdentifier(AccessibilityID.Setup.summaryAccount)
       }
-      // The mode of nearly everybody needs no word.
-      if VaporConstants.SyncModes.isOneWay(flow.mode) {
-        Text(
-          "\(viewModel.modeTitle(flow.mode)): \(viewModel.modeDetail(flow.mode, providerKind: flow.providerId))"
-        )
-        .font(Design.Font.note)
-        .foregroundStyle(Color.vaporSecondary)
-        .accessibilityIdentifier(AccessibilityID.Setup.summaryMode)
-      }
       // An added profile keeps the settings of the install.
       if flow.purpose == .firstRun, flow.oneWay == nil {
-        VStack(spacing: Design.Space.tight) {
-          Toggle(
-            viewModel.localized("settings_start_at_login"),
-            isOn: Binding(get: { setup.flow.startAtLogin }, set: { setup.setStartAtLogin($0) })
-          )
-          .fontWeight(.semibold)
-          .toggleStyle(.switch)
-          .tint(Color.vaporAccent)
-          .accessibilityIdentifier(AccessibilityID.Setup.startAtLogin)
-          Text(
-            viewModel.localized(
-              flow.startAtLogin ? "setup_notifications" : "setup_start_at_login_off_detail")
-          )
-          .font(Design.Font.note)
-          .foregroundStyle(Color.vaporSecondary)
-          .accessibilityIdentifier(AccessibilityID.Setup.notifications)
-        }
+        GeneralSettings(
+          viewModel: viewModel,
+          startsAtLogin: Binding(
+            get: { setup.flow.startAtLogin }, set: { setup.setStartAtLogin($0) }),
+          offHint: "setup_start_at_login_off_detail",
+          startAtLoginID: AccessibilityID.Setup.startAtLogin,
+          languageID: AccessibilityID.Setup.language
+        ) {}
       }
     }
   }

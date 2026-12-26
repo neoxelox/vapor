@@ -12,7 +12,7 @@ struct ConfigurationIssueSection: View {
       RowGroup {
         HStack(alignment: .top, spacing: Design.Space.small) {
           IconImage(.warning)
-            .foregroundStyle(Color.vaporAccentText)
+            .foregroundStyle(Color.vaporAccent)
           VStack(alignment: .leading, spacing: 2) {
             Text(viewModel.localized("config_issue_settings_differ"))
               .accessibilityIdentifier(AccessibilityID.Overview.configurationIssue)

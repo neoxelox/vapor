@@ -123,7 +123,7 @@ private struct UnreadRulesSection: View {
         ForEach(unread.prefix(shownRows)) { row in
           HStack(alignment: .top, spacing: 10) {
             IconImage(.warning)
-              .foregroundStyle(Color.vaporAccentText)
+              .foregroundStyle(Color.vaporAccent)
             VStack(alignment: .leading, spacing: 3) {
               Text(row.shownFolder)
                 .lineLimit(1)

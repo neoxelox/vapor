@@ -132,7 +132,7 @@ private struct SidebarRow: View {
     HStack(spacing: 10) {
       IconImage(icon)
         .foregroundStyle(
-          count > 0 ? Color.vaporAccentText : isSelected ? Color.vaporAccent : Color.vaporIcon)
+          count > 0 || isSelected ? Color.vaporAccent : Color.vaporIcon)
       Text(title)
         .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
         .foregroundStyle(isSelected ? Color.vaporText : Color.vaporRowText)
@@ -140,9 +140,12 @@ private struct SidebarRow: View {
       Spacer(minLength: 0)
       if count > 0 {
         Text("\(count)")
-          .font(.system(size: 12, weight: .semibold))
+          .font(.system(size: 11, weight: .semibold))
           .monospacedDigit()
-          .foregroundStyle(Color.vaporAccentText)
+          .foregroundStyle(Color.vaporOnAccent)
+          .padding(.horizontal, 5)
+          .frame(minWidth: 18, minHeight: 18)
+          .background(Color.vaporAccent, in: Capsule(style: .continuous))
       }
     }
     .padding(.horizontal, 10)

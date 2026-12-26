@@ -157,12 +157,18 @@ struct VaporButtonStyle: ButtonStyle {
       .padding(.vertical, Design.Space.tight)
       .frame(minHeight: 28)
       .background(
-        configuration.isPressed || isUnderPointer && isEnabled
-          ? Color.vaporPressed : Color.vaporRaised,
+        ground(isLit: configuration.isPressed || isUnderPointer && isEnabled),
         in: Capsule(style: .continuous)
       )
       .contentShape(Capsule(style: .continuous))
       .onHover { isUnderPointer = $0 }
+  }
+
+  private func ground(isLit: Bool) -> Color {
+    if isDestructive {
+      return isLit ? .vaporLossPressed : .vaporLossGround
+    }
+    return isLit ? .vaporPressed : .vaporRaised
   }
 }
 

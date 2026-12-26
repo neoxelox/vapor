@@ -2,8 +2,8 @@ import SwiftUI
 import VaporCore
 import VaporShell
 
-/// What Settings asks before it changes a profile: a sheet with the whole
-/// warning for a one-way mode, and an alert for the rest.
+/// What Settings asks before it changes a profile: a sheet for a one-way mode,
+/// and an alert for the rest.
 private struct ProfileQuestions: ViewModifier {
   @ObservedObject var viewModel: AppShellViewModel
 
@@ -12,8 +12,9 @@ private struct ProfileQuestions: ViewModifier {
       .sheet(isPresented: isAskingForMode) {
         if case .mode(let question, let mode)? = viewModel.profilesPane.question {
           MirrorSheet(
-            viewModel: viewModel, mode: mode, places: places(of: question.profileId),
-            warning: question.text, confirmID: AccessibilityID.Settings.confirmQuestion,
+            viewModel: viewModel,
+            mirror: question.mirror ?? mirror(mode, of: question.profileId),
+            confirmID: AccessibilityID.Settings.confirmQuestion,
             cancelID: AccessibilityID.Settings.cancelQuestion,
             confirm: { viewModel.confirmProfileQuestion() },
             cancel: { viewModel.cancelProfileQuestion() })
@@ -110,11 +111,11 @@ private struct ProfileQuestions: ViewModifier {
     if case .remove = question { .destructive } else { nil }
   }
 
-  private func places(of profileId: String) -> MirrorPlaces {
+  private func mirror(_ mode: String, of profileId: String) -> OpenQuestion.Mirror {
     let profile = viewModel.settingsProfiles.first { $0.id == profileId }
-    return MirrorPlaces(
-      local: profile?.localRoot, cloud: profile?.cloudRoot,
-      providerKind: profile?.providerKind ?? "")
+    return OpenQuestion.Mirror(
+      mode: mode, localRoot: profile?.localRoot, cloudRoot: profile?.cloudRoot,
+      provider: profile?.providerKind ?? "")
   }
 }
 

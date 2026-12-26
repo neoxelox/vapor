@@ -2,11 +2,11 @@ import Foundation
 import VaporCore
 
 /// The short words of the app for a question, by its kind and what its
-/// evidence says. The answers keep the labels of the daemon.
+/// evidence says.
 public struct QuestionWords: Equatable, Sendable {
   public var title: String
-  /// `nil` when only the whole text of the daemon says what the question
-  /// is about: a kind that this build does not know, or a list of names.
+  /// Two sentences at most. `nil` when only the whole text of the daemon says
+  /// what the question is about, as for a kind that this build does not know.
   public var detail: String?
 }
 
@@ -19,13 +19,14 @@ extension AppShellViewModel {
       return words(forConflict: question, name: name)
     case VaporConstants.Decision.typeMismatch:
       guard let isFolderHere = question.isFolderOnThisDevice else {
-        return QuestionWords(title: localized("question_type_other_format", name))
+        return QuestionWords(title: localized("question_type"))
       }
       return QuestionWords(
-        title: localized(
-          isFolderHere ? "question_type_folder_format" : "question_type_file_format",
-          forKind: provider, name),
-        detail: localized("question_type_detail"))
+        title: localized("question_type"),
+        detail: sentences(
+          localized(
+            isFolderHere ? "question_type_folder_format" : "question_type_file_format",
+            forKind: provider, name), lossText(of: question)))
     case VaporConstants.Decision.unsyncableName:
       if question.isAboutTwoInTheCloud {
         return QuestionWords(
@@ -40,14 +41,22 @@ extension AppShellViewModel {
       return QuestionWords(
         title: localized("question_name_format", name), detail: localized("question_name_detail"))
     case VaporConstants.Decision.cloudOnlyFiles:
-      return QuestionWords(title: localized("question_cloud_only_format", name))
+      guard let first = question.namesInTheCloud.first else {
+        return QuestionWords(title: localized("question_cloud_only", forKind: provider))
+      }
+      let more = question.namesInTheCloud.count - 1
+      return QuestionWords(
+        title: localized(
+          more == 0 ? "question_cloud_only_one" : "question_cloud_only", forKind: provider),
+        detail: more == 0
+          ? localized("question_cloud_only_detail_one_format", forKind: provider, name, first)
+          : localized(
+            "question_cloud_only_detail_format", forKind: provider, name, first, Int64(more)))
     case VaporConstants.Decision.oneWayMode:
       guard let mirror = question.mirror else {
         return QuestionWords(title: localized("question_other"))
       }
-      return QuestionWords(
-        title: mirrorQuestion(mirror.mode, providerKind: mirror.provider),
-        detail: modeDetail(mirror.mode, providerKind: mirror.provider))
+      return words(for: mirror)
     case VaporConstants.Decision.rootMissing:
       return QuestionWords(
         title: localized("question_missing_format", folderName(of: question)),
@@ -81,8 +90,161 @@ extension AppShellViewModel {
     let nameIsFree = !versions.contains { $0.device == nil }
     return QuestionWords(
       title: localized("question_conflict"),
-      detail: localized(
-        nameIsFree ? "question_conflict_gone_format" : "question_conflict_format", name))
+      detail: sentences(
+        localized(nameIsFree ? "question_conflict_gone_format" : "question_conflict_format", name),
+        lossText(of: question)))
+  }
+
+  private func sentences(_ first: String, _ second: String?) -> String {
+    [first, second].compactMap { $0 }.joined(separator: " ")
+  }
+
+  /// The question before a mirror. A folder with no file in it makes the
+  /// other one lose every file, so that comes first. Another reason of the
+  /// daemon to ask stands before the plain words.
+  public func words(for mirror: OpenQuestion.Mirror) -> QuestionWords {
+    let isPull = mirror.mode == VaporConstants.SyncModes.pullOnly
+    func text(_ pull: String, _ push: String) -> String {
+      localized(isPull ? pull : push, forKind: mirror.provider)
+    }
+    if mirror.sourceIsEmpty {
+      let isDisk = CloudPlace(providerKind: mirror.provider) == .disk
+      return QuestionWords(
+        title: text("mirror_pull_empty_title", "mirror_push_empty_title"),
+        detail: sentences(
+          text("mirror_pull_empty_detail", "mirror_push_empty_detail"),
+          localized(isPull && isDisk ? "mirror_right_disk" : "mirror_right_folder")))
+    }
+    let detail = text("mirror_pull_detail", "mirror_push_detail")
+    let reason =
+      switch mirror.asksAgain {
+      case nil: String?.none
+      case VaporConstants.Decision.anotherFolder:
+        text("mirror_pull_another_folder", "mirror_push_another_folder")
+      default: text("mirror_pull_cannot_tell", "mirror_push_cannot_tell")
+      }
+    return QuestionWords(
+      title: text("mirror_pull_title", "mirror_push_title"),
+      detail: reason.map { sentences($0, detail) } ?? detail)
+  }
+
+  public func answerTitle(of mirror: OpenQuestion.Mirror) -> String {
+    localized(mirror.sourceIsEmpty ? "mirror_replace_anyway" : "mirror_replace")
+  }
+
+  // MARK: What a question shows
+
+  /// "On this Mac" with no kind, and else where the cloud of the kind is.
+  public func side(ofKind kind: String?) -> String {
+    kind.map { localized("side_cloud", forKind: $0) } ?? localized("side_mac")
+  }
+
+  /// The side of the one file that a question is about.
+  public func kindOfTheSide(of question: OpenQuestion) -> String? {
+    question.isAboutTheCloudFolder || question.isAboutTwoInTheCloud
+      || question.kind == VaporConstants.Decision.cloudOnlyFiles
+      ? providerKind(of: question) ?? "" : nil
+  }
+
+  public func places(of question: OpenQuestion) -> ProfilePlaces? {
+    profileSelection.profiles?.first { $0.id == question.profileId }.map(places(of:))
+  }
+
+  /// The one version that changed after all others. Two versions of one
+  /// moment have no newer one.
+  public func newestVersion(of question: OpenQuestion) -> ConflictVersion? {
+    guard let newest = question.versions.compactMap(\.modifiedAt).max() else {
+      return nil
+    }
+    let versions = question.versions.filter { $0.modifiedAt == newest }
+    return versions.count == 1 ? versions[0] : nil
+  }
+
+  /// The answers that keep one of the things on the card, which a click
+  /// selects. With fewer than two there is nothing to select.
+  public func choices(of question: OpenQuestion) -> [OpenQuestion.Option] {
+    let choices =
+      switch question.kind {
+      case VaporConstants.Decision.conflict:
+        question.options.filter { question.version(keptBy: $0) != nil }
+      case VaporConstants.Decision.typeMismatch where question.isFolderOnThisDevice != nil:
+        question.options.filter {
+          [VaporConstants.Decision.preferLocal, VaporConstants.Decision.preferCloud]
+            .contains($0.key)
+        }
+      default: [OpenQuestion.Option]()
+      }
+    return choices.count > 1 ? choices : []
+  }
+
+  /// The one that is selected at the start: the newest version, and of a
+  /// file and a folder the folder, because it can hold more.
+  public func proposal(of question: OpenQuestion) -> OpenQuestion.Option? {
+    let choices = choices(of: question)
+    let newest = newestVersion(of: question)
+    return choices.first {
+      question.kind == VaporConstants.Decision.conflict
+        ? newest != nil && question.version(keptBy: $0) == newest
+        : question.isFolder(onThisDevice: $0.key == VaporConstants.Decision.preferLocal)
+    } ?? choices.first
+  }
+
+  /// The answers with a button of their own, the main one last.
+  public func answers(to question: OpenQuestion) -> [OpenQuestion.Option] {
+    let choices = choices(of: question)
+    let others = question.options.filter { option in !choices.contains { $0.key == option.key } }
+    guard let main = mainAnswer(to: question) else {
+      return others
+    }
+    return others.filter { $0.key != main.key } + [main]
+  }
+
+  /// `nil` when a selected thing is the answer, and for a kind that this
+  /// build does not know: it has no reason to put one before the others.
+  public func mainAnswer(to question: OpenQuestion) -> OpenQuestion.Option? {
+    guard choices(of: question).isEmpty else {
+      return nil
+    }
+    let key: String? =
+      switch question.kind {
+      case VaporConstants.Decision.cloudOnlyFiles: VaporConstants.Decision.remove
+      case VaporConstants.Decision.typeMismatch: VaporConstants.Decision.keepBoth
+      default: nil
+      }
+    return question.options.first { $0.key == key }
+      ?? (question.options.count == 1 ? question.options.first : nil)
+  }
+
+  /// The files of a question that the Finder can show.
+  public func filesToShow(of question: OpenQuestion) -> [URL] {
+    switch question.kind {
+    case VaporConstants.Decision.conflict:
+      question.versions.map(\.url)
+    case VaporConstants.Decision.typeMismatch, VaporConstants.Decision.unsyncableName:
+      kindOfTheSide(of: question) == nil
+        ? question.path.map { [URL(filePath: $0)] } ?? [] : []
+    default: []
+    }
+  }
+
+  /// The row of Activity about a question: its title, and whether it still
+  /// waits. `nil` for a question of an earlier start of the app.
+  public func words(for event: TimelineEvent) -> QuestionWords? {
+    guard event.kind == VaporConstants.TimelineKind.decision.rawValue,
+      let question = askedQuestions.values.first(where: {
+        $0.profileId == event.profileId && event.message.contains($0.text)
+      })
+    else {
+      return nil
+    }
+    let profile = profileSelection.profiles?.first { $0.id == question.profileId }
+    let name =
+      question.holdsTheProfile ? profile?.name : question.path.map(Self.name(of:))
+    return QuestionWords(
+      title: words(for: question).title,
+      detail: waitingQuestions.contains(question.id)
+        ? localized("activity_question_waits_format", name ?? "")
+        : localized("activity_question_over"))
   }
 
   /// The sync folder that a question is about.
@@ -119,7 +281,7 @@ extension AppShellViewModel {
       case .nothing:
         return nil
       }
-    case VaporConstants.Decision.typeMismatch:
+    case VaporConstants.Decision.typeMismatch where question.isFolderOnThisDevice != nil:
       return loss == .trash ? localized("loss_trash") : localized("loss_for_good")
     default:
       return nil
@@ -131,7 +293,29 @@ extension AppShellViewModel {
     [lossText(of: question), localized("cannot_undo")].compactMap { $0 }.joined(separator: " ")
   }
 
+  /// Its button.
+  public func confirmTitle(of answer: DecisionsPane.Answer) -> String {
+    choices(of: answer.question).isEmpty
+      ? shortTitle(of: answer.option, in: answer.question) : localized("answer_keep_selected")
+  }
+
   // MARK: The answers
+
+  /// The title on a button. The words of the daemon for some answers are a
+  /// sentence, and the card says the rest of it.
+  public func shortTitle(of option: OpenQuestion.Option, in question: OpenQuestion) -> String {
+    if let mirror = question.mirror {
+      return answerTitle(of: mirror)
+    }
+    let isOne = question.namesInTheCloud.count == 1
+    return switch (question.kind, option.key) {
+    case (VaporConstants.Decision.cloudOnlyFiles, VaporConstants.Decision.remove):
+      localized(isOne ? "answer_remove_it" : "answer_remove_them")
+    case (VaporConstants.Decision.cloudOnlyFiles, VaporConstants.Decision.keep):
+      localized(isOne ? "answer_keep_it" : "answer_keep_them")
+    default: title(of: option, in: question)
+    }
+  }
 
   /// The daemon words an answer for every system and every provider: "This
   /// Device", and "the Cloud". The app knows both better.

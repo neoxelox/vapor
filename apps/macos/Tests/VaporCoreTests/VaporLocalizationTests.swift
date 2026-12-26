@@ -198,5 +198,5 @@ func theCloudHasTheWordsOfItsProvider() {
       == ["Deleted on the disk", "Deleted in Google Drive", "Deleted in the cloud"])
   // At the start of a sentence, and in a title.
   #expect(texts("stats_verdict_cloud_refuses").first == "The disk is busy")
-  #expect(texts("origin_cloud") == ["On the Disk", "In Google Drive", "In the Cloud"])
+  #expect(texts("origin_cloud") == ["On the disk", "In Google Drive", "In the cloud"])
 }

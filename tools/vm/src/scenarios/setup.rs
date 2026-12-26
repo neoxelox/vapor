@@ -86,7 +86,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V124",
             name: "setup-one-way-cancel",
-            proves: "pull-only under Advanced asks its warning after Start, Enable Pull-Only after its Cancel shows the warning again, and Cancel there then Use Two-Way gives a profile that syncs two-way",
+            proves: "pull-only under Advanced asks its warning after Start, Enable Pull Only after its Cancel shows the warning again, and Cancel there then Use Two-Way gives a profile that syncs two-way",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: one_way_cancel,
         },
@@ -130,6 +130,7 @@ pub(super) const CLOUD_RESULT: &str = "id=setup.cloud-result";
 pub(super) const ADVANCED: &str = "id=setup.advanced";
 const SUMMARY_MODE: &str = "id=setup.summary-mode";
 const START_AT_LOGIN: &str = "id=setup.start-at-login";
+const SETUP_LANGUAGE: &str = "id=setup.language";
 const USE_TWO_WAY: &str = "id=setup.use-two-way";
 /// The two buttons of the warning of a one-way mode. Their text is the
 /// description of the button, not its title.
@@ -473,6 +474,7 @@ fn filesystem(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_start_title", &[])?;
     let switch = ctx.app().wait_for(START_AT_LOGIN, Some(SETUP_WINDOW))?;
     ensure!(switch.is_on(), "Start Vapor at login is off at first");
+    ctx.app().wait_for(SETUP_LANGUAGE, Some(SETUP_WINDOW))?;
     ctx.shot("start")?;
     nothing_set_up(ctx)?;
 
@@ -798,16 +800,11 @@ fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     choose_mode(ctx, PULL_ONLY, "advanced")?;
     go_on(ctx)?;
     wait_step(ctx, "setup_start_title", &[])?;
-    let summary = format!(
-        "{}: {}",
-        ctx.copy.get("profiles_settings_mode_pull_only")?,
-        ctx.copy.get("setup_mode_pull_only_detail")?
-    );
-    wait_shows(ctx, SUMMARY_MODE, &summary)?;
+    wait_shows(ctx, SUMMARY_MODE, ctx.copy.get("setup_start_pull_only")?)?;
     ctx.shot("start-with-pull-only")?;
 
     go_on(ctx)?;
-    let mode = ctx.copy.get("profiles_settings_mode_pull_only")?;
+    let mode = ctx.copy.get("mode_title_pull_only")?;
     let enable = text(ctx, "mirror_enable_format", &[mode])?;
     ctx.app().wait(
         ONE_WAY_ENABLE,
@@ -833,9 +830,9 @@ fn one_way_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_shows(ctx, MESSAGE, ctx.copy.get("setup_one_way_waits_detail")?)?;
     ctx.shot("after-cancel")?;
 
-    // "Enable Pull-Only" shows the warning again, and its Cancel keeps
+    // "Enable Pull Only" shows the warning again, and its Cancel keeps
     // the profile waiting.
-    let mode = ctx.copy.get("profiles_settings_mode_pull_only")?;
+    let mode = ctx.copy.get("mode_title_pull_only")?;
     let again = text(ctx, "mirror_enable_format", &[mode])?;
     wait_shows(ctx, ONE_WAY_ENABLE_AGAIN, &again)?;
     ctx.app().click(ONE_WAY_ENABLE_AGAIN, Some(SETUP_WINDOW))?;

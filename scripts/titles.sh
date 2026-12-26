@@ -20,6 +20,9 @@ from pathlib import Path
 # A short word takes a capital only as a part of a verb: "Sign In to
 # Google Drive", but "Show in Finder". A new verb of this kind goes here.
 PHRASAL_VERBS = {"set up", "sign in", "sign out", "start up", "turn off", "turn on"}
+# The three directions of a profile are values that stand in a pop-up, in a
+# list, and in a sentence, with the same words in each (owner, 2026-12-26).
+VALUES = {f"profiles_settings_mode_{mode}" for mode in ("two_way", "pull_only", "push_only")}
 LOWERCASE = set(
     "a an the and but or nor for yet so as to at by from in into of off on onto out over up with".split()
 )
@@ -128,7 +131,11 @@ for path, source in sources.items():
 
 if not controls:
     sys.exit("[lint] scripts/titles.sh found no control in apps/macos/Sources: bring CONTROL up to date.")
-wrong = {key: where for key, where in titles.items() if title(catalog[key]) != catalog[key]}
+wrong = {
+    key: where
+    for key, where in titles.items()
+    if key not in VALUES and title(catalog[key]) != catalog[key]
+}
 for key, where in wrong.items():
     print(f'[lint] {where}: the title "{catalog[key]}" ({key}) must be "{title(catalog[key])}"')
 if wrong:

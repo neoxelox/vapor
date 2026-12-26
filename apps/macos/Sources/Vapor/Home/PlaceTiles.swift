@@ -12,11 +12,12 @@ struct PlaceTiles: View {
 
   var body: some View {
     let hint = viewModel.localized("profiles_settings_show_in_finder")
+    let names = viewModel.places(of: profile)
     // With no sign between them the two cards are whole.
     let hole = sign == nil ? 0 : Self.hole
     VStack(spacing: Design.Space.medium) {
       PlaceTile(
-        name: name(of: profile.localRoot), place: viewModel.localized("place_mac"),
+        name: names.local, place: viewModel.localized("place_mac"),
         path: profile.localRoot, opensInFinder: true, hint: hint,
         bite: CardBite(edge: .bottom, radius: hole),
         identifier: AccessibilityID.Overview.profileLocalFolder(profile.id)
@@ -26,7 +27,7 @@ struct PlaceTiles: View {
           .offset(x: -2, y: -6)
       }
       PlaceTile(
-        name: name(of: profile.cloudRoot),
+        name: names.cloud,
         place: viewModel.placeName(forKind: profile.providerKind), path: profile.cloudRoot,
         opensInFinder: VaporConstants.Provider.isFolderOnADisk(profile.providerKind), hint: hint,
         bite: CardBite(edge: .top, radius: hole),
@@ -45,13 +46,16 @@ struct PlaceTiles: View {
 
   /// The round hole in the two cards, and the sign in it.
   private static let hole: CGFloat = 16
-  private static let signSize: CGFloat = 13
+  private static let signSize: CGFloat = 20
+
+  /// A small sign between two large icons, so it is darker than they are.
+  private static let signColor = Color.vaporText.opacity(0.8)
 
   private var sign: Pictogram? {
     let state = viewModel.homeState
     return switch state.syncState {
     case .idle where state.cause != .cloudIsAway: .check
-    case .syncing, .throttled: .turning
+    case .syncing, .throttled: .sync
     case .paused: .pause
     default: nil
     }
@@ -60,27 +64,18 @@ struct PlaceTiles: View {
   @ViewBuilder private var knot: some View {
     if let sign {
       Group {
-        if sign == .turning {
-          TurningRing(size: Self.signSize, isOnScreen: isOnScreen)
+        if sign == .sync {
+          TurningArrows(size: Self.signSize, color: Self.signColor, isOnScreen: isOnScreen)
         } else {
           IconImage(sign, size: Self.signSize)
         }
       }
-      .foregroundStyle(Color.vaporIcon)
+      .foregroundStyle(Self.signColor)
       .transition(.scale.combined(with: .opacity))
       // The headline says it.
       .accessibilityHidden(true)
       .allowsHitTesting(false)
     }
-  }
-
-  /// The top of an account has no name of its own.
-  private func name(of path: String?) -> String {
-    guard let path else {
-      return viewModel.localized("profiles_settings_folder_not_set")
-    }
-    let name = AppShellViewModel.name(of: path)
-    return name == "/" ? viewModel.providerName(forKind: profile.providerKind) : name
   }
 }
 

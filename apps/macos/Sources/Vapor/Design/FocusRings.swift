@@ -8,6 +8,16 @@ extension View {
   func focusRingsForTheKeyboard() -> some View {
     modifier(FocusRingsForTheKeyboard())
   }
+
+  /// The ring around the control under the arrow keys, in a place that takes
+  /// them itself.
+  func keyMark(_ isMarked: Bool, radius: CGFloat) -> some View {
+    overlay {
+      if isMarked {
+        squircle(radius).strokeBorder(Color.vaporAccent, lineWidth: 1.5).padding(-2.5)
+      }
+    }
+  }
 }
 
 private struct FocusRingsForTheKeyboard: ViewModifier {

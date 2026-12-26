@@ -76,9 +76,11 @@ struct CannotSyncSection: View {
             .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncCount)
         }
         Spacer()
-        Button(viewModel.localized("diagnostics_try_again_now")) { viewModel.tryAgainNow() }
-          .disabled(!viewModel.state.daemonIsReachable || viewModel.homeState.scanIsRunning)
-          .accessibilityIdentifier(AccessibilityID.Diagnostics.tryAgainNow)
+        if viewModel.homeState.canSyncNow {
+          Button(viewModel.localized("diagnostics_try_again_now")) { viewModel.tryAgainNow() }
+            .disabled(viewModel.homeState.scanIsRunning)
+            .accessibilityIdentifier(AccessibilityID.Diagnostics.tryAgainNow)
+        }
       }
       ActionFailureNotice(
         viewModel: viewModel, actions: [.syncNow], profile: viewModel.selectedProfile?.id)

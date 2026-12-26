@@ -63,19 +63,10 @@ struct ReviewView: View {
 
   private func list(of questions: [OpenQuestion], refused: [DecisionsPane.Refused]) -> some View {
     PageScroll {
-      LazyVStack(spacing: 0) {
+      LazyVStack(spacing: Design.Space.medium) {
         ForEach(refused) { ActionFailureText(viewModel: viewModel, failure: $0.failure) }
         ForEach(questions) { question in
           QuestionCard(viewModel: viewModel, question: question)
-            .padding(.vertical, Design.Space.huge)
-            // Several questions stand under each other, and a line is enough
-            // between two of them.
-            .overlay(alignment: .top) {
-              if question.id != questions.first?.id {
-                Hairline()
-              }
-            }
-            .padding(.top, question.id == questions.first?.id ? -Design.Space.large : 0)
             .transition(.scale(scale: 0.94).combined(with: .opacity))
         }
       }

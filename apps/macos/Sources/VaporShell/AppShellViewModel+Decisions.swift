@@ -77,6 +77,15 @@ extension AppShellViewModel {
     }
   }
 
+  /// A read with no list is one of a daemon that has no question, or that
+  /// gave no answer.
+  func remember(_ list: OpenQuestionList?) {
+    waitingQuestions = Set(list?.questions.map(\.id) ?? [])
+    for question in list?.questions ?? [] where askedQuestions[question.text] != question {
+      askedQuestions[question.text] = question
+    }
+  }
+
   private func show(_ result: Result<OpenQuestionList, any Error>) {
     decisions.isReading = false
     if decisions.readsAgain {
@@ -101,7 +110,8 @@ extension AppShellViewModel {
   /// runs only after `confirmAnswer`.
   public func answer(_ question: OpenQuestion, with option: OpenQuestion.Option) {
     let answer = DecisionsPane.Answer(question: question, option: option)
-    if option.loss == .permanent {
+    // The card of a mirror has its whole warning, so a click is the yes.
+    if option.loss == .permanent, question.mirror == nil {
       decisions.unconfirmed = answer
     } else {
       run(answer)

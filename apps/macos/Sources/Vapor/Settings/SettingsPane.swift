@@ -104,9 +104,14 @@ private struct SettingsHome: View {
       ConfigurationIssueSection(viewModel: viewModel)
       profiles
       RemovedProfileSection(viewModel: viewModel)
-      RowGroup {
-        StartAtLoginSettings(viewModel: viewModel)
-        LanguageSettings(viewModel: viewModel)
+      GeneralSettings(
+        viewModel: viewModel,
+        startsAtLogin: Binding(
+          get: { viewModel.state.autoLaunchEnabled }, set: { _ in viewModel.toggleAutoLaunch() }),
+        offHint: "start_at_login_off_hint", startAtLoginID: AccessibilityID.Settings.autoLaunch,
+        languageID: AccessibilityID.Settings.language
+      ) {
+        AppearanceRow(viewModel: viewModel)
       }
       RowGroup {
         link(
@@ -156,12 +161,11 @@ private struct SettingsHome: View {
         VStack(alignment: .leading, spacing: 1) {
           Text(profile.name)
             .font(Design.Font.section)
-          Text(viewModel.places(of: profile))
-            .font(Design.Font.note)
-            .foregroundStyle(Color.vaporSecondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          PlacesLine(viewModel: viewModel, profile: profile)
         }
-        .lineLimit(1)
-        .truncationMode(.middle)
+        .layoutPriority(1)
         Spacer(minLength: Design.Space.medium)
         // What is as it should be has no word here.
         if !viewModel.isAsItShouldBe(profile) {
@@ -216,56 +220,5 @@ private struct SettingsHome: View {
         .foregroundStyle(Color.vaporIcon)
     }
     .accessibilityIdentifier(identifier)
-  }
-}
-
-/// The start-at-login switch with what belongs to it: why the last change
-/// did not work, and that macOS blocks the login item.
-private struct StartAtLoginSettings: View {
-  @ObservedObject var viewModel: AppShellViewModel
-
-  var body: some View {
-    let isOn = viewModel.state.autoLaunchEnabled
-    SwitchRow(
-      title: viewModel.localized("settings_start_at_login"),
-      caption: viewModel.localized(
-        isOn ? "settings_start_at_login_detail" : "start_at_login_off_hint"),
-      captionID: isOn ? "" : AccessibilityID.Notice.startAtLoginOff,
-      identifier: AccessibilityID.Settings.autoLaunch,
-      isOn: Binding(get: { isOn }, set: { _ in viewModel.toggleAutoLaunch() }))
-    ActionFailureNotice(viewModel: viewModel, actions: [.startAtLogin, .bootstrap])
-    LoginItemNote(viewModel: viewModel)
-  }
-}
-
-/// The languages that the app has, each by the name that it has in itself.
-private struct LanguageSettings: View {
-  @ObservedObject var viewModel: AppShellViewModel
-
-  var body: some View {
-    LabeledContent(viewModel.localized("settings_language")) {
-      Picker(viewModel.localized("settings_language"), selection: languageBinding) {
-        ForEach(viewModel.availableLanguageCodes, id: \.self) { code in
-          Text(name(of: code)).tag(code)
-        }
-      }
-      .rowPicker()
-      .accessibilityIdentifier(AccessibilityID.Settings.language)
-    }
-    ActionFailureNotice(viewModel: viewModel, actions: [.language])
-  }
-
-  private func name(of code: String) -> String {
-    let locale = Locale(identifier: code)
-    return locale.localizedString(forIdentifier: code)?.capitalized(with: locale) ?? code
-  }
-
-  private var languageBinding: Binding<String> {
-    Binding(
-      // The language in use: the one of `vapor.json` can have no catalog,
-      // and then no item of the picker is its own.
-      get: { viewModel.state.effectiveLanguageCode },
-      set: { viewModel.setLanguage($0) }
-    )
   }
 }

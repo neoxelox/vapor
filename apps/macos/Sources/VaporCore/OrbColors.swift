@@ -1,8 +1,8 @@
 import Foundation
 
 /// The orb that stands for a profile. Its colours come from the id of the
-/// profile alone, so an orb is the same after each start and on each
-/// device, and no file keeps it.
+/// profile, so an orb is the same after each start and on each device, and no
+/// file keeps it. Only the choice of a person is in the memory of the app.
 ///
 /// It is a ball of the material of the Vapor mark. Every orb has the same
 /// light: a soft shine from the upper left, a broad deep valley, and an
@@ -19,12 +19,38 @@ public struct OrbColors: Equatable, Hashable, Sendable {
   let chroma: Double
   let lift: Double
 
-  private static let harmonies = [
-    OrbColors(238, -26), OrbColors(194, -20), OrbColors(4, -16), OrbColors(346, -22),
-    OrbColors(160, -24), OrbColors(92, 10, chroma: 0.95, lift: 0.1),
-    OrbColors(255, 10, chroma: 0.16, lift: 0.05), OrbColors(270, 24), OrbColors(292, 26),
-    OrbColors(324, 24), OrbColors(134, -18), OrbColors(70, 10, chroma: 0.05, lift: -0.1),
+  /// Each one by the name that the memory of the app keeps. Their order gives
+  /// a profile its orb, so it stays as it is.
+  private static let named: [Choice] = [
+    Choice("sky", OrbColors(238, -26)), Choice("lagoon", OrbColors(194, -20)),
+    Choice("cherry", OrbColors(4, -16)), Choice("rose", OrbColors(346, -22)),
+    Choice("emerald", OrbColors(160, -24)),
+    Choice("honey", OrbColors(92, 10, chroma: 0.95, lift: 0.1)),
+    Choice("mist", OrbColors(255, 10, chroma: 0.16, lift: 0.05)),
+    Choice("ocean", OrbColors(270, 24)), Choice("violet", OrbColors(292, 26)),
+    Choice("orchid", OrbColors(324, 24)), Choice("leaf", OrbColors(134, -18)),
+    Choice("graphite", OrbColors(70, 10, chroma: 0.05, lift: -0.1)),
   ]
+  private static let harmonies = named.map(\.colors)
+
+  /// One orb that a person can choose.
+  public struct Choice: Identifiable, Sendable {
+    public let id: String
+    public let colors: OrbColors
+
+    fileprivate init(_ id: String, _ colors: OrbColors) {
+      self.id = id
+      self.colors = colors
+    }
+  }
+
+  /// Every orb around the circle of the hues, from red to pink, and then the
+  /// ones with nearly no colour.
+  public static let choices = named.sorted { $0.colors.place < $1.colors.place }
+
+  private var place: Double {
+    (chroma < 0.5 ? 360 : 0) + (hue + 20).truncatingRemainder(dividingBy: 360)
+  }
 
   private init(_ hue: Double, _ turn: Double, chroma: Double = 1, lift: Double = 0) {
     self.hue = hue
@@ -33,13 +59,20 @@ public struct OrbColors: Equatable, Hashable, Sendable {
     self.lift = lift
   }
 
-  /// The orbs of several profiles. Each one has the colours of its id,
-  /// unless a profile before it has them: it then takes the next ones that
-  /// are free, so that nobody confuses two orbs that stand together. After
-  /// the last harmony they come again, each time turned a little.
-  public static func all(for ids: [String]) -> [String: OrbColors] {
-    var taken: Set<OrbColors> = []
+  /// The orbs of several profiles. One that a person chose, by its name in
+  /// `chosen`, stays. Each other one has the colours of its id, unless
+  /// another profile has them: it then takes the next ones that are free, so
+  /// that nobody confuses two orbs that stand together. After the last
+  /// harmony they come again, each time turned a little. A name that this
+  /// build does not know is no choice.
+  public static func all(
+    for ids: [String], chosen: [String: String] = [:]
+  ) -> [String: OrbColors] {
     var orbs: [String: OrbColors] = [:]
+    for id in ids {
+      orbs[id] = named.first { $0.id == chosen[id] }?.colors
+    }
+    var taken = Set(orbs.values)
     for id in ids where orbs[id] == nil {
       let first = Int(hash(id)) % harmonies.count
       let turned = Double(taken.count / harmonies.count) * 13

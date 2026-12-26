@@ -277,23 +277,28 @@ extension AppShellViewModel {
 
   // MARK: Names
 
-  /// The two places of a profile in one line, with the way that the
-  /// changes go.
-  public func places(of profile: SyncProfile) -> String {
-    let unset = localized("profiles_settings_folder_not_set")
-    let local = profile.localRoot.map(Self.name(of:))
-    let folder = profile.cloudRoot.map(Self.name(of:))
-    // Two folders of one name need another word for the second one.
-    let cloud =
-      VaporConstants.Provider.isFolderOnADisk(profile.providerKind) && folder != local
-      ? folder ?? unset : shortProviderName(forKind: profile.providerKind)
+  /// The names of the two folders of a profile, and the two in words, with
+  /// the way that the changes go.
+  public func places(of profile: SyncProfile) -> ProfilePlaces {
+    func name(of path: String?) -> String {
+      guard let path else {
+        return localized("profiles_settings_folder_not_set")
+      }
+      let name = Self.name(of: path)
+      // The top of an account has no name of its own.
+      return name == "/" ? providerName(forKind: profile.providerKind) : name
+    }
+    let local = name(of: profile.localRoot)
+    let cloud = name(of: profile.cloudRoot)
     let key =
       switch profile.syncMode {
       case VaporConstants.SyncModes.pullOnly: "profile_places_pull_format"
       case VaporConstants.SyncModes.pushOnly: "profile_places_push_format"
       default: "profile_places_format"
       }
-    return localized(key, local ?? unset, cloud)
+    return ProfilePlaces(
+      local: local, cloud: cloud,
+      spoken: localized(key, forKind: profile.providerKind, local, cloud))
   }
 
   /// The last name of a path, which is what a person calls a folder. The
@@ -313,11 +318,5 @@ extension AppShellViewModel {
   /// What the app calls the folder that is not on this Mac.
   public func placeName(forKind kind: String) -> String {
     localized("place_cloud", forKind: kind)
-  }
-
-  /// The same where there is room for a word or two.
-  public func shortProviderName(forKind kind: String) -> String {
-    VaporConstants.Provider.isFolderOnADisk(kind)
-      ? localized("provider_filesystem_short") : providerName(forKind: kind)
   }
 }

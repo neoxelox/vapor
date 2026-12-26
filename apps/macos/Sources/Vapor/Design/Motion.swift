@@ -70,6 +70,29 @@ extension View {
 
 // MARK: The button that reads something again
 
+/// How the two arrows turn. They look the same after a half turn, so each
+/// step is one: the first gets faster, the last gets slower, and the ones
+/// between them go on at the speed that these two meet.
+enum HalfTurn {
+  /// The seconds of the first and of the last step, and of the others.
+  static let end = 0.45
+  static let between = 0.36
+  static let faster = Curve(x1: 0.45, y1: 0, x2: 0.76, y2: 0.7)
+  static let slower = Curve(x1: 0.24, y1: 0.3, x2: 0.55, y2: 1)
+
+  struct Curve {
+    let x1: Double
+    let y1: Double
+    let x2: Double
+    let y2: Double
+
+    var animation: Animation { .timingCurve(x1, y1, x2, y2, duration: HalfTurn.end) }
+    var timing: CAMediaTimingFunction {
+      CAMediaTimingFunction(controlPoints: Float(x1), Float(y1), Float(x2), Float(y2))
+    }
+  }
+}
+
 /// The two arrows that run in a circle. A press turns them while the work
 /// runs, one whole turn at least, and they stop where they stood. Until then
 /// the button is off.
@@ -89,12 +112,6 @@ struct RefreshButton: View {
   @State private var angle = 0.0
   /// `isWorking` as the turn under way sees it.
   @State private var workRuns = false
-
-  /// The arrows look the same after a half turn, so each step is one: the
-  /// first gets faster, the last gets slower, and the ones between them go
-  /// on at the speed that these two meet.
-  private static let ends = 0.45
-  private static let between = 0.36
 
   var body: some View {
     Button {
@@ -121,11 +138,11 @@ struct RefreshButton: View {
         return
       }
       defer { isTurning = false }
-      await turn(.timingCurve(0.45, 0, 0.76, 0.7, duration: Self.ends), seconds: Self.ends)
+      await turn(HalfTurn.faster.animation, seconds: HalfTurn.end)
       while workRuns, !Task.isCancelled {
-        await turn(.linear(duration: Self.between), seconds: Self.between)
+        await turn(.linear(duration: HalfTurn.between), seconds: HalfTurn.between)
       }
-      await turn(.timingCurve(0.24, 0.3, 0.55, 1, duration: Self.ends), seconds: Self.ends)
+      await turn(HalfTurn.slower.animation, seconds: HalfTurn.end)
     }
   }
 

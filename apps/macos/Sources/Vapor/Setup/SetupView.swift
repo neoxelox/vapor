@@ -76,10 +76,11 @@ struct SetupView: View {
     ) {
       if let oneWay = flow.oneWay {
         MirrorSheet(
-          viewModel: viewModel, mode: flow.mode,
-          places: MirrorPlaces(
-            local: flow.chosenLocal, cloud: flow.chosenCloud, providerKind: flow.providerId ?? ""),
-          warning: oneWay.question.text, confirmID: AccessibilityID.Setup.oneWayEnable,
+          viewModel: viewModel,
+          mirror: oneWay.question.mirror
+            ?? OpenQuestion.Mirror(
+              mode: flow.mode, localRoot: flow.chosenLocal, cloudRoot: flow.chosenCloud,
+              provider: flow.providerId ?? ""), confirmID: AccessibilityID.Setup.oneWayEnable,
           cancelID: AccessibilityID.Setup.oneWayCancel,
           confirm: { setup.enableOneWay() }, cancel: { setup.declineOneWay() })
       }
@@ -333,8 +334,9 @@ struct SetupView: View {
       if flow.oneWay?.declined == true {
         return viewModel.localized("setup_one_way_waits_detail")
       }
-      return viewModel.localized(
-        flow.before == nil ? "setup_add_message" : "setup_change_message")
+      return flow.before == nil
+        ? viewModel.modePromise(flow.mode, providerKind: flow.providerId)
+        : viewModel.localized("setup_change_message")
     }
   }
 }
@@ -363,7 +365,7 @@ struct SetupProblem: View {
   var body: some View {
     HStack(alignment: .top, spacing: 6) {
       IconImage(.attention, size: 15)
-        .foregroundStyle(Color.vaporAccentText)
+        .foregroundStyle(Color.vaporAccent)
       Text(text)
         .fixedSize(horizontal: false, vertical: true)
         .textSelection(.enabled)

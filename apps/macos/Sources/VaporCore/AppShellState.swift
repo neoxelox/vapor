@@ -343,6 +343,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
     daemonIsReachable && !profiles.isEmpty
   }
 
+  /// A person can start a sync by hand.
+  public var canSyncNow: Bool { canSync && !isPaused }
+
   /// A pause of the user holds a profile.
   public var isPaused: Bool {
     profiles.contains(where: \.isPaused)
