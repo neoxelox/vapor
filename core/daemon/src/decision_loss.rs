@@ -299,9 +299,7 @@ mod tests {
         for mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
             offered.push((KIND_ROOT_REPLACED, replaced_options(mode).to_vec()));
         }
-        for mode in [SyncMode::PullOnly, SyncMode::PushOnly] {
-            offered.push((KIND_ONE_WAY_MODE, crate::one_way::options(mode).to_vec()));
-        }
+        offered.push((KIND_ONE_WAY_MODE, crate::one_way::options().to_vec()));
         for one in [true, false] {
             offered.push((
                 KIND_TYPE_MISMATCH,

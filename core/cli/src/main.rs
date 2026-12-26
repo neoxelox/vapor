@@ -1494,10 +1494,11 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 &path,
                 &storage,
                 &request,
-                interactive.then_some(profiles_cmd::Terminal {
-                    prompter: &mut prompter,
+                profiles_cmd::Asks {
+                    prompter: interactive
+                        .then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
                     look: &mut cloud_cmd::ask,
-                }),
+                },
                 std::time::SystemTime::now(),
             );
             let outcome = match added {
@@ -1836,6 +1837,7 @@ fn change_profile(
             config_path,
             &profiles_cmd::ProfileStorage::of_this_install(),
             id,
+            &mut cloud_cmd::ask,
             std::time::SystemTime::now(),
         ) {
             Ok(question) => outcome.question = question,

@@ -9509,7 +9509,8 @@ mod tests {
     }
 
     /// The yes to a mirror as a command records it: with what a look at the
-    /// folder that the mirror copies from finds now.
+    /// folder that the mirror copies from finds now. When nothing in it syncs, this is
+    /// the yes of a caller that does not name what the user read.
     fn record_a_yes(
         database: &mut DurableStateDb,
         mode: SyncMode,
@@ -9518,37 +9519,39 @@ mod tests {
         rules: &EventPathFilterOptions,
         now: SystemTime,
     ) {
-        let yes = crate::one_way::take_a_yes(
+        use crate::one_way;
+        let look = || {
+            crate::mirror_source::look_for_a_yes(
+                mode,
+                local_root,
+                Some(Path::new(cloud_root)),
+                rules,
+                || panic!("the cloud is a folder on this device"),
+            )
+        };
+        let record = |database: &mut DurableStateDb| {
+            one_way::acknowledge(database, mode, local_root, "filesystem", cloud_root, now)
+        };
+        let yes = one_way::take_a_yes(
             database,
-            crate::one_way::MirrorRoots {
+            one_way::MirrorRoots {
                 mode,
                 local_root,
                 provider: "filesystem",
                 cloud_root,
             },
-            None,
-            &mut || {
-                crate::mirror_source::look_for_a_yes(
-                    mode,
-                    local_root,
-                    Some(Path::new(cloud_root)),
-                    rules,
-                    || panic!("the cloud is a folder on this device"),
-                )
-            },
+            one_way::Read::BeforeTheProfile(None),
+            &mut || look(),
             now,
-            |database| {
-                crate::one_way::acknowledge(
-                    database,
-                    mode,
-                    local_root,
-                    "filesystem",
-                    cloud_root,
-                    now,
-                )
-            },
+            record,
         );
-        assert_eq!(yes.expect("taken"), crate::one_way::Yes::Counts(()));
+        if yes.expect("taken") == one_way::Yes::HasAnotherText {
+            let mirror = one_way::fingerprint(mode, local_root, "filesystem", cloud_root);
+            let found = look().expect("a folder");
+            one_way::keep_the_confirmed_source(database, &mirror, found.for_a_yes(), now)
+                .expect("kept");
+            record(database).expect("the yes");
+        }
     }
 
     /// A daemon with one profile, `home`, whose folders the test
@@ -10267,6 +10270,15 @@ mod tests {
         Refused,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum YesTo {
+        /// The open question, which the caller names.
+        TheQuestion,
+        /// The open question, which the caller does not name.
+        SomeQuestion,
+        ASetup,
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Step {
         /// The folder with this name is at the path of the source, and the
@@ -10285,6 +10297,10 @@ mod tests {
         /// when one is at the path.
         Tick,
         Yes(Said),
+        /// A yes of a caller that does not name the text that the user read.
+        YesUnnamed(Said),
+        /// A surface asks, and looks into the source for what the question says.
+        Asked,
         /// A yes with these steps after its first look.
         YesDuring(&'static [Step], Said),
         /// The same to the question of a setup, which the user read before
@@ -10375,12 +10391,12 @@ mod tests {
         }
 
         /// A yes as a command takes it: to the question that is open, or
-        /// with `of_a_setup` to the one before the profile was there.
-        /// `after_the_first_look` runs before its write.
+        /// with `YesTo::ASetup` to the one before the profile was there, which
+        /// says what a look found. `after_the_first_look` runs before its write.
         fn says_yes(
             &mut self,
             local_root: &Path,
-            of_a_setup: bool,
+            to: YesTo,
             after_the_first_look: &'static [Step],
         ) -> Said {
             use crate::one_way;
@@ -10394,7 +10410,7 @@ mod tests {
                 cloud_root: &cloud_root,
             };
             let now = SystemTime::now();
-            let question = (!of_a_setup).then(|| {
+            let question = (to != YesTo::ASetup).then(|| {
                 one_way::ask(
                     &mut database,
                     mirror.mode,
@@ -10408,10 +10424,20 @@ mod tests {
                 .question
             });
             let mut after_the_first_look = Some(after_the_first_look);
+            let read = match &question {
+                Some(asked) => one_way::Read::TheQuestion {
+                    asked,
+                    is_named: to == YesTo::TheQuestion,
+                },
+                None => one_way::Read::BeforeTheProfile(
+                    (self.look().ok())
+                        .and_then(|found| one_way::AsksAgain::for_what_is_in(found.holds)),
+                ),
+            };
             let taken = one_way::take_a_yes(
                 &mut database,
                 mirror,
-                question.as_ref(),
+                read,
                 &mut || {
                     let found = self.look();
                     for step in after_the_first_look.take().unwrap_or_default() {
@@ -10525,16 +10551,44 @@ mod tests {
                 }
                 Step::Yes(said) => self.step(Step::YesDuring(&[], said)),
                 Step::YesDuring(steps, said) => {
-                    let taken = self.says_yes(&self.local_root(), false, steps);
+                    let taken = self.says_yes(&self.local_root(), YesTo::TheQuestion, steps);
                     assert_eq!(taken, said, "{}", self.row);
                 }
+                Step::YesUnnamed(said) => {
+                    let taken = self.says_yes(&self.local_root(), YesTo::SomeQuestion, &[]);
+                    assert_eq!(taken, said, "{}", self.row);
+                }
+                Step::Asked => {
+                    use crate::one_way;
+                    let (local_root, cloud_root) = (self.local_root(), self.root().join("cloud"));
+                    let mirror = one_way::MirrorRoots {
+                        mode: self.mode,
+                        local_root: &local_root,
+                        provider: "filesystem",
+                        cloud_root: &cloud_root.display().to_string(),
+                    };
+                    let (mut database, now) = (self.database(), SystemTime::now());
+                    one_way::ask(
+                        &mut database,
+                        mirror.mode,
+                        mirror.local_root,
+                        mirror.provider,
+                        mirror.cloud_root,
+                        now,
+                    )
+                    .expect("ask");
+                    if let Ok(found) = self.look() {
+                        one_way::say_what_a_look_found(&mut database, mirror, &found, now)
+                            .expect("the question says it");
+                    }
+                }
                 Step::YesOfASetup(steps, said) => {
-                    let taken = self.says_yes(&self.local_root(), true, steps);
+                    let taken = self.says_yes(&self.local_root(), YesTo::ASetup, steps);
                     assert_eq!(taken, said, "{}", self.row);
                 }
                 Step::YesOfAnotherMirror(said) => {
                     let elsewhere = self.root().join("elsewhere");
-                    let taken = self.says_yes(&elsewhere, false, &[]);
+                    let taken = self.says_yes(&elsewhere, YesTo::TheQuestion, &[]);
                     assert_eq!(taken, said, "{}", self.row);
                 }
             }
@@ -10573,7 +10627,7 @@ mod tests {
             let question = question_about_the_mirror(profile);
             match words {
                 PLAIN => assert!(
-                    question.starts_with("This profile is set to"),
+                    question.starts_with("Replace the folder"),
                     "{what}: {question}"
                 ),
                 words => assert!(question.contains(words), "{what}: {question}"),
@@ -10627,6 +10681,7 @@ mod tests {
     }
 
     const PLAIN: &str = "";
+    const EMPTY: &str = "has nothing to sync.";
 
     /// The contract of a yes to a mirror (`docs/architecture/sync-modes.md`):
     /// it counts for the folder that is at the path of the source when the
@@ -10639,13 +10694,12 @@ mod tests {
         use Holds::{AClosedFolder, AFile, AHiddenFile, Nothing};
         use Said::{Counts, HasAnotherText, Refused};
         use Step::{
-            At, Away, Fill, ForgetTheReason, Marked, NothingTells, OtherWords, Start,
-            SwapInTheLook, Tick, Yes, YesDuring, YesOfASetup, YesOfAnotherMirror,
+            Asked, At, Away, Fill, ForgetTheReason, Marked, NothingTells, OtherWords, Start,
+            SwapInTheLook, Tick, Yes, YesDuring, YesOfASetup, YesOfAnotherMirror, YesUnnamed,
         };
-        const EMPTY: &str = "was empty";
-        const ANOTHER: &str = "is not as it was";
+        const ANOTHER: &str = "is not the one that you confirmed";
         const CANNOT_TELL: &str = "cannot tell whether";
-        const NOT_ALL_READ: &str = "that it could read";
+        const NOT_ALL_READ: &str = "could not read all of";
         const ONE: Step = At("one");
         const TWO: Step = At("two");
         let rows: &[(&str, &[Step], End)] = &[
@@ -10683,7 +10737,14 @@ mod tests {
             ),
             (
                 "5",
-                &[ONE, Fill(Nothing), Yes(Counts), Fill(AFile), Start],
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Yes(HasAnotherText),
+                    YesUnnamed(Counts),
+                    Fill(AFile),
+                    Start,
+                ],
                 Asks(ANOTHER),
             ),
             (
@@ -10698,17 +10759,168 @@ mod tests {
             ),
             (
                 "6, not all read",
-                &[ONE, Fill(AClosedFolder), Yes(Counts), Fill(AFile), Start],
+                &[
+                    ONE,
+                    Fill(AClosedFolder),
+                    Yes(HasAnotherText),
+                    YesUnnamed(Counts),
+                    Fill(AFile),
+                    Start,
+                ],
                 Asks(CANNOT_TELL),
             ),
             (
-                "7, empty",
-                &[ONE, Fill(Nothing), Yes(Counts), Start],
+                "7, empty, and nobody says what the user read",
+                &[ONE, Fill(Nothing), Asked, YesUnnamed(Counts), Start],
                 Asks(EMPTY),
             ),
             (
-                "7, hidden files",
-                &[ONE, Fill(AHiddenFile), Yes(Counts), Start],
+                "7, hidden files, and nobody says what the user read",
+                &[ONE, Fill(AHiddenFile), Asked, YesUnnamed(Counts), Start],
+                Asks(EMPTY),
+            ),
+            // The question said that nothing in the folder syncs, and the yes is to
+            // exactly that.
+            (
+                "20, empty",
+                &[ONE, Fill(Nothing), Asked, Yes(Counts), Start],
+                Runs,
+            ),
+            (
+                "20, empty, after the plain question",
+                &[ONE, Fill(Nothing), Yes(HasAnotherText), Yes(Counts), Start],
+                Runs,
+            ),
+            (
+                "20, hidden files",
+                &[ONE, Fill(AHiddenFile), Asked, Yes(Counts), Start],
+                Runs,
+            ),
+            (
+                "20, files came",
+                &[ONE, Fill(Nothing), Asked, Yes(Counts), Fill(AFile), Start],
+                Runs,
+            ),
+            (
+                "20, away at the start",
+                &[ONE, Fill(Nothing), Asked, Yes(Counts), Away, Start, ONE],
+                Runs,
+            ),
+            (
+                "20, a setup",
+                &[ONE, Fill(Nothing), YesOfASetup(&[], Counts), Start],
+                Runs,
+            ),
+            (
+                "20, the daemon adopts it while the user reads",
+                &[ONE, Fill(Nothing), Asked, Start, Yes(Counts)],
+                Runs,
+            ),
+            (
+                "20, the daemon adopts it during the look",
+                &[Start, ONE, Fill(Nothing), Asked, YesDuring(&[Tick], Counts)],
+                Runs,
+            ),
+            (
+                "20, not all read",
+                &[ONE, Fill(AClosedFolder), Asked, Yes(Counts), Start],
+                Runs,
+            ),
+            // Anything else than what the user read asks.
+            (
+                "21, another empty folder, as the place of a disk",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Asked,
+                    Yes(Counts),
+                    TWO,
+                    Fill(Nothing),
+                    Start,
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "21, the disk is back",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Asked,
+                    Yes(Counts),
+                    TWO,
+                    Fill(AFile),
+                    Start,
+                ],
+                Asks(ANOTHER),
+            ),
+            (
+                "21, not all read, and then nothing syncs",
+                &[
+                    ONE,
+                    Fill(AClosedFolder),
+                    Asked,
+                    Yes(Counts),
+                    Fill(Nothing),
+                    Start,
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "21, empty, and then not all read",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Asked,
+                    Yes(Counts),
+                    Fill(AClosedFolder),
+                    Start,
+                ],
+                Asks(NOT_ALL_READ),
+            ),
+            (
+                "21, nothing tells the folder",
+                &[ONE, Fill(Nothing), NothingTells, Asked, Yes(Counts), Start],
+                Asks(EMPTY),
+            ),
+            (
+                "21, a weaker yes after it",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    YesOfASetup(&[], Counts),
+                    TWO,
+                    Fill(AFile),
+                    YesOfASetup(&[], Counts),
+                    ONE,
+                    Start,
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "21, files came before the yes, and went",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Asked,
+                    Fill(AFile),
+                    Yes(Counts),
+                    Fill(Nothing),
+                    Start,
+                ],
+                Asks(EMPTY),
+            ),
+            (
+                "21, the question was plain again",
+                &[
+                    ONE,
+                    Fill(Nothing),
+                    Asked,
+                    Fill(AFile),
+                    Asked,
+                    Fill(Nothing),
+                    Yes(HasAnotherText),
+                    Start,
+                ],
                 Asks(EMPTY),
             ),
             (
@@ -11001,12 +11213,12 @@ mod tests {
                     ONE,
                     Fill(Nothing),
                     SwapInTheLook("two", AfterTheFirstRead),
-                    Yes(Counts),
+                    Yes(HasAnotherText),
                     ONE,
                     Fill(AFile),
                     Start,
                 ],
-                Asks(CANNOT_TELL),
+                Asks(PLAIN),
             ),
             (
                 "18, nothing tells the folders, and the adopted one comes back",

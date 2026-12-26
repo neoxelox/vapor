@@ -678,7 +678,7 @@ fn confirm_mirrors(
             }
             Err(error) => return Err(error),
         }
-        match mirror.ask(&load, storage, now) {
+        match mirror.ask(&load, storage, None, &mut |request| host.look(request), now) {
             // Answered on another surface since the look.
             Ok(None) => continue,
             Ok(question) => waiting.question = waiting.question.or(question),
@@ -705,9 +705,15 @@ fn settle_mirror(
     now: SystemTime,
 ) -> Result<bool, InitError> {
     let mode = mirror.mode.as_config_value();
-    let mut question = mirror.question_now(storage);
+    let asked = mirror.ask(load, storage, None, &mut |request| host.look(request), now);
+    let mut question = match asked {
+        Ok(Some(asked)) => asked.question,
+        // Answered on another surface since the look.
+        Ok(None) => return Ok(true),
+        Err(_) => mirror.question_now(storage),
+    };
     host.note(&question);
-    while profiles::ask_yes_no(prompter, &format!("Enable {mode}"), false)? {
+    while profiles::ask_yes_no(prompter, vapor_daemon::one_way::ANSWER, false)? {
         match mirror.enable(
             load,
             storage,
@@ -747,6 +753,13 @@ fn settle_mirror(
             ..Settings::default()
         }),
     )?;
+    // The daemon does the same when it reads the change.
+    if let Err(refusal) = mirror.withdraw(storage, now) {
+        host.note(&format!(
+            "The question about the mirror goes when the daemon runs: {}",
+            refusal.message
+        ));
+    }
     Ok(true)
 }
 
@@ -1895,12 +1908,12 @@ mod tests {
                 .iter()
                 .position(|question| question == "Start now (yes, no)")
                 .expect("the start");
-            assert_eq!(answers.asked[start + 1], "Enable push-only (yes, no)");
+            assert_eq!(answers.asked[start + 1], "Replace (yes, no)");
             assert_eq!(answers.asked.len(), start + 1 + after.len());
             assert!(
                 host.notes
                     .iter()
-                    .any(|note| note.contains("exact copy") && note.contains("no undo")),
+                    .any(|note| note.contains("becomes a copy") && note.contains("deleted")),
                 "{:?}",
                 host.notes
             );
@@ -1923,7 +1936,7 @@ mod tests {
             let state_db = install.state_of_the_first_profile();
             let asked = state_db.decisions(true).expect("questions");
             if mode == "two-way" {
-                assert_eq!(asked, vec![], "{after:?}");
+                assert!(asked.iter().all(|asked| !asked.is_open()), "{after:?}");
             } else {
                 assert_eq!(asked.len(), 1, "{after:?}: {asked:?}");
                 assert_eq!(asked[0].choice.as_deref(), Some("enable"), "{after:?}");
@@ -1940,12 +1953,13 @@ mod tests {
     #[test]
     fn a_yes_keeps_the_folder_that_was_there() {
         // An empty identity with no record of its folder is a card that
-        // nothing tells from another one: nothing is adopted.
+        // nothing tells from another one: nothing is adopted. A yes keeps the four lines
+        // of the mirror, what the question said of the folder, and the folder.
         for (holds_a_file, adopted, keeps) in [
-            (true, None, Some(true)),
-            (false, None, Some(false)),
+            (true, None, Some(None)),
+            (false, None, Some(Some("nothing-syncs"))),
             (true, Some("adopted"), None),
-            (true, Some(""), Some(true)),
+            (true, Some(""), Some(None)),
         ] {
             let install = Install::fresh();
             let request = install.flags();
@@ -1988,12 +2002,16 @@ mod tests {
                 .state_of_the_first_profile()
                 .state(constants::state::ONE_WAY_CONFIRMED_SOURCE_KEY)
                 .expect("read");
-            let kept_a_folder = kept.map(|kept| {
-                !kept
-                    .value
-                    .ends_with(vapor_daemon::mirror_source::NOTHING_SYNCED)
+            let kept = kept.map(|kept| kept.value);
+            let kept = kept.as_deref().map(|kept| {
+                let after_the_mirror: Vec<&str> = kept.lines().skip(4).collect();
+                match after_the_mirror[..] {
+                    [_folder] => None,
+                    [what_it_said, _folder] => Some(what_it_said),
+                    _ => panic!("{kept}"),
+                }
             });
-            assert_eq!(kept_a_folder, keeps, "{holds_a_file} {adopted:?}");
+            assert_eq!(kept, keeps, "{holds_a_file} {adopted:?}");
         }
     }
 
@@ -2134,7 +2152,8 @@ mod tests {
         let load = vapor_shared::config::load_from(&install.config());
         let mirror = || Mirror::of_the_profile(&load, FIRST).expect("a mirror");
         let storage = install.storage();
-        let asked = mirror().ask(&load, &storage, SystemTime::UNIX_EPOCH);
+        let on_the_disk = &mut |_: &CloudRequest| panic!("the folder is on this device");
+        let asked = mirror().ask(&load, &storage, None, on_the_disk, SystemTime::UNIX_EPOCH);
         let id = asked.expect("ask").expect("a question").id;
         let says_yes = || {
             super::super::decisions::resolve_in(
@@ -2168,6 +2187,9 @@ mod tests {
     #[test]
     fn a_yes_for_a_folder_that_got_empty_shows_the_question_with_the_reason() {
         let install = Install::fresh();
+        let mine = Path::new(&install.folder("local")).join("mine.txt");
+        std::fs::create_dir_all(mine.parent().expect("a folder")).expect("folder");
+        std::fs::write(&mine, b"mine").expect("file");
         let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
         install
             .run(
@@ -2211,9 +2233,13 @@ mod tests {
             let asked = install.state_of_the_first_profile().decisions(false);
             asked.expect("read").first().map(|asked| asked.id)
         };
+        std::fs::remove_file(&mine).expect("it gets empty");
         let with_a_reason = says_yes(&read).expect("another text");
         let asked = number(&install).expect("the question is open");
-        assert!(with_a_reason.contains("was empty"), "{with_a_reason}");
+        assert!(
+            with_a_reason.contains("has nothing to sync."),
+            "{with_a_reason}"
+        );
         assert_eq!(mirror.question_now(&install.storage()), with_a_reason);
         assert!(mirror.waits(&install.storage()));
         assert_eq!(says_yes(&with_a_reason), None);
@@ -2227,6 +2253,9 @@ mod tests {
     #[test]
     fn a_terminal_says_that_the_source_was_empty_before_it_takes_a_yes() {
         let install = Install::fresh();
+        let mine = Path::new(&install.folder("local")).join("mine.txt");
+        std::fs::create_dir_all(mine.parent().expect("a folder")).expect("folder");
+        std::fs::write(&mine, b"mine").expect("file");
         let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
         install
             .run(
@@ -2239,7 +2268,10 @@ mod tests {
         let profile = vapor_daemon::profiles::resolve_profiles(&load.config).remove(0);
         let mirror = Mirror::of(&profile).expect("a mirror");
         let read_before = mirror.question_now(&install.storage());
-        assert!(!read_before.contains("was empty"), "{read_before}");
+        assert!(
+            !read_before.contains("has nothing to sync."),
+            "{read_before}"
+        );
 
         let fingerprint = vapor_daemon::one_way::fingerprint(
             profile.scope.sync_mode,
@@ -2256,6 +2288,23 @@ mod tests {
             SystemTime::UNIX_EPOCH,
         )
         .expect("the look of the daemon");
+        // The look comes with the adoption of the folder.
+        let local = profile.scope.local_root.clone().expect("local root");
+        vapor_providers::root_marker::adopt_with_id(
+            &local,
+            "adopted".to_string(),
+            "testdev",
+            SystemTime::UNIX_EPOCH,
+        )
+        .expect("the marker");
+        install
+            .state_of_the_first_profile()
+            .set_state(
+                constants::state::LOCAL_ROOT_IDENTITY_KEY,
+                "adopted",
+                SystemTime::UNIX_EPOCH,
+            )
+            .expect("adopted");
         let other = mirror
             .enable(
                 &load,
@@ -2266,7 +2315,7 @@ mod tests {
             )
             .expect("the yes")
             .expect("another question");
-        assert!(other.contains("was empty"), "{other}");
+        assert!(other.contains("has nothing to sync."), "{other}");
         assert!(mirror.waits(&install.storage()), "no yes is recorded");
 
         let mut host = Scripted::default();

@@ -110,7 +110,7 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
                 provider: "filesystem",
                 cloud_root: &scope.cloud_root,
             },
-            None,
+            vapor_daemon::one_way::Read::BeforeTheProfile(None),
             &mut || {
                 vapor_daemon::mirror_source::look_for_a_yes(
                     SyncMode::PushOnly,
