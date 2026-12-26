@@ -2897,38 +2897,6 @@ Vapor's trash off, such a file is gone at once.
       (`login_item_saved_as_off` in `tools/vm/src/scenario.rs`). Done when a
       removal with a restart at once leaves no login item that is on, or when
       `docs/product/install.md` names the limit. 2026-12-25.
-- [ ] P-310 (test) S148 calls a look at the cloud folder a fault while a flood
-      of removals of others passes by. S148 watches an idle device for two
-      minutes and permits no look at files. On 2026-12-26 at 10:23 the changes
-      feed of the test account told of 904 objects that were removed for good
-      in two minutes. In the five runs before it, it was 2 to 5. The device
-      knew none of them and skipped each one, but it had to read page after
-      page. The normal check of its cloud folder was due in the middle, and
-      one of its two requests fell behind the last full page. S148 takes a
-      look at that place for a look of an idle device.
-      Nobody of the project emptied the trash of the account. Google removes
-      what is in the trash for 30 days, and the heavy runs in this account
-      began at the end of November. So it can come each day now, at the hours
-      of those runs. That is the likely cause and not proved.
-      S148 has a rule for a busy feed already: it tries another window when
-      the feed had much to tell. The look comes before that rule. It should
-      count a window with many foreign entries as no window, and say so in its
-      note. `docs/development/e2e-verification.md` gets a paragraph about the
-      30 days, next to the one about the trash of the account.
-      Done when S148 has a test with the requests of this run, which is red
-      before the change and green after it, and a look of an idle device with a
-      quiet feed is still red. 2026-12-26.
-
-      For the product, only a thought: a user who empties a large trash of
-      Google Drive gives Vapor the same flood. What it cost here, from the log:
-      904 entries came on 26 polls in 118 s, at most 50 on a page, although
-      Vapor asks for up to 256. With more left to read, the next page came
-      after 1.25 s. In that time the device sent 34 polls and 17 other
-      requests; an idle one sends about 22 polls. So 904 entries cost about 12
-      requests more. By the same rate 10 000 objects are about 200 pages and 4
-      minutes, and 100 000 about 40 minutes. In that time a change that the user
-      makes in the cloud waits behind the entries before it. Nothing is lost.
-      A shorter pause between two full pages would make it faster.
 - [ ] TR-8 Adopt the Drive budgets from three rounds on the daemon of
       the release. The budgets of the class `maintainer-mac-gdrive`
       came from a daemon before small files moved through Google Drive
@@ -3549,3 +3517,13 @@ is not counted as open work (`README.md`).
       when a test in which the disk leaves between the two keeps the
       note. Found by the review of the pull request that makes the look
       come again. From reading the code, 2026-12-24.
+- [ ] P-310 (core) Read a flood of removals in the feed of Google Drive
+      faster. A user who empties a large trash of Google Drive gives Vapor
+      one entry for each object. On 2026-12-26 904 of them came on 26 polls
+      in 118 s, at most 50 on a page, although Vapor asks for up to 256.
+      With more left to read, the next page came after 1.25 s. By that rate
+      10 000 objects take about 4 minutes and 100 000 about 40. In that time
+      a change that the user makes in the cloud waits behind the entries
+      before it. Nothing is lost, and an entry costs no request of its own.
+      The idea: a shorter pause between two full pages. From the log of one
+      run, 2026-12-26.

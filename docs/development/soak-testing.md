@@ -497,7 +497,7 @@ folder through the provider crate, as the e2e harness does.
   is set stops there too.
 - **The folder.** A run works in `/<prefix><run id>/root` and nowhere
   else. The prefix is `VaporSoak-`, or what `--drive-prefix` gives. A
-  clean run moves the run folder to the trash of the account. A run
+  clean run removes the run folder from the account for good. A run
   that keeps its sandbox (a violation, `--keep`, a driver that failed)
   keeps the folder too, with a record under `.vapor/drive-runs/`.
   `./scripts/clean.sh` keeps those records, and the first Google
@@ -525,7 +525,7 @@ folder through the provider crate, as the e2e harness does.
   searches every file of the sandbox and its own runtime directory for
   the tokens, and for anything with the shape of a Google token, which
   is how it finds one that the daemon got from a refresh. It searches
-  its directory once more after the run folder went to the trash. A
+  its directory once more after the run folder left the account. A
   file that holds one is removed and is a violation. A frozen run
   keeps its daemon up for triage, so a file that the daemon writes
   after the search is not searched.

@@ -381,8 +381,8 @@ answer and the same command.
 `./scripts/e2e.sh --drive-check` says in about 100 seconds whether the
 mode can run. It asks Google whether the sign-in is good, makes a
 folder of its own, makes, edits, renames, moves, and removes a file and
-a folder in it through the provider crate, and moves the folder to the
-trash of the account. It also checks the deletion of an object that
+a folder in it through the provider crate, and takes the folder out of
+the account. It also checks the deletion of an object that
 was compared: a file that changed after the look stays, a folder that
 got a file after the look stays and brings back no file that was
 removed before, and a file and an empty folder that are as the look
@@ -419,14 +419,27 @@ A run works in `/VaporE2E-<run id>` in the test account and nowhere
 else. The harness makes that folder before the first scenario, and
 refuses when the account has a folder of that name already. Each
 scenario syncs a folder of its own inside it
-(`/VaporE2E-<run id>/S99`). At the end the harness moves the run folder
-to the trash of the account, whatever the verdict: after a red run,
-after a panic, and after a SIGINT or a SIGTERM, which only ask every
-wait to end so the scenarios stop their daemons and the run cleans up.
-A run that was stopped is red, so a gate that runs it stops too. A
-second signal ends the process at once. When the move to the trash
-fails, the run directory keeps its record (below), and the next Drive
-run removes the folder.
+(`/VaporE2E-<run id>/S99`). At the end of a green run the harness
+removes the run folder for good and says how many objects went with it.
+It names the folder by the id that it got when it made it, and reads the
+name again before. After any other run it moves the folder to the trash
+of the account, where a person can look at it: after a red run, after a
+run with `--keep`, after a panic, and after a SIGINT or a SIGTERM, which
+only ask every wait to end so the scenarios stop their daemons and the
+run cleans up. A run that was stopped is red, so a gate that runs it
+stops too. A second signal ends the process at once. A folder that could
+not be removed goes to the trash too. When that fails, the run directory
+keeps its record (below), and the next Drive run removes the folder.
+
+What is in the trash of Google Drive counts as storage of the account,
+and Google removes it after 30 days. On 2026-12-26 the trash held 14.8 of
+the 16.1 GB of the test account, and every upload got a 403. The same
+removal shows in the changes feed, with one entry for each object: that
+day a flood of 904 entries came in two minutes. Each device in the
+account reads such a flood, also the one of a run that starts right after
+a green one. It costs a request for each 50 entries or fewer, and no
+request for an entry. A scenario that counts requests must not count
+these.
 
 Other people and other runs use the same account at the same time. So
 the harness never looks for folders by a pattern. It removes a folder

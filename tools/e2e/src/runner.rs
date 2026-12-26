@@ -351,10 +351,11 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
             .push("the run was stopped before its end".to_string());
     }
     if let Some(drive) = &drive {
-        // The folder of the run leaves the account whatever the
+        // The folder of the run ends in the account whatever the
         // verdict. Then everything the run leaves on this machine is
         // searched for the sign-in.
-        if let Err(error) = drive.finish() {
+        report.recompute_summary(started.elapsed().as_secs_f64());
+        if let Err(error) = drive.finish(report.is_green() && !options.keep) {
             report.run_findings.push(error.message);
             // The record of the folder is in the run directory, and
             // the next run removes the folder by it.
