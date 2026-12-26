@@ -407,7 +407,7 @@ fn opens_at_first_start(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.launch_app()?;
     let first = wait_window(ctx)?.frame;
     ctx.app()
-        .wait_for(&provider_card("filesystem"), Some(SETUP_WINDOW))?;
+        .wait_for(&provider_card(FILESYSTEM), Some(SETUP_WINDOW))?;
     // A window that grows moves Cancel away under the pointer.
     std::thread::sleep(Duration::from_millis(500));
     let last = wait_window(ctx)?.frame;

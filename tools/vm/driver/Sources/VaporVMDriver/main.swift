@@ -423,16 +423,24 @@ func name(_ element: AXUIElement) -> String {
 }
 
 /// Waits until `control` is what macOS has at the middle of its area,
-/// and returns that point. A notification that covers it is closed. All
+/// and returns that point. A control that still moves, as in a window that
+/// grows, would be somewhere else when the button goes down, so it has to
+/// stand still first. A notification that covers it is closed. All
 /// else that covers it can go by itself, as a menu that fades does, so
 /// only the limit ends the wait. `closed` gets the title of each
 /// notification that was closed.
 func freePoint(of control: AXUIElement, limit: UInt32, closed: inout [String]) -> CGPoint {
   let start = DispatchTime.now()
   var closedElements: [AXUIElement] = []
+  var lastFrame: CGRect?
   while true {
     guard let rect = frame(control), rect.width > 0, rect.height > 0 else {
       fail(.actionFailed, "the control has no area on the screen")
+    }
+    if rect != lastFrame, milliseconds(since: start) < limit {
+      lastFrame = rect
+      usleep(80_000)
+      continue
     }
     let point = CGPoint(x: rect.midX, y: rect.midY)
     let chain = elements(at: point)

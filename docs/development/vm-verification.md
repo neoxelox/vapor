@@ -1075,7 +1075,9 @@ length does not matter. A scenario opens the menu with
 `ctx.open_menu()` or `ctx.click_menu_item()`, never with a click on the
 menu bar item.
 
-The driver clicks only where macOS has the control. Right before the
+The driver clicks only where macOS has the control, and only once the
+control stands still: the menu bar window and the setup change their
+height with a movement. Right before the
 press it asks macOS which element is at the middle of the control, in
 any app. When the answer is the control or a part of it, the button goes
 down. When a notification of macOS covers the control, the driver closes
