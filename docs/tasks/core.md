@@ -2393,22 +2393,6 @@ Vapor's trash off, such a file is gone at once.
       more: both stay then, and it opens 10 minutes later.
       Done when a test with two equal files and one with two different ones show the
       two texts, and the equal pair raises no notification. 2026-12-26.
-- [ ] P-307 (fault) Remove no file here while a question about a folder above it is open. The
-      order, read in the code by the reviewer of P-305 and not forced:
-      1. A file in the cloud has the name of the folder `lib/b`. A scan queues the removal
-         of `lib/b/LICENSE`, which the cloud does not have any more. The removal waits, for
-         example for the end of a scan.
-      2. The user puts a new file into `lib/b`. The next scan asks about the file against
-         the folder.
-      3. The removal runs. It does not look at the question.
-      4. The user answers "keep the folder of this device".
-      What a user sees: `LICENSE` is not in the folder that they wanted to keep. It is in
-      the trash of Vapor on this device and in the trash of Google Drive. `main` does this
-      too.
-      A way to do it: a removal by the word of the cloud ends while such a question is
-      open above its path, as an upload does (`a_question_above`), and asks for the walk
-      of that folder. A removal that an answer of the user queued goes on.
-      Done when a test forces the order, and the file is there after the answer.
 - [ ] P-308 (fault) Say what is wrong when a folder in the cloud has the name of a file
       that Vapor sends or fetches. Google Drive only. Google Drive can hold a file and a
       folder of one name.

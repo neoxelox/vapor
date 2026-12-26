@@ -7410,29 +7410,27 @@ impl DurableStateDb {
             .optional()?)
     }
 
-    /// The open decision of `kind` at `path` or at a folder above it,
-    /// below `scope_root`.
-    pub fn open_decision_at_or_above(
+    /// The id and the path of the decision of `kind` at `path` or at a folder above it,
+    /// below `scope_root`, that is not applied yet: open, or answered with
+    /// its answer still to act.
+    pub fn unapplied_decision_at_or_above(
         &self,
         kind: &str,
         path: &Path,
         scope_root: &Path,
-    ) -> Result<Option<i64>, StateDbError> {
+    ) -> Result<Option<(i64, PathBuf)>, StateDbError> {
         let mut statement = self.connection.prepare_cached(
             "SELECT id FROM pending_decisions
-             WHERE applied_at_ms IS NULL AND resolved_at_ms IS NULL AND kind = ?1
-               AND path_text = ?2
-             ORDER BY id LIMIT 1",
+             WHERE applied_at_ms IS NULL AND kind = ?1 AND path_text = ?2
+             LIMIT 1",
         )?;
         for folder in path
             .ancestors()
             .take_while(|folder| *folder != scope_root && folder.starts_with(scope_root))
         {
-            let found = statement
-                .query_row(params![kind, path_to_text(folder)?], |row| row.get(0))
-                .optional()?;
-            if found.is_some() {
-                return Ok(found);
+            let found = statement.query_row(params![kind, path_to_text(folder)?], |row| row.get(0));
+            if let Some(id) = found.optional()? {
+                return Ok(Some((id, folder.to_path_buf())));
             }
         }
         Ok(None)

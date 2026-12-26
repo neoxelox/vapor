@@ -3646,6 +3646,23 @@ impl ReconcileWalker {
             }
         }
 
+        // The user is asked about a file that has the name of this folder, or of
+        // one above it, and the question stays. A removal here would end with
+        // nothing done, and a download over a folder finds no room without it.
+        // Each asks for this walk again. The answer compares the folder anew.
+        use PendingIntentKind::{ApplyRemoteDelete, Download};
+        if (batch.iter()).any(|(_, kind, _)| matches!(kind, ApplyRemoteDelete | Download)) {
+            let kind = crate::type_mismatch::DECISION_KIND;
+            let question =
+                state_db.unapplied_decision_at_or_above(kind, directory, &self.scope_root)?;
+            if question.is_some_and(|(id, _)| !self.questions_gone.contains(&id)) {
+                batch.retain(|(path, kind, _)| match kind {
+                    ApplyRemoteDelete => false,
+                    Download => !crate::remote_move::is_at(path, true),
+                    _ => true,
+                });
+            }
+        }
         if !batch.is_empty() {
             // A merge after a root answer transfers every one-sided
             // file on the user's say-so; its uploads must not be read
@@ -8923,6 +8940,56 @@ mod tests {
             assert_eq!(fixture.queued_kinds().contains(&removal), goes, "{case}");
             let ends = question.filter(|_| goes).into_iter().collect::<Vec<_>>();
             assert_eq!(walker.take_questions_gone(), ends, "{case}");
+        }
+    }
+
+    /// The cloud has the folder again, without one of its files, and the user was asked about a file
+    /// that had its name. The walk of the folder queues no removal while an answer waits to act, and
+    /// no download of a file over a folder here. An open question has no reason any more, so it ends,
+    /// and the file goes.
+    #[test]
+    fn a_walk_removes_nothing_below_a_question_that_stays() {
+        for (case, asked, answered, goes) in [
+            ("no question", None, false, true),
+            ("an open question", Some("lib"), false, true),
+            ("an answer that waits", Some("lib"), true, false),
+            ("an answer about a folder above", Some("top"), true, false),
+            ("an answer about another folder", Some("other"), true, true),
+        ] {
+            let mut fixture = Fixture::new();
+            let folder = if asked == Some("top") {
+                "top/lib"
+            } else {
+                "lib"
+            };
+            let file = seed_synced_on_both_sides(&mut fixture, &format!("{folder}/one.txt"), b"1");
+            seed_synced_on_both_sides(&mut fixture, &format!("{folder}/two.txt"), b"2");
+            seed_synced_on_both_sides(&mut fixture, &format!("{folder}/sub/three.txt"), b"3");
+            let there = fixture.cloud_root.join(folder);
+            std::fs::remove_file(there.join("one.txt")).expect("the file goes");
+            // A file takes the name of a folder in it.
+            std::fs::remove_dir_all(there.join("sub")).expect("the folder goes");
+            std::fs::write(there.join("sub"), b"a file").expect("the file");
+            std::fs::write(there.join("new.txt"), b"new").expect("a new file");
+            let below = fixture.local_root.join(folder);
+            if let Some(name) = asked {
+                let at = fixture.local_root.join(name);
+                let id = ask_about(&mut fixture, &at, before_the_walk());
+                if answered {
+                    let choice = crate::type_mismatch::OPTION_PREFER_LOCAL;
+                    (fixture.state_db.resolve_decision(id, choice, ts(0))).expect("the answer");
+                }
+            }
+            let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+            let removal = (file, PendingIntentKind::ApplyRemoteDelete);
+            let queued = fixture.queued_kinds();
+            assert_eq!(queued.contains(&removal), goes, "{case}");
+            let [over, new] = ["sub", "new.txt"].map(|name| below.join(name));
+            let download = PendingIntentKind::Download;
+            assert_eq!(queued.contains(&(over, download)), goes, "{case}");
+            assert!(queued.contains(&(new, download)), "{case}");
+            let ends = usize::from(asked.is_some() && !answered);
+            assert_eq!(walker.take_questions_gone().len(), ends, "{case}");
         }
     }
 
