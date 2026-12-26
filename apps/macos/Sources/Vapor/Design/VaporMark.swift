@@ -17,6 +17,7 @@ struct VaporMark: View {
   @Environment(\.accessibilityReduceMotion) private var reducesMotion
   @State private var puffs: [Puff] = []
   @State private var clicks = 0
+  @State private var savesPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
   var body: some View {
     let moves = mood == .moving && mayMove
@@ -49,12 +50,13 @@ struct VaporMark: View {
     .frame(width: width, height: width / MarkImage.aspectRatio)
     .contentShape(Rectangle())
     .onTapGesture { puff() }
+    .onPowerModeChange { savesPower = $0 }
     .accessibilityHidden(true)
   }
 
   /// A device that saves power is no place for a moving picture.
   private var mayMove: Bool {
-    isOnScreen && !reducesMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    isOnScreen && !reducesMotion && !savesPower
   }
 
   @ViewBuilder private var sculpture: some View {

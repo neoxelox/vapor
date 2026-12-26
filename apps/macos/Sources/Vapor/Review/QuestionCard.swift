@@ -93,10 +93,14 @@ struct QuestionCard: View {
 
   @ViewBuilder private var answers: some View {
     if question.options.isEmpty {
-      Text(viewModel.localized("decisions_no_answer"))
-        .font(Design.Font.note)
-        .foregroundStyle(Color.vaporSecondary)
-        .fixedSize(horizontal: false, vertical: true)
+      Text(
+        viewModel.localized(
+          question.kind == VaporConstants.Decision.rootMissing
+            ? "decisions_waits_for_folder" : "decisions_no_answer")
+      )
+      .font(Design.Font.note)
+      .foregroundStyle(Color.vaporSecondary)
+      .fixedSize(horizontal: false, vertical: true)
     } else {
       switch question.kind {
       case VaporConstants.Decision.conflict where question.options.count > 1:
@@ -105,7 +109,9 @@ struct QuestionCard: View {
         SideCards(viewModel: viewModel, question: question)
       case VaporConstants.Decision.oneWayMode:
         VStack(alignment: .leading, spacing: 16) {
-          MirrorSummary(viewModel: viewModel, mode: mirrorMode, places: mirrorPlaces)
+          if let mirror = question.mirror {
+            MirrorSummary(viewModel: viewModel, mode: mirror.mode, places: MirrorPlaces(mirror))
+          }
           AnswerButtons(viewModel: viewModel, question: question, options: question.options)
         }
       default:
@@ -154,16 +160,6 @@ struct QuestionCard: View {
     viewModel.decisions.answering.contains(question.id)
   }
 
-  private var mirrorMode: String {
-    viewModel.selectedProfile?.syncMode ?? VaporConstants.SyncModes.pullOnly
-  }
-
-  private var mirrorPlaces: MirrorPlaces {
-    let profile = viewModel.selectedProfile
-    return MirrorPlaces(
-      local: profile?.localRoot, cloud: profile?.cloudRoot,
-      providerKind: profile?.providerKind ?? "")
-  }
 }
 
 /// One answer. One that takes something away for good says so with "…" and
@@ -223,14 +219,11 @@ private struct AnswerConfirmation: ViewModifier {
   func body(content: Content) -> some View {
     content
       .sheet(isPresented: isAsking(forMirror: true)) {
-        if let answer = viewModel.decisions.unconfirmed {
-          let profile = viewModel.selectedProfile
+        if let answer = viewModel.decisions.unconfirmed, let mirror = answer.question.mirror {
           MirrorSheet(
-            viewModel: viewModel, mode: profile?.syncMode ?? VaporConstants.SyncModes.pullOnly,
-            places: MirrorPlaces(
-              local: profile?.localRoot, cloud: profile?.cloudRoot,
-              providerKind: profile?.providerKind ?? ""),
-            warning: answer.question.text, confirmID: AccessibilityID.Decisions.confirmAnswer,
+            viewModel: viewModel, mode: mirror.mode, places: MirrorPlaces(mirror),
+            confirmTitle: answer.option.label, warning: answer.question.text,
+            confirmID: AccessibilityID.Decisions.confirmAnswer,
             cancelID: AccessibilityID.Decisions.cancelAnswer,
             confirm: { viewModel.confirmAnswer() }, cancel: { viewModel.cancelAnswer() })
         }
@@ -253,7 +246,7 @@ private struct AnswerConfirmation: ViewModifier {
     Binding(
       get: {
         viewModel.decisions.unconfirmed.map {
-          ($0.question.kind == VaporConstants.Decision.oneWayMode) == forMirror
+          ($0.question.mirror != nil) == forMirror
         } ?? false
       },
       set: { if !$0 { viewModel.cancelAnswer() } })

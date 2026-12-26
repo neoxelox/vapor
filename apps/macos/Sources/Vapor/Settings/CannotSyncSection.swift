@@ -41,24 +41,25 @@ struct CannotSyncSection: View {
         if !held.isEmpty {
           group("diagnostics_cannot_sync_held")
             .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncHeld)
-          ForEach(held) { CannotSyncRow(viewModel: viewModel, file: $0) }
+          ForEach(held.prefix(shownRows)) { CannotSyncRow(viewModel: viewModel, file: $0) }
         }
         if !waiting.isEmpty {
           group("diagnostics_cannot_sync_waiting")
-          ForEach(waiting) { CannotSyncRow(viewModel: viewModel, file: $0) }
+          ForEach(waiting.prefix(shownRows)) { CannotSyncRow(viewModel: viewModel, file: $0) }
         }
         if !stopped.isEmpty {
           group("diagnostics_cannot_sync_stopped")
-          ForEach(stopped) { CannotSyncRow(viewModel: viewModel, file: $0) }
+          ForEach(stopped.prefix(shownRows)) { CannotSyncRow(viewModel: viewModel, file: $0) }
           DiagnosticsNote(
             text: viewModel.localized("diagnostics_stopped_note"),
             identifier: AccessibilityID.Diagnostics.stoppedNote)
         }
-        if isCut {
+        let groups = [held.count, waiting.count, stopped.count]
+        if isCut || groups.contains(where: { $0 > shownRows }) {
           DiagnosticsNote(
             text: viewModel.localized(
               "diagnostics_cannot_sync_cut_format",
-              Int64(held.count + waiting.count + stopped.count)),
+              groups.reduce(Int64(0)) { $0 + Int64(min($1, shownRows)) }),
             identifier: AccessibilityID.Diagnostics.cannotSyncCut)
         }
       }

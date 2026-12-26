@@ -225,6 +225,7 @@ private struct FolderRow: View {
     }
     .buttonStyle(.plain)
     .disabled(folder.path == nil)
+    .accessibilityAddTraits(isChosen ? .isSelected : [])
     .accessibilityIdentifier(AccessibilityID.CloudFolders.folder(folder.name))
   }
 

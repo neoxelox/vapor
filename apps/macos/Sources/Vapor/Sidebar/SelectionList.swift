@@ -33,7 +33,6 @@ struct SelectionList<Row: View>: NSViewRepresentable {
     table.intercellSpacing = NSSize(width: 0, height: 2)
     table.allowsEmptySelection = false
     table.allowsMultipleSelection = false
-    table.setAccessibilityLabel(label)
     table.dataSource = context.coordinator
     table.delegate = context.coordinator
     let scroll = NSScrollView()
@@ -47,6 +46,8 @@ struct SelectionList<Row: View>: NSViewRepresentable {
   }
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
+    context.coordinator.table?.setAccessibilityLabel(label)
+    context.coordinator.table?.isEnabled = context.environment.isEnabled
     context.coordinator.show(self)
   }
 

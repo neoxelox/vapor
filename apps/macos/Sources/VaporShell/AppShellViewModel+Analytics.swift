@@ -42,9 +42,14 @@ extension AppShellViewModel {
 
   public var analyticsContent: AnalyticsContent {
     guard let profile = selectedProfile else {
-      return profileSelection.profiles == nil && state.syncState != .checking
-        ? .unreadable(reason: statusReason)
-        : profileSelection.profiles == nil ? .reading : .noProfile
+      guard profileSelection.profiles == nil else {
+        return .noProfile
+      }
+      return switch state.syncState {
+      case .checking: .reading
+      case .error: .unreadable(reason: statusReason)
+      default: .unreadable(reason: noProfileText)
+      }
     }
     guard let summary = statistics.summaries[.init(range: statsRange, profile: profile.id)] else {
       return statistics.failure.map { .unreadable(reason: $0) } ?? .reading
@@ -69,7 +74,7 @@ extension AppShellViewModel {
     let changed =
       isOnScreen
       ? statistics.viewers.insert(viewer).inserted : statistics.viewers.remove(viewer) != nil
-    if changed {
+    if changed, isOnScreen {
       readStats()
     }
   }
@@ -118,6 +123,8 @@ extension AppShellViewModel {
           "The statistics could not be read", metadata: ["error": String(describing: error)])
       }
       statistics.failure = reason
+      // Old numbers would look like new ones.
+      statistics.summaries[subject] = nil
     }
   }
 
@@ -151,7 +158,7 @@ extension AppShellViewModel {
       return Headline(title: localized(key), detail: localized("\(key)_detail"))
     case "held-back":
       return Headline(
-        title: localized("stats_verdict_all_well"),
+        title: localized(verdict.needsALook ? "stats_verdict_other" : "stats_verdict_all_well"),
         detail: verdict.isForThisMac
           ? localized("\(key)_detail_format", duration(number("seconds")))
           : localized("\(key)_other_detail"))
@@ -180,7 +187,9 @@ extension AppShellViewModel {
         title: times == 1 ? localized("\(key)_one") : localized("\(key)_format", times),
         detail: localized("\(key)_detail"))
     case "cloud-refuses":
-      let cloud = selectedProfile.map { providerName(forKind: $0.providerKind) } ?? ""
+      let cloud =
+        selectedProfile.map { providerName(forKind: $0.providerKind) }
+        ?? localized("stats_the_cloud")
       guard let since = verdict.number("since"), let until = verdict.number("until") else {
         return Headline(
           title: localized(key), detail: localized("\(key)_now_detail_format", cloud))
@@ -244,7 +253,7 @@ extension AppShellViewModel {
       return Headline(title: percent(value), detail: localized("stats_impact_detail"))
     case .slowed:
       return Headline(
-        title: value < 1 ? localized("stats_slowed_never") : duration(value), detail: rangeText)
+        title: value > 0 ? duration(value) : localized("stats_slowed_never"), detail: rangeText)
     case .data:
       return Headline(
         title: size(value),
@@ -353,8 +362,13 @@ extension AppShellViewModel {
 extension AppShellViewModel {
   /// The value next to an answer: how fast a change comes from the cloud,
   /// and how much memory Vapor takes.
-  public func title(ofSecond id: String) -> String {
-    localized(id == "memory" ? "stats_second_memory" : "stats_second_cloud_to_device")
+  /// `nil` for one that this build does not know.
+  public func title(ofSecond id: String) -> String? {
+    switch id {
+    case "memory": localized("stats_second_memory")
+    case "cloud-to-device": localized("stats_second_cloud_to_device")
+    default: nil
+    }
   }
 
   public func text(_ value: Double, ofSecond id: String) -> String {

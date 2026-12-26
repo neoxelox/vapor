@@ -134,7 +134,8 @@ extension AppShellViewModel {
   // MARK: The mark
 
   public func markMood(of state: AppShellState) -> MarkMood {
-    MarkMood(state.syncState)
+    state.cause == .cloudIsAway && state.syncState != .filesCannotSync
+      ? .still : MarkMood(state.syncState)
   }
 
   /// The sign says what the words next to the mark say. What else waits for

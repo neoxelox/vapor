@@ -330,3 +330,16 @@ private func reading(
 }
 
 private let shippedCatalog = VaporLocalizationStore().resolve(languageCode: "en")
+
+@Test
+func aCloudOutOfReachIsWorseThanTheSameStateWithoutIt() {
+  func row(_ id: String, _ state: SyncSurfaceState, _ cause: StateCause? = nil) -> ProfileState {
+    ProfileState(id: id, name: id, providerKind: "gdrive", syncState: state, cause: cause)
+  }
+  let home = row("home", .idle)
+  let away = row("work", .idle, .cloudIsAway)
+  #expect(ProfileState.worst(of: [home, away]) == away)
+  #expect(ProfileState.worst(of: [away, home]) == away)
+  #expect(ProfileState.worst(of: [away, row("photos", .error)])?.id == "photos")
+  #expect(ProfileState.worst(of: [home, row("work", .idle)]) == home, "the first one")
+}

@@ -31,7 +31,7 @@ struct HelpPage: View {
       }
       about
     }
-    .readsDiagnostics(viewModel)
+    .readsDiagnostics(viewModel, page: .help)
   }
 
   private var about: some View {

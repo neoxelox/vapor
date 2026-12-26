@@ -104,3 +104,69 @@ func theFilesOfTodayAreNamedByWhatHappenedToThem() throws {
   #expect(words(added: 12, changed: 5, removed: 2) == "12 new, 5 changed, 2 deleted")
   #expect(words(added: 0, changed: 0, removed: 1) == "1 deleted")
 }
+
+@MainActor
+private func readStats(_ app: AppFixture) async {
+  app.viewModel.setStatsOnScreen(false, for: .analytics)
+  app.viewModel.setStatsOnScreen(true, for: .analytics)
+  await app.settle(AppShellViewModel.statsQueue)
+}
+
+private func summary() throws -> StatsSummary {
+  try JSONDecoder().decode(
+    StatsSummary.self,
+    from: Data(
+      #"{"range": "today", "verdict": {"state": "healthy", "code": "all-well", "text": "Fine."}, "answers": []}"#
+        .utf8))
+}
+
+/// Numbers that could not be read again are old, and the page says so in
+/// their place. A page that goes reads nothing.
+@MainActor
+@Test
+func theStatisticsAreNeverOldOnes() async throws {
+  let app = try AppFixture()
+  #expect(app.viewModel.analyticsContent == .reading, "nothing is known yet")
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample(profiles: [.sample(id: "home")]),
+      profiles: [SyncProfile(id: "home", name: "Home", providerKind: "gdrive")], questions: nil))
+
+  app.controller.statsAnswer = try summary()
+  await readStats(app)
+  guard case .summary = app.viewModel.analyticsContent else {
+    Issue.record("\(app.viewModel.analyticsContent)")
+    return
+  }
+
+  app.controller.statsAnswer = nil
+  await readStats(app)
+  guard case .unreadable = app.viewModel.analyticsContent else {
+    Issue.record("\(app.viewModel.analyticsContent)")
+    return
+  }
+
+  app.controller.operations = []
+  app.viewModel.setStatsOnScreen(false, for: .analytics)
+  await app.settle(AppShellViewModel.statsQueue)
+  #expect(app.controller.operations.isEmpty)
+}
+
+@MainActor
+@Test
+func aVerdictThatNeedsALookNeverSaysThatAllIsWell() throws {
+  let app = try AppFixture()
+  func title(_ state: String) throws -> String {
+    app.viewModel.headline(
+      of: try verdict("held-back", state: state, values: #"{"cause": "in-use", "seconds": 90}"#)
+    ).title
+  }
+  #expect(try title("look") == "Take a look")
+  #expect(try title("healthy") == app.viewModel.localized("stats_verdict_all_well"))
+
+  let refused = try verdict("cloud-refuses", values: #"{"refusedPercent": 4.5}"#)
+  #expect(app.viewModel.headline(of: refused).detail?.contains("The cloud") == true)
+  #expect(app.viewModel.title(ofSecond: "a-later-one") == nil)
+  #expect(app.viewModel.title(ofSecond: "memory") != nil)
+}

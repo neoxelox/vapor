@@ -120,12 +120,13 @@ extension AppShellViewModel {
     }
   }
 
-  /// Reads the account of the profile that the page shows, when nothing
+  /// Reads the account of the profile whose page is open, when nothing
   /// read it yet. Each look at the daemon asks, because the list of the
   /// profiles can come after the providers.
   private func readAccountOfSettingsProfile() {
     guard mayUseTheRuntimeDirectory, profilesPane.isOnScreen, let profile = settingsProfile,
-      profilesPane.providers != nil, account(of: profile) == .reading,
+      profile.id == profilesPane.selectedID, profilesPane.providers != nil,
+      account(of: profile) == .reading,
       profilesPane.accounts[profile.id] == nil
     else {
       return

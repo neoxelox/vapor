@@ -876,3 +876,28 @@ func aPathShowsUnderItsLocalFolder() {
   #expect(AppShellViewModel.shown("\(homeRoot)er/b.txt", under: homeRoot) == "\(homeRoot)er/b.txt")
   #expect(AppShellViewModel.shown("/elsewhere/b.txt", under: nil) == "/elsewhere/b.txt")
 }
+
+/// Help shows the work and walks no folder, and Ignored walks the folder
+/// and asks for no work.
+@MainActor
+@Test
+func eachPageReadsOnlyWhatItShows() async throws {
+  let app = try await DiagnosticsApp(status(homeBlocked: 1), onScreen: false)
+  let viewModel = app.viewModel
+  viewModel.setDiagnosticsOnScreen(true, page: .help)
+  await app.settle()
+  #expect(app.reads == ["blocked(home)", "diagnostics"])
+
+  // The next page comes before the one that goes says so.
+  app.controller.operations = []
+  viewModel.setDiagnosticsOnScreen(true, page: .ignored)
+  viewModel.setDiagnosticsOnScreen(false, page: .help)
+  await app.settle()
+  #expect(app.reads == ["blocked(home)", "ignored(home)"])
+  #expect(viewModel.diagnostics.isOnScreen)
+
+  viewModel.setDiagnosticsOnScreen(false, page: .ignored)
+  app.controller.operations = []
+  await app.readDaemon()
+  #expect(app.reads.isEmpty)
+}

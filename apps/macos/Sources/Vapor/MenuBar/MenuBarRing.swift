@@ -33,10 +33,7 @@ final class MenuBarRing: NSImageView {
     guard let layer else {
       return
     }
-    // AppKit puts the anchor of a layer into a corner, and the ring turns
-    // around its middle.
-    layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-    layer.position = CGPoint(x: frame.midX, y: frame.midY)
+    turnAroundTheMiddle()
     guard layer.animation(forKey: Self.animation) == nil else {
       return
     }
@@ -49,6 +46,18 @@ final class MenuBarRing: NSImageView {
     turn.isRemovedOnCompletion = false
     turn.preferredFrameRateRange = CAFrameRateRange(minimum: 8, maximum: 15, preferred: 12)
     layer.add(turn, forKey: Self.animation)
+  }
+
+  /// AppKit puts the anchor of a layer into a corner, and again with each
+  /// layout.
+  private func turnAroundTheMiddle() {
+    layer?.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+    layer?.position = CGPoint(x: frame.midX, y: frame.midY)
+  }
+
+  override func layout() {
+    super.layout()
+    turnAroundTheMiddle()
   }
 
   func hide() {

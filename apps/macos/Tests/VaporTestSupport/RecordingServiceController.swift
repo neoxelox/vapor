@@ -121,6 +121,12 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     set { lock.withLock { answers.timeline = newValue } }
   }
 
+  /// The statistics of a profile, `nil` for a read that fails.
+  public var statsAnswer: StatsSummary? {
+    get { lock.withLock { answers.stats } }
+    set { lock.withLock { answers.stats = newValue } }
+  }
+
   /// The work that waits or moves, of every profile.
   public var workListAnswer: WorkList {
     get { lock.withLock { answers.workList } }

@@ -122,7 +122,7 @@ struct TrendLine: View {
                 .font(Design.Font.note)
                 .foregroundStyle(Color.vaporSecondary)
             }
-            .accessibilityHidden(true)
+            .accessibilityLabel(limitText(limit))
         }
         if let peak, isWarning || namesPeak {
           mark(peak, color: isWarning ? .vaporAccent : .vaporChartQuiet, grown: grown)

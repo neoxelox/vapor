@@ -395,7 +395,8 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
       status: .sample(
         provider: "gdrive",
-        signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])))
+        signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")]),
+      profiles: [SyncProfile(id: "default", name: "Home", providerKind: "gdrive")]))
   app.viewModel.selectedPane = sidebar.activity
   app.viewModel.choose(.stateAction)
   #expect(app.viewModel.selectedPane == sidebar.overview, "the Sign In button is there")
@@ -404,7 +405,11 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
   app.viewModel.apply(
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
-      status: .sample(profiles: [.sample(id: "home"), .sample(id: "work")])))
+      status: .sample(profiles: [.sample(id: "home"), .sample(id: "work")]),
+      profiles: [
+        SyncProfile(id: "home", name: "Home", providerKind: "gdrive"),
+        SyncProfile(id: "work", name: "Work", providerKind: "gdrive"),
+      ]))
   app.viewModel.openMainWindow(onProfile: "work")
   app.viewModel.choose(.status)
   #expect(app.viewModel.selectedProfile?.id == "work")
@@ -426,4 +431,64 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
       service: ServiceStatusSnapshot(health: .notInstalled, autoLaunchEnabled: false),
       status: nil))
   #expect(await operation(of: .stateAction) == "install", "the setting starts sync again")
+}
+
+/// The profile that the window shows can go away while the window is open.
+/// The next one takes its place, and no action is for all of them.
+@MainActor
+@Test
+func theMenuShowsAProfileThatIsStillThere() async throws {
+  let app = try AppFixture()
+  func apply(_ ids: [String]) {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: ids.map { .sample(id: $0) }),
+        profiles: ids.map { SyncProfile(id: $0, name: $0, providerKind: "gdrive") },
+        questions: nil))
+  }
+
+  apply(["home", "work", "photos"])
+  app.viewModel.menuOpened()
+  app.viewModel.showInMenu("work")
+  #expect(app.viewModel.shownMenuProfileID == "work")
+
+  apply(["home", "photos"])
+  #expect(app.viewModel.shownMenuProfileID == "home")
+  app.viewModel.choose(.pause)
+  await app.settle()
+  #expect(app.controller.operations.filter { $0.hasPrefix("pause") } == ["pause(home)"])
+
+  apply(["home"])
+  #expect(app.viewModel.shownMenuProfileID == nil, "one profile needs no name")
+}
+
+/// A cloud that is away is no healthy state, and no error of the user.
+@MainActor
+@Test
+func aCloudOutOfReachIsNamedEverywhere() throws {
+  let app = try AppFixture()
+  var row = ProfileStatusSnapshot.sample(id: "home", runReason: "no answer from the cloud")
+  row.cloudIsUnreachable = true
+  let home = SyncProfile(id: "home", name: "Home", providerKind: "gdrive")
+  func apply() {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: [row]), profiles: [home], questions: nil))
+  }
+
+  apply()
+  let viewModel = app.viewModel
+  #expect(viewModel.state.syncState == .idle)
+  #expect(viewModel.stateText(of: home) == "Can’t reach the cloud")
+  #expect(viewModel.menuBarItemTitle.contains("Can’t reach the cloud"))
+  #expect(viewModel.helpDetail.contains("no answer from the cloud"))
+  #expect(!viewModel.isAsItShouldBe(home))
+  #expect(viewModel.markMood(of: viewModel.state) == .still)
+
+  row.cloudIsUnreachable = false
+  apply()
+  #expect(viewModel.stateText(of: home) == "Up to date")
+  #expect(viewModel.isAsItShouldBe(home))
 }

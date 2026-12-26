@@ -93,6 +93,8 @@ private struct ProfilesApp {
     setup.signIn()
     await settle(setup)
     setup.goOn()
+    // The checks run side by side, so one ends before the next starts.
+    await settle(setup)
     setup.setCloud("/Home")
     await settle(setup)
     setup.goOn()
@@ -668,6 +670,7 @@ func theAccountIsReadWhenTheProfileComesAfterTheProviders() async throws {
   let app = try await ProfilesApp([])
   _ = app.fixture.holdFollowUps()
   #expect(app.viewModel.settingsProfile == nil)
+  app.viewModel.selectSettingsProfile("work")
 
   app.controller.profileList = [work]
   app.viewModel.healthMonitor.readNow()
@@ -968,6 +971,9 @@ func aChangeOfTheProviderSignsInFirstAndEndsInTheTab() async throws {
   let changed = try #require(app.viewModel.settingsProfile)
   #expect(changed.providerKind == "gdrive")
   #expect(changed.cloudRoot == "/Home")
+  #expect(app.count("account(home)") == 0, "no page of a profile is open yet")
+  app.viewModel.selectSettingsProfile("home")
+  await app.settle()
   #expect(app.viewModel.account(of: changed) == .signedIn(email: "alice@example.com"))
   #expect(!app.commands.contains { $0.hasPrefix("sign-out") }, "the CLI ends the old sign-in")
 }

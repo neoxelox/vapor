@@ -16,6 +16,9 @@ final class StatusItemController: NSObject, NSWindowDelegate {
   private let ring: MenuBarRing?
   private var panel: MenuPanel?
   private var updates: Set<AnyCancellable> = []
+  /// Clicks in other apps while the window is open. One on an empty part of
+  /// the menu bar takes the keys from nobody.
+  private var clicksElsewhere: Any?
 
   /// A test gives no status item, because one shows in the menu bar of
   /// whoever runs it.
@@ -41,9 +44,13 @@ final class StatusItemController: NSObject, NSWindowDelegate {
       .sink { [weak self] _ in self?.update() }
       .store(in: &updates)
     // An app that comes to the front with no click, as with Command-Tab,
-    // leaves the keys with the window.
+    // leaves the keys with the window, and so does another desktop.
     NSWorkspace.shared.notificationCenter
       .publisher(for: NSWorkspace.didActivateApplicationNotification)
+      .merge(
+        with: NSWorkspace.shared.notificationCenter
+          .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+      )
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in self?.close() }
       .store(in: &updates)
@@ -74,6 +81,14 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     panel.layoutIfNeeded()
     place(panel)
     panel.makeKeyAndOrderFront(nil)
+    clicksElsewhere = NSEvent.addGlobalMonitorForEvents(
+      matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+    ) { [weak self] _ in
+      // The item answers a click on itself.
+      if self?.itemFrame?.contains(NSEvent.mouseLocation) != true {
+        self?.close()
+      }
+    }
     // The button takes its mark away when the press ends.
     DispatchQueue.main.async { [weak self] in
       guard let self else {
@@ -87,6 +102,8 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     guard isMenuOpen else {
       return
     }
+    clicksElsewhere.map(NSEvent.removeMonitor)
+    clicksElsewhere = nil
     panel?.orderOut(nil)
     statusItem?.button?.highlight(false)
     show(isOpen: false)
@@ -152,13 +169,20 @@ final class StatusItemController: NSObject, NSWindowDelegate {
 
   /// A click anywhere else. One on the item closes the window by itself.
   func windowDidResignKey(_ notification: Notification) {
-    if let button = statusItem?.button, let window = button.window {
-      let item = window.convertToScreen(button.convert(button.bounds, to: nil))
-      if NSEvent.pressedMouseButtons != 0, item.contains(NSEvent.mouseLocation) {
-        return
-      }
+    // The left and the right button, which the item answers.
+    if NSEvent.pressedMouseButtons & 0b11 != 0,
+      itemFrame?.contains(NSEvent.mouseLocation) == true
+    {
+      return
     }
     close()
+  }
+
+  /// Where the item is on the screen.
+  private var itemFrame: NSRect? {
+    statusItem?.button.flatMap { button in
+      button.window?.convertToScreen(button.convert(button.bounds, to: nil))
+    }
   }
 
   // MARK: The item

@@ -164,7 +164,7 @@ private struct SettingsHome: View {
         .truncationMode(.middle)
         Spacer(minLength: Design.Space.medium)
         // What is as it should be has no word here.
-        if viewModel.state(of: profile)?.syncState != .idle {
+        if !viewModel.isAsItShouldBe(profile) {
           Text(viewModel.stateText(of: profile))
             .font(Design.Font.note)
             .foregroundStyle(Color.vaporSecondary)

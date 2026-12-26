@@ -9,6 +9,13 @@ struct MirrorPlaces: Equatable {
   var providerKind: String
 }
 
+extension MirrorPlaces {
+  init(_ mirror: OpenQuestion.Mirror) {
+    self.init(
+      local: mirror.localRoot, cloud: mirror.cloudRoot, providerKind: mirror.provider)
+  }
+}
+
 /// Which folder becomes a copy of which, and what that does to the files:
 /// the short form of the warning of a one-way mode.
 struct MirrorSummary: View {
@@ -21,7 +28,7 @@ struct MirrorSummary: View {
     VStack(alignment: .leading, spacing: Design.Space.large) {
       HStack(spacing: 12) {
         place(isCloud: isPull)
-        IconImage(.to)
+        IconImage(.to, name: viewModel.localized("place_to"))
           .foregroundStyle(Color.vaporIcon)
         place(isCloud: !isPull)
       }
@@ -80,6 +87,8 @@ struct MirrorSheet: View {
   @ObservedObject var viewModel: AppShellViewModel
   let mode: String
   let places: MirrorPlaces
+  /// The answer in the words of the daemon, when there is one.
+  var confirmTitle: String?
   /// The question of the daemon, whole.
   let warning: String
   let confirmID: String
@@ -111,7 +120,7 @@ struct MirrorSheet: View {
           .accessibilityIdentifier(cancelID)
         // No key starts a mirror.
         Button(
-          viewModel.localized("mirror_enable_format", viewModel.modeTitle(mode)),
+          confirmTitle ?? viewModel.localized("mirror_enable_format", viewModel.modeTitle(mode)),
           role: .destructive, action: confirm
         )
         .buttonStyle(.vaporDestructive)

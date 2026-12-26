@@ -57,6 +57,7 @@ extension AppShellViewModel {
       memory.selectedProfile = profileSelection.lastChosenID
       saveMemory()
     }
+    readStats()
   }
 
   /// What a page says while there is no profile to show.
@@ -78,6 +79,12 @@ extension AppShellViewModel {
       ?? ProfileState(
         id: profile.id, name: profile.name, providerKind: profile.providerKind,
         syncState: state.unnamedProfileState)
+  }
+
+  /// The profile runs, nothing waits, and its cloud answers.
+  public func isAsItShouldBe(_ profile: SyncProfile) -> Bool {
+    let state = state(of: profile)
+    return state?.syncState == .idle && state?.cause != .cloudIsAway
   }
 
   /// The name of that state.

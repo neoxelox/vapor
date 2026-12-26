@@ -153,3 +153,21 @@ func aConflictNamesTheFilesOfItsVersions() {
     question(1, path: "/tmp/sync/a.txt", evidence: conflict.evidence).versions.isEmpty,
     "only a conflict is about versions of one file")
 }
+
+/// The settings of a profile can change after the daemon asked, so the
+/// mirror comes from the question.
+@Test
+func aMirrorIsTheOneOfItsQuestion() {
+  let evidence = JSONValue.object([
+    "mode": .string("push-only"), "localRoot": .string("/Users/ada/Photos"),
+    "provider": .string("gdrive"), "cloudRoot": .string("/Photos"),
+  ])
+  let asked = question(1, kind: VaporConstants.Decision.oneWayMode, evidence: evidence)
+  #expect(
+    asked.mirror
+      == .init(
+        mode: "push-only", localRoot: "/Users/ada/Photos", cloudRoot: "/Photos",
+        provider: "gdrive"))
+  #expect(question(1, kind: VaporConstants.Decision.oneWayMode).mirror == nil)
+  #expect(question(1, kind: "conflict", evidence: evidence).mirror == nil)
+}

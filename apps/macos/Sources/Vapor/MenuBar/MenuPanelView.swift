@@ -50,6 +50,7 @@ struct MenuPanelView: View {
     .onKeyPress(.downArrow) { mark(1, content) }
     .onKeyPress(.leftArrow) { mark(-1, content) }
     .onKeyPress(.rightArrow) { mark(1, content) }
+    .onKeyPress(keys: [.tab, .backTab]) { mark($0.goesBack ? -1 : 1, content) }
     .onKeyPress(keys: [.return, .space]) { _ in take(content) }
     .onChange(of: isOpen, initial: true) {
       marked = nil
@@ -77,7 +78,7 @@ struct MenuPanelView: View {
   private func orbs(withNames: Bool) -> some View {
     HStack(spacing: 2) {
       ForEach(viewModel.menuProfiles) { profile in
-        let isShown = profile.id == viewModel.menuProfileID
+        let isShown = profile.id == viewModel.shownMenuProfileID
         Button {
           viewModel.showInMenu(profile.id)
         } label: {
@@ -285,7 +286,10 @@ struct MenuPanelView: View {
     case .profile(let id):
       viewModel.showInMenu(id)
     case .item(let id):
-      choose(id)
+      // It can go off while it is marked.
+      if content.items[id]?.isEnabled == true {
+        choose(id)
+      }
     case nil:
       choose(content.items[.stateAction] == nil ? .openVapor : .stateAction)
     }

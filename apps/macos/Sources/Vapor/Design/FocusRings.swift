@@ -19,6 +19,7 @@ private struct FocusRingsForTheKeyboard: ViewModifier {
     content
       .focusEffectDisabled(!usesKeyboard)
       .onAppear {
+        monitor.map(NSEvent.removeMonitor)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { event in
           if event.type == .leftMouseDown {
             usesKeyboard = false
@@ -32,5 +33,17 @@ private struct FocusRingsForTheKeyboard: ViewModifier {
         monitor.map(NSEvent.removeMonitor)
         monitor = nil
       }
+  }
+}
+
+extension KeyEquivalent {
+  /// What AppKit gives for Tab with Shift.
+  static let backTab = KeyEquivalent("\u{19}")
+}
+
+extension KeyPress {
+  /// Tab with Shift.
+  var goesBack: Bool {
+    key == .backTab || modifiers.contains(.shift)
   }
 }

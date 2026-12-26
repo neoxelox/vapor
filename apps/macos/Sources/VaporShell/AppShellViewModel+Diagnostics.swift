@@ -26,6 +26,8 @@ struct RuleWaits: Equatable {
 /// anywhere.
 struct DiagnosticsPane: Equatable {
   var isOnScreen = false
+  /// The page that shows, `nil` for one that reads everything.
+  var page: SettingsPage?
   /// The last answer of the daemon, which the app reads anyway.
   var status: DaemonStatusSnapshot?
   var work = PaneAnswer<WorkList>()
@@ -341,10 +343,18 @@ extension AppShellViewModel {
   /// A pane whose window is covered or minimized, or that is closed, is
   /// not on the screen: it keeps its answers, and the walk that runs for
   /// it ends.
-  public func setDiagnosticsOnScreen(_ isOnScreen: Bool) {
-    guard diagnostics.isOnScreen != isOnScreen else {
+  ///
+  /// `page` is the one that shows: Help lists the work, and Ignored walks
+  /// the folder.
+  public func setDiagnosticsOnScreen(_ isOnScreen: Bool, page: SettingsPage? = nil) {
+    let isAnotherPage = page != diagnostics.page
+    // The page that goes can say so after the next one came.
+    guard isOnScreen ? !diagnostics.isOnScreen || isAnotherPage : !isAnotherPage,
+      isOnScreen || diagnostics.isOnScreen
+    else {
       return
     }
+    diagnostics.page = page
     diagnostics.isOnScreen = isOnScreen
     if isOnScreen {
       readDiagnostics()
@@ -388,7 +398,9 @@ extension AppShellViewModel {
     guard diagnostics.isOnScreen, selectedProfile != nil else {
       return
     }
-    readWork()
+    if diagnostics.page != .ignored {
+      readWork()
+    }
     readCannotSync()
     readIgnored(again: false)
   }
@@ -527,7 +539,8 @@ extension AppShellViewModel {
   }
 
   private func readIgnored(again: Bool) {
-    guard diagnostics.isOnScreen, let profile = selectedProfile?.id, mayUseTheRuntimeDirectory
+    guard diagnostics.isOnScreen, diagnostics.page != .help, let profile = selectedProfile?.id,
+      mayUseTheRuntimeDirectory
     else {
       return
     }

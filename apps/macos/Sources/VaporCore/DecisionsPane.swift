@@ -68,6 +68,25 @@ extension OpenQuestion {
     evidence["side"]?.string == VaporConstants.Decision.sideCloud
   }
 
+  /// The mirror that the daemon asks about. The profile can have other
+  /// settings by now, and another one can be on the screen. `nil` when the
+  /// evidence does not say it.
+  public var mirror: Mirror? {
+    guard kind == VaporConstants.Decision.oneWayMode, let mode = evidence["mode"]?.string else {
+      return nil
+    }
+    return Mirror(
+      mode: mode, localRoot: evidence["localRoot"]?.string,
+      cloudRoot: evidence["cloudRoot"]?.string, provider: evidence["provider"]?.string ?? "")
+  }
+
+  public struct Mirror: Equatable, Sendable {
+    public var mode: String
+    public var localRoot: String?
+    public var cloudRoot: String?
+    public var provider: String
+  }
+
   /// The version that an option of a conflict keeps: its key is the name
   /// of the file.
   public func version(keptBy option: Option) -> ConflictVersion? {

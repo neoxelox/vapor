@@ -45,12 +45,7 @@ extension AppShellViewModel {
   /// The window is on the screen.
   public func menuOpened() {
     menuProfileID = nil
-    if menuProfiles.count > 1 {
-      let needsUser = state.profiles.first { profile in
-        profile.needsUser && menuProfiles.contains { $0.id == profile.id }
-      }
-      menuProfileID = needsUser?.id ?? selectedProfile?.id
-    }
+    menuProfileID = shownMenuProfileID
     setActivityOnScreen(true, for: .menu)
     refresh()
   }
@@ -65,8 +60,23 @@ extension AppShellViewModel {
     menuProfileID = id
   }
 
+  /// The profile that the window shows. The list can change while it is
+  /// open, and with several profiles an action is always for one of them.
+  public var shownMenuProfileID: SyncProfile.ID? {
+    guard menuProfiles.count > 1 else {
+      return nil
+    }
+    if let menuProfileID, menuProfiles.contains(where: { $0.id == menuProfileID }) {
+      return menuProfileID
+    }
+    let needsUser = state.profiles.first { profile in
+      profile.needsUser && menuProfiles.contains { $0.id == profile.id }
+    }
+    return needsUser?.id ?? selectedProfile?.id ?? menuProfiles[0].id
+  }
+
   private var menuProfile: SyncProfile? {
-    menuProfiles.first { $0.id == menuProfileID }
+    menuProfiles.first { $0.id == shownMenuProfileID }
   }
 
   /// The state of the profile that the window shows, or with one profile

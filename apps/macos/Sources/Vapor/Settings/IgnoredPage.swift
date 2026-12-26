@@ -45,7 +45,7 @@ struct IgnoredPage: View {
         IgnoredNowSection(viewModel: viewModel)
       }
     }
-    .readsDiagnostics(viewModel)
+    .readsDiagnostics(viewModel, page: .ignored)
     // A window that shows again after it was covered appears no second
     // time, so only an open of the page walks the folder again.
     .onAppear { viewModel.diagnosticsOpened() }
@@ -102,15 +102,15 @@ struct IgnoredPage: View {
 extension View {
   /// The page reads what the CLI says about the selected profile while
   /// somebody sees it.
-  func readsDiagnostics(_ viewModel: AppShellViewModel) -> some View {
-    onPaneVisibilityChange { viewModel.setDiagnosticsOnScreen($0) }
+  func readsDiagnostics(_ viewModel: AppShellViewModel, page: SettingsPage) -> some View {
+    onPaneVisibilityChange { viewModel.setDiagnosticsOnScreen($0, page: page) }
       .onChange(of: viewModel.selectedProfile?.id) { viewModel.readDiagnostics() }
   }
 }
 
-/// The page shows this many rows of a kind at most. `vapor ignored` lists
-/// them all.
-private let shownRows = 100
+/// A page shows this many rows of a kind at most. `vapor ignored` and
+/// `vapor blocked` list them all.
+let shownRows = 100
 
 /// Each folder whose ignore rules Vapor cannot read: why nothing in it
 /// syncs, what helps, and what stopped the read.

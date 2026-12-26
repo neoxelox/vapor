@@ -58,7 +58,7 @@ extension AppShellViewModel {
     let reason = failure ?? shown.syncDetail ?? detail
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
       .status: .init(
-        title: menuProfileID == nil ? statusLine : words.title, detail: detail,
+        title: shownMenuProfileID == nil ? statusLine : words.title, detail: detail,
         hint: detail == reason ? nil : reason),
       .openVapor: .init(title: localized("menubar_open_vapor")),
       .quit: .init(title: localized("menubar_quit_vapor")),
@@ -101,10 +101,10 @@ extension AppShellViewModel {
   /// The pause needs a daemon with a profile. It is on without one while it
   /// says why its last click did not work: a click tries again.
   private func pauseItem(_ shown: AppShellState) -> MenuContent.Item {
-    let failure = failureSentence(of: [.pause, .resume], profile: menuProfileID)
+    let failure = failureSentence(of: [.pause, .resume], profile: shownMenuProfileID)
     return .init(
       title: pauseTitle(
-        isPaused: shown.isPaused, profile: menuProfiles.first { $0.id == menuProfileID }),
+        isPaused: shown.isPaused, profile: menuProfiles.first { $0.id == shownMenuProfileID }),
       detail: failure, isEnabled: shown.canSync || failure != nil)
   }
 
@@ -116,18 +116,18 @@ extension AppShellViewModel {
     switch item {
     case .status:
       openMainWindow(
-        onProfile: menuProfileID ?? state.profileOfTheState?.id,
+        onProfile: shownMenuProfileID ?? state.profileOfTheState?.id,
         pane: AccessibilityID.Sidebar.overview)
     case .stateAction:
       menuState.stateAction.map { act(on: $0, of: menuState) }
     case .notice:
       state.menuNotice.map(act)
     case .pause:
-      pauseSync(profile: menuProfileID)
+      pauseSync(profile: shownMenuProfileID)
     case .resume:
-      resumeSync(profile: menuProfileID)
+      resumeSync(profile: shownMenuProfileID)
     case .openVapor:
-      openMainWindow(onProfile: menuProfileID)
+      openMainWindow(onProfile: shownMenuProfileID)
     case .quit:
       // For some tenths of a second the installed build is on its way.
       // A Quit then would end this app and stop the daemon, and the new

@@ -123,7 +123,10 @@ struct ProfileList: View {
       .focused($hasFocus)
       .onKeyPress(.upArrow) { mark(-1, last: profiles.count) }
       .onKeyPress(.downArrow) { mark(1, last: profiles.count) }
-      .onKeyPress(.return) {
+      .onKeyPress(keys: [.tab, .backTab]) {
+        mark($0.goesBack ? -1 : 1, last: profiles.count)
+      }
+      .onKeyPress(keys: [.return, .space]) { _ in
         guard let marked else {
           return .ignored
         }

@@ -16,7 +16,11 @@ struct ReviewView: View {
     }
     .onDisappear { viewModel.leaveDecisions() }
     .onPaneVisibilityChange { viewModel.setDecisionsOnScreen($0) }
-    .onChange(of: viewModel.selectedProfile?.id) { viewModel.readOpenQuestions() }
+    .onChange(of: viewModel.selectedProfile?.id) {
+      // The second look was at a question of the profile before.
+      viewModel.cancelAnswer()
+      viewModel.readOpenQuestions()
+    }
     .answerConfirmation(viewModel)
   }
 

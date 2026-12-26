@@ -266,7 +266,7 @@ private struct AnswerTile: View {
       }
       .buttonStyle(.plain)
       .onHover { isUnderPointer = $0 }
-      .accessibilityLabel("\(viewModel.wording(of: question)) \(words.spoken)")
+      .accessibilityLabel(spoken(words, answer))
       .accessibilityHint(viewModel.localized("stats_tile_hint"))
       .accessibilityIdentifier(AccessibilityID.Analytics.tile(question.rawValue))
     } else {
@@ -280,6 +280,15 @@ private struct AnswerTile: View {
       .tile()
       .accessibilityElement(children: .combine)
     }
+  }
+
+  /// The tile in one sentence: the question, the answer, and what stands
+  /// under its picture.
+  private func spoken(_ words: Headline, _ answer: StatsSummary.Answer) -> String {
+    let limit = question == .impact ? answer.limit.map(viewModel.limitText) : nil
+    let look = answer.state == .look ? viewModel.localized("stats_verdict_other") : nil
+    return ([viewModel.wording(of: question), words.spoken] + [limit, look].compactMap { $0 })
+      .joined(separator: " ")
   }
 
   @ViewBuilder
@@ -374,7 +383,11 @@ private struct AnswerPage: View {
   var body: some View {
     let words = viewModel.words(for: answer, to: question, in: summary)
     let parts = viewModel.parts(of: answer, to: question)
-    let second = answer.second.flatMap { second in second.value.map { (second.id, $0) } }
+    let second = answer.second.flatMap { second in
+      second.value.flatMap { value in
+        viewModel.title(ofSecond: second.id).map { (second.id, $0, value) }
+      }
+    }
     Bento(rows: parts.isEmpty && second == nil ? [440] : [296, 150]) {
       VStack(alignment: .leading, spacing: 0) {
         Text(words.title)
@@ -403,9 +416,9 @@ private struct AnswerPage: View {
         partsTile(parts)
           .cell(column: 0, row: 1, columns: second == nil ? 3 : 2)
       }
-      if let (id, value) = second {
+      if let (id, title, value) = second {
         VStack(alignment: .leading, spacing: 0) {
-          Text(viewModel.title(ofSecond: id))
+          Text(title)
             .font(Design.Font.tileTitle)
             .foregroundStyle(Color.vaporSecondary)
           Spacer(minLength: Design.Space.small)

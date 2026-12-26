@@ -43,9 +43,21 @@ private class MovingView: NSView {
 
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-  /// A layer that leaves its window loses its motion.
+  /// A layer that leaves its window loses its motion, and a window that
+  /// nobody sees gets none.
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    let center = NotificationCenter.default
+    center.removeObserver(self)
+    if let window {
+      center.addObserver(
+        self, selector: #selector(occlusionChanged),
+        name: NSWindow.didChangeOcclusionStateNotification, object: window)
+    }
+    redraw()
+  }
+
+  @objc private func occlusionChanged() {
     redraw()
   }
 
@@ -66,7 +78,7 @@ private class MovingView: NSView {
     for part in layer?.sublayers ?? [] {
       part.removeFromSuperlayer()
     }
-    if window != nil, bounds.width > 0 {
+    if let window, window.occlusionState.contains(.visible), bounds.width > 0 {
       draw(in: bounds.size)
     }
   }
@@ -203,13 +215,29 @@ struct TurningRing: View {
   var size = Design.Size.icon
   var isOnScreen = true
   @Environment(\.accessibilityReduceMotion) private var reducesMotion
+  @State private var savesPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
   var body: some View {
-    if isOnScreen, !reducesMotion, !ProcessInfo.processInfo.isLowPowerModeEnabled {
-      TurningLayer(size: size)
-        .frame(width: size, height: size)
-    } else {
-      IconImage(.turning, size: size)
+    Group {
+      if isOnScreen, !reducesMotion, !savesPower {
+        TurningLayer(size: size)
+          .frame(width: size, height: size)
+      } else {
+        IconImage(.turning, size: size)
+      }
+    }
+    .onPowerModeChange { savesPower = $0 }
+  }
+}
+
+extension View {
+  /// Says when Low Power Mode goes on and off, for what moves.
+  func onPowerModeChange(_ action: @escaping (_ savesPower: Bool) -> Void) -> some View {
+    onReceive(
+      NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+        .receive(on: DispatchQueue.main)
+    ) { _ in
+      action(ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
   }
 }

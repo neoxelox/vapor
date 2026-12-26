@@ -464,7 +464,7 @@ struct ProviderChangeScreen: View {
         place(
           before.cloud ?? viewModel.localized("profiles_settings_folder_not_set"),
           before.provider, AccessibilityID.Setup.summaryBefore)
-        IconImage(.to)
+        IconImage(.to, name: viewModel.localized("place_to"))
           .foregroundStyle(Color.vaporIcon)
         place(flow.chosenCloud ?? "", flow.providerId ?? "", AccessibilityID.Setup.summaryCloud)
       }

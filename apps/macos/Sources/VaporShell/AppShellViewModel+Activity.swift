@@ -149,7 +149,7 @@ extension AppShellViewModel {
     let changed =
       isOnScreen
       ? activity.viewers.insert(viewer).inserted : activity.viewers.remove(viewer) != nil
-    if changed {
+    if changed, isOnScreen {
       readActivity()
     }
   }

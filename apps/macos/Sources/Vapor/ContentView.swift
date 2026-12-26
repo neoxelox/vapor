@@ -228,7 +228,15 @@ private struct WindowChrome: NSViewRepresentable {
       let saved = UserDefaults.standard.string(forKey: "NSWindow Frame \(name)")
       window.setFrameAutosaveName(name)
       if let saved {
-        DispatchQueue.main.async { window.setFrame(from: saved) }
+        DispatchQueue.main.async {
+          window.setFrame(from: saved)
+          // Its screen can be gone, and the title bar is what moves it back.
+          let bar = NSRect(
+            x: window.frame.minX, y: window.frame.maxY - 30, width: window.frame.width, height: 30)
+          if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(bar) }) {
+            window.center()
+          }
+        }
       }
     }
   }

@@ -242,7 +242,7 @@ public final class AppShellViewModel: ObservableObject {
     let label =
       waits
       ? localized(SyncSurfaceState.needsYou.labelLocalizationKey)
-      : label(of: state.syncState, blockedFiles: state.blockedFiles)
+      : label(of: state.syncState, cause: state.cause, blockedFiles: state.blockedFiles)
     return localized("menubar_item_title_format", localized("app_title"), label)
   }
 
@@ -258,6 +258,8 @@ public final class AppShellViewModel: ObservableObject {
   /// is wrong and what to do.
   public var helpDetail: String {
     switch state.syncState {
+    case _ where state.cause == .cloudIsAway:
+      statusReason
     case .idle:
       localized("help_watching")
     case .syncing, .throttled, .suspended, .checking, .paused, .notSetUp, .turnedOff:
@@ -270,10 +272,15 @@ public final class AppShellViewModel: ObservableObject {
   /// The name of the state of one profile, for a row or a mark next to
   /// its name.
   public func stateLabel(of profile: ProfileState) -> String {
-    label(of: profile.syncState, blockedFiles: profile.blockedFiles)
+    label(of: profile.syncState, cause: profile.cause, blockedFiles: profile.blockedFiles)
   }
 
-  func label(of syncState: SyncSurfaceState, blockedFiles: UInt64?) -> String {
+  func label(
+    of syncState: SyncSurfaceState, cause: StateCause? = nil, blockedFiles: UInt64?
+  ) -> String {
+    if cause == .cloudIsAway, syncState != .filesCannotSync {
+      return localized("headline_cloud_away")
+    }
     guard syncState == .filesCannotSync else {
       return localized(syncState.labelLocalizationKey)
     }

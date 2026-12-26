@@ -43,9 +43,13 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   public var needsUser: Bool { syncState.needsUser }
 
   /// The profile with the worst state, the first one when several have
-  /// it.
+  /// it. Of two in one state the one with its cloud out of reach is worse.
   static func worst(of profiles: [ProfileState]) -> ProfileState? {
-    profiles.min { $0.syncState.isWorse(than: $1.syncState) }
+    profiles.min { one, other in
+      one.syncState.isWorse(than: other.syncState)
+        || one.syncState == other.syncState && one.cause == .cloudIsAway
+          && other.cause != .cloudIsAway
+    }
   }
 
   /// The profile while no daemon speaks for it.
