@@ -418,6 +418,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_takes_the_name_of_a_synced_file(ctx)),
         },
         Scenario {
+            id: "S310",
+            name: "drive-an-older-file-takes-the-name-of-a-new-one",
+            proves: "with Google Drive, a file that this device just sent stays when another file with the same content, one from years ago and one from a minute ago, gets its name in the cloud: neither object goes to the trash as a double of the other, and when the older one goes, the new one is still on both sides",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(older_file_takes_the_name_of_a_new_one(ctx)),
+        },
+        Scenario {
             id: "S281",
             name: "drive-two-folders-that-are-one-name-here",
             proves: "with Google Drive, two cloud folders that this device can hold only as one (Strasse and Straße, Photos and photos, Music and music) are not mixed: the files of one of the two come down, the other one stays in the cloud with its files, also a file with the same name and other content, and a file that another device adds to it moves nowhere; the timeline says so one time for the folder, and the folder comes down when it or the one here gets another name, or when the one here is removed, which takes only its own files out of the cloud; and a folder that gets other capitals while Vapor is off, when another device made a folder of that name, ends as one folder with the files of both",
@@ -955,6 +963,138 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
         write_file(&home.local.join(name), &content)?;
         local_change_reaches_the_cloud(ctx, &cloud, &mark, name, Some(&content), "an edit")?;
     }
+    ctx.settle(TO_THE_CLOUD)
+}
+
+fn older_file_takes_the_name_of_a_new_one(ctx: &mut Ctx) -> Result<(), Failure> {
+    const LONG_AGO: &str = "2020-01-02T03:04:05.000Z";
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let content = document("one text in each of these files");
+    let mark = ctx.mark();
+    write_file(&home.local.join("first.txt"), &content)?;
+    local_change_reaches_the_cloud(ctx, &cloud, &mark, "first.txt", Some(&content), "a file")?;
+    let first = cloud
+        .id_of("first.txt")?
+        .ok_or_else(|| Failure::new("first.txt has no id in the cloud"))?;
+    ctx.allow_warning("Two files in the cloud folder share one name");
+    ctx.allow_warning("has a name that cannot be synced");
+    // The time and the first name of the one tell that nobody made it for
+    // that name. The young one has only its first name.
+    for (age, created_time) in [("old", Some(LONG_AGO)), ("young", None)] {
+        let named = format!("{age}.txt");
+        let older = ctx.drive()?.copy(&first, &named, created_time)?;
+        let older_here = home.local.join(&named);
+        wait_for_the_cloud(FROM_THE_CLOUD, "the older file on this device", || {
+            Ok(file_holds(&older_here, &content))
+        })?;
+        ctx.settle(FROM_THE_CLOUD)?;
+        let (name, new) = a_new_file_that_waits_for_its_look(ctx, &home, age, &content)?;
+        both_stay_when_the_older_one_gets_the_name(
+            ctx,
+            &home,
+            &cloud,
+            (&name, &content),
+            [&older, &new],
+        )?;
+    }
+    Ok(())
+}
+
+/// Vapor looks for a file that two devices made when it reads the changes
+/// feed after the upload. A paused daemon reads no feed, so the other device
+/// can give the name before that look. A look that was faster proves
+/// nothing, and the next file gets a try. The daemon is paused after it. The
+/// name of the file, and its id.
+fn a_new_file_that_waits_for_its_look(
+    ctx: &Ctx,
+    home: &Home,
+    beside: &str,
+    content: &[u8],
+) -> Result<(String, String), Failure> {
+    let db = ctx.db_for(home);
+    for nth in 1..=4 {
+        let name = format!("new-beside-{beside}-{nth}.txt");
+        write_file(&home.local.join(&name), content)?;
+        let id = wait::wait_for(
+            TO_THE_CLOUD,
+            "the end of the upload of the new file",
+            || {
+                db.scalar_text(&format!(
+                    "SELECT remote_id FROM sync_index WHERE path_text LIKE '%/{name}';"
+                ))
+            },
+        )?;
+        ctx.cli().pause()?;
+        let the_look_is_owed = || looks_owed_for(ctx, home, &name).is_some_and(|owed| owed > 0);
+        // A read of the feed that was on its way ends in this time.
+        let ten_seconds = Duration::from_secs(10);
+        if wait::hold_for(ten_seconds, "the look is still owed", the_look_is_owed).is_ok() {
+            return Ok((name, id));
+        }
+        ctx.cli().resume()?;
+    }
+    Err(Failure::new(
+        "Vapor looked at each new file before the pause",
+    ))
+}
+
+/// How many looks at the file `name` are still to come, as the state
+/// database has it.
+fn looks_owed_for(ctx: &Ctx, home: &Home, name: &str) -> Option<i64> {
+    ctx.db_for(home).scalar_i64(&format!(
+        "SELECT COUNT(*) FROM state_entries WHERE key LIKE '{}%' AND value LIKE '%\"{name}\"%';",
+        constants::provider::FOLLOW_UP_STATE_KEY_PREFIX
+    ))
+}
+
+fn both_stay_when_the_older_one_gets_the_name(
+    ctx: &Ctx,
+    home: &Home,
+    cloud: &CloudSide,
+    (name, content): (&str, &[u8]),
+    [older, new]: [&str; 2],
+) -> Result<(), Failure> {
+    let drive = ctx.drive()?;
+    drive.give_name(older, name)?;
+    ctx.cli().resume()?;
+    let is_there = |id: &str| -> Result<bool, Failure> {
+        Ok(drive.object_state(id)?.is_some_and(|state| !state.trashed))
+    };
+    // It says one of the two: that both files have the name, or that the new
+    // one was a double.
+    wait_for_the_cloud(
+        FROM_THE_CLOUD,
+        "the look of Vapor at two files with one name",
+        || {
+            let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+            // A look that failed comes again.
+            let is_over = looks_owed_for(ctx, home, name) == Some(0);
+            Ok(is_over
+                && log.lines().any(|line| {
+                    line.contains(name)
+                        && (line.contains("Two files in the cloud folder share one name")
+                            || line.contains("Two devices made one new file"))
+                }))
+        },
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        is_there(new)? && is_there(older)?,
+        "{name}: one of two files with one name went to the trash as a double of the other"
+    );
+
+    drive.trash(older)?;
+    ctx.cli_for(home).reconcile()?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    wait::hold_for(
+        Duration::from_secs(20),
+        "the new file stays on this device when the older one goes",
+        || file_holds(&home.local.join(name), content),
+    )?;
+    ensure!(
+        is_there(new)? && cloud.read(name)?.as_deref() == Some(content),
+        "{name} is not in the cloud any more"
+    );
     ctx.settle(TO_THE_CLOUD)
 }
 

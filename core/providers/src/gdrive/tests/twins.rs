@@ -2060,6 +2060,15 @@ fn answers(parts: &[Vec<(u16, String)>]) -> Vec<(u16, String)> {
 
 #[test]
 fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_time() {
+    // In a merge the folder decides. The other device can come to a file
+    // of the folder a little later than this one, or long before it.
+    for made in [FIRST.clone(), made_ago(1), LONG_AGO.clone()] {
+        one_folder_is_left_when_the_other_file_was_made_at(&made);
+    }
+}
+
+fn one_folder_is_left_when_the_other_file_was_made_at(made: &str) {
+    let their_a = || file("ya", "a.txt", "fy", b"content of a", "dev-y-op1", made);
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, token, stored) = after_a_new_folder(&transport);
     let before = transport.recorded_requests().len();
@@ -4317,45 +4326,100 @@ fn of_two_cloud_root_folders_with_one_name_the_older_one_is_the_root() {
 fn a_time_that_another_program_set_orders_the_two_objects_as_it_says() {
     // `createdTime` can be set by the program that makes an object. A
     // desktop client can send the time of the local file. The rule
-    // takes the time as the object carries it.
-    let transport = Arc::new(ScriptedHttpTransport::new());
-    let (provider, stored) = after_a_create(&transport, "x-own");
-    // An earlier time on an equal object: the own object leaves.
-    let dated_back =
-        theirs("a-theirs", &LONG_AGO).replace(r#""appProperties":{"vaporOpId":"dev-y-op7"},"#, "");
-    let changes = poll(
-        &provider,
-        &transport,
-        &[
-            ok(listed(&[own("x-own", &LATER), dated_back.clone()])),
-            ok(own_in_the_trash("x-own", "a-theirs")),
-            ok(listed(&[dated_back])),
-        ],
-        "",
-        &[],
-    );
-    assert_eq!(
-        changes,
-        vec![(String::new(), RemoteChangeKind::FolderMoved)]
-    );
-    assert!(stored_after(&provider, stored).is_empty());
+    // takes the time as the object carries it, so the object with the
+    // earlier one has the name. No time here is the one of this create:
+    // nobody takes an object out, and the listing asks about the name
+    // at once.
+    for (made, has_the_name) in [(LONG_AGO.clone(), "a-theirs"), (made_ago(1), "x-own")] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, stored) = after_a_create(&transport, "x-own");
+        let dated =
+            theirs("a-theirs", &made).replace(r#""appProperties":{"vaporOpId":"dev-y-op7"},"#, "");
+        let both = listed(&[own("x-own", &LATER), dated]);
+        assert!(poll(&provider, &transport, &[ok(both.clone())], "", &[]).is_empty());
+        assert!(stored_after(&provider, stored).is_empty());
+        transport.push_response(200, both);
+        let listing = provider
+            .enumerate_with_unsyncable(&RemotePath::root())
+            .expect("listing");
+        assert_eq!(listing.entries[0].id.as_deref(), Some(has_the_name));
+        assert_eq!(listing.unsyncable.len(), 1);
+    }
+}
 
-    // A later time on an equal object that no upload of Vapor made:
-    // the own object keeps the name, nobody takes the other one out,
-    // and the listing asks about the name at once.
-    let transport = Arc::new(ScriptedHttpTransport::new());
-    let (provider, stored) = after_a_create(&transport, "x-own");
-    let dated_ahead = theirs("a-theirs", &made_ago(1))
-        .replace(r#""appProperties":{"vaporOpId":"dev-y-op7"},"#, "");
-    let both = listed(&[own("x-own", &LATER), dated_ahead]);
-    assert!(poll(&provider, &transport, &[ok(both.clone())], "", &[]).is_empty());
-    assert!(stored_after(&provider, stored).is_empty());
-    transport.push_response(200, both);
-    let listing = provider
-        .enumerate_with_unsyncable(&RemotePath::root())
-        .expect("listing");
-    assert_eq!(listing.entries[0].id.as_deref(), Some("x-own"));
-    assert_eq!(listing.unsyncable.len(), 1);
+/// A file from before the upload is no second one of the same create, also when an upload
+/// of Vapor made it: somebody gave it the name since. Nor is a young one that had another
+/// name first, or that a move of Vapor brought to the name. An upload counts from its begin:
+/// with a large file the other device can be done half an hour earlier.
+#[test]
+fn only_a_file_from_the_time_of_the_upload_is_a_twin() {
+    let half_an_hour = Duration::from_secs(1_800);
+    let (tag, name) = (r#""vaporOpId":"dev-y-op7""#, r#""name":"n.txt""#);
+    let moved = format!(r#"{tag},"vaporMoved":"{}""#, md5_hex_of_bytes(b"dev-y-op7"));
+    let renamed = format!(r#"{name},"originalFilename":"older.txt""#);
+    let named_so_first = format!(r#"{name},"originalFilename":"n.txt""#);
+    let spelled = format!(r#"{name},"originalFilename":"N.txt""#);
+    for (took, made, what, is_a_twin) in [
+        (Duration::ZERO, LONG_AGO.clone(), (tag, tag), false),
+        (Duration::ZERO, made_ago(60 + 1_500), (tag, tag), false),
+        (half_an_hour, made_ago(60 + 1_500), (tag, tag), true),
+        (half_an_hour, LONG_AGO.clone(), (tag, tag), false),
+        (
+            Duration::ZERO,
+            FIRST.clone(),
+            (name, &*named_so_first),
+            true,
+        ),
+        (Duration::ZERO, FIRST.clone(), (name, &*spelled), true),
+        (Duration::ZERO, FIRST.clone(), (name, &*renamed), false),
+        (Duration::ZERO, FIRST.clone(), (tag, &*moved), false),
+    ] {
+        let case = format!(
+            "an upload of {took:?}, the other file of {made} with {}",
+            what.1
+        );
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = checking_provider(&transport);
+        transport.push_response(200, listed(&[]));
+        let md5 = md5_hex_of_bytes(b"same bytes");
+        transport.push_response(200, format!(r#"{{"id":"x-own","md5Checksum":"{md5}"}}"#));
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let source = scratch.path().join("source");
+        std::fs::write(&source, b"same bytes").expect("seed");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                folder_known: None,
+                planned_hash: planned_hash(&source),
+                local_source: source,
+                remote_path: RemotePath::new("n.txt").expect("path"),
+                op_id: "dev-x-op1".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("session");
+        crate::time::run_ahead_by(crate::time::Ahead {
+            by: took,
+            asleep: Duration::ZERO,
+        });
+        session.step(u64::MAX).expect("it lands");
+        let first = theirs("a-theirs", &made).replace(what.0, what.1);
+        // Drive spells the first name of both files in one way.
+        let mut own = own("x-own", &LATER);
+        if what.1 == spelled {
+            own = own.replace(what.0, what.1);
+        }
+        let mut answers = vec![ok(listed(&[own, first.clone()]))];
+        if is_a_twin {
+            answers.push(ok(own_in_the_trash("x-own", "a-theirs")));
+            answers.push(ok(listed(&[first])));
+        }
+        let before = transport.recorded_requests().len();
+        let changes = poll(&provider, &transport, &answers, "", &[]);
+        let look = &requests_from(&transport, before)[0].url;
+        assert!(look.contains("originalFilename"), "{look}");
+        assert_eq!(changes.is_empty(), !is_a_twin, "{case}: {changes:?}");
+        assert!(stored_after(&provider, Vec::new()).is_empty(), "{case}");
+        crate::time::run_ahead_by(crate::time::Ahead::default());
+    }
 }
 
 #[test]
