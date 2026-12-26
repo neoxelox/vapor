@@ -1879,25 +1879,6 @@ Vapor's trash off, such a file is gone at once.
       It takes a new file in the minutes between the two names, so it is rare.
       A way to look at: join the folder that Vapor made for the upload into the older
       one, as for two devices that make one folder at the same moment.
-- [ ] P-305 (fault) End the mark of a shared name when the name is free again. Google
-      Drive only.
-      The order: somebody gives the file `lib/b/LICENSE` the name and the place of its own
-      folder, `lib/b`, and the folder goes into the trash or gets another name. For a
-      moment the cloud has a file and a folder of one name, so Vapor keeps the files of
-      the folder here, as it must. Then the folder is gone, and nothing takes that
-      decision back.
-      What a user sees: Google Drive has a FILE `lib/b`, and this device still has the
-      FOLDER `lib/b` with `LICENSE` in it. It stays so after a whole scan, and no
-      question says it. Every text is on both sides, and nothing leaves this device.
-      A second form: a younger folder gets the name of a file, and then the file goes or
-      gets another name. The file stays here, and the files of the folder never come
-      down.
-      Seen in about 1 of 3 000 random programs with a person on the web page of Google
-      Drive. Forced: 24 of 24 orders for each form. The program to try: `510003385`.
-      A repair is written, and its review is not over.
-      Done when both forms end with the same files on both sides, with the folder gone
-      in the same moment and later, and a file here with an edit still stays or asks.
-      2026-12-26.
 - [ ] P-289 (fault) Send a save over its own object when the answer of the
       move before it was lost. The user moves a file, and Vapor sends the
       move to Google Drive. The connection goes away before the job of the

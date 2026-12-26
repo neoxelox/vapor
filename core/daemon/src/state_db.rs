@@ -1009,6 +1009,21 @@ impl DurableStateDb {
         Ok(count as usize)
     }
 
+    /// Whether a removal by the word of the cloud is queued or in work under `directory`, other
+    /// than the intent `except_id`.
+    pub(crate) fn a_removal_is_queued_under(
+        &self,
+        directory: &Path,
+        except_id: i64,
+    ) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let queued = "SELECT 1 FROM queue_intents
+             WHERE kind = ?1 AND path_text >= ?2 AND path_text < ?3 AND id <> ?4 LIMIT 1";
+        let kind = intent_kind_label(PendingIntentKind::ApplyRemoteDelete);
+        let found = params![kind, lower, upper, except_id];
+        Ok((self.connection.prepare_cached(queued)?).exists(found)?)
+    }
+
     /// Whether the deletion of `path`, or of something under it, failed for
     /// good since `since`.
     pub fn a_deletion_failed_at_or_under(
