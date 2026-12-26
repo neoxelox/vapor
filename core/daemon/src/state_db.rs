@@ -4745,34 +4745,6 @@ impl DurableStateDb {
         Ok(false)
     }
 
-    /// Whether a row under `directory` is one of an entry that is elsewhere
-    /// ([`Self::row_is_of_an_entry_elsewhere`]): this device has another folder
-    /// at `directory`, above it, or at a folder below it that has rows.
-    pub(crate) fn has_rows_of_an_entry_elsewhere_under(
-        &self,
-        directory: &Path,
-    ) -> Result<bool, StateDbError> {
-        if self.row_is_of_an_entry_elsewhere(&directory.join("file"))? {
-            return self.sync_index_has_rows_under(directory);
-        }
-        let (lower, upper) = rows_under_bounds(directory)?;
-        let below = self
-            .connection
-            .prepare_cached(
-                "SELECT path_text FROM sync_folders WHERE path_text >= ? AND path_text < ?",
-            )?
-            .query_map(params![lower, upper], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for folder in below.iter().map(Path::new) {
-            if self.is_the_folder_of_the_index(folder)? == Some(false)
-                && self.sync_index_has_rows_under(folder)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Whether the row of `path` waits there for a move that the cloud is
     /// owed: the entry has another path on this device.
     pub(crate) fn row_waits_for_an_owed_move(&self, path: &Path) -> Result<bool, StateDbError> {
