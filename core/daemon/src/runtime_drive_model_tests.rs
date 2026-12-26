@@ -7053,6 +7053,47 @@ fn a_save_that_lands_under_a_new_name_is_one_file() {
     }
 }
 
+/// The user saves a file whose old one another device just put aside, so the save goes up as
+/// a new file. In that moment the other device gives the name to a file from long ago with
+/// the same text. That is no second one of the same new file, as when two devices make one:
+/// it can leave again, and the save stays when it does.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_new_file_is_no_double_of_an_older_one() {
+    let (file, older) = ("src/main.rs", "lib/a/index.js");
+    let path = |name: &str| name.to_string();
+    let mut wrong = String::new();
+    for then in [
+        Step::Remove(path(file)),
+        Step::Rename(path(file), path(older)),
+        Step::Rename(path(file), "lib/c.js".to_string()),
+    ] {
+        let mut run = Run::in_sync();
+        for object in run.drive.book().objects.values_mut() {
+            object.made_ms -= 86_400_000;
+        }
+        run.step(Who::Here, &write(older, "own h00001"));
+        run.run_for(20_000);
+        let aside = Step::Rename(path(file), path("src/main.rs.old"));
+        run.step(Who::Cloud, &aside);
+        run.step(Who::Here, &write(file, "own h00001"));
+        run.reaches("POST files name main.rs", None, 250);
+        let upload = run.waiting("POST files name main.rs");
+        run.step(Who::Cloud, &Step::Rename(path(older), path(file)));
+        run.let_go(upload, Fault::None);
+        // The check for two files of one moment runs in this time.
+        run.run_for(40_000);
+        run.step(Who::Cloud, &then);
+        let lines = run.judge();
+        let (here, there) = run.both_sides();
+        let save = (path(file), "own h00001".to_string());
+        if !lines.is_empty() || here != there || !here.contains(&save) {
+            wrong += &format!("\n{then:?}: {lines:?}, here {here:?}, in the cloud {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The user saves a file while no daemon runs, and in that time another device puts the old
 /// one aside and writes a new one. The scan of the start or the feed tells first of the new
 /// name of the old one. The save does not follow it there: that is a backup, and it goes
@@ -10454,6 +10495,36 @@ fn each_of_two_equal_files_keeps_its_object(part: Part) {
                     wrong += &format!("\n{}, order {order}, {stop}: {line}", now_at[0]);
                 }
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Two files have the same text. The user gives one of them another name, and the folder
+/// of the other one while Vapor plans that. macOS can report the old name together with a
+/// write from some seconds before, which was synced long ago. Each file keeps its cloud
+/// object also then.
+#[test]
+#[cfg_attr(windows, ignore = "no number of a file there yet")]
+fn each_of_two_equal_files_keeps_its_object_when_the_rename_comes_with_an_old_write() {
+    let mut wrong = String::new();
+    for order in 1..=6 {
+        let mut run = Run::in_sync_after(order);
+        let objects = ["lib/b/LICENSE", "lib/a/LICENSE"].map(|name| run.drive.book().at(name));
+        let old_name = run.device.local("lib/b/LICENSE");
+        let rename = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+        run.step(Who::Here, &rename("lib/b/LICENSE", "lib/b/own.txt"));
+        run.touched(&old_name, FsEventKind::Modified);
+        run.reaches("and name = 'own.txt'", None, 250);
+        run.step(Who::Here, &rename("lib/a", "pictures"));
+        let mut lines = run.judge();
+        for (name, object) in ["lib/b/own.txt", "pictures/LICENSE"].iter().zip(&objects) {
+            if run.drive.book().at(name) != *object {
+                lines.push(format!("{name} has another object"));
+            }
+        }
+        for line in lines {
+            wrong += &format!("\norder {order}: {line}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

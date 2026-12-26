@@ -712,41 +712,6 @@ Vapor's trash off, such a file is gone at once.
       After the first release. Done when a forced test removes such a file, the other
       object stays, it comes down one time at most, and the next removal goes to the
       cloud. 2026-12-25.
-- [ ] P-287 (fault) Keep both files when a new file of this device meets another
-      file with the same text at its name. Google Drive only. The user saves the same
-      new text into two files, for example one licence in two folders. Another device
-      lets the names of the two trade in the same minute.
-      What a user sees, on both sides: `main.rs` has the new text, and `index.js` has the
-      old text of `main.rs`. The new text is not lost, it stands in one of the two files.
-      *The order:* the user saves `index.js`. The other device puts `main.rs` aside,
-      and the user saves `main.rs`. The daemon stops and starts. `main.rs` has no file
-      in the cloud then, so the save goes up as a new one. Before that lands, the
-      other device gives `index.js` the name `main.rs`. Two cloud files have one name
-      and one text, and Vapor puts its new one into the trash of Google Drive. Then
-      the file from aside gets the name `index.js`, with the old text of `main.rs`.
-      *The cause:* two things together. A save does not follow its file to a name
-      aside, because that can be a backup, so it goes up as a new file. And the check
-      for two files that two devices made in the same moment takes the new one for a
-      double.
-      *That check is the better place for the repair.* It does not look at the text
-      alone: it takes out only an object that this device made itself. But of the other
-      object it asks only for the name, the folder, the text, the size, and that Google
-      Drive made it earlier (`stands_for` and `verdict` in
-      `core/providers/src/gdrive/twins.rs`). It does not ask if that one is new too. A
-      file that came to the name by a rename can be months old. An idea, not tested:
-      the other object counts only when Google Drive made it in the same minutes
-      (`createdTime`, which the answer has already). Else both stay, and the user is
-      asked about the name.
-      *How often:* 300 of 300 runs of this order on the code of `37911f069`, and 65 of
-      300 on `main` ce5644fc9, side by side, with the same end. On `main` it depends on
-      whether Vapor saw the save before it heard of the name aside. In the two tables
-      of a trade, 35 of 1,219 orders are red with the repair (219 on `main`). All 35
-      have two equal new texts, and in 27 of them such a double goes to the trash. The
-      cause of the other 8 is not read yet.
-      After the first release. Done when a forced test of this order ends with the
-      new text in both files, or with both files and a question. The order as steps of
-      the model of Google Drive: a trade with a stop before the third step, and the
-      three renames of the other device at the steps 1, 4, and 5. 2026-12-25.
 - [ ] P-281 (fault) Keep a save that goes with a backup of another device in the
       orders that are left. Google Drive only. A save of one file next to a backup of
       that file is repaired. The first two are from reading the code, not from a run.
@@ -1015,6 +980,30 @@ Vapor's trash off, such a file is gone at once.
       there does that waits for a name of its own.
       Done when a test saves the file while the older folder takes the name, removes the
       older folder, and finds the save on both sides. 2026-12-26.
+- [ ] P-311 (fault) Keep a new file next to an equal one that a person moves to
+      its name in the same second. Google Drive only. This device sends a new
+      `main.rs`. In that second a person moves another `main.rs` from another
+      folder to that place, in the Drive page. That file is at most 10
+      minutes older than the upload, always had that name, and holds the same
+      text. Vapor takes it for one of two files that two devices made at one
+      moment, and puts its own new file into the trash of Google Drive. Then
+      the person moves the other file away again, or removes it.
+      What a user sees: `main.rs` is gone on both sides, and its text is in
+      the trash of Google Drive for 30 days.
+      The same can happen in a merge of two folders of one name, with a file of
+      any age. Another device makes the folder `docs` first and moves its old
+      `a.txt` into it. This device makes `docs` at the same moment, with a new
+      `a.txt` of the same text. The merge asks for no time, because two devices
+      that fill one folder can come to a file at times that are far apart. The
+      new `a.txt` goes to the trash, and later the old one goes or moves away.
+      The check knows a file that is older, one that had another name first,
+      and one that Vapor moved (`are_of_one_moment` in
+      `core/providers/src/gdrive/twins.rs`). Nothing that it reads tells that a
+      file came from another folder. An idea, not tested: a file that this
+      device knew at another path before the upload is no new one.
+      Found by reading. No random search and no user met it. After the first
+      release. Done when a forced test of each of the two orders keeps the new
+      file. 2026-12-26.
 
 ### A file or a folder comes back, stays, or gets a second copy
 

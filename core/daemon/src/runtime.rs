@@ -9151,9 +9151,9 @@ impl DaemonRuntime {
             }
             // The user changed the file. The row says what the last sync held,
             // and a change can keep the size, the time, and the number of the
-            // file. So the row loses them until the content was compared: the
-            // cloud can have another version, and the file or its folder can
-            // get another path before the upload of the file runs.
+            // file. So the row loses the time until the content was compared:
+            // the cloud can have another version, and the file or its folder
+            // can get another path before the upload of the file runs.
             let noted = match new_content_by(&event, self.sync_scope.sync_mode) {
                 Some(NewContent::Written) => self
                     .state_db

@@ -12,8 +12,11 @@
 //! name in its folder when the create has landed:
 //!
 //! - A file goes to the trash of Drive when the object that Drive made
-//!   first is a file with the same content. With other content both
-//!   stay, and the user is asked about the name.
+//!   first is a file with the same content, made while this upload ran
+//!   or up to [`TWIN_GRACE`] before it began. With other content both
+//!   stay, and the user is asked about the name. So do both when the
+//!   other file is older, had another name first, or came to the name by
+//!   a move of Vapor: it can leave again.
 //! - A folder is merged into the folder that Drive made first: what it
 //!   holds moves there, a file that this device made and that is there
 //!   already with the same content goes to the trash, and the folder
@@ -97,6 +100,9 @@ pub(super) struct NewFile {
     op_id: String,
     /// When the create was sent, in milliseconds since the Unix epoch.
     made_at_ms: u64,
+    /// How long before that the lookup found the name free, in milliseconds.
+    #[serde(default)]
+    free_for_ms: u64,
     /// The id of the file, once an answer of Drive gave it. A check
     /// that a stop of the daemon cut finds the file by it, also under
     /// another name or in another folder.
@@ -138,6 +144,7 @@ pub(super) fn records_of_each_kind(made_at_ms: u64) -> Vec<String> {
             md5: "5d41402abc4b2a76b9719d911017c592".to_string(),
             op_id: "op-c".to_string(),
             made_at_ms,
+            free_for_ms: 1_500,
             id: Some("file-c".to_string()),
             told_at: Some("/docs/c.txt".to_string()),
         }),
@@ -343,7 +350,8 @@ pub(super) fn a_write_waits_for_the_merge() -> ProviderError {
 /// takes apart: two files with one content that uploads tagged, or two
 /// folders that uploads made, the later one made less than
 /// [`TWIN_GRACE`] ago. Such a pair is nothing to ask the user about
-/// yet.
+/// yet. A listing cannot tell a new file next to an older one from it,
+/// so such two files wait as long.
 pub(super) fn is_a_young_pair(one: &GdFile, other: &GdFile, now: SystemTime) -> bool {
     let both_have = |name: &str| property(one, name).is_some() && property(other, name).is_some();
     let two_folders =
@@ -720,6 +728,7 @@ impl NewObjectReport {
         name: &str,
         md5: &str,
         op_id: &str,
+        free_for: Duration,
     ) -> Option<Self> {
         if md5.is_empty() || op_id.is_empty() || name.is_empty() {
             return None;
@@ -734,6 +743,7 @@ impl NewObjectReport {
                 op_id: op_id.to_string(),
                 // The report gives the record its time.
                 made_at_ms: 0,
+                free_for_ms: u64::try_from(free_for.as_millis()).unwrap_or(u64::MAX),
                 id: None,
                 told_at: None,
             }),
@@ -825,7 +835,8 @@ enum Verdict {
     /// alone.
     KeepsTheName,
     /// Another object keeps the name and cannot stand for this one:
-    /// other content, or a file against a folder.
+    /// other content, a file against a folder, or a file that nobody made
+    /// for that name at that moment ([`are_of_one_moment`]).
     Differs,
     /// Another object keeps the name and is what this one is: `own`
     /// is the later one of two.
@@ -854,6 +865,30 @@ fn stands_for(record: &TwinRecord, first: &GdFile, own: &GdFile) -> bool {
     }
 }
 
+/// Whether two devices made `first` and the object `own` of the create
+/// of `record` under this name at one moment. A file that Drive made
+/// more than [`TWIN_GRACE`] before the upload began is a file of its
+/// own. So is one that had another name first, and one that a move of
+/// Vapor brought to the name. Somebody gave it the name after the
+/// lookup that found the name free, and it can leave again with the
+/// only copy. A merge does not ask
+/// this: two devices that fill one folder can come to a file at times
+/// that are far apart.
+fn are_of_one_moment(record: &TwinRecord, first: &GdFile, own: &GdFile) -> bool {
+    let TwinRecord::NewFile(file) = record else {
+        return true;
+    };
+    let apart = created_at(first)
+        .zip(created_at(own))
+        .and_then(|(first, own)| own.duration_since(first).ok());
+    let one_moment = TWIN_GRACE + Duration::from_millis(file.free_for_ms);
+    // Both names from one listing, so another spelling is no other name.
+    let named = |object: &GdFile| object.first_name.clone().filter(|had| !had.is_empty());
+    let own_name = named(own).unwrap_or_else(|| own.name.clone());
+    let had_another_name = named(first).is_some_and(|had| had != own_name);
+    apart.is_some_and(|apart| apart <= one_moment) && !had_another_name && !first.tag_is_of_a_move()
+}
+
 /// Reads what the objects under one name say about the create of
 /// `record`. `named` holds every object in the folder that a listing
 /// shows under the name.
@@ -869,7 +904,7 @@ fn verdict(record: &TwinRecord, named: &[&GdFile]) -> Verdict {
     };
     if first.id == own.id {
         Verdict::KeepsTheName
-    } else if stands_for(record, first, own) {
+    } else if stands_for(record, first, own) && are_of_one_moment(record, first, own) {
         Verdict::IsTheLater {
             own: Box::new((*own).clone()),
             first: Box::new((*first).clone()),
@@ -1277,6 +1312,7 @@ impl GoogleDriveProvider {
             md5: md5.to_string(),
             op_id: op_id.to_string(),
             made_at_ms: state.next_made_at_ms(),
+            free_for_ms: 0,
             id: None,
             told_at: Some(path.as_str().to_string()),
         });
@@ -1564,7 +1600,7 @@ impl GoogleDriveProvider {
         page_size: usize,
     ) -> Result<Option<Vec<GdFile>>, ProviderError> {
         let url = format!(
-            "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS})&pageSize={page_size}",
+            "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS},originalFilename)&pageSize={page_size}",
             oauth::url_encode(query)
         );
         let list: GdFileList = self.api_json("GET", url, None)?;

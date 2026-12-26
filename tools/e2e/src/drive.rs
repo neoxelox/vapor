@@ -1118,6 +1118,31 @@ impl DriveRun {
         Ok(id.to_string())
     }
 
+    /// Makes a copy of the file `id` next to it, named `name`. With a
+    /// `created_time` (RFC 3339) it is a file from that time with the same
+    /// content. One request; it is not sent again, since a create that went
+    /// twice makes two files. The id of the copy.
+    pub fn copy(
+        &self,
+        id: &str,
+        name: &str,
+        created_time: Option<&str>,
+    ) -> Result<String, Failure> {
+        let mut copy = serde_json::json!({ "name": name });
+        if let Some(created_time) = created_time {
+            copy["createdTime"] = created_time.into();
+        }
+        let made = self.ask_drive(
+            "POST",
+            &format!("/files/{}/copy?fields=id", oauth::url_encode(id)),
+            Some(copy),
+        )?;
+        made["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Failure::new("Google Drive made a copy with no id"))
+    }
+
     /// Makes an empty Google Docs file named `name` in the folder
     /// `folder_id`, as the Drive page does: a file that no device can
     /// hold and no listing of a provider shows. One request with no

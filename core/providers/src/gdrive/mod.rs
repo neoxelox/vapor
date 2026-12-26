@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use md5::{Digest as Md5Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -758,6 +758,10 @@ struct GdFile {
     /// check reads it ([`FILE_FIELDS_WITH_THE_VERSION`]).
     #[serde(default, rename = "headRevisionId")]
     head_revision_id: Option<String>,
+    /// The name that Drive got the file under. A new name leaves it as it
+    /// is. Asked for where it is needed.
+    #[serde(default, rename = "originalFilename")]
+    first_name: Option<String>,
 }
 
 impl GdFile {
@@ -6235,6 +6239,7 @@ impl Provider for GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .note_upload(&request.op_id);
         self.no_merge_is_under_way_at(request.remote_path.as_str())?;
+        let began = crate::time::instant();
         let found = self.look_up(
             &request.remote_path,
             false,
@@ -6370,6 +6375,7 @@ impl Provider for GoogleDriveProvider {
             .transpose()?;
         Ok(Box::new(GdriveUploadSession {
             state: UploadState::NotStarted,
+            began,
             simple_upload_max_bytes: self.simple_upload_max_bytes,
             tokens: self.tokens.clone(),
             twins: self.twins.clone(),
@@ -7742,6 +7748,8 @@ enum UploadState {
 
 struct GdriveUploadSession {
     state: UploadState,
+    /// The upload began then, before its lookup of the name.
+    began: Instant,
     /// A larger file goes in parts.
     simple_upload_max_bytes: u64,
     tokens: Arc<TokenManager>,
@@ -8172,6 +8180,7 @@ impl GdriveUploadSession {
             name,
             own_md5,
             &self.op_id,
+            crate::time::instant().saturating_duration_since(self.began),
         );
     }
 
