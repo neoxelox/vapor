@@ -351,7 +351,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S263",
             name: "push-only-empty-local-folder-asks-again",
-            proves: "in push-only, a local folder that is empty at the first contact ends a confirmation that the user gave before: the daemon asks one more time and says that the folder is empty and that the mirror removes every file in the cloud folder, which keeps its files, also after a restart; a yes to that question runs the mirror",
+            proves: "in push-only, a local folder that is empty at the first contact ends a confirmation that the user gave before: a yes that does not name the question is not enough for it, so the daemon asks one more time and says that nothing is in the folder and that all files of the cloud folder are deleted, which keeps its files, also after a restart; a yes to that question runs the mirror",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: |ctx| {
@@ -378,6 +378,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: a_yes_is_for_the_folder_that_was_there,
+        },
+        Scenario {
+            id: "S314",
+            name: "one-question-for-an-empty-source",
+            proves: "a pull-only profile on an empty cloud folder, set up before the daemon starts, and a push-only one on an empty local folder, set up while it runs, ask one time each: the question that the setup gives says that nothing is in the folder, one yes to it is enough, also when the daemon took the folder before the yes, the mirror makes the other side a copy, and nothing asks again, also after a restart; when another empty folder is at the path at the first start, the daemon asks and removes nothing",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: one_question_for_an_empty_source,
         },
         Scenario {
             id: "S214",
@@ -1873,7 +1881,7 @@ fn a_mirror_asks_about_its_empty_source(
     let asked = asked.unwrap_or_default();
     let words = asked["question"].as_str().unwrap_or_default();
     ensure!(
-        words.contains("was empty") && words.contains("removes every file"),
+        words.contains("has nothing to sync.") && words.contains("all its files are deleted"),
         "the question does not say what the empty folder does: {words}"
     );
 
@@ -1972,7 +1980,7 @@ fn a_yes_is_for_the_folder_that_was_there(ctx: &mut Ctx) -> Result<(), Failure> 
     let asked = asked_by("other")?;
     let words = asked[0]["question"].as_str().unwrap_or_default();
     ensure!(
-        words.contains("is not as it was when you confirmed"),
+        words.contains("is not the one that you confirmed"),
         "the question does not say that the folder is another one: {words}"
     );
     ctx.wait_until(
@@ -1982,7 +1990,7 @@ fn a_yes_is_for_the_folder_that_was_there(ctx: &mut Ctx) -> Result<(), Failure> 
             asked_by("hidden").is_ok_and(|asked| {
                 asked.iter().any(|asked| {
                     let words = asked["question"].as_str().unwrap_or_default();
-                    words.contains("no file in it syncs")
+                    words.contains("has nothing to sync.")
                 })
             }) || !hidden.join("notes.md").exists()
         },
@@ -2043,7 +2051,9 @@ fn a_yes_is_for_the_folder_that_was_there(ctx: &mut Ctx) -> Result<(), Failure> 
     let now = asked_by("other")?;
     let words = now[0]["question"].as_str().unwrap_or_default();
     ensure!(
-        !refused.success() && now[0]["id"] == asked[0]["id"] && words.contains("was empty"),
+        !refused.success()
+            && now[0]["id"] == asked[0]["id"]
+            && words.contains("has nothing to sync."),
         "a yes for a folder that got empty: {}; the question is now: {words}",
         refused.combined()
     );
@@ -2058,6 +2068,135 @@ fn a_yes_is_for_the_folder_that_was_there(ctx: &mut Ctx) -> Result<(), Failure> 
         &folder("cloud", "other").join("theirs.txt"),
         CONVERGE_TIMEOUT,
     )?;
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
+    Ok(())
+}
+
+fn one_question_for_an_empty_source(ctx: &mut Ctx) -> Result<(), Failure> {
+    use vapor_shared::constants;
+    use vapor_shared::constants::decision::{KIND_ONE_WAY_MODE, OPTION_ENABLE};
+    use vapor_shared::constants::sync_mode::{PULL_ONLY, PUSH_ONLY};
+    const FILES: [&str; 2] = ["one.txt", "album/two.txt"];
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    let folder = |side: &str, id: &str| home.dir.join(format!("{side}-{id}"));
+    // The setup of a surface: the profile, and its question in the answer.
+    let set_up = |id: &str, mode: &str| -> Result<serde_json::Value, Failure> {
+        let (source, target) = match mode {
+            PULL_ONLY => ("cloud", "local"),
+            _ => ("local", "cloud"),
+        };
+        fs::create_dir_all(folder(source, id))?;
+        for name in FILES {
+            write_file(&folder(target, id).join(name), "kept\n")?;
+        }
+        let mut added = cli.json(&[
+            "profiles",
+            "add",
+            "--id",
+            id,
+            "--provider",
+            constants::provider::FILESYSTEM,
+            "--local",
+            &folder("local", id).to_string_lossy(),
+            "--cloud",
+            &folder("cloud", id).to_string_lossy(),
+            "--mode",
+            mode,
+            "--json",
+        ])?;
+        Ok(added["question"].take())
+    };
+    let yes = |id: &str, question: &serde_json::Value| -> Result<(), Failure> {
+        cli.ok(&[
+            "decisions",
+            "resolve",
+            &question["id"].to_string(),
+            "--profile",
+            id,
+            "--mark",
+            question["mark"].as_str().unwrap_or_default(),
+            "--choose",
+            OPTION_ENABLE,
+        ])
+        .map(drop)
+    };
+    let asked_by = |id: &str| -> Result<Vec<serde_json::Value>, Failure> {
+        let mut all = cli.json(&["decisions", "list", "--all", "--json"])?;
+        let mut asked = match all["decisions"].take() {
+            serde_json::Value::Array(asked) => asked,
+            other => return Err(Failure::new(format!("no list of questions: {other}"))),
+        };
+        asked.retain(|asked| asked["profileId"] == id && asked["kind"] == KIND_ONE_WAY_MODE);
+        Ok(asked)
+    };
+    let has_its_files = |folder: &Path| FILES.iter().all(|name| folder.join(name).is_file());
+    let is_a_copy = |folder: &Path| FILES.iter().all(|name| !folder.join(name).exists());
+
+    let pull = set_up("pull", PULL_ONLY)?;
+    yes("pull", &pull)?;
+    // Another empty folder takes the path, as the place of a disk that left.
+    let swapped = set_up("swapped", PUSH_ONLY)?;
+    yes("swapped", &swapped)?;
+    fs::rename(folder("local", "swapped"), folder("away", "swapped"))?;
+    fs::create_dir(folder("local", "swapped"))?;
+
+    let kind = ctx.paths.daemon_kind;
+    let daemon = ctx.start_daemon_in(&home, kind, false)?;
+    let asks_again = || -> Result<bool, Failure> {
+        let asked = asked_by("swapped")?;
+        Ok(asked.iter().any(|asked| asked["choice"].is_null()))
+    };
+    let cloud_of_swapped = folder("cloud", "swapped");
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "a question about the other empty folder, or a file that is gone",
+        || asks_again().unwrap_or_default() || !has_its_files(&cloud_of_swapped),
+    )?;
+    ensure!(
+        has_its_files(&cloud_of_swapped),
+        "the mirror removed files for a folder that the user did not confirm"
+    );
+    ctx.wait_until(CONVERGE_TIMEOUT, "the pull-only mirror to run", || {
+        is_a_copy(&folder("local", "pull")) || asked_by("pull").is_ok_and(|asked| asked.len() > 1)
+    })?;
+    let asked = asked_by("pull")?;
+    ensure!(
+        asked.len() == 1,
+        "the user answered the question of the setup, and was asked again: {asked:?}"
+    );
+
+    // The daemon takes the folder while the user reads the question.
+    let push = set_up("push", PUSH_ONLY)?;
+    std::thread::sleep(Duration::from_secs(8));
+    ensure!(
+        has_its_files(&folder("cloud", "push")),
+        "the mirror ran before the user said yes"
+    );
+    yes("push", &push)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the push-only mirror to run", || {
+        is_a_copy(&folder("cloud", "push"))
+    })?;
+
+    ctx.stop_daemon(daemon)?;
+    ctx.start_daemon_in(&home, kind, false)?;
+    // Longer than the first look at both roots of each profile.
+    std::thread::sleep(Duration::from_secs(8));
+    for (id, question) in [("pull", &pull), ("push", &push)] {
+        let asked = asked_by(id)?;
+        ensure!(
+            asked.len() == 1 && asked[0]["id"] == question["id"],
+            "{id} asked more than the question of its setup: {asked:?}"
+        );
+        ensure!(
+            question["evidence"]["asksAgain"] == "nothing-syncs",
+            "the question of {id} does not say that nothing is in the folder: {question}"
+        );
+    }
+    ensure!(
+        asks_again()? && has_its_files(&cloud_of_swapped),
+        "a restart ran the mirror of the other folder, or closed its question"
+    );
     ctx.allow_warning("A one-way mode needs the user's confirmation");
     Ok(())
 }

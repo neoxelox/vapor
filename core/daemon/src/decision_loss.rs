@@ -297,9 +297,7 @@ mod tests {
             offered.push((KIND_ROOT_MISSING, missing_options(side, SyncMode::TwoWay)));
         }
         offered.push((KIND_ROOT_REPLACED, replaced_options().to_vec()));
-        for mode in [SyncMode::PullOnly, SyncMode::PushOnly] {
-            offered.push((KIND_ONE_WAY_MODE, crate::one_way::options(mode).to_vec()));
-        }
+        offered.push((KIND_ONE_WAY_MODE, crate::one_way::options().to_vec()));
         for is_folder in [true, false] {
             offered.push((
                 KIND_TYPE_MISMATCH,

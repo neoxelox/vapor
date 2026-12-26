@@ -366,8 +366,9 @@ cloud folder. Only at the first start of the profile with that folder."
 
 | # | Decision |
 |---|---|
-| D66 | A mirror whose source is empty at its first contact with that folder asks one more time, whatever the user confirmed before. The question says that the folder is empty and that the mirror removes every file on the other side. It holds for the device folder of a `push-only` profile and for the cloud folder of a `pull-only` one (owner, 2026-12-23). A folder that holds only what Vapor or the system puts there (the marker, `.vapor`, `.DS_Store`) is empty. The confirmation of a mirror names the provider too, because one path can name a folder in two clouds. `vapor trash restore` puts no file into a missing folder that a `push-only` profile copies from, and says what helps (coordinator, 2026-12-23). |
-| D68 | The confirmation of a mirror is for the folder that was there when the user gave it. The first contact compares: the mirror runs only when it is the same folder, and a file in it syncs now and synced at the yes. It asks one more time for another folder, for a folder that was empty at the yes, and for one in which nothing syncs (only empty folders, or only files that the rules hide). When the same folder with such a file comes back after a start without it, the mirror runs with no question. D68 replaces the part of D63 about the question that comes back with the folder, and completes D66 (owner, 2026-12-23). A yes that could look at no folder asks, and so does a look that reached its bound (coordinator, 2026-12-23). |
+| D66 | A mirror whose source is empty at its first contact with that folder asks one more time, whatever the user confirmed before. The question says that the folder is empty and that the mirror removes every file on the other side. It holds for the device folder of a `push-only` profile and for the cloud folder of a `pull-only` one (owner, 2026-12-23). (Narrowed by D99: a yes to a question that already said so is enough.) A folder that holds only what Vapor or the system puts there (the marker, `.vapor`, `.DS_Store`) is empty. The confirmation of a mirror names the provider too, because one path can name a folder in two clouds. `vapor trash restore` puts no file into a missing folder that a `push-only` profile copies from, and says what helps (coordinator, 2026-12-23). |
+| D68 | The confirmation of a mirror is for the folder that was there when the user gave it. The first contact compares: the mirror runs only when it is the same folder, and a file in it syncs now and synced at the yes. It asks one more time for another folder, for a folder that was empty at the yes, and for one in which nothing syncs (only empty folders, or only files that the rules hide). (Narrowed by D99 for the last two: not when the user read that in the question.) When the same folder with such a file comes back after a start without it, the mirror runs with no question. D68 replaces the part of D63 about the question that comes back with the folder, and completes D66 (owner, 2026-12-23). A yes that could look at no folder asks, and so does a look that reached its bound (coordinator, 2026-12-23). |
+| D99 | A mirror asks one question, and the question says the truth at that moment (owner, 2026-12-26). The owner set up a `pull-only` profile on an empty folder, confirmed it, and was asked the same thing again. Each surface that asks looks into the folder that the mirror copies from first. When nothing in it syncs, or the look could not read all of it, the question says so. A yes to that question is enough for exactly that: the same folder, still so at the first contact, or with files in it by then. All else asks as D66 and D68 say: another folder at the path, no folder, a folder that nothing tells from another one, a folder that was full at the yes and is empty at the first contact, and a yes of a caller that does not name the text that the user read. The case that the owner accepted with it: a disk is away and leaves an empty folder at its place, the question says that nothing is in the folder and asks for the disk, and the user confirms all the same. Then Vapor does what was confirmed, and empties the other side. On this device the files go to the trash of Vapor, or are gone when the trash is off. In the cloud they go to the trash of the provider; a cloud folder on a disk keeps none with the trash off. |
 
 ### The rows of synced files, 2026-12-11
 
@@ -1206,6 +1207,20 @@ D68 is built 2026-12-23.
   refused when another folder, or none, is at the path. A yes for an
   empty folder counts only when the question said that it is empty. The
   table is in `docs/architecture/sync-modes.md`.
+
+D99 is built 2026-12-26.
+
+- A yes keeps what the user read about the folder next to what tells it, in the one state
+  entry that the first contact compares. `is_what_the_user_read_about` in `one_way.rs` is
+  the one place that accepts it.
+- The daemon does not look when it opens the question itself: the first contact comes a
+  moment later and says it. A yes to the plain question looks, and asks with the reason at
+  once when nothing in the folder syncs.
+- The first contact leaves an open question that says already what it found. Before, it
+  withdrew each one and asked again, so a user who was reading it answered one that was
+  gone. A question that says less goes, and the next one has another number, because a
+  number alone can be an answer too.
+- The question is short. What a trash keeps is in `docs/architecture/sync-modes.md`.
 
 D63 is built 2026-12-23.
 

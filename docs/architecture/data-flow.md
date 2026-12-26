@@ -4199,7 +4199,8 @@ say which reading is right. The rules:
   folder).
   `one-way-mode` (profile scope, option `enable`): the data-loss
   warning of a `pull-only` or `push-only` profile, which holds the
-  profile until it is answered (`sync-modes.md` §Safety).
+  profile until it is answered. Its evidence says as `asksAgain` why the
+  question gives a reason (`sync-modes.md` §Safety).
   `unsyncable-name` (path scope, option `skip`) for a
   file whose name the sync path model cannot carry: a name
   that is not valid UTF-8 (possible on Linux; macOS refuses to create

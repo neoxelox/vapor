@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRequest};
 use vapor_daemon::decision_loss::Trashes;
 use vapor_daemon::mirror_source::{self, NoLook, SourceLook};
-use vapor_daemon::one_way::{self, MirrorRoots, Yes};
+use vapor_daemon::one_way::{self, AsksAgain, MirrorRoots, Read, Yes};
 use vapor_daemon::path_filter::EventPathFilterOptions;
 use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
 use vapor_daemon::state_db::{DecisionRecord, DurableStateDb, StateDbError};
@@ -62,8 +62,25 @@ impl Mirror {
         )
     }
 
-    /// The question before the profile is written.
-    pub fn question(&self) -> String {
+    /// The question before the profile is written, after the look `found`: what it says
+    /// of the folder that the mirror copies from, and the text.
+    pub fn question_after(
+        &self,
+        found: &Result<SourceLook, NoLook>,
+    ) -> (Option<AsksAgain>, String) {
+        let found = found.as_ref().ok();
+        let why = found.and_then(|found| AsksAgain::for_what_is_in(found.holds));
+        let text = one_way::question_for(
+            why,
+            self.mode,
+            &self.local_root,
+            &self.provider,
+            &self.cloud_root,
+        );
+        (why, text)
+    }
+
+    fn question(&self) -> String {
         one_way::question(self.mode, &self.local_root, &self.cloud_root)
     }
 
@@ -176,13 +193,13 @@ impl Mirror {
         )
     }
 
-    /// Takes the yes to `question` by the rule of [`one_way::take_a_yes`].
+    /// Takes the yes to a question by the rule of [`one_way::take_a_yes`].
     /// `answer` records it.
     pub fn answer(
         &self,
         state_db: &mut DurableStateDb,
         load: &VaporConfigLoadResult,
-        question: &DecisionRecord,
+        read: Read<'_>,
         look: &mut Ask<'_>,
         now: SystemTime,
         answer: impl Fn(&mut DurableStateDb) -> Result<DecisionRecord, StateDbError>,
@@ -190,7 +207,7 @@ impl Mirror {
         one_way::take_a_yes(
             state_db,
             self.roots(),
-            Some(question),
+            read,
             &mut || self.look_for_a_yes(load, look),
             now,
             answer,
@@ -198,18 +215,20 @@ impl Mirror {
     }
 
     /// Records the yes of a user who was asked before the profile was
-    /// written, so the daemon does not ask. `found` is the look at that
-    /// yes. `false` when the yes does not count, and when that look saw no
-    /// file that syncs: the question then opens with the profile.
+    /// written, so the daemon does not ask. `found` is the look before that
+    /// question, and `read` what the question said of it
+    /// ([`Self::question_after`]). `false` when the yes does not count: the
+    /// question then opens with the profile.
     pub fn acknowledge(
         &self,
         load: &VaporConfigLoadResult,
         storage: &ProfileStorage,
-        found: Result<SourceLook, NoLook>,
+        (found, read): (Result<SourceLook, NoLook>, Option<AsksAgain>),
         look: &mut Ask<'_>,
         now: SystemTime,
     ) -> Result<bool, StateDbError> {
-        if !found.as_ref().is_ok_and(SourceLook::found_a_source) {
+        // Nobody can compare this folder at the first contact.
+        if !found.as_ref().is_ok_and(|found| found.folder.is_some()) {
             return Ok(false);
         }
         let mut state_db = DurableStateDb::open(self.database(storage))?;
@@ -217,7 +236,7 @@ impl Mirror {
         let yes = one_way::take_a_yes(
             &mut state_db,
             self.roots(),
-            None,
+            Read::BeforeTheProfile(read),
             &mut || {
                 found
                     .take()
@@ -242,15 +261,35 @@ impl Mirror {
     /// here when the daemon did not ask yet, so that a surface can show
     /// it and answer it with `vapor decisions resolve`. `None` when it
     /// has its answer.
+    ///
+    /// It says what is in the folder that the mirror copies from, by `found`, a look
+    /// before the profile was written, or else by a look now.
     pub fn ask(
         &self,
         load: &VaporConfigLoadResult,
         storage: &ProfileStorage,
+        found: Option<Result<SourceLook, NoLook>>,
+        look: &mut Ask<'_>,
         now: SystemTime,
     ) -> Result<Option<DecisionJson>, Refusal> {
         let mut state_db =
             DurableStateDb::open(self.database(storage)).map_err(decisions::refused)?;
+        if one_way::a_look_can_say_more(&state_db, self.roots()).map_err(decisions::refused)?
+            // With no look the question is the plain one, and the yes looks again.
+            && let Ok(found) = found.unwrap_or_else(|| self.look_for_a_yes(load, look))
+        {
+            one_way::say_what_a_look_found(&mut state_db, self.roots(), &found, now)
+                .map_err(decisions::refused)?;
+        }
         self.ask_in(&mut state_db, load, now)
+    }
+
+    /// The profile is no mirror any more: its question goes.
+    pub fn withdraw(&self, storage: &ProfileStorage, now: SystemTime) -> Result<(), Refusal> {
+        DurableStateDb::open(self.database(storage))
+            .and_then(|mut state_db| one_way::end_acknowledgement(&mut state_db, now))
+            .map(|_| ())
+            .map_err(decisions::refused)
     }
 
     fn ask_in(
