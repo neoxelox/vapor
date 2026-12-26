@@ -3526,6 +3526,15 @@ impl SyncIndexEntry {
         self.has_the_size_and_the_time(size_bytes, version) && !self.is_of_another_file(version)
     }
 
+    /// Whether this is the row of the file, when a report took the time off the row
+    /// ([`DurableStateDb::compare_the_content_of`]): the number is left. It says
+    /// nothing about the content, so only a caller that compared it asks here.
+    pub fn was_the_file_with_the_number_of(&self, version: Option<LocalVersion>) -> bool {
+        self.local_modified_at.is_none()
+            && self.local_number.is_some()
+            && self.local_number == version.and_then(|version| version.number)
+    }
+
     /// Whether only its content says if the file is as it was synced. It has the
     /// size and the time of this row, and it is another file, or something
     /// changed it since.
@@ -3985,8 +3994,8 @@ impl DurableStateDb {
     /// The synced paths whose last transfer had this content, at most 16, for
     /// move detection (a file that vanished at one path and appeared at
     /// another with the same bytes). A tree can hold one content many times (a
-    /// licence, empty files), so the rows that can be of `file` itself come first
-    /// ([`SyncIndexEntry::is_the_same_file`]). At most `rows_to_read` rows of the
+    /// licence, empty files), so the rows that can be of `file` itself come first: the
+    /// ones with its time, then the ones with its number. At most `rows_to_read` rows of the
     /// content are read: the query runs on the tick thread.
     pub fn sync_index_by_content(
         &self,
@@ -5201,12 +5210,13 @@ impl DurableStateDb {
         Ok(())
     }
 
-    /// [`Self::compare_the_content_at_and_under`] for the row of one file.
+    /// [`Self::compare_the_content_at_and_under`] for the row of one file. The row
+    /// keeps the number: with no time it says nothing about the content, and it still
+    /// says which file it was ([`SyncIndexEntry::was_the_file_with_the_number_of`]).
     pub(crate) fn compare_the_content_of(&mut self, file: &Path) -> Result<(), StateDbError> {
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET local_modified_at_ms = NULL, local_number = NULL
-                 WHERE path_text = ?",
+                "UPDATE sync_index SET local_modified_at_ms = NULL WHERE path_text = ?",
             )?
             .execute(params![path_to_text(file)?])?;
         Ok(())

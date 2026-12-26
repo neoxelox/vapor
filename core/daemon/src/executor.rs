@@ -14515,8 +14515,12 @@ fn renamed_from(
     }
     let content_hash = plan.content_hash.as_deref()?;
     let (size_bytes, version) = plan.hashed_local_state?;
-    let is_this_file =
-        |entry: &crate::state_db::SyncIndexEntry| entry.is_the_same_file(size_bytes, version);
+    // The rows here have the content of the file. The system can report the old name of a
+    // renamed file with a write from some seconds before, which takes the time off its row.
+    let is_this_file = |entry: &crate::state_db::SyncIndexEntry| {
+        entry.is_the_same_file(size_bytes, version)
+            || entry.was_the_file_with_the_number_of(version)
+    };
     if state_db.sync_index(&intent.path).ok().flatten().is_some() {
         return None;
     }
