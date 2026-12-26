@@ -31,7 +31,6 @@ const SWITCHER: &str = "id=sidebar.profile-switcher";
 const FILTER: &str = "id=activity.filter";
 /// What the pane says when it has no event to show, and why.
 const MESSAGE: &str = "id=activity.message";
-const MESSAGE_DETAIL: &str = "id=activity.message-detail";
 const EVENT_MESSAGE: &str = "id=activity.event-message";
 const EVENT_KIND: &str = "id=activity.event-kind";
 const OUTDATED: &str = "id=activity.outdated";
@@ -67,7 +66,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V74",
             name: "activity-with-no-daemon",
-            proves: "when the daemon stops answering Activity keeps its list under a notice with the reason of the CLI, a pane that opens then shows the reason alone, and the list comes back with the daemon",
+            proves: "when the daemon stops answering Activity keeps its list under a notice with the reason of the CLI, a page that opens then shows the same list and the same notice, and the notice goes when the daemon is back",
             guest: GuestKind::Shared(Start::Profile),
             run: activity_with_no_daemon,
         },
@@ -619,24 +618,25 @@ fn activity_with_no_daemon(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
     ctx.app().wait_gone(MAIN_WINDOW, None)?;
     open_activity(ctx)?;
-    ctx.wait_text(
-        MESSAGE,
-        Some(MAIN_WINDOW),
-        "activity_unreadable_title",
-        READ_TIMEOUT,
-    )?;
+    // What the app knew last stands there again, and says that it is old.
     ctx.app().wait(
-        MESSAGE_DETAIL,
+        OUTDATED,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
-        &format!("the pane to give the reason \"{reason}\""),
-        |node| node.text() == reason,
+        &format!("the page that opens to say \"{notice}\""),
+        |node| node.text() == notice,
     )?;
+    let again = shown(ctx).unwrap_or_default();
+    ensure!(
+        again == kept,
+        "the page that opens shows {again:?}, and before it had {kept:?}"
+    );
     ctx.shot("opened-with-no-daemon")?;
 
     ctx.vapor_ok("service start")?;
     wait_running(ctx, DEFAULT)?;
     wait_list(ctx, DEFAULT)?;
+    ctx.app().wait_gone(OUTDATED, Some(MAIN_WINDOW))?;
     ctx.shot("the-daemon-is-back")
 }
 
