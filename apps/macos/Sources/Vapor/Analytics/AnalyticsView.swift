@@ -275,7 +275,6 @@ private struct AnswerTile: View {
   let question: StatsSummary.Question
   let answer: StatsSummary.Answer?
   let summary: StatsSummary
-  @State private var isUnderPointer = false
 
   var body: some View {
     if let answer {
@@ -287,15 +286,8 @@ private struct AnswerTile: View {
           .padding(.top, 14)
           .padding([.horizontal, .bottom], Design.Space.large)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-          .contentShape(squircle(Design.Radius.tile))
-          .background(
-            isUnderPointer ? Color.vaporRaised.opacity(0.6) : .clear,
-            in: squircle(Design.Radius.tile)
-          )
-          .tile()
       }
-      .buttonStyle(.plain)
-      .onHover { isUnderPointer = $0 }
+      .buttonStyle(.card)
       .accessibilityLabel(spoken(words, answer))
       .accessibilityHint(viewModel.localized("stats_tile_hint"))
       .accessibilityIdentifier(AccessibilityID.Analytics.tile(question.rawValue))

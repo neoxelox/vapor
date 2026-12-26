@@ -1,7 +1,18 @@
 import AppKit
 import SwiftUI
 
-/// A list with one selected row, drawn by its rows alone.
+enum SelectionMetrics {
+  /// Between two rows.
+  static let gap: CGFloat = 2
+
+  /// Where a row begins. The table puts one half of the gap over it.
+  static func top(ofRow index: Int) -> CGFloat {
+    CGFloat(index) * (Design.Size.sidebarRow + gap) + gap / 2
+  }
+}
+
+/// A list with one selected row, drawn by its rows alone. The ground of that
+/// row is not part of the list (`SelectionMetrics`).
 ///
 /// It is a table of AppKit, as the list of SwiftUI is one: the arrow keys,
 /// the focus, and what VoiceOver says of a row and of its place come from
@@ -30,7 +41,7 @@ struct SelectionList<Row: View>: NSViewRepresentable {
     table.selectionHighlightStyle = .none
     table.focusRingType = .none
     table.rowHeight = Design.Size.sidebarRow
-    table.intercellSpacing = NSSize(width: 0, height: 2)
+    table.intercellSpacing = NSSize(width: 0, height: SelectionMetrics.gap)
     table.allowsEmptySelection = false
     table.allowsMultipleSelection = false
     table.dataSource = context.coordinator

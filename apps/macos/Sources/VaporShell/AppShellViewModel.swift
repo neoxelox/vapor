@@ -11,6 +11,9 @@ public final class AppShellViewModel: ObservableObject {
   /// The profiles of the install, and the one that the window shows.
   @Published public internal(set) var profileSelection: ProfileSelection
   @Published var activity = ActivityPane()
+  /// The sync that the user asked for by hand, until the daemon ended the
+  /// scan of it.
+  @Published var askedSync = AskedSync.none
   /// Activity also lists what Vapor notes about itself: its
   /// state, its pace, and its scans.
   @Published public var activityShowsEverything = false
@@ -110,6 +113,9 @@ public final class AppShellViewModel: ObservableObject {
   /// The profile that the window of the menu bar item shows. `nil` with one
   /// profile, whose state is the one of the install.
   @Published public internal(set) var menuProfileID: SyncProfile.ID?
+  /// The app has read a state of the daemon that says more than that it
+  /// looks. Before that the window of the menu bar item has nothing to show.
+  @Published var knowsTheState = false
   public internal(set) var isMainWindowOpen = false
   /// The user opened the main window in Vapor, and it does not show yet.
   var userOpensMainWindow = false

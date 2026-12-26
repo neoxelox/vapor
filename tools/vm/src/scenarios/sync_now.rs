@@ -29,7 +29,7 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "V150",
         name: "sync-now",
-        proves: "each click on Sync Now on Home asks the daemon for one scan of everything: the timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and Activity lists both requests",
+        proves: "each click on Sync Now on Home asks the daemon for one scan of everything: the timeline gets one request of the user for each click and a scan that ended after it, the button is off until then and on again after it, and Activity lists both requests",
         guest: GuestKind::Shared(Start::Profile),
         run: sync_now,
     }]
@@ -132,6 +132,11 @@ fn sync_now(ctx: &mut Ctx) -> Result<(), Failure> {
         wait_no_scan(ctx)?;
         wait_button(ctx)?;
         ctx.app().click(OVERVIEW_SYNC_NOW, Some(MAIN_WINDOW))?;
+        let pressed = ctx.app().find(OVERVIEW_SYNC_NOW, Some(MAIN_WINDOW))?;
+        ensure!(
+            pressed.is_some_and(|button| !button.is_enabled()),
+            "right after {click} Sync Now must be off, because its work runs"
+        );
         wait_scan(ctx, requested, click)?;
     }
     wait_button(ctx)?;

@@ -144,6 +144,7 @@
   "menubar_login_item_blocked_detail": "macOS doesn’t let Vapor start at login.",
   "menubar_pause": "Pause Sync",
   "menubar_resume": "Resume Sync",
+  "menubar_open": "Open",
   "menubar_open_vapor": "Open Vapor",
   "menubar_settings": "Settings…",
   "menubar_quit_vapor": "Quit Vapor",

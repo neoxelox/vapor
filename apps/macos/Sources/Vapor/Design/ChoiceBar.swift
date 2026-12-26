@@ -19,21 +19,20 @@ struct ChoiceBar<Choice: Hashable>: View {
           .foregroundStyle(isSelected ? Color.vaporAccentText : Color.vaporSecondary)
           .padding(.horizontal, 11)
           .frame(height: 24)
-          .background {
-            if isSelected {
-              Capsule(style: .continuous)
-                .fill(Color.vaporPanel)
-                .fill(Color.vaporAccentTint)
-                .strokeBorder(Color.vaporAccent.opacity(0.5), lineWidth: 1)
-            }
-          }
+          .standsOnSelection(isSelected)
           .contentShape(Capsule(style: .continuous))
           .accessibilityAddTraits(isSelected ? .isSelected : [])
           .accessibilityIdentifier(identifier(choice))
       }
     }
+    .selectionGround(of: selected) {
+      Capsule(style: .continuous)
+        .fill(Color.vaporPanel)
+        .fill(Color.vaporAccentTint)
+        .strokeBorder(Color.vaporAccent.opacity(0.5), lineWidth: 1)
+    }
     .padding(2)
     .background(Color.vaporRaised, in: Capsule(style: .continuous))
-    .animation(.smooth(duration: 0.2), value: selected)
+    .animation(Design.Motion.touch, value: selected)
   }
 }

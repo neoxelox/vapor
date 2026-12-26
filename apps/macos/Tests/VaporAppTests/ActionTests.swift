@@ -102,6 +102,29 @@ func theDaemonIsReadAfterEveryAction() async throws {
 
 @MainActor
 @Test
+func aSyncByHandRunsUntilTheDaemonEndedItsScan() async throws {
+  let app = try AppFixture()
+  let followUps = app.holdFollowUps()
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample()))
+  #expect(!app.viewModel.asksForSync, "a read by itself is nobody's request")
+
+  app.viewModel.syncNow()
+  #expect(app.viewModel.asksForSync)
+  await app.settle()
+  await app.settle(followUps.queue)
+  #expect(app.viewModel.asksForSync, "the first read comes too early to see the scan")
+
+  app.controller.failures["reconcile"] = RecordingServiceController.Failure()
+  app.viewModel.syncNow()
+  await app.settle()
+  #expect(!app.viewModel.asksForSync, "a command that failed asked for nothing")
+}
+
+@MainActor
+@Test
 func theBackgroundServiceOffAndOnShowsEachStateAtOnce() async throws {
   let app = try AppFixture()
   // With no profile, there is nothing to stop.

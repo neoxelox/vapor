@@ -7,7 +7,6 @@ import VaporShell
 struct ProfileSwitcher: View {
   @ObservedObject var viewModel: AppShellViewModel
   @Binding var isOpen: Bool
-  @State private var isUnderPointer = false
 
   var body: some View {
     // With no profile there is nothing to show, and Home sets Vapor up.
@@ -17,8 +16,7 @@ struct ProfileSwitcher: View {
       } label: {
         row(profile)
       }
-      .buttonStyle(.plain)
-      .onHover { isUnderPointer = $0 }
+      .buttonStyle(CardButtonStyle(radius: Design.Radius.card, isOpen: isOpen))
       .accessibilityLabel(label(of: profile))
       .accessibilityHint(viewModel.localized("profile_switcher_hint"))
       .accessibilityIdentifier(AccessibilityID.Sidebar.profileSwitcher)
@@ -54,13 +52,11 @@ struct ProfileSwitcher: View {
       Spacer(minLength: 0)
       IconImage(.choose, size: 14)
         .foregroundStyle(Color.vaporIcon)
+        .rotationEffect(.degrees(isOpen ? 180 : 0))
+        .moves(Design.Motion.open, with: isOpen)
     }
     .padding(.horizontal, 7)
     .frame(height: 44)
-    .background(
-      isOpen || isUnderPointer ? Color.vaporRaised : .clear, in: squircle(Design.Radius.row)
-    )
-    .contentShape(Rectangle())
   }
 }
 
@@ -74,14 +70,28 @@ struct ProfileList: View {
   @State private var marked: Int?
   @FocusState private var hasFocus: Bool
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.accessibilityReduceMotion) private var reducesMotion
 
   var body: some View {
-    let profiles = viewModel.profileSelection.profiles ?? []
     ZStack(alignment: .bottomLeading) {
-      Color.clear
-        .contentShape(Rectangle())
-        .onTapGesture { isOpen = false }
-        .accessibilityHidden(true)
+      if isOpen {
+        Color.clear
+          .contentShape(Rectangle())
+          .onTapGesture { isOpen = false }
+          .accessibilityHidden(true)
+          .transition(.identity)
+        list
+          .transition(
+            reducesMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity)
+          )
+      }
+    }
+    .animation(isOpen ? Design.Motion.open : Design.Motion.close, value: isOpen)
+  }
+
+  private var list: some View {
+    let profiles = viewModel.profileSelection.profiles ?? []
+    return
       VStack(spacing: 0) {
         ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
           Button {
@@ -112,7 +122,7 @@ struct ProfileList: View {
       .background {
         // It lies over the cards, with the edge that they have.
         CardSurface(
-          radius: Design.Radius.card, fill: colorScheme == .dark ? .vaporRaised : .vaporPanel
+          radius: Design.Radius.tile, fill: colorScheme == .dark ? .vaporRaised : .vaporPanel
         )
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.5 : 0.14), radius: 17, y: 10)
       }
@@ -140,12 +150,10 @@ struct ProfileList: View {
       .accessibilityElement(children: .contain)
       .accessibilityAddTraits(.isModal)
       .accessibilityLabel(viewModel.localized("profile_switcher_list"))
-    }
-    .transition(.opacity)
-    .onAppear {
-      marked = profiles.firstIndex { $0.id == viewModel.selectedProfile?.id }
-      hasFocus = true
-    }
+      .onAppear {
+        marked = profiles.firstIndex { $0.id == viewModel.selectedProfile?.id }
+        hasFocus = true
+      }
   }
 
   private func addRow(isMarked: Bool, index: Int, profiles: [SyncProfile]) -> some View {
@@ -161,7 +169,7 @@ struct ProfileList: View {
       }
       .padding(.horizontal, 7)
       .frame(height: 34)
-      .background(isMarked ? markColor : .clear, in: squircle(Design.Radius.row))
+      .background(isMarked ? markColor : .clear, in: squircle(Design.Radius.card))
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -226,11 +234,14 @@ private struct ProfileListRow: View {
     }
     .padding(.horizontal, 7)
     .frame(height: 44)
-    .background(isSelected ? Color.vaporAccentTint : .clear, in: squircle(Design.Radius.row))
-    .background(
-      isMarked ? (colorScheme == .dark ? Color.vaporPressed : Color.vaporRaised) : .clear,
-      in: squircle(Design.Radius.row)
-    )
+    .background {
+      if isSelected {
+        SelectedGlass(light: isMarked ? 1 : 0)
+      } else if isMarked {
+        squircle(Design.Radius.card)
+          .fill(colorScheme == .dark ? Color.vaporPressed : Color.vaporRaised)
+      }
+    }
     .contentShape(Rectangle())
   }
 }

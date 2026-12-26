@@ -8,10 +8,12 @@ public enum ActivityViewer: Hashable, Sendable {
   case menu
 }
 
-/// What Home and Activity show of the activity. It lives as long
-/// as one of them is on the screen, and nothing writes it anywhere.
+/// What Home, Activity, and the menu bar item show of the activity. The
+/// app keeps it in memory, and nothing writes it anywhere.
 struct ActivityPane: Equatable {
-  /// The last answer of the daemon, with the events of every profile.
+  /// The last answer of the daemon, with the events of every profile. It
+  /// stays while nobody looks, so that a place that comes back shows it at
+  /// once and then the next one.
   var answer: TimelineEventList?
   var answeredAt: Date?
   /// Why the read after that answer did not work.
@@ -19,6 +21,8 @@ struct ActivityPane: Equatable {
   /// The places on the screen that show it.
   var viewers: Set<ActivityViewer> = []
   var isOnScreen: Bool { !viewers.isEmpty }
+  /// The first read of the app, before anybody looks.
+  var isAwaited = false
   var isReading = false
   /// The file entries of each run that the user opened. A run in a later
   /// answer is open when it has one of them.
@@ -27,9 +31,9 @@ struct ActivityPane: Equatable {
 
 /// Activity: what Vapor did of late in the selected profile.
 ///
-/// A read is one `vapor` process. One runs when the pane or Home comes on
-/// the screen and one with each read of the daemon, and none while neither
-/// is on the screen or there is no profile. An answer holds the
+/// A read is one `vapor` process. One runs when a place that shows it comes
+/// on the screen and one with each read of the daemon, and none while no
+/// such place is on the screen or there is no profile. An answer holds the
 /// events of every profile, so another profile needs no read.
 extension AppShellViewModel {
   public enum ActivityContent: Equatable {
@@ -153,18 +157,17 @@ extension AppShellViewModel {
     }
   }
 
-  /// The window goes from Home to the pane and back, and the new view can
-  /// come before the old one goes: the events stay for the one that shows.
   public func closeActivity(for viewer: ActivityViewer = .activity) {
     activity.viewers.remove(viewer)
     if viewer == .activity {
       activity.openRuns = []
     }
-    if !activity.isOnScreen {
-      // A read that still runs stays on record, so a pane that comes back
-      // starts no second one next to it.
-      activity = ActivityPane(isReading: activity.isReading)
-    }
+  }
+
+  /// The first read of the daemon reads the activity too, so that the window
+  /// of the menu bar item has something to show when it opens.
+  public func awaitActivity() {
+    activity.isAwaited = true
   }
 
   /// With each read of the daemon, and with the last one of several.
@@ -175,7 +178,7 @@ extension AppShellViewModel {
   }
 
   func readActivity() {
-    guard activity.isOnScreen, !activity.isReading, selectedProfile != nil,
+    guard activity.isOnScreen || activity.isAwaited, !activity.isReading, selectedProfile != nil,
       mayUseTheRuntimeDirectory
     else {
       return
@@ -190,9 +193,7 @@ extension AppShellViewModel {
 
   private func showActivity(_ result: Result<TimelineEventList, any Error>) {
     activity.isReading = false
-    guard activity.isOnScreen else {
-      return
-    }
+    activity.isAwaited = false
     switch result {
     case .success(let answer):
       keepOpenRuns(in: answer)

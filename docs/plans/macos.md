@@ -104,7 +104,7 @@ or durable state in Swift.
   `docs/specs/2026-12-26-mac-app-redesign.md`.
 - **Menubar** (`NSStatusItem` with a small window of the app): always-on quick
   status and control surface while the app process is running; owns
-  `Open Vapor` and `Quit Vapor`.
+  `Open` and `Quit`.
 - **Daemon** (`vapord`): independent runtime; keeps running when the UI
   window is closed; ships at `Contents/MacOS/vapord`.
 

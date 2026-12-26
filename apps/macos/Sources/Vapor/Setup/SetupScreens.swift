@@ -80,10 +80,8 @@ struct ProviderScreen: View {
       .padding(.vertical, 20)
       .padding(.horizontal, Design.Space.medium)
       .frame(maxWidth: .infinity)
-      .tile(isSelected: isChosen)
-      .contentShape(squircle(Design.Radius.tile))
     }
-    .buttonStyle(.plain)
+    .buttonStyle(CardButtonStyle(isSelected: isChosen))
     .opacity(isEnabled ? 1 : 0.5)
     .disabled(!isEnabled)
     .help(provider.unavailableReason ?? "")

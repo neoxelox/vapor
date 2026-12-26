@@ -51,7 +51,7 @@ app in a guest.
 | D2 | Settings is a place in the main window, not a window of its own. It replaces D3 of `2026-11-29-mac-app-ux.md` (owner, 2026-12-25). |
 | D3 | The first profile shows as "Main". Its id stays `main`. The app, `vapor init`, and each command show that name. It replaces the name in D84 of `2026-11-29-mac-app-ux.md` (owner, 2026-12-25). |
 | D4 | Google Drive shows with its own logo, and its sign-in has the button "Sign in with Google" of Google. Both are the files of Google, unchanged. One place in the code says which icon a provider has (owner, 2026-12-25). |
-| D5 | The window is one grey surface. The sidebar lies on it with no line and no other colour. The page is a panel with rounded corners and a small gap around it. The selected row has the material of the panel (owner, 2026-12-25). |
+| D5 | The window is one grey surface. The sidebar lies on it with no line and no other colour. The page is a panel with rounded corners and a small gap around it. The selected row has the material of the panel (owner, 2026-12-25). D63 replaces the material of the selected row. |
 | D6 | The icons are quiet: thin lines in one grey, with no tile and no colour behind them (owner, 2026-12-25). D29 replaces the thin lines. |
 | D7 | The profile switcher always shows, also with one profile, at the bottom of the sidebar. A click opens a list of all profiles and "Add Profile…". Each profile has an orb of its own. It replaces D8 and D9 of `2026-11-29-mac-app-ux.md`, and it keeps D10 (owner, 2026-12-25). In the same evening the owner had first asked to hide it with one profile. |
 | D8 | Home and Analytics are bentos: tiles of different sizes on one grid (owner, 2026-12-25). |
@@ -91,7 +91,7 @@ decisions to the owner, who judges them with the pictures.
 | D26 | The setup keeps the steps and the order of `vapor init`. Its sign-in has one button, and Continue comes after it. "Advanced" with the direction stays closed (coordinator, 2026-12-26). |
 | D27 | The limits have a page of their own, "Performance". It replaces the place of the limits in D27 of `2026-11-29-mac-app-ux.md` (coordinator, 2026-12-26). |
 | D28 | Analytics asks five questions: "Is everything fine?", "How fast?", "Is it gentle?", "Does it slow down?", "How much?". The core computes every number and every verdict. The app only words and draws them. A bar or a day in which Vapor did not run shows as empty, never as a zero (coordinator, 2026-12-26). |
-| D36 | A pause button does the same in both places: it holds the profile that the place shows. With more than one profile its words say which one: "Pause Main". "Pause All" is in the Profile menu of the app (coordinator, 2026-12-26). |
+| D36 | A pause button does the same in both places: it holds the profile that the place shows. With more than one profile its words say which one: "Pause Main". "Pause All" is in the Profile menu of the app (coordinator, 2026-12-26). D65 replaces the words on Home. |
 | D37 | The icons are Phosphor in its filled form, release 2.1.1, at 18 points. It was compared with Phosphor Duotone, Heroicons Solid, and Tabler Filled in the same menu. It is the only one of them that has every icon in one weight. The signs of the menu bar stay Lucide (coordinator, 2026-12-26). |
 | D38 | The glass of a tile is light alone: a soft light from the upper left, and a fine bright line at the upper edge. It draws no blur, and it is flat with "Reduce transparency" and "Increase contrast". Three strengths were compared, and the middle one is in the app (coordinator, 2026-12-26). D43 replaces the strength. |
 | D39 | The orb has the light of the mark: a soft shine from the upper left, a broad deep valley, and an edge that glows. A small dark spot is wrong, because it makes an eye of the ball. The first twelve profiles differ in colour, and the next ones take the same colours, turned a little (coordinator, 2026-12-26). |
@@ -117,6 +117,16 @@ decisions to the owner, who judges them with the pictures.
 | D60 | A folder on a disk is not called a cloud in an answer or in the list of files: "Keep the Disk's Version", "Added to the disk". The app says "this Mac" where the daemon says "this device". The row of the provider in Settings is "Synced with" (coordinator, 2026-12-26). |
 | D61 | One rule names the place that is not this Mac in every text: "the disk" for a folder on a disk, "Google Drive" for Google Drive, and "the cloud" when no profile says which one. The catalog has a token in the place of the name, one function puts the words in, and a test walks the catalog for the word "cloud" (coordinator, 2026-12-26). |
 | D62 | Analytics: no old number without its time. While Vapor is off, the page says from when the last numbers are, and after a read that failed it shows none. The choice of the time stays while a time is read and after a failure. "Copy" takes the profile and the time of the page, and Save takes everything, with "Numbers, your Mac model, and the macOS version. No file names." The limit of the processor names the higher one for the time in which nobody uses the Mac (coordinator, 2026-12-26). |
+| D63 | One ground lies under what is selected, and it slides from one choice to the next: in the sidebar, in the row of profiles of the menu bar window, and in the bar with the times of Analytics. The icon of the place takes the orange on the way. The list of the switcher opens out of its button and closes faster. The ground, the open list, and the button of the switcher have the glass of the cards (owner, 2026-12-26). |
+| D64 | A disk and the logo of a provider show at one visible size, with the same space to the word next to them (owner, 2026-12-26). |
+| D65 | The pause button of Home is the icon alone. Its tooltip and what assistive tools read name the profile (owner, 2026-12-26). It replaces the words of D36 on Home. |
+| D66 | A refresh icon turns after a press while its work runs, one whole turn at least, and the button is off until it stands still (owner, 2026-12-26). |
+| D67 | A card that a click opens or selects answers to the pointer in one way everywhere: the glass gets a little lighter, an arrow on it goes to orange, and a press moves it in by a hair. A card that does nothing has none of it (owner, 2026-12-26). A row that opens something is no card: only its arrow goes to orange (coordinator, 2026-12-26). |
+| D68 | A click on the mark does nothing. The small clouds and the jump are gone (owner, 2026-12-26). |
+| D69 | The sign between the two folder cards stands in a round cut out of both cards. The line, the bright edge, and the shadow of the glass follow the cut. There is no disc under the sign, and the words keep clear of the cut. With no sign the cards are whole (owner, 2026-12-26). |
+| D70 | The menu bar window shows the last known state at once and refreshes it in place. In the first moment after a start it has soft forms in the place of the words. Its buttons are there from the first frame, and it changes its height with one movement (owner, 2026-12-26). |
+| D71 | The button that opens the app from the menu bar window is "Open" with an arrow to the upper right (owner, 2026-12-26). |
+| D72 | A movement that a person starts takes 0.14 to 0.3 seconds and does not swing over its end. With Reduce Motion nothing moves, and nothing runs by itself for a decoration (owner, 2026-12-26). |
 
 ## The places
 
@@ -133,7 +143,7 @@ decisions to the owner, who judges them with the pictures.
 | Settings, Ignore rules | Settings, Ignored |
 | Settings, Profiles | Settings: one row for each profile, and its page |
 | Settings, Trash | Settings, Trash |
-| The menu of the menu bar: ten items | A small window: the state with one button, the last four files, Open Vapor, pause, Quit |
+| The menu of the menu bar: ten items | A small window: the state with one button, the last four files, Open, pause, Quit |
 | The setup: seven text screens | The setup: one decision on each screen, with the mark, the logo of the provider, or the orb |
 
 ## The words

@@ -132,12 +132,11 @@ struct LinkRow<Leading: View>: View {
           Text(detail)
             .foregroundStyle(Color.vaporSecondary)
         }
-        IconImage(.forward)
-          .foregroundStyle(Color.vaporFaint)
+        LeadSign(.forward)
           .padding(.trailing, -Design.Space.tight)
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.row)
   }
 }

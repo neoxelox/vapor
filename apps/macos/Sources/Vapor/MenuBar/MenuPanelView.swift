@@ -10,6 +10,15 @@ struct MenuPanelView: View {
   let isOpen: Bool
   /// Closes the window and then acts.
   let choose: (AccessibilityID.MenuItem) -> Void
+  /// How much height a part of the window needs.
+  let needs: (Part, CGFloat) -> Void
+
+  /// The cards, and under them the buttons, which stand at the lower edge
+  /// of the window whatever its height is.
+  enum Part {
+    case cards
+    case buttons
+  }
 
   /// The control under the arrow keys.
   @State private var marked: MenuPanelControl?
@@ -17,24 +26,31 @@ struct MenuPanelView: View {
 
   static let width: CGFloat = 330
   static let radius: CGFloat = 24
+  fileprivate static let mark: CGFloat = 62
 
   var body: some View {
     let content = viewModel.menuContent
-    VStack(spacing: Design.Space.small) {
-      if viewModel.menuProfiles.count > 1 {
-        profiles
-      }
-      state(content)
-      if let notice = content.items[.notice] {
-        note(notice)
-      }
-      files
-      reason((content.items[.pause] ?? content.items[.resume])?.detail)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, Design.Space.medium)
+    VStack(spacing: 0) {
+      cards(content)
+        .padding(Design.Space.small)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) {
+          $0.size.height
+        } action: {
+          needs(.cards, $0)
+        }
+        // While the window grows, it shows as many of them as it has room for.
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        .clipped()
       footer(content)
+        .padding([.horizontal, .bottom], Design.Space.small)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) {
+          $0.size.height
+        } action: {
+          needs(.buttons, $0)
+        }
     }
-    .padding(Design.Space.small)
     .frame(width: Self.width)
     .background {
       squircle(Self.radius)
@@ -42,7 +58,6 @@ struct MenuPanelView: View {
         .strokeBorder(Color.vaporLine, lineWidth: 0.5)
     }
     .foregroundStyle(Color.vaporText)
-    .fixedSize(horizontal: false, vertical: true)
     .focusable()
     .focusEffectDisabled()
     .focused($hasFocus)
@@ -61,6 +76,41 @@ struct MenuPanelView: View {
   }
 
   // MARK: The parts
+
+  private func cards(_ content: MenuContent) -> some View {
+    VStack(spacing: Design.Space.small) {
+      if viewModel.menuProfiles.count > 1 {
+        profiles
+      }
+      // What is not known yet has its place, and the words come into it.
+      ZStack(alignment: .top) {
+        if viewModel.menuWaitsForTheState {
+          WaitingCard(form: .state, moves: isOpen)
+            .accessibilityElement()
+            .accessibilityLabel(content.items[.status]?.title ?? "")
+            .accessibilityIdentifier(AccessibilityID.MenuItem.status.rawValue)
+        } else {
+          state(content)
+        }
+      }
+      if let notice = content.items[.notice] {
+        note(notice)
+      }
+      ZStack(alignment: .top) {
+        if viewModel.menuWaitsForFiles {
+          WaitingCard(form: .files, moves: isOpen)
+            .accessibilityHidden(true)
+        } else {
+          files
+        }
+      }
+      reason((content.items[.pause] ?? content.items[.resume])?.detail)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Design.Space.medium)
+    }
+    .animation(Design.Motion.open, value: viewModel.menuWaitsForTheState)
+    .animation(Design.Motion.open, value: viewModel.menuWaitsForFiles)
+  }
 
   /// Every profile as its orb. The names stand next to them while there is
   /// room.
@@ -95,7 +145,7 @@ struct MenuPanelView: View {
           }
           .padding(.horizontal, Design.Space.small)
           .frame(height: 32)
-          .background(isShown ? Color.vaporAccentTint : .clear, in: squircle(Design.Radius.card))
+          .standsOnSelection(isShown)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -109,44 +159,17 @@ struct MenuPanelView: View {
         .accessibilityIdentifier(AccessibilityID.menuProfile(profile.id))
       }
     }
+    .selectionGround(of: viewModel.shownMenuProfileID) { SelectedGlass() }
   }
 
-  private func state(_ content: MenuContent) -> some View {
-    let state = viewModel.menuState
+  /// The state leads to where the window says more of it. With no other
+  /// button on it the whole card does.
+  @ViewBuilder private func state(_ content: MenuContent) -> some View {
     let status = content.items[.status]
-    return VStack(spacing: Design.Space.medium) {
-      // The state leads to where the window says more of it.
-      Button {
-        choose(.status)
-      } label: {
-        HStack(spacing: Design.Space.medium) {
-          VaporMark(
-            mood: viewModel.markMood(of: state), width: 62, isOnScreen: isOpen
-          )
-          .allowsHitTesting(false)
-          VStack(alignment: .leading, spacing: 1) {
-            Text(status?.title ?? "")
-              .font(.system(size: 17, weight: .semibold))
-              .tracking(-0.3)
-            if let detail = status?.detail {
-              Text(detail)
-                .font(Design.Font.tileDetail)
-                .foregroundStyle(Color.vaporSecondary)
-            }
-          }
-          .multilineTextAlignment(.leading)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .help(status?.hint ?? "")
-      .accessibilityLabel(
-        Headline(title: status?.title ?? "", detail: status?.detail).spoken
-      )
-      .accessibilityIdentifier(AccessibilityID.MenuItem.status.rawValue)
-      if let action = content.items[.stateAction] {
+    if let action = content.items[.stateAction] {
+      VStack(spacing: Design.Space.medium) {
+        headline(status) { $0.contentShape(Rectangle()) }
+          .buttonStyle(.plain)
         VStack(alignment: .leading, spacing: 6) {
           Button {
             choose(.stateAction)
@@ -160,9 +183,46 @@ struct MenuPanelView: View {
           reason(action.detail)
         }
       }
+      .padding(Design.Space.medium)
+      .tile()
+    } else {
+      headline(status) { $0.padding(Design.Space.medium) }
+        .buttonStyle(.card)
     }
-    .padding(Design.Space.medium)
-    .tile()
+  }
+
+  private func headline(
+    _ status: MenuContent.Item?, place: (AnyView) -> some View
+  ) -> some View {
+    Button {
+      choose(.status)
+    } label: {
+      place(
+        AnyView(
+          HStack(spacing: Design.Space.medium) {
+            VaporMark(
+              mood: viewModel.markMood(of: viewModel.menuState), width: Self.mark,
+              isOnScreen: isOpen
+            )
+            .allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 1) {
+              Text(status?.title ?? "")
+                .font(.system(size: 17, weight: .semibold))
+                .tracking(-0.3)
+              if let detail = status?.detail {
+                Text(detail)
+                  .font(Design.Font.tileDetail)
+                  .foregroundStyle(Color.vaporSecondary)
+              }
+            }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          }))
+    }
+    .help(status?.hint ?? "")
+    .accessibilityLabel(Headline(title: status?.title ?? "", detail: status?.detail).spoken)
+    .accessibilityIdentifier(AccessibilityID.MenuItem.status.rawValue)
   }
 
   /// What waits next to the state: a restart, or a login item that macOS
@@ -226,8 +286,18 @@ struct MenuPanelView: View {
     HStack(spacing: Design.Space.tight) {
       // One button is the important one: the action of the state when there
       // is one.
-      let open = Button(content.items[.openVapor]?.title ?? "") { choose(.openVapor) }
-        .accessibilityIdentifier(AccessibilityID.MenuItem.openVapor.rawValue)
+      let title = content.items[.openVapor]?.title ?? ""
+      let open = Button {
+        choose(.openVapor)
+      } label: {
+        HStack(spacing: 6) {
+          Text(viewModel.localized("menubar_open"))
+          IconImage(.open, size: 13)
+        }
+      }
+      .help(title)
+      .accessibilityLabel(title)
+      .accessibilityIdentifier(AccessibilityID.MenuItem.openVapor.rawValue)
       Group {
         if content.items[.stateAction] == nil {
           open.buttonStyle(.vaporProminent)
@@ -295,6 +365,70 @@ struct MenuPanelView: View {
       choose(content.items[.stateAction] == nil ? .openVapor : .stateAction)
     }
     return .handled
+  }
+}
+
+/// The place of words that the app does not know yet, in the first moment
+/// after its start: soft forms on the glass, which breathe slowly.
+private struct WaitingCard: View {
+  enum Form {
+    case state
+    case files
+  }
+
+  let form: Form
+  /// Somebody looks.
+  let moves: Bool
+  @Environment(\.accessibilityReduceMotion) private var reducesMotion
+  @State private var isFaint = false
+
+  var body: some View {
+    let breathes = moves && !reducesMotion
+    Group {
+      switch form {
+      case .state:
+        HStack(spacing: Design.Space.medium) {
+          VaporMark(mood: .off, width: MenuPanelView.mark, isOnScreen: false)
+          words(130, 170, height: 13)
+        }
+      case .files:
+        VStack(alignment: .leading, spacing: Design.Space.medium) {
+          bar(54)
+          row(110, 150)
+          row(80, 130)
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .opacity(isFaint ? 0.4 : 1)
+    .animation(
+      breathes ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : nil, value: isFaint
+    )
+    .onChange(of: breathes, initial: true) { isFaint = breathes }
+    .padding(Design.Space.medium)
+    .tile()
+  }
+
+  private func row(_ name: CGFloat, _ detail: CGFloat) -> some View {
+    HStack(spacing: Design.Space.medium) {
+      squircle(Design.Radius.small)
+        .fill(Color.vaporRaised)
+        .frame(width: 22, height: 27)
+      words(name, detail, height: 10)
+    }
+  }
+
+  private func words(_ first: CGFloat, _ second: CGFloat, height: CGFloat) -> some View {
+    VStack(alignment: .leading, spacing: 7) {
+      bar(first, height: height)
+      bar(second)
+    }
+  }
+
+  private func bar(_ width: CGFloat, height: CGFloat = 9) -> some View {
+    Capsule(style: .continuous)
+      .fill(Color.vaporRaised)
+      .frame(width: width, height: height)
   }
 }
 

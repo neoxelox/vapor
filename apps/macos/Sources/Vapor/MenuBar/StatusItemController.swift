@@ -19,6 +19,8 @@ final class StatusItemController: NSObject, NSWindowDelegate {
   /// Clicks in other apps while the window is open. One on an empty part of
   /// the menu bar takes the keys from nobody.
   private var clicksElsewhere: Any?
+  /// The height that each part of the window needs.
+  private var heights: [MenuPanelView.Part: CGFloat] = [:]
 
   /// A test gives no status item, because one shows in the menu bar of
   /// whoever runs it.
@@ -119,34 +121,52 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     panel.onCancel = { [weak self] in self?.close() }
     let host = NSHostingView(rootView: content(isOpen: false))
     host.safeAreaRegions = []
+    // The window takes its height from `resize`, one step at a time.
+    host.sizingOptions = []
     panel.contentView = host
     return panel
   }
 
   private func show(isOpen: Bool) {
-    (panel?.contentView as? NSHostingView<MenuPanelContent>)?.rootView = content(isOpen: isOpen)
+    (panel?.contentView as? NSHostingView<MenuPanelView>)?.rootView = content(isOpen: isOpen)
   }
 
-  private func content(isOpen: Bool) -> MenuPanelContent {
-    MenuPanelContent(
+  private func content(isOpen: Bool) -> MenuPanelView {
+    MenuPanelView(
       viewModel: viewModel, isOpen: isOpen,
       choose: { [weak self] item in
         self?.close()
         self?.viewModel.choose(item)
       },
-      resized: { [weak self] size in self?.resize(to: size) })
+      needs: { [weak self] part, height in
+        self?.heights[part] = height
+        self?.resize()
+      })
   }
 
-  /// The window grows and shrinks at its lower edge, as a menu does.
-  private func resize(to size: CGSize) {
-    guard let panel, size.height > 0, panel.frame.size != size else {
+  /// The window grows and shrinks at its lower edge, as a menu does, and
+  /// with one movement while somebody looks.
+  private func resize() {
+    guard let panel, let cards = heights[.cards], let buttons = heights[.buttons] else {
       return
     }
-    let top = panel.frame.maxY
-    panel.setFrame(
-      CGRect(x: panel.frame.minX, y: top - size.height, width: size.width, height: size.height),
-      display: true)
-    panel.invalidateShadow()
+    let height = cards + buttons
+    let frame = CGRect(
+      x: panel.frame.minX, y: panel.frame.maxY - height, width: MenuPanelView.width,
+      height: height)
+    guard isMenuOpen, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+      panel.setFrame(frame, display: true)
+      panel.invalidateShadow()
+      return
+    }
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0.32
+      // It starts as softly as the content of the window comes in.
+      context.timingFunction = CAMediaTimingFunction(controlPoints: 0.33, 0, 0.2, 1)
+      panel.animator().setFrame(frame, display: true)
+    } completionHandler: {
+      MainActor.assumeIsolated { panel.invalidateShadow() }
+    }
   }
 
   /// Under the item, and never over the edge of its screen.
@@ -223,23 +243,5 @@ private final class MenuPanel: NSPanel {
 
   override func cancelOperation(_ sender: Any?) {
     onCancel()
-  }
-}
-
-/// The view with its size, which the window takes.
-private struct MenuPanelContent: View {
-  let viewModel: AppShellViewModel
-  let isOpen: Bool
-  let choose: (AccessibilityID.MenuItem) -> Void
-  let resized: (CGSize) -> Void
-
-  var body: some View {
-    MenuPanelView(viewModel: viewModel, isOpen: isOpen, choose: choose)
-      .onGeometryChange(for: CGSize.self) {
-        $0.size
-      } action: {
-        resized($0)
-      }
-      .frame(maxHeight: .infinity, alignment: .top)
   }
 }

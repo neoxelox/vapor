@@ -59,8 +59,9 @@ struct ProviderArt {
   }
 }
 
-/// The cloud side of a profile: the logo of its service, or a disk. A logo
-/// has no tint, no shadow, and its own colours in the dark too.
+/// The cloud side of a profile: the logo of its service, or a disk, both at
+/// one visible size. A logo has no tint, no shadow, and its own colours in the
+/// dark too.
 struct ProviderIcon: View {
   let kind: String
   /// A logo has 64 points at most.
@@ -68,11 +69,15 @@ struct ProviderIcon: View {
   /// A person selected its card. A logo keeps its colours.
   var isSelected = false
 
+  /// The logo of Google Drive fills seven eighths of the width of its file,
+  /// and the disk three quarters of its own.
+  private static let pictogramScale: CGFloat = (7.0 / 8) / (3.0 / 4)
+
   var body: some View {
     Group {
       switch ProviderArt.of(kind).icon {
       case .pictogram(let icon):
-        IconImage(icon, size: size * 0.8)
+        IconImage(icon, size: size * Self.pictogramScale)
           .foregroundStyle(isSelected ? Color.vaporAccent : Color.vaporIcon)
       case .logo(let logo):
         Image(nsImage: logo)

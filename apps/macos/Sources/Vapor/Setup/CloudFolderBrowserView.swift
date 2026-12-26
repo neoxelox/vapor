@@ -215,15 +215,19 @@ private struct FolderRow: View {
           }
         }
         Spacer(minLength: Design.Space.small)
-        IconImage(isChosen ? .check : .forward)
-          .foregroundStyle(isChosen ? Color.vaporAccent : Color.vaporFaint)
+        if isChosen {
+          IconImage(.check)
+            .foregroundStyle(Color.vaporAccent)
+        } else {
+          LeadSign(.forward)
+        }
       }
       .padding(.horizontal, Design.Space.medium)
       .frame(minHeight: 38)
       .background(isChosen ? Color.vaporAccentTint : .clear)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.row)
     .disabled(folder.path == nil)
     .accessibilityAddTraits(isChosen ? .isSelected : [])
     .accessibilityIdentifier(AccessibilityID.CloudFolders.folder(folder.name))

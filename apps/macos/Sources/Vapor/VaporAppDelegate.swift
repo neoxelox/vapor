@@ -30,6 +30,7 @@ final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         ]
       )
     }
+    viewModel.awaitActivity()
     statusItemController = StatusItemController(
       viewModel: viewModel, icons: icons,
       statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength))

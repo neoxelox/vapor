@@ -49,7 +49,7 @@
   called the menu here)
   - Always-on quick status and control surface while the app process is
     running.
-  - Owns user-facing lifecycle actions (`Open Vapor`, `Quit Vapor`).
+  - Owns user-facing lifecycle actions (`Open`, `Quit`).
 - **Background daemon** (`vapord` LaunchAgent)
   - Independent runtime for sync execution and durability.
   - Keeps running when only the UI window is closed.
@@ -265,7 +265,11 @@ one of them comes on the screen, and with each read above, once for an
 action and the reads that follow it. One answer holds the events of every
 profile, so another selected profile starts no process. While none of
 them is on the screen (another place shows, or the window is closed,
-minimized, or covered), or with no profile, the app asks nothing.
+minimized, or covered), or with no profile, the app asks nothing. The
+one exception is the first read of the daemon after the app starts: it
+asks for the events one time, so the menu has them when it opens. The
+last answer stays in memory while nobody looks, and a place that comes
+back shows it until the next one is there.
 
 Analytics and Home ask for the numbers with `vapor stats --json`, by the
 same rule.

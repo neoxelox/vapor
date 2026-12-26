@@ -169,14 +169,13 @@ private struct SettingsHome: View {
             .font(Design.Font.note)
             .foregroundStyle(Color.vaporSecondary)
         }
-        IconImage(.forward)
-          .foregroundStyle(Color.vaporFaint)
+        LeadSign(.forward)
           .padding(.trailing, -Design.Space.tight)
       }
       .padding(.vertical, 2)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.row)
     .accessibilityIdentifier(AccessibilityID.Settings.profileRow(profile.id))
   }
 

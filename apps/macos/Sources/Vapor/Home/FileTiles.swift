@@ -29,10 +29,8 @@ struct TodayTile: View {
       .padding(.top, 14)
       .padding([.horizontal, .bottom], Design.Space.large)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .contentShape(squircle(Design.Radius.tile))
-      .tile()
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.card)
     .accessibilityElement(children: .combine)
     .accessibilityIdentifier(AccessibilityID.Overview.today)
   }

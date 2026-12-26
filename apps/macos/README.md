@@ -156,7 +156,13 @@ is open, and a logic test covers it without a view.
    app.
 
 5. The last files that synced, up to four.
-6. Open Vapor, Pause or Resume, and Quit.
+6. Open, Pause or Resume, and Quit. They stand at the lower edge of the
+   window from its first frame.
+
+The window opens with the last state and the last files that the app read,
+and changes them in place when the next answer comes. In the first moment
+after a start of the app it knows neither, and soft forms stand in their
+place.
 
 Start at Login, in Settings, is the one control for the background
 service. Off removes the job, and launchd ends the daemon with it, so
@@ -252,6 +258,21 @@ The menu bar page has no rule for a state sign on a menu bar item. The
 symbols of the system set a badge the same way, at a corner with a clear
 band around it.
 
+## What moves under the hand
+
+- `Design.Motion` (`Design/Motion.swift`) has every movement that a person
+  starts. A view takes one with `moves(_:with:)`, which leaves it out with
+  Reduce Motion.
+- Several controls of which one is selected share one ground. A control
+  marks itself with `standsOnSelection`, and the container draws the ground
+  with `selectionGround`. The rows of the sidebar are views of AppKit, so
+  its ground takes its place from `SelectionMetrics`.
+- A card that a click opens or selects is a `Button` with
+  `CardButtonStyle`, and a row that opens something has `RowButtonStyle`.
+  The arrow on either is a `LeadSign`. A card with none of them does
+  nothing.
+- An icon that reads something again is a `RefreshButton`.
+
 ## The notifications
 
 The app gives a notification of macOS when Vapor needs the user: a
@@ -300,8 +321,8 @@ there is scrolls.
   - Closing window should fully close UI, and remove Dock presence when no other window of Vapor (the setup) is open.
 - Menubar (`NSStatusItem`, `StatusItemController`):
   - Remains available after main window closes.
-  - Shows status/control actions, including reopen (`Open Vapor`) and full quit (`Quit Vapor`).
-  - `Open Vapor` should focus the existing main window when already open (no duplicate windows).
+  - Shows status/control actions, including reopen (`Open`) and full quit (`Quit Vapor`).
+  - `Open` should focus the existing main window when already open (no duplicate windows).
 - A start of Vapor while it runs, from Finder or Spotlight, opens the main window too, unless the setup is open alone, which then comes to the front. With the main window on the screen it only brings Vapor to the front.
 - Login startup:
   - Restores Vapor as menubar-only (no automatic main window presentation).

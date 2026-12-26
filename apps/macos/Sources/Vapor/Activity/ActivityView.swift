@@ -223,7 +223,7 @@ private struct FileRunRow: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.row)
     .accessibilityOpens(
       [title, actions, time].joined(separator: ", "),
       state: viewModel.localized(isOpen ? "row_open" : "row_closed"),

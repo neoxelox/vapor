@@ -165,8 +165,11 @@ struct VaporButtonStyle: ButtonStyle {
 /// A button that is an icon alone: a soft ground shows only under the
 /// pointer.
 struct VaporIconButtonStyle: ButtonStyle {
-  /// Words stand next to the icon.
+  /// Words stand in the place of the icon.
   var isWide = false
+  /// The button is off because its work runs. The icon shows that, so it
+  /// keeps its colour.
+  var isBusy = false
   @Environment(\.isEnabled) private var isEnabled
   @State private var isUnderPointer = false
 
@@ -174,7 +177,7 @@ struct VaporIconButtonStyle: ButtonStyle {
     configuration.label
       .labelStyle(.iconOnly)
       .foregroundStyle(Color.vaporIcon)
-      .opacity(isEnabled ? 1 : 0.4)
+      .opacity(isEnabled || isBusy ? 1 : 0.4)
       .padding(.horizontal, isWide ? 6 : 0)
       .frame(minWidth: 30, minHeight: 30, maxHeight: 30)
       .background(
@@ -185,6 +188,77 @@ struct VaporIconButtonStyle: ButtonStyle {
       .contentShape(squircle(Design.Radius.row))
       .onHover { isUnderPointer = $0 }
   }
+}
+
+/// A card that a click opens or selects. The glass gets lighter under the
+/// pointer, a sign on it that leads on takes the brand colour, and the card
+/// goes in by a hair under a press. A card that does nothing has none of it.
+struct CardButtonStyle: ButtonStyle {
+  var radius = Design.Radius.tile
+  var isSelected = false
+  /// What the card opened shows.
+  var isOpen = false
+  var bite: CardBite?
+  @Environment(\.isEnabled) private var isEnabled
+  @State private var isUnderPointer = false
+
+  func makeBody(configuration: Configuration) -> some View {
+    let isLit = isEnabled && (isUnderPointer || isOpen)
+    configuration.label
+      .contentShape(squircle(radius))
+      .background {
+        CardSurface(
+          radius: radius, isSelected: isSelected, light: isLit ? 1 : 0, bite: bite)
+      }
+      .environment(\.isUnderPointer, isEnabled && isUnderPointer)
+      .animation(Design.Motion.touch, value: isLit)
+      .scaleEffect(configuration.isPressed ? 0.985 : 1)
+      .moves(Design.Motion.touch, with: configuration.isPressed)
+      .onHover { isUnderPointer = $0 }
+  }
+}
+
+/// A row in a card that opens something. The card stays as it is, and the
+/// arrow of the row takes the brand colour under the pointer.
+struct RowButtonStyle: ButtonStyle {
+  @Environment(\.isEnabled) private var isEnabled
+  @State private var isUnderPointer = false
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .environment(\.isUnderPointer, isEnabled && isUnderPointer)
+      .onHover { isUnderPointer = $0 }
+  }
+}
+
+extension EnvironmentValues {
+  /// The pointer is over the card or the row that this view stands on.
+  @Entry var isUnderPointer = false
+}
+
+/// The sign of a card or a row that leads on: to a page, to the Finder, or
+/// to more under it.
+struct LeadSign: View {
+  let icon: Pictogram
+  @Environment(\.isUnderPointer) private var isUnderPointer
+
+  init(_ icon: Pictogram) {
+    self.icon = icon
+  }
+
+  var body: some View {
+    IconImage(icon)
+      .foregroundStyle(isUnderPointer ? Color.vaporAccent : Color.vaporFaint)
+      .animation(Design.Motion.touch, value: isUnderPointer)
+  }
+}
+
+extension ButtonStyle where Self == CardButtonStyle {
+  static var card: CardButtonStyle { CardButtonStyle() }
+}
+
+extension ButtonStyle where Self == RowButtonStyle {
+  static var row: RowButtonStyle { RowButtonStyle() }
 }
 
 extension ButtonStyle where Self == VaporProminentButtonStyle {

@@ -405,6 +405,9 @@ extension AppShellViewModel {
     readIgnored(again: false)
   }
 
+  /// A walk over the ignored paths runs.
+  public var readsIgnored: Bool { diagnostics.ignored.isReading }
+
   /// The Refresh of the ignored paths.
   public func readIgnoredAgain() {
     readIgnored(again: true)

@@ -95,6 +95,17 @@ extension AppShellViewModel {
     }
   }
 
+  /// The first moment after the start of the app: there is no state yet that
+  /// the window could show.
+  public var menuWaitsForTheState: Bool { !knowsTheState }
+
+  /// The state is known, and no answer says which files synced.
+  public var menuWaitsForFiles: Bool {
+    menuWaitsForTheState
+      || selectedProfile != nil && mayUseTheRuntimeDirectory && activity.answer == nil
+        && activity.failure == nil
+  }
+
   public var menuFiles: [TimelineEvent] {
     recentFiles(limit: Self.menuFileCount, of: menuProfile ?? selectedProfile)
   }

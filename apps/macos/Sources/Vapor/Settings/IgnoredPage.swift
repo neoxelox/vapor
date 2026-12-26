@@ -185,12 +185,12 @@ private struct IgnoredNowSection: View {
       HStack {
         Text(viewModel.localized("diagnostics_ignored"))
         Spacer()
-        Button(viewModel.localized("diagnostics_refresh"), icon: .sync) {
+        RefreshButton(
+          title: viewModel.localized("diagnostics_refresh"), isWorking: viewModel.readsIgnored,
+          identifier: AccessibilityID.Diagnostics.ignoredRefresh
+        ) {
           viewModel.readIgnoredAgain()
         }
-        .buttonStyle(.vaporIcon)
-        .help(viewModel.localized("diagnostics_refresh"))
-        .accessibilityIdentifier(AccessibilityID.Diagnostics.ignoredRefresh)
       }
     } footer: {
       SettingsCaption(

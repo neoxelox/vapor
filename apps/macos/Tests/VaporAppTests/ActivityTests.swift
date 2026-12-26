@@ -109,7 +109,48 @@ func theTimelineIsReadOnlyWhileThePaneIsOnTheScreen() async throws {
   app.viewModel.closeActivity()
   await app.readDaemon()
   #expect(app.timelineReads == 3)
-  #expect(app.viewModel.activityContent == .reading, "a closed pane keeps nothing")
+  #expect(app.messages == [], "a pane that comes back shows the last list at once")
+}
+
+@MainActor
+@Test
+func theFirstReadOfTheAppReadsTheTimelineForTheMenuBarItem() async throws {
+  let app = try AppFixture()
+  app.controller.profileList = [
+    SyncProfile(id: "home", name: "Home", providerKind: "filesystem")
+  ]
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [file(1, "a.txt")])
+  app.viewModel.awaitActivity()
+  #expect(app.viewModel.menuWaitsForTheState)
+  #expect(app.viewModel.menuWaitsForFiles)
+
+  await app.readDaemon()
+  #expect(!app.viewModel.menuWaitsForTheState)
+  #expect(app.timelineReads == 1)
+  #expect(app.viewModel.menuFiles.count == 1)
+
+  await app.readDaemon()
+  #expect(app.timelineReads == 1, "one time, and then only for somebody who looks")
+
+  app.viewModel.menuOpened()
+  #expect(!app.viewModel.menuWaitsForFiles)
+  #expect(app.viewModel.menuFiles.count == 1, "the last files stand there while it reads")
+  app.viewModel.menuClosed()
+  #expect(app.viewModel.menuFiles.count == 1)
+}
+
+@MainActor
+@Test
+func aMenuWithNoAnswerForItsFilesWaitsForNoneForEver() async throws {
+  let app = try await fixture()
+  app.controller.failures["timeline"] = RecordingServiceController.Failure()
+
+  app.viewModel.menuOpened()
+  #expect(app.viewModel.menuWaitsForFiles)
+  await app.settleActivity()
+
+  #expect(!app.viewModel.menuWaitsForFiles)
+  #expect(app.viewModel.menuFiles.isEmpty)
 }
 
 @MainActor
@@ -171,7 +212,8 @@ func aReadThatRunsIsTheOnlyOneAndItsAnswerIsForAPaneOnTheScreen() async throws {
   app.viewModel.closeActivity()
   await app.settleActivity()
   #expect(app.timelineReads == 2)
-  #expect(app.viewModel.activity == ActivityPane())
+  #expect(app.viewModel.activity.viewers.isEmpty)
+  #expect(app.messages == ["scan"])
 }
 
 @MainActor

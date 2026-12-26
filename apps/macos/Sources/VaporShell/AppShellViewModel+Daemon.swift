@@ -148,6 +148,8 @@ extension AppShellViewModel {
     state.otherVolumeFolders = status?.otherVolumeFolders ?? .none
     state.filesStillWritten = status?.filesStillWritten ?? 0
     clearFailuresThatEnded(by: reading)
+    endAskedSync(isFollowedUp: reading.isFollowedUp)
+    knowsTheState = knowsTheState || state.syncState != .checking
     state.daemonIsReachable = status != nil
     applyProfiles(of: reading)
     offerSetupAtFirstStart(reading)
@@ -211,6 +213,8 @@ extension AppShellViewModel {
     guard !readChangedConfiguration(), !isFollowedUp else {
       return
     }
+    endAskedSync(isFollowedUp: false)
+    knowsTheState = true
     readActivity()
     readStats()
     readDiagnosticsAfterFailedReading()

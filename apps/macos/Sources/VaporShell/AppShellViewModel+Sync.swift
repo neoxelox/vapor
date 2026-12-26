@@ -1,5 +1,14 @@
 import VaporCore
 
+/// How far a sync is that the user asked for by hand.
+enum AskedSync {
+  case none
+  /// The command runs. A read of the daemon that ends now began before it.
+  case isSent
+  /// The daemon took it, and the reads that follow say when its scan ended.
+  case isTaken
+}
+
 /// What the user asks of the running daemon.
 extension AppShellViewModel {
   /// The user's on-demand sync, of one profile or of all of them when
@@ -14,7 +23,23 @@ extension AppShellViewModel {
       waited >= VaporConstants.Daemon.followUpFirstDelaySeconds
         && reading.isSettled && reading.status?.scanIsRunning != true
     }
-    perform(.syncNow, profile: profile, until: scanEnded) { try $0.reconcile(profile: profile) }
+    askedSync = .isSent
+    perform(.syncNow, profile: profile, until: scanEnded) {
+      try $0.reconcile(profile: profile)
+    } completion: { [weak self] result in
+      self?.askedSync = (try? result.get()) == nil ? .none : .isTaken
+    }
+  }
+
+  /// A sync that the user asked for by hand runs.
+  public var asksForSync: Bool { askedSync != .none }
+
+  /// The last of the reads that follow an action has come. A scan of many
+  /// files can go on after it, and the state of the daemon shows that.
+  func endAskedSync(isFollowedUp: Bool) {
+    if askedSync == .isTaken, !isFollowedUp {
+      askedSync = .none
+    }
   }
 
   /// Holds sync until the user resumes it, of one profile or of all of

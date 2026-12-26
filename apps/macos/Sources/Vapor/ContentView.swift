@@ -39,7 +39,7 @@ struct ContentView: View {
           .padding(.leading, isHidden ? Design.Size.panelGap : 0)
           .padding(.top, isHidden ? Design.Size.titleBar : Design.Size.panelGap)
       }
-      if switcherIsOpen, !isHidden {
+      if !isHidden {
         ProfileList(viewModel: viewModel, isOpen: $switcherIsOpen)
       }
     }
@@ -98,6 +98,7 @@ private struct Sidebar: View {
             count: item.count(viewModel), isSelected: isSelected, identifier: item.id)
         }
       }
+      .background(alignment: .top) { selection(among: items) }
       .padding(.top, 54)
       ProfileSwitcher(viewModel: viewModel, isOpen: $switcherIsOpen)
         .padding(.bottom, 10)
@@ -105,17 +106,27 @@ private struct Sidebar: View {
     .padding(.leading, 10)
     .padding(.trailing, 9)
   }
+
+  /// The glass under the selected place. The rows of the list are views of
+  /// AppKit with no ground, so one card lies under all of them and slides.
+  @ViewBuilder private func selection(among items: [SidebarItem]) -> some View {
+    let selected = SidebarItem.selected(in: viewModel).id
+    if let index = items.firstIndex(where: { $0.id == selected }) {
+      CardSurface(radius: Design.Radius.row)
+        .frame(height: Design.Size.sidebarRow)
+        .offset(y: SelectionMetrics.top(ofRow: index))
+        .moves(with: index)
+    }
+  }
 }
 
-/// A place with its icon, and how many things in it wait for the user. The
-/// selected one lies on the surface like the panel.
+/// A place with its icon, and how many things in it wait for the user.
 private struct SidebarRow: View {
   let title: String
   let icon: Pictogram
   let count: Int
   let isSelected: Bool
   let identifier: String
-  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
     HStack(spacing: 10) {
@@ -136,14 +147,7 @@ private struct SidebarRow: View {
     }
     .padding(.horizontal, 10)
     .frame(maxWidth: .infinity, minHeight: Design.Size.sidebarRow)
-    .background {
-      if isSelected {
-        // On black a lighter grey says more than a line.
-        squircle(Design.Radius.row)
-          .fill(colorScheme == .dark ? Color.vaporRaised : Color.vaporPanel)
-          .strokeBorder(colorScheme == .dark ? .clear : Color.vaporLine, lineWidth: 0.5)
-      }
-    }
+    .animation(Design.Motion.slide, value: isSelected)
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
     .accessibilityIdentifier(identifier)

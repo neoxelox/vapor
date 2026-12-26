@@ -129,8 +129,7 @@ struct RowChevron: View {
   let isOpen: Bool
 
   var body: some View {
-    IconImage(.forward)
-      .foregroundStyle(Color.vaporFaint)
+    LeadSign(.forward)
       .rotationEffect(.degrees(isOpen ? 90 : 0))
   }
 }

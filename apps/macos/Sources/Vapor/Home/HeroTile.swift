@@ -74,37 +74,25 @@ struct HeroTile: View {
   @ViewBuilder
   private func buttons(of state: AppShellState) -> some View {
     if state.canSync {
-      let syncTitle = viewModel.localized("menubar_sync_now")
+      // With several profiles it says which one it pauses.
       let pauseTitle = viewModel.homePauseTitle
-      let pauseIcon = state.isPaused ? Pictogram.resume : .pause
       HStack(spacing: 2) {
-        Button(syncTitle, icon: .sync) { viewModel.syncHome() }
-          .buttonStyle(.vaporIcon)
-          .help(syncTitle)
-          .disabled(state.scanIsRunning)
-          .accessibilityIdentifier(AccessibilityID.Overview.syncNow)
-        Button {
+        RefreshButton(
+          title: viewModel.localized("menubar_sync_now"), isWorking: viewModel.asksForSync,
+          identifier: AccessibilityID.Overview.syncNow
+        ) {
+          viewModel.syncHome()
+        }
+        .disabled(state.scanIsRunning)
+        Button(pauseTitle, icon: state.isPaused ? .resume : .pause) {
           if state.isPaused {
             viewModel.resumeHome()
           } else {
             viewModel.pauseHome()
           }
-        } label: {
-          HStack(spacing: 6) {
-            IconImage(pauseIcon)
-            // The menu bar pauses every profile, so with more than one the
-            // button says which one it is for.
-            if viewModel.homePausesOneOfSeveral {
-              Text(pauseTitle)
-                .font(Design.Font.tileDetail)
-                .lineLimit(1)
-                .padding(.trailing, 6)
-            }
-          }
         }
-        .buttonStyle(VaporIconButtonStyle(isWide: viewModel.homePausesOneOfSeveral))
+        .buttonStyle(.vaporIcon)
         .help(pauseTitle)
-        .accessibilityLabel(pauseTitle)
         .accessibilityIdentifier(
           state.isPaused ? AccessibilityID.Overview.resume : AccessibilityID.Overview.pause)
       }
