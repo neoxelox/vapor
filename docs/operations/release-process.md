@@ -31,6 +31,7 @@ Release invariants:
   - `vX.Y.Z-alpha.N`
   - `N` must stay within `1...255` so the app bundle build version remains Apple-valid.
 - Prerelease tags must exactly match `v$(cat VERSION)`.
+- GA is the stable `1.0.0`. Each version before it is pre-GA, its own prereleases (`1.0.0-alpha.N`, `-beta.N`, `-rc.N`) too (owner, 2026-12-26).
 - Pre-GA SemVer interpretation:
   - `X` may increment for breaking internal/runtime/config changes.
   - `Y` increments for additive behavior changes.
@@ -281,7 +282,7 @@ tests is the tree that merges, and the tag step checks it.
 
 2. Run release preparation
    - Run one `./scripts/version.sh` command:
-     - An exact version, stable or prerelease: `./scripts/version.sh set 0.2.0`, `./scripts/version.sh set 0.3.0-rc.1`
+     - An exact version, stable or prerelease: `./scripts/version.sh set 1.0.0`, `./scripts/version.sh set 1.1.0-rc.1`
      - The next prerelease of the current track, or the first of a later track: `./scripts/version.sh prerelease alpha|beta|rc`
      - The stable release of the current prerelease: `./scripts/version.sh release`
      - The next stable version from a stable one: `./scripts/version.sh bump patch|minor|major`

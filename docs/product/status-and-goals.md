@@ -2,7 +2,7 @@
 
 ## Project status
 
-- Current stage: pre-GA, with no users yet. Runtime work is tracked in `docs/tasks/core.md`, macOS app work in `docs/tasks/macos.md`, and CLI work in `docs/tasks/cli.md`. The version is in the root `VERSION` file.
+- Current stage: pre-GA, with no users yet. GA is the stable `1.0.0`, so its alphas, betas, and release candidates are pre-GA too. Runtime work is tracked in `docs/tasks/core.md`, macOS app work in `docs/tasks/macos.md`, and CLI work in `docs/tasks/cli.md`. The version is in the root `VERSION` file.
 - Two providers ship: the filesystem provider (default; a local directory plays the cloud side) and Google Drive (`provider = "gdrive"`, OAuth with PKCE, tokens in the macOS login keychain). Sync profiles, keep-both conflict copies, loop prevention, one-way sync modes, live configuration reload, and the `vapor` CLI are all in the runtime today.
 - Product direction: bidirectional eventual consistency between a user-selected local folder and a user-selected provider folder. macOS is the first shipping surface; Windows and Linux follow on the same portable Rust runtime. Each platform ships one install package that holds the app, the `vapor` CLI, and the daemon, and the Linux one also installs on a server with no desktop.
 - Google Drive is the first external cloud target and is selectable now; it is exercised offline in CI through a scripted HTTP transport. A run against a live account, the dedicated test account, is one command (`./scripts/e2e.sh --provider gdrive`) and a leg of the release gate; it never runs in CI.
