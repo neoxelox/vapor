@@ -1979,6 +1979,13 @@ impl GoogleDriveProvider {
         budget: &mut Budget,
         before_its_time: bool,
     ) -> Result<Vec<(String, ProviderError)>, ProviderError> {
+        // The read says nothing of a create that ended after it: its record waits for the
+        // next poll.
+        let before_the_read: BTreeSet<String> = {
+            let state = self.twin_state();
+            let due = state.made.iter().filter(|(_, made)| made.due.is_some());
+            due.map(|(key, _)| key.clone()).collect()
+        };
         let read = self.read_names(parent_id, names, budget)?;
         let mut left: Vec<Left> = Vec::new();
         let mut failures = Vec::new();
@@ -1991,10 +1998,11 @@ impl GoogleDriveProvider {
                     .at(parent_id, &name)
                     .into_iter()
                     .filter(|(key, _)| {
-                        state
-                            .made
-                            .get(key)
-                            .is_some_and(|made| made.merge.is_none() && made.due.is_some())
+                        before_the_read.contains(key)
+                            && state
+                                .made
+                                .get(key)
+                                .is_some_and(|made| made.merge.is_none() && made.due.is_some())
                     })
                     .collect()
             };

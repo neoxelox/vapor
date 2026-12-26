@@ -9746,7 +9746,7 @@ impl DaemonRuntime {
                 if let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(path))? {
                     self.withdraw_decision(open.id, now)?;
                     logging::info(
-                        "Closed a question about a name that the cloud folder held under another spelling: the name waits for no place there",
+                        "Closed a question about a name that another entry in the cloud folder had: the name is free",
                         &[
                             ("path", path.display().to_string()),
                             ("decision_id", open.id.to_string()),
