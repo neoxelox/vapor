@@ -4649,8 +4649,18 @@ for that removal instead: a walk asked for again would queue the same
 work again, with no pause while the removal runs. While the question
 is open, such an intent asks for no walk: a save of the file, here or
 in the cloud, waits for the answer. Nothing goes up under a folder
-here whose name has an open question either. The answer walks the
-folder again.
+here whose name has an open question either, and a removal that the
+cloud asked for takes nothing out of it, because the answer can keep
+the folder. Both hold until the answer has acted. The answer walks the
+folder again, and that walk decides about each file. A removal that ends
+so asks the cloud nothing, and asks for a look at the name: a question
+that came with a shared name ends there when only one of the two has it,
+and the removal comes again. While a question stays, no walk queues a
+removal below its name, nor the download of a file over a folder there,
+so that they and the look do not call each other again and again. When
+somebody removes a folder above the name in the cloud, the file there
+goes too, so nothing is left to decide, and the folder here goes as for
+each removal.
 
 A file here over a synced folder replaces the cloud folder with no
 question only while the index vouches for each file in the cloud

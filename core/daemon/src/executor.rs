@@ -1104,7 +1104,7 @@ enum PlanOutcome {
     /// The cloud has a file at the name of a folder here. The intent
     /// completes, and the runtime walks the folder, first of all its name
     /// in the folder above: a walk that starts inside sees no such file.
-    CompareTheName(&'static str),
+    CompareTheName(PathBuf, &'static str),
     /// A link or a special file here has the name of a cloud entry.
     /// Nothing is removed and nothing comes down: the intent completes,
     /// and the user is asked about the two one time.
@@ -2586,7 +2586,7 @@ impl StagedExecutor {
             // the profile, and nothing about it is a question.
             PlanOutcome::Unsyncable(_)
             | PlanOutcome::FileAgainstFolder(_)
-            | PlanOutcome::CompareTheName(_)
+            | PlanOutcome::CompareTheName(..)
             | PlanOutcome::LinkInTheWay(_)
             | PlanOutcome::AnotherFolder(_)
                 if local_root_is_in_doubt(env, state_db) =>
@@ -2594,15 +2594,15 @@ impl StagedExecutor {
                 self.hold_for_local_root(state_db, &intent, now, report)?;
                 Ok(None)
             }
-            PlanOutcome::CompareTheName(reason) => {
+            PlanOutcome::CompareTheName(name, reason) => {
                 crate::logging::debug(
                     "The name of a folder is compared with the cloud",
                     &[
-                        ("path", intent.path.display().to_string()),
+                        ("path", name.display().to_string()),
                         ("reason", reason.to_string()),
                     ],
                 );
-                report.names_to_compare.push(intent.path.clone());
+                report.names_to_compare.push(name);
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -8707,11 +8707,11 @@ fn plan_intent(
                     PlanOutcome::Noop("symlinks and special files are outside the sync contract")
                 }
                 Ok(_) => match a_question_above(state_db, local_root, &intent.path) {
-                    Ok(false) => plan_upload(env, state_db, intent, remote_path, op_id),
+                    Ok(None) => plan_upload(env, state_db, intent, remote_path, op_id),
                     // The user is asked about a folder here that has a
                     // file in the cloud: nothing goes up under it until
                     // the answer, which walks the folder again.
-                    Ok(true) => PlanOutcome::Noop(WAITS_FOR_THE_ANSWER_ABOVE),
+                    Ok(Some(_)) => PlanOutcome::Noop(WAITS_FOR_THE_ANSWER_ABOVE),
                     Err(error) => PlanOutcome::Fail {
                         failure: RetryFailureKind::Transient,
                         message: format!("cannot read the open questions: {error}"),
@@ -8843,6 +8843,11 @@ fn plan_intent(
                 return PlanOutcome::Noop(
                     "this device stores the entry under another spelling; nothing to remove",
                 );
+            }
+            // Such a removal asks the cloud nothing. The last step before the
+            // removal looks at the question again.
+            if let Some(ends) = stays_until_the_answer_above(env, state_db, intent) {
+                return ends;
             }
             // The cloud is asked only when it stopped removing: a
             // root that is removed loses its entries before it goes
@@ -10687,6 +10692,25 @@ fn upload_met_a_folder(
 const THE_ANSWER_DECIDES: &str =
     "the user is asked about a file against a folder under this name; the answer decides";
 
+/// The end of an intent about `name` while the user is asked about a file
+/// against a folder there, or while an answer waits to act: the answer
+/// decides. `None` when nobody is asked. A read that fails is no answer, and
+/// the intent is tried again.
+fn the_answer_decides(
+    state_db: &DurableStateDb,
+    name: &Path,
+    why: &'static str,
+) -> Option<PlanOutcome> {
+    match state_db.open_decision_question(crate::type_mismatch::DECISION_KIND, name) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(PlanOutcome::Noop(why)),
+        Err(error) => Some(PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot read the open questions: {error}"),
+        }),
+    }
+}
+
 /// A name that is a file on one side and a folder on the other stops
 /// the intent that met it. The walk over the parent folder decides: it
 /// carries out a swap that one side made, and opens the question when
@@ -10701,17 +10725,8 @@ fn compare_folder_of_a_type_clash(
     now: SystemTime,
     reason: &'static str,
 ) -> PlanOutcome {
-    match state_db.open_decision_question(crate::type_mismatch::DECISION_KIND, local_path) {
-        Ok(Some(_)) => {
-            return PlanOutcome::Noop(THE_ANSWER_DECIDES);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            return PlanOutcome::Fail {
-                failure: RetryFailureKind::Transient,
-                message: format!("cannot read the open questions: {error}"),
-            };
-        }
+    if let Some(end) = the_answer_decides(state_db, local_path, THE_ANSWER_DECIDES) {
+        return end;
     }
     if fs::symlink_metadata(local_path).is_ok_and(|metadata| metadata.is_file()) {
         use crate::cloud_only_files::{Standing, standing};
@@ -11456,8 +11471,8 @@ fn continue_plan_download(
                     reason: "waiting for the files of the folder that the cloud replaced to leave",
                 };
             }
-            if !nobody_is_asked_about(state_db, &plan.local_path) {
-                return PlanOutcome::Noop(STAYS);
+            if let Some(end) = the_answer_decides(state_db, &plan.local_path, STAYS) {
+                return end;
             }
             let row = state_db.sync_index(&plan.local_path).ok().flatten();
             let shown = remote_entry.and_then(|entry| {
@@ -11494,10 +11509,11 @@ fn continue_plan_download(
                 reason: "waiting for the files of the folder that the cloud replaced to leave",
             };
         }
-        if !nobody_is_asked_about(state_db, &plan.local_path) {
-            return PlanOutcome::Noop(THE_ANSWER_DECIDES);
+        if let Some(end) = the_answer_decides(state_db, &plan.local_path, THE_ANSWER_DECIDES) {
+            return end;
         }
         return PlanOutcome::CompareTheName(
+            plan.local_path.clone(),
             "this device holds a folder under this name; the two are compared",
         );
     }
@@ -12643,6 +12659,7 @@ fn continue_apply_remote_delete(
                 }
             } else if !is_a_folder_there && crate::remote_move::is_at(&intent.path, true) {
                 return PlanOutcome::CompareTheName(
+                    intent.path.clone(),
                     "a file in the cloud has the name of the removed folder; the two are compared",
                 );
             } else if is_a_folder_there
@@ -13114,9 +13131,10 @@ fn continue_mirror_remote_delete(
 /// What stops the local removal that a cloud deletion asked for, once
 /// its probe is back: the deletion was withdrawn, the provider refused
 /// the read of the cloud root for a reason of its own, the cloud root
-/// is not known to be the folder the profile adopted, the cloud
-/// removed something while the probe ran, or the index changed under
-/// the path after the probe was sent at `asked_at`.
+/// is not known to be the folder the profile adopted, the user is asked
+/// about a folder above the path, the cloud removed something while the
+/// probe ran, or the index changed under the path after the probe was
+/// sent at `asked_at`.
 fn removal_must_not_go_on(
     env: &ExecutionEnv<'_>,
     state_db: &DurableStateDb,
@@ -13159,6 +13177,9 @@ fn removal_must_not_go_on(
     // In a root that was swapped, every file is "gone".
     if !cloud_root_is_adopted(state_db, probe.cloud_root_identity.as_ref()) {
         return Some(PlanOutcome::CloudRootSuspect);
+    }
+    if let Some(ends) = stays_until_the_answer_above(env, state_db, intent) {
+        return Some(ends);
     }
     // The feed reported a removal while the cloud was asked: the
     // answer may be the first sign of a root that is on its way out.
@@ -15860,19 +15881,55 @@ pub(crate) const FOLDER_MOVE_WAITS_FOR_THE_FEED: &str =
 const WAITS_FOR_THE_ANSWER_ABOVE: &str =
     "a question about a file against a folder is open above this file; it goes up after the answer";
 
-/// Whether a `type-mismatch` question is open about a folder above
-/// `path`.
+/// A file in the cloud has the name of a folder above the path of the
+/// removal `intent`, and the user is asked which of the two stays. The
+/// answer can keep the folder, so nothing in it goes before, and the removal
+/// ends. Each answer, and each end of the question with none, compares the
+/// folder again, and that decides about the file. While the question stays, a
+/// walk queues no removal below it. A removal that an answer of the user
+/// queued goes on. A mirror asks no such question.
+///
+/// The question can be one that came with a shared name, and one of the two can
+/// have left it. The look at the name ends such a question.
+fn stays_until_the_answer_above(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    intent: &DurableIntentRecord,
+) -> Option<PlanOutcome> {
+    let local_root = env.local_root?;
+    if env.sync_mode != vapor_shared::SyncMode::TwoWay || intent.approved {
+        return None;
+    }
+    match a_question_above(state_db, local_root, &intent.path) {
+        // With a file here, the removal finds nothing under the name.
+        Ok(name) => name
+            .filter(|name| crate::remote_move::is_at(name, true))
+            .map(|name| PlanOutcome::CompareTheName(name, STAYS_UNTIL_THE_ANSWER_ABOVE)),
+        Err(error) => Some(PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot read the open questions: {error}"),
+        }),
+    }
+}
+
+/// Why a removal here ends with nothing removed: a `type-mismatch`
+/// question is open about a folder above the file.
+const STAYS_UNTIL_THE_ANSWER_ABOVE: &str =
+    "a question about a file against a folder is open above this file; it stays until the answer";
+
+/// The folder above `path` that a `type-mismatch` question is about: one
+/// that is open, or that has an answer that did not act yet.
 fn a_question_above(
     state_db: &DurableStateDb,
     local_root: &Path,
     path: &Path,
-) -> Result<bool, crate::state_db::StateDbError> {
+) -> Result<Option<PathBuf>, crate::state_db::StateDbError> {
     let Some(folder) = path.parent() else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(state_db
-        .open_decision_at_or_above(crate::type_mismatch::DECISION_KIND, folder, local_root)?
-        .is_some())
+    let kind = crate::type_mismatch::DECISION_KIND;
+    let question = state_db.unapplied_decision_at_or_above(kind, folder, local_root)?;
+    Ok(question.map(|(_, name)| name))
 }
 
 /// Why a removal waits: a disk is mounted inside the folder it
@@ -17877,6 +17934,7 @@ mod tests {
                 total.links_in_the_way.extend(report.links_in_the_way);
                 total.unsyncable_names.extend(report.unsyncable_names);
                 total.names_taken.extend(report.names_taken);
+                total.names_to_compare.extend(report.names_to_compare);
                 total
                     .files_against_folders
                     .extend(report.files_against_folders);
@@ -19374,6 +19432,73 @@ mod tests {
             )
             .expect("enqueue the removal");
         old
+    }
+
+    #[test]
+    fn a_cloud_removal_takes_nothing_while_the_user_is_asked_about_a_folder_above() {
+        use crate::state_db::Approval;
+        // The name that the question is about, whether an answer waits to
+        // act, the approval of the removal, and whether the file stays.
+        let cases = [
+            (None, false, Approval::None, false),
+            (Some("lib/b"), false, Approval::None, true),
+            (Some("lib/b"), true, Approval::None, true),
+            (Some("lib"), false, Approval::None, true),
+            (Some("lib/c"), false, Approval::None, false),
+            // The question is about the file itself: the cloud has nothing
+            // of that name any more, so nothing is left to decide.
+            (Some("lib/b/LICENSE"), false, Approval::None, false),
+            (Some("lib/b"), false, Approval::Guards, false),
+        ];
+        for (asked, is_answered, approval, stays) in cases {
+            let mut fixture = Fixture::new();
+            let file = fixture.local_root.join("lib/b/LICENSE");
+            std::fs::create_dir_all(file.parent().expect("a folder")).expect("folders");
+            std::fs::write(&file, b"synced").expect("local");
+            seed_synced_index(&mut fixture, &file, b"synced");
+            let removal = [(
+                file.clone(),
+                PendingIntentKind::ApplyRemoteDelete,
+                timestamp_ms(0),
+            )];
+            fixture
+                .state_db
+                .enqueue_intents_coalesced_with(
+                    &removal,
+                    crate::safeguards::IntentSource::Fresh,
+                    approval,
+                )
+                .expect("enqueue the removal");
+            if let Some(asked) = asked {
+                let id = fixture
+                    .state_db
+                    .create_decision(
+                        crate::type_mismatch::DECISION_KIND,
+                        crate::state_db::DecisionScope::Path,
+                        Some(&fixture.local_root.join(asked)),
+                        "a file against a folder",
+                        &crate::type_mismatch::options(true),
+                        &serde_json::Value::Null,
+                        timestamp_ms(0),
+                    )
+                    .expect("question");
+                if is_answered {
+                    let keeps = crate::type_mismatch::OPTION_PREFER_LOCAL;
+                    fixture
+                        .state_db
+                        .resolve_decision(id, keeps, timestamp_ms(1))
+                        .expect("answer");
+                }
+            }
+            let past_the_quiet = constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS * 1_000 + 1_000;
+            let waits = plan_at(&mut fixture, &file, timestamp_ms(past_the_quiet));
+            assert!(waits.is_none(), "the removal ended: {asked:?}");
+            assert_eq!(
+                file.exists(),
+                stays,
+                "{asked:?}, {is_answered}, {approval:?}"
+            );
+        }
     }
 
     #[test]
@@ -34452,6 +34577,83 @@ mod tests {
         let report = fixture.run_on_worker_threads();
         assert_eq!(report.completed, 1);
         assert!(!photos.exists());
+    }
+
+    /// Asks the user about a file in the cloud against `folder` here.
+    fn ask_about_a_folder(fixture: &mut Fixture, folder: &Path) {
+        let asked = fixture.state_db.create_decision(
+            crate::type_mismatch::DECISION_KIND,
+            crate::state_db::DecisionScope::Path,
+            Some(folder),
+            "a file against a folder",
+            &crate::type_mismatch::options(true),
+            &serde_json::Value::Null,
+            timestamp_ms(0),
+        );
+        asked.expect("question");
+    }
+
+    #[test]
+    fn a_question_that_comes_while_the_cloud_is_asked_ends_the_local_removal() {
+        for comes_first in [true, false] {
+            let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+            held.state.lock().expect("held").hold_answers = true;
+            let photos = fixture.local_root.join("Photos");
+            let file = photos.join("f00.txt");
+            std::fs::remove_file(fixture.cloud_root.join("Photos/f00.txt")).expect("removed there");
+            if comes_first {
+                ask_about_a_folder(&mut fixture, &photos);
+            }
+            let removal = fixture.enqueue_and_lease(&file, PendingIntentKind::ApplyRemoteDelete);
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, removal, timestamp_ms(0)),
+                StartDecision::Started
+            );
+            // The cloud is asked only with no question. It answered "no
+            // file", and the answer is on its way when the user is asked.
+            fixture.run_on_worker_threads_until(|fixture| {
+                held.waiting() == 1 || fixture.executor.snapshot().active_total == 0
+            });
+            assert_eq!(held.waiting() == 1, !comes_first);
+            if !comes_first {
+                ask_about_a_folder(&mut fixture, &photos);
+                held.release();
+                fixture.run_on_worker_threads();
+            }
+            assert!(file.exists(), "{comes_first}");
+            assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+        }
+    }
+
+    #[test]
+    fn a_removal_under_a_question_asks_for_a_look_only_at_a_folder_here() {
+        let mut fixture = Fixture::new();
+        let folder = fixture.local_root.join("lib/b");
+        let file = folder.join("LICENSE");
+        std::fs::create_dir_all(&folder).expect("folders");
+        std::fs::write(&file, b"synced").expect("local");
+        seed_synced_index(&mut fixture, &file, b"synced");
+        ask_about_a_folder(&mut fixture, &folder);
+        let ends = |fixture: &mut Fixture| {
+            let removal = fixture.enqueue_and_lease(&file, PendingIntentKind::ApplyRemoteDelete);
+            let started = fixture
+                .executor
+                .try_start(&mut fixture.app, removal, fixture_now());
+            assert_eq!(started, StartDecision::Started);
+            let report = fixture.run_to_quiescence(8);
+            assert_eq!((report.completed, report.failed), (1, 0));
+            report.names_to_compare
+        };
+        assert_eq!(ends(&mut fixture), std::slice::from_ref(&folder));
+        assert!(file.exists());
+
+        // The user puts a file in the place of the folder.
+        std::fs::remove_dir_all(&folder).expect("the folder goes");
+        std::fs::write(&folder, b"a file").expect("the file");
+        assert_eq!(ends(&mut fixture), Vec::<PathBuf>::new());
+        assert!(folder.is_file());
     }
 
     #[test]
