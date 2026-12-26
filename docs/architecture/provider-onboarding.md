@@ -387,7 +387,9 @@ row, and so does every `move_object`, because of the fifth row. The
 sixth row shows that this does not bring back what a folder that is not
 in the trash holds there. When the folder that stays left its path, the
 merge is off and the own folder comes back from the trash; the files
-that the merge put in the trash come back with it, which keeps data.
+that the merge put in the trash come back with it, which keeps data,
+and what the merge moved into a folder that somebody removed moves back
+with the request of the second row.
 Measured with the same account on 2026-12-05, with requests of the e2e
 harness. Each `./scripts/e2e.sh --drive-check` reads the second row,
 the third row, and the fifth to the seventh row again:
@@ -402,6 +404,10 @@ the third row, and the fifth to the seventh row again:
 | A folder that is not in the trash gets another name with the request of `move_object`. Does a file that it holds in the trash by a request of its own come back? (2026-12-06) | No. The file reads `explicitlyTrashed: true`, and a lookup of its path in the renamed folder does not find it, for the ten seconds of the read. | 1 folder, 1 file, 13 runs |
 | A folder goes to the trash. Right after that, a new file is made in a folder in it, a file there gets new content, and a file moves in with the request of `move_object`. What do the three answers say, and what does a list of the folders say? (2026-12-24) | Each request succeeds, and each answer says `trashed: false`. Each of the three files reads `trashed: true` some seconds later. One list with `trashed = false` that names both folders by their name and their parent no longer shows the one that went. So the answer of a write does not say that its folder is in the trash, and the list does. New content for a file that went to the trash by a request of its own is taken too, and that answer says `trashed: true`. | 1 folder with 1 folder in it, 3 files, 3 runs; the last sentence: 1 file, 1 run |
 | Does Drive list and serve the versions of a file in the trash? (2026-12-24) | Yes. For a file whose folder went to the trash and for a file that went by a request of its own, the list shows both versions, and `alt=media` gives the content of the old one. So it was right after the removal, some seconds later, when the file read `trashed: true`, and four minutes later. The check of a replaced version rests on this row. `--drive-check` does not ask it. | 2 files with 2 versions each, 3 looks, 1 run |
+| A file moves into a folder in the trash, with a private property in the same request. Then one request takes it back: new parents, `trashed: false`, and the property `null`. What is it then? (2026-12-26) | Live, in the other folder only, with no property. It is the same right after the first move and 5 seconds after it. | 4 files, and 12 with waits of 0 to 4 seconds |
+| Does a listing of a folder in the trash, with no word about the trash, show a file that moved into it a moment ago? (2026-12-26) | Yes, at once, with `explicitlyTrashed: false`. The file reads `trashed: false` for some seconds, so a listing with `trashed = true` does not show it yet, and one with `trashed = false` does. | 4 files |
+| What does a listing of a folder say that is gone for good? (2026-12-26) | An empty list with 200, 0 to 30 seconds after the removal. A read of the folder by its id answers 404 at once. A listing answers 404 only for an id that never was. | 6 listings |
+| Does a copy (`files.copy`) carry a private property? (2026-12-26) | No. The copy of the web page was not tried. | 3 files |
 
 ## What Drive does with an upload session that is given up
 
