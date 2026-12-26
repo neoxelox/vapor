@@ -246,8 +246,9 @@ pub enum ProviderErrorKind {
     FolderGone,
     /// The cloud folder holds an entry whose name it cannot tell from
     /// the one that a write asks for (`Photos` for `photos`, on a disk
-    /// that folds case). Nothing is written. It is not the name of the
-    /// write that is wrong, and no retry helps while both names stay.
+    /// that folds case), or a file has the name of a folder on the way.
+    /// Nothing is written. It is not the name of the write that is wrong,
+    /// and no retry helps while both names stay.
     NameTaken,
     /// Anything that will keep failing no matter how often we retry.
     Permanent,

@@ -54,7 +54,8 @@ pub struct ProviderError {
 }
 
 /// A name that the cloud folder does not take, because it holds an entry
-/// under another spelling of it and cannot tell the two apart.
+/// under another spelling of it and cannot tell the two apart. Also a
+/// folder that nothing goes into, because a file has exactly its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakenName {
     /// The entry that has no place in the cloud folder: the object of
@@ -178,6 +179,22 @@ impl ProviderError {
                     "the cloud folder holds {} as \"{}\", and cannot hold both names; {path} is \
                      not written",
                     taken.path, taken.stored
+                ),
+            )
+        }
+    }
+
+    /// The refusal of a write into `folder`: the name stands for a file in
+    /// the cloud.
+    pub fn a_file_has_the_name_of(folder: &RemotePath) -> Self {
+        let stored = folder.file_name().unwrap_or_default().to_string();
+        let path = folder.clone();
+        Self {
+            taken: Some(Box::new(TakenName { path, stored })),
+            ..Self::new(
+                ProviderErrorKind::NameTaken,
+                format!(
+                    "a file in the cloud has the name of the folder {folder}; nothing goes into it"
                 ),
             )
         }
