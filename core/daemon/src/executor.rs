@@ -2569,6 +2569,9 @@ impl StagedExecutor {
                     plan.probed_at,
                 );
                 the_cloud_folder_is_gone(state_db, env, &plan.local_path, now, report)?;
+                if crate::name_collision::exactly_present(&plan.local_path) {
+                    reconcile_local_directory_left_behind(state_db, &plan.local_path, now);
+                }
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -6714,6 +6717,10 @@ impl StagedExecutor {
     /// it. Otherwise it ends: no retry frees the name. A walk compares
     /// the name, with both listings, and says whether the user is asked;
     /// the walk that finds the name free sends everything under it.
+    ///
+    /// A file can also have exactly the name of a folder on the way. The upload
+    /// waits until it leaves, and says so. The planner ends the upload when the
+    /// user is asked about the two, and the walk after the answer sends it.
     fn settle_a_taken_name(
         &mut self,
         state_db: &mut DurableStateDb,
@@ -6728,6 +6735,35 @@ impl StagedExecutor {
         };
         let name = taken.path.to_local(root);
         let stored = name.with_file_name(&taken.stored);
+        // Each look reads the whole file.
+        let wait_up_to = |longest: u64| {
+            Duration::from_secs(constants::engine::NAME_TAKEN_WAIT_SECONDS)
+                .saturating_mul(1 << intent.wait_count.min(16))
+                .min(Duration::from_secs(longest))
+        };
+        if stored == name {
+            // The removal of that file walks the folder when it is done.
+            if state_db
+                .queued_kinds_at(&name)?
+                .contains(&PendingIntentKind::Delete)
+            {
+                return self.complete(state_db, intent, report);
+            }
+            let reason = constants::engine::CLOUD_NAME_WAIT_REASON;
+            if intent.last_error.as_deref() != Some(reason) {
+                crate::logging::info(
+                    "A file waits: a file in the cloud has the name of its folder",
+                    &[
+                        ("path", intent.path.display().to_string()),
+                        ("folder", name.display().to_string()),
+                    ],
+                );
+            }
+            let delay = wait_up_to(constants::engine::CLOUD_NAME_WAIT_LONGEST_SECONDS);
+            state_db.defer_leased(intent.id, now + delay, reason)?;
+            report.retried += 1;
+            return Ok(());
+        }
         let hidden = env
             .path_filter
             .is_some_and(|filter| filter.should_ignore_kind(&stored, name != intent.path));
@@ -6753,11 +6789,6 @@ impl StagedExecutor {
                     ("stored", stored.display().to_string()),
                 ],
             );
-            let delay = Duration::from_secs(constants::engine::NAME_TAKEN_WAIT_SECONDS)
-                .saturating_mul(1 << intent.wait_count.min(16))
-                .min(Duration::from_secs(
-                    constants::engine::NAME_TAKEN_WAIT_LONGEST_SECONDS,
-                ));
             // The deletion of the other name comes with the rename that
             // the watcher reports, or with a scan. With none in the queue
             // after a few looks, a walk of the folder finds what is gone.
@@ -6779,7 +6810,7 @@ impl StagedExecutor {
             }
             state_db.defer_leased(
                 intent.id,
-                now + delay,
+                now + wait_up_to(constants::engine::NAME_TAKEN_WAIT_LONGEST_SECONDS),
                 constants::engine::NAME_TAKEN_WAIT_REASON,
             )?;
             report.retried += 1;
@@ -15035,14 +15066,16 @@ fn reconcile_local_directory_left_behind(
     if !metadata.is_dir() {
         return;
     }
-    if let Err(error) = state_db.enqueue_intents_coalesced(
-        &[(
-            local_path.to_path_buf(),
-            PendingIntentKind::ReconcileSubtree,
-            now,
-        )],
-        crate::safeguards::IntentSource::Fresh,
-    ) {
+    // What waited for the name goes on. The upload that the walk queues joins it.
+    let walk = [(
+        local_path.to_path_buf(),
+        PendingIntentKind::ReconcileSubtree,
+        now,
+    )];
+    let queued = state_db.wake_retries_under(local_path, now).and_then(|_| {
+        state_db.enqueue_intents_coalesced(&walk, crate::safeguards::IntentSource::Fresh)
+    });
+    if let Err(error) = queued {
         crate::logging::warning(
             "Could not schedule the subtree reconcile after a remote delete",
             &[
@@ -21784,7 +21817,8 @@ mod tests {
     #[test]
     fn the_answer_of_a_move_ends_its_record() {
         use vapor_shared::ProviderErrorKind::{
-            CloudRootUnavailable, FolderGone, NotFound, Permanent, PreconditionFailed, Transient,
+            CloudRootUnavailable, FolderGone, NameTaken, NotFound, Permanent, PreconditionFailed,
+            Transient,
         };
         let mut fixture = Fixture::new();
         let [file, copy] = ["gone.txt", "copy.txt"].map(|name| fixture.local_root.join(name));
@@ -21799,6 +21833,7 @@ mod tests {
             (Some(NotFound), false),
             (Some(PreconditionFailed), false),
             (Some(Permanent), false),
+            (Some(NameTaken), false),
             (Some(Transient), true),
             (Some(CloudRootUnavailable), true),
             (None, false),
