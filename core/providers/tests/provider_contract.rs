@@ -1115,12 +1115,12 @@ fn contract_a_look_for_a_removal_answers_as_stat_where_the_backend_hides_nothing
             .expect("stat")
             .unwrap_or_else(|| panic!("{name}: the file is there"));
         assert_eq!(
-            provider.look_for_removal(&there).expect("look"),
+            provider.look_for_removal(&there, None).expect("look"),
             RemovalLook::Present(entry),
             "{name}"
         );
         assert_eq!(
-            provider.look_for_removal(&gone).expect("look"),
+            provider.look_for_removal(&gone, None).expect("look"),
             RemovalLook::Absent,
             "{name}"
         );

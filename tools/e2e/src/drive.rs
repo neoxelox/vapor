@@ -1069,16 +1069,53 @@ impl DriveRun {
     }
 
     fn set_trashed(&self, id: &str, trashed: bool) -> Result<(), Failure> {
+        self.change(id, "", &serde_json::json!({ "trashed": trashed }))
+    }
+
+    /// Gives the object `id` another name, as a person does in the Drive
+    /// page: Drive also takes a name that is in use in that folder.
+    pub fn give_name(&self, id: &str, name: &str) -> Result<(), Failure> {
+        self.change(id, "", &serde_json::json!({ "name": name }))
+    }
+
+    /// Moves the object `id` from one folder to another, as a person does
+    /// in the Drive page: also next to an object of the same name.
+    pub fn move_between(&self, id: &str, from: &str, to: &str) -> Result<(), Failure> {
+        let folders = format!(
+            "&removeParents={}&addParents={}",
+            oauth::url_encode(from),
+            oauth::url_encode(to)
+        );
+        self.change(id, &folders, &serde_json::json!({}))
+    }
+
+    fn change(&self, id: &str, query: &str, what: &serde_json::Value) -> Result<(), Failure> {
         let (status, _) = self.send_to_drive_patiently(
             "PATCH",
-            &format!("/files/{}?fields=id", oauth::url_encode(id)),
-            Some(serde_json::json!({ "trashed": trashed })),
+            &format!("/files/{}?fields=id{query}", oauth::url_encode(id)),
+            Some(what.clone()),
         )?;
         crate::ensure!(
             (200..300).contains(&status),
-            "Google Drive answered {status} to a request that sets trashed to {trashed}"
+            "Google Drive answered {status} to a change of an object to {what}"
         );
         Ok(())
+    }
+
+    /// Makes a file in the folder `folder_id`, as the Drive page does: also
+    /// next to an object of the same name. The create is not sent again, as
+    /// for a document. The id of the new file.
+    pub fn make_file(&self, folder_id: &str, name: &str, bytes: &[u8]) -> Result<String, Failure> {
+        let made = self.ask_drive(
+            "POST",
+            "/files?fields=id",
+            Some(serde_json::json!({ "name": name, "parents": [folder_id] })),
+        )?;
+        let id = made["id"]
+            .as_str()
+            .ok_or_else(|| Failure::new("Google Drive made a file with no id"))?;
+        self.save_over(id, bytes)?;
+        Ok(id.to_string())
     }
 
     /// Makes an empty Google Docs file named `name` in the folder

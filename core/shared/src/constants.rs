@@ -2133,6 +2133,16 @@ pub mod engine {
     /// How often such an upload looks before it asks for a walk, when no
     /// deletion of the other name is in the queue.
     pub const NAME_TAKEN_WAITS_BEFORE_A_WALK: u32 = 3;
+    /// The stored reason of an edit of a file whose cloud object is on no path: another object
+    /// has its name or the one of a folder above it, or no sync path can carry such a name. By
+    /// the path here the edit would go into another object. The wait ends when the object has
+    /// a path again. It counts no try.
+    pub const CLOUD_NAME_WAIT_REASON: &str = "waits until its name in the cloud can be synced: \
+         two entries there have one name, no path can hold it, or this device has no room there";
+    /// How long such an edit waits for its next look. Each look doubles the delay up to the
+    /// longest.
+    pub const CLOUD_NAME_WAIT_SECONDS: u64 = 60;
+    pub const CLOUD_NAME_WAIT_LONGEST_SECONDS: u64 = 1_800;
     /// The stored reason of work that waits for the look at the cloud root:
     /// an answer said that the folder there may be another one. The wait
     /// ends with that look, and counts no try.

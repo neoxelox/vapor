@@ -2821,6 +2821,24 @@ impl StagedExecutor {
                     // ran: nothing is written to it or recorded for it.
                     _ if on_another_volume => PlanOutcome::Noop(ON_ANOTHER_VOLUME),
                     _ if probe.folder_gone => PlanOutcome::FolderGone,
+                    PendingPlan::Download { plan }
+                        if probe.is_shadowed && env.sync_mode == vapor_shared::SyncMode::TwoWay =>
+                    {
+                        if !another_text_takes_the_path(state_db, &plan, &probe)? {
+                            continue_plan_download(env, state_db, &intent, plan, &probe, now)
+                        } else if local_root_is_in_doubt(env, state_db) {
+                            PlanOutcome::LocalRootSuspect
+                        } else {
+                            self.resolve_upload_conflict(env, state_db, &intent, now)
+                        }
+                    }
+                    pending
+                        if probe.is_shadowed
+                            || its_new_place_is_taken(env, &intent.path, &probe) =>
+                    {
+                        state_db.note_displaced(&intent.path)?;
+                        stays_in_the_shadow(state_db, &intent, &pending)
+                    }
                     _ if removed_by_this_device => PlanOutcome::Noop(
                         "a request of this device with no answer can have taken the object or its text; the file goes up again",
                     ),
@@ -4652,6 +4670,17 @@ impl StagedExecutor {
                         report.retried += 1;
                         return Ok(None);
                     }
+                    // Another folder can have the name since the look, or the look failed. A
+                    // removal asks where the object is before it takes a file that synced.
+                    if known_object_at(state_db, &intent.path).is_some() {
+                        let removal = PendingIntentKind::ApplyRemoteDelete;
+                        state_db.enqueue_intents_coalesced(
+                            &[(intent.path.clone(), removal, now)],
+                            crate::safeguards::IntentSource::Fresh,
+                        )?;
+                        self.complete(state_db, &intent, report)?;
+                        return Ok(None);
+                    }
                     self.remove_local_only_content(app, state_db, env, &intent, now, report)
                 }
                 ProviderJobOutcome::NoRoom(no_room) => {
@@ -5624,6 +5653,7 @@ impl StagedExecutor {
                 // when the content turns out to be identical.
                 want_stat: true,
                 hidden: HiddenObject::Unasked,
+                known: None,
                 hash: crate::provider_jobs::ProbeHash::Always,
                 subtree: None,
                 stat_also: None,
@@ -8635,6 +8665,13 @@ fn plan_intent(
                     } else {
                         HiddenObject::Unasked
                     },
+                    // An edited file keeps its text by the rule for a save, with no question. One
+                    // with its old size can be only touched, and that rule is not for it.
+                    known: known_object_at(state_db, &intent.path).filter(|_| {
+                        env.sync_mode == vapor_shared::SyncMode::PullOnly
+                            || has_the_synced_size(state_db, &intent.path)
+                            || crate::remote_move::is_at(&intent.path, true)
+                    }),
                     hash: ProbeHash::Never,
                     subtree: None,
                     stat_also: None,
@@ -8741,6 +8778,7 @@ fn plan_intent(
                         remote_path,
                         want_stat: true,
                         hidden: HiddenObject::Restore,
+                        known: known_object_at(state_db, &intent.path),
                         hash: ProbeHash::Never,
                         subtree: None,
                         stat_also: None,
@@ -8771,6 +8809,7 @@ fn plan_intent(
                     remote_path,
                     want_stat: true,
                     hidden: HiddenObject::Report,
+                    known: known_object_at(state_db, &intent.path),
                     hash: ProbeHash::Never,
                     subtree: None,
                     stat_also: None,
@@ -8939,6 +8978,7 @@ fn plan_delete(
             remote_path: plan.remote_path.clone(),
             want_stat: true,
             hidden: HiddenObject::Unasked,
+            known: None,
             hash,
             // A deleted local directory arrives as one Delete intent;
             // the remote subtree tells the continuation what to expand.
@@ -10151,6 +10191,10 @@ fn plan_upload(
         } else {
             HiddenObject::Unasked
         },
+        // `push-only` makes the cloud folder that has the name as this device is.
+        known: (index.is_some() && !mirror)
+            .then(|| known_object_at(state_db, &plan.local_path))
+            .flatten(),
         hash,
         subtree: None,
         stat_also: None,
@@ -11001,6 +11045,7 @@ fn wait_for_the_file_above(
                             remote_path,
                             want_stat: true,
                             hidden: HiddenObject::Unasked,
+                            known: None,
                             hash: ProbeHash::Never,
                             subtree: None,
                             stat_also: None,
@@ -11225,6 +11270,27 @@ fn continue_plan_download(
         && fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| metadata.is_dir())
         && !is_empty_folder(&plan.local_path)
     {
+        // The folder here has an object of its own that is alive: the cloud has a file and
+        // a folder of one name. The files of the folder stay, and the user is asked.
+        const STAYS: &str = "a file in the cloud has the name of a folder whose files stay here";
+        if state_db
+            .holds_files_with_no_path(&plan.local_path)
+            .unwrap_or(false)
+        {
+            return PlanOutcome::Noop(STAYS);
+        }
+        if probe.is_shadowed {
+            return match state_db.note_displaced(&plan.local_path) {
+                // The feed told of the file alone, so no walk asked about the name yet. It
+                // is asked for one time: it queues this download again, and that one ends above.
+                Ok(true) => compare_folder_of_a_type_clash(state_db, &plan.local_path, now, STAYS),
+                Ok(false) => PlanOutcome::Noop(STAYS),
+                Err(error) => PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot mark the files of a folder that stays: {error}"),
+                },
+            };
+        }
         // A file in the cloud, a folder with content here: the payload
         // has no place to land. When the folder was synced, the walk
         // already read the swap and queued the removal of its files,
@@ -11306,6 +11372,7 @@ fn continue_plan_download(
                         remote_path: plan.remote_path.clone(),
                         want_stat: true,
                         hidden: HiddenObject::Unasked,
+                        known: None,
                         hash: ProbeHash::Always,
                         subtree: None,
                         stat_also: None,
@@ -11343,6 +11410,7 @@ fn continue_plan_download(
                     remote_path: plan.remote_path.clone(),
                     want_stat: true,
                     hidden: HiddenObject::Unasked,
+                    known: None,
                     hash: ProbeHash::Always,
                     subtree: None,
                     stat_also: None,
@@ -11381,6 +11449,7 @@ fn continue_plan_download(
                 remote_path: plan.remote_path.clone(),
                 want_stat: true,
                 hidden: HiddenObject::Unasked,
+                known: None,
                 hash: if remote.content_hash.is_some() {
                     ProbeHash::Never
                 } else {
@@ -11850,6 +11919,9 @@ fn local_move_candidate(
                 let version = LocalVersion::of(&metadata);
                 metadata.is_file() && entry.is_the_same_file(metadata.len(), version)
             })
+            // A file whose object has no path stays, and an equal object is a copy of it.
+            && (entry.remote_id.is_some() && entry.remote_id == remote.id
+                || !state_db.is_displaced(&entry.path).unwrap_or(true))
             // A copy in another folder than the synced one stays there.
             && !state_db
                 .row_is_of_an_entry_elsewhere(&entry.path)
@@ -12102,6 +12174,136 @@ fn apply_local_move(
     PlanOutcome::MovedLocally
 }
 
+/// The id of the cloud object that the file or the folder at `path` synced with. With none,
+/// or with an index that cannot be read, a look goes by the path alone.
+fn known_object_at(state_db: &DurableStateDb, path: &Path) -> Option<String> {
+    let file = state_db.displaced_object(path).ok().flatten();
+    file.or_else(|| state_db.synced_folder_id(path).ok().flatten())
+}
+
+/// Queues the work that brings down what `probe` found at a new path, when nothing is there on
+/// this device: the comparison of the folder that holds it.
+fn queue_the_new_place(
+    env: &ExecutionEnv<'_>,
+    state_db: &mut DurableStateDb,
+    probe: &ProbeResult,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let (Some(root), Some(to)) = (env.local_root, &probe.moved_to) else {
+        return Ok(());
+    };
+    let to = root.join(to.as_str());
+    let Some(folder) = to.parent().filter(|_| fs::symlink_metadata(&to).is_err()) else {
+        return Ok(());
+    };
+    state_db
+        .enqueue_intents_coalesced(
+            &[(
+                folder.to_path_buf(),
+                PendingIntentKind::ReconcileSubtree,
+                now,
+            )],
+            crate::safeguards::IntentSource::ReconcileBacklog,
+        )
+        .map(|_| ())
+}
+
+/// Queues a removal for each synced file in the folder `path`, when one of them can be of another
+/// folder of its name. Each removal asks where its own object is. The folder goes with a later
+/// scan, when no such file is left. `false` when the folder can go as a whole.
+fn remove_file_by_file(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let displaced = state_db.displaced_files_under(path)?;
+    if !(displaced.iter()).any(|file| fs::symlink_metadata(file).is_ok()) {
+        return Ok(false);
+    }
+    let files = state_db.sync_index_rows_under(path)?.into_iter();
+    let removal = PendingIntentKind::ApplyRemoteDelete;
+    let removals: Vec<_> = files.map(|row| (row.path, removal, now)).collect();
+    state_db
+        .enqueue_intents_coalesced(&removals, crate::safeguards::IntentSource::ReconcileBacklog)?;
+    Ok(true)
+}
+
+/// Whether the object of the entry at `path` has a new path that this device has no room for:
+/// something else than a file is there for a file, or something else than a folder for a folder,
+/// or a file is above it. It does not come down then, so what is here stays.
+fn its_new_place_is_taken(env: &ExecutionEnv<'_>, path: &Path, probe: &ProbeResult) -> bool {
+    let (Some(root), Some(to)) = (env.local_root, &probe.moved_to) else {
+        return false;
+    };
+    let is_folder = crate::remote_move::is_at(path, true);
+    let to = root.join(to.as_str());
+    let is_of_another_kind = fs::symlink_metadata(&to).is_ok_and(|there| match is_folder {
+        true => !there.is_dir(),
+        false => !there.is_file(),
+    });
+    // A file can go into a new folder of its own name, on a disk that folds capitals too.
+    let folded = |path: &Path| vapor_shared::paths::fold_name(&path.to_string_lossy());
+    let another_is_above =
+        a_file_above(root, &to).is_some_and(|above| folded(&above) != folded(path));
+    is_of_another_kind || another_is_above
+}
+
+/// Whether the file at `path` has the size that its row tells.
+fn has_the_synced_size(state_db: &DurableStateDb, path: &Path) -> bool {
+    let row = state_db.sync_index(path).ok().flatten();
+    row.is_some_and(|row| {
+        fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && file.len() == row.size_bytes)
+    })
+}
+
+/// Whether the file at `path` is here as its row tells.
+fn is_as_synced(state_db: &DurableStateDb, path: &Path) -> bool {
+    let row = state_db.sync_index(path).ok().flatten();
+    row.is_some_and(|row| fs::symlink_metadata(path).is_ok_and(|file| row.is_the_file(&file)))
+}
+
+/// Whether the file here has another text than the one that comes down to its path, when its
+/// own object is alive under the same name. Both texts stay then: nobody replaced this one.
+fn another_text_takes_the_path(
+    state_db: &DurableStateDb,
+    plan: &TransferPlan,
+    probe: &ProbeResult,
+) -> Result<bool, StateDbError> {
+    let Some(row) = state_db.sync_index(&plan.local_path)? else {
+        return Ok(false);
+    };
+    let coming = match &probe.stat {
+        Some(Ok(Some(entry))) => entry.content_hash.as_deref(),
+        _ => None,
+    };
+    let is_a_file = fs::symlink_metadata(&plan.local_path).is_ok_and(|here| here.is_file());
+    Ok(is_a_file && coming != Some(row.content_hash.as_str()))
+}
+
+/// The object of `intent` is alive, and no path stands for it: another one has its name, or no
+/// sync path can carry it. Nobody removed it, and it comes down nowhere else, so the file here
+/// stays. An edit of it waits. By its path it would go up as a new file next to its own object.
+/// The wait ends when the object has a path again.
+fn stays_in_the_shadow(
+    state_db: &DurableStateDb,
+    intent: &DurableIntentRecord,
+    pending: &PendingPlan,
+) -> PlanOutcome {
+    let is_here = fs::symlink_metadata(&intent.path).is_ok_and(|file| file.is_file());
+    let is_edited = is_here && !is_as_synced(state_db, &intent.path);
+    if !(is_edited && matches!(pending, PendingPlan::Upload { .. })) {
+        return PlanOutcome::Noop(
+            "the cloud object is alive under a name that cannot be synced; the file here stays",
+        );
+    }
+    let shortest = Duration::from_secs(constants::engine::CLOUD_NAME_WAIT_SECONDS);
+    let longest = Duration::from_secs(constants::engine::CLOUD_NAME_WAIT_LONGEST_SECONDS);
+    PlanOutcome::Defer {
+        delay: (shortest.saturating_mul(1 << intent.wait_count.min(16))).min(longest),
+        reason: constants::engine::CLOUD_NAME_WAIT_REASON,
+    }
+}
+
 /// Continuation of the two-way ApplyRemoteDelete probe: a remote that
 /// exists again makes the deletion stale; otherwise the local
 /// preservation guard decides and the delete applies locally.
@@ -12232,6 +12434,14 @@ fn continue_apply_remote_delete(
                 message,
             };
         }
+    }
+    // The feed can have told of the new path before this device could use it, and it tells of it
+    // one time. What goes here comes down there.
+    if let Err(error) = queue_the_new_place(env, state_db, probe, now) {
+        return PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot queue the new place of a file: {error}"),
+        };
     }
     let outcome = match apply_remote_delete_locally(
         env,
@@ -15335,6 +15545,20 @@ fn apply_remote_delete_locally(
                 {
                     return waits_for_a_disk();
                 }
+                match remove_file_by_file(state_db, path, now) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return PlanOutcome::Noop(
+                            "files of another folder of its name can be in the folder; each one is asked for",
+                        );
+                    }
+                    Err(error) => {
+                        return PlanOutcome::Fail {
+                            failure: RetryFailureKind::Transient,
+                            message: format!("cannot read what a folder holds: {error}"),
+                        };
+                    }
+                }
                 // The move of a folder runs on a worker. It walks the
                 // folder first, where the list of the mounts can miss a
                 // volume, and it looks again after the move, for a disk
@@ -15622,6 +15846,11 @@ fn remove_dir_preserving_unsynced(
                 state_db
                     .mark_sync_index_hidden(&child, now)
                     .map_err(|error| format!("cannot mark the row of a hidden file: {error}"))?;
+            } else if (state_db.is_displaced(&child))
+                .map_err(|error| format!("cannot read the row of a file: {error}"))?
+            {
+                // It is a file of another folder of this name, and its object is alive.
+                kept = true;
             } else if send_again_what_loses_its_object(state_db, &child, None, now)
                 .map_err(|error| format!("cannot read the record of a removal: {error}"))?
             {
@@ -19369,6 +19598,7 @@ mod tests {
         fn look_for_removal(
             &self,
             path: &RemotePath,
+            _known: Option<&str>,
         ) -> Result<vapor_providers::RemovalLook, vapor_providers::ProviderError> {
             let entry = self.inner.stat(path)?;
             Ok(match entry {

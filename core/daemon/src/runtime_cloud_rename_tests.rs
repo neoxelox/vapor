@@ -931,6 +931,7 @@ impl Provider for IdProvider {
     fn look_for_removal(
         &self,
         path: &RemotePath,
+        _known: Option<&str>,
     ) -> Result<vapor_providers::RemovalLook, ProviderError> {
         let seen_before = self.cloud.book().folder_seen_before.take();
         let found = self.stat(path);
