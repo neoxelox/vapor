@@ -7,6 +7,11 @@ import VaporShell
 /// answer it says that all is done.
 struct ReviewView: View {
   @ObservedObject var viewModel: AppShellViewModel
+  /// The cards move now. The main button of the next one comes to the place
+  /// of the one that was clicked, and a second click must not answer it.
+  @State private var isMoving = false
+  /// How long the page takes no click, a little more than the motion.
+  private static let pause = Duration.milliseconds(700)
 
   var body: some View {
     VStack(spacing: 0) {
@@ -73,6 +78,14 @@ struct ReviewView: View {
       .pageColumn()
       .padding(.bottom, Design.Space.large)
       .animation(.smooth(duration: 0.35), value: questions.map(\.id))
+    }
+    .allowsHitTesting(!isMoving)
+    .onChange(of: questions.map(\.id)) { isMoving = true }
+    .task(id: questions.map(\.id)) {
+      try? await Task.sleep(for: Self.pause)
+      if !Task.isCancelled {
+        isMoving = false
+      }
     }
   }
 

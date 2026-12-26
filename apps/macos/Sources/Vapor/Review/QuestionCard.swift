@@ -56,9 +56,11 @@ struct QuestionCard: View {
     }
     .padding(Design.Space.large)
     .frame(maxWidth: .infinity, alignment: .leading)
-    // The picture is of glass, so the card under it is plain.
+    // The picture is of glass, so the card under it is plain. It has a ground
+    // for the moment in which it moves over the card that goes.
     .background {
       squircle(Design.Radius.tile)
+        .fill(Color.vaporPanel)
         .strokeBorder(Color.vaporLine, lineWidth: 1)
     }
     .disabled(viewModel.decisions.answering.contains(question.id))
