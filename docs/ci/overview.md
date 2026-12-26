@@ -305,6 +305,10 @@ and 7.5 to 9 for `build (macos-latest)`.
   of memory. Ubuntu and a
   contributor's machine keep the default, so the tests also meet a real
   disk. Only the workflow makes this volume, and no script does.
+- Flushes of the state database: the unit tests of the daemon make none
+  (`synchronous = OFF` under `cfg(test)`). They live through no loss of
+  power, and a process that ends loses nothing that it wrote. The tests
+  under `core/daemon/tests/` and Tier E2E use the value of the product.
 - Log lines of the tests: `scripts/rust/test.sh` runs the tests with
   `VAPOR_LOG_LEVEL=warning`, unless the variable is set. The tests of one
   run share one log file, and thousands of them waited for it.

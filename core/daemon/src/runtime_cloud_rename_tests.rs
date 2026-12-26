@@ -5412,7 +5412,7 @@ fn tick_with_workers_until(
 /// The user gives a folder another name while the daemon works, here or in the cloud.
 /// Windows refuses that as long as a worker has something in the folder open, and a
 /// person tries again.
-fn the_user_renames(from: &Path, to: &Path) {
+pub(super) fn the_user_renames(from: &Path, to: &Path) {
     for _ in 0..200 {
         match std::fs::rename(from, to) {
             Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
