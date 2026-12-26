@@ -221,13 +221,21 @@ struct CardButtonStyle: ButtonStyle {
 /// A row in a card that opens something. The card stays as it is, and the
 /// arrow of the row takes the brand colour under the pointer.
 struct RowButtonStyle: ButtonStyle {
+  /// The empty edge of the row around its content is part of the button.
+  var edge = EdgeInsets(
+    top: 6, leading: Design.Space.large, bottom: 6, trailing: Design.Space.large)
   @Environment(\.isEnabled) private var isEnabled
   @State private var isUnderPointer = false
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .environment(\.isUnderPointer, isEnabled && isUnderPointer)
+      .padding(edge)
+      .contentShape(Rectangle())
       .onHover { isUnderPointer = $0 }
+      .padding(
+        EdgeInsets(
+          top: -edge.top, leading: -edge.leading, bottom: -edge.bottom, trailing: -edge.trailing))
   }
 }
 

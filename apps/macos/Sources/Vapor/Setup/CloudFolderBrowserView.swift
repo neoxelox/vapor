@@ -227,7 +227,7 @@ private struct FolderRow: View {
       .background(isChosen ? Color.vaporAccentTint : .clear)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.row)
+    .buttonStyle(RowButtonStyle(edge: EdgeInsets()))
     .disabled(folder.path == nil)
     .accessibilityAddTraits(isChosen ? .isSelected : [])
     .accessibilityIdentifier(AccessibilityID.CloudFolders.folder(folder.name))
