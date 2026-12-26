@@ -510,6 +510,8 @@
   "folder_change_asks_to_make": "Vapor asks in Review before it makes this folder.",
   "folder_change_makes": "Vapor makes it and fills it from this Mac.",
   "folder_change_mirror_asks": "The one-way sync asks you again.",
+  "folder_change_same": "Both folders are the same one. Choose another one.",
+  "folder_change_inside": "One folder is inside the other. Choose another one.",
   "profiles_settings_change_asks_format": "“%@” waits until you say in Review whether to sync with %@.",
   "profiles_settings_change_makes_format": "Vapor makes %@ and fills it from this Mac.",
   "profiles_settings_change_keeps_both": "Nothing is deleted. Vapor keeps the files of both folders.",

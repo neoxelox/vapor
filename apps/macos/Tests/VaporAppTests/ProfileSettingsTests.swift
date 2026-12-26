@@ -640,6 +640,30 @@ func aFolderThatTheCheckRefusesOrCouldNotLookAtStaysAsItIs() async throws {
   #expect(!app.commands.contains { $0.hasPrefix("folder(") })
 }
 
+/// The core has one code for two folders that meet, and words that a person
+/// did not choose. What meets a folder of another profile keeps them.
+@MainActor
+@Test
+func theTwoFoldersOfAProfileThatMeetAreNamedInPlainWords() async throws {
+  let app = try await ProfilesApp()
+  func reason(local: String, cloud: String, code: String = "folder-overlap") -> String {
+    app.viewModel.reason(
+      of: FolderProblem(code: code, folder: .local, message: "The words of the core."),
+      for: ProfileCheck(
+        local: CheckedFolder(path: local, state: .exists),
+        cloud: CheckedFolder(path: cloud, state: .exists)))
+  }
+  let inside = "One folder is inside the other. Choose another one."
+  #expect(
+    reason(local: "/Volumes/D/A", cloud: "/Volumes/D/a")
+      == "Both folders are the same one. Choose another one.")
+  #expect(reason(local: "/Volumes/D/A/B", cloud: "/Volumes/D/A") == inside)
+  #expect(reason(local: "/Volumes/D/A", cloud: "/Volumes/D/A/B") == inside)
+  #expect(reason(local: "/Volumes/D/A", cloud: "/Volumes/D/A B") == "The words of the core.")
+  #expect(
+    reason(local: "/A", cloud: "/A", code: "folder-shared") == "The words of the core.")
+}
+
 /// The setup lets such a folder through too: macOS asks when sync
 /// starts, and `profiles set` never looks into the folder.
 @MainActor

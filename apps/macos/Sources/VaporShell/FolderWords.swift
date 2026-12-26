@@ -14,4 +14,20 @@ extension AppShellViewModel {
     default: problem.message
     }
   }
+
+  /// Why a profile cannot change to a pair of folders. The core has one code
+  /// for every two folders that meet, so the paths say whether they are the
+  /// two of the profile. Every other reason keeps the words of the core.
+  func reason(of problem: FolderProblem, for pair: ProfileCheck) -> String {
+    guard problem.code == VaporConstants.FolderProblems.overlap,
+      let local = pair.local?.path.lowercased(), let cloud = pair.cloud?.path.lowercased()
+    else {
+      return problem.message
+    }
+    if local == cloud {
+      return localized("folder_change_same")
+    }
+    return local.hasPrefix(cloud + "/") || cloud.hasPrefix(local + "/")
+      ? localized("folder_change_inside") : problem.message
+  }
 }

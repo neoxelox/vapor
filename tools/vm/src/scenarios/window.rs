@@ -132,6 +132,20 @@ pub fn wait_switcher(ctx: &Ctx, name: &str) -> Result<Node, Failure> {
     )
 }
 
+/// Waits until the switcher names one of the profiles, as after the CLI
+/// added them with the app open. Its value is the two folders of the profile.
+pub fn wait_a_profile(ctx: &Ctx, names: &[&str]) -> Result<(), Failure> {
+    ctx.app()
+        .wait(
+            SWITCHER,
+            Some(MAIN_WINDOW),
+            STATUS_TIMEOUT,
+            "the switcher to name a profile",
+            |node| names.iter().any(|name| node.label().contains(name)),
+        )
+        .map(drop)
+}
+
 /// Waits until the switcher says the state of `key` for the profile that
 /// the window shows.
 pub fn wait_switcher_state(ctx: &Ctx, key: &str) -> Result<(), Failure> {

@@ -17,10 +17,9 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
     READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::scenarios::window::select_profile;
+use crate::scenarios::window::{select_profile, wait_a_profile};
 
 const SIDEBAR_TRASH: &str = "id=sidebar.trash";
-const SWITCHER: &str = "id=sidebar.profile-switcher";
 /// What the page says when it has no item to show.
 const MESSAGE: &str = "id=trash.message";
 const COUNT: &str = "id=trash.count";
@@ -487,17 +486,7 @@ fn trash_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         rows.push((profile, delete(ctx, profile, file, DEVICE)?));
     }
     // The CLI added the profiles with the app open.
-    ctx.app().wait(
-        SWITCHER,
-        Some(MAIN_WINDOW),
-        STATUS_TIMEOUT,
-        "the switcher to name a profile",
-        |node| {
-            [WORK.name, HOME.name]
-                .iter()
-                .any(|name| node.text().contains(name))
-        },
-    )?;
+    wait_a_profile(ctx, &[WORK.name, HOME.name])?;
     for (shown, other) in [(1, 0), (0, 1)] {
         let (profile, item) = &rows[shown];
         select_profile(ctx, (profile.id, profile.name))?;

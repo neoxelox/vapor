@@ -21,7 +21,7 @@ its own copy of these files.
 | `icons/phosphor/` | The icons of the interface: SVG files of the Phosphor set, unchanged, with its licence | `scripts/swift/resources.sh` mirrors them into the macOS app, which draws them as templates |
 | `providers/` | One folder for each cloud provider: its logo and the button that it asks for, from its own pages, unchanged, with the source of each | `scripts/swift/resources.sh` mirrors them into the macOS app |
 | `marks/` | The flat vapor mark as SVG in black, white, and brand orange | Favicons, tray glyphs, the Linux vector fallback, anything that needs the symbol without the tile |
-| `github/` | The README banners (1800 × 600 PNG, light and dark) and the repository social previews (1280 × 640 JPEG) | The root `README.md`; the repository's social preview setting |
+| `github/` | The README banners (1800 × 600 PNG, light and dark), the pictures of the Mac app (`vapor-home`, `vapor-review`, `vapor-analytics`, light and dark, taken in a guest of Tier VM), and the repository social previews (1280 × 640 JPEG) | The root `README.md`; the repository's social preview setting |
 | `web/` | The landing site's `public/` tree (favicons, touch and Android icons, web manifest, Open Graph and Twitter cards) and the `head.html` metadata snippet | The future landing site at `vapor.arn.sh` |
 | `source/` | Reproduction and provenance: the 1024 masters every icon derives from, the atmosphere plates and vector wordmark the banners are composed from, the two contact sheets, the prompts, and the rebuild tools | Regenerating or extending the set |
 

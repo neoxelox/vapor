@@ -12,6 +12,27 @@
 
 Vapor is an invisible-first cloud sync app that stays out of your way. It keeps a local and a cloud folder in full bidirectional sync with best-effort real-time updates and durable eventual consistency. It works automatically in the background, from startup to shutdown, syncs opportunistically, and is tuned for speed without draining your device.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-home-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-home-light.png">
+    <img src="assets/github/vapor-home-light.png" alt="Home in the Mac app: the flame, the state, and the two folders" width="80%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-review-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-review-light.png">
+    <img src="assets/github/vapor-review-light.png" alt="Review: two versions of one file, and a button to keep one" width="40%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-analytics-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-analytics-light.png">
+    <img src="assets/github/vapor-analytics-light.png" alt="Analytics: is everything fine, how fast, and how much" width="40%">
+  </picture>
+</p>
+
 ## Install
 
 | Device | File | Release |

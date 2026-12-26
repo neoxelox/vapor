@@ -21,11 +21,11 @@ use crate::scenario::{
     SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::window::{
-    HOME, WORK, add_two_profiles, profile_state, select_profile, wait_profile_state, wait_switcher,
+    HOME, WORK, add_two_profiles, profile_state, select_profile, wait_a_profile,
+    wait_profile_state, wait_switcher, wait_switcher_state,
 };
 use crate::ui::{self, APPEAR_TIMEOUT, Node};
 
-const SWITCHER: &str = "id=sidebar.profile-switcher";
 /// What the pane says when it has no question to show.
 const MESSAGE: &str = "id=decisions.message";
 const TRY_AGAIN: &str = "id=decisions.try-again";
@@ -413,19 +413,7 @@ fn answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
 /// Waits until the window knows the two profiles, which the CLI added
 /// with the app open.
 fn wait_profiles(ctx: &Ctx) -> Result<(), Failure> {
-    ctx.app()
-        .wait(
-            SWITCHER,
-            Some(MAIN_WINDOW),
-            STATUS_TIMEOUT,
-            "the switcher to name a profile",
-            |node| {
-                [WORK.1, HOME.1]
-                    .iter()
-                    .any(|name| node.text().contains(name))
-            },
-        )
-        .map(drop)
+    wait_a_profile(ctx, &[WORK.1, HOME.1])
 }
 
 // -- The scenarios ----------------------------------------------------
@@ -663,12 +651,7 @@ fn home_leads_to_the_question(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     wait_profiles(ctx)?;
     select_profile(ctx, WORK)?;
-    ctx.wait_text(
-        SWITCHER,
-        Some(MAIN_WINDOW),
-        "profile_switcher_another",
-        STATUS_TIMEOUT,
-    )?;
+    wait_switcher_state(ctx, "profile_switcher_another")?;
     ctx.shot("another-profile-needs-the-user")?;
     select_profile(ctx, HOME)?;
     for (selector, key) in [

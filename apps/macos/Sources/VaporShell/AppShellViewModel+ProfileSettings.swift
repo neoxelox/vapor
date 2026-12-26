@@ -421,7 +421,7 @@ extension AppShellViewModel {
       ])
     if let problem = check.problems.first {
       profilesPane.question = .folderStopped(
-        path: checked?.path ?? path, reason: problem.message, looked: true)
+        path: checked?.path ?? path, reason: reason(of: problem, for: check), looked: true)
     } else if let checked,
       let change = FolderChange(
         folder, to: checked, mode: profile.syncMode,

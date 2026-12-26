@@ -144,7 +144,7 @@ fn ask_for_sign_ins(ctx: &mut Ctx, profiles: &[Profile]) -> Result<(), Failure> 
 fn show_home_of(ctx: &Ctx, profile: Profile) -> Result<(), Failure> {
     ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
     let switcher = ctx.app().wait_for(SWITCHER, Some(MAIN_WINDOW))?;
-    if switcher.text().contains(profile.1) {
+    if switcher.label().contains(profile.1) {
         return Ok(());
     }
     select_profile(ctx, profile)

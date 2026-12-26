@@ -23,10 +23,9 @@ use crate::scenario::{
     PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_ACTIVITY, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario,
     SettingsPage, Start,
 };
-use crate::scenarios::window::{HOME, WORK, select_profile};
+use crate::scenarios::window::{HOME, WORK, select_profile, wait_a_profile};
 use crate::ui::Node;
 
-const SWITCHER: &str = "id=sidebar.profile-switcher";
 /// The choice between the files and everything.
 const FILTER: &str = "id=activity.filter";
 /// What the pane says when it has no event to show, and why.
@@ -559,17 +558,7 @@ fn activity_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     let settings = wait_event(ctx, INSTALL_PROFILE_ID, KIND_CONFIG, "timelineLimit")?;
 
     // The CLI added the profiles with the app open.
-    ctx.app().wait(
-        SWITCHER,
-        Some(MAIN_WINDOW),
-        STATUS_TIMEOUT,
-        "the switcher to name a profile",
-        |node| {
-            [WORK.1, HOME.1]
-                .iter()
-                .any(|name| node.text().contains(name))
-        },
-    )?;
+    wait_a_profile(ctx, &[WORK.1, HOME.1])?;
     let mark = ctx
         .copy
         .get("activity_all_profiles_format")?
