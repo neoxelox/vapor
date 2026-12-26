@@ -64,6 +64,13 @@ pub fn scenarios() -> Vec<Scenario> {
             run: one_way_confirmation,
         },
         Scenario {
+            id: "V168",
+            name: "one-way-from-an-empty-folder",
+            proves: "a one-way mode whose source is empty says so in its title in Review and that every file of the other folder is deleted, its button is Replace Anyway, and no file goes before the answer; two-way in place of the answer ends the question and the file syncs",
+            guest: GuestKind::Shared(Start::Profile),
+            run: one_way_from_an_empty_folder,
+        },
+        Scenario {
             id: "V79",
             name: "decisions-of-one-profile",
             proves: "Review follows the selected profile: with two profiles the page and the count show the questions of the selected one only, with one that is switched off the page says so, and with no profile there is no Review",
@@ -523,6 +530,52 @@ fn one_way_confirmation(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
     ctx.shot("enabled")
+}
+
+fn one_way_from_an_empty_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILE: &str = "only-here.txt";
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT, "paused")?;
+    ctx.guest
+        .sh_ok(&format!("echo mine > ~/{LOCAL_ROOT}/{FILE}"))?;
+    ctx.vapor_ok("config set syncMode pull-only")?;
+    ctx.vapor_ok("resume")?;
+    let question = wait_for(
+        STATUS_TIMEOUT,
+        "the daemon to say that the cloud folder has nothing to copy",
+        || {
+            let asked = wait_question(ctx, DEFAULT, ONE_WAY_MODE).ok()?;
+            (asked["evidence"]["asksAgain"] == "nothing-syncs").then_some(asked)
+        },
+    )?;
+
+    open_decisions(ctx)?;
+    let title = part("title", &question);
+    ctx.wait_text(
+        &title,
+        Some(MAIN_WINDOW),
+        "mirror_pull_empty_title",
+        STATUS_TIMEOUT,
+    )?;
+    wait_words(ctx, &question, "mirror_pull_empty_detail")?;
+    let button = format!("{}.enable", part("option", &question));
+    ctx.wait_text(
+        &button,
+        Some(MAIN_WINDOW),
+        "mirror_replace_anyway",
+        READ_TIMEOUT,
+    )?;
+    ctx.shot("the-source-is-empty")?;
+    ensure!(
+        ctx.guest
+            .succeeds(&format!("test -f ~/{LOCAL_ROOT}/{FILE}")),
+        "the mirror of an empty folder ran before the answer"
+    );
+
+    ctx.vapor_ok("config set syncMode two-way")?;
+    ctx.app().wait_gone(&title, Some(MAIN_WINDOW))?;
+    wait_same(ctx, FILE)
 }
 
 fn decisions_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {

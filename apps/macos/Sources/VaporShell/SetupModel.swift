@@ -709,10 +709,14 @@ public final class SetupModel: ObservableObject {
         try manager.answer(oneWay.question, with: VaporConstants.Decision.enable)
       }
       // The daemon looked into the folder while the user read, and asks
-      // something else now. An answer to the old words never counts.
+      // something else now, mostly under another number. An answer to the
+      // old words never counts.
       var now: OpenQuestion?
       if case .failure(let error as AnswerRefused) = result,
-        error.code == VaporConstants.Decision.refusalVersionsChanged
+        [
+          VaporConstants.Decision.refusalVersionsChanged,
+          VaporConstants.Decision.refusalQuestionClosed,
+        ].contains(error.code)
       {
         now = try? manager.openQuestions().questions.first {
           $0.profileId == oneWay.profileId && $0.kind == VaporConstants.Decision.oneWayMode

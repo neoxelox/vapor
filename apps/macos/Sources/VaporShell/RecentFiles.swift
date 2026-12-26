@@ -91,7 +91,10 @@ extension AppShellViewModel {
     // words must not say that something happened to the file.
     if change.originalName != nil {
       return localized(
-        change.action == .removed ? "file_second_version_removed" : "file_second_version")
+        change.action != .removed
+          ? "file_second_version"
+          : trashSettings.isEnabled
+            ? "file_second_version_trashed" : "file_second_version_removed")
     }
     let side = change.direction == .up ? "cloud" : "mac"
     let action =

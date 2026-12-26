@@ -12,12 +12,13 @@ final class AppTheme {
 
   /// Before the first window shows, so that none changes its theme then.
   init(viewModel: AppShellViewModel) {
-    changes = viewModel.appearances.sink { [weak self] appearance in
-      // The first one comes while this object is made.
-      if self != nil {
-        Self.fadeWindows()
-      }
-      NSApplication.shared.appearance = Self.look(of: appearance)
+    NSApplication.shared.appearance = Self.look(of: viewModel.appearance)
+    // A change comes before the view model has it. One turn later the page
+    // that the new theme draws at once shows the new choice too.
+    changes = viewModel.appearances.dropFirst().receive(on: DispatchQueue.main).sink {
+      let covers = Self.covers()
+      NSApplication.shared.appearance = Self.look(of: $0)
+      Self.fadeOut(covers)
     }
   }
 
@@ -29,17 +30,59 @@ final class AppTheme {
     }
   }
 
-  /// The change is a soft one, and at once where a person asks for less
-  /// motion.
-  private static func fadeWindows() {
+  /// The parts of a window take the new theme one after the other, within a
+  /// few pictures. So a picture of the old look lies over each window until
+  /// all of them have it, and then goes softly. With less motion there is
+  /// none, and the change is at once.
+  private static func covers() -> [NSWindow] {
     guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+      return []
+    }
+    return NSApplication.shared.windows
+      .filter { $0.isVisible && $0.canBecomeKey }
+      .compactMap(cover)
+  }
+
+  private static func cover(of window: NSWindow) -> NSWindow? {
+    guard let frame = window.contentView?.superview,
+      let picture = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)
+    else {
+      return nil
+    }
+    frame.cacheDisplay(in: frame.bounds, to: picture)
+    let image = NSImage(size: frame.bounds.size)
+    image.addRepresentation(picture)
+    let cover = NSWindow(
+      contentRect: window.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    cover.isReleasedWhenClosed = false
+    cover.isOpaque = false
+    cover.backgroundColor = .clear
+    cover.hasShadow = false
+    cover.ignoresMouseEvents = true
+    cover.contentView = NSImageView(image: image)
+    cover.contentView?.setAccessibilityElement(false)
+    window.addChildWindow(cover, ordered: .above)
+    return cover
+  }
+
+  private static func fadeOut(_ covers: [NSWindow]) {
+    guard !covers.isEmpty else {
       return
     }
-    for window in NSApplication.shared.windows where window.isVisible && window.canBecomeKey {
-      let fade = CATransition()
-      fade.type = .fade
-      fade.duration = 0.25
-      window.contentView?.superview?.layer?.add(fade, forKey: kCATransition)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.3
+        for cover in covers {
+          cover.animator().alphaValue = 0
+        }
+      } completionHandler: {
+        MainActor.assumeIsolated {
+          for cover in covers {
+            cover.parent?.removeChildWindow(cover)
+            cover.close()
+          }
+        }
+      }
     }
   }
 }

@@ -47,7 +47,10 @@ func aSecondVersionHasTheNameOfItsFileAndWordsOfItsOwn() throws {
 
   #expect(change(copy, .added).shownName == "Budget.xlsx")
   #expect(app.viewModel.text(of: change(copy, .added), in: nil) == "Both versions kept")
-  #expect(app.viewModel.text(of: change(copy, .removed), in: nil) == "Other version deleted")
+  #expect(app.viewModel.text(of: change(copy, .removed), in: nil) == "Other version moved to Trash")
+  let withNoTrash = try AppFixture(vaporJSON: #"{"trash": {"enabled": false}}"#)
+  #expect(
+    withNoTrash.viewModel.text(of: change(copy, .removed), in: nil) == "Other version deleted")
   #expect(change("plans/Budget.xlsx", .added).shownName == "Budget.xlsx")
   let sheet = change("plans/Budget.xlsx", .added)
   #expect(app.viewModel.text(of: sheet, in: nil) == "Added to the cloud")

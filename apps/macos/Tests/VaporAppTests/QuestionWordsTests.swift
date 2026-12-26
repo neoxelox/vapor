@@ -59,17 +59,17 @@ private func option(_ key: String, _ loss: AnswerLoss = .trash) -> OpenQuestion.
 @Test(
   arguments: [
     (
-      "pull-only", "filesystem", "The folder on the disk is empty",
+      "pull-only", "filesystem", "The folder on the disk has nothing to sync",
       "The folder on this Mac becomes a copy of it, so all its files are deleted. "
         + "Is the right disk connected?"
     ),
     (
-      "pull-only", "gdrive", "The folder in Google Drive is empty",
+      "pull-only", "gdrive", "The folder in Google Drive has nothing to sync",
       "The folder on this Mac becomes a copy of it, so all its files are deleted. "
         + "Is it the right folder?"
     ),
     (
-      "push-only", "filesystem", "The folder on this Mac is empty",
+      "push-only", "filesystem", "The folder on this Mac has nothing to sync",
       "The folder on the disk becomes a copy of it, so all its files are deleted. "
         + "Is it the right folder?"
     ),

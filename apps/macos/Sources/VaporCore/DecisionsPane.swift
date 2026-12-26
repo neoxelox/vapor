@@ -120,7 +120,8 @@ extension OpenQuestion {
     }
 
     /// The folder that the mirror copies from has no file that syncs, so the
-    /// other one loses every file that it has.
+    /// other one loses every file that it has. It can hold hidden files, so
+    /// no text says that it is empty.
     public var sourceIsEmpty: Bool {
       asksAgain == VaporConstants.Decision.nothingSyncs
     }
