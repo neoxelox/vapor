@@ -2255,24 +2255,6 @@ Vapor's trash off, such a file is gone at once.
       one has a test or a measured budget, and the numbers of a week of a
       real user set the limits of the rules `slower-than-needed` and
       `slow-bytes`, or remove them. 2026-12-25.
-- [ ] P-293 (improvement) Show a save that stays in the backup of another program as
-      a second version. Google Drive only. A program on another device saves with a
-      backup: it gives `notes.txt` the name `notes.txt.old`, writes a new
-      `notes.txt`, and removes the backup some seconds later. The user saves
-      `notes.txt` here in that moment. The save lands in the backup, and when the
-      other program removes that file, it comes back one time with the save in it.
-      What a user sees: `notes.txt` has the text of the other device, and the save
-      stands in `notes.txt.old`, on both sides. No text is lost. But the name does
-      not say that it is a second version, and in most cases Vapor asks nothing and
-      tells nothing.
-      Seen in the random search on 37911f069: 123 of 97 717 programs with a save and
-      a backup, each in its own order, and 120 of them with no question. That is
-      about 1 in 93 000 new programs. The program to try:
-      `415184262:415184262:2000:true4:0,1,2,3,4,5,6,7,8,9,10,11,12,13`.
-      Done when the save is a conflict copy with a question, or a notice names the
-      file that holds it, and a test with a save and a backup proves it. A backup
-      that holds no save of this device gives no question and no notice.
-      2026-12-26.
 - [ ] P-295 (improvement) Say in the question about two cloud files of one name when
       they hold the same. Google Drive only. Two files in one folder of Google Drive
       can have one name. Vapor syncs one of them and asks about the name.

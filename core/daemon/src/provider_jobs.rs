@@ -374,9 +374,11 @@ pub(crate) struct ProbeRequest {
     /// nothing for a file here that holds the bytes the cloud holds, and
     /// the tick thread reads no file.
     pub local_hashes_if_a_file: Option<crate::local_hash::TouchedFileCheck>,
-    /// A second object to stat: the name a cloud-side move would have
-    /// left. A new object that has a synced twin is a move only when
-    /// the twin's own object is gone; with both there, it is a copy.
+    /// A second object to stat. For a download: the name a cloud-side
+    /// move would have left. A new object that has a synced twin is a
+    /// move only when the twin's own object is gone; with both there, it
+    /// is a copy. For a removal on this device: the file that holds the
+    /// same save as the one that goes.
     pub stat_also: Option<RemotePath>,
     /// The cloud root to read the identity of, after the stat and only
     /// when the stat found no object (or none was asked for): "no

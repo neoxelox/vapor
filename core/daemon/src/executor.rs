@@ -1255,8 +1255,8 @@ impl StagedExecutor {
     /// again before a held rename: the rest of the tick ran since its
     /// plan. In a root that is another folder now the file is no file
     /// of the profile, and neither is one behind a link. It stays, and
-    /// the download that waits for its name keeps both versions once
-    /// the root is back, or settles what has the name now.
+    /// the work that waits for its name keeps both versions once the
+    /// root is back, or settles what has the name now.
     pub fn release_after_save(
         &mut self,
         state_db: &DurableStateDb,
@@ -1271,14 +1271,14 @@ impl StagedExecutor {
         for rename in renames {
             if root_in_doubt {
                 crate::logging::info(
-                    "The local root is not the folder of the profile; a file that lost a race of uploads keeps its name",
+                    "The local root is not the folder of the profile; a file that was to get a conflict name keeps its own",
                     &[("path", rename.from.display().to_string())],
                 );
                 continue;
             }
             if !entry_here(local_root, &rename.from).is_ok_and(|metadata| metadata.is_file()) {
                 crate::logging::info(
-                    "A file that lost a race of uploads is not at its name any more; nothing gets a conflict name",
+                    "A file that was to get a conflict name is not at its own any more; nothing gets a conflict name",
                     &[("path", rename.from.display().to_string())],
                 );
                 continue;
@@ -2846,8 +2846,12 @@ impl StagedExecutor {
                     && match probe.stat.as_ref() {
                         Some(Ok(found)) => {
                             let there = found.as_ref().and_then(|entry| entry.id.as_deref());
-                            !(matches!(pending, PendingPlan::Upload { .. })
-                                && a_save_meets_another_object(state_db, &intent.path, there)?)
+                            let goes = matches!(pending, PendingPlan::ApplyRemoteDelete)
+                                && there.is_none()
+                                && another_file_holds_the_save(state_db, &intent.path, &probe)?;
+                            !(goes
+                                || matches!(pending, PendingPlan::Upload { .. })
+                                    && a_save_meets_another_object(state_db, &intent.path, there)?)
                                 && send_again_what_loses_its_object(
                                     state_db,
                                     &intent.path,
@@ -4074,7 +4078,13 @@ impl StagedExecutor {
                     app.release_work(permit);
                     match &plan.asked_to_write {
                         Some(id) if outcome.left_its_name => {
-                            state_db.keep_upload_that_left_its_name(id, &plan.op_id, now)?;
+                            let saved_at = &plan.local_path;
+                            state_db.keep_upload_that_left_its_name(
+                                id,
+                                &plan.op_id,
+                                saved_at,
+                                now,
+                            )?;
                         }
                         _ => the_upload_got_its_answer(state_db, &plan),
                     }
@@ -5594,6 +5604,12 @@ impl StagedExecutor {
                 Some("waiting for the rename of its folder to reach the cloud"),
             )?;
             report.retried += 1;
+            return Ok(None);
+        }
+        if let Some(second_of) = self.comes_back_as_a_copy(state_db, env, &intent, &plan, now)? {
+            app.release_work(permit);
+            report.conflict_paths.push(second_of);
+            self.complete(state_db, &intent, report)?;
             return Ok(None);
         }
         // The deletion of an old path, once it is on its way, takes
@@ -8848,6 +8864,13 @@ fn plan_intent(
                 // own re-upload) could have recreated the remote object
                 // after the deletion was observed. Probe the remote
                 // before the local guard runs.
+                let mut check =
+                    touched_file_check(state_db, local_root, &intent.path, env.hash_algorithm);
+                // An index that cannot be read names no such file, and the save stays.
+                let other = another_file_with_the_save(state_db, &intent.path);
+                check.read_whole = other.ok().flatten().map(|(other, _)| other);
+                let stat_also = (check.read_whole.as_deref())
+                    .and_then(|path| remote_path_of(state_db, Some(local_root), path));
                 return PlanOutcome::Probe {
                     request: Box::new(ProbeRequest {
                         remote_path,
@@ -8856,13 +8879,8 @@ fn plan_intent(
                         known: known_object_at(state_db, &intent.path),
                         hash: ProbeHash::Never,
                         subtree: None,
-                        stat_also: None,
-                        local_hashes_if_absent: Some(touched_file_check(
-                            state_db,
-                            local_root,
-                            &intent.path,
-                            env.hash_algorithm,
-                        )),
+                        stat_also,
+                        local_hashes_if_absent: Some(check),
                         local_hashes_if_a_file: None,
                         cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                         folder_if_absent: None,
@@ -11748,6 +11766,7 @@ fn read_for_a_mirror_compare(
     .then(|| TouchedFileCheck {
         local_root: Some(local_root.to_path_buf()),
         rows: vec![row],
+        read_whole: None,
         algorithm,
     })
 }
@@ -13223,10 +13242,13 @@ pub(crate) fn cloud_root_is_adopted(
     }
 }
 
-/// A local file that lost a race of uploads, on its way to its
-/// conflict name.
+/// A local file on its way to its conflict name: it lost a race of
+/// uploads, or it holds a save that ended in the backup of another
+/// program.
 struct ConflictRename {
     from: PathBuf,
+    /// The file that it is a second version of.
+    second_of: PathBuf,
     to: PathBuf,
     at: SystemTime,
 }
@@ -13324,6 +13346,7 @@ impl StagedExecutor {
         }
         let rename = ConflictRename {
             from: intent.path.clone(),
+            second_of: intent.path.clone(),
             to: conflict_local,
             at: now,
         };
@@ -13335,10 +13358,94 @@ impl StagedExecutor {
     }
 }
 
-/// Moves a local file that lost a race of uploads to its conflict name.
-/// Its index row is gone, and a download of the cloud version waits:
-/// when the rename fails, the file stays at its name with no row, and
-/// that download keeps both versions.
+impl StagedExecutor {
+    /// Another program put a file aside, and a save of the user landed in that backup
+    /// ([`DurableStateDb::keep_upload_that_left_its_name`]). When the backup went, the file
+    /// here goes up again under the name of the backup, which says nothing to the user. With
+    /// another file at the name where the user saved it, it is a second version of that
+    /// file: it gets the name of a conflict copy, and goes up under that. The answer is that
+    /// file, or `None`.
+    ///
+    /// As in [`Self::resolve_upload_conflict`], the file keeps its name until the writes of
+    /// the tick are saved. After a crash before the rename, or when the rename fails, the
+    /// file goes up under the name that it has.
+    fn comes_back_as_a_copy(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        env: &mut ExecutionEnv<'_>,
+        intent: &DurableIntentRecord,
+        plan: &TransferPlan,
+        now: SystemTime,
+    ) -> Result<Option<PathBuf>, StateDbError> {
+        let Some(hash) = plan.content_hash.as_deref() else {
+            return Ok(None);
+        };
+        if env.sync_mode != vapor_shared::SyncMode::TwoWay
+            || plan.precondition != RemotePrecondition::Absent
+            || !state_db.any_upload_asked()?
+        {
+            return Ok(None);
+        }
+        let Some(saved_at) = state_db.take_where_it_was_saved(&intent.path, hash, now)? else {
+            return Ok(None);
+        };
+        let timestamp_ms = intent
+            .enqueued_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let copy = crate::conflict::conflict_copy_path(
+            &saved_at,
+            env.device_id,
+            timestamp_ms,
+            |name: &Path| name.exists() || self.a_held_rename_names(&path_in_work_key(name)),
+        );
+        // A rule can hide the copy, or a rule that is not known yet.
+        let syncs = env.path_filter.is_none_or(|filter| {
+            !filter.should_ignore_kind(&copy, false) && filter.unknown_rules_above(&copy).is_none()
+        });
+        // The new file of the other device can still be on its way down.
+        let comes_down = || -> Result<bool, StateDbError> {
+            let nothing_is_there =
+                fs::symlink_metadata(&saved_at).is_err_and(|error| nothing_is_there(&error));
+            let waiting = state_db.queued_kinds_at(&saved_at)?;
+            Ok(nothing_is_there && waiting.contains(&PendingIntentKind::Download))
+        };
+        // A name can be too long for a copy.
+        let is_a_free_name =
+            fs::symlink_metadata(&copy).is_err_and(|error| nothing_is_there(&error));
+        if !syncs
+            || !is_a_free_name
+            || !(crate::remote_move::is_at(&saved_at, false) || comes_down()?)
+            || local_root_is_in_doubt(env, state_db)
+        {
+            return Ok(None);
+        }
+        // The second one finds no file, unless the rename fails: then the save goes up under
+        // the name that it has.
+        let uploads = [copy.clone(), intent.path.clone()];
+        state_db.enqueue_intents_coalesced(
+            &uploads.map(|path| (path, PendingIntentKind::Upload, now)),
+            crate::safeguards::IntentSource::Fresh,
+        )?;
+        forget_upload_record(state_db, &intent.path);
+        let rename = ConflictRename {
+            from: intent.path.clone(),
+            second_of: saved_at.clone(),
+            to: copy,
+            at: now,
+        };
+        match &mut self.held_conflict_renames {
+            Some(held) => held.push(rename),
+            None => rename_to_the_conflict_name(&rename, env.local_echoes, env.tags),
+        }
+        Ok(Some(saved_at))
+    }
+}
+
+/// Moves a local file to its conflict name. Its index row is gone, and
+/// work for the name that it has waits: a download of the cloud version,
+/// or its own upload. When the rename fails, the file stays at its name
+/// with no row, and that work keeps both versions.
 fn rename_to_the_conflict_name(
     rename: &ConflictRename,
     local_echoes: &mut SelfWriteCache,
@@ -13346,7 +13453,7 @@ fn rename_to_the_conflict_name(
 ) {
     if let Err(error) = fs_ops::noclobber_rename_on_this_device(&rename.from, &rename.to) {
         crate::logging::warning(
-            "Could not move a local file to its conflict name; the download of the cloud version keeps both",
+            "Could not move a local file to its conflict name; it keeps its name, and both versions stay",
             &[
                 ("path", rename.from.display().to_string()),
                 ("conflict_copy", rename.to.display().to_string()),
@@ -13361,7 +13468,7 @@ fn rename_to_the_conflict_name(
     crate::logging::warning(
         "Resolved concurrent divergence by keeping both versions",
         &[
-            ("canonical", rename.from.display().to_string()),
+            ("canonical", rename.second_of.display().to_string()),
             ("conflict_copy", rename.to.display().to_string()),
         ],
     );
@@ -13452,6 +13559,7 @@ fn touched_file_check(
     TouchedFileCheck {
         local_root: Some(local_root.to_path_buf()),
         rows,
+        read_whole: None,
         algorithm,
     }
 }
@@ -14065,6 +14173,60 @@ fn the_answer_of_a_removal(
     }
 }
 
+/// Another file that can hold the save at `path`, when that save landed in the backup of
+/// another program: the file that the user saved, or a conflict copy of it. By the rows both
+/// have one text. The answer is that file and the hash of the save. There is none after a
+/// later upload into the backup, or while this device asked for the removal of the backup
+/// itself: nobody else removed it then.
+fn another_file_with_the_save(
+    state_db: &DurableStateDb,
+    path: &Path,
+) -> Result<Option<(PathBuf, String)>, StateDbError> {
+    let Some(row) = state_db.synced_row(path)? else {
+        return Ok(None);
+    };
+    let (Some(id), Some(saved_at)) = (row.remote_id.as_deref(), state_db.where_it_was_saved(&row)?)
+    else {
+        return Ok(None);
+    };
+    if state_db.removal_is_asked(id)? {
+        return Ok(None);
+    }
+    let is_a_version_of_it = |path: &Path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let copy = name.and_then(crate::conflict::parse_conflict_copy_name);
+        let copy_of = copy.map(|copy| saved_at.with_file_name(copy.canonical_file_name));
+        copy_of.as_deref().unwrap_or(path) == saved_at && path.parent() == saved_at.parent()
+    };
+    let rows_to_read = crate::remote_move::TWIN_SEARCH_ENTRIES;
+    let rows =
+        state_db.sync_index_by_content(&row.content_hash, row.size_bytes, None, rows_to_read)?;
+    let mut others = rows.into_iter().map(|other| other.path);
+    let other = others.find(|other| other != path && is_a_version_of_it(other));
+    Ok(other.map(|other| (other, row.content_hash)))
+}
+
+/// Whether the save at `path` can go with the backup that it landed in, because another file
+/// holds it ([`another_file_with_the_save`]). A worker read that file here, and the cloud
+/// said what its object holds: both are the save, and the file did not change since.
+fn another_file_holds_the_save(
+    state_db: &DurableStateDb,
+    path: &Path,
+    probe: &crate::provider_jobs::ProbeResult,
+) -> Result<bool, StateDbError> {
+    let Some((other, save)) = another_file_with_the_save(state_db, path)? else {
+        return Ok(false);
+    };
+    let here = fs::symlink_metadata(&other)
+        .ok()
+        .and_then(|file| (probe.local_hashes).hash_of(&other, file.len(), LocalVersion::of(&file)));
+    let there = match &probe.also_stat {
+        Some(Ok(Some(there))) => there.content_hash.as_deref(),
+        _ => None,
+    };
+    Ok(here == Some(&*save) && there == Some(&*save))
+}
+
 /// The file at `path` is here, its row says that it synced with a cloud object,
 /// and that object is not at its place: `there` is the id of what the cloud has
 /// there. When this device asked for the removal of the object and never heard the
@@ -14110,6 +14272,9 @@ fn send_again_what_a_removal_took(
                 "A removal of this device took the cloud object of a file; the file goes up again"
             }
             false => {
+                if let Some(id) = id {
+                    state_db.note_that_a_save_comes_back(id, path, now)?;
+                }
                 "The cloud object of a file left its name with an older save on its way; the file goes up again"
             }
         }
@@ -21849,6 +22014,113 @@ mod tests {
             assert!(there("b/new.txt"), "{case}");
             assert!(there("a/same.txt"), "{case}: the object of the first");
             assert_eq!(there("b/same.txt"), its_folder_moves, "{case}: its own");
+        }
+    }
+
+    /// A save landed in the backup of another program, and the backup went. The file here
+    /// goes with it only when another version of the saved file holds the save, by its row,
+    /// by its content here, and by its content in the cloud. Each case takes one of these
+    /// away.
+    #[test]
+    fn a_backup_with_a_save_goes_only_when_the_contents_of_another_version_say_so() {
+        const COPY: &str = "notes~conflict-testdev-1766000000000.txt";
+        for (what, name, goes) in [
+            ("a copy holds it", COPY, true),
+            ("the saved file holds it", "notes.txt", true),
+            ("a file of another name", "other.txt", false),
+            (
+                "a copy in another folder",
+                "sub/notes~conflict-testdev-1766000000000.txt",
+                false,
+            ),
+            ("another text in the cloud", COPY, false),
+            ("nothing in the cloud", COPY, false),
+            ("no answer of the cloud", COPY, false),
+            ("another text here", COPY, false),
+            ("another text here since the read", COPY, false),
+            ("no file here since the read", COPY, false),
+            ("a later upload into the backup", COPY, false),
+            ("this device asked for the removal", COPY, false),
+            ("the save landed under its own name", COPY, false),
+        ] {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let [backup, saved_at, other] =
+                ["notes.txt.old", "notes.txt", name].map(|name| root.join(name));
+            std::fs::create_dir_all(other.parent().expect("a folder")).expect("it is made");
+            for file in [&backup, &other] {
+                seed_synced_file(&mut fixture, file, b"the save");
+            }
+            let now = fixture_now();
+            let save = hash_hex_of_bytes(b"the save");
+            let db = &mut fixture.state_db;
+            db.set_sync_index_remote_id(&backup, "id")
+                .expect("the row knows the backup");
+            db.record_upload_asked("id", "op1", "base", &save, now)
+                .expect("the save leaves");
+            if what != "the save landed under its own name" {
+                db.keep_upload_that_left_its_name("id", "op1", &saved_at, now)
+                    .expect("it landed in the backup");
+            }
+            match what {
+                "a later upload into the backup" => db
+                    .record_upload_asked("id", "op2", &save, "another text", now)
+                    .expect("it leaves"),
+                "this device asked for the removal" => {
+                    let seen = crate::state_db::SeenObject::file("notes.txt.old");
+                    db.record_removal_asked("id", "op2", seen, now)
+                        .expect("it leaves");
+                }
+                "another text here" => std::fs::write(&other, b"an edit!").expect("an edit"),
+                _ => {}
+            }
+            let read = TouchedFileCheck {
+                local_root: Some(root),
+                rows: Vec::new(),
+                read_whole: Some(other.clone()),
+                algorithm: vapor_providers::HashAlgorithm::Sha256,
+            };
+            let local_hashes = read.run(&|| true);
+            match what {
+                "another text here since the read" => {
+                    std::fs::write(&other, b"a longer edit").expect("an edit");
+                }
+                "no file here since the read" => std::fs::remove_file(&other).expect("it goes"),
+                _ => {}
+            }
+            let there = |body: &[u8]| vapor_providers::RemoteEntry {
+                path: RemotePath::new(name).expect("cloud path"),
+                kind: vapor_providers::RemoteEntryKind::File,
+                size_bytes: body.len() as u64,
+                modified_at: now,
+                content_hash: Some(hash_hex_of_bytes(body)),
+                op_id: None,
+                id: Some("id-of-the-other".to_string()),
+                tag_is_of_a_move: false,
+            };
+            let also_stat = match what {
+                "another text in the cloud" => Ok(Some(there(b"an edit!"))),
+                "nothing in the cloud" => Ok(None),
+                "no answer of the cloud" => {
+                    Err(vapor_providers::ProviderError::transient("no answer"))
+                }
+                _ => Ok(Some(there(b"the save"))),
+            };
+            let probe = crate::provider_jobs::ProbeResult {
+                stat: Some(Ok(None)),
+                found_hidden: false,
+                is_shadowed: false,
+                moved_to: None,
+                content_hash: None,
+                also_stat: Some(also_stat),
+                subtree: None,
+                local_hashes,
+                cloud_root_identity: None,
+                folder_gone: false,
+                own_object: None,
+            };
+            let answer = another_file_holds_the_save(&fixture.state_db, &backup, &probe);
+            assert_eq!(answer.expect("asked"), goes, "{what}");
         }
     }
 
@@ -32529,6 +32801,7 @@ mod tests {
         let check = TouchedFileCheck {
             local_root: Some(fixture.local_root.clone()),
             rows: vec![row],
+            read_whole: None,
             algorithm: fixture.app.provider().content_hash_algorithm(),
         };
 
@@ -41739,6 +42012,7 @@ mod tests {
         std::fs::write(&from, b"mine").expect("the local version");
         let rename = ConflictRename {
             from: from.clone(),
+            second_of: from.clone(),
             to: to.clone(),
             at: fixture_now(),
         };
