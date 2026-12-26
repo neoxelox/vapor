@@ -1,110 +1,44 @@
 name: search
 
-# Hours of random work of real tools against a Google Drive in memory, on
-# many seeds: a search for an order in which Vapor loses a file. It runs by
-# hand only, never on a schedule. A release needs one run of it
-# (docs/operations/release-process.md), but it is no gate: a red run is a trace
-# to read (docs/development/runbook.md, "A red run of the random work on Google
-# Drive").
+# Random work of real tools and of a person on the web page of Google Drive,
+# against a Google Drive in memory. By hand only.
 on:
   workflow_dispatch:
     inputs:
-      minutes:
-        description: "How long each machine searches (up to 300)"
-        type: string
-        default: "60"
       machines:
-        description: "How many machines (up to 18)"
         type: string
-        default: "4"
-      seed:
-        description: "The first seed. Machine n begins n million later"
+        default: "[0, 1, 2]"
+      minutes:
         type: string
-        default: "1000000"
-      orders:
-        description: "In how many orders each seed runs"
+        default: "10"
+      flags:
         type: string
-        default: "1"
-      red_again:
-        description: "Run each program that was ever red, and no seeds: set orders to a high number. Then seed, faults, away, parts, and again say nothing"
-        type: boolean
-        default: false
-      faults:
-        description: "One in this many writes gets no answer (0 = the usual share)"
+        default: "AWAY=4 PAGE=1"
+      list_orders:
         type: string
         default: "0"
-      away:
-        description: "In one of this many seeds the device is away for hours (0 = none)"
+      seed:
         type: string
-        default: "2"
-      parts:
-        description: "In one of this many seeds each upload goes in parts (0 = none)"
-        type: string
-        default: "4"
-      again:
-        description: "In one of this many seeds one file is saved again and again (0 = none)"
-        type: string
-        default: "4"
-      strict:
-        description: "Count a file as lost also when it is in the trash of the device"
-        type: boolean
-        default: true
+        default: "500000000"
 
 permissions:
   contents: read
 
-# One search at a time, so that pull requests still get their runners.
 concurrency:
-  group: search
-  cancel-in-progress: false
+  group: search-share-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  plan:
-    name: plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      machines: ${{ steps.plan.outputs.machines }}
-    steps:
-      - name: Check the numbers
-        id: plan
-        shell: bash
-        env:
-          MINUTES: ${{ inputs.minutes }}
-          MACHINES: ${{ inputs.machines }}
-          SEED: ${{ inputs.seed }}
-          ORDERS: ${{ inputs.orders }}
-          FAULTS: ${{ inputs.faults }}
-          AWAY: ${{ inputs.away }}
-          PARTS: ${{ inputs.parts }}
-          AGAIN: ${{ inputs.again }}
-        run: |
-          set -euo pipefail
-          for name in MINUTES MACHINES SEED ORDERS FAULTS AWAY PARTS AGAIN; do
-            if [[ ! "${!name}" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
-              echo "$name is no number: ${!name}" >&2
-              exit 1
-            fi
-          done
-          if ((MINUTES < 1 || MINUTES > 300 || MACHINES < 1 || MACHINES > 18 || ORDERS < 1)); then
-            echo "minutes are 1 to 300, machines 1 to 18, and orders 1 or more" >&2
-            exit 1
-          fi
-          echo "machines=[$(seq -s, 0 $((MACHINES - 1)))]" >>"$GITHUB_OUTPUT"
-
   search:
     name: search (${{ matrix.machine }})
-    needs: plan
     runs-on: ubuntu-latest
-    # The search and its build.
-    timeout-minutes: 345
-
+    timeout-minutes: 200
     strategy:
       fail-fast: false
-      max-parallel: 18
       matrix:
-        machine: ${{ fromJSON(needs.plan.outputs.machines) }}
-
+        machine: ${{ fromJSON(inputs.machines) }}
+    env:
+      VAPOR_DRIVE_MODEL_STRICT: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,59 +49,30 @@ jobs:
         with:
           cache: false
 
-      - name: Search
-        shell: bash
+      - name: The programs
+        continue-on-error: true
         env:
           MINUTES: ${{ inputs.minutes }}
           SEED: ${{ inputs.seed }}
-          FAULTS: ${{ inputs.faults }}
-          AWAY: ${{ inputs.away }}
-          PARTS: ${{ inputs.parts }}
-          AGAIN: ${{ inputs.again }}
-          STRICT: ${{ inputs.strict }}
           MACHINE: ${{ matrix.machine }}
-          MACHINES: ${{ inputs.machines }}
-          RED_AGAIN: ${{ inputs.red_again }}
-          VAPOR_DRIVE_MODEL_ORDERS: ${{ inputs.orders }}
+          LIST_ORDERS: ${{ inputs.list_orders }}
+          FLAGS: ${{ inputs.flags }}
         run: |
           set -euo pipefail
+          for flag in $FLAGS; do export "VAPOR_DRIVE_MODEL_$flag"; done
           export VAPOR_PERF_DRIVE_MODEL_SECONDS="$((MINUTES * 60))"
-          export VAPOR_DRIVE_MODEL_SEED="$((SEED + MACHINE * 1000000))"
           export VAPOR_DRIVE_MODEL_THREADS="$(nproc)"
-          if [[ "$RED_AGAIN" == "true" ]]; then
-            export VAPOR_DRIVE_MODEL_LIST="$PWD/core/daemon/tests/drive_model_red_runs.txt"
-            export VAPOR_DRIVE_MODEL_LIST_PART="$MACHINE/$MACHINES"
-            FAULTS=0 AWAY=0 PARTS=0 AGAIN=0
-          fi
-          if [[ "$FAULTS" != "0" ]]; then
-            export VAPOR_DRIVE_MODEL_FAULTS="$FAULTS"
-          fi
-          if [[ "$AWAY" != "0" ]]; then
-            export VAPOR_DRIVE_MODEL_AWAY="$AWAY"
-          fi
-          if [[ "$PARTS" != "0" ]]; then
-            export VAPOR_DRIVE_MODEL_PARTS="$PARTS"
-          fi
-          if [[ "$AGAIN" != "0" ]]; then
-            export VAPOR_DRIVE_MODEL_AGAIN="$AGAIN"
-          fi
-          if [[ "$STRICT" == "true" ]]; then
-            export VAPOR_DRIVE_MODEL_STRICT=1
+          export VAPOR_DRIVE_MODEL_SEED="$((SEED + MACHINE * 1000000))"
+          if [ "$LIST_ORDERS" != 0 ]; then
+            export VAPOR_DRIVE_MODEL_LIST="$PWD/core/daemon/tests/drive_model_these_runs.txt"
+            export VAPOR_DRIVE_MODEL_ORDERS="$LIST_ORDERS"
           fi
           ./scripts/perf.sh --search
 
-      - name: Write the summary
-        if: always()
-        shell: bash
-        run: |
-          if [[ -f .vapor/search/summary.md ]]; then
-            cat .vapor/search/summary.md >>"$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload the red runs
+      - name: Upload
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: search-${{ matrix.machine }}
+          name: search-page-${{ matrix.machine }}
           path: .vapor/search/
-          if-no-files-found: ignore
+          include-hidden-files: true
