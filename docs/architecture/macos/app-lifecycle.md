@@ -370,10 +370,11 @@ language, and, at its end, "Uninstall Vapor…". The others are one step
 behind it, with a way back: Performance has the limits of the device,
 Ignored and Trash hold their groups of `vapor.json`, Help has the files
 that cannot sync and the restart, and each profile has a page of its own.
-Settings stays on the page that was open last. An action with no undo, the removal
-of a profile and the confirmation of a one-way mode, asks first in an
-alert whose button has the destructive style. A sign-out asks in a
-plain alert, because a sign-in brings back what it removes.
+Settings stays on the page that was open last. An action that a person
+could regret asks first in a sheet with a picture and two buttons. The
+answer has the destructive style where nobody can undo it: the removal of
+a profile, the uninstall, and the confirmation of a one-way mode. A
+sign-out and another folder have the plain style.
 
 A control of Performance, Ignored, or Trash writes one field of its
 group of `vapor.json`, under the lock of the file, and keeps every other
@@ -399,13 +400,13 @@ Change… of a folder takes the folder panel of macOS for a folder on
 the device, and the folder list of the setup in a sheet for a cloud
 that is not on the device. The app then runs `vapor profiles check`
 with the pair of folders that the profile would have, as `profiles set`
-judges it, and one alert says what the daemon does by the side, the
+judges it, and one sheet says what the daemon does by the side, the
 mode, and what is at the path. A problem of the check, or a folder that
-nobody could look at, stops the change in an alert with OK alone. A
+nobody could look at, stops the change in a sheet with OK alone. A
 folder that macOS keeps Vapor out of goes through with the words of the
 setup: macOS asks for access when sync starts. The
 change itself is `vapor profiles set` with the path on stdin. A one-way
-profile then waits for its confirmation with no alert: the question
+profile then waits for its confirmation with no sheet: the question
 about the folder in Review comes first. "Add Profile…" under the
 profiles opens the setup of a profile.
 
@@ -416,7 +417,7 @@ keeps its folder on the device and its mode, and it syncs on. The
 sign-in goes under the id of the profile and the new provider, where it
 waits (`vapor auth login --profile --provider`), and a later setup goes
 on at the cloud folder with it. The last step says what the daemon does
-with the folder, in the words of the alert for another cloud folder. A
+with the folder, and it names that folder. A
 folder that nobody could look at stops the change there too. Change
 Provider is one command, `vapor profiles set` with the provider and the
 folder on stdin, and it ends the sign-in to the provider before. Cancel

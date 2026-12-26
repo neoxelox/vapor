@@ -417,7 +417,7 @@ func aChangeOfTheProviderNeedsAFolderThatSomebodyLookedAt() {
     local: "/Users/mary/Home", mode: "two-way", round: flow.round)
   #expect(!flow.canContinue)
   #expect(flow.newProfile == nil)
-  #expect(flow.change(from: "before") == nil)
+  #expect(flow.effect(from: "before").isEmpty)
 
   // The same path is looked at again, and its answer lets the user go on.
   #expect(flow.cloud.needsCheck)
@@ -541,7 +541,7 @@ func theLastScreenOfAChangeOfTheProviderSaysWhatHappensToTheFolders() throws {
     flow.take(
       .success(ProfileCheck(cloud: CheckedFolder(path: "/Volumes/Disk/New", state: state))),
       ofCloud: "/Volumes/Disk/New", local: "/Users/mary/Home", mode: mode, round: flow.round)
-    let sentences = try #require(flow.change(from: "/Home in Google Drive")).sentences
+    let sentences = flow.effect(from: "/Home in Google Drive")
     #expect(sentences.map(\.key) == keys, "\(mode) \(state)")
     #expect(
       sentences.last?.values == ["/Home in Google Drive"], "the folder before is named")

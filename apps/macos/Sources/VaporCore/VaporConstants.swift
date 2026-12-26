@@ -469,29 +469,14 @@ public enum VaporConstants {
   /// The words of `vapor uninstall --json` (`constants::uninstall`), and
   /// the mode of the app binary that removes its login item.
   public enum Uninstall {
-    public static let stepService = "service"
-    public static let stepAppProcess = "app-process"
-    public static let stepLoginItem = "login-item"
-    public static let stepSignIns = "sign-ins"
-    public static let stepTrash = "trash"
-    public static let stepDirectory = "directory"
-    public static let stepPreferences = "preferences"
-    public static let stepPackage = "package"
-    public static let stepLink = "link"
-    public static let stepApp = "app"
-
     public static let stateRemoved = "removed"
     public static let stateAbsent = "absent"
-    /// It is there, and the command did not come to it.
-    public static let stateNotRun = "not-run"
 
     /// A step failed. With every other code nothing changed.
     public static let stepFailed = "step-failed"
     /// The person closed the dialog of macOS for the password.
     public static let administratorCancelled = "administrator-cancelled"
 
-    public static let keptLocalFolder = "local-folder"
-    public static let keptCloudFolder = "cloud-folder"
     public static let keptTrash = "trash"
     public static let keptOther = "other"
 

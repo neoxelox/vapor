@@ -407,7 +407,7 @@ extension AppShellViewModel {
       ? localized("stats_under_format", text(1)) : text(value)
   }
 
-  private func size(_ bytes: Double) -> String {
+  func size(_ bytes: Double) -> String {
     Int64(bytes).formatted(.byteCount(style: .file).locale(locale))
   }
 

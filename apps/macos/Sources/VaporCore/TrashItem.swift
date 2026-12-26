@@ -143,11 +143,13 @@ public struct TrashListing: Equatable, Sendable {
   /// The question of Empty about one place, `nil` when it holds nothing
   /// that this device may delete, or changed since this list.
   public func question(about place: TrashPlace) -> TrashPane.EmptyQuestion? {
-    let items = items.map(\.id).filter { $0.place == place }
+    let items = items.filter { $0.id.place == place }
     guard !items.isEmpty, !keptPlaces.contains(place), let mark = marks[place] else {
       return nil
     }
-    return TrashPane.EmptyQuestion(place: place, items: Set(items), mark: mark)
+    return TrashPane.EmptyQuestion(
+      place: place, items: Set(items.map(\.id)), mark: mark,
+      sizeBytes: items.reduce(0) { $0 + $1.sizeBytes })
   }
 }
 
@@ -221,12 +223,17 @@ public struct TrashPane: Equatable, Sendable {
 
   /// The question of Empty about one place. Its answer is for these
   /// items and for no other one.
-  public struct EmptyQuestion: Equatable, Sendable {
+  public struct EmptyQuestion: Equatable, Identifiable, Sendable {
     public var place: TrashPlace
     public var items: Set<TrashItem.ID>
     public var mark: String
     /// The place changed while the question before was on the screen.
     public var isAskedAgain = false
+    public var sizeBytes: UInt64 = 0
+
+    /// The question about another place, or about other items, is another
+    /// question.
+    public var id: String { "\(place.profileId) \(place.location) \(mark)" }
   }
 
   /// A restore that did not work, and why.

@@ -84,7 +84,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V85",
             name: "trash-empty",
-            proves: "Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each; a cancel and the Escape key delete nothing, and after both confirmations the list is empty and the files are gone",
+            proves: "Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count and the place of each; a cancel and the Escape key delete nothing, and after both confirmations the list is empty and the files are gone",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_empty,
         },
@@ -259,14 +259,26 @@ fn restore(ctx: &Ctx, item: &Value) -> Result<(), Failure> {
         .map(drop)
 }
 
-/// Waits for the question about one place: it names the place and the
-/// count.
-fn wait_question(ctx: &Ctx, key: &str, count: usize) -> Result<(), Failure> {
-    let expected = ctx.copy.get(key)?.replace("%lld", &count.to_string());
+/// Waits for the question about one place: it says how many items go, and
+/// where they are.
+fn wait_question(ctx: &Ctx, location: &str, count: usize) -> Result<(), Failure> {
+    let title = match count {
+        1 => ctx.copy.get("trash_confirm_one")?.to_string(),
+        _ => ctx
+            .copy
+            .get("trash_confirm_format")?
+            .replace("%lld", &count.to_string()),
+    };
+    let place = ctx.copy.get(match (location, count) {
+        (DEVICE, 1) => "trash_confirm_device_one",
+        (DEVICE, _) => "trash_confirm_device",
+        (_, 1) => "trash_confirm_cloud_one",
+        _ => "trash_confirm_cloud",
+    })?;
     wait_until(
         READ_TIMEOUT,
-        &format!("the question \"{expected}\""),
-        || ctx.app().says(&expected, Some(QUESTION)),
+        &format!("the question \"{title}\" \"{place}\""),
+        || ctx.app().says(&title, Some(QUESTION)) && ctx.app().says(place, Some(QUESTION)),
     )
 }
 
@@ -416,10 +428,10 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("both-places")?;
 
     ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
-    wait_question(ctx, "trash_confirm_device_format", 2)?;
+    wait_question(ctx, DEVICE, 2)?;
     ctx.shot("the-question-about-this-device")?;
     answer(ctx, CANCEL_EMPTY)?;
-    wait_question(ctx, "trash_confirm_cloud_one", 1)?;
+    wait_question(ctx, CLOUD, 1)?;
     ctx.shot("the-question-about-the-cloud-folder")?;
     // Escape answers a question as Cancel does.
     crate::ui::press_escape(ctx.guest)?;
@@ -430,9 +442,9 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
-    wait_question(ctx, "trash_confirm_device_format", 2)?;
+    wait_question(ctx, DEVICE, 2)?;
     answer(ctx, CONFIRM_EMPTY)?;
-    wait_question(ctx, "trash_confirm_cloud_one", 1)?;
+    wait_question(ctx, CLOUD, 1)?;
     let left = items(ctx, &DEFAULT)?;
     ensure!(
         left.len() == 1 && left[0]["location"] == CLOUD,
@@ -501,7 +513,7 @@ fn trash_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     }
 
     ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
-    wait_question(ctx, "trash_confirm_device_one", 1)?;
+    wait_question(ctx, DEVICE, 1)?;
     answer(ctx, CONFIRM_EMPTY)?;
     wait_message(ctx, "trash_empty_title")?;
     ensure!(
@@ -529,7 +541,7 @@ fn wait_failure(ctx: &mut Ctx, sentence: &str, reason: &str) -> Result<(), Failu
 /// confirms it.
 fn empty_the_trash_of_this_mac(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
-    wait_question(ctx, "trash_confirm_device_one", 1)?;
+    wait_question(ctx, DEVICE, 1)?;
     answer(ctx, CONFIRM_EMPTY)
 }
 

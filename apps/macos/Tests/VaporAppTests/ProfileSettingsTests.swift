@@ -551,7 +551,7 @@ func anotherFolderIsCheckedFirstAndTheAlertSaysWhatTheDaemonDoes() async throws 
   let change = try #require(
     FolderChange(
       .cloud, to: CheckedFolder(path: "/Work 2", state: .new),
-      mode: VaporConstants.SyncModes.twoWay, profileName: "Work", oldPath: "/Work"))
+      mode: VaporConstants.SyncModes.twoWay, oldPath: "/Work"))
   #expect(app.viewModel.profilesPane.question == .folder(change, profile: work))
   #expect(!app.commands.contains { $0.hasPrefix("folder(") })
 
@@ -606,7 +606,8 @@ func aFolderThatTheCheckRefusesOrCouldNotLookAtStaysAsItIs() async throws {
   #expect(
     app.viewModel.profilesPane.question
       == .folderStopped(
-        .local, reason: "/Users/alice/Home/Inside is inside the folder of profile home",
+        path: "/Users/alice/Home/Inside",
+        reason: "/Users/alice/Home/Inside is inside the folder of profile home",
         looked: true))
   app.viewModel.confirmProfileQuestion()
   await app.settle()
@@ -624,7 +625,8 @@ func aFolderThatTheCheckRefusesOrCouldNotLookAtStaysAsItIs() async throws {
   await app.settle()
   #expect(
     app.viewModel.profilesPane.question
-      == .folderStopped(.cloud, reason: "Google Drive cannot be reached", looked: false))
+      == .folderStopped(
+        path: "/Work 2", reason: "Google Drive cannot be reached", looked: false))
   app.viewModel.cancelProfileQuestion()
 
   app.controller.failures["check"] = VaporCLIServiceError.refused(
@@ -654,7 +656,7 @@ func aFolderThatMacOSKeepsVaporOutOfChangesWithTheWordsOfTheSetup() async throws
     Issue.record("no change: \(String(describing: app.viewModel.profilesPane.question))")
     return
   }
-  #expect(change.sentences.first == CatalogSentence("setup_folder_refused"))
+  #expect(change.sentenceKeys.first == "setup_folder_refused")
 
   app.viewModel.confirmProfileQuestion()
   await app.settle()
@@ -684,7 +686,7 @@ func aMirrorWithAnotherFolderWaitsForItsConfirmationWithNoAlert() async throws {
 }
 
 /// The answer of a check that comes after the user went on takes the
-/// place of no other alert, and opens on no page that the user left.
+/// place of no other question, and opens on no page that the user left.
 @MainActor
 @Test
 func aLateAnswerOfACheckOpensNoAlert() async throws {

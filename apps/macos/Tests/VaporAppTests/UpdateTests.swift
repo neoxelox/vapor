@@ -101,7 +101,11 @@ private struct Hold: CustomTestStringConvertible {
         app.viewModel.prepareUninstall()
         await app.settle()
       },
-      end: { $0.viewModel.dismissUninstall() }),
+      // The question has its place in the main window.
+      end: { app in
+        app.viewModel.dismissUninstall()
+        app.viewModel.handleMainWindowClosed()
+      }),
     Hold(
       testDescription: "the start of the daemon waits for the repair of vapor.json",
       begin: { await $0.startWithABrokenFile() },

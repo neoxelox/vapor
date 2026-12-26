@@ -150,6 +150,8 @@ decisions to the owner, who judges them with the pictures.
 | D93 | In Analytics nothing moves when a person chooses another time. The numbers from before stay, under their own name, until the new ones are there, and the choice and Export keep their places. The cards stand from the first moment, and a sign of a read shows in one of them only when it takes long (owner, 2026-12-26). A day that is too young to say something keeps the way back to the week. |
 | D94 | The menu of Export has two lines: Copy and Save… (owner, 2026-12-26). |
 | D95 | The window is 820 by 612 points at its first start, so that Settings with two profiles needs no scroll (coordinator, 2026-12-26). |
+| D96 | Every question of the app uses the sheet of D82: the uninstall, the removal of a profile, a sign-out, another folder, and Empty Trash. It has one picture, a short title, two short sentences at most, Cancel, and the answer, in rose when something goes for good and in orange when nothing is lost. No question lists what goes and what stays any more: `vapor uninstall` in a terminal keeps that list. Something that a person only has to read, as a folder that Vapor cannot use, is the same sheet with one button (owner, 2026-12-26; the words: coordinator, 2026-12-26). It replaces the alerts of D26 and D46 of `2026-11-29-mac-app-ux.md`. |
+| D97 | The question of the uninstall has a switch for Vapor's own trash, off at the start, when that trash holds something. One more line comes only for what is unusual: a trash that Vapor cannot read, and a file in Vapor's folder that is not a part of it (coordinator, 2026-12-26). |
 
 ## The places
 

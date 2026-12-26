@@ -91,7 +91,7 @@ extension AppShellViewModel {
       }
     case .changedProvider(let change):
       goBackFromSetup()
-      // No alert asks for a one-way confirmation now: the question about
+      // No sheet asks for a one-way confirmation now: the question about
       // the new cloud folder in Decisions comes before it.
       takeConfirmation(of: change)
       healthMonitor.readNow(until: Self.shows(change))

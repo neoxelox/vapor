@@ -683,7 +683,7 @@ public final class SetupModel: ObservableObject {
 
   // MARK: - One-way mode
 
-  /// The user closed the alert of the one-way mode with Cancel. The
+  /// The user closed the sheet of the one-way mode with Cancel. The
   /// profile stays, and it syncs nothing.
   public func declineOneWay() {
     flow.declineOneWay()
@@ -748,7 +748,7 @@ public final class SetupModel: ObservableObject {
     }
   }
 
-  /// No answer while Vapor is removed: the alert closes as after a
+  /// No answer while Vapor is removed: the sheet closes as after a
   /// Cancel, and "Enable …" asks again.
   private func mayAnswer() -> Bool {
     guard mayRun() else {

@@ -511,8 +511,7 @@ struct ProviderChangeScreen: View {
     let folderBefore =
       before.cloud.map(AppShellViewModel.name(of:))
       ?? viewModel.localized("profiles_settings_folder_not_set")
-    var sentences = (flow.change(from: folderBefore)?.sentences ?? [])
-      .map { viewModel.localized($0) }
+    var sentences = flow.effect(from: folderBefore).map { viewModel.localized($0) }
     if before.needsSignIn {
       sentences.append(
         viewModel.localized(

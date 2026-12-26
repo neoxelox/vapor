@@ -241,7 +241,7 @@ public enum AccessibilityID {
     public static let startAtLogin = "setup.start-at-login"
     public static let language = "setup.language"
     public static let notifications = "setup.notifications"
-    /// The alert of a one-way mode after Start, and what the screen
+    /// The sheet of a one-way mode after Start, and what the screen
     /// offers after its Cancel.
     public static let oneWayEnable = "setup.one-way-enable"
     /// "Enable …" after a Cancel of the warning, which shows it again.
@@ -386,13 +386,13 @@ public enum AccessibilityID {
     public static let uninstall = "settings.uninstall"
     /// What the section says while the command runs.
     public static let uninstalling = "settings.uninstalling"
-    /// The alert that asks: its box for the trash and its two buttons.
+    /// The sheet that asks: its switch for the trash and its two buttons.
     public static let uninstallEmptyTrash = "settings.uninstall.empty-trash"
     public static let uninstallConfirm = "settings.uninstall.confirm"
     public static let uninstallCancel = "settings.uninstall.cancel"
-    /// The alert that says why nothing changed.
+    /// The sheet that says why nothing changed.
     public static let uninstallRefusedOK = "settings.uninstall.refused-ok"
-    /// The alert after a removal that stopped, and its one button.
+    /// The sheet after a removal that stopped, and its one button.
     public static let uninstallQuit = "settings.uninstall.quit"
 
     /// The way from one of the pages back to the first one, and from an

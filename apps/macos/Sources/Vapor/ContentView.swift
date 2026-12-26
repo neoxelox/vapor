@@ -56,6 +56,7 @@ struct ContentView: View {
     )
     .focusRingsForTheKeyboard()
     .disabled(!viewModel.mayUseTheRuntimeDirectory)
+    .uninstallSheets(viewModel)
   }
 
   private var selectedItem: SidebarItem {

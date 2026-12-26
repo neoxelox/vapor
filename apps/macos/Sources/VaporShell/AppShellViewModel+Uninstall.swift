@@ -44,11 +44,44 @@ extension AppShellViewModel {
   private func ask(with result: Result<UninstallReport, any Error>) {
     switch result {
     case .success(let report) where report.code == nil:
-      uninstallFlow = .asking(report)
+      show(.asking(report))
     case .success(let report):
-      uninstallFlow = .refused(report.message ?? report.code ?? "")
+      show(.refused(report.message ?? report.code ?? ""))
     case .failure(let error):
-      uninstallFlow = .refused(localization.reason(for: error))
+      show(.refused(localization.reason(for: error)))
+    }
+  }
+
+  /// The window has a sheet for each step that the person has to see. They
+  /// can have closed it, or gone to another app, while Vapor waited.
+  private func show(_ flow: UninstallFlow) {
+    uninstallFlow = flow
+    if flow.notice != nil {
+      openSettings()
+    }
+  }
+
+  // MARK: The words of the question
+
+  /// "12 files, 3.4 MB".
+  public func facts(of trash: UninstallReport.Trash) -> String {
+    localized(
+      "uninstall_confirm_trash_facts_format", fileCount(Double(trash.items)),
+      size(Double(trash.sizeBytes)))
+  }
+
+  /// What stays and is no folder of the person: a file that somebody put
+  /// into the folder of Vapor, and a trash that Vapor cannot read.
+  public func whatStays(of report: UninstallReport) -> [String] {
+    typealias Words = VaporConstants.Uninstall
+    return report.kept.compactMap { kept in
+      let place = (kept.path as NSString).abbreviatingWithTildeInPath
+      return switch kept.kind {
+      case Words.keptTrash where kept.reason != nil:
+        localized("uninstall_confirm_unread_format", place)
+      case Words.keptOther: localized("uninstall_confirm_other_format", place)
+      default: nil
+      }
     }
   }
 
@@ -89,15 +122,15 @@ extension AppShellViewModel {
     case .success(let report) where report.code == nil:
       runtimeController?.endAfterUninstall()
     case .success(let report) where report.code == VaporConstants.Uninstall.stepFailed:
-      uninstallFlow = .partly(report.message ?? report.code ?? "")
+      show(.partly(report.message ?? report.code ?? ""))
     case .success(let report):
       goOn(hadLoginItem: hadLoginItem)
-      uninstallFlow =
+      show(
         report.code == VaporConstants.Uninstall.administratorCancelled
-        ? .idle : .refused(report.message ?? report.code ?? "")
+          ? .idle : .refused(report.message ?? report.code ?? ""))
     case .failure(let error):
       // The command did not end with a report: a part can be gone.
-      uninstallFlow = .partly(localization.reason(for: error))
+      show(.partly(localization.reason(for: error)))
     }
   }
 

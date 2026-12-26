@@ -70,6 +70,10 @@ def until(source, start, ends):
 def body(name, is_call, source):
     """The body of the property or function `name`, from this file first."""
     opening = rf"func\s+{name}\s*\([^{{]*{{" if is_call else rf"var\s+{name}\s*:[^={{\n]*{{"
+    # A value that the view gets has no body, and another view can have a
+    # property of that name.
+    if not is_call and re.search(rf"\blet\s+{name}\s*:", source):
+        return ""
     for text in [source, *sources.values()]:
         if found := re.search(opening, text):
             return until(text, found.end(), "}")

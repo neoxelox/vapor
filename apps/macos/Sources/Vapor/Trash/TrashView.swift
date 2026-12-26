@@ -19,19 +19,32 @@ struct TrashView: View {
       viewModel.leaveTrash()
       viewModel.readTrash()
     }
-    .alert(
-      questionTitle, isPresented: isAsking, presenting: viewModel.trash.question
-    ) { _ in
-      Button(viewModel.localized("trash_confirm_delete"), role: .destructive) {
-        viewModel.emptyTrash()
+    // The two buttons answer the question, and nothing else ends the sheet.
+    .sheet(item: Binding(get: { viewModel.trash.question }, set: { _ in })) { question in
+      QuestionSheet(
+        title: title(of: question), text: text(of: question),
+        answer: .init(
+          title: viewModel.localized("trash_confirm_delete"),
+          identifier: AccessibilityID.Trash.confirmEmpty, isLoss: true
+        ) { viewModel.emptyTrash() },
+        cancel: .init(
+          title: viewModel.localized("cancel"), identifier: AccessibilityID.Trash.cancelEmpty
+        ) { viewModel.keepTrash() }
+      ) {
+        ThingOnGlass {
+          VStack(spacing: 1) {
+            IconImage(.deleted, size: 36)
+              .foregroundStyle(Color.vaporIcon)
+              .padding(.bottom, 6)
+            Text(itemCount(question.items.count))
+              .font(Design.Font.section)
+            Text(viewModel.size(of: question))
+              .font(Design.Font.note)
+              .foregroundStyle(Color.vaporSecondary)
+          }
+          .accessibilityElement(children: .combine)
+        }
       }
-      .accessibilityIdentifier(AccessibilityID.Trash.confirmEmpty)
-      Button(viewModel.localized("cancel"), role: .cancel) {
-        viewModel.keepTrash()
-      }
-      .accessibilityIdentifier(AccessibilityID.Trash.cancelEmpty)
-    } message: { question in
-      Text(confirmation(of: question))
     }
   }
 
@@ -116,10 +129,7 @@ struct TrashView: View {
   /// The time is a promise only for the trash of this device, and the
   /// longest one: a full disk ends it earlier.
   private func countText(of items: [TrashItem]) -> String {
-    let count =
-      items.count == 1
-      ? viewModel.localized("trash_count_one")
-      : viewModel.localized("trash_count_format", Int64(items.count))
+    let count = itemCount(items.count)
     let settings = viewModel.trashSettings
     guard settings.isEnabled, !items.isEmpty else {
       return count
@@ -145,30 +155,28 @@ struct TrashView: View {
       || viewModel.state.actionFailure?.action == .emptyTrash
   }
 
-  /// Names the place and the count.
-  private var questionTitle: String {
-    guard let question = viewModel.trash.question else {
-      return ""
-    }
-    let count = question.items.count
-    return switch question.place.location {
-    case .device where count == 1: viewModel.localized("trash_confirm_device_one")
-    case .device: viewModel.localized("trash_confirm_device_format", Int64(count))
-    case .cloud where count == 1: viewModel.localized("trash_confirm_cloud_one")
-    case .cloud: viewModel.localized("trash_confirm_cloud_format", Int64(count))
-    }
+  private func itemCount(_ count: Int) -> String {
+    count == 1
+      ? viewModel.localized("trash_count_one")
+      : viewModel.localized("trash_count_format", Int64(count))
   }
 
-  private func confirmation(of question: TrashPane.EmptyQuestion) -> String {
-    let changed = question.isAskedAgain ? viewModel.localized("trash_confirm_changed") : nil
-    return [changed, viewModel.localized("cannot_undo")].compactMap { $0 }.joined(separator: " ")
+  private func title(of question: TrashPane.EmptyQuestion) -> String {
+    question.items.count == 1
+      ? viewModel.localized("trash_confirm_one")
+      : viewModel.localized("trash_confirm_format", Int64(question.items.count))
   }
 
-  /// The two buttons answer the question, and nothing else does. SwiftUI
-  /// writes here when the alert closes, and a question that went with it
-  /// would leave the action of the button with nothing to answer.
-  private var isAsking: Binding<Bool> {
-    Binding(get: { viewModel.trash.question != nil }, set: { _ in })
+  /// Names the place.
+  private func text(of question: TrashPane.EmptyQuestion) -> String {
+    let isOne = question.items.count == 1
+    let place =
+      switch question.place.location {
+      case .device: isOne ? "trash_confirm_device_one" : "trash_confirm_device"
+      case .cloud: isOne ? "trash_confirm_cloud_one" : "trash_confirm_cloud"
+      }
+    return ((question.isAskedAgain ? ["trash_confirm_changed"] : []) + [place, "cannot_undo"])
+      .map { viewModel.localized($0) }.joined(separator: " ")
   }
 }
 

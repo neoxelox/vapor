@@ -148,7 +148,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V138",
             name: "local-folder-change",
-            proves: "Change… of the folder on this Mac says first what the daemon does, with the way back and the case of a moved folder; Change writes the path, the daemon asks about the folder in Review, and the old folder keeps its files",
+            proves: "Change… of the folder on this Mac says first what the daemon does with another folder; Change writes the path, the daemon asks about the folder in Review, and the old folder keeps its files",
             guest: GuestKind::Shared(Start::Profile),
             run: local_folder_change,
         },
@@ -422,16 +422,6 @@ fn format(ctx: &Ctx, key: &str, values: &[&str]) -> Result<String, Failure> {
     Ok(text)
 }
 
-/// Texts of the catalog, each with its values, one after the other as
-/// the alert of a folder change shows them.
-fn sentences(ctx: &Ctx, parts: &[(&str, &[&str])]) -> Result<String, Failure> {
-    let texts: Result<Vec<String>, Failure> = parts
-        .iter()
-        .map(|(key, values)| format(ctx, key, values))
-        .collect();
-    Ok(texts?.join(" "))
-}
-
 /// The home folder of the user of the guest.
 fn home(ctx: &Ctx) -> Result<String, Failure> {
     ctx.guest.sh_ok("printf %s \"$HOME\"")
@@ -447,8 +437,8 @@ fn root_question(ctx: &Ctx, id: &str) -> Result<bool, Failure> {
 }
 
 /// Opens the folder panel of macOS with `button`, goes to `path`, and
-/// chooses it. The alert of the change is a sheet too, and comes as
-/// the panel goes, so the caller waits for the alert.
+/// chooses it. The question about the change is a sheet too, and comes as
+/// the panel goes, so the caller waits for the question.
 fn choose_in_panel(ctx: &mut Ctx, button: &str, path: &str) -> Result<(), Failure> {
     // The button waits for what the CLI says of the providers.
     ctx.app().wait(
@@ -467,13 +457,13 @@ fn choose_in_panel(ctx: &mut Ctx, button: &str, path: &str) -> Result<(), Failur
     ctx.app().click(PANEL_OPEN, Some(FOLDER_PANEL)).map(drop)
 }
 
-/// Waits for the alert of a folder change, with its title and its
+/// Waits for the question about a folder change, with its title and its
 /// words.
 fn wait_folder_question(ctx: &Ctx, title: &str, words: &str) -> Result<(), Failure> {
     wait_question(ctx, title)?;
     ensure!(
         ctx.app().exists(&format!("value={words}"), Some(QUESTION)),
-        "the alert does not say \"{words}\""
+        "the question does not say \"{words}\""
     );
     Ok(())
 }
@@ -893,22 +883,12 @@ fn cloud_folder_change(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.guest.sh_ok(&format!("mkdir -p \"{new}\""))?;
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.profile_page(DEFAULT)?;
-    let title = format(
-        ctx,
-        "profiles_settings_change_cloud_title_format",
-        &[DEFAULT_NAME],
-    )?;
-    let words = sentences(
-        ctx,
-        &[
-            (
-                "profiles_settings_change_asks_format",
-                &[DEFAULT_NAME, &new],
-            ),
-            ("profiles_settings_change_keeps_both", &[]),
-            ("profiles_settings_change_old_stays_format", &[&old]),
-        ],
-    )?;
+    let title = ctx.copy.get("folder_change_title_cloud")?.to_string();
+    let words = [
+        ctx.copy.get("folder_change_asks")?,
+        ctx.copy.get("folder_change_keeps_both")?,
+    ]
+    .join(" ");
 
     choose_in_panel(ctx, CHANGE_CLOUD, "~/VaporTest/cloud-2")?;
     wait_folder_question(ctx, &title, &words)?;
@@ -945,24 +925,8 @@ fn local_folder_change(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.guest.sh_ok(&format!("echo kept > \"{old}/{KEPT}\""))?;
     ctx.profile_page(DEFAULT)?;
-    let title = format(
-        ctx,
-        "profiles_settings_change_local_title_format",
-        &[DEFAULT_NAME],
-    )?;
-    let words = sentences(
-        ctx,
-        &[
-            (
-                "profiles_settings_change_asks_format",
-                &[DEFAULT_NAME, &new],
-            ),
-            ("profiles_settings_change_keeps_both", &[]),
-            ("profiles_settings_change_old_stays_format", &[&old]),
-            ("profiles_settings_change_back", &[]),
-            ("profiles_settings_change_moved_format", &[&new]),
-        ],
-    )?;
+    let title = ctx.copy.get("folder_change_title_mac")?.to_string();
+    let words = ctx.copy.get("folder_change_asks_if_other")?.to_string();
 
     choose_in_panel(ctx, CHANGE_LOCAL, "~/VaporTest/local-2")?;
     wait_folder_question(ctx, &title, &words)?;

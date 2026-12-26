@@ -285,7 +285,7 @@ extension AppShellViewModel {
   }
 
   /// `asksAtOnce`: a one-way confirmation that the change opens is asked
-  /// in an alert at once. After another folder, the question about the
+  /// in a sheet at once. After another folder, the question about the
   /// folder in Decisions comes first, and its answer ends a confirmation
   /// given before it.
   private func change(
@@ -360,7 +360,7 @@ extension AppShellViewModel {
 
   // MARK: The folders
 
-  /// The check of the CLI looks at the new path first, so that the alert
+  /// The check of the CLI looks at the new path first, so that the question
   /// says what the daemon does with it. The check gets the pair that the
   /// profile would have, because `profiles set` refuses a pair with a
   /// problem. A cloud that is not on this device is asked only for its
@@ -384,18 +384,18 @@ extension AppShellViewModel {
     Self.accountsQueue.async { [weak self] in
       let result = Result { try manager.check(request) }
       DispatchQueue.main.async {
-        self?.folderChecked(result, folder, of: profile, oldPath: current)
+        self?.folderChecked(result, folder, of: profile, from: current, to: path)
       }
     }
   }
 
   private func folderChecked(
     _ result: Result<ProfileCheck, any Error>, _ folder: SetupFolder, of profile: SyncProfile,
-    oldPath: String?
+    from oldPath: String?, to path: String
   ) {
     profilesPane.end(profile.id)
     // An answer that comes after the user went on would take the place
-    // of another alert, or open on a page that the user left.
+    // of another question, or open on a page that the user left.
     guard profilesPane.isOnScreen, profilesPane.question == nil else {
       logger.info(
         "A check of another folder ended after the tab went on",
@@ -420,16 +420,18 @@ extension AppShellViewModel {
         "problems": check.problems.map(\.code).joined(separator: " "),
       ])
     if let problem = check.problems.first {
-      profilesPane.question = .folderStopped(folder, reason: problem.message, looked: true)
+      profilesPane.question = .folderStopped(
+        path: checked?.path ?? path, reason: problem.message, looked: true)
     } else if let checked,
       let change = FolderChange(
-        folder, to: checked, mode: profile.syncMode, profileName: profile.name,
+        folder, to: checked, mode: profile.syncMode,
         oldPath: oldPath ?? localized("profiles_settings_folder_not_set"))
     {
       profilesPane.question = .folder(change, profile: profile)
     } else {
       let reason = checked?.uncheckedBecause?.message ?? checked?.path ?? ""
-      profilesPane.question = .folderStopped(folder, reason: reason, looked: false)
+      profilesPane.question = .folderStopped(
+        path: checked?.path ?? path, reason: reason, looked: false)
     }
   }
 

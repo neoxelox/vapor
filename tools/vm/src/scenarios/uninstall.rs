@@ -50,28 +50,28 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V109",
             name: "uninstall-in-settings-changes-nothing-until-allowed",
-            proves: "\"Uninstall Vapor…\" in Settings asks in one alert that lists what goes and what stays, with Cancel as the default button and the box for the trash off; Return in the alert, and Don’t Allow in the password dialog after Uninstall, each leave everything as it was, and the app has its login item again",
+            proves: "\"Uninstall Vapor…\" in Settings asks in one short sheet, with Cancel as the default button and the switch for the trash off; Return and Escape in the sheet, and Don’t Allow in the password dialog after Uninstall, each leave everything as it was, and the app has its login item again",
             guest: GuestKind::Fresh,
             run: uninstall_in_settings_changes_nothing_until_allowed,
         },
         Scenario {
             id: "V110",
             name: "uninstall-in-settings",
-            proves: "Uninstall in the alert of Settings, with the box for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app; the synced folders stay, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start",
+            proves: "Uninstall in the sheet of Settings, with the switch for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app; the synced folders stay, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start",
             guest: GuestKind::Fresh,
             run: uninstall_in_settings,
         },
         Scenario {
             id: "V111",
             name: "uninstall-in-settings-refused",
-            proves: "when `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, an alert says why, and everything stays as it was, the login item of the app too",
+            proves: "when `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, a sheet says why, and everything stays as it was, the login item of the app too",
             guest: GuestKind::Fresh,
             run: uninstall_in_settings_refused,
         },
         Scenario {
             id: "V142",
             name: "uninstall-in-settings-partly",
-            proves: "when a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on the main window says that and why, also when the person closed the window while the password dialog waited; Quit in it ends the app, and `vapor.json` and the synced folders stay",
+            proves: "when a step of `vapor uninstall` fails after Uninstall and the password in Settings, a sheet on the main window says that and why, also when the person closed the window while the password dialog waited; Quit in it ends the app, and `vapor.json` and the synced folders stay",
             guest: GuestKind::Fresh,
             run: uninstall_in_settings_partly,
         },
@@ -494,11 +494,11 @@ fn ask_in_settings(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().wait_for(UNINSTALL_CONFIRM, None).map(drop)
 }
 
-/// The texts of the alert that is a sheet on the main window.
+/// The texts of the sheet on the main window.
 fn sheet_texts(ctx: &Ctx) -> Result<String, Failure> {
     let nodes = ctx.app().tree()?;
     let Some(at) = nodes.iter().position(|node| node.role == "AXSheet") else {
-        return Err(Failure::new("the alert must be a sheet on the main window"));
+        return Err(Failure::new("the main window must have a sheet"));
     };
     let depth = nodes[at].depth;
     Ok(nodes[at + 1..]
@@ -525,23 +525,13 @@ fn uninstall_in_settings_changes_nothing_until_allowed(ctx: &mut Ctx) -> Result<
 
     ask_in_settings(ctx)?;
     let said = sheet_texts(ctx)?;
-    for key in [
-        "uninstall_confirm_title",
-        "uninstall_step_login_item",
-        "uninstall_step_app",
-        "uninstall_confirm_stays_folders",
-        "uninstall_confirm_password",
-    ] {
+    for key in ["uninstall_confirm_title", "uninstall_confirm_detail"] {
         let text = ctx.copy.get(key)?;
-        ensure!(said.contains(text), "the alert must say \"{text}\": {said}");
+        ensure!(said.contains(text), "the sheet must say \"{text}\": {said}");
     }
     ensure!(
-        said.contains(&format!("~/{LOCAL_ROOT}")) && said.contains(&format!("~/{CLOUD_ROOT}")),
-        "the alert must name both synced folders: {said}"
-    );
-    ensure!(
         !ctx.app().wait_for(UNINSTALL_EMPTY_TRASH, None)?.is_on(),
-        "the box for the trash must be off when the alert opens"
+        "the switch for the trash must be off when the sheet opens"
     );
     ctx.shot("question")?;
 
@@ -553,7 +543,7 @@ fn uninstall_in_settings_changes_nothing_until_allowed(ctx: &mut Ctx) -> Result<
         "no password dialog comes after Return",
         || no_dialog(ctx),
     )?;
-    everything_is_there(ctx, "after Return in the alert")?;
+    everything_is_there(ctx, "after Return in the sheet")?;
 
     // Escape goes to Cancel too.
     ask_in_settings(ctx)?;
@@ -564,7 +554,7 @@ fn uninstall_in_settings_changes_nothing_until_allowed(ctx: &mut Ctx) -> Result<
         "no password dialog comes after Escape",
         || no_dialog(ctx),
     )?;
-    everything_is_there(ctx, "after Escape in the alert")?;
+    everything_is_there(ctx, "after Escape in the sheet")?;
 
     ask_in_settings(ctx)?;
     ctx.app().click(UNINSTALL_CONFIRM, None)?;
@@ -608,7 +598,7 @@ fn uninstall_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
         UNINSTALL_EMPTY_TRASH,
         None,
         PROCESS_TIMEOUT,
-        "the box for the trash to be on",
+        "the switch for the trash to be on",
         |node: &Node| node.is_on(),
     )?;
     ctx.shot("question")?;
@@ -627,7 +617,7 @@ fn uninstall_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
         nothing_is_left(ctx, when)?;
         ensure!(
             !ctx.guest.succeeds("test -e ~/.vapor"),
-            "{when}, with the box on the whole runtime directory must go"
+            "{when}, with the switch on the whole runtime directory must go"
         );
         ensure!(
             synced_files(ctx)? == files,
@@ -653,7 +643,7 @@ fn uninstall_in_settings_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     let files = synced_files(ctx)?;
 
     ask_in_settings(ctx)?;
-    // The keychain locks while the alert is open. The command looks
+    // The keychain locks while the sheet is open. The command looks
     // again before it asks for a password, and refuses.
     ctx.guest
         .sh_ok(&format!("security lock-keychain {LOGIN_KEYCHAIN}"))?;
@@ -662,7 +652,7 @@ fn uninstall_in_settings_refused(ctx: &mut Ctx) -> Result<(), Failure> {
             UNINSTALL_REFUSED_OK,
             None,
             UNINSTALL_TIMEOUT,
-            "an alert that says why nothing was removed",
+            "a sheet that says why nothing was removed",
             |_| true,
         )
     });
@@ -676,9 +666,9 @@ fn uninstall_in_settings_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     let title = ctx.copy.get("uninstall_refused_title")?;
     ensure!(
         said.contains(title),
-        "the alert must say \"{title}\": {said}"
+        "the sheet must say \"{title}\": {said}"
     );
-    ctx.note(format!("the alert: {}", said.replace('\n', " | ")));
+    ctx.note(format!("the sheet: {}", said.replace('\n', " | ")));
     ctx.shot("refused")?;
 
     ctx.app().click(UNINSTALL_REFUSED_OK, None)?;
@@ -712,16 +702,16 @@ fn uninstall_in_settings_partly(ctx: &mut Ctx) -> Result<(), Failure> {
         UNINSTALL_QUIT,
         None,
         UNINSTALL_TIMEOUT,
-        "an alert that says what stopped the removal",
+        "a sheet that says what stopped the removal",
         |_| true,
     )?;
     let said = sheet_texts(ctx)?;
     let title = ctx.copy.get("uninstall_partly_title")?;
     ensure!(
         said.contains(title) && said.contains(JOBS_NOT_REMOVED) && said.contains(NOT_FULLY_REMOVED),
-        "the alert must say \"{title}\" and why the removal stopped: {said}"
+        "the sheet must say \"{title}\" and why the removal stopped: {said}"
     );
-    ctx.note(format!("the alert: {}", said.replace('\n', " | ")));
+    ctx.note(format!("the sheet: {}", said.replace('\n', " | ")));
     ctx.shot("partly")?;
 
     ctx.app().click(UNINSTALL_QUIT, None)?;

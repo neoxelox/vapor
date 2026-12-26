@@ -136,6 +136,10 @@ extension AppShellViewModel {
 
   // MARK: - Empty
 
+  public func size(of question: TrashPane.EmptyQuestion) -> String {
+    size(Double(question.sizeBytes))
+  }
+
   /// Asks about each place of the selected profile that holds items that
   /// this device may delete, one after the other. Nothing is deleted
   /// before a yes, and a yes is for its place alone.

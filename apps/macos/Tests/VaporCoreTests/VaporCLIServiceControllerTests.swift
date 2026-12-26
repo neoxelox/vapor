@@ -256,7 +256,6 @@ func theRemovalReadsItsPlanAndRunsWithTheDialogOfMacOS() throws {
   _ = try controller.uninstall(emptyTrash: true)
 
   #expect(plan.code == nil)
-  #expect(plan.goes.map(\.step) == ["service", "login-item"])
   #expect(plan.trash == UninstallReport.Trash(items: 3, sizeBytes: 12))
   #expect(plan.kept.first?.profileId == "default")
   #expect(

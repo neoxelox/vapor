@@ -16,7 +16,7 @@ struct MirrorPicture: View {
 
   private func side(_ path: String?, _ kind: String?, isSource: Bool) -> PlacesPicture.Side {
     PlacesPicture.Side(
-      providerKind: kind, name: path.map(AppShellViewModel.name(of:)) ?? "",
+      path: path, providerKind: kind,
       note: isSource && mirror.sourceIsEmpty
         ? viewModel.localized("place_empty") : viewModel.side(ofKind: kind))
   }
@@ -34,9 +34,11 @@ struct MirrorSheet: View {
   var body: some View {
     let words = viewModel.words(for: mirror)
     QuestionSheet(
-      viewModel: viewModel, title: words.title, text: words.detail ?? "",
-      confirmTitle: viewModel.answerTitle(of: mirror), confirmID: confirmID, cancelID: cancelID,
-      confirm: confirm, cancel: cancel
+      title: words.title, text: words.detail ?? "",
+      answer: .init(
+        title: viewModel.answerTitle(of: mirror), identifier: confirmID, isLoss: true,
+        action: confirm),
+      cancel: .init(title: viewModel.localized("cancel"), identifier: cancelID, action: cancel)
     ) {
       MirrorPicture(viewModel: viewModel, mirror: mirror)
     }

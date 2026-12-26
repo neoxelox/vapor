@@ -242,12 +242,33 @@ func aRemovalThatStoppedHalfwaySaysWhyAndEndsTheAppOnceRead() async throws {
   }
 }
 
+/// The person can have closed the window, or gone to another app.
+@MainActor
+@Test
+func theQuestionBringsTheWindowToTheFrontAndNamesOnlyWhatIsUnusual() async throws {
+  let app = try AppFixture()
+  defer { StructuredLogger.speak(in: app.rootURL) }
+  #expect(!app.viewModel.isMainWindowOpen)
+  try await app.ask()
+  #expect(app.viewModel.isMainWindowOpen)
+  #expect(app.viewModel.whatStays(of: plan).isEmpty)
+  #expect(app.viewModel.facts(of: try #require(plan.trash)) == "2 files, 10 bytes")
+
+  var unusual = plan
+  unusual.kept += [
+    .init(kind: "local-folder", path: "/Users/ana/Work", profileId: "work"),
+    .init(kind: VaporConstants.Uninstall.keptTrash, path: "/Volumes/Disk/t", reason: "no access"),
+    .init(kind: VaporConstants.Uninstall.keptOther, path: "/Users/ana/.vapor/mine.txt"),
+  ]
+  #expect(
+    app.viewModel.whatStays(of: unusual) == [
+      "The deleted files in /Volumes/Disk/t stay, because Vapor can’t read them.",
+      "/Users/ana/.vapor/mine.txt stays, because it is not a part of Vapor.",
+    ])
+}
+
 private let plan = UninstallReport(
   uninstalled: false, directory: "/Users/ana/.vapor",
-  steps: [
-    .init(step: VaporConstants.Uninstall.stepService, state: VaporConstants.Uninstall.stateNotRun),
-    .init(step: VaporConstants.Uninstall.stepTrash, state: "kept"),
-  ],
   kept: [
     .init(
       kind: VaporConstants.Uninstall.keptTrash, path: "/Users/ana/.vapor/trash", items: 2,

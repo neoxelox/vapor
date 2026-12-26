@@ -137,7 +137,7 @@ public struct ProfilesPane: Equatable, Sendable {
   }
 
   /// What the page asks the user now.
-  public enum Question: Equatable, Sendable {
+  public enum Question: Equatable, Identifiable, Sendable {
     /// The daemon's confirmation of a one-way mode.
     case mode(OpenQuestion, mode: String)
     case signOut(SyncProfile, email: String?)
@@ -146,7 +146,17 @@ public struct ProfilesPane: Equatable, Sendable {
     case folder(FolderChange, profile: SyncProfile)
     /// The check of the new folder found a problem (`looked`), or nobody
     /// could look at it: the folder stays as it is.
-    case folderStopped(SetupFolder, reason: String, looked: Bool)
+    case folderStopped(path: String, reason: String, looked: Bool)
+
+    public var id: String {
+      switch self {
+      case .mode(let asked, let mode): "mode \(asked.profileId) \(mode)"
+      case .signOut(let profile, _): "sign-out \(profile.id)"
+      case .remove(let profile): "remove \(profile.id)"
+      case .folder(let change, let profile): "folder \(profile.id) \(change.path)"
+      case .folderStopped(let path, _, _): "stopped \(path)"
+      }
+    }
   }
 
   /// The page is on the screen, so the removals are read with each look

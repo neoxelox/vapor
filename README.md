@@ -29,7 +29,7 @@ Vapor is an invisible-first cloud sync app that stays out of your way. It keeps 
 
 Prereleases are not signed, so macOS blocks the installer the first time. Allow it under System Settings > Privacy & Security > Open Anyway.
 
-To remove Vapor, run `vapor uninstall`, or choose Uninstall Vapor… in the app's Settings. It shows what goes and what stays, asks once, and asks for your password. Your synced folders stay, locally and in the cloud, and so does Vapor's trash unless you add `--empty-trash`. See [Install and first launch](docs/product/install.md) for more info.
+To remove Vapor, run `vapor uninstall`, or choose Uninstall Vapor… in the app's Settings. Both ask once, and then for your password; the command also lists what goes and what stays. Your synced folders stay, locally and in the cloud, and so does Vapor's trash unless you add `--empty-trash`. See [Install and first launch](docs/product/install.md) for more info.
 
 ## Features
 

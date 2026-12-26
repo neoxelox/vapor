@@ -146,15 +146,18 @@ private struct AnswerConfirmation: ViewModifier {
       .sheet(isPresented: isAsking) {
         if let answer = viewModel.decisions.unconfirmed {
           QuestionSheet(
-            viewModel: viewModel,
             title: viewModel.localized(
               "decisions_confirm_title_format",
               viewModel.title(of: answer.option, in: answer.question)),
             text: viewModel.confirmation(of: answer.question),
-            confirmTitle: viewModel.confirmTitle(of: answer),
-            confirmID: AccessibilityID.Decisions.confirmAnswer,
-            cancelID: AccessibilityID.Decisions.cancelAnswer,
-            confirm: { viewModel.confirmAnswer() }, cancel: { viewModel.cancelAnswer() }
+            answer: .init(
+              title: viewModel.confirmTitle(of: answer),
+              identifier: AccessibilityID.Decisions.confirmAnswer, isLoss: true
+            ) { viewModel.confirmAnswer() },
+            cancel: .init(
+              title: viewModel.localized("cancel"),
+              identifier: AccessibilityID.Decisions.cancelAnswer
+            ) { viewModel.cancelAnswer() }
           ) {
             FileIcon(
               name: answer.question.path.map(AppShellViewModel.name(of:)) ?? "",

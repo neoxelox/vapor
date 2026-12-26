@@ -505,7 +505,7 @@ pub fn write_text(guest: &Guest, text: &str) -> Result<(), Failure> {
 }
 
 /// Presses the Return key for the control that has the focus: in an
-/// alert, its default button.
+/// sheet, its default button.
 pub fn press_return(guest: &Guest) -> Result<(), Failure> {
     press_key(guest, "return", &[])
 }

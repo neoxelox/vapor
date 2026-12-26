@@ -68,7 +68,7 @@ public struct SetupFlow: Equatable, Sendable {
   public struct OneWay: Equatable, Sendable {
     public var profileId: String
     public var question: OpenQuestion
-    /// The user closed the alert with Cancel: the screen says that the
+    /// The user closed the sheet with Cancel: the screen says that the
     /// profile syncs nothing.
     public var declined: Bool
 
@@ -198,15 +198,32 @@ public struct SetupFlow: Equatable, Sendable {
     return cloud.usablePath
   }
 
-  /// What the change of the provider does with the cloud folder. `nil`
-  /// in any other setup, and while no folder is chosen. `oldFolder` is
-  /// the cloud folder of the profile in the words of the screen.
-  public func change(from oldFolder: String) -> FolderChange? {
-    guard let before, chosenCloud != nil, case .checked(let folder, _) = cloud else {
-      return nil
+  /// What the change of the provider does with the cloud folder, in the
+  /// order that it happens. Nothing in any other setup, and while no folder
+  /// is chosen. `oldFolder` is the cloud folder of the profile in the words
+  /// of the screen.
+  public func effect(from oldFolder: String) -> [CatalogSentence] {
+    guard let before, chosenCloud != nil, case .checked(let folder, _) = cloud,
+      let change = FolderChange(.cloud, to: folder, mode: before.mode, oldPath: oldFolder)
+    else {
+      return []
     }
-    return FolderChange(
-      .cloud, to: folder, mode: before.mode, profileName: before.name, oldPath: oldFolder)
+    let first =
+      switch change.found {
+      case .keptOut: CatalogSentence("setup_folder_refused")
+      case .folder:
+        CatalogSentence("profiles_settings_change_asks_format", before.name, change.path)
+      case .nothing: CatalogSentence("profiles_settings_change_makes_format", change.path)
+      }
+    let second =
+      change.isOneWay
+      ? "profiles_settings_change_mirror_waits"
+      : change.found == .folder
+        ? "profiles_settings_change_keeps_both" : "profiles_settings_change_deletes_nothing"
+    return [
+      first, CatalogSentence(second),
+      CatalogSentence("profiles_settings_change_old_stays_format", oldFolder),
+    ]
   }
 
   /// What Start writes. `nil` while a folder is not usable.
@@ -418,7 +435,7 @@ public struct SetupFlow: Equatable, Sendable {
     isBusy = false
   }
 
-  /// The user closed the alert of the one-way mode with Cancel.
+  /// The user closed the sheet of the one-way mode with Cancel.
   public mutating func declineOneWay() {
     oneWay?.declined = true
   }
