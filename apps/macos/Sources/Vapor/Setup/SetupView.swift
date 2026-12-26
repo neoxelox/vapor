@@ -22,61 +22,41 @@ struct SetupWindowContent: View {
 
 /// One screen of the setup with one decision: a few large words, the thing
 /// to decide in the middle, and the way back, on, and out at the bottom. The
-/// window is as high as the screen needs.
+/// window is as high as the page needs, and never higher than the screen of
+/// the Mac: then the page scrolls over the buttons, which stay.
 struct SetupView: View {
   @ObservedObject var viewModel: AppShellViewModel
   @ObservedObject var setup: SetupModel
   @Environment(\.accessibilityReduceMotion) private var reducesMotion
-  /// The height of the screen, which the window follows.
+  /// The height of the page, which the window follows.
   @State private var height: CGFloat?
+  /// What the screen of the Mac has for the window.
+  @State private var room = ScreenRoom.height()
+
+  /// The title bar over the page is part of the window.
+  private static let titleBar: CGFloat = 32
 
   var body: some View {
     let flow = setup.flow
     VStack(spacing: 0) {
-      VStack(spacing: 0) {
-        art
-        Text(title)
-          .font(.system(size: 30, weight: .semibold))
-          .tracking(-0.7)
-          .fixedSize(horizontal: false, vertical: true)
-          .accessibilityAddTraits(.isHeader)
-          .accessibilityIdentifier(AccessibilityID.Setup.title)
-        messageText
-          .font(Design.Font.headlineDetail)
-          .foregroundStyle(Color.vaporSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: 420)
-          .padding(.top, 6)
-          .accessibilityIdentifier(AccessibilityID.Setup.message)
-        screen
-          .padding(.top, Design.Space.huge)
-        if let failure = flow.failure {
-          SetupProblem(text: failure)
-            .padding(.top, Design.Space.medium)
-            .accessibilityIdentifier(AccessibilityID.Setup.failure)
+      page
+        .id(flow.screen)
+        .transition(.opacity)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) {
+          $0.size.height
+        } action: { new in
+          withAnimation(height == nil || reducesMotion ? nil : .smooth(duration: 0.3)) {
+            height = new
+          }
         }
-      }
-      .multilineTextAlignment(.center)
-      .padding(.horizontal, 52)
-      .padding(.top, 38)
-      .padding(.bottom, 36)
-      .frame(maxWidth: .infinity)
-      .id(flow.screen)
-      .transition(.opacity)
-      .fixedSize(horizontal: false, vertical: true)
-      .onGeometryChange(for: CGFloat.self) {
-        $0.size.height
-      } action: { new in
-        withAnimation(height == nil || reducesMotion ? nil : .smooth(duration: 0.3)) {
-          height = new
-        }
-      }
-      .frame(height: height, alignment: .top)
+        .frame(height: height, alignment: .top)
       buttons
         .padding(.horizontal, Design.Space.huge)
-        .frame(height: 68)
+        .frame(height: Design.Size.setupButtons)
     }
     .frame(width: Design.Size.setupWidth)
+    .staysOnScreen(room: $room)
     .background {
       ZStack {
         Color.vaporPanel.movesWindow()
@@ -104,6 +84,48 @@ struct SetupView: View {
           confirm: { setup.enableOneWay() }, cancel: { setup.declineOneWay() })
       }
     }
+  }
+
+  private var page: some View {
+    UpTo(most: room - Design.Size.setupButtons - Self.titleBar) {
+      ScrollView {
+        content
+          // The page lies over the ground that moves the window.
+          .background { Color.clear.movesWindow() }
+      }
+      .scrollBounceBehavior(.basedOnSize)
+    }
+  }
+
+  private var content: some View {
+    VStack(spacing: 0) {
+      art
+      Text(title)
+        .font(.system(size: 30, weight: .semibold))
+        .tracking(-0.7)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier(AccessibilityID.Setup.title)
+      messageText
+        .font(Design.Font.headlineDetail)
+        .foregroundStyle(Color.vaporSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: 420)
+        .padding(.top, 6)
+        .accessibilityIdentifier(AccessibilityID.Setup.message)
+      screen
+        .padding(.top, Design.Space.huge)
+      if let failure = setup.flow.failure {
+        SetupProblem(text: failure)
+          .padding(.top, Design.Space.medium)
+          .accessibilityIdentifier(AccessibilityID.Setup.failure)
+      }
+    }
+    .multilineTextAlignment(.center)
+    .padding(.horizontal, 52)
+    .padding(.top, 38)
+    .padding(.bottom, 36)
+    .frame(maxWidth: .infinity)
   }
 
   /// The mark says hello and good-bye, and it is the picture of no other

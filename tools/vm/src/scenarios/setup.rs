@@ -188,15 +188,18 @@ pub(super) fn wait_shows(ctx: &Ctx, selector: &str, expected: &str) -> Result<No
     )
 }
 
-/// Waits until the window shows the step with the title of `key`.
+/// Waits until the window shows the step with the title of `key`, whole on
+/// the screen.
 pub(super) fn wait_step(ctx: &Ctx, key: &str, values: &[&str]) -> Result<(), Failure> {
-    wait_shows(ctx, TITLE, &text(ctx, key, values)?).map(drop)
+    wait_shows(ctx, TITLE, &text(ctx, key, values)?)?;
+    ctx.stands_on_the_screen(SETUP_WINDOW)
 }
 
 /// The same for a text about Google Drive.
 pub(super) fn wait_step_of_drive(ctx: &Ctx, key: &str) -> Result<(), Failure> {
     let copy = ctx.copy.of_drive();
-    wait_shows(ctx, TITLE, copy.get(key)?).map(drop)
+    wait_shows(ctx, TITLE, copy.get(key)?)?;
+    ctx.stands_on_the_screen(SETUP_WINDOW)
 }
 
 pub(super) fn go_on(ctx: &Ctx) -> Result<(), Failure> {

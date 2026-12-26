@@ -28,6 +28,10 @@ enum Design {
     static let window = CGSize(width: 820, height: 580)
     static let windowMinimum = CGSize(width: 740, height: 500)
     static let setupWidth: CGFloat = 620
+    /// The row with the buttons of the setup.
+    static let setupButtons: CGFloat = 68
+    /// The folders of a cloud with their head: six rows show.
+    static let folderList: CGFloat = 268
     static let sidebar: CGFloat = 186
     /// The surface around the page.
     static let panelGap: CGFloat = 8

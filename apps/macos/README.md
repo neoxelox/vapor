@@ -276,6 +276,15 @@ band around it.
   nothing.
 - An icon that reads something again is a `RefreshButton`.
 
+## Windows as high as their content
+
+The setup and the menu bar window have the height of what they show, up to
+the visible part of the screen (`Design/ScreenRoom.swift`). What can get
+longer stands in `UpTo`, a scroll view that is as high as its content while
+there is room. A scroll view inside a fixed size takes the height of all
+that it holds, so a list in the setup has a height of its own.
+`WindowHeightTests` measures each page.
+
 ## The notifications
 
 The app gives a notification of macOS when Vapor needs the user: a

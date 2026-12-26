@@ -77,6 +77,8 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     viewModel.menuOpened()
     show(isOpen: true)
     panel.layoutIfNeeded()
+    // The item can be on another screen than the last time.
+    resize()
     place(panel)
     panel.makeKeyAndOrderFront(nil)
     clicksElsewhere = NSEvent.addGlobalMonitorForEvents(
@@ -150,7 +152,8 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     guard let panel, let cards = heights[.cards], let buttons = heights[.buttons] else {
       return
     }
-    let height = cards + buttons
+    let screen = statusItem?.button?.window?.screen
+    let height = min(cards + buttons, ScreenRoom.height(on: screen))
     let frame = CGRect(
       x: panel.frame.minX, y: panel.frame.maxY - height, width: MenuPanelView.width,
       height: height)

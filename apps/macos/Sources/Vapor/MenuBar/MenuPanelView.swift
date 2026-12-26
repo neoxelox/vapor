@@ -31,17 +31,20 @@ struct MenuPanelView: View {
   var body: some View {
     let content = viewModel.menuContent
     VStack(spacing: 0) {
-      cards(content)
-        .padding(Design.Space.small)
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self) {
-          $0.size.height
-        } action: {
-          needs(.cards, $0)
-        }
-        // While the window grows, it shows as many of them as it has room for.
-        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-        .clipped()
+      // While the window grows, it shows as many of the cards as it has room
+      // for. On a screen that is too low for them they scroll.
+      ScrollView {
+        cards(content)
+          .padding(Design.Space.small)
+          .onGeometryChange(for: CGFloat.self) {
+            $0.size.height
+          } action: {
+            needs(.cards, $0)
+          }
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .scrollIndicators(.never)
+      .frame(minHeight: 0, maxHeight: .infinity)
       footer(content)
         .padding([.horizontal, .bottom], Design.Space.small)
         .fixedSize(horizontal: false, vertical: true)
@@ -220,6 +223,9 @@ struct MenuPanelView: View {
                 Text(detail)
                   .font(Design.Font.tileDetail)
                   .foregroundStyle(Color.vaporSecondary)
+                  // The name of a file can have 255 letters.
+                  .lineLimit(4)
+                  .truncationMode(.middle)
               }
             }
             .multilineTextAlignment(.leading)

@@ -95,20 +95,28 @@ struct CloudFolderBrowserView: View {
         if listing.folders.isEmpty {
           message(viewModel.localized("folders_empty"))
         } else {
-          ScrollView {
-            LazyVStack(spacing: 0) {
-              ForEach(listing.folders) { folder in
-                FolderRow(
-                  viewModel: viewModel, folder: folder,
-                  isChosen: folder.path != nil && folder.path == chosen
-                ) {
-                  folder.path.map(model.open)
-                }
-                .overlay(alignment: .top) {
-                  if folder.id != listing.folders.first?.id {
-                    Hairline().padding(.leading, 46)
+          ScrollViewReader { rows in
+            ScrollView {
+              LazyVStack(spacing: 0) {
+                ForEach(listing.folders) { folder in
+                  FolderRow(
+                    viewModel: viewModel, folder: folder,
+                    isChosen: folder.path != nil && folder.path == chosen
+                  ) {
+                    folder.path.map(model.open)
+                  }
+                  .overlay(alignment: .top) {
+                    if folder.id != listing.folders.first?.id {
+                      Hairline().padding(.leading, 46)
+                    }
                   }
                 }
+              }
+            }
+            .onAppear {
+              if let folder = listing.folders.first(where: { $0.path != nil && $0.path == chosen })
+              {
+                rows.scrollTo(folder.id, anchor: .center)
               }
             }
           }

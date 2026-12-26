@@ -93,24 +93,40 @@ struct ProfileList: View {
     let profiles = viewModel.profileSelection.profiles ?? []
     return
       VStack(spacing: 0) {
-        ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
-          Button {
-            take(index, of: profiles)
-          } label: {
-            ProfileListRow(
-              viewModel: viewModel, profile: profile, position: index + 1,
-              isSelected: profile.id == viewModel.selectedProfile?.id, isMarked: marked == index)
+        UpTo {
+          ScrollViewReader { rows in
+            ScrollView {
+              VStack(spacing: 0) {
+                ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
+                  Button {
+                    take(index, of: profiles)
+                  } label: {
+                    ProfileListRow(
+                      viewModel: viewModel, profile: profile, position: index + 1,
+                      isSelected: profile.id == viewModel.selectedProfile?.id,
+                      isMarked: marked == index)
+                  }
+                  .buttonStyle(.plain)
+                  .onHover { if $0 { marked = index } }
+                  .accessibilityLabel(
+                    viewModel.localized(
+                      "profile_switcher_label_format", profile.name,
+                      viewModel.stateText(of: profile))
+                  )
+                  .accessibilityAddTraits(
+                    profile.id == viewModel.selectedProfile?.id ? .isSelected : []
+                  )
+                  .accessibilityIdentifier(AccessibilityID.Sidebar.profile(profile.id))
+                }
+              }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .onChange(of: marked, initial: true) {
+              if let marked, profiles.indices.contains(marked) {
+                rows.scrollTo(profiles[marked].id)
+              }
+            }
           }
-          .buttonStyle(.plain)
-          .onHover { if $0 { marked = index } }
-          .accessibilityLabel(
-            viewModel.localized(
-              "profile_switcher_label_format", profile.name, viewModel.stateText(of: profile))
-          )
-          .accessibilityAddTraits(
-            profile.id == viewModel.selectedProfile?.id ? .isSelected : []
-          )
-          .accessibilityIdentifier(AccessibilityID.Sidebar.profile(profile.id))
         }
         Hairline()
           .padding(.horizontal, 9)
@@ -128,6 +144,7 @@ struct ProfileList: View {
       }
       .padding(.leading, 10)
       .padding(.bottom, 62)
+      .padding(.top, Design.Size.titleBar)
       .focusable()
       .focusEffectDisabled()
       .focused($hasFocus)

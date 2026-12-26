@@ -9,6 +9,7 @@
 //   vapor-vm-driver permissions
 //   vapor-vm-driver apps
 //   vapor-vm-driver windows
+//   vapor-vm-driver screen
 //   vapor-vm-driver tree  <app>
 //   vapor-vm-driver find  <app> <selector> [--within <selector>]
 //   vapor-vm-driver press <app> <selector> [--within <selector>]
@@ -517,6 +518,18 @@ case "windows":
         ],
       ]
     })
+
+case "screen":
+  // The part of the screen that a person sees whole, without the menu bar
+  // and the Dock, counted from the top as every frame here.
+  guard let screen = NSScreen.main else {
+    fail(.actionFailed, "the guest has no screen")
+  }
+  let visible = screen.visibleFrame
+  printJSON([
+    Int(visible.minX), Int(screen.frame.maxY - visible.maxY), Int(visible.width),
+    Int(visible.height),
+  ])
 
 case "tree":
   guard let app = rest.first else { fail(.usage, "expected <app>") }

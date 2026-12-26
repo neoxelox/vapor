@@ -453,6 +453,12 @@ pub fn windows(guest: &Guest) -> Result<Vec<Window>, Failure> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// The part of the screen without the menu bar and the Dock.
+pub fn visible_screen(guest: &Guest) -> Result<[i64; 4], Failure> {
+    let text = guest.sh_ok(&format!("'{}/{DRIVER}' screen", guest_stage()))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
 /// Types `text`, lowercase letters, into the control that has the focus.
 pub fn type_text(guest: &Guest, text: &str) -> Result<(), Failure> {
     guest

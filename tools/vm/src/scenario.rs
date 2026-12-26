@@ -681,7 +681,39 @@ impl<'a> Ctx<'a> {
             ui::APPEAR_TIMEOUT,
             &format!("the menu of Vapor to open after {}", pressed.press_text()),
             || self.menu_is_open().unwrap_or(false),
+        )?;
+        self.stands_on_the_screen(MENU)
+    }
+
+    /// Fails unless the whole window is on the visible part of the screen. A
+    /// window that takes its height from what it shows can else have its
+    /// buttons under the edge, where no person reaches them.
+    pub fn stands_on_the_screen(&self, window: &str) -> Result<(), Failure> {
+        let [left, top, width, height] = ui::visible_screen(self.guest)?;
+        let is_whole = |frame: [i64; 4]| {
+            let [x, y, w, h] = frame;
+            x >= left && y >= top && x + w <= left + width && y + h <= top + height
+        };
+        let mut last = None;
+        wait_until(
+            ui::APPEAR_TIMEOUT,
+            &format!("the window `{window}` to be whole on the screen"),
+            || {
+                last = self
+                    .app()
+                    .find(window, None)
+                    .ok()
+                    .flatten()
+                    .and_then(|node| node.frame);
+                last.is_some_and(is_whole)
+            },
         )
+        .map_err(|failure| {
+            Failure::new(format!(
+                "{failure}; its frame is {last:?}, and the screen has {:?}",
+                [left, top, width, height]
+            ))
+        })
     }
 
     /// Closes the menu with a click on the menu bar item.

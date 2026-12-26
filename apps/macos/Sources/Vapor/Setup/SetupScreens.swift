@@ -290,7 +290,10 @@ struct CloudFolderScreen: View {
             providerName: viewModel.providerName(forKind: flow.providerId ?? ""),
             offersNewFolder: !SetupFolder.cloud.isSource(of: flow.mode), chosen: flow.cloudPath,
             choose: { setup.setCloud($0) }, signInAgain: { setup.signInAgain() },
-            tryAgain: { setup.askCloudAgain() })
+            tryAgain: { setup.askCloudAgain() }
+          )
+          // One height for no folder and for a hundred, and while it reads.
+          .frame(height: Design.Size.folderList)
           HStack(spacing: Design.Space.small) {
             TextField(
               cloudPlace,
