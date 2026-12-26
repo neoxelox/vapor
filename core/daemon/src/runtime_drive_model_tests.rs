@@ -7011,7 +7011,17 @@ fn a_save_that_lands_in_a_backup_does_not_go_with_it() {
                 let (here, there) = run.both_sides();
                 let has = |text: &str| here.iter().any(|(_, body)| body == text);
                 let all_are_here = has("own h00001") && (new_one.is_none() || has("own c00001"));
-                if !lines.is_empty() || here != there || !all_are_here {
+                // Next to another file of its name, the save is one second version of that
+                // one. With no such file, it stays under the name that it has.
+                let saves = here.iter().filter(|(_, body)| body == "own h00001");
+                let copies = (saves.clone()).filter(|(name, _)| name.starts_with("src/main~"));
+                let is_one_copy = [saves.count(), copies.count()] == [1, 1];
+                let asks = !open_questions(&run.device).is_empty();
+                let has_its_name = match new_one {
+                    Some(_) => is_one_copy && asks,
+                    None => !asks,
+                };
+                if !lines.is_empty() || here != there || !all_are_here || !has_its_name {
                     wrong += &format!("\n{case}: {lines:?}, here {here:?}, in the cloud {there:?}");
                 }
             }

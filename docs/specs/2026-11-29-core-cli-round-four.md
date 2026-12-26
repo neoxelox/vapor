@@ -593,6 +593,7 @@ Vapor cannot know what the user meant, so it keeps the file.
 | D94 | Vapor puts a new file of this device into the trash of Google Drive as a double only when the other file with that name and that text was made while the upload ran, or up to 10 minutes before it, had that name from the start, and came there by no move of Vapor (coordinator, 2026-12-26). In a merge of two folders the folder decides, as before. Before, each equal file with an earlier time counted. Two cases look the same to Vapor: another program made a new file and gave it an old time, and somebody gave the name to an old file. In both cases both files stay now, and Vapor asks about the name. The other choice was to keep the old rule for files that another program made, and the file of the user could go with the old one. The price: a question about two equal files. |
 | D95 | A file leaves this device on the word of the cloud only when its object is gone, or when the path that the object has now stands for it (coordinator, 2026-12-26). Google Drive lets two folders or two files have one name, and Vapor syncs the one that was made first. The files of the other one stay here. When both hold a file of one name, both texts stay. A name that no path can carry, such as one with a `/`, is the same case: the file is alive and comes down nowhere, so it stays (coordinator, 2026-12-26; it left this device before). The other choice was to join the two folders, as Vapor does for two that devices made at the same moment. But a person made this name, so Vapor asks and joins nothing. The price: until one of the two has another name, a file that the user removes here, or moves to another folder, stays in the cloud, in the folder that does not sync, and it comes down again when that folder gets a name of its own. |
 | D96 | An edit of a file whose folder shares its name waits until one of the two folders has another name, and the status says why (coordinator, 2026-12-26). The other choice was to send it up by its path. It would be a new file in the other folder then, next to its own object with the older text. |
+| D97 | A save that landed in the backup of another program, and that comes back when the backup goes, is a second version of the file that the user saved: a conflict copy with the usual question (owner, 2026-12-26). Before, it came back under the name of the backup, with no word about it. The other choice was a notice that names the file with the save. The notice needs new words on each surface, and it leaves the save under a name that looks like a file to remove. |
 
 ## Design
 
@@ -1273,6 +1274,8 @@ D89, D90, and D91 are built 2026-12-25.
 
 D95 and D96 are built 2026-12-26 (`docs/architecture/data-flow.md` §Two objects of one
 name in the cloud).
+
+D97 is built 2026-12-26.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.
