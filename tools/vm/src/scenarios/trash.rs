@@ -274,10 +274,11 @@ fn wait_question(ctx: &Ctx, location: &str, count: usize) -> Result<(), Failure>
         (_, 1) => "trash_confirm_cloud_one",
         _ => "trash_confirm_cloud",
     })?;
+    let text = format!("{place}\n{}", ctx.copy.get("cannot_undo")?);
     wait_until(
         READ_TIMEOUT,
-        &format!("the question \"{title}\" \"{place}\""),
-        || ctx.app().says(&title, Some(QUESTION)) && ctx.app().says(place, Some(QUESTION)),
+        &format!("the question \"{title}\" \"{text}\""),
+        || ctx.app().says(&title, Some(QUESTION)) && ctx.app().says(&text, Some(QUESTION)),
     )
 }
 
