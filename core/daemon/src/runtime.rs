@@ -12615,6 +12615,8 @@ impl DaemonRuntime {
                 walker = walker.with_holder_pass_for(&folder);
             } else if starts_above
                 || names_taken.contains_key(&running_root)
+                // Another entry in the cloud had the name of this folder too, and can have it now.
+                || self.state_db.holds_files_with_no_path(&running_root)?
                 || self.walks_with_holder_pass.contains(&running_root)
             {
                 walker = walker.with_holder_pass();

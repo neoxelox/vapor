@@ -3725,13 +3725,13 @@ Google Drive lets two folders, or two files, in one folder have one name. A pers
 **No text leaves this device for it.** An object of the pair that is on no path is alive. So "no object at the path" is no removal, and another file at the path is no new version. Vapor asks where the object is that the file here synced with, by its id. This is one look for each reader: a removal in the feed, a scan that misses a file, an upload of a synced file, and a download that finds another file at the path. The answers for a file that has nothing at its path (`Provider::look_for_removal`):
 
 - Its object is in the trash, alone or with a folder above it, it is gone for good, or it is out of the cloud root: the removal goes on.
-- It is alive, and the path that it has now stands for it: somebody moved it (`RemovalLook::Moved`). The removal at the old path goes on, and the file is at the new one. When this device has no room there, because a folder has that name here or a file has the name of the folder, the file stays at the old path. The next whole scan asks again.
+- It is alive, and the path that it has now stands for it: somebody moved it (`RemovalLook::Moved`). The removal at the old path goes on, and the file is at the new one. When this device has no room there, because a folder has that name here or a file has the name of the folder, the file stays at the old path. The next whole scan asks again. A file can take the name of its own folder. That folder is in the way only while something else is in it, or while the user is asked about it. When the other files in it are on their way out, the removal waits for them.
 - It is alive, and no path stands for it (`RemovalLook::Shadowed`): the file here stays where it is, with its row. Another object has its name, or the name of a folder above it. Or its new name is one that no path can carry, such as one with a `/`.
 - No answer: the removal waits and looks again, as for each look that fails.
 
 When another file is at the path, and the object of the file here is alive with no path of its own (`Provider::is_shadowed`), both texts stay: the file here becomes a conflict copy, and the other one comes down under the name. A file that somebody takes back out of the trash is such another file, when the user made a new one of its name since. Two equal texts make no copy, and the row is the one of the object that has the path from then on.
 
-A folder and a file can have one name too. The one that is here stays, and the other one does not come down.
+A folder and a file can have one name too. The one that is here stays, and the other one does not come down. The scan that finds only one of the two under the name judges the pair again. Mostly that is the next whole scan. When the last neighbour of a file leaves the folder whose name the file has, the folder above is scanned at once. Then an unchanged file or folder here gives way, by the same looks as above, and the question about a file against a folder that came with the shared name closes. A file whose row does not vouch for it is a question. A folder that leaves one shared name for another one still has no path: its files stay, the file with the first name does not come down, and only the question about the second name is open.
 
 A folder here can hold files of both folders. The rows of those that have no path carry a mark (`displaced_id` is their own id then). A look sets it, and so does the moment in which a folder here gets the id of another cloud folder. A listing takes it off each file that is in that folder. When the cloud removes the folder that has the path, no file with a mark goes. In `pull-only` each file of such a folder gets a removal of its own, which asks where its object is, and the folder goes with a later scan.
 
@@ -4579,7 +4579,8 @@ cloud file and uploads the folder; a file here over a synced folder
 removes the cloud folder, file by file under the usual guard, and then
 uploads the file; a file in the cloud over a synced folder sends the
 local files of the folder to the trash, when each one is exactly what
-was synced, and downloads the file; a folder in the cloud over a synced
+was synced, and downloads the file (a synced folder with nothing in it
+just goes); a folder in the cloud over a synced
 file sends the local file to the trash and downloads the folder. When
 both sides changed, or the name never synced, the walk opens the
 `type-mismatch` decision. For a folder here over a cloud file that
@@ -4641,7 +4642,9 @@ source of truth of the mirror decides.
 
 A `type-mismatch` question closes with no answer at the next walk of
 its folder that finds the name no longer a file against a folder: one
-side is gone, or both sides are of one kind. While a link here has the
+side is gone, or both sides are of one kind. It closes too when a file
+and a folder in the cloud shared the name, and only one of the two has
+it now (§Two objects of one name in the cloud). While a link here has the
 name of a cloud entry, a question stays open: one that was asked about
 a file or a folder gives way to the question about the link, in one
 write, and the other way around. A change that can end
