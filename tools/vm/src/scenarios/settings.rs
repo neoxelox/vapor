@@ -679,7 +679,7 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         .get("profiles_settings_mode_pull_only")?
         .to_string();
     choose(ctx, MODE, &pull_only)?;
-    wait_question(ctx, ctx.copy.get("mirror_pull_title_disk")?)?;
+    wait_question(ctx, ctx.copy.get("mirror_pull_title")?)?;
     let question = mode_question(ctx, DEFAULT)?
         .ok_or_else(|| Failure::new("the app asks, and the daemon has no question"))?;
     let words = question["question"].as_str().unwrap_or_default();
@@ -741,7 +741,7 @@ fn profile_mode_enable(ctx: &mut Ctx) -> Result<(), Failure> {
         .get("profiles_settings_mode_push_only")?
         .to_string();
     choose(ctx, MODE, &push_only)?;
-    wait_question(ctx, ctx.copy.get("mirror_push_title_disk")?)?;
+    wait_question(ctx, ctx.copy.get("mirror_push_title")?)?;
     answer(ctx, CONFIRM)?;
     wait_until(PROCESS_TIMEOUT, "the daemon to take the answer", || {
         mode_question(ctx, DEFAULT).is_ok_and(|question| question.is_none())

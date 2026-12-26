@@ -241,7 +241,7 @@ fn expect_home(ctx: &Ctx, id: &str, key: &str) -> Result<(), Failure> {
     let [local, cloud] = folders(id);
     for (side, path, place) in [
         ("local", local, "place_mac"),
-        ("cloud", cloud, "place_disk"),
+        ("cloud", cloud, "place_cloud"),
     ] {
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
         let place = ctx.copy.get(place)?;

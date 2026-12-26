@@ -17,7 +17,8 @@ use super::settings::{
 };
 use super::setup::{
     CLOUD_PATH, CLOUD_RESULT, FOLDERS_MESSAGE, accept_in_the_browser, expect_go_on, go_on, home,
-    is_new, set_folder, stand_in_for_google, syncs, text, wait_shows, wait_step, wait_window,
+    is_new, set_folder, stand_in_for_google, syncs, text, wait_shows, wait_step,
+    wait_step_of_drive, wait_window,
 };
 use super::window::wait_profile_state;
 use crate::scenario::{
@@ -141,7 +142,7 @@ fn change_to_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     choose_another(ctx, provider::GDRIVE, provider::FILESYSTEM)?;
 
     // A folder on a disk has no account, and the local folder stays.
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     set_folder(ctx, CLOUD_PATH, &new, CLOUD_RESULT, &is_new(ctx)?)?;
     ctx.shot("the-cloud-folder")?;
     go_on(ctx)?;
@@ -215,7 +216,7 @@ fn cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     // The guest reaches the two hosts of the sign-in only.
-    wait_step(ctx, "setup_cloud_title_format", &["Google Drive"])?;
+    wait_step_of_drive(ctx, "setup_cloud_title")?;
     ctx.app().wait_for(FOLDERS_MESSAGE, Some(SETUP_WINDOW))?;
     let stops = text(ctx, "setup_folder_unchecked_change", &[])?;
     ctx.app().wait(

@@ -468,7 +468,8 @@ func theMenuShowsAProfileThatIsStillThere() async throws {
 @Test
 func aCloudOutOfReachIsNamedEverywhere() throws {
   let app = try AppFixture()
-  var row = ProfileStatusSnapshot.sample(id: "home", runReason: "no answer from the cloud")
+  var row = ProfileStatusSnapshot.sample(
+    id: "home", provider: "gdrive", runReason: "no answer from the cloud")
   row.cloudIsUnreachable = true
   let home = SyncProfile(id: "home", name: "Home", providerKind: "gdrive")
   func apply() {
@@ -481,8 +482,8 @@ func aCloudOutOfReachIsNamedEverywhere() throws {
   apply()
   let viewModel = app.viewModel
   #expect(viewModel.state.syncState == .idle)
-  #expect(viewModel.stateText(of: home) == "Can’t reach the cloud")
-  #expect(viewModel.menuBarItemTitle.contains("Can’t reach the cloud"))
+  #expect(viewModel.stateText(of: home) == "Can’t reach Google Drive")
+  #expect(viewModel.menuBarItemTitle.contains("Can’t reach Google Drive"))
   #expect(viewModel.helpDetail.contains("no answer from the cloud"))
   #expect(!viewModel.isAsItShouldBe(home))
   #expect(viewModel.markMood(of: viewModel.state) == .still)

@@ -500,9 +500,10 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return try decode(data: runExpectingSuccess(arguments: arguments), arguments: arguments)
   }
 
-  public func statsText(_ range: StatsRange) throws -> String {
+  public func statsText(_ range: StatsRange, profile: String?) throws -> String {
     let data = try runExpectingSuccess(
-      arguments: ["stats", "--text", "--range", range.rawValue])
+      arguments: ["stats", "--text", "--range", range.rawValue]
+        + (profile.map { ["--profile", $0] } ?? []))
     return String(decoding: data, as: UTF8.self)
   }
 

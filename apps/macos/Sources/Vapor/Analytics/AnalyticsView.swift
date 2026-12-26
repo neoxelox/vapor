@@ -11,20 +11,25 @@ struct AnalyticsView: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      if let question = viewModel.openAnswer, case .summary(let summary) = content,
-        let answer = summary.answer(to: question)
-      {
+      if let question = viewModel.openAnswer, let answer = answer(to: question) {
         PageHeader(
           viewModel.wording(of: question),
           back: (viewModel.localized("nav_analytics"), { viewModel.openAnswer = nil })
         ) {
           rangePicker
         }
-        AnswerPage(viewModel: viewModel, question: question, answer: answer, summary: summary)
+        switch answer {
+        case .reading:
+          reading
+        case .known(let answer, let summary):
+          AnswerPage(viewModel: viewModel, question: question, answer: answer, summary: summary)
+        }
       } else {
         PageHeader(viewModel.localized("nav_analytics")) {
-          if hasNumbers {
+          if viewModel.offersStatsRanges {
             rangePicker
+          }
+          if hasNumbers {
             exportButton
           }
         }
@@ -47,14 +52,34 @@ struct AnalyticsView: View {
     if case .summary = content { true } else { false }
   }
 
+  private enum OpenAnswer {
+    case reading
+    case known(StatsSummary.Answer, StatsSummary)
+  }
+
+  /// An open answer stays open while another time is read, and goes when
+  /// that time has none.
+  private func answer(to question: StatsSummary.Question) -> OpenAnswer? {
+    switch content {
+    case .reading: .reading
+    case .summary(let summary):
+      summary.answer(to: question).map { .known($0, summary) }
+    case .noProfile, .unreadable, .learning: nil
+    }
+  }
+
+  private var reading: some View {
+    ProgressView()
+      .controlSize(.small)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
   @ViewBuilder private var page: some View {
     switch content {
     case .noProfile:
       message(.folder, "no_profile_title", viewModel.localized("setup_no_profile_detail"))
     case .reading:
-      ProgressView()
-        .controlSize(.small)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      reading
     case .unreadable(let reason):
       message(.warning, "analytics_unreadable_title", reason)
     case .learning:
@@ -89,7 +114,7 @@ struct AnalyticsView: View {
       }
       if summary.running == false {
         SettingsCaption(
-          text: viewModel.localized("stats_not_running"),
+          text: viewModel.notRunningText(summary),
           identifier: AccessibilityID.Analytics.notRunning)
       }
       ActionFailureNotice(viewModel: viewModel, actions: [.exportStats])
@@ -223,10 +248,15 @@ private struct StripEnds: View {
   @ObservedObject var viewModel: AppShellViewModel
   let summary: StatsSummary
   let first: Int64
+  /// Young days have empty room at the start of their bars, and nothing
+  /// happened there that a time could name.
+  var hasEmptyStart = false
 
   var body: some View {
     HStack {
-      Text(viewModel.start(of: summary, at: first))
+      if !hasEmptyStart {
+        Text(viewModel.start(of: summary, at: first))
+      }
       Spacer()
       Text(
         viewModel.localized(
@@ -357,7 +387,8 @@ private struct AnswerChart: View {
 
   var body: some View {
     let text = { (value: Double) in viewModel.text(value, of: question) }
-    let time = { (at: Int64) in viewModel.time(of: at, in: summary) }
+    let step = answer.series.count > 1 ? answer.series[1].at - answer.series[0].at : nil
+    let time = { (at: Int64) in viewModel.time(of: at, in: summary, step: step) }
     let isWarning = answer.state == .look
     switch question {
     case .speed, .impact:
@@ -380,10 +411,13 @@ private struct AnswerPage: View {
   let answer: StatsSummary.Answer
   let summary: StatsSummary
 
+  private var isToday: Bool { summary.range == StatsRange.today.rawValue }
+
   var body: some View {
     let words = viewModel.words(for: answer, to: question, in: summary)
     let parts = viewModel.parts(of: answer, to: question)
-    let second = answer.second.flatMap { second in
+    // With no first value the second one is the answer already.
+    let second = (answer.value == nil ? nil : answer.second).flatMap { second in
       second.value.flatMap { value in
         viewModel.title(ofSecond: second.id).map { (second.id, $0, value) }
       }
@@ -405,7 +439,10 @@ private struct AnswerPage: View {
         )
         .padding(.top, Design.Space.large)
         if let first = answer.series.first {
-          StripEnds(viewModel: viewModel, summary: summary, first: first.at)
+          StripEnds(
+            viewModel: viewModel, summary: summary, first: first.at,
+            hasEmptyStart: (question == .slowed || question == .data)
+              && Bars.hasEmptyStart(answer.series.count, isDense: isToday))
         }
       }
       .padding(Design.Space.large)

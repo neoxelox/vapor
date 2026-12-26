@@ -65,8 +65,12 @@ struct TrashRow: View {
   private var reason: String? {
     switch item.reason {
     case "": nil
-    case VaporConstants.Trash.reasonCloudDelete: viewModel.localized("trash_reason_cloud_delete")
-    case VaporConstants.Trash.reasonMirrorDelete: viewModel.localized("trash_reason_mirror_delete")
+    case VaporConstants.Trash.reasonCloudDelete:
+      viewModel.localized(
+        "trash_reason_cloud_delete", forKind: viewModel.selectedProfile?.providerKind)
+    case VaporConstants.Trash.reasonMirrorDelete:
+      viewModel.localized(
+        "trash_reason_mirror_delete", forKind: viewModel.selectedProfile?.providerKind)
     case VaporConstants.Trash.reasonConflict: viewModel.localized("trash_reason_conflict")
     case VaporConstants.Trash.reasonReplaced: viewModel.localized("trash_reason_replaced")
     case let other: other

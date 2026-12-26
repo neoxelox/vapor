@@ -60,6 +60,12 @@ extension AppShellViewModel {
     }
   }
 
+  /// The way back from a page of Settings. A second click can come while the
+  /// page slides away, and it finds nothing to leave.
+  public func leaveSettingsPage() {
+    _ = settingsPath.popLast()
+  }
+
   /// Settings is gone from the screen: what it read is old the next time.
   /// The confirmations and the mirror counts come from the daemon, and
   /// stay.
@@ -213,13 +219,13 @@ extension AppShellViewModel {
 
   /// One sentence about a mode.
   public func modeDetail(_ mode: String, providerKind: String?) -> String {
-    let key =
-      switch mode {
-      case VaporConstants.SyncModes.pullOnly: "setup_mode_pull_only_detail"
-      case VaporConstants.SyncModes.pushOnly: "setup_mode_push_only_detail"
-      default: "setup_mode_two_way_detail"
-      }
-    return localized(key, forKind: providerKind)
+    switch mode {
+    case VaporConstants.SyncModes.pullOnly:
+      localized("setup_mode_pull_only_detail", forKind: providerKind)
+    case VaporConstants.SyncModes.pushOnly:
+      localized("setup_mode_push_only_detail", forKind: providerKind)
+    default: localized("setup_mode_two_way_detail")
+    }
   }
 
   /// The question before a one-way mode, by the folder that becomes a

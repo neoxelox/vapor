@@ -57,6 +57,15 @@ extension AppShellViewModel {
     return summary.verdict.isLearning ? .learning : .summary(summary)
   }
 
+  /// The page offers another time also while it reads one and when a read
+  /// failed: that is the way back.
+  public var offersStatsRanges: Bool {
+    switch analyticsContent {
+    case .reading, .unreadable, .summary: selectedProfile != nil
+    case .noProfile, .learning: false
+    }
+  }
+
   /// The files that synced today, for Home. `nil` while none did.
   public var today: StatsSummary.Files? {
     guard let profile = selectedProfile,
@@ -132,10 +141,13 @@ extension AppShellViewModel {
 
   /// Hands over the numbers as a short text. The clipboard is work of a
   /// view.
+  ///
+  /// They are the ones that the page shows, of one profile and one time.
   public func copyStats(_ copy: @escaping @MainActor (String) -> Void) {
     let range = statsRange
+    let profile = selectedProfile?.id
     perform(.exportStats, on: Self.statsQueue) {
-      try $0.statsText(range)
+      try $0.statsText(range, profile: profile)
     } completion: { result in
       if case .success(let text) = result {
         copy(text)
@@ -154,8 +166,12 @@ extension AppShellViewModel {
     let key = "stats_verdict_\(verdict.code.replacingOccurrences(of: "-", with: "_"))"
     let number = { (name: String) in verdict.number(name) ?? 0 }
     switch verdict.code {
-    case "all-well", "bad-connection", "slow-bytes", "did-not-run", "paused":
+    case "all-well", "slow-bytes", "did-not-run", "paused":
       return Headline(title: localized(key), detail: localized("\(key)_detail"))
+    case "bad-connection":
+      return Headline(
+        title: localized(key),
+        detail: localized("\(key)_detail", forKind: selectedProfile?.providerKind))
     case "held-back":
       return Headline(
         title: localized(verdict.needsALook ? "stats_verdict_other" : "stats_verdict_all_well"),
@@ -187,27 +203,30 @@ extension AppShellViewModel {
         title: times == 1 ? localized("\(key)_one") : localized("\(key)_format", times),
         detail: localized("\(key)_detail"))
     case "cloud-refuses":
-      let cloud =
-        selectedProfile.map { providerName(forKind: $0.providerKind) }
-        ?? localized("stats_the_cloud")
+      let provider = selectedProfile?.providerKind
+      let title = localized(key, forKind: provider)
       guard let since = verdict.number("since"), let until = verdict.number("until") else {
-        return Headline(
-          title: localized(key), detail: localized("\(key)_now_detail_format", cloud))
+        return Headline(title: title, detail: localized("\(key)_now_detail", forKind: provider))
+      }
+      // Only the hours of one day say when it was.
+      let hours = [since, until].map { hour(of: Int64($0)) }
+      guard statsRange == .today, hours[0] != hours[1] else {
+        return Headline(title: title, detail: localized("\(key)_past_detail", forKind: provider))
       }
       return Headline(
-        title: localized(key),
-        detail: localized(
-          "\(key)_detail_format", cloud, hour(of: Int64(since)), hour(of: Int64(until))))
+        title: title,
+        detail: localized("\(key)_detail_format", forKind: provider, hours[0], hours[1]))
     case "many-retries":
       switch verdict.cause {
       case "cloud-limit":
         return Headline(
-          title: localized("stats_verdict_cloud_refuses"),
+          title: localized("stats_verdict_cloud_refuses", forKind: selectedProfile?.providerKind),
           detail: localized("\(key)_cloud_limit_detail"))
       case "connection":
         return Headline(
           title: localized("stats_verdict_bad_connection"),
-          detail: localized("stats_verdict_bad_connection_detail"))
+          detail: localized(
+            "stats_verdict_bad_connection_detail", forKind: selectedProfile?.providerKind))
       default:
         return Headline(title: localized(key), detail: localized("\(key)_detail"))
       }
@@ -246,9 +265,18 @@ extension AppShellViewModel {
     for answer: StatsSummary.Answer, to question: StatsSummary.Question, in summary: StatsSummary
   ) -> Headline {
     let value = answer.value ?? 0
+    let provider = selectedProfile?.providerKind
     switch question {
     case .speed:
-      return Headline(title: duration(value), detail: localized("stats_speed_detail"))
+      // A profile that only takes files has no save. What it has is the way
+      // back.
+      guard answer.value != nil else {
+        return Headline(
+          title: duration(answer.second?.value ?? 0),
+          detail: localized("stats_speed_from_cloud_detail", forKind: provider))
+      }
+      return Headline(
+        title: duration(value), detail: localized("stats_speed_detail", forKind: provider))
     case .impact:
       return Headline(title: percent(value), detail: localized("stats_impact_detail"))
     case .slowed:
@@ -273,19 +301,30 @@ extension AppShellViewModel {
     }
   }
 
-  /// "It may use 15%".
+  /// "Up to 15%", with the higher limit for the time in which nobody uses
+  /// this Mac when that is on.
   public func limitText(_ limit: Double) -> String {
-    localized("stats_limit_format", percent(limit))
+    guard limitSettings.usesIdleBoost, Double(limitSettings.awayCpuPercent) > limit else {
+      return localized("stats_limit_format", percent(limit))
+    }
+    return localized(
+      "stats_limit_away_format", percent(limit), percent(Double(limitSettings.awayCpuPercent)))
+  }
+
+  /// What the page says while Vapor is off: the numbers are old then, and it
+  /// says from when they are.
+  public func notRunningText(_ summary: StatsSummary) -> String {
+    summary.lastCountedAt.map {
+      localized("stats_not_running_since_format", time(of: $0, in: summary))
+    } ?? localized("stats_not_running")
   }
 
   /// A part that this build does not know shows by the word that stands
   /// for all others.
   public func name(ofPart id: String, of question: StatsSummary.Question) -> String {
     let key = "stats_part_\(question.rawValue)_\(id.replacingOccurrences(of: "-", with: "_"))"
-    if id == "cloud-limit", let profile = selectedProfile {
-      return providerName(forKind: profile.providerKind)
-    }
-    return localization.has(key) ? localized(key) : localized("stats_part_other")
+    return localized(
+      localization.has(key) ? key : "stats_part_other", forKind: selectedProfile?.providerKind)
   }
 
   public func title(of range: StatsRange) -> String { localized("stats_range_\(range.rawValue)") }
@@ -342,11 +381,17 @@ extension AppShellViewModel {
       .formatted(.dateTime.hour().locale(locale))
   }
 
-  /// When a step of a chart was: an hour of today, else a day.
-  public func time(of milliseconds: Int64, in summary: StatsSummary) -> String {
+  /// When a step of a chart was: an hour of today, else a day. A day with
+  /// several steps has the hour too.
+  public func time(
+    of milliseconds: Int64, in summary: StatsSummary, step: Int64? = nil
+  ) -> String {
     let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000)
+    let isPartOfADay = step.map { $0 < 20 * 3_600_000 } ?? false
     return switch StatsRange(rawValue: summary.range) {
     case .today: hour(of: milliseconds)
+    case .week where isPartOfADay:
+      date.formatted(.dateTime.weekday(.wide).hour().locale(locale))
     case .week: date.formatted(.dateTime.weekday(.wide).locale(locale))
     case .month, nil: date.formatted(.dateTime.day().month(.abbreviated).locale(locale))
     }
@@ -366,7 +411,8 @@ extension AppShellViewModel {
   public func title(ofSecond id: String) -> String? {
     switch id {
     case "memory": localized("stats_second_memory")
-    case "cloud-to-device": localized("stats_second_cloud_to_device")
+    case "cloud-to-device":
+      localized("stats_second_cloud_to_device", forKind: selectedProfile?.providerKind)
     default: nil
     }
   }

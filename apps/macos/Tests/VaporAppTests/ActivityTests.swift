@@ -366,7 +366,7 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
   }
 
   let up = try run([file(1, "a.txt"), file(2, "a.txt", action: .changed), file(3, "b.txt")])
-  #expect(app.viewModel.title(of: up, locale: english) == "2 files to the cloud")
+  #expect(app.viewModel.title(of: up, locale: english) == "2 files to the disk")
   #expect(app.viewModel.actions(of: up, locale: english) == "2 added and 1 changed")
 
   let down = try run([
@@ -423,7 +423,8 @@ func aKindThatThisBuildDoesNotKnowHasItsNameAndAGeneralIcon() throws {
   for kind in VaporConstants.TimelineKind.allCases {
     let known = ActivityKind(kind.rawValue)
     let key = try #require(known.titleKey)
-    #expect(app.viewModel.localized(key) != key, "the catalog has no \(key)")
+    #expect(
+      app.viewModel.localized(key, forKind: nil) != key, "the catalog has no \(key)")
   }
 
   let unknown = ActivityKind("folder-moved")

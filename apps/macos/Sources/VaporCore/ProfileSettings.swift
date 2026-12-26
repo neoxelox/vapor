@@ -242,6 +242,8 @@ public struct LimitSettings: Equatable, Sendable {
   /// `nil` is automatic: the throttle sets the number.
   public var concurrentTransfers: Int?
   public var usesIdleBoost: Bool
+  /// The share of the processor while nobody uses this Mac.
+  public var awayCpuPercent: Int
 
   public init(limits: JSONValue?, idleBoost: JSONValue?) {
     let keys = VaporConstants.ResourceLimits.self
@@ -251,6 +253,9 @@ public struct LimitSettings: Equatable, Sendable {
     concurrentTransfers = limits.integer(keys.concurrentTransfers)
     usesIdleBoost =
       idleBoost.bool(VaporConstants.IdleBoost.enabled) ?? VaporConstants.IdleBoost.defaultEnabled
+    awayCpuPercent =
+      idleBoost.integer(VaporConstants.IdleBoost.cpuPercent)
+      ?? VaporConstants.IdleBoost.defaultCpuPercent
   }
 }
 

@@ -99,13 +99,12 @@ extension AppShellViewModel {
     if run.mayHaveOlderFiles {
       what = localized("activity_run_at_least_format", what)
     }
-    let key =
-      switch run.directions {
-      case [.up]: "activity_run_up_format"
-      case [.down]: "activity_run_down_format"
-      default: "activity_run_both_format"
-      }
-    return localized(key, what)
+    return switch run.directions {
+    case [.up]:
+      localized("activity_run_up_format", forKind: selectedProfile?.providerKind, what)
+    case [.down]: localized("activity_run_down_format", what)
+    default: localized("activity_run_both_format", what)
+    }
   }
 
   /// What the files of a run did, such as "5 added and 1 removed".

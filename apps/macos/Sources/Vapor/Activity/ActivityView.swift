@@ -314,7 +314,10 @@ private struct ActivityRow: View {
   }
 
   private func title(of kind: ActivityKind) -> String {
-    let name = kind.titleKey.map(viewModel.localized) ?? event.kind
+    let name =
+      kind.titleKey.map {
+        viewModel.localized($0, forKind: viewModel.selectedProfile?.providerKind)
+      } ?? event.kind
     return event.isOfTheWholeDaemon && (viewModel.profileSelection.profiles?.count ?? 0) > 1
       ? viewModel.localized("activity_all_profiles_format", name) : name
   }

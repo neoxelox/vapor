@@ -212,7 +212,9 @@ private struct UninstallQuestion {
     case Words.keptLocalFolder:
       return viewModel.localized("uninstall_kept_local_folder_format", place)
     case Words.keptCloudFolder:
-      return viewModel.localized("uninstall_kept_cloud_folder_format", place)
+      return viewModel.localized(
+        "uninstall_kept_cloud_folder_format",
+        forKind: viewModel.settingsProfiles.first { $0.id == kept.profileId }?.providerKind, place)
     case Words.keptTrash where kept.reason != nil:
       return viewModel.localized("uninstall_kept_trash_unread_format", place)
     case Words.keptTrash:

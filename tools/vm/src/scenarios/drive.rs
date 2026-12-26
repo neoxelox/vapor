@@ -23,6 +23,7 @@ use super::settings::{ACCOUNT, CANCEL, CONFIRM, DEFAULT, QUESTION, profile_row, 
 use super::setup::{
     ADVANCED, CLOUD_PATH, CLOUD_RESULT, LOCAL_PATH, LOCAL_RESULT, exists, expect_go_on, go_on,
     home, is_new, open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
+    wait_step_of_drive,
 };
 use super::window::wait_profile_state;
 use crate::account::TestAccount;
@@ -318,7 +319,7 @@ fn setup(ctx: &mut Ctx) -> Result<(), Failure> {
     set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
 
-    wait_step(ctx, "setup_cloud_title_format", &[GOOGLE_DRIVE])?;
+    wait_step_of_drive(ctx, "setup_cloud_title")?;
     open_folder(ctx, account.folder(), &format!("/{}", account.folder()))?;
     open_folder(ctx, ID, &root)?;
     // A file named so would be the first row.

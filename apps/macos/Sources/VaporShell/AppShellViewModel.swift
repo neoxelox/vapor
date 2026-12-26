@@ -242,7 +242,9 @@ public final class AppShellViewModel: ObservableObject {
     let label =
       waits
       ? localized(SyncSurfaceState.needsYou.labelLocalizationKey)
-      : label(of: state.syncState, cause: state.cause, blockedFiles: state.blockedFiles)
+      : label(
+        of: state.syncState, cause: state.cause, blockedFiles: state.blockedFiles,
+        providerKind: state.worstProfile?.providerKind)
     return localized("menubar_item_title_format", localized("app_title"), label)
   }
 
@@ -275,14 +277,17 @@ public final class AppShellViewModel: ObservableObject {
   /// The name of the state of one profile, for a row or a mark next to
   /// its name.
   public func stateLabel(of profile: ProfileState) -> String {
-    label(of: profile.syncState, cause: profile.cause, blockedFiles: profile.blockedFiles)
+    label(
+      of: profile.syncState, cause: profile.cause, blockedFiles: profile.blockedFiles,
+      providerKind: profile.providerKind)
   }
 
   func label(
-    of syncState: SyncSurfaceState, cause: StateCause? = nil, blockedFiles: UInt64?
+    of syncState: SyncSurfaceState, cause: StateCause? = nil, blockedFiles: UInt64?,
+    providerKind: String? = nil
   ) -> String {
     if cause == .cloudIsAway, syncState != .filesCannotSync {
-      return localized("headline_cloud_away")
+      return localized("headline_cloud_away", forKind: providerKind)
     }
     guard syncState == .filesCannotSync else {
       return localized(syncState.labelLocalizationKey)
@@ -317,6 +322,22 @@ public final class AppShellViewModel: ObservableObject {
 
   public func localized(_ key: String, _ arguments: CVarArg...) -> String {
     localization.formatted(key, arguments)
+  }
+
+  /// A text that names the cloud, for a profile of the provider `kind`:
+  /// "the disk", "Google Drive", or "the cloud" with no profile.
+  public func localized(
+    _ key: String, forKind kind: String?, _ arguments: CVarArg...
+  ) -> String {
+    let place = CloudPlace(providerKind: kind)
+    return arguments.isEmpty
+      ? localization.text(key, about: place)
+      : localization.formatted(key, about: place, arguments)
+  }
+
+  public func localized(_ sentence: CatalogSentence, forKind kind: String?) -> String {
+    localization.formatted(
+      sentence.key, about: CloudPlace(providerKind: kind), sentence.values.map { $0 as CVarArg })
   }
 
   public func localized(_ sentence: CatalogSentence) -> String {

@@ -13,6 +13,7 @@ public struct QuestionWords: Equatable, Sendable {
 extension AppShellViewModel {
   public func words(for question: OpenQuestion) -> QuestionWords {
     let name = question.path.map(Self.name(of:)) ?? ""
+    let provider = providerKind(of: question)
     switch question.kind {
     case VaporConstants.Decision.conflict:
       return words(forConflict: question, name: name)
@@ -22,17 +23,18 @@ extension AppShellViewModel {
       }
       return QuestionWords(
         title: localized(
-          isFolderHere ? "question_type_folder_format" : "question_type_file_format", name),
+          isFolderHere ? "question_type_folder_format" : "question_type_file_format",
+          forKind: provider, name),
         detail: localized("question_type_detail"))
     case VaporConstants.Decision.unsyncableName:
       if question.isAboutTwoInTheCloud {
         return QuestionWords(
-          title: localized("question_name_twice_format", name),
+          title: localized("question_name_twice_format", forKind: provider, name),
           detail: localized("question_name_twice_detail"))
       }
       if let other = question.nameInTheWay {
         return QuestionWords(
-          title: localized("question_name_taken_format", other),
+          title: localized("question_name_taken_format", forKind: provider, other),
           detail: localized("question_name_taken_detail_format", name))
       }
       return QuestionWords(
@@ -49,9 +51,11 @@ extension AppShellViewModel {
     case VaporConstants.Decision.rootMissing:
       return QuestionWords(
         title: localized("question_missing_format", folderName(of: question)),
-        detail: localized(
-          question.isAboutTheCloudFolder ? "question_missing_cloud" : "question_missing_mac",
-          forKind: profileSelection.profiles?.first { $0.id == question.profileId }?.providerKind))
+        detail: !question.isAboutTheCloudFolder
+          ? localized("question_missing_mac")
+          : CloudPlace(providerKind: provider) == .disk
+            ? localized("question_missing_disk")
+            : localized("question_missing_cloud", forKind: provider))
     case VaporConstants.Decision.rootReplaced:
       return QuestionWords(
         title: localized("question_replaced_format", folderName(of: question)),
@@ -82,6 +86,10 @@ extension AppShellViewModel {
   }
 
   /// The sync folder that a question is about.
+  public func providerKind(of question: OpenQuestion) -> String? {
+    profileSelection.profiles?.first { $0.id == question.profileId }?.providerKind
+  }
+
   private func folderName(of question: OpenQuestion) -> String {
     let profile = profileSelection.profiles?.first { $0.id == question.profileId }
     let path =
@@ -128,7 +136,7 @@ extension AppShellViewModel {
   /// The daemon words an answer for every system and every provider: "This
   /// Device", and "the Cloud". The app knows both better.
   public func title(of option: OpenQuestion.Option, in question: OpenQuestion) -> String {
-    let kind = profileSelection.profiles?.first { $0.id == question.profileId }?.providerKind
+    let kind = providerKind(of: question)
     switch question.kind {
     case VaporConstants.Decision.typeMismatch where question.isFolderOnThisDevice != nil:
       let isLocal = option.key == VaporConstants.Decision.preferLocal
@@ -136,7 +144,9 @@ extension AppShellViewModel {
         return option.label
       }
       let what = question.isFolder(onThisDevice: isLocal) ? "folder" : "file"
-      return localized("answer_keep_\(isLocal ? "mac" : "cloud")_\(what)", forKind: kind)
+      return isLocal
+        ? localized("answer_keep_mac_\(what)")
+        : localized("answer_keep_cloud_\(what)", forKind: kind)
     case VaporConstants.Decision.conflict where question.options.count > 1:
       guard let version = question.version(keptBy: option) else {
         return option.label
@@ -159,11 +169,7 @@ extension AppShellViewModel {
   public func origin(of version: ConflictVersion, in question: OpenQuestion) -> String {
     switch version.device {
     case nil:
-      let kind =
-        profileSelection.profiles?.first { $0.id == question.profileId }?.providerKind ?? ""
-      return VaporConstants.Provider.isFolderOnADisk(kind)
-        ? localized("origin_cloud_folder")
-        : localized("origin_cloud_format", providerName(forKind: kind))
+      return localized("origin_cloud", forKind: providerKind(of: question))
     case VaporConstants.Decision.replacedVersion:
       return localized("origin_replaced")
     case let device? where device == configuration.deviceId:

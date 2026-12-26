@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import VaporTestSupport
 
+@testable import Vapor
 @testable import VaporCore
 @testable import VaporShell
 
@@ -46,7 +47,7 @@ func eachVerdictHasShortWordsOfItsOwn() throws {
     app.viewModel.headline(of: forTheMac).detail?.hasSuffix("to go easy on this Mac.") == true)
   let refused = try verdict(
     "many-retries", values: #"{"failedTries": 40, "cause": "cloud-limit"}"#)
-  #expect(app.viewModel.headline(of: refused).title == "A busy cloud")
+  #expect(app.viewModel.headline(of: refused).title == "The cloud is busy")
   let noRoom = try verdict("held-back", values: #"{"cause": "no-room", "seconds": 90}"#)
   #expect(app.viewModel.headline(of: noRoom).detail == "Some files took a little longer.")
 
@@ -169,4 +170,161 @@ func aVerdictThatNeedsALookNeverSaysThatAllIsWell() throws {
   #expect(app.viewModel.headline(of: refused).detail?.contains("The cloud") == true)
   #expect(app.viewModel.title(ofSecond: "a-later-one") == nil)
   #expect(app.viewModel.title(ofSecond: "memory") != nil)
+}
+
+@MainActor
+private func show(_ provider: String, in app: AppFixture, also others: [String] = []) {
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample(profiles: (["home"] + others).map { .sample(id: $0) }),
+      profiles: (["home"] + others).map {
+        SyncProfile(id: $0, name: $0, providerKind: provider)
+      }, questions: nil))
+}
+
+/// "From 12 PM to 12 PM" would be a week. Only the hours of today say when
+/// it was.
+@MainActor
+@Test
+func aBusyCloudNamesTheHoursOfTodayOnly() throws {
+  let app = try AppFixture()
+  show("gdrive", in: app)
+  let hour: Int64 = 3_600_000
+  let noon =
+    Int64(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000) + 12 * hour
+  func detail(from since: Int64, to until: Int64) throws -> String? {
+    app.viewModel.headline(
+      of: try verdict("cloud-refuses", values: #"{"since": \#(since), "until": \#(until)}"#)
+    ).detail
+  }
+
+  app.viewModel.statsRange = .today
+  let today = try #require(try detail(from: noon, to: noon + 2 * hour))
+  #expect(today.hasPrefix("Google Drive slowed Vapor down from "))
+  #expect(try detail(from: noon, to: noon) == "Google Drive slowed Vapor down for a while.")
+  app.viewModel.statsRange = .week
+  #expect(
+    try detail(from: noon - 96 * hour, to: noon) == "Google Drive slowed Vapor down for a while.")
+}
+
+/// Every way to another profile reads its numbers at once, and so does a
+/// look at the daemon that failed.
+@MainActor
+@Test
+func theStatisticsFollowTheProfileAndAFailedLook() async throws {
+  let app = try AppFixture()
+  app.controller.statsAnswer = try summary()
+  show("gdrive", in: app, also: ["work"])
+  await readStats(app)
+  func reads(after change: () -> Void) async -> [String] {
+    app.controller.operations = []
+    change()
+    await app.settle(AppShellViewModel.statsQueue)
+    return app.controller.operations.filter { $0.hasPrefix("stats(") }
+  }
+
+  #expect(await reads { app.viewModel.openMainWindow(onProfile: "work") } == ["stats(week work)"])
+  #expect(await reads { app.viewModel.selectProfile("home") } == ["stats(week home)"])
+  #expect(
+    await reads {
+      app.viewModel.applyFailedReading(VaporCLIServiceError.timedOut(arguments: [], seconds: 1))
+    }
+      == ["stats(week home)"])
+}
+
+/// The choice of the time is the way back, so it stays while a time is read
+/// and when it could not be read.
+@MainActor
+@Test
+func theTimesStayWhileOneIsReadAndWhenItFails() async throws {
+  let app = try AppFixture()
+  #expect(!app.viewModel.offersStatsRanges, "there is no profile yet")
+  show("gdrive", in: app)
+  #expect(app.viewModel.offersStatsRanges)
+  app.controller.statsAnswer = nil
+  await readStats(app)
+  #expect(app.viewModel.offersStatsRanges)
+  app.controller.statsAnswer = try summary()
+  await readStats(app)
+  #expect(app.viewModel.offersStatsRanges)
+}
+
+@MainActor
+@Test
+func theLimitNamesTheHigherOneForAMacThatNobodyUses() throws {
+  let app = try AppFixture(vaporJSON: #"{"idleBoost": {"cpuPercent": 60}}"#)
+  #expect(app.viewModel.limitText(15) == "Up to 15%, 60% when you’re away")
+  #expect(app.viewModel.limitText(80) == "Up to 80%", "the other one is lower")
+  let off = try AppFixture(vaporJSON: #"{"idleBoost": {"enabled": false}}"#)
+  #expect(off.viewModel.limitText(15) == "Up to 15%")
+}
+
+/// A profile that only takes files has no save, so its speed is the one from
+/// the cloud, and no tile is without a number for ever.
+@MainActor
+@Test
+func theSpeedOfAProfileThatOnlyTakesFilesIsTheWayBack() throws {
+  let app = try AppFixture()
+  show("gdrive", in: app)
+  func stats(_ second: String) throws -> StatsSummary {
+    try JSONDecoder().decode(
+      StatsSummary.self,
+      from: Data(
+        #"""
+        {"range": "week", "running": false,
+         "verdict": {"state": "healthy", "code": "all-well", "text": "Fine."},
+         "answers": [{"id": "speed", "state": "good", "value": null,
+           "series": [{"at": 3600000, "value": 4}, {"at": 7200000, "value": null}],
+           "second": {"id": "cloud-to-device", "value": \#(second)}}]}
+        """#.utf8))
+  }
+
+  let pulls = try stats("13")
+  let answer = try #require(pulls.answer(to: .speed))
+  let words = app.viewModel.words(for: answer, to: .speed, in: pulls)
+  #expect(words.title == "13 seconds")
+  #expect(words.detail == "from Google Drive to this Mac")
+  #expect(try stats("null").answer(to: .speed) == nil)
+
+  // Numbers of a Vapor that is off are old, and the page says from when.
+  #expect(pulls.lastCountedAt == 3_600_000)
+  #expect(app.viewModel.notRunningText(pulls).hasPrefix("Vapor is off. The last numbers are from "))
+  #expect(app.viewModel.notRunningText(try summary()) == "Vapor is off.")
+}
+
+/// Four steps of one day are told apart, and a step of a whole day has no
+/// hour.
+@MainActor
+@Test
+func aStepOfAPartOfADayHasItsHour() throws {
+  let app = try AppFixture()
+  var week = try summary()
+  week.range = StatsRange.week.rawValue
+  let noon =
+    Int64(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000) + 43_200_000
+  let day = app.viewModel.time(of: noon, in: week, step: 86_400_000)
+  let part = app.viewModel.time(of: noon, in: week, step: 21_600_000)
+  #expect(part != day && part.hasPrefix(day.prefix(3)))
+}
+
+@MainActor
+@Test
+func theCopyIsOfTheProfileAndTheTimeOnThePage() async throws {
+  let app = try AppFixture()
+  show("gdrive", in: app, also: ["work"])
+  app.viewModel.selectProfile("work")
+  app.controller.operations = []
+  app.viewModel.copyStats { _ in }
+  await app.settle(AppShellViewModel.statsQueue)
+  #expect(app.controller.operations.contains("statsText(week work)"))
+}
+
+/// The first bars of a day stand at the right, and no time names the empty
+/// room at their left.
+@Test
+func aYoungDayHasEmptyRoomAtTheStartOfItsBars() {
+  #expect(Bars.hasEmptyStart(9, isDense: true))
+  #expect(!Bars.hasEmptyStart(20, isDense: true))
+  #expect(!Bars.hasEmptyStart(7, isDense: false), "a week fills the width")
 }

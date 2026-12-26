@@ -69,6 +69,7 @@ extension AppShellViewModel {
   ) {
     if profile != nil || !isMainWindowOpen {
       profileSelection.open(on: profile, states: state.profiles)
+      readStats()
     }
     if let pane {
       selectedPane = panes.contains(pane) ? pane : panes.first

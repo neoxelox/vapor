@@ -212,6 +212,7 @@ extension AppShellViewModel {
       return
     }
     readActivity()
+    readStats()
     readDiagnosticsAfterFailedReading()
     readOpenQuestions()
     readTrash()

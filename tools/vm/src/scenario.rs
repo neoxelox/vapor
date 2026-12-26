@@ -134,7 +134,46 @@ impl Scenario {
 /// shows and not with a sentence written into the scenario.
 #[derive(Clone, Debug, Default)]
 pub struct Copy {
+    /// For a profile with a folder on a disk, as nearly every scenario has.
     strings: BTreeMap<String, String>,
+    /// For a profile with Google Drive.
+    of_drive: BTreeMap<String, String>,
+}
+
+/// The tokens that stand in the catalog where a text names the cloud, and the
+/// words of the app for them (`CloudPlace` in `VaporCore`): for a folder on a
+/// disk, and for Google Drive.
+const CLOUD_TOKENS: [(&str, &str, &str); 4] = [
+    ("{cloud}", "the disk", "Google Drive"),
+    ("{in cloud}", "on the disk", "in Google Drive"),
+    ("{Cloud}", "the Disk", "Google Drive"),
+    ("{In Cloud}", "On the Disk", "In Google Drive"),
+];
+
+fn with_the_words(texts: &BTreeMap<String, String>, is_drive: bool) -> BTreeMap<String, String> {
+    let fill = |text: &String| {
+        CLOUD_TOKENS
+            .iter()
+            .fold(text.clone(), |text, (token, disk, drive)| {
+                let words = if is_drive { drive } else { disk };
+                let mut start = words.chars();
+                let upper: String = start
+                    .next()
+                    .into_iter()
+                    .flat_map(char::to_uppercase)
+                    .chain(start)
+                    .collect();
+                match text.strip_prefix(token) {
+                    Some(rest) => format!("{upper}{rest}"),
+                    None => text,
+                }
+                .replace(token, words)
+            })
+    };
+    texts
+        .iter()
+        .map(|(key, text)| (key.clone(), fill(text)))
+        .collect()
 }
 
 impl Copy {
@@ -142,9 +181,19 @@ impl Copy {
         let path = repo_root.join("assets").join("locales").join("en.json");
         let text = fs::read_to_string(&path)
             .map_err(|error| Failure::new(format!("cannot read {}: {error}", path.display())))?;
+        let texts = serde_json::from_str(&text)?;
         Ok(Self {
-            strings: serde_json::from_str(&text)?,
+            strings: with_the_words(&texts, false),
+            of_drive: with_the_words(&texts, true),
         })
+    }
+
+    /// The same catalog for a profile with Google Drive.
+    pub fn of_drive(&self) -> Self {
+        Self {
+            strings: self.of_drive.clone(),
+            of_drive: self.of_drive.clone(),
+        }
     }
 
     /// The text of `key`. A key the catalog lacks is a failure of the

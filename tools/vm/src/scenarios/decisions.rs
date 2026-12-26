@@ -317,7 +317,7 @@ fn shown_label(option: &Value) -> Result<String, Failure> {
 fn wait_confirmation(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
     if question["kind"] == ONE_WAY_MODE {
         ctx.app()
-            .wait_says(ctx.copy.get("mirror_pull_title_disk")?, Some(CONFIRMATION))?;
+            .wait_says(ctx.copy.get("mirror_pull_title")?, Some(CONFIRMATION))?;
         return ctx
             .app()
             .wait_says(field(question, "question")?, Some(CONFIRMATION));

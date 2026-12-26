@@ -344,7 +344,7 @@ public protocol LaunchAgentControlling {
   func stats(_ range: StatsRange, profile: String?) throws -> StatsSummary
   /// The same as a short text for somebody who helps (`vapor stats
   /// --text`). It names no file, no folder, and no account.
-  func statsText(_ range: StatsRange) throws -> String
+  func statsText(_ range: StatsRange, profile: String?) throws -> String
   /// Every number that Vapor keeps, as a file (`vapor stats --export`).
   func exportStats(to file: URL) throws
   /// What Vapor removed and keeps, of every profile (`vapor trash list
@@ -536,7 +536,7 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
     throw CocoaError(.featureUnsupported)
   }
 
-  public func statsText(_: StatsRange) throws -> String { "" }
+  public func statsText(_: StatsRange, profile _: String?) throws -> String { "" }
 
   public func exportStats(to _: URL) throws {}
 
@@ -824,8 +824,8 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     try launchAgentController.stats(range, profile: profile)
   }
 
-  public func statsText(_ range: StatsRange) throws -> String {
-    try launchAgentController.statsText(range)
+  public func statsText(_ range: StatsRange, profile: String?) throws -> String {
+    try launchAgentController.statsText(range, profile: profile)
   }
 
   public func exportStats(to file: URL) throws {

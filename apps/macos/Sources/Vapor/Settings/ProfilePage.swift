@@ -182,8 +182,7 @@ struct ProfilePage: View {
   private func cloudFolderSheet(_ browser: CloudBrowserModel) -> some View {
     VStack(alignment: .leading, spacing: 14) {
       Text(
-        viewModel.localized(
-          "setup_cloud_title_format", viewModel.providerName(forKind: profile.providerKind))
+        viewModel.localized("setup_cloud_title", forKind: profile.providerKind)
       )
       .font(Design.Font.question)
       CloudFolderBrowserView(

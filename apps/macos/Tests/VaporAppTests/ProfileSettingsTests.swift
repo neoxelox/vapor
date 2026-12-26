@@ -420,7 +420,7 @@ func aRemovalThatIsNotOverIsListedAndReadAgainWithEachLookAtTheDaemon() async th
   #expect(removed.name == "Work")
   #expect(removed.waitsFor == nil)
   let stay = app.viewModel.whereFilesStay(after: removed)
-  #expect(stay == "The files stay in “Work” on this Mac and in “Work” in the cloud.")
+  #expect(stay == "The files stay in “Work” on this Mac and in the other folder, “Work”.")
 
   // Only the folder that is known, and never a word for the other one.
   var known = removed
@@ -1155,4 +1155,15 @@ func theWindowShowsWhatACommandWroteWhileTheAppRan() async throws {
   app.viewModel.settingsAppeared()
 
   #expect(app.viewModel.trashSettings.retentionDays == 14)
+}
+
+/// The page slides away for a moment, and a person can click the arrow again.
+@MainActor
+@Test
+func aSecondClickOnTheWayBackDoesNothing() throws {
+  let app = try AppFixture()
+  app.viewModel.settingsPath = [.help]
+  app.viewModel.leaveSettingsPage()
+  app.viewModel.leaveSettingsPage()
+  #expect(app.viewModel.settingsPath.isEmpty)
 }

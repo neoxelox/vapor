@@ -162,7 +162,17 @@ public struct StatsSummary: Decodable, Equatable, Sendable {
     public var id: String { rawValue }
   }
 
+  /// `nil` when nothing was measured. A profile that only takes files has no
+  /// save, so its answer about the speed has the second value alone.
   public func answer(to question: Question) -> Answer? {
-    answers.first { $0.id == question.rawValue && $0.value != nil }
+    answers.first {
+      $0.id == question.rawValue
+        && ($0.value != nil || question == .speed && $0.second?.value != nil)
+    }
+  }
+
+  /// The start of the last step in which Vapor measured something.
+  public var lastCountedAt: Int64? {
+    (answers.flatMap(\.series) + (files?.series ?? [])).filter { $0.value != nil }.map(\.at).max()
   }
 }

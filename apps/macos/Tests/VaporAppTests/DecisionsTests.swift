@@ -526,5 +526,6 @@ func anAnswerNamesThisMacAndTheDisk() throws {
 
   #expect(
     titles("filesystem") == ["Keep This Mac’s Folder", "Keep the Disk’s File", "Keep Both"])
-  #expect(titles("gdrive") == ["Keep This Mac’s Folder", "Keep the Cloud’s File", "Keep Both"])
+  #expect(
+    titles("gdrive") == ["Keep This Mac’s Folder", "Keep Google Drive’s File", "Keep Both"])
 }

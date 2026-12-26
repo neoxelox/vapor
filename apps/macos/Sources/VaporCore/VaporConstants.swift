@@ -615,7 +615,9 @@ public enum VaporConstants {
 
   public enum IdleBoost {
     public static let enabled = "enabled"
+    public static let cpuPercent = "cpuPercent"
     public static let defaultEnabled = true
+    public static let defaultCpuPercent = 50
   }
 
   public enum TrashSettings {

@@ -255,9 +255,7 @@ struct SetupView: View {
     case .localFolder:
       return viewModel.localized("setup_local_title")
     case .cloudFolder:
-      return flow.provider?.cloudOnDevice == true
-        ? viewModel.localized("setup_cloud_on_device_title")
-        : viewModel.localized("setup_cloud_title_format", providerName)
+      return viewModel.localized("setup_cloud_title", forKind: flow.providerId)
     case .start:
       if flow.oneWay?.declined == true {
         return viewModel.localized("setup_one_way_waits_title")

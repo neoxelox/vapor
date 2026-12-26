@@ -422,8 +422,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     }
   }
 
-  public func statsText(_ range: StatsRange) throws -> String {
-    try record("statsText(\(range.rawValue))")
+  public func statsText(_ range: StatsRange, profile: String?) throws -> String {
+    try record("statsText(\(range.rawValue) \(profile ?? "all"))")
     return "Vapor"
   }
 

@@ -824,7 +824,7 @@ fn activity_of_a_file_alone(ctx: &mut Ctx) -> Result<(), Failure> {
     let detail = ctx
         .copy
         .get("facts_format")?
-        .replacen("%@", ctx.copy.get("file_added_cloud_disk")?, 1)
+        .replacen("%@", ctx.copy.get("file_added_cloud")?, 1)
         .replacen("%@", SIZE.1, 1);
     ctx.app().wait(
         FILE_SIZE,

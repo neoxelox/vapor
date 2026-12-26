@@ -23,6 +23,10 @@ struct Bars: View {
   /// hours of a day are no blocks. The steps end at the right edge.
   private static let leastSteps = 14
 
+  static func hasEmptyStart(_ steps: Int, isDense: Bool) -> Bool {
+    isDense && steps < leastSteps
+  }
+
   var body: some View {
     let top = points.compactMap(\.value).max() ?? 0
     let steps = max(points.count, isDense ? Self.leastSteps : points.count)

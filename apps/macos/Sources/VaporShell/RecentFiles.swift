@@ -101,7 +101,9 @@ extension AppShellViewModel {
       case .moved: "moved"
       case .removed: "removed"
       }
-    return localized("file_\(action)_\(side)", forKind: profile?.providerKind)
+    let key = "file_\(action)_\(side)"
+    return change.direction == .up
+      ? localized(key, forKind: profile?.providerKind) : localized(key)
   }
 
   /// The rows of Activity: the files and what concerns the user,

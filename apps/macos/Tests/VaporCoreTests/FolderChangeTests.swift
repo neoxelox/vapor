@@ -44,7 +44,7 @@ func aFolderChangeSaysWhatTheDaemonDoesWithTheNewPath(
   // Each text is in the catalog, with one `%@` for each value.
   let catalog = VaporLocalizationStore().resolve(languageCode: "en")
   for sentence in [change.title] + sentences {
-    let text = catalog.text(sentence.key)
+    let text = catalog.text(sentence.key, about: .disk)
     #expect(text != sentence.key, "\(sentence.key) is not in the catalog")
     #expect(
       text.components(separatedBy: "%@").count - 1 == sentence.values.count, "\(sentence.key)")

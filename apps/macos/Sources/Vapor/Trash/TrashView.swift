@@ -200,7 +200,10 @@ private struct TrashNotices: View {
       if items.contains(where: \.isPulledOnly) {
         HomeNote(
           icon: .cloud,
-          text: viewModel.localized(keepsACloudItem ? "trash_pull_only_cloud" : "trash_pull_only"),
+          text: keepsACloudItem
+            ? viewModel.localized("trash_pull_only_cloud")
+            : viewModel.localized(
+              "trash_pull_only", forKind: viewModel.selectedProfile?.providerKind),
           identifier: AccessibilityID.Trash.pullOnly)
       }
       ActionFailureNotice(viewModel: viewModel, actions: [.emptyTrash], profile: profile)

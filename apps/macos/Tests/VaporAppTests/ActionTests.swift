@@ -357,7 +357,7 @@ func helpHasTheWordsOfTheDaemonForWhatIsWrong() throws {
   #expect(app.viewModel.helpDetail == "The other files sync.")
   row.cloudIsUnreachable = true
   app.viewModel.apply(reading(.sample(profiles: [row])))
-  #expect(app.viewModel.helpDetail == "Can’t reach the cloud", "no other file syncs now")
+  #expect(app.viewModel.helpDetail == "Can’t reach the disk", "no other file syncs now")
 }
 
 /// The mark says what the words next to it say. The item in the menu bar has

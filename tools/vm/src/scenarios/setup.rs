@@ -193,6 +193,12 @@ pub(super) fn wait_step(ctx: &Ctx, key: &str, values: &[&str]) -> Result<(), Fai
     wait_shows(ctx, TITLE, &text(ctx, key, values)?).map(drop)
 }
 
+/// The same for a text about Google Drive.
+pub(super) fn wait_step_of_drive(ctx: &Ctx, key: &str) -> Result<(), Failure> {
+    let copy = ctx.copy.of_drive();
+    wait_shows(ctx, TITLE, copy.get(key)?).map(drop)
+}
+
 pub(super) fn go_on(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().click(GO_ON, Some(SETUP_WINDOW)).map(drop)
 }
@@ -441,7 +447,7 @@ fn filesystem(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("local-folder")?;
     go_on(ctx)?;
 
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     wait_shows(ctx, MESSAGE, ctx.copy.get("setup_cloud_message")?)?;
     wait_shows(ctx, CLOUD_PATH, &cloud)?;
     wait_shows(ctx, CLOUD_RESULT, &is_new(ctx)?)?;
@@ -483,7 +489,7 @@ fn google_drive(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_local_title", &[])?;
     go_on(ctx)?;
 
-    wait_step(ctx, "setup_cloud_title_format", &["Google Drive"])?;
+    wait_step_of_drive(ctx, "setup_cloud_title")?;
     wait_shows(ctx, CLOUD_PATH, "/Vapor")?;
     // The guest reaches the two hosts of the sign-in only.
     ctx.app().wait(
@@ -679,7 +685,7 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     set_folder(ctx, LOCAL_PATH, &inside, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     let overlap = problem(ctx, &inside, Some(&sync), TWO_WAY, "cloud")?;
     set_folder(ctx, CLOUD_PATH, &sync, CLOUD_RESULT, &overlap)?;
     expect_go_on(ctx, false)?;
@@ -708,7 +714,7 @@ fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_local_title", &[])?;
     set_folder(ctx, LOCAL_PATH, &mistyped, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     let exists = exists(ctx)?;
     set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &exists)?;
     expect_go_on(ctx, true)?;
@@ -728,7 +734,7 @@ fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
 
     set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &exists)?;
     go_on(ctx)?;
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     wait_shows(ctx, CLOUD_RESULT, &exists)?;
     expect_go_on(ctx, true)?;
     ctx.shot("push-only-with-its-folder")?;
@@ -745,7 +751,7 @@ fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_local_title", &[])?;
     set_folder(ctx, LOCAL_PATH, &mistyped, LOCAL_RESULT, &not_made)?;
     go_on(ctx)?;
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     wait_shows(ctx, CLOUD_RESULT, &missing)?;
     ctx.guest.sh_ok(&format!("mkdir \"{mistyped}\""))?;
     ctx.app().click(CHECK_CLOUD_AGAIN, Some(SETUP_WINDOW))?;
@@ -770,7 +776,7 @@ fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_local_title", &[])?;
     set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &exists(ctx)?)?;
     go_on(ctx)?;
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &exists(ctx)?)?;
 
     choose_mode(ctx, PULL_ONLY, "advanced")?;
@@ -779,7 +785,7 @@ fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     let summary = format!(
         "{}: {}",
         ctx.copy.get("profiles_settings_mode_pull_only")?,
-        ctx.copy.get("setup_mode_pull_only_detail_disk")?
+        ctx.copy.get("setup_mode_pull_only_detail")?
     );
     wait_shows(ctx, SUMMARY_MODE, &summary)?;
     ctx.shot("start-with-pull-only")?;
@@ -923,7 +929,7 @@ fn add_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.shot("also-syncs-with")?;
     go_on(ctx)?;
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     let cloud = format!("{home}/VaporTest/photos-cloud");
     set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
@@ -956,7 +962,7 @@ fn add_profile_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     let local = format!("{home}/VaporTest/photos-local");
     set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
-    wait_step(ctx, "setup_cloud_on_device_title", &[])?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;
     ctx.app().wait_gone(SETUP_WINDOW, None)?;
     let written = profiles(ctx)?;

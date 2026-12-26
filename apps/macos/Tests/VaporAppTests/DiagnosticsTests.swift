@@ -657,7 +657,7 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
     ),
     (
       away, .cloudIsAway(reason: watches),
-      "Can’t reach the cloud: \(watches)"
+      "Can’t reach the disk: \(watches)"
     ),
     (
       hot, .doesNotSync(reason: "critical heat"),

@@ -139,9 +139,13 @@ struct SideCards: View {
       .padding(.bottom, 8)
       Text(viewModel.localized(isFolder ? "kind_folder" : "kind_file"))
         .font(.system(size: 14, weight: .semibold))
-      Text(viewModel.localized(isLocal ? "side_mac" : "side_cloud"))
-        .font(Design.Font.note)
-        .foregroundStyle(Color.vaporSecondary)
+      Text(
+        isLocal
+          ? viewModel.localized("side_mac")
+          : viewModel.localized("side_cloud", forKind: viewModel.providerKind(of: question))
+      )
+      .font(Design.Font.note)
+      .foregroundStyle(Color.vaporSecondary)
       AnswerButton(viewModel: viewModel, question: question, option: option)
         .padding(.top, 12)
     }

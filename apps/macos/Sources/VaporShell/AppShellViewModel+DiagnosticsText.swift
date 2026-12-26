@@ -95,7 +95,8 @@ extension AppShellViewModel {
     case .download: localized("diagnostics_action_download")
     case .rename: localized("diagnostics_action_rename")
     case .localDelete: localized("diagnostics_action_local_delete")
-    case .cloudDelete: localized("diagnostics_action_cloud_delete")
+    case .cloudDelete:
+      localized("diagnostics_action_cloud_delete", forKind: selectedProfile?.providerKind)
     case .reconcile: localized("diagnostics_action_reconcile")
     case .compare: localized("diagnostics_action_compare")
     case nil: action
@@ -146,7 +147,8 @@ extension AppShellViewModel {
       return localized("cannot_sync_rules")
     }
     return switch VaporConstants.Work.Action(rawValue: file.action) {
-    case .upload: localized("cannot_sync_upload")
+    case .upload:
+      localized("cannot_sync_upload", forKind: selectedProfile?.providerKind)
     case .download: localized("cannot_sync_download")
     case .rename: localized("cannot_sync_rename")
     case .localDelete, .cloudDelete: localized("cannot_sync_delete")
@@ -206,7 +208,9 @@ extension AppShellViewModel {
     switch hold {
     case .unknown: localized("diagnostics_cannot_sync_hold_unknown")
     case .problem(let reason): localized("diagnostics_cannot_sync_profile_problem_format", reason)
-    case .cloudIsAway(let reason): localized("diagnostics_cannot_sync_cloud_away_format", reason)
+    case .cloudIsAway(let reason):
+      localized(
+        "diagnostics_cannot_sync_cloud_away_format", forKind: selectedProfile?.providerKind, reason)
     case .doesNotSync(let reason?) where !reason.isEmpty:
       localized("diagnostics_cannot_sync_profile_waits_format", reason)
     case .doesNotSync: localized("diagnostics_cannot_sync_profile_waits")

@@ -67,8 +67,8 @@ private struct ProfileQuestions: ViewModifier {
         email ?? viewModel.providerName(forKind: profile.providerKind))
     case .remove(let profile):
       return viewModel.localized("profiles_settings_remove_title_format", profile.name)
-    case .folder(let change, _):
-      return viewModel.localized(change.title)
+    case .folder(let change, let profile):
+      return viewModel.localized(change.title, forKind: profile.providerKind)
     case .folderStopped(_, _, let looked):
       return viewModel.localized(
         looked

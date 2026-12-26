@@ -77,7 +77,7 @@ struct SettingsScreen<Content: View>: View {
     guard !viewModel.settingsPath.isEmpty else {
       return nil
     }
-    return (viewModel.localized("nav_settings"), { viewModel.settingsPath.removeLast() })
+    return (viewModel.localized("nav_settings"), { viewModel.leaveSettingsPage() })
   }
 }
 

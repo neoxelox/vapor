@@ -149,7 +149,9 @@ extension AppShellViewModel {
     providerKind: String?
   ) -> Headline {
     if cause == .cloudIsAway, syncState != .filesCannotSync {
-      return words("headline_cloud_away")
+      return Headline(
+        title: localized("headline_cloud_away", forKind: providerKind),
+        detail: localized("headline_cloud_away_detail"))
     }
     switch syncState {
     case .idle:
@@ -161,8 +163,9 @@ extension AppShellViewModel {
     case .filesCannotSync:
       return Headline(
         title: label(of: syncState, blockedFiles: blockedFiles),
-        detail: localized(
-          cause == .cloudIsAway ? "headline_cloud_away" : "sync_state_files_cannot_sync_detail"))
+        detail: cause == .cloudIsAway
+          ? localized("headline_cloud_away", forKind: providerKind)
+          : localized("sync_state_files_cannot_sync_detail"))
     case .needsYou:
       return headlineForTheUser(cause, providerKind: providerKind)
     case .folderNotFound:
@@ -223,7 +226,8 @@ extension AppShellViewModel {
     case .question(let kind, let path, let count):
       return Headline(
         title: localized("headline_needs_you"),
-        detail: questionSentence(kind: kind, path: path, count: count))
+        detail: questionSentence(
+          kind: kind, path: path, count: count, providerKind: providerKind))
     default:
       return Headline(
         title: localized("headline_needs_you"), detail: localized("headline_question_other"))
@@ -247,7 +251,9 @@ extension AppShellViewModel {
   }
 
   /// One sentence about what waits for an answer.
-  func questionSentence(kind: String, path: String?, count: Int) -> String {
+  func questionSentence(
+    kind: String, path: String?, count: Int, providerKind: String?
+  ) -> String {
     guard count <= 1 else {
       return localized("headline_questions_format", Int64(count))
     }
@@ -263,7 +269,7 @@ extension AppShellViewModel {
     case VaporConstants.Decision.unsyncableName:
       localized("headline_question_name_format", name)
     case VaporConstants.Decision.cloudOnlyFiles:
-      localized("headline_question_cloud_only_format", name)
+      localized("headline_question_cloud_only_format", forKind: providerKind, name)
     case VaporConstants.Decision.oneWayMode: localized("headline_question_one_way")
     default: localized("headline_question_other")
     }
@@ -304,19 +310,9 @@ extension AppShellViewModel {
       ? localized("provider_filesystem") : VaporConstants.Provider.displayName(forKind: kind)
   }
 
-  /// What the app calls the folder that is not on this Mac. A folder on a
-  /// disk or on a server is in no cloud.
+  /// What the app calls the folder that is not on this Mac.
   public func placeName(forKind kind: String) -> String {
-    VaporConstants.Provider.isFolderOnADisk(kind)
-      ? localized("place_disk") : localized("place_cloud_format", providerName(forKind: kind))
-  }
-
-  /// A text about that folder. The catalog has a second one, whose key ends
-  /// in `_disk`, where the words differ.
-  public func localized(_ key: String, forKind kind: String?) -> String {
-    let ofADisk = "\(key)_disk"
-    return kind.map(VaporConstants.Provider.isFolderOnADisk) == true && has(ofADisk)
-      ? localized(ofADisk) : localized(key)
+    localized("place_cloud", forKind: kind)
   }
 
   /// The same where there is room for a word or two.
