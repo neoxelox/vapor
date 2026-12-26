@@ -28,9 +28,8 @@ struct AnalyticsView: View {
         PageHeader(viewModel.localized("nav_analytics")) {
           if viewModel.offersStatsRanges {
             rangePicker
-          }
-          if hasNumbers {
             exportButton
+              .disabled(!viewModel.offersStatsExport)
           }
         }
         page
@@ -47,10 +46,6 @@ struct AnalyticsView: View {
   }
 
   private var content: AppShellViewModel.AnalyticsContent { viewModel.analyticsContent }
-
-  private var hasNumbers: Bool {
-    if case .summary = content { true } else { false }
-  }
 
   private enum OpenAnswer {
     case reading
@@ -69,9 +64,12 @@ struct AnalyticsView: View {
   }
 
   private var reading: some View {
-    ProgressView()
-      .controlSize(.small)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    Bento(rows: [440]) {
+      WaitingTile().cell(column: 0, row: 0, columns: 3)
+    }
+    .pageColumn()
+    .padding(.bottom, Design.Space.large)
+    .frame(maxHeight: .infinity, alignment: .top)
   }
 
   @ViewBuilder private var page: some View {
@@ -79,16 +77,20 @@ struct AnalyticsView: View {
     case .noProfile:
       message(.folder, "no_profile_title", viewModel.localized("setup_no_profile_detail"))
     case .reading:
-      reading
+      fitting(nil)
     case .unreadable(let reason):
       message(.warning, "analytics_unreadable_title", reason)
     case .learning:
       message(.analytics, "stats_learning_title", viewModel.localized("stats_learning_detail"))
     case .summary(let summary):
-      ViewThatFits(in: .vertical) {
-        tiles(summary)
-        PageScroll { tiles(summary) }
-      }
+      fitting(summary)
+    }
+  }
+
+  private func fitting(_ summary: StatsSummary?) -> some View {
+    ViewThatFits(in: .vertical) {
+      tiles(summary)
+      PageScroll { tiles(summary) }
     }
   }
 
@@ -98,10 +100,11 @@ struct AnalyticsView: View {
       titleID: AccessibilityID.Analytics.title, detailID: AccessibilityID.Analytics.detail)
   }
 
-  private func tiles(_ summary: StatsSummary) -> some View {
+  /// The tiles stand there before the first numbers do.
+  private func tiles(_ summary: StatsSummary?) -> some View {
     VStack(spacing: Design.Space.medium) {
       Bento(rows: [150, 150, 150]) {
-        VerdictTile(viewModel: viewModel, summary: summary)
+        verdict(of: summary)
           .cell(column: 0, row: 0, columns: 2, rows: 2)
         tile(.speed, of: summary)
           .cell(column: 2, row: 0)
@@ -112,7 +115,7 @@ struct AnalyticsView: View {
         tile(.data, of: summary)
           .cell(column: 1, row: 2, columns: 2)
       }
-      if summary.running == false {
+      if let summary, summary.running == false {
         SettingsCaption(
           text: viewModel.notRunningText(summary),
           identifier: AccessibilityID.Analytics.notRunning)
@@ -125,10 +128,23 @@ struct AnalyticsView: View {
   }
 
   @ViewBuilder
-  private func tile(_ question: StatsSummary.Question, of summary: StatsSummary) -> some View {
-    AnswerTile(
-      viewModel: viewModel, question: question, answer: summary.answer(to: question),
-      summary: summary)
+  private func verdict(of summary: StatsSummary?) -> some View {
+    if let summary {
+      VerdictTile(viewModel: viewModel, summary: summary)
+    } else {
+      WaitingTile(title: viewModel.localized("stats_question_verdict"))
+    }
+  }
+
+  @ViewBuilder
+  private func tile(_ question: StatsSummary.Question, of summary: StatsSummary?) -> some View {
+    if let summary {
+      AnswerTile(
+        viewModel: viewModel, question: question, answer: summary.answer(to: question),
+        summary: summary)
+    } else {
+      WaitingTile(title: viewModel.wording(of: question), hasSign: false)
+    }
   }
 
   private var rangePicker: some View {
@@ -150,8 +166,6 @@ struct AnalyticsView: View {
       .accessibilityIdentifier(AccessibilityID.Analytics.copy)
       Button(viewModel.localized("stats_save"), action: save)
         .accessibilityIdentifier(AccessibilityID.Analytics.save)
-      Divider()
-      Text(viewModel.localized("stats_export_detail"))
     }
     .menuStyle(.button)
     .menuIndicator(.hidden)
@@ -166,6 +180,38 @@ struct AnalyticsView: View {
     panel.allowedContentTypes = [.json]
     if panel.runModal() == .OK, let file = panel.url {
       viewModel.exportStats(to: file)
+    }
+  }
+}
+
+/// The place of an answer that nobody read yet. A read is short, so the sign
+/// that it runs shows only when it takes longer than that.
+private struct WaitingTile: View {
+  var title: String?
+  /// One tile of the page has the sign, and not each of them.
+  var hasSign = true
+  @State private var takesLong = false
+
+  var body: some View {
+    ZStack {
+      if let title {
+        Text(title)
+          .font(Design.Font.tileTitle)
+          .foregroundStyle(Color.vaporSecondary)
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      }
+      if hasSign, takesLong {
+        ProgressView()
+          .controlSize(.small)
+      }
+    }
+    .padding(.top, 14)
+    .padding([.horizontal, .bottom], Design.Space.large)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .tile()
+    .task {
+      try? await Task.sleep(for: .milliseconds(400))
+      takesLong = !Task.isCancelled
     }
   }
 }

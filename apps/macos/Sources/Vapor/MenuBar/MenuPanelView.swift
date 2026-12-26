@@ -204,7 +204,7 @@ struct MenuPanelView: View {
           }
           .buttonStyle(.vaporProminent)
           .disabled(!action.isEnabled)
-          .keyMark(marked == .item(.stateAction), radius: 15)
+          .keyMark(marked == .item(.stateAction), radius: Design.Size.button / 2)
           .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
           reason(action.detail)
         }
@@ -273,7 +273,7 @@ struct MenuPanelView: View {
       Button(item.title) { choose(.notice) }
         .buttonStyle(.vapor)
         .disabled(!item.isEnabled)
-        .keyMark(marked == .item(.notice), radius: 14)
+        .keyMark(marked == .item(.notice), radius: Design.Size.button / 2)
         .accessibilityIdentifier(AccessibilityID.MenuItem.notice.rawValue)
     }
     .padding(Design.Space.medium)
@@ -339,24 +339,23 @@ struct MenuPanelView: View {
           open.buttonStyle(.vapor)
         }
       }
-      .keyMark(marked == .item(.openVapor), radius: 15)
+      .keyMark(marked == .item(.openVapor), radius: Design.Size.button / 2)
       Spacer()
       ForEach([AccessibilityID.MenuItem.pause, .resume], id: \.self) { id in
         if let item = content.items[id] {
           Button(item.title, icon: id == .pause ? .pause : .resume) { choose(id) }
-            .buttonStyle(.vaporIcon)
+            .buttonStyle(VaporIconButtonStyle(showsGlass: true))
             .disabled(!item.isEnabled)
-            .keyMark(marked == .item(id), radius: Design.Radius.row)
+            .keyMark(marked == .item(id), radius: Design.Size.button / 2)
             .help(item.title)
             .accessibilityIdentifier(id.rawValue)
         }
       }
       if let quit = content.items[.quit] {
         Button(viewModel.localized("menubar_quit")) { choose(.quit) }
-          .buttonStyle(VaporIconButtonStyle(isWide: true))
-          .font(Design.Font.rowTitle)
+          .buttonStyle(.vapor)
           .disabled(!quit.isEnabled)
-          .keyMark(marked == .item(.quit), radius: Design.Radius.row)
+          .keyMark(marked == .item(.quit), radius: Design.Size.button / 2)
           .help(quit.title)
           .accessibilityLabel(quit.title)
           .accessibilityIdentifier(AccessibilityID.MenuItem.quit.rawValue)

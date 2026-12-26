@@ -21,6 +21,8 @@ struct StatisticsPane: Equatable {
   var failure: String?
   var viewers: Set<StatsViewer> = []
   var reading: Set<Subject> = []
+  /// The numbers that the page showed when a person chose another time.
+  var before: Subject?
 }
 
 /// Analytics: how Vapor does, in the words of a person. Each read is one
@@ -51,18 +53,49 @@ extension AppShellViewModel {
       default: .unreadable(reason: noProfileText)
       }
     }
-    guard let summary = statistics.summaries[.init(range: statsRange, profile: profile.id)] else {
+    guard let summary = statistics.summaries[shownStats(of: profile.id)] else {
       return statistics.failure.map { .unreadable(reason: $0) } ?? .reading
     }
     return summary.verdict.isLearning ? .learning : .summary(summary)
   }
 
-  /// The page offers another time also while it reads one and when a read
-  /// failed: that is the way back.
+  /// The numbers that the page shows. The ones from before stay in their
+  /// place until those of a time that nobody looked at yet are there.
+  private func shownStats(of profile: SyncProfile.ID) -> StatisticsPane.Subject {
+    let chosen = StatisticsPane.Subject(range: statsRange, profile: profile)
+    guard statistics.summaries[chosen] == nil, statistics.failure == nil,
+      let before = statistics.before, before.profile == profile,
+      statistics.summaries[before] != nil
+    else {
+      return chosen
+    }
+    return before
+  }
+
+  /// The time that the numbers on the page are of.
+  private var shownStatsRange: StatsRange {
+    selectedProfile.map { shownStats(of: $0.id).range } ?? statsRange
+  }
+
+  /// The page offers another time also while it reads one, when a read
+  /// failed, and when a day is too young to say something: that is the way
+  /// back.
   public var offersStatsRanges: Bool {
     switch analyticsContent {
     case .reading, .unreadable, .summary: selectedProfile != nil
-    case .noProfile, .learning: false
+    case .learning:
+      statistics.summaries.contains {
+        $0.key.profile == selectedProfile?.id && !$0.value.verdict.isLearning
+      }
+    case .noProfile: false
+    }
+  }
+
+  /// An export reads the numbers itself, so it does not wait for the page.
+  public var offersStatsExport: Bool {
+    switch analyticsContent {
+    case .reading, .summary: true
+    case .noProfile, .unreadable, .learning: false
     }
   }
 
@@ -89,6 +122,9 @@ extension AppShellViewModel {
   }
 
   public func showStats(of range: StatsRange) {
+    if let profile = selectedProfile {
+      statistics.before = shownStats(of: profile.id)
+    }
     statsRange = range
     readStats()
   }
@@ -210,7 +246,7 @@ extension AppShellViewModel {
       }
       // Only the hours of one day say when it was.
       let hours = [since, until].map { hour(of: Int64($0)) }
-      guard statsRange == .today, hours[0] != hours[1] else {
+      guard shownStatsRange == .today, hours[0] != hours[1] else {
         return Headline(title: title, detail: localized("\(key)_past_detail", forKind: provider))
       }
       return Headline(
@@ -330,7 +366,7 @@ extension AppShellViewModel {
   public func title(of range: StatsRange) -> String { localized("stats_range_\(range.rawValue)") }
 
   /// "today", "in 7 days", or "in 30 days".
-  public var rangeText: String { localized("stats_in_\(statsRange.rawValue)") }
+  private var rangeText: String { localized("stats_in_\(shownStatsRange.rawValue)") }
 
   /// "38 files".
   public func fileCount(_ count: Double) -> String {

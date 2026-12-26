@@ -24,8 +24,9 @@ enum Design {
   }
 
   enum Size {
-    /// Home and Analytics fit in it with no scroll.
-    static let window = CGSize(width: 820, height: 580)
+    /// Home, Analytics, and Settings with two profiles fit in it with no
+    /// scroll.
+    static let window = CGSize(width: 820, height: 612)
     static let windowMinimum = CGSize(width: 740, height: 500)
     static let setupWidth: CGFloat = 620
     /// The row with the buttons of the setup.
@@ -45,6 +46,8 @@ enum Design {
     /// The widest that the content of a page gets.
     static let column: CGFloat = 860
     static let mark: CGFloat = 178
+    /// The height of every button.
+    static let button: CGFloat = 28
     static let icon: CGFloat = 18
     static let rowIcon: CGFloat = 30
     static let folderIcon: CGFloat = 44
@@ -120,88 +123,60 @@ struct PageScroll<Content: View>: View {
   }
 }
 
-/// The one button that matters on a screen.
+/// The one button that matters on a screen. While it is off it is a button
+/// as the others.
 struct VaporProminentButtonStyle: ButtonStyle {
   @Environment(\.isEnabled) private var isEnabled
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .font(.system(size: 13.5, weight: .semibold))
-      .foregroundStyle(isEnabled ? Color.vaporOnAccent : Color.vaporIcon)
+      .font(.system(size: 13, weight: .semibold))
+      .foregroundStyle(isEnabled ? Color.vaporOnAccent : Color.vaporText)
       .padding(.horizontal, Design.Space.large)
-      .frame(minHeight: 30)
-      .background(
-        !isEnabled
-          ? Color.vaporRaised
-          : configuration.isPressed ? Color.vaporAccentPressed : Color.vaporAccent,
-        in: Capsule(style: .continuous)
-      )
-      .contentShape(Capsule(style: .continuous))
+      .frame(minHeight: Design.Size.button)
+      .onGlass(isEnabled ? .main : .clear, isPressed: configuration.isPressed)
   }
 }
 
 /// Every other button that stands in the content.
 struct VaporButtonStyle: ButtonStyle {
   var isDestructive = false
-  @Environment(\.isEnabled) private var isEnabled
-  @State private var isUnderPointer = false
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .font(.system(size: 13, weight: .medium))
       .multilineTextAlignment(.center)
       .foregroundStyle(isDestructive ? Color.vaporLoss : Color.vaporText)
-      .opacity(isEnabled ? 1 : 0.4)
       .padding(.horizontal, 14)
       .padding(.vertical, Design.Space.tight)
-      .frame(minHeight: 28)
-      .background(
-        ground(isLit: configuration.isPressed || isUnderPointer && isEnabled),
-        in: Capsule(style: .continuous)
-      )
-      .contentShape(Capsule(style: .continuous))
-      .onHover { isUnderPointer = $0 }
-  }
-
-  private func ground(isLit: Bool) -> Color {
-    if isDestructive {
-      return isLit ? .vaporLossPressed : .vaporLossGround
-    }
-    return isLit ? .vaporPressed : .vaporRaised
+      .frame(minHeight: Design.Size.button)
+      .onGlass(isDestructive ? .loss : .clear, isPressed: configuration.isPressed)
   }
 }
 
-/// A button that is an icon alone: a soft ground shows only under the
+/// A button that is an icon alone. On a card its glass shows only under the
 /// pointer.
 struct VaporIconButtonStyle: ButtonStyle {
-  /// Words stand in the place of the icon.
-  var isWide = false
+  /// The glass is there at rest too, as next to a button with words.
+  var showsGlass = false
   /// The button is off because its work runs. The icon shows that, so it
   /// keeps its colour.
   var isBusy = false
-  @Environment(\.isEnabled) private var isEnabled
-  @State private var isUnderPointer = false
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .labelStyle(.iconOnly)
       .foregroundStyle(Color.vaporIcon)
-      .opacity(isEnabled || isBusy ? 1 : 0.4)
-      .padding(.horizontal, isWide ? 6 : 0)
-      .frame(minWidth: 30, minHeight: 30, maxHeight: 30)
-      .background(
-        configuration.isPressed
-          ? Color.vaporPressed : isUnderPointer && isEnabled ? Color.vaporRaised : .clear,
-        in: squircle(Design.Radius.row)
-      )
-      .contentShape(squircle(Design.Radius.row))
-      .onHover { isUnderPointer = $0 }
+      .frame(width: Design.Size.button, height: Design.Size.button)
+      .onGlass(
+        isPressed: configuration.isPressed, showsAtRest: showsGlass, keepsColor: isBusy)
   }
 }
 
 /// A card that a click opens or selects. The glass gets lighter under the
-/// pointer, but not the one of a selected card, which has one look, a sign on it that leads on takes the brand colour, and the card
-/// goes in by a hair under a press. A card that does nothing has none of it.
+/// pointer, a sign on it that leads on takes the brand colour, and the card
+/// goes in by a hair under a press. A card that does nothing has none of it,
+/// and a selected card has one look, with or without the pointer.
 struct CardButtonStyle: ButtonStyle {
   var radius = Design.Radius.tile
   var isSelected = false

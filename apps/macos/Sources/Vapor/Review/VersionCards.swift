@@ -232,12 +232,7 @@ private struct ChoiceCard: View {
     }
     .overlay(alignment: .topTrailing) {
       if let badge {
-        Text(badge)
-          .font(.system(size: 10.5, weight: .semibold))
-          .foregroundStyle(Color.vaporSecondary)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(Color.vaporRaised, in: Capsule(style: .continuous))
+        GlassTag(text: badge)
           .padding(Design.Space.small)
           .allowsHitTesting(false)
           .accessibilityHidden(true)

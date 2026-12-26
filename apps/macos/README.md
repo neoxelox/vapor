@@ -274,6 +274,10 @@ band around it.
   `CardButtonStyle`, and a row that opens something has `RowButtonStyle`.
   The arrow on either is a `LeadSign`. A card with none of them does
   nothing.
+- Every other button stands on `ControlGlass`, a thin capsule that the card
+  shines through: `.vapor`, `.vaporProminent` for the one that matters,
+  `.vaporDestructive`, and `.vaporIcon`, whose glass comes with the
+  pointer. A `GlassTag` is the same glass around a word.
 - An icon that reads something again is a `RefreshButton`.
 
 ## Windows as high as their content

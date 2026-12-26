@@ -113,12 +113,14 @@ private func readStats(_ app: AppFixture) async {
   await app.settle(AppShellViewModel.statsQueue)
 }
 
-private func summary() throws -> StatsSummary {
-  try JSONDecoder().decode(
+private func summary(
+  _ range: StatsRange = .today, state: String = "healthy"
+) throws -> StatsSummary {
+  let verdict = #"{"state": "\#(state)", "code": "all-well", "text": "Fine."}"#
+  return try JSONDecoder().decode(
     StatsSummary.self,
     from: Data(
-      #"{"range": "today", "verdict": {"state": "healthy", "code": "all-well", "text": "Fine."}, "answers": []}"#
-        .utf8))
+      #"{"range": "\#(range.rawValue)", "verdict": \#(verdict), "answers": []}"#.utf8))
 }
 
 /// Numbers that could not be read again are old, and the page says so in
@@ -248,6 +250,58 @@ func theTimesStayWhileOneIsReadAndWhenItFails() async throws {
   app.controller.statsAnswer = try summary()
   await readStats(app)
   #expect(app.viewModel.offersStatsRanges)
+}
+
+/// The first look at another time takes nothing off the page: the numbers
+/// from before stay, under their own name, until the new ones are there.
+@MainActor
+@Test
+func theNumbersStayUntilThoseOfAnotherTimeAreThere() async throws {
+  let app = try AppFixture()
+  show("gdrive", in: app, also: ["work"])
+  let slowed = try JSONDecoder().decode(
+    StatsSummary.Answer.self,
+    from: Data(#"{"id": "slowed", "state": "healthy", "value": 90, "series": []}"#.utf8))
+  func words(in summary: StatsSummary) -> String? {
+    app.viewModel.words(for: slowed, to: .slowed, in: summary).detail
+  }
+  let week = try summary(.week)
+  app.controller.statsAnswer = week
+  await readStats(app)
+
+  let month = try summary(.month)
+  app.controller.statsAnswer = month
+  app.viewModel.showStats(of: .month)
+  #expect(app.viewModel.analyticsContent == .summary(week))
+  #expect(words(in: week) == app.viewModel.localized("stats_in_week"))
+  app.viewModel.showStats(of: .today)
+  #expect(app.viewModel.analyticsContent == .summary(week), "nothing newer is there yet")
+  app.viewModel.showStats(of: .month)
+  await app.settle(AppShellViewModel.statsQueue)
+  #expect(app.viewModel.analyticsContent == .summary(month))
+  #expect(words(in: month) == app.viewModel.localized("stats_in_month"))
+
+  app.viewModel.selectProfile("work")
+  #expect(app.viewModel.analyticsContent == .reading, "they are of another profile")
+  #expect(app.viewModel.offersStatsRanges && app.viewModel.offersStatsExport)
+  await app.settle(AppShellViewModel.statsQueue)
+}
+
+/// A young day says nothing yet, and the week before it does.
+@MainActor
+@Test
+func aYoungDayLeadsBackToTheWeek() async throws {
+  let app = try AppFixture()
+  show("gdrive", in: app)
+  app.controller.statsAnswer = try summary(.week)
+  await readStats(app)
+  app.controller.statsAnswer = try summary(.today, state: "learning")
+  app.viewModel.showStats(of: .today)
+  await app.settle(AppShellViewModel.statsQueue)
+
+  #expect(app.viewModel.analyticsContent == .learning)
+  #expect(app.viewModel.offersStatsRanges)
+  #expect(!app.viewModel.offersStatsExport)
 }
 
 @MainActor

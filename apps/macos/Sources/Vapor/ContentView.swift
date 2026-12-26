@@ -74,8 +74,10 @@ struct ContentView: View {
     .buttonStyle(.vaporIcon)
     .help(toggleTitle)
     .accessibilityIdentifier(AccessibilityID.Sidebar.toggle)
-    .padding(.leading, isHidden ? 84 : Design.Size.sidebar - 30 - Design.Space.medium)
-    .padding(.top, 11)
+    .padding(
+      .leading, isHidden ? 84 : Design.Size.sidebar - Design.Size.button - Design.Space.medium
+    )
+    .padding(.top, 12)
   }
 }
 
@@ -182,7 +184,7 @@ struct PageHeader<Accessory: View>: View {
           .keyboardShortcut("[")
           .accessibilityIdentifier(AccessibilityID.Settings.back)
           // The arrow, and not its ground, stands on the edge of the page.
-          .padding(.leading, -10)
+          .padding(.leading, -9)
           .padding(.trailing, -Design.Space.tight)
       }
       Text(title)

@@ -146,6 +146,10 @@ decisions to the owner, who judges them with the pictures.
 | D89 | A scroll bar shows only while the content is higher than the most that its view may take, and never for a size that is in motion. What fits does not scroll (owner, 2026-12-26). |
 | D90 | The sign between the two folders has the colour of the second line of a text. In the dark theme the page is as far from the sidebar as in the light one, and the cards go up by the same step (owner, 2026-12-26). |
 | D91 | What is selected has one look. The pointer, the keys, and an open list change nothing on it, in any list of the app. Two rows of the switcher have 4 points between them, and the ground under the pointer is a light one (owner, 2026-12-26). |
+| D92 | A button and a tag are clear glass, thin, in the shape of a capsule: the card shines through, light falls on the upper edge, and a hair of shadow lies around it. The main button is the same glass in the brand colour, and the one that takes something away for good in rose. An icon on a card gets its glass with the pointer, and next to a button with words it has it always, as in the menu bar window (owner, 2026-12-26: “i like the clear glass”). It replaces the flat grey capsules. The words of the main button stand where the orange is as deep as one flat ground of it, so they stay as clear as before. Every button is 28 points high (coordinator, 2026-12-26). |
+| D93 | In Analytics nothing moves when a person chooses another time. The numbers from before stay, under their own name, until the new ones are there, and the choice and Export keep their places. The cards stand from the first moment, and a sign of a read shows in one of them only when it takes long (owner, 2026-12-26). A day that is too young to say something keeps the way back to the week. |
+| D94 | The menu of Export has two lines: Copy and Save… (owner, 2026-12-26). |
+| D95 | The window is 820 by 612 points at its first start, so that Settings with two profiles needs no scroll (coordinator, 2026-12-26). |
 
 ## The places
 

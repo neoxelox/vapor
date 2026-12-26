@@ -188,11 +188,9 @@ struct CardSurface: View, Animatable {
       depth = isDark ? 0.24 : 0.03
       brightEdge = isDark ? 0.29 : 1
       darkEdge = isDark ? 0.84 : 0.08
-      line =
-        isDark ? .white.opacity(0.067) : Color(red: 0.24, green: 0.16, blue: 0.08, opacity: 0.12)
+      line = isDark ? .white.opacity(0.067) : .vaporShade.opacity(0.12)
       isLineInside = isDark
-      shadow =
-        isDark ? .clear : Color(red: 0.24, green: 0.16, blue: 0.08, opacity: 0.07)
+      shadow = isDark ? .clear : .vaporShade.opacity(0.07)
       touch = isDark ? 0.045 : 0.6
       tint = isDark ? 0.12 : 0.07
       tintDepth = isDark ? 0.26 : 0.17

@@ -5,8 +5,8 @@ import SwiftUI
 /// for. No view spells a colour of its own.
 ///
 /// The greys are matte steps with a trace of warmth, so that they go with
-/// the accent. Depth comes from the step between two of them and from a
-/// hairline, never from glass or gloss. The accent is the one button that
+/// the accent. The glass of a card and of a button lies on them
+/// (`CardSurface`, `ControlGlass`). The accent is the one button that
 /// matters, what a person selected or switched on, what needs the user, and
 /// the one important part of a chart.
 extension Color {
@@ -16,7 +16,7 @@ extension Color {
   static let vaporPanel = theme(light: 0xFFFEFD, dark: 0x191817)
   /// A tile and a box of rows, which lie on the page.
   static let vaporTile = theme(light: 0xF7F5F4, dark: 0x252423)
-  /// A button, and what the pointer is over.
+  /// A button and what the pointer is over, where glass is one flat colour.
   static let vaporRaised = theme(light: 0xECEBEA, dark: 0x302F2E)
   static let vaporPressed = theme(light: 0xDAD9D8, dark: 0x3D3C3B)
   static let vaporLine = theme(
@@ -35,6 +35,9 @@ extension Color {
   static let vaporRowText = theme(
     light: 0x444342, dark: 0xC0BFBE, highContrastLight: 0x000000, highContrastDark: 0xFFFFFF)
 
+  /// The warm shade of a line and of a shadow in the light theme.
+  static let vaporShade = Color(nsColor: color(0x3D2914))
+
   /// The value of now in a chart.
   static let vaporChart = theme(light: 0x363534, dark: 0xDFDEDD)
   /// The other values of a chart.
@@ -49,6 +52,11 @@ extension Color {
     })
   static let vaporAccentPressed = theme(
     light: 0xE64700, dark: 0xFF6A26, highContrastLight: 0x9E3000, highContrastDark: 0x9E3000)
+  /// The glass of the button that matters: its upper edge, its lower edge,
+  /// and its line.
+  static let vaporAccentLit = Color(nsColor: color(0xFF7B3E))
+  static let vaporAccentDeep = Color(nsColor: color(0xF64B00))
+  static let vaporAccentEdge = Color(nsColor: color(0xBE3700))
   static let vaporOnAccent = Color.white
   /// The word of a small choice that is selected, on glass in the tint of the
   /// brand colour. It has 4.5 to 1 on the deepest part of it.
@@ -60,7 +68,11 @@ extension Color {
   // The red. It is a rose, so that nobody takes it for the brand colour, and
   // it is for an error and for what nobody can undo.
 
-  /// The ground of a button that takes something away for good.
+  /// The glass of a button that takes something away for good, from above to
+  /// below.
+  static let vaporLossLit = Color(nsColor: color(0xFFF1F3))
+  static let vaporLossDeep = Color(nsColor: color(0xFFDDE3))
+  /// The same button in one flat colour.
   static let vaporLossGround = theme(light: 0xFFE1E6, dark: 0x43202A)
   static let vaporLossPressed = theme(light: 0xFFCDD6, dark: 0x562A36)
   /// Its words.
