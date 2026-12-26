@@ -9420,6 +9420,178 @@ fn not_the_object(run: &Run, path: &str, id: &str) -> String {
     }
 }
 
+/// When the late removal lands, next to the way of the file to its new name.
+#[derive(Clone, Copy, Debug)]
+enum Lands {
+    BeforeTheFolderMoves,
+    AfterTheFolderMoved,
+    BeforeTheLastLook,
+    AfterTheFileCounts,
+}
+
+impl Run {
+    /// Whether the upload of `path` is at its last look, or waits for it.
+    fn is_at_the_last_look(&self, path: &str) -> bool {
+        let here = self.device.local(path);
+        let stages = self.device.runtime().staged_executor.active_stages();
+        stages.iter().any(|(_, at, kind, stage, ..)| {
+            *at == here
+                && *kind == PendingIntentKind::Upload
+                && *stage == crate::executor::ExecutionStage::WaitingForUpload
+        })
+    }
+
+    fn a_request_waits(&self, label: &str) -> bool {
+        let state = self.drive.gate.state();
+        let mut waiting = state.waiting.values();
+        waiting.any(|waiting| waiting.label == label)
+    }
+
+    /// Lets every request go on until `is_it`. The first one at the last look before the
+    /// upload of the file `path`, for its object `id`, gets what `look` holds.
+    fn run_with_the_look(
+        &mut self,
+        (path, id): (&str, &str),
+        look: &mut Fault,
+        is_it: impl Fn(&Self) -> bool,
+    ) {
+        let label = format!("GET files/{id}");
+        for _ in 0..2_000 {
+            if is_it(self) {
+                return;
+            }
+            let next = {
+                let state = self.drive.gate.state();
+                let mut waiting = state.waiting.iter();
+                waiting.next().map(|(at, one)| (*at, one.label.clone()))
+            };
+            match next {
+                Some((ticket, words)) => {
+                    let fault = match words == label && self.is_at_the_last_look(path) {
+                        true => std::mem::replace(look, Fault::None),
+                        false => Fault::None,
+                    };
+                    self.tell(format!("    {words} ({fault:?})"));
+                    self.let_go(ticket, fault);
+                }
+                None if self.waits_for_a_worker(None) => {}
+                None => _ = self.tick(250),
+            }
+        }
+        panic!("it does not come: {:#?}", self.told.lock().expect("lines"));
+    }
+}
+
+/// The upload of the new file `draft/a.txt` gets no answer, and the daemon stops. After
+/// the start the user gives the folder the name `final`. The looks at that name take
+/// long, so Vapor first asks for the removal of the object at the old one. That is on its
+/// way. Gives the ids of the object and of its folder. `None` when the threads go in
+/// another order, and the folder moves first.
+fn a_removal_before_its_folder_moves(order: u64) -> Option<(Run, String, String)> {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync_after(order);
+    run.step(Who::Here, &write("draft/b.txt", "own h00002"));
+    run.rest("the folder");
+    run.step(Who::Here, &write("draft/a.txt", "own h00001"));
+    let upload = "POST files name a.txt";
+    run.reaches(upload, None, 250);
+    run.let_go(run.waiting(upload), Fault::AnswerLost);
+    let object = |name: &str| run.drive.book().at(name).expect("an object");
+    let (id, folder) = (object("draft/a.txt"), object("draft"));
+    run.restart();
+    run.step(Who::Here, &Step::Rename(path("draft"), path("final")));
+    let removal = format!("PATCH files/{id} into the trash");
+    let new_place = run.device.local("final");
+    for _ in 0..120 {
+        if run.a_request_waits(&removal) {
+            run.let_go(run.waiting(&removal), ON_ITS_WAY);
+            return Some((run, id, folder));
+        }
+        let stages = run.device.runtime().staged_executor.active_stages();
+        let comes_up = stages.iter().any(|(_, at, ..)| at.starts_with(&new_place));
+        let next = {
+            let state = run.drive.gate.state();
+            let mut waiting = state.waiting.iter();
+            let goes_on = |one: &Waiting| {
+                !comes_up || !one.label.ends_with("name = 'final' and trashed = false")
+            };
+            waiting.find(|(_, one)| goes_on(one)).map(|(at, _)| *at)
+        };
+        match next {
+            Some(ticket) => run.let_go(ticket, Fault::None),
+            None if !comes_up && run.waits_for_a_worker(None) => {}
+            None => _ = run.tick(2_000),
+        }
+    }
+    None
+}
+
+/// The folder of [`a_removal_before_its_folder_moves`] gets its new name in the cloud, and
+/// Vapor finds the object there with the text of the file. The first request of that look
+/// can fail. The removal lands at one moment of this or another, and another device can take
+/// the object out of the trash again. Nobody removed the file, so it is on both sides each
+/// time.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_removal_takes_no_file_whose_folder_got_another_name() {
+    const FILE: &str = "final/a.txt";
+    let mut wrong = String::new();
+    let (soon, later) = (Some(2_000), Some(60_000));
+    for (lands, look, comes_back) in [
+        (Lands::BeforeTheFolderMoves, Fault::None, &[None, soon][..]),
+        (Lands::AfterTheFolderMoved, Fault::None, &[None, soon]),
+        (Lands::BeforeTheLastLook, Fault::NotMade, &[None, soon]),
+        (Lands::AfterTheFileCounts, Fault::None, &[None]),
+        (
+            Lands::AfterTheFileCounts,
+            Fault::NotMade,
+            &[None, soon, later],
+        ),
+        (Lands::AfterTheFileCounts, Fault::Busy, &[None]),
+    ] {
+        for comes_back_after_ms in comes_back.iter().copied() {
+            let found = (1..=20).find_map(a_removal_before_its_folder_moves);
+            let (mut run, id, folder) = found.expect("an order with the removal first");
+            let (about, mut the_look) = ((FILE, id.as_str()), look);
+            let moved = |run: &Run| run.drive.book().at("final").as_ref() == Some(&folder);
+            let looks = |run: &Run| {
+                run.is_at_the_last_look(FILE) && run.a_request_waits(&format!("GET files/{id}"))
+            };
+            let counts = |run: &Run| {
+                let row = (run.device.runtime().state_db()).sync_index(&run.device.local(FILE));
+                row.expect("read").is_some()
+            };
+            match lands {
+                Lands::BeforeTheFolderMoves => {}
+                Lands::AfterTheFolderMoved => run.run_with_the_look(about, &mut the_look, moved),
+                Lands::BeforeTheLastLook => run.run_with_the_look(about, &mut the_look, looks),
+                Lands::AfterTheFileCounts => run.run_with_the_look(about, &mut the_look, counts),
+            }
+            assert!(!run.drive.book().is_in_the_trash(&id), "it lands only now");
+            what_was_late_lands(&mut run);
+            run.run_with_the_look(about, &mut the_look, counts);
+            assert_eq!(
+                the_look,
+                Fault::None,
+                "{lands:?}: a last look had the fault"
+            );
+            if let Some(after_ms) = comes_back_after_ms {
+                run.run_for(after_ms);
+                let mut book = run.drive.book();
+                let now = book.now_ms;
+                book.comes_back.push((now, id.clone()));
+            }
+            let mut lines = run.judge();
+            let files = [(FILE, "own h00001"), ("final/b.txt", "own h00002")];
+            lines.push(not_on_both_sides(&run, &files));
+            for line in lines.iter().filter(|line| !line.is_empty()) {
+                wrong += &format!("\n{lands:?}, {look:?}, back {comes_back_after_ms:?}: {line}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// The user moves a folder into another one, and the answer of the move does not come.
 /// Then the other folder gets a new name here, so Vapor moves the first one again and
 /// removes the folder at the old name. The first move lands only after that, and takes

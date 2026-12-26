@@ -103,6 +103,7 @@ in its pull request and in the documents under `docs/`.
 ### Fixed
 
 - A one-way profile asks its question one time. When the folder that it copies from has nothing to sync, the question says so from the start, and your yes counts. Before, Vapor asked the same thing again after the setup. The question is short now, and names both folders.
+- Google Drive: a new file no longer goes to the trash seconds after you rename its folder on a bad connection. Vapor took its own late removal at the old name for one by another device.
 - A file that cannot sync keeps its reason in `vapor status`, `vapor blocked`, and the Mac app. While another try of the same file ran, it could say "waiting for in-flight work on the same path" in place of why the last try failed.
 - With Google Drive, a file that goes up at the moment when another device removes its folder is no longer lost. Google Drive took the file into the folder in the trash, Vapor counted it as synced, and the removal of the folder then took it on this device too. The file stays now and goes up again, and so does an edit.
 - A file with a very long name that lost it, in a crash or in a conflict, no longer goes to the cloud as `recovered-file~conflict-…`: an ignore rule can hide the file that it was. It stays on this device until you give it a name, and `vapor ignored` lists it.

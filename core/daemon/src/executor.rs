@@ -2920,6 +2920,14 @@ impl StagedExecutor {
                     {
                         nothing_to_download(env, state_db, &plan, now)
                     }
+                    // A folder got the name since the look before this one.
+                    PendingPlan::DownloadMoveCheck { plan, .. }
+                    | PendingPlan::DownloadUnchangedCheck { plan, .. }
+                    | PendingPlan::DownloadOwnWriteCheck { plan, .. }
+                        if probe_found_a_folder(&probe) =>
+                    {
+                        continue_plan_download(env, state_db, &intent, plan, &probe, now)
+                    }
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(env, state_db, plan, index, &probe, now)
                     }
@@ -3036,6 +3044,16 @@ impl StagedExecutor {
             }
             ActiveStage::UploadPreflight { permit, mut plan } => match outcome {
                 ProviderJobOutcome::Probe(mut probe) => {
+                    // A row from half a look would name no object, and nothing could
+                    // tell a late request of this device for that object from an act of
+                    // somebody else.
+                    if let Err(error) = probe.look() {
+                        let error = error.clone();
+                        app.release_work(permit);
+                        self.resolve_provider_failure(app, state_db, &intent, error, now, report)?;
+                        return Ok(None);
+                    }
+                    let is_gone = matches!(probe.look(), Ok(None));
                     let keep_both = match another_file_has_the_name(state_db, &plan, &mut probe)? {
                         Ok(keep_both) => keep_both,
                         Err(error) => {
@@ -3263,9 +3281,7 @@ impl StagedExecutor {
                             self.finish_as_conflict(app, state_db, env, &intent, now, report)?;
                             Ok(None)
                         }
-                        Some(Err(error))
-                            if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
-                        {
+                        _ if is_gone => {
                             // Remote vanished since planning: proceed as a
                             // fresh create, guarded as such so a concurrent
                             // re-creation is caught rather than overwritten.
@@ -21706,6 +21722,49 @@ mod tests {
         }
     }
 
+    /// The cloud file of a download goes after the look of its plan, and a folder gets the
+    /// name before the next look. The folder is compared with the file here, as one that the
+    /// first look finds.
+    #[test]
+    fn a_folder_that_gets_the_name_between_two_looks_of_a_download_is_compared() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            let object = cloud_root.join("doc.txt");
+            Box::new(MeddlingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                at: MeddleAt::CloudAsked,
+                meddle: Arc::new(move || {
+                    if object.is_file() {
+                        std::fs::remove_file(&object).expect("the file goes");
+                        std::fs::create_dir(&object).expect("a folder in its place");
+                    }
+                }),
+                identity_refusal: Arc::default(),
+            })
+        });
+        let local = fixture.local_root.join("doc.txt");
+        let object = fixture.cloud_root.join("doc.txt");
+        std::fs::write(&local, b"our edit").expect("local");
+        std::fs::write(&object, b"our edit").expect("remote");
+        (fixture.tags.write_op_id(&object, &lost_op_id())).expect("tag");
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+        assert!(object.is_dir(), "the folder came after the first look");
+        assert_eq!(std::fs::read(&local).expect("local"), b"our edit");
+        let root = fixture.local_root.clone();
+        assert_eq!(
+            queued_kinds(&fixture),
+            [(PendingIntentKind::ReconcileSubtree, root)]
+        );
+    }
+
     /// An open move took the object of the row, and the cloud has another one at the name.
     /// Only a file that the user put there since goes up as a new one. The file of the
     /// row can be back at its name, and it follows the cloud. A row that lost its id to
@@ -31114,17 +31173,17 @@ mod tests {
         let both = drive_listing(&[own.clone(), theirs.clone()]);
 
         // The start finds a file with no row and looks at its path. The
-        // planner reads the name, and then the object that keeps it,
-        // which is the one that Drive made first. The look before the
-        // upload reads that object again.
-        for answer in [&both, &theirs, &theirs] {
+        // planner reads the name. The look before the upload reads the
+        // object that keeps it, which is the one that Drive made first.
+        // Its answer has the hash too.
+        for answer in [&both, &theirs] {
             script.answer(answer.clone());
         }
         run_a_new_upload(&mut fixture, &local);
 
         assert_eq!(
             script.requests_from(1).len(),
-            3,
+            2,
             "{:#?}",
             script.requests_from(1)
         );
