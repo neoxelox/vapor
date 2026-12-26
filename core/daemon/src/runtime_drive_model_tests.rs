@@ -30,8 +30,9 @@ const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/";
 
 /// Names a file with the words of one run on each line, to run each of them in
 /// [`ORDERS`] orders: `tests/drive_model_red_runs.txt` has each one that was red once.
-/// With `3/10` in the other variable, only the fourth of ten lines runs, the fourteenth,
-/// and so on.
+/// With `3/10` in the other variable, each line runs only in the fourth of ten orders, the
+/// fourteenth, and so on. So ten machines share the orders, and a slow one does fewer when
+/// [`SECONDS`] ends all of them together.
 const LIST: &str = "VAPOR_DRIVE_MODEL_LIST";
 const LIST_PART: &str = "VAPOR_DRIVE_MODEL_LIST_PART";
 /// The kinds of a fault of Vapor that is known and open: a move can take the cloud object of
@@ -42,7 +43,8 @@ const SWAPPED: &str = "SWAPPED";
 /// One of the two equal files is in the trash of this device, and the text of both stands
 /// on both sides.
 const TRASHED: &str = "TRASHED";
-/// How many red runs of one program with one kind of fault tell all that happened.
+/// How many red runs of one program with one kind of fault, and with one missing text, tell
+/// all that happened.
 const TOLD_IN_FULL: usize = 3;
 /// How many seeds run when no variable says it, as in Tier 1.
 const SEEDS_IN_TIER_1: u64 = 8;
@@ -73,6 +75,12 @@ const PARTS: &str = "VAPOR_DRIVE_MODEL_PARTS";
 /// In one of this many seeds the user also saves one file two or three times, and gives
 /// it another name, with other work, a stop, or an absence in between. Without it, in none.
 const AGAIN: &str = "VAPOR_DRIVE_MODEL_AGAIN";
+/// In one of this many seeds a person also works on the web page of Google Drive, where
+/// two files or folders can have one name: see [`Page`]. Without it, in none.
+const PAGE: &str = "VAPOR_DRIVE_MODEL_PAGE";
+/// Of this many seeds only the programs in which the user saves a file that the other
+/// device saves with a backup.
+const BACKUPS: &str = "VAPOR_DRIVE_MODEL_BACKUPS";
 
 // -- Google Drive in memory ---------------------------------------------
 
@@ -88,6 +96,12 @@ struct Object {
     changed_ms: u64,
     /// In the trash by a request for this object.
     trashed: bool,
+    /// Deleted for good. It stays in the book as one in the trash, and no request finds it.
+    is_no_more: bool,
+    /// Somebody locked it: it takes no new content and no new name.
+    is_locked: bool,
+    /// A document of Google, or a shortcut: it has no bytes, and no device syncs it.
+    document: Option<&'static str>,
     /// The versions, the oldest first: id, content, time.
     versions: Vec<(String, Vec<u8>, u64)>,
 }
@@ -126,6 +140,9 @@ struct Book {
     /// What the daemon asked for that changed something, for a report.
     writes: Vec<String>,
     unknown: Vec<String>,
+    /// The objects that another device made a backup: the id, the name, and the content
+    /// at that moment.
+    backups: Vec<(String, String, Vec<u8>)>,
     ledger: Ledger,
     /// How much of the feed the daemon has taken: it asks for what comes after.
     feed_taken: usize,
@@ -208,6 +225,11 @@ impl Book {
     }
 
     fn is_in_the_trash(&self, id: &str) -> bool {
+        self.is_trashed(id) || self.path_of(id).is_none()
+    }
+
+    /// Whether Google Drive has it in the trash. One in another place of My Drive is not.
+    fn is_trashed(&self, id: &str) -> bool {
         let mut at = self.objects.get(id);
         while let Some(object) = at {
             if object.trashed {
@@ -235,7 +257,7 @@ impl Book {
     /// What a read says, which is behind for what a folder in the trash holds.
     fn reads_as_trashed(&self, id: &str) -> bool {
         if self.marks_after_ms == 0 || self.objects[id].trashed {
-            return self.is_in_the_trash(id);
+            return self.is_trashed(id);
         }
         let mut at = self.objects.get(id);
         while let Some(object) = at {
@@ -1051,7 +1073,7 @@ impl Book {
         let shown = (self.now_ms + lag).max(self.log.last().map_or(0, |(at, _)| *at));
         self.log.push((shown, id.to_string()));
         // The mark that comes later is a change of its own.
-        if self.is_in_the_trash(id) && !self.reads_as_trashed(id) {
+        if self.is_trashed(id) && !self.reads_as_trashed(id) {
             let marked = shown + self.marks_after_ms;
             self.log.push((marked, id.to_string()));
         }
@@ -1101,6 +1123,9 @@ impl Book {
                 made_ms: now,
                 changed_ms: now,
                 trashed: false,
+                is_no_more: false,
+                is_locked: false,
+                document: None,
             },
         );
         self.note(&id);
@@ -1138,7 +1163,9 @@ impl Book {
             "createdTime": rfc3339(object.made_ms),
             "modifiedTime": rfc3339(object.changed_ms),
         });
-        if !object.folder {
+        if let Some(kind) = object.document {
+            said["mimeType"] = json!(kind);
+        } else if !object.folder {
             said["size"] = json!(object.body.len().to_string());
             said["md5Checksum"] = json!(md5_of(&object.body));
             let version = object.versions.last().expect("a version");
@@ -1150,12 +1177,25 @@ impl Book {
     /// The object that a path stands for, as the provider and the page of
     /// Google Drive find it: of two with one name, the older one.
     fn at(&self, path: &str) -> Option<String> {
+        self.finds(path, false)
+    }
+
+    /// The folder that a path stands for, also next to a file of its name.
+    fn folder_at(&self, path: &str) -> Option<String> {
+        self.finds(path, true)
+    }
+
+    fn finds(&self, path: &str, a_folder: bool) -> Option<String> {
         let mut at = ROOT.to_string();
-        for name in path.split('/').filter(|name| !name.is_empty()) {
+        let mut names = path.split('/').filter(|name| !name.is_empty()).peekable();
+        while let Some(name) = names.next() {
+            // Only a folder has something in it.
+            let is_above = a_folder || names.peek().is_some();
             at = self
                 .children(&at)
                 .into_iter()
                 .filter(|object| !object.trashed && object.name == name)
+                .filter(|object| object.document.is_none() && (object.folder || !is_above))
                 .min_by_key(|object| (object.made_ms, object.id.clone()))?
                 .id
                 .clone();
@@ -1169,7 +1209,7 @@ impl Book {
         let mut folders = vec![(String::new(), ROOT.to_string())];
         while let Some((path, id)) = folders.pop() {
             for object in self.children(&id) {
-                if object.trashed {
+                if object.trashed || object.document.is_some() {
                     continue;
                 }
                 let below = match path.is_empty() {
@@ -1184,6 +1224,325 @@ impl Book {
         }
         found.sort();
         found
+    }
+}
+
+impl Book {
+    /// Another person does `act` on the web page. `false` when it is not possible.
+    fn on_the_page(&mut self, act: &Page) -> bool {
+        let split = |path: &str| match path.rsplit_once('/') {
+            Some((folder, name)) => (folder.to_string(), name.to_string()),
+            None => (String::new(), path.to_string()),
+        };
+        let a_year = 365 * 86_400_000;
+        match act {
+            Page::Take { from, to } => {
+                let (folder, name) = split(to);
+                let (Some(id), Some(parent)) = (self.at(from), self.folder_at(&folder)) else {
+                    return false;
+                };
+                if self.tree(&id).contains(&parent) || !self.objects[&parent].folder {
+                    return false;
+                }
+                self.goes_to(&id, &parent, &name);
+                true
+            }
+            Page::Folder { path, files } => {
+                let (folder, name) = split(path);
+                let Some(parent) = self.folder_at(&folder) else {
+                    return false;
+                };
+                let new = self.make(&parent, &name, true, Vec::new(), BTreeMap::new());
+                for (name, body) in files {
+                    let body = body.clone().into_bytes();
+                    let file = self.make(&new, name, false, body, BTreeMap::new());
+                    self.other_makes(&file);
+                }
+                true
+            }
+            Page::Bring { path, files, older } => {
+                let (folder, name) = split(path);
+                let Some(parent) = self.folder_at(&folder) else {
+                    return false;
+                };
+                let is_file = files.len() == 1 && files[0].0.is_empty();
+                let of_the_feed = self.log.len();
+                let new = match is_file {
+                    true => {
+                        let body = files[0].1.clone().into_bytes();
+                        self.make(&parent, &name, false, body, BTreeMap::new())
+                    }
+                    false => self.make(&parent, &name, true, Vec::new(), BTreeMap::new()),
+                };
+                for (name, body) in files.iter().filter(|_| !is_file) {
+                    let body = body.clone().into_bytes();
+                    self.make(&new, name, false, body, BTreeMap::new());
+                }
+                for each in self.tree(&new) {
+                    if *older {
+                        let object = self.objects.get_mut(&each).expect("an object");
+                        object.made_ms -= a_year;
+                        object.changed_ms -= a_year;
+                    }
+                    if !self.objects[&each].folder {
+                        self.other_makes(&each);
+                    }
+                }
+                // The files in it are where they were, so the feed names only the folder.
+                self.log.truncate(of_the_feed);
+                self.note(&new);
+                true
+            }
+            Page::Part {
+                path,
+                has_the_path,
+                to,
+            } => {
+                let (folder, name) = split(path);
+                let Some(parent) = self.folder_at(&folder) else {
+                    return false;
+                };
+                let mut of_the_name: Vec<(u64, String)> = self
+                    .children(&parent)
+                    .into_iter()
+                    .filter(|object| !object.trashed && object.name == name)
+                    .map(|object| (object.made_ms, object.id.clone()))
+                    .collect();
+                of_the_name.sort();
+                if of_the_name.len() < 2 {
+                    return false;
+                }
+                let at = if *has_the_path {
+                    0
+                } else {
+                    of_the_name.len() - 1
+                };
+                let id = of_the_name.swap_remove(at).1;
+                match to {
+                    Some(to) => {
+                        let (folder, name) = split(to);
+                        let Some(parent) = self.folder_at(&folder) else {
+                            return false;
+                        };
+                        self.goes_to(&id, &parent, &name);
+                    }
+                    None => self.goes_into_the_trash(&id, path),
+                }
+                true
+            }
+            Page::Restore(path) => {
+                let was_there = |object: &&Object| {
+                    object.trashed
+                        && !object.is_no_more
+                        && self.path_of(&object.id).as_ref() == Some(path)
+                };
+                let last = self.objects.values().filter(was_there);
+                let last = last.max_by_key(|object| (self.gone_at.get(&object.id), &object.id));
+                let Some(id) = last.map(|object| object.id.clone()) else {
+                    return false;
+                };
+                let was_marked = self.reads_as_trashed(&id);
+                let object = self.objects.get_mut(&id).expect("an object");
+                object.trashed = false;
+                // Measured: it leaves a folder that is in the trash, for the top of My Drive.
+                let parent = object.parent.clone();
+                if self.is_trashed(&parent) {
+                    let object = self.objects.get_mut(&id).expect("an object");
+                    object.parent = MY_DRIVE.to_string();
+                }
+                // Vapor carried the removal of the user before. Otherwise it still does that.
+                let is_carried = self.put_away.remove(&id).is_some();
+                self.are_back(&id, is_carried);
+                self.note_tree(&id);
+                if was_marked && !self.is_in_the_trash(&id) {
+                    self.brings_back_what_it_held(&id);
+                }
+                self.note_the_places();
+                true
+            }
+            Page::ForGood(path) => {
+                let was_there = |object: &&Object| {
+                    object.trashed
+                        && !object.is_no_more
+                        && self.path_of(&object.id).as_ref() == Some(path)
+                };
+                let all = self.objects.values().filter(was_there);
+                let all: Vec<String> = all.map(|object| object.id.clone()).collect();
+                for id in &all {
+                    for each in self.tree(id) {
+                        let object = self.objects.get_mut(&each).expect("an object");
+                        (object.trashed, object.is_no_more) = (true, true);
+                    }
+                    // Measured: the feed names what is in a folder before the folder.
+                    for each in self.tree(id).iter().rev() {
+                        self.note(each);
+                    }
+                }
+                !all.is_empty()
+            }
+            Page::Out { path, aside } => {
+                let Some(id) = self.at(path).filter(|id| id != ROOT) else {
+                    return false;
+                };
+                let taken = self.takes_all_of(&id);
+                let object = self.objects.get_mut(&id).expect("an object");
+                (object.parent, object.name) = (MY_DRIVE.to_string(), aside.clone());
+                self.went_with_it(taken, path);
+                self.note(&id);
+                true
+            }
+            Page::Back { path, aside } => {
+                let (folder, name) = split(path);
+                let is_it = |object: &&Object| object.parent == MY_DRIVE && object.name == *aside;
+                let id = self.objects.values().find(is_it);
+                let (Some(id), Some(parent)) =
+                    (id.map(|object| object.id.clone()), self.folder_at(&folder))
+                else {
+                    return false;
+                };
+                let object = self.objects.get_mut(&id).expect("an object");
+                (object.parent, object.name) = (parent, name);
+                self.note(&id);
+                self.are_back(&id, false);
+                self.note_the_places();
+                true
+            }
+            Page::DeleteVersion(path) => {
+                let Some(id) = self.at(path) else {
+                    return false;
+                };
+                if self.objects[&id].versions.len() < 2 {
+                    return false;
+                }
+                self.other_takes(&id);
+                let now = self.time_of_a_change();
+                let object = self.objects.get_mut(&id).expect("an object");
+                object.versions.pop();
+                object.body = object.versions.last().expect("a version").1.clone();
+                object.changed_ms = now;
+                self.other_makes(&id);
+                self.note(&id);
+                true
+            }
+            Page::Lock(path) | Page::Unlock(path) => {
+                let id = self.at(path).filter(|id| !self.objects[id].folder);
+                if let Some(id) = &id {
+                    let object = self.objects.get_mut(id).expect("an object");
+                    object.is_locked = matches!(act, Page::Lock(_));
+                    self.note(id);
+                }
+                id.is_some()
+            }
+            Page::Slash(path) => {
+                let Some(id) = self.at(path).filter(|id| id != ROOT) else {
+                    return false;
+                };
+                let (parent, name) = (self.objects[&id].parent.clone(), &self.objects[&id].name);
+                let name = format!("1/{name}");
+                self.goes_to(&id, &parent, &name);
+                true
+            }
+            Page::Document { path, kind } => {
+                let (folder, name) = split(path);
+                let Some(parent) = self.folder_at(&folder) else {
+                    return false;
+                };
+                let id = self.make(&parent, &name, false, Vec::new(), BTreeMap::new());
+                let object = self.objects.get_mut(&id).expect("an object");
+                object.document = Some(kind);
+                object.made_ms -= a_year;
+                true
+            }
+            Page::Star(path) => {
+                let id = self.at(path);
+                if let Some(id) = &id {
+                    self.note(id);
+                }
+                id.is_some()
+            }
+        }
+    }
+
+    /// Google Drive puts nothing into a file.
+    fn refuses_as_a_folder(&mut self, parent: &str) -> Option<HttpResponse> {
+        let object = self.objects.get(parent)?;
+        if object.folder {
+            return None;
+        }
+        self.writes.push(format!("refused: {parent} is no folder"));
+        let errors = json!([{"domain": "global", "reason": "parentNotAFolder"}]);
+        let answer = json!({"error": {"code": 403, "errors": errors}});
+        Some(json_answer(403, &answer))
+    }
+
+    /// The other device gives `id` the name `name` in `parent`, also when it is taken.
+    fn goes_to(&mut self, id: &str, parent: &str, name: &str) {
+        let from = self.path_of(id).unwrap_or_default();
+        self.other_moves(id);
+        let object = self.objects.get_mut(id).expect("an object");
+        (object.parent, object.name) = (parent.to_string(), name.to_string());
+        let to = self.path_of(id).unwrap_or_default();
+        let now = self.awake_ms();
+        self.ledger.carry(Who::Cloud, now, &from, &to);
+        self.note(id);
+        self.note_the_places();
+    }
+
+    /// A person brings `id` back into the cloud folder, with what is in it. `is_carried`:
+    /// Vapor had removed it there for the user.
+    fn are_back(&mut self, id: &str, is_carried: bool) {
+        for each in self.tree(id) {
+            let Some(file) = self.ledger.there.get(&each).copied() else {
+                continue;
+            };
+            if self.is_in_the_trash(&each) {
+                continue;
+            }
+            let ledger = &mut self.ledger;
+            let is_another = |act: &Act| act.file != Some(file);
+            if is_carried {
+                ledger.left_here.retain(|_, act| is_another(act));
+                ledger.removed_by.remove(&(Who::Here, file));
+            }
+            ledger.left_there.retain(|_, act| is_another(act));
+            ledger.left_in.retain(|_, act| is_another(act));
+            ledger.removed_by.remove(&(Who::Cloud, file));
+            ledger.is_back(file);
+            ledger.says(file, format!("a person brings {each} back"));
+        }
+    }
+
+    /// The other device puts `id`, which is at `path`, into the trash.
+    fn goes_into_the_trash(&mut self, id: &str, path: &str) {
+        let taken = self.takes_all_of(id);
+        self.objects.get_mut(id).expect("an object").trashed = true;
+        self.went_with_it(taken, path);
+        let now = self.now_ms;
+        self.gone_at.insert(id.to_string(), now);
+        self.note_tree(id);
+    }
+
+    /// The other device takes each file of `id` away. Gives the files that it had.
+    fn takes_all_of(&mut self, id: &str) -> Vec<usize> {
+        let mut taken = Vec::new();
+        for each in self.tree(id) {
+            if !self.objects[&each].folder && !self.is_in_the_trash(&each) {
+                taken.extend(self.ledger.there.get(&each).copied());
+            }
+            if !self.objects[&each].folder {
+                self.other_takes(&each);
+            }
+        }
+        taken
+    }
+
+    fn went_with_it(&mut self, taken: Vec<usize>, path: &str) {
+        for file in taken {
+            let is_here = self.ledger.here.values().any(|held| *held == file);
+            let gone = !is_here && self.object_with(file, None).is_none();
+            let why = format!("the other device took {path} with it");
+            self.ledger.is_gone(gone.then_some(file), &why);
+        }
     }
 }
 
@@ -1360,6 +1719,9 @@ impl Drive {
             made_ms: began_ms,
             changed_ms: began_ms,
             trashed: false,
+            is_no_more: false,
+            is_locked: false,
+            document: None,
             versions: Vec::new(),
         };
         let book = Book {
@@ -1418,6 +1780,10 @@ impl Drive {
             book.comes_back = rest;
             let due: Vec<(u64, String)> = due;
             for (_, id) in due {
+                // What was deleted for good meanwhile does not come back.
+                if book.objects[&id].is_no_more {
+                    continue;
+                }
                 book.objects.get_mut(&id).expect("an object").trashed = false;
                 book.note_tree(&id);
             }
@@ -1446,6 +1812,11 @@ impl Drive {
             let errors = json!([{"domain": "global", "reason": "notFound"}]);
             json_answer(404, &json!({"error": {"code": 404, "errors": errors}}))
         };
+        if let ["files", id, ..] = parts[..]
+            && book.objects.get(id).is_some_and(|object| object.is_no_more)
+        {
+            return missing();
+        }
         if parameter(query, "uploadType").as_deref() == Some("resumable") {
             if let ["files", id] = parts[..]
                 && !book.objects.contains_key(id)
@@ -1528,7 +1899,10 @@ impl Drive {
                 }
                 let changes: Vec<Value> = ids
                     .into_iter()
-                    .map(|id| json!({"fileId": id, "file": book.describe(&book.objects[id])}))
+                    .map(|id| match book.objects[id].is_no_more {
+                        true => json!({"fileId": id, "removed": true}),
+                        false => json!({"fileId": id, "file": book.describe(&book.objects[id])}),
+                    })
                     .collect();
                 book.feed_taken = book.feed_taken.max(from);
                 let next = (from + shown).to_string();
@@ -1543,6 +1917,7 @@ impl Drive {
                     .flat_map(|search| {
                         book.children(&search.parent)
                             .into_iter()
+                            .filter(|object| !object.is_no_more)
                             .filter(|object| {
                                 let gone = book.reads_as_trashed(&object.id);
                                 search.name.as_ref().is_none_or(|name| *name == object.name)
@@ -1555,7 +1930,7 @@ impl Drive {
                     .collect();
                 json_answer(200, &json!({"files": files}))
             }
-            ("GET", ["files", "root"]) => json_answer(
+            ("GET", ["files", "root" | MY_DRIVE]) => json_answer(
                 200,
                 &json!({"id": MY_DRIVE, "name": "My Drive", "mimeType": FOLDER}),
             ),
@@ -1605,6 +1980,9 @@ impl Drive {
                     ),
                 };
                 let parent = said["parents"][0].as_str().expect("a parent").to_string();
+                if let Some(refused) = book.refuses_as_a_folder(&parent) {
+                    return refused;
+                }
                 let name = said["name"].as_str().expect("a name").to_string();
                 let folder = said["mimeType"].as_str() == Some(FOLDER);
                 let id = book.make(&parent, &name, folder, body, properties_of(&said));
@@ -1632,6 +2010,18 @@ impl Drive {
                         None::<Vec<u8>>,
                     ),
                 };
+                // Measured: a lock refuses a new content and a new name, and no move and no
+                // removal.
+                let object = &book.objects[&id];
+                let new_name = said["name"]
+                    .as_str()
+                    .is_some_and(|name| name != object.name);
+                if object.is_locked && (body.is_some() || new_name) {
+                    book.writes.push(format!("refused: {id} is locked"));
+                    let reason = "contentRestrictionViolation";
+                    let errors = json!([{"domain": "global", "reason": reason}]);
+                    return json_answer(403, &json!({"error": {"code": 403, "errors": errors}}));
+                }
                 // Google Drive refuses to move a folder into itself or below itself.
                 if let Some(parent) = parameter(query, "addParents")
                     && book.tree(&id).contains(&parent)
@@ -1639,6 +2029,11 @@ impl Drive {
                     book.writes.push(format!("refused: {id} into itself"));
                     let errors = json!([{"domain": "global", "reason": "badRequest"}]);
                     return json_answer(400, &json!({"error": {"code": 400, "errors": errors}}));
+                }
+                if let Some(parent) = parameter(query, "addParents")
+                    && let Some(refused) = book.refuses_as_a_folder(&parent)
+                {
+                    return refused;
                 }
                 let was_gone = book.objects[&id].trashed;
                 let was_marked = book.reads_as_trashed(&id);
@@ -1681,7 +2076,7 @@ impl Drive {
                     None if was_gone != is_gone => book.note_tree(&id),
                     None => book.note(&id),
                 }
-                if was_marked && !book.is_in_the_trash(&id) {
+                if was_marked && !book.is_trashed(&id) {
                     book.brings_back_what_it_held(&id);
                 }
                 if before.is_some() {
@@ -1691,7 +2086,15 @@ impl Drive {
                     (false, false) => book.vapor_wrote(&id, before, from),
                     (false, true) => book.vapor_removed(&id),
                     (true, false) => book.vapor_moved_the_folder(&id, from),
-                    (true, true) => {}
+                    // It goes with all that is still in it.
+                    (true, true) => {
+                        for each in book.tree(&id) {
+                            let object = &book.objects[&each];
+                            if !object.folder && !object.trashed {
+                                book.vapor_removed(&each);
+                            }
+                        }
+                    }
                 }
                 let now = book.describe(&book.objects[&id]);
                 json_answer(200, &now)
@@ -1937,6 +2340,65 @@ enum Step {
     Copy(String, String),
     /// The daemon stops and starts.
     Restart,
+    /// Only the other device does it.
+    OnThePage(Page),
+}
+
+/// What a person can do on the web page of Google Drive, and no tool can on a disk: a name
+/// is free there also when something has it.
+#[derive(Clone, Debug, PartialEq)]
+enum Page {
+    /// Gives a file or a folder another name or place, also one that is taken.
+    Take {
+        from: String,
+        to: String,
+    },
+    /// Makes a folder with these files, next to what has the name.
+    Folder {
+        path: String,
+        files: Files,
+    },
+    /// Brings a folder with these files from another place in My Drive, or one file, which
+    /// has no name in `files` then. `older`: than all that is in the cloud folder.
+    Bring {
+        path: String,
+        files: Files,
+        older: bool,
+    },
+    /// Of two with one name, the one that the path stands for, or the other one, gets
+    /// another name. Without a name it goes into the trash.
+    Part {
+        path: String,
+        has_the_path: bool,
+        to: Option<String>,
+    },
+    /// Takes the last one that was at the path out of the trash.
+    Restore(String),
+    /// Deletes for good what is in the trash and was at the path.
+    ForGood(String),
+    /// Moves it to another place in My Drive, and back.
+    Out {
+        path: String,
+        aside: String,
+    },
+    Back {
+        path: String,
+        aside: String,
+    },
+    /// Deletes the newest version of a file, and the one before it counts again.
+    DeleteVersion(String),
+    /// Locks a file, and unlocks it.
+    Lock(String),
+    Unlock(String),
+    /// Gives a file or a folder a name that no path can hold: with a `/` in it.
+    Slash(String),
+    /// Makes a document of Google, or a shortcut, with the name of what is there.
+    Document {
+        path: String,
+        kind: &'static str,
+    },
+    /// A star, or a comment: a line in the feed, and nothing else.
+    Star(String),
 }
 
 type Script = Vec<(Who, Step)>;
@@ -2581,6 +3043,8 @@ struct Plan {
     seed: u64,
     /// See [`AGAIN`].
     saves_again: bool,
+    /// See [`PAGE`].
+    has_the_page: bool,
     script: Script,
     /// How long the feed can take.
     lag_ms: u64,
@@ -2653,10 +3117,12 @@ impl Plan {
     fn from(seed: u64) -> Self {
         // It has numbers of its own, so a seed stays what it is.
         let is_one = |one_in: u64| Rng(seed ^ 0xa6a1).one_in(one_in as usize);
-        Self::of(seed, number(AGAIN).is_some_and(is_one))
+        let has_the_page = |one_in: u64| Rng(seed ^ 0x9a6e).one_in(one_in as usize);
+        let has_the_page = number(PAGE).is_some_and(has_the_page);
+        Self::of(seed, number(AGAIN).is_some_and(is_one), has_the_page)
     }
 
-    fn of(seed: u64, saves_again: bool) -> Self {
+    fn of(seed: u64, saves_again: bool, has_the_page: bool) -> Self {
         let mut rng = Rng(seed);
         let mut here = Author {
             who: Who::Here,
@@ -2693,10 +3159,14 @@ impl Plan {
             }
         }
         let away = saves_again.then(|| Self::saves_again(seed, &mut script));
+        if has_the_page {
+            Self::works_on_the_page(seed, &mut script);
+        }
         let of_its_own = || Away::of(seed, number(AWAY)?, script.len());
         Self {
             from: seed,
             saves_again,
+            has_the_page,
             kept: (0..script.len()).collect(),
             seed,
             away: away.flatten().or_else(of_its_own),
@@ -2742,6 +3212,164 @@ impl Plan {
         })
     }
 
+    /// A person works on the web page of Google Drive, one to three times, while all the
+    /// others work.
+    fn works_on_the_page(seed: u64, script: &mut Script) {
+        let mut rng = Rng(seed ^ 0x9a6e_0b0e);
+        let mut next = 0;
+        let mut text = move || {
+            next += 1;
+            format!("own p{next:05}")
+        };
+        for nth in 0..1 + rng.below(3) {
+            let one = match rng.one_in(3) {
+                true => rng.pick(&FILES),
+                false => rng.pick(&FOLDERS),
+            };
+            let path = one.to_string();
+            let other = match rng.one_in(3) {
+                true => rng.pick(&FILES),
+                false => rng.pick(&FOLDERS),
+            };
+            let new = format!("p{nth}");
+            let mut files = |rng: &mut Rng| -> Files {
+                let mut names = vec!["index.js", "LICENSE", "main.rs", "p.txt"];
+                names.truncate(1 + rng.below(4));
+                let names = names.into_iter();
+                names.map(|name| (name.to_string(), text())).collect()
+            };
+            let older = rng.one_in(2);
+            let mut steps = match rng.below(10) {
+                // What another person made some time ago gets the name of ours.
+                0 | 1 => {
+                    let from = format!("theirs-{new}");
+                    let files = files(&mut rng);
+                    vec![
+                        Page::Bring {
+                            path: from.clone(),
+                            files,
+                            older,
+                        },
+                        Page::Take {
+                            from,
+                            to: path.clone(),
+                        },
+                    ]
+                }
+                2 => vec![Page::Take {
+                    from: other.to_string(),
+                    to: path.clone(),
+                }],
+                3 => vec![Page::Folder {
+                    path: path.clone(),
+                    files: files(&mut rng),
+                }],
+                4 => {
+                    let path = match rng.one_in(3) {
+                        true => format!("lib/from-{new}"),
+                        false => path.clone(),
+                    };
+                    let mut files = files(&mut rng);
+                    if rng.one_in(3) {
+                        files.truncate(1);
+                        files[0].0.clear();
+                    }
+                    vec![Page::Bring { path, files, older }]
+                }
+                5 | 6 => {
+                    let restores = Page::Restore(path.clone());
+                    match rng.below(4) {
+                        0 => vec![Page::ForGood(path.clone())],
+                        1 => vec![restores],
+                        _ => vec![Page::Star(path.clone()), restores],
+                    }
+                }
+                7 => {
+                    let aside = format!("aside-{new}");
+                    let path = path.clone();
+                    let out = Page::Out {
+                        path: path.clone(),
+                        aside: aside.clone(),
+                    };
+                    match rng.one_in(3) {
+                        true => vec![out],
+                        false => vec![out, Page::Back { path, aside }],
+                    }
+                }
+                8 => {
+                    let copy = format!("copy-{new}");
+                    let takes = Page::Take {
+                        from: copy.clone(),
+                        to: path.clone(),
+                    };
+                    script.insert(
+                        rng.below(script.len() + 1),
+                        (Who::Cloud, Step::Copy(path.clone(), copy.clone())),
+                    );
+                    vec![takes]
+                }
+                _ => {
+                    let file = rng.pick(&FILES).to_string();
+                    match rng.below(4) {
+                        0 | 1 => vec![Page::DeleteVersion(file)],
+                        2 => vec![Page::Lock(file.clone()), Page::Unlock(file)],
+                        _ => vec![Page::Star(path.clone())],
+                    }
+                }
+            };
+            // Later one of two with one name gets another one, or goes.
+            if rng.one_in(3) {
+                steps.push(Page::Part {
+                    path: path.clone(),
+                    has_the_path: rng.one_in(2),
+                    to: (!rng.one_in(3)).then(|| format!("parted-{new}")),
+                });
+            }
+            let mut at = rng.below(script.len() + 1);
+            for step in steps {
+                // What comes out of the trash or is deleted for good went into it before.
+                let goes = match &step {
+                    Page::Restore(_) | Page::ForGood(_) => !rng.one_in(3),
+                    _ => false,
+                };
+                if goes {
+                    let who = rng.pick(&[Who::Cloud, Who::Cloud, Who::Here]);
+                    script.insert(at, (who, Step::Remove(path.clone())));
+                    at = (at + 1 + rng.below(3)).min(script.len());
+                }
+                script.insert(at, (Who::Cloud, Step::OnThePage(step)));
+                at = (at + 1 + rng.below(4)).min(script.len());
+            }
+        }
+    }
+
+    /// Whether the user saves a file before the other device removes a backup of it.
+    fn saves_a_file_with_a_backup(&self) -> bool {
+        let steps = || self.script.iter().enumerate();
+        steps().any(|(_, (who, step))| {
+            let Step::Rename(file, backup) = step else {
+                return false;
+            };
+            if *who != Who::Cloud || !backup.contains(".bak-") {
+                return false;
+            }
+            let goes = |(_, (who, step)): &(usize, &(Who, Step))| {
+                *who == Who::Cloud && *step == Step::Remove(backup.clone())
+            };
+            let end = steps().find(goes).map_or(usize::MAX, |(at, _)| at);
+            steps()
+                .take_while(|(at, _)| *at < end)
+                .any(|(_, (who, step))| {
+                    *who == Who::Here
+                        && match step {
+                            Step::Write { path, .. } | Step::WriteInto { path, .. } => path == file,
+                            Step::Rename(_, to) => to == file,
+                            _ => false,
+                        }
+                })
+        })
+    }
+
     /// Whether both sides work, and not only with a step or two.
     fn is_busy(&self) -> bool {
         let of = |side: Who| self.script.iter().filter(|(who, _)| *who == side).count();
@@ -2761,10 +3389,11 @@ impl std::fmt::Display for Plan {
         let kept: Vec<String> = self.kept.iter().map(usize::to_string).collect();
         let (from, order, lag_ms, faults) = (self.from, self.seed, self.lag_ms, self.faults);
         let again = if self.saves_again { "+again" } else { "" };
+        let page = if self.has_the_page { "+page" } else { "" };
         let parts = if self.in_parts { "+parts" } else { "" };
         let share = self.one_write_in.filter(|_| faults);
         let share = share.map(|one_in| one_in.to_string());
-        let faults = format!("{faults}{}{again}{parts}", share.unwrap_or_default());
+        let faults = format!("{faults}{}{again}{page}{parts}", share.unwrap_or_default());
         write!(f, "{from}:{order}:{lag_ms}:{faults}:{}", kept.join(","))?;
         match self.away {
             Some(away) => write!(f, ":{away}"),
@@ -2777,7 +3406,8 @@ impl Plan {
     fn read(said: &str) -> Self {
         let parts: Vec<&str> = said.split(':').collect();
         let seed = parts[0].parse().expect("a seed");
-        let mut plan = Self::of(seed, parts[3].contains("+again"));
+        let is_said = |word: &str| parts[3].contains(word);
+        let mut plan = Self::of(seed, is_said("+again"), is_said("+page"));
         plan.seed = parts[1].parse().expect("an order");
         plan.lag_ms = parts[2].parse().expect("a time");
         plan.faults = parts[3].starts_with("true");
@@ -2811,6 +3441,11 @@ struct Run {
     written: u32,
     /// It counts the workers of the daemon that runs.
     waker: Arc<TickWaker>,
+    /// The last save of the user in each file, and what the daemon did at that moment.
+    saves: BTreeMap<String, (String, &'static str)>,
+    daemon: &'static str,
+    /// See [`PAGE`].
+    has_the_page: bool,
 }
 
 /// What happened, line by line. It outlasts a run that panics.
@@ -2847,6 +3482,9 @@ impl Run {
             strict: true,
             written: 0,
             waker: Arc::default(),
+            saves: BTreeMap::new(),
+            daemon: "running",
+            has_the_page: plan.has_the_page,
         };
         for (count, path) in FILES.iter().enumerate() {
             let shared = path.ends_with("LICENSE") || path.ends_with("same.rs");
@@ -3200,6 +3838,7 @@ impl Run {
             one_write_in: None,
             in_parts: false,
             saves_again: false,
+            has_the_page: false,
             away: None,
         };
         Self::new(&plan, Told::default())
@@ -3644,7 +4283,7 @@ impl Run {
                 self.touched(&target, FsEventKind::Modified);
                 true
             }
-            Step::WriteNextTo { .. } => false,
+            Step::WriteNextTo { .. } | Step::OnThePage(_) => false,
             Step::Remove(path) => {
                 let target = self.device.local(path);
                 let gone = self.files_at(&target);
@@ -3793,7 +4432,7 @@ impl Run {
                     true => name.to_string(),
                     false => format!("{walked}/{name}"),
                 };
-                at = match book.at(&walked) {
+                at = match book.folder_at(&walked) {
                     Some(id) => id,
                     None => book.make(&at, name, true, Vec::new(), BTreeMap::new()),
                 };
@@ -3872,6 +4511,10 @@ impl Run {
                 book.ledger.carry(Who::Cloud, now, from, to);
                 let object = book.objects.get_mut(&id).expect("an object");
                 (object.parent, object.name) = (parent, name);
+                if to.contains(".bak-") {
+                    let body = object.body.clone();
+                    book.backups.push((id.clone(), to.clone(), body));
+                }
                 book.note(&id);
                 for each in book.tree(&id) {
                     let path = book.path_of(&each).unwrap_or_default();
@@ -3922,6 +4565,7 @@ impl Run {
                 }
                 true
             }
+            Step::OnThePage(act) => book.on_the_page(act),
             Step::WriteInto { .. } | Step::Restart => false,
         }
     }
@@ -3935,8 +4579,127 @@ impl Run {
         let changes = book.log.len();
         book.ledger.are_in_the_feed(changes);
         drop(book);
+        if made && who == Who::Here {
+            self.notes_a_save(step);
+        }
         let shown = if made { "" } else { " (not possible)" };
         self.tell(format!("{who:?} {step:?}{shown}"));
+    }
+
+    fn notes_a_save(&mut self, step: &Step) {
+        let under = |path: &str, of: &str| {
+            let rest = path.strip_prefix(of);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        match step {
+            Step::Write { path, body, .. } | Step::WriteInto { path, body } => {
+                let save = (body.clone(), self.daemon);
+                self.saves.insert(path.clone(), save);
+            }
+            Step::Remove(path) => self.saves.retain(|at, _| !under(at, path)),
+            Step::Rename(from, to) => {
+                let of_it = self.saves.keys().filter(|at| under(at, from));
+                let of_it: Vec<String> = of_it.cloned().collect();
+                for at in of_it {
+                    let (body, _) = self.saves.remove(&at).expect("a save");
+                    let new = format!("{to}{}", &at[from.len()..]);
+                    self.saves.insert(new, (body, self.daemon));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The saves of the user that landed in a file after another device made it a backup,
+    /// and that went to the trash with it. No file at their name has them.
+    fn saves_in_a_backup(&self, here: &Files, there: &Files, trash: &[Vec<u8>]) -> Vec<String> {
+        let book = self.drive.book();
+        let mut wrong = Vec::new();
+        for (id, backup, before) in &book.backups {
+            let body = &book.objects[id].body;
+            if body == before || !book.is_in_the_trash(id) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(body).into_owned();
+            for (at, (saved, daemon)) in &self.saves {
+                let stands = |(name, held): &(String, String)| {
+                    *held == text && (name == at || name.contains("~conflict-"))
+                };
+                if *saved != text || here.iter().chain(there).any(stands) {
+                    continue;
+                }
+                let count = |files: &Files| files.iter().filter(|(_, held)| *held == text).count();
+                let in_the_trash = trash.iter().filter(|held| *held == body).count();
+                wrong.push(format!(
+                    "BACKUP {text:?}: {at} saved with the daemon {daemon}, went with {backup}; \
+                     here {}, cloud {}, trash of the device {in_the_trash}",
+                    count(here),
+                    count(there)
+                ));
+            }
+        }
+        wrong
+    }
+
+    /// The files that stand in the cloud, that nobody removed, and that this device has not
+    /// and names in no question.
+    fn hidden_files(&self, here: &Files) -> Vec<String> {
+        let asked: Vec<String> = open_questions(&self.device)
+            .into_iter()
+            .filter_map(|question| Some(self.name_of(&question.path?)))
+            .collect();
+        let is_asked = |path: &str| {
+            asked.iter().any(|of| {
+                let rest = path.strip_prefix(of.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        let book = self.drive.book();
+        let mut left = here.clone();
+        let mut open = Vec::new();
+        for id in book.tree(ROOT) {
+            let object = &book.objects[&id];
+            if object.folder || book.is_in_the_trash(&id) {
+                continue;
+            }
+            let path = book.path_of(&id).unwrap_or_default();
+            let text = String::from_utf8_lossy(&object.body).into_owned();
+            let is_it = |one: &(String, String)| *one == (path.clone(), text.clone());
+            match left.iter().position(is_it) {
+                Some(at) => _ = left.swap_remove(at),
+                None => open.push((id, path, text)),
+            }
+        }
+        let mut wrong = Vec::new();
+        for (id, path, text) in open {
+            // Two with one name and one text are one file for a device.
+            if here.contains(&(path.clone(), text.clone())) {
+                continue;
+            }
+            // It can be here under another name.
+            if let Some(at) = left.iter().position(|(_, of)| *of == text) {
+                left.swap_remove(at);
+                continue;
+            }
+            let ledger = &book.ledger;
+            let of_the_user = ledger.there.get(&id).is_some_and(|file| {
+                let by_the_user = ledger.removed_by.contains(&(Who::Here, *file));
+                ledger.files[*file].1 || by_the_user || book.is_removed(*file)
+            });
+            if of_the_user || is_asked(&path) {
+                continue;
+            }
+            let trash = Self::bodies_at(&self.device.temp.path().join("trash/default"));
+            let kind = match trash.iter().any(|of| of == text.as_bytes()) {
+                true => "TAKEN",
+                false => "HIDDEN",
+            };
+            wrong.push(format!(
+                "{kind} {text:?}: the cloud has it at {path} as {id}, this device has it not, \
+                 and no question names it"
+            ));
+        }
+        wrong
     }
 
     /// The work of the script, with requests and time between its steps.
@@ -4033,6 +4796,11 @@ impl Run {
             How::Asleep if self.rng.one_in(3) => {}
             How::Asleep | How::Offline => self.lose_what_waits(away.hours),
         }
+        self.daemon = match away.how {
+            How::Stopped => "stopped",
+            How::Asleep => "asleep",
+            How::Offline => "offline",
+        };
         let part_ms = away.hours * 3_600_000 / (count as u64 + 1);
         for part in 0..=count {
             match away.how {
@@ -4057,6 +4825,7 @@ impl Run {
             self.start();
         }
         self.tell("Back".to_string());
+        self.daemon = "running";
         // The end of the run waits for what is late.
         let soon = self.device.now_ms + 1_800_000;
         for (at, _) in self.drive.late.lock().expect("requests").iter_mut() {
@@ -4146,8 +4915,13 @@ impl Run {
         let mut wrong = Vec::new();
         for pass in ["at rest", "after a scan"] {
             if let Err(why) = self.come_to_rest() {
-                wrong.push(format!("RESTLESS {pass}: {why}"));
-                return wrong;
+                // An edit in a folder that shares its name waits for a person.
+                let waits = "waits for a name in the cloud that can be synced";
+                if !self.has_the_page || !why.contains(waits) {
+                    wrong.push(format!("RESTLESS {pass}: {why}"));
+                    return wrong;
+                }
+                self.tell(format!("WAITS {pass}: {why}"));
             }
             let failed = self.device.runtime().state_db().failed_depth();
             let failed = failed.expect("failed");
@@ -4170,6 +4944,13 @@ impl Run {
                 if here != there && !asks {
                     self.tell(format!("LATE: here {here:?}, in the cloud {there:?}"));
                 }
+                if self.has_the_page {
+                    // A name that two have gets its question when both are ten minutes old.
+                    for _ in 0..110 {
+                        self.tick(6_000);
+                        while self.grant(false) {}
+                    }
+                }
                 self.asks_for_a_scan();
             }
         }
@@ -4184,6 +4965,10 @@ impl Run {
         let (held_here, held_there) = (count(&here), count(&there));
         let trash = self.device.temp.path().join("trash/default");
         let trash = Self::bodies_at(&trash);
+        wrong.extend(self.saves_in_a_backup(&here, &there, &trash));
+        if self.has_the_page {
+            wrong.extend(self.hidden_files(&here));
+        }
         let book = self.drive.book();
         for (body, made, must_stay) in book.ledger.what_must_stay() {
             let of = |count: &Count| count.get(&body).copied().unwrap_or_default();
@@ -10032,10 +10817,12 @@ fn red_runs_of(
     let late = std::env::var(LATE).is_ok();
     let red: Arc<Mutex<Red>> = Arc::default();
     let counts: Arc<[AtomicU64; 2]> = Arc::default();
+    let moves: Arc<[AtomicU64; 3]> = Arc::default();
     let (runs, next): (Arc<Runs>, _) = (Arc::default(), Arc::new(next));
     let (ended, ends) = std::sync::mpsc::channel();
     let starts = |worker: u64| {
         let (red, counts, runs) = (red.clone(), counts.clone(), runs.clone());
+        let moves = moves.clone();
         let (next, ended) = (next.clone(), ended.clone());
         std::thread::spawn(move || {
             while let Some(plan) = next(counts[0].fetch_add(1, Ordering::Relaxed)) {
@@ -10045,6 +10832,10 @@ fn red_runs_of(
                 let goes_on = (since, plan.to_string(), told.clone());
                 runs.lock().expect("runs").insert(worker, goes_on);
                 let (wrong, told) = run(&plan, told);
+                let moved: Vec<PathBuf> = Vec::new();
+                for (count, is_one) in moves.iter().zip(folder_moves(&moved, &told)) {
+                    count.fetch_add(u64::from(is_one), Ordering::Relaxed);
+                }
                 if runs.lock().expect("runs").remove(&worker).is_none() {
                     // It came to an end after all, and is red already.
                     return;
@@ -10085,7 +10876,29 @@ fn red_runs_of(
     if !known.is_empty() {
         eprintln!("{} runs with a known fault", known.len());
     }
+    let [all, no_answer, stopped] = [0, 1, 2].map(|nth: usize| moves[nth].load(Ordering::Relaxed));
+    eprintln!(
+        "{all} runs moved a folder that only its files tell, {no_answer} got no answer, and \
+         {stopped} stopped after that"
+    );
     (counts[1].load(Ordering::Relaxed), red)
+}
+
+/// Whether a run moved a folder that has no id in the index, whether such a move got no
+/// answer, and whether the daemon stopped after that.
+fn folder_moves(moved: &[PathBuf], told: &[String]) -> [bool; 3] {
+    let names = moved.iter().filter_map(|folder| folder.file_name());
+    let names: Vec<String> = names
+        .map(|name| format!(" name {} (", name.to_string_lossy()))
+        .collect();
+    let at = told.iter().position(|line| {
+        line.trim_start().starts_with("PATCH ")
+            && (line.contains("(Late") || line.contains("(AnswerLost"))
+            && names.iter().any(|name| line.contains(name.as_str()))
+    });
+    let starts = |line: &String| line.contains("Initialized daemon app state");
+    let stopped = at.is_some_and(|at| told[at..].iter().any(starts));
+    [!moved.is_empty(), at.is_some(), stopped]
 }
 
 /// What each red run says, with its program and the kinds of its faults before it.
@@ -10095,14 +10908,17 @@ fn says_red(red: &Mutex<Red>, words: &str, wrong: &str, told: &[String]) {
     // One program can be red in hundreds of orders. Its order is the second word.
     let mut program: Vec<&str> = words.split(':').collect();
     program.remove(1);
-    let kinds = wrong
-        .lines()
-        .filter_map(|line| line.split([' ', ':']).find(|word| !word.is_empty()));
-    let is_a_kind =
-        |word: &&str| word.len() > 1 && word.chars().all(|one| one.is_ascii_uppercase());
-    let kinds: BTreeSet<&str> = kinds.filter(is_a_kind).collect();
-    let is_known = !kinds.is_empty() && kinds.is_subset(&BTreeSet::from([SWAPPED, TRASHED]));
-    let kind = format!("{program:?} {kinds:?}");
+    // Each fault, with the text that is missing: `LOST "own s00005"`.
+    let faults = wrong.lines().filter_map(|line| {
+        let line = line.trim_start();
+        let word = line.split([' ', ':']).next()?;
+        let is_a_fault = word.len() > 1 && word.chars().all(|one| one.is_ascii_uppercase());
+        is_a_fault.then(|| line.split(": ").next().unwrap_or(line))
+    });
+    let faults: BTreeSet<&str> = faults.collect();
+    let of_two_equal = |fault: &&str| fault.starts_with(SWAPPED) || fault.starts_with(TRASHED);
+    let is_known = !faults.is_empty() && faults.iter().all(of_two_equal);
+    let kind = format!("{program:?} {faults:?}");
     let mut red = red.lock().expect("reports");
     let known = red.iter().filter(|(known, _)| *known == kind).count();
     let told = match known < TOLD_IN_FULL {
@@ -10141,7 +10957,7 @@ fn what_the_threads_do() -> String {
 /// One run has no end. The search says which one, and goes on with the others.
 #[test]
 fn a_run_with_no_end_is_red_and_the_others_go_on() {
-    let next = |count: u64| (count < 6).then(|| Plan::of(count, false));
+    let next = |count: u64| (count < 6).then(|| Plan::of(count, false, false));
     let runs = |plan: &Plan, told: Told| {
         told.lock()
             .expect("lines")
@@ -10155,7 +10971,7 @@ fn a_run_with_no_end_is_red_and_the_others_go_on() {
     };
     let (ran, red) = red_runs_of(2, Duration::from_millis(200), next, runs);
     assert_eq!((ran, red.len()), (6, 1), "{red:?}");
-    let begins = red[0].starts_with(&format!("RED {}\n  NO END", Plan::of(1, false)));
+    let begins = red[0].starts_with(&format!("RED {}\n  NO END", Plan::of(1, false, false)));
     assert!(begins && red[0].contains("\nstep 1\n"), "{red:?}");
 }
 
@@ -10193,6 +11009,12 @@ fn the_work_of_real_tools_loses_no_file_on_google_drive() {
             .take(5_000)
             .collect(),
     };
+    let with_a_backup: Option<Vec<u64>> = number(BACKUPS).map(|of| {
+        let all = (first..first + of).filter(|seed| Plan::from(*seed).saves_a_file_with_a_backup());
+        let all: Vec<u64> = all.collect();
+        eprintln!("{} of {of} programs save a file with a backup", all.len());
+        all
+    });
     let nth_seed = move |nth: u64| match orders {
         1 => Some(first + nth),
         _ => busy.get(nth as usize).copied(),
@@ -10202,6 +11024,11 @@ fn the_work_of_real_tools_loses_no_file_on_google_drive() {
             Some(until) => std::time::Instant::now() < until,
             None => count < seeds * orders,
         };
+        if let Some(all) = &with_a_backup {
+            let nth = count % all.len() as u64;
+            let plan = goes_on.then(|| Plan::from(all[nth as usize]));
+            return plan.map(|plan| plan.in_order(count / all.len() as u64));
+        }
         let seed = nth_seed(count / orders).filter(|_| goes_on)?;
         Some(Plan::from(seed).in_order(count % orders))
     });
@@ -10227,26 +11054,24 @@ fn each_run_that_was_red_runs_again() {
     };
     let part = std::env::var(LIST_PART).unwrap_or("0/1".to_string());
     let part = part.split_once('/').and_then(|(nth, of)| {
-        let part: (usize, usize) = (nth.parse().ok()?, of.parse().ok()?);
+        let part: (u64, u64) = (nth.parse().ok()?, of.parse().ok()?);
         (part.0 < part.1).then_some(part)
     });
     let (nth, of) = part.expect("a part, as 3/10");
     let all = std::fs::read_to_string(&file).expect("the list");
     let all = all.lines().filter(|line| !line.starts_with('#'));
     // A line that nobody can read is red here, and not in a thread of the search.
-    let of_this_part: Vec<Plan> = all.skip(nth).step_by(of).map(Plan::read).collect();
-    let programs = of_this_part.len() as u64;
-    assert!(programs > 0, "no line of the list for the part {nth}/{of}");
+    let all: Vec<Plan> = all.map(Plan::read).collect();
+    let programs = all.len() as u64;
+    assert!(programs > 0, "the list has no line");
     let orders = number(ORDERS).unwrap_or(1);
     let began = std::time::Instant::now();
     let until = number(SECONDS).map(|seconds| began + Duration::from_secs(seconds));
     let (ran, red) = red_runs(number(THREADS).unwrap_or(2), move |count| {
         let is_over = until.is_some_and(|until| std::time::Instant::now() >= until);
-        let goes_on = !is_over && count < programs * orders;
-        goes_on.then(|| {
-            let plan = of_this_part[(count % programs) as usize].clone();
-            plan.in_order(count / programs)
-        })
+        let order = nth + count / programs * of;
+        let goes_on = !is_over && order < orders;
+        goes_on.then(|| all[(count % programs) as usize].clone().in_order(order))
     });
     eprintln!(
         "{ran} runs of {programs} programs, {} orders of each, in {:?}, {} red",
@@ -10259,8 +11084,8 @@ fn each_run_that_was_red_runs_again() {
     assert!(red.is_empty(), "{}", red.join("\n"));
 }
 
-/// The first red runs of a program tell all, for each kind of fault. So a loss that comes
-/// after three other faults has its trace too.
+/// The first red runs of a program tell all, for each kind of fault and each text that is
+/// missing. So a loss that comes after three other faults has its trace too.
 #[test]
 fn each_kind_of_fault_tells_all() {
     let red = Mutex::default();
@@ -10268,6 +11093,8 @@ fn each_kind_of_fault_tells_all() {
     let runs = [
         "DIFFERENT: only here",
         "DIFFERENT: only here\n  LOST \"x\": 1 made",
+        "LOST \"x\": 1 made",
+        "LOST \"y\": 1 made",
     ];
     for wrong in runs {
         for order in 0..5 {
@@ -10277,7 +11104,7 @@ fn each_kind_of_fault_tells_all() {
     says_red(&red, "7:9:0:false:0,1", runs[0], &told);
     let red = red.into_inner().expect("reports");
     let full = |said: &&(String, String)| said.1.contains(&told[0]);
-    assert_eq!(red.iter().filter(full).count(), 3 + 3 + 1);
+    assert_eq!(red.iter().filter(full).count(), 4 * 3 + 1);
     assert!(red.iter().all(|(_, said)| said.starts_with("RED ")));
 }
 
@@ -10314,6 +11141,775 @@ fn the_words_of_a_run_are_the_run() {
     for words in all.filter(|line| !line.starts_with('#')) {
         assert!(!Plan::read(words).script.is_empty(), "{words}");
     }
+}
+
+// -- The acts of the web page, one by one -----------------------------------
+
+/// Names the folder that gets a table of what each act of the web page does to the files of
+/// this device: [`Page`].
+const PAGE_TABLE: &str = "VAPOR_DRIVE_MODEL_PAGE_TABLE";
+
+/// One act of a person on the web page, with what is there before it.
+struct OnePage {
+    name: &'static str,
+    before: Script,
+    /// The device comes to rest after each part.
+    parts: Vec<Script>,
+    /// The texts that this person, or the user, takes away.
+    goes: Vec<&'static str>,
+    /// The file that the user saves in the same moment.
+    save: Option<&'static str>,
+}
+
+/// What the user and the daemon do in the moment of the act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Moment {
+    AtRest,
+    /// The user saves one of the files, and mostly that save is on its way.
+    WithASave,
+    /// The user saves it when all is over.
+    ASaveAfter,
+    /// No daemon runs for an hour.
+    NoDaemon,
+}
+
+fn the_acts_of_the_page() -> Vec<OnePage> {
+    let text = |name: &str| name.to_string();
+    let files = |of: &[(&str, &str)]| -> Files {
+        let of = of.iter();
+        of.map(|(name, body)| (name.to_string(), body.to_string()))
+            .collect()
+    };
+    let page = |act: Page| (Who::Cloud, Step::OnThePage(act));
+    let theirs = || files(&[("index.js", "their index"), ("extra.txt", "their extra")]);
+    let brings = |path: &str, files: Files, older: bool| {
+        page(Page::Bring {
+            path: path.to_string(),
+            files,
+            older,
+        })
+    };
+    let one = |body: &str| files(&[("", body)]);
+    let takes = |from: &str, to: &str| {
+        page(Page::Take {
+            from: from.to_string(),
+            to: to.to_string(),
+        })
+    };
+    let parts = |path: &str, has_the_path: bool, to: Option<&str>| {
+        page(Page::Part {
+            path: path.to_string(),
+            has_the_path,
+            to: to.map(str::to_string),
+        })
+    };
+    let removes = |who: Who, path: &str| (who, Step::Remove(path.to_string()));
+    let restores = |path: &str| page(Page::Restore(path.to_string()));
+    let for_good = |path: &str| page(Page::ForGood(path.to_string()));
+    let out = |path: &str| {
+        page(Page::Out {
+            path: path.to_string(),
+            aside: "aside".to_string(),
+        })
+    };
+    let back = |path: &str| {
+        page(Page::Back {
+            path: path.to_string(),
+            aside: "aside".to_string(),
+        })
+    };
+    let copies = |from: &str, to: &str| (Who::Cloud, Step::Copy(from.to_string(), to.to_string()));
+    let ours = vec!["own s00000", "own license a"];
+    let act = |name, before: Script, parts: Vec<Script>| OnePage {
+        name,
+        before,
+        parts,
+        goes: Vec::new(),
+        save: Some("lib/a/index.js"),
+    };
+    let of_a_file = |act: OnePage| OnePage {
+        save: Some("notes.txt"),
+        ..act
+    };
+    let with_no_save = |act: OnePage| OnePage { save: None, ..act };
+    let gone = |act: OnePage, goes: Vec<&'static str>| OnePage { goes, ..act };
+    let write_here = |path: &str, body: &str| (Who::Here, write(path, body));
+    let old = || vec![brings("other", theirs(), true)];
+    let young = || vec![brings("other", theirs(), false)];
+    let same = || takes("other", "lib/a");
+    vec![
+        act(
+            "W1a. A YOUNGER folder gets the name of ours",
+            young(),
+            vec![vec![same()]],
+        ),
+        act(
+            "W1b. An OLDER folder gets the name of ours",
+            old(),
+            vec![vec![same()]],
+        ),
+        of_a_file(act(
+            "W1c. A younger file gets the name of ours",
+            vec![brings("other.txt", one("their notes"), false)],
+            vec![vec![takes("other.txt", "notes.txt")]],
+        )),
+        of_a_file(act(
+            "W1d. An older file gets the name of ours",
+            vec![brings("other.txt", one("their notes"), true)],
+            vec![vec![takes("other.txt", "notes.txt")]],
+        )),
+        act(
+            "W2a. A second folder is made next to ours",
+            vec![],
+            vec![vec![page(Page::Folder {
+                path: text("lib/a"),
+                files: theirs(),
+            })]],
+        ),
+        act(
+            "W3a. An older folder of our name comes from My Drive",
+            vec![],
+            vec![vec![brings("lib/a", theirs(), true)]],
+        ),
+        act(
+            "W3b. A younger folder of our name comes from My Drive",
+            vec![],
+            vec![vec![brings("lib/a", theirs(), false)]],
+        ),
+        of_a_file(act(
+            "W3c. An older file of our name comes from My Drive",
+            vec![],
+            vec![vec![brings("notes.txt", one("their notes"), true)]],
+        )),
+        act(
+            "W4a. W1b, and later the older folder gets another name",
+            old(),
+            vec![vec![same()], vec![parts("lib/a", true, Some("lib/a-2"))]],
+        ),
+        act(
+            "W4b. W1b, and later OUR folder gets another name",
+            old(),
+            vec![vec![same()], vec![parts("lib/a", false, Some("lib/a-2"))]],
+        ),
+        act(
+            "W4c. W1a, and later OUR folder gets another name",
+            young(),
+            vec![vec![same()], vec![parts("lib/a", true, Some("lib/a-2"))]],
+        ),
+        gone(
+            act(
+                "W4d. W1b, and later the older folder goes into the trash",
+                old(),
+                vec![vec![same()], vec![parts("lib/a", true, None)]],
+            ),
+            vec!["their index", "their extra"],
+        ),
+        gone(
+            with_no_save(act(
+                "W4e. W1a, and later OUR folder goes into the trash",
+                young(),
+                vec![vec![same()], vec![parts("lib/a", true, None)]],
+            )),
+            ours.clone(),
+        ),
+        act(
+            "W4f. W1b, and seconds later the older folder has its old name again",
+            old(),
+            vec![vec![same(), parts("lib/a", true, Some("other"))]],
+        ),
+        act(
+            "W5a. A younger file has the name of our folder",
+            vec![],
+            vec![vec![brings("lib/a", one("their file"), false)]],
+        ),
+        act(
+            "W5b. An older file has the name of our folder",
+            vec![],
+            vec![vec![brings("lib/a", one("their file"), true)]],
+        ),
+        of_a_file(act(
+            "W5c. A younger folder has the name of our file",
+            vec![],
+            vec![vec![brings("notes.txt", theirs(), false)]],
+        )),
+        of_a_file(act(
+            "W5d. An older folder has the name of our file",
+            vec![],
+            vec![vec![brings("notes.txt", theirs(), true)]],
+        )),
+        of_a_file(act(
+            "W6a. A file goes into the trash and comes back later",
+            vec![],
+            vec![
+                vec![removes(Who::Cloud, "notes.txt")],
+                vec![restores("notes.txt")],
+            ],
+        )),
+        of_a_file(act(
+            "W6b. The same in some seconds (Undo)",
+            vec![],
+            vec![vec![
+                removes(Who::Cloud, "notes.txt"),
+                restores("notes.txt"),
+            ]],
+        )),
+        act(
+            "W6c. A folder goes into the trash and comes back later",
+            vec![],
+            vec![vec![removes(Who::Cloud, "lib/a")], vec![restores("lib/a")]],
+        ),
+        act(
+            "W6d. The same in some seconds (Undo)",
+            vec![],
+            vec![vec![removes(Who::Cloud, "lib/a"), restores("lib/a")]],
+        ),
+        with_no_save(act(
+            "W6e. The user removes a folder here, and somebody restores it",
+            vec![],
+            vec![vec![removes(Who::Here, "lib/a")], vec![restores("lib/a")]],
+        )),
+        with_no_save(act(
+            "W6f. A file goes, the user makes a new one of the name, and the old one comes back",
+            vec![],
+            vec![
+                vec![removes(Who::Cloud, "notes.txt")],
+                vec![write_here("notes.txt", "own new notes")],
+                vec![restores("notes.txt")],
+            ],
+        )),
+        with_no_save(act(
+            "W6g. A folder goes, the user makes a new one of the name, and the old one comes back",
+            vec![],
+            vec![
+                vec![removes(Who::Cloud, "lib/a")],
+                vec![
+                    write_here("lib/a/index.js", "own new index"),
+                    write_here("lib/a/more.txt", "own new more"),
+                ],
+                vec![restores("lib/a")],
+            ],
+        )),
+        gone(
+            of_a_file(act(
+                "W7a. A file is deleted for good",
+                vec![],
+                vec![vec![
+                    removes(Who::Cloud, "notes.txt"),
+                    for_good("notes.txt"),
+                ]],
+            )),
+            vec!["own s00007"],
+        ),
+        gone(
+            act(
+                "W7b. A folder is deleted for good",
+                vec![],
+                vec![vec![removes(Who::Cloud, "lib/a"), for_good("lib/a")]],
+            ),
+            ours.clone(),
+        ),
+        gone(
+            with_no_save(act(
+                "W7c. The user removes a folder here, and somebody empties the trash",
+                vec![],
+                vec![vec![removes(Who::Here, "lib/a")], vec![for_good("lib/a")]],
+            )),
+            ours.clone(),
+        ),
+        gone(
+            of_a_file(act(
+                "W8a. A file moves out of the Vapor folder",
+                vec![],
+                vec![vec![out("notes.txt")]],
+            )),
+            vec!["own s00007"],
+        ),
+        gone(
+            act(
+                "W8b. A folder moves out of the Vapor folder",
+                vec![],
+                vec![vec![out("lib/a")]],
+            ),
+            ours.clone(),
+        ),
+        act(
+            "W8c. A folder moves out, and comes back later",
+            vec![],
+            vec![vec![out("lib/a")], vec![back("lib/a")]],
+        ),
+        act(
+            "W8d. A folder moves out, and comes back in some seconds",
+            vec![],
+            vec![vec![out("lib/a"), back("lib/a")]],
+        ),
+        with_no_save(act(
+            "W8e. A folder moves out, the user makes a new one of the name, and the old one comes back",
+            vec![],
+            vec![
+                vec![out("lib/a")],
+                vec![write_here("lib/a/index.js", "own new index")],
+                vec![back("lib/a")],
+            ],
+        )),
+        act(
+            "W9a. A folder with a free name comes from My Drive",
+            vec![],
+            vec![vec![brings("lib/new", theirs(), true)]],
+        ),
+        act(
+            "W10a. A copy of our folder",
+            vec![],
+            vec![vec![copies("lib/a", "lib/copy")]],
+        ),
+        act(
+            "W10b. The same, and the copy gets the name of ours",
+            vec![],
+            vec![
+                vec![copies("lib/a", "lib/copy")],
+                vec![takes("lib/copy", "lib/a")],
+            ],
+        ),
+        of_a_file(act(
+            "W10c. A copy of our file gets the name of ours",
+            vec![],
+            vec![
+                vec![copies("notes.txt", "copy.txt")],
+                vec![takes("copy.txt", "notes.txt")],
+            ],
+        )),
+        gone(
+            of_a_file(act(
+                "W12. Somebody deletes the newest version of a file",
+                vec![(Who::Cloud, write("notes.txt", "their newer notes"))],
+                vec![vec![page(Page::DeleteVersion(text("notes.txt")))]],
+            )),
+            vec!["their newer notes"],
+        ),
+        gone(
+            with_no_save(act(
+                "W12b. The same, and the newest version was a save of the user",
+                vec![write_here("notes.txt", "own newer notes")],
+                vec![vec![page(Page::DeleteVersion(text("notes.txt")))]],
+            )),
+            vec!["own newer notes"],
+        ),
+        gone(
+            with_no_save(act(
+                "W13a. Somebody locks a file, and the user saves it",
+                vec![],
+                vec![
+                    vec![page(Page::Lock(text("notes.txt")))],
+                    vec![write_here("notes.txt", "own save")],
+                ],
+            )),
+            vec!["own s00007"],
+        ),
+        gone(
+            with_no_save(act(
+                "W13b. The same, and later it is unlocked",
+                vec![],
+                vec![
+                    vec![page(Page::Lock(text("notes.txt")))],
+                    vec![write_here("notes.txt", "own save")],
+                    vec![page(Page::Unlock(text("notes.txt")))],
+                ],
+            )),
+            vec!["own s00007"],
+        ),
+        with_no_save(act(
+            "W13c. Somebody locks a file, and the user gives it another name",
+            vec![],
+            vec![
+                vec![page(Page::Lock(text("notes.txt")))],
+                vec![(
+                    Who::Here,
+                    Step::Rename(text("notes.txt"), text("new-name.txt")),
+                )],
+            ],
+        )),
+        gone(
+            act(
+                "W6h. A file goes into the trash, then its folder, and the file comes back",
+                vec![],
+                vec![
+                    vec![removes(Who::Cloud, "lib/a/index.js")],
+                    vec![removes(Who::Cloud, "lib/a")],
+                    vec![restores("lib/a/index.js")],
+                ],
+            ),
+            ours.clone(),
+        ),
+        of_a_file(act(
+            "W14a. Our file gets a name with a / in it",
+            vec![],
+            vec![vec![page(Page::Slash(text("notes.txt")))]],
+        )),
+        act(
+            "W14b. Our folder gets a name with a / in it",
+            vec![],
+            vec![vec![page(Page::Slash(text("lib/a")))]],
+        ),
+        of_a_file(act(
+            "W15a. An older Google Doc has the name of our file",
+            vec![],
+            vec![vec![page(Page::Document {
+                path: text("notes.txt"),
+                kind: "application/vnd.google-apps.document",
+            })]],
+        )),
+        act(
+            "W15b. An older shortcut has the name of our folder",
+            vec![],
+            vec![vec![page(Page::Document {
+                path: text("lib/a"),
+                kind: "application/vnd.google-apps.shortcut",
+            })]],
+        ),
+        act(
+            "W11. A star on a folder and on a file in it",
+            vec![],
+            vec![vec![
+                page(Page::Star(text("lib/a"))),
+                page(Page::Star(text("lib/a/index.js"))),
+            ]],
+        ),
+    ]
+}
+
+impl Run {
+    /// Which texts are not where they should be, one line of a kind for each. `held` are
+    /// the texts that this device had before, and `new` the ones that came with the act.
+    fn is_missing(&self, held: &Count, new: &Count) -> BTreeSet<String> {
+        let (here, there) = self.both_sides();
+        let count = |files: &Files, body: &str| files.iter().filter(|(_, of)| of == body).count();
+        let asked: Vec<String> = open_questions(&self.device)
+            .into_iter()
+            .filter_map(|question| Some(self.name_of(&question.path?)))
+            // A question shows a `/` in a name as the division slash.
+            .map(|path| path.replace('\u{2215}', "/"))
+            .collect();
+        let is_asked = |files: &Files, body: &str| {
+            let mut places = files.iter().filter(|(_, of)| of == body);
+            places.any(|(path, _)| {
+                asked.iter().any(|of| {
+                    path.strip_prefix(of.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            })
+        };
+        let trash = Self::bodies_at(&self.device.temp.path().join("trash/default"));
+        let mut kinds = BTreeSet::new();
+        let all: BTreeSet<&String> = held.keys().chain(new.keys()).collect();
+        for body in all {
+            let of = |count: &Count| count.get(body).copied().unwrap_or_default();
+            let (was_here, want) = (of(held) > 0, of(held) + of(new));
+            let (on_mac, in_cloud) = (count(&here, body), count(&there, body));
+            let says = |files: &Files| match is_asked(files, body) {
+                true => "asked",
+                false => "NOT asked",
+            };
+            if on_mac < want && in_cloud < want {
+                let in_trash = trash.iter().any(|of| of == body.as_bytes());
+                kinds.insert(match (on_mac + in_cloud, in_trash) {
+                    (0, true) => "LOST on both sides, in the trash of the Mac".to_string(),
+                    (0, false) => "LOST on both sides, and not in the trash of the Mac".to_string(),
+                    _ => "one of two equal files is gone".to_string(),
+                });
+            } else if on_mac < want {
+                let says = says(&there);
+                kinds.insert(match was_here {
+                    true => format!("LEFT the Mac, {says}"),
+                    false => format!("never came to the Mac, {says}"),
+                });
+            } else if in_cloud < want {
+                kinds.insert(format!("only on the Mac, {}", says(&here)));
+            }
+        }
+        kinds
+    }
+}
+
+/// The first piece of work that waits, in few words.
+fn no_rest(why: &str) -> String {
+    let from = why.find("queue [").map_or(0, |at| at + 7);
+    let said: String = why[from..].chars().take(150).collect();
+    let is_a_number = |one: char| one.is_ascii_digit();
+    format!("NO REST: {}", said.replace(is_a_number, "N"))
+}
+
+/// What one act did in one order.
+fn does_one_page(act: &OnePage, moment: Moment, order: u64) -> (BTreeSet<String>, Vec<String>) {
+    let told = Told::default();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let plan = Plan {
+            from: 0,
+            kept: Vec::new(),
+            seed: order,
+            script: Vec::new(),
+            lag_ms: [0, 2_000, 8_000][(order % 3) as usize],
+            faults: false,
+            one_write_in: None,
+            in_parts: false,
+            saves_again: false,
+            has_the_page: false,
+            away: None,
+        };
+        let mut run = Run::new(&plan, told.clone());
+        for (path, body) in [
+            ("lib/a/LICENSE", "own license a"),
+            ("lib/b/LICENSE", "own license b"),
+            ("src/same.rs", "own same"),
+        ] {
+            run.step(Who::Here, &write(path, body));
+        }
+        for (who, step) in &act.before {
+            run.step(*who, step);
+        }
+        run.rest("before the act");
+        let count = |files: &Files| {
+            let mut count = Count::new();
+            for (_, body) in files {
+                *count.entry(body.clone()).or_default() += 1;
+            }
+            count
+        };
+        let (here, there) = run.both_sides();
+        assert_eq!(here, there, "the start");
+        let mut held = count(&here);
+        run.tell("== the act".to_string());
+        let mut goes: BTreeSet<String> = act.goes.iter().map(|body| body.to_string()).collect();
+        let mut new = Count::new();
+        let mut restless = BTreeSet::new();
+        for (nth, part) in act.parts.iter().enumerate() {
+            if moment == Moment::NoDaemon {
+                run.drive.gate.set_open(true);
+                run.device.stop();
+            }
+            let mut part = part.clone();
+            if let Some(save) = act.save.filter(|_| moment == Moment::WithASave && nth == 0) {
+                let old = here.iter().find(|(path, _)| path == save);
+                goes.extend(old.map(|(_, body)| body.clone()));
+                part.insert(0, (Who::Here, write(save, "own save")));
+            }
+            for (who, step) in &part {
+                match step {
+                    Step::Write { body, .. } => *held.entry(body.clone()).or_default() += 1,
+                    Step::OnThePage(Page::Bring { files, .. } | Page::Folder { files, .. }) => {
+                        for (_, body) in files {
+                            *new.entry(body.clone()).or_default() += 1;
+                        }
+                    }
+                    Step::OnThePage(Page::DeleteVersion(path)) => {
+                        let book = run.drive.book();
+                        let id = book.at(path).expect("the file");
+                        let versions = &book.objects[&id].versions;
+                        let old = versions.iter().rev().nth(1).expect("an older version");
+                        let old = String::from_utf8_lossy(&old.1).into_owned();
+                        *new.entry(old).or_default() += 1;
+                    }
+                    Step::Copy(from, _) => {
+                        for (path, body) in run.both_sides().1 {
+                            if path == *from || path.starts_with(&format!("{from}/")) {
+                                *new.entry(body).or_default() += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let is_the_save =
+                    |step: &Step| matches!(step, Step::Write { body, .. } if body == "own save");
+                match moment {
+                    Moment::NoDaemon => {
+                        run.sleeps_for(1_200_000);
+                        run.step(*who, step);
+                    }
+                    Moment::WithASave if is_the_save(step) => {
+                        run.step(*who, step);
+                        for _ in 0..run.rng.below(30) {
+                            if run.rng.one_in(3) || !run.grant(false) {
+                                let step = run.rng.pick(&[100, 250, 1_000, 2_000]);
+                                run.tick(step);
+                            }
+                        }
+                        // One that is up goes with a file that this person removes.
+                        let is_up = run
+                            .both_sides()
+                            .1
+                            .iter()
+                            .any(|(_, body)| body == "own save");
+                        let old = here
+                            .iter()
+                            .find(|(path, _)| Some(path.as_str()) == act.save);
+                        let removes =
+                            old.is_some_and(|(_, body)| act.goes.contains(&body.as_str()));
+                        if is_up && removes {
+                            goes.insert("own save".to_string());
+                        }
+                    }
+                    _ => run.work(&vec![(*who, step.clone())], None),
+                }
+            }
+            if moment == Moment::NoDaemon {
+                run.sleeps_for(1_200_000);
+                run.start();
+            }
+            if let Err(why) = run.come_to_rest() {
+                restless.insert(no_rest(&why));
+            }
+        }
+        if let Some(save) = act.save.filter(|_| moment == Moment::ASaveAfter) {
+            let (here, _) = run.both_sides();
+            let old = here.iter().find(|(path, _)| path == save);
+            goes.extend(old.map(|(_, body)| body.clone()));
+            *held.entry("own save".to_string()).or_default() += 1;
+            run.work(&vec![(Who::Here, write(save, "own save"))], None);
+            if let Err(why) = run.come_to_rest() {
+                restless.insert(no_rest(&why));
+            }
+        }
+        for body in &goes {
+            held.remove(body);
+            new.remove(body);
+        }
+        let first = run.is_missing(&held, &new);
+        run.tell("== at rest".to_string());
+        let (here, there) = run.both_sides();
+        run.tell(format!("here {here:?}"));
+        run.tell(format!("cloud {there:?}"));
+        for _ in 0..150 {
+            run.tick(6_000);
+            while run.grant(false) {}
+        }
+        run.asks_for_a_scan();
+        if let Err(why) = run.come_to_rest() {
+            restless.insert(no_rest(&why));
+        }
+        let last = run.is_missing(&held, &new);
+        let mut said: BTreeSet<String> = first
+            .iter()
+            .map(|kind| match last.contains(kind) {
+                true => kind.clone(),
+                false => format!("{kind} (only at first)"),
+            })
+            .collect();
+        let later = last.iter().filter(|kind| !first.contains(*kind));
+        said.extend(later.map(|kind| format!("{kind} (after 15 minutes and a scan)")));
+        said.extend(restless);
+        let (here, there) = run.both_sides();
+        let stays = |files: &Files| files.iter().any(|(_, body)| goes.contains(body));
+        if stays(&here) {
+            said.insert("a removed file is still on the Mac".to_string());
+        }
+        if stays(&there) {
+            said.insert("a removed file is still in the cloud".to_string());
+        }
+        let questions = open_questions(&run.device).into_iter();
+        let questions: Vec<String> = questions
+            .map(|of| {
+                let path = of.path.map(|path| run.name_of(&path));
+                format!("{} {}", of.kind, path.unwrap_or_default())
+            })
+            .collect();
+        run.tell("== after 15 minutes and a scan".to_string());
+        run.tell(format!("here {here:?}"));
+        run.tell(format!("cloud {there:?}"));
+        run.tell(format!("questions {questions:?}"));
+        said
+    }));
+    let said = result.unwrap_or_else(|panic| {
+        let said = panic.downcast_ref::<String>().cloned();
+        let said = said.or_else(|| panic.downcast_ref::<&str>().map(|said| said.to_string()));
+        let said = said.unwrap_or_default();
+        BTreeSet::from([format!(
+            "PANIC: {}",
+            said.chars().take(80).collect::<String>()
+        )])
+    });
+    let told = told.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    (said, told.clone())
+}
+
+/// Each act of the web page on its own, in [`ORDERS`] orders: a table for a person to read,
+/// and the log of the first run of each kind.
+#[test]
+fn a_table_of_the_acts_of_the_web_page() {
+    let Ok(folder) = std::env::var(PAGE_TABLE) else {
+        return;
+    };
+    let acts = the_acts_of_the_page();
+    let orders = number(ORDERS).unwrap_or(12);
+    let moments = [
+        Moment::AtRest,
+        Moment::WithASave,
+        Moment::ASaveAfter,
+        Moment::NoDaemon,
+    ];
+    let mut all: Vec<(usize, Moment, u64)> = Vec::new();
+    for order in 1..=orders {
+        for (at, act) in acts.iter().enumerate() {
+            for moment in moments {
+                let has_a_save = matches!(moment, Moment::WithASave | Moment::ASaveAfter);
+                if !has_a_save || act.save.is_some() {
+                    all.push((at, moment, order));
+                }
+            }
+        }
+    }
+    let next = AtomicU64::new(0);
+    type Found = BTreeMap<(usize, Moment), (u64, BTreeMap<String, u64>)>;
+    let found: Mutex<Found> = Mutex::default();
+    std::thread::scope(|scope| {
+        for _ in 0..number(THREADS).unwrap_or(4) {
+            scope.spawn(|| {
+                while let Some((at, moment, order)) = all
+                    .get(next.fetch_add(1, Ordering::Relaxed) as usize)
+                    .copied()
+                {
+                    let (kinds, told) = does_one_page(&acts[at], moment, order);
+                    let mut found = found.lock().expect("the table");
+                    let (runs, count) = found.entry((at, moment)).or_default();
+                    *runs += 1;
+                    for kind in kinds {
+                        let count = count.entry(kind.clone()).or_default();
+                        *count += 1;
+                        if *count == 1 {
+                            let words = acts[at].name.split('.').next().unwrap_or_default();
+                            let kind: String = kind
+                                .chars()
+                                .map(|one| {
+                                    if one.is_ascii_alphanumeric() {
+                                        one
+                                    } else {
+                                        '-'
+                                    }
+                                })
+                                .take(60)
+                                .collect();
+                            let name = format!("{folder}/{words}-{moment:?}-{order}-{kind}.txt");
+                            let text = format!("{}\n{}\n", acts[at].name, told.join("\n"));
+                            std::fs::write(name, text).expect("a log");
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut table =
+        "| Act | Moment | Runs | What is wrong, in how many runs |\n|---|---|---|---|\n"
+            .to_string();
+    for ((at, moment), (runs, count)) in found.into_inner().expect("the table") {
+        let count = count
+            .into_iter()
+            .map(|(kind, runs)| format!("{runs}: {kind}"));
+        let count: Vec<String> = count.collect();
+        let count = match count.is_empty() {
+            true => "nothing".to_string(),
+            false => count.join("; "),
+        };
+        table += &format!("| {} | {moment:?} | {runs} | {count} |\n", acts[at].name);
+    }
+    std::fs::write(format!("{folder}/table.md"), &table).expect("the table");
+    println!("{table}");
 }
 
 /// The number in a variable. A value that is no number must not pass for none.
