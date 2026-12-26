@@ -4361,12 +4361,14 @@ minutes between tries. After five failures in a row the file counts as
 blocked: `vapor status` takes it out of the queued count and names it
 with the reason of the last try (a file that cannot be read, a target
 that is locked), so a file that no retry will fix does not show as
-work in progress for good. A blocked file gets one comparison of its
-folder, with both listings, which finds what the intent alone cannot
-see. Three things make the next try due at once: a new event for the
-path (the cause may be gone; an event within ten seconds of a failed
-try is taken for the trace of that try and is not counted), a
-`vapor reconcile`, and an answer of the user about the path.
+work in progress for good. A wait for a free place, or for other work
+on the same file, does not replace that reason. A blocked file gets
+one comparison of its folder, with both listings, which finds what the
+intent alone cannot see. Three things make the next try due at once: a
+new event for the path (the cause may be gone; an event within ten
+seconds of a failed try is taken for the trace of that try and is not
+counted), a `vapor reconcile`, and an answer of the user about the
+path.
 
 ### A folder whose ignore rules are not known
 

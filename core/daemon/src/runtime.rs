@@ -12362,8 +12362,9 @@ impl DaemonRuntime {
                             intent.id,
                             now + blocked_intent_requeue_delay(),
                             admission_wait_reason(
+                                intent.tries(),
                                 intent.last_error.as_deref(),
-                                "waiting for startup reconstruction reconcile",
+                                WAITS_FOR_THE_FIRST_SCAN,
                             ),
                         )?;
                         report.requeued_intents += 1;
@@ -12371,7 +12372,7 @@ impl DaemonRuntime {
                     }
 
                     let intent_id = intent.id;
-                    let last_error = intent.last_error.clone();
+                    let (tries, last_error) = (intent.tries(), intent.last_error.clone());
                     match self.try_start_staged_intent(intent, now) {
                         crate::executor::StartDecision::Started => {
                             report.started_staged_intents += 1;
@@ -12387,8 +12388,9 @@ impl DaemonRuntime {
                                 intent_id,
                                 now + blocked_intent_requeue_delay(),
                                 admission_wait_reason(
+                                    tries,
                                     last_error.as_deref(),
-                                    "waiting for in-flight work on the same path",
+                                    WAITS_FOR_ITS_PATH,
                                 ),
                             )?;
                             report.requeued_intents += 1;
@@ -12398,8 +12400,9 @@ impl DaemonRuntime {
                                 intent_id,
                                 now + blocked_intent_requeue_delay(),
                                 admission_wait_reason(
+                                    tries,
                                     last_error.as_deref(),
-                                    "waiting for planner permit",
+                                    WAITS_FOR_A_PLACE,
                                 ),
                             )?;
                             report.requeued_intents += 1;
@@ -12415,8 +12418,9 @@ impl DaemonRuntime {
                 abandoned.id,
                 now + blocked_intent_requeue_delay(),
                 admission_wait_reason(
+                    abandoned.tries(),
                     abandoned.last_error.as_deref(),
-                    "requeued unprocessed remainder of an interrupted lease batch",
+                    WAITS_AFTER_ITS_BATCH,
                 ),
             )?;
             report.requeued_intents += 1;
@@ -13593,14 +13597,30 @@ fn root_of_answer(
     })
 }
 
-/// The reason of a requeue at admission, which is no try. A row that
-/// waits (for room, for its file to stay the same, for the ignore rules
-/// of its folder) keeps the mark of its wait: the status, the blocked
-/// count, and the end of that wait read it.
-fn admission_wait_reason<'a>(last_error: Option<&'a str>, reason: &'a str) -> &'a str {
+const WAITS_FOR_THE_FIRST_SCAN: &str = "waiting for startup reconstruction reconcile";
+const WAITS_FOR_ITS_PATH: &str = "waiting for in-flight work on the same path";
+const WAITS_FOR_A_PLACE: &str = "waiting for planner permit";
+const WAITS_AFTER_ITS_BATCH: &str = "requeued unprocessed remainder of an interrupted lease batch";
+/// What a row can wait for before it starts.
+const ADMISSION_WAITS: [&str; 4] = [
+    WAITS_FOR_THE_FIRST_SCAN,
+    WAITS_FOR_ITS_PATH,
+    WAITS_FOR_A_PLACE,
+    WAITS_AFTER_ITS_BATCH,
+];
+
+/// The reason of a requeue at admission, which is no try. A row with a try
+/// keeps the reason of the last one, which says why the file does not sync: this
+/// wait can last as long as a transfer of the same path. A row that waits (for
+/// room, for its file to stay the same, for the ignore rules of its folder) keeps
+/// the mark of its wait: the status, the blocked count, and the end of that wait
+/// read it.
+fn admission_wait_reason<'a>(tries: u32, last_error: Option<&'a str>, reason: &'a str) -> &'a str {
     last_error
         .filter(|text| {
-            crate::state_db::is_wait_mark(text) || crate::state_db::is_unknown_rules_mark(text)
+            (tries > 0 && !ADMISSION_WAITS.contains(text))
+                || crate::state_db::is_wait_mark(text)
+                || crate::state_db::is_unknown_rules_mark(text)
         })
         .unwrap_or(reason)
 }
@@ -13931,6 +13951,24 @@ mod tests {
     use std::time::Instant;
     use tempfile::TempDir;
     use vapor_providers::inert_stub_provider;
+
+    #[test]
+    fn a_wait_before_the_start_keeps_why_the_last_try_failed_and_no_older_wait() {
+        let failed = "cannot stat remote before upload: no answer";
+        let wait = |tries, last| admission_wait_reason(tries, last, WAITS_FOR_ITS_PATH);
+
+        assert_eq!(wait(1, Some(failed)), failed);
+        // A row without a try has no reason of its own, and one whose reason was
+        // taken away since says what it waits for now.
+        for (tries, last) in [
+            (0, None),
+            (0, Some(failed)),
+            (2, None),
+            (2, Some(WAITS_FOR_A_PLACE)),
+        ] {
+            assert_eq!(wait(tries, last), WAITS_FOR_ITS_PATH, "{tries} {last:?}");
+        }
+    }
 
     #[test]
     fn start_queues_whole_scope_reconcile_for_restart_reconstruction() {
