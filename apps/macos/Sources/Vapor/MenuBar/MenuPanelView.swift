@@ -382,6 +382,9 @@ private struct WaitingCard: View {
   @Environment(\.accessibilityReduceMotion) private var reducesMotion
   @State private var isFaint = false
 
+  /// It stands out from the glass by the same step in both themes.
+  private static let ink = Color.vaporIcon.opacity(0.16)
+
   var body: some View {
     let breathes = moves && !reducesMotion
     Group {
@@ -412,7 +415,7 @@ private struct WaitingCard: View {
   private func row(_ name: CGFloat, _ detail: CGFloat) -> some View {
     HStack(spacing: Design.Space.medium) {
       squircle(Design.Radius.small)
-        .fill(Color.vaporRaised)
+        .fill(Self.ink)
         .frame(width: 22, height: 27)
       words(name, detail, height: 10)
     }
@@ -427,7 +430,7 @@ private struct WaitingCard: View {
 
   private func bar(_ width: CGFloat, height: CGFloat = 9) -> some View {
     Capsule(style: .continuous)
-      .fill(Color.vaporRaised)
+      .fill(Self.ink)
       .frame(width: width, height: height)
   }
 }
