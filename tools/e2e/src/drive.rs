@@ -1251,11 +1251,31 @@ impl DriveRun {
     /// next to an object of the same name. The create is not sent again, as
     /// for a document. The id of the new file.
     pub fn make_file(&self, folder_id: &str, name: &str, bytes: &[u8]) -> Result<String, Failure> {
-        let made = self.ask_drive(
-            "POST",
-            "/files?fields=id",
-            Some(serde_json::json!({ "name": name, "parents": [folder_id] })),
-        )?;
+        self.make_a_file(
+            serde_json::json!({ "name": name, "parents": [folder_id] }),
+            bytes,
+        )
+    }
+
+    /// The same for a file that Drive made at `created_time` (RFC 3339). Of
+    /// two files with one name, the older one has it.
+    pub fn make_file_from(
+        &self,
+        created_time: &str,
+        folder_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<String, Failure> {
+        let what = serde_json::json!({
+            "name": name,
+            "parents": [folder_id],
+            "createdTime": created_time,
+        });
+        self.make_a_file(what, bytes)
+    }
+
+    fn make_a_file(&self, what: serde_json::Value, bytes: &[u8]) -> Result<String, Failure> {
+        let made = self.ask_drive("POST", "/files?fields=id", Some(what))?;
         let id = made["id"]
             .as_str()
             .ok_or_else(|| Failure::new("Google Drive made a file with no id"))?;

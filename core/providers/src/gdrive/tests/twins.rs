@@ -2210,6 +2210,109 @@ fn one_folder_is_left_when_the_other_file_was_made_at(made: &str) {
     );
 }
 
+/// The first create of `docs` got no answer. A check of it reads the name, and in that
+/// moment the next try makes `docs` (`fx`), next to the one of another device. The read
+/// is older than `fx` and says nothing of it, so the next poll finds the two and joins
+/// them.
+#[test]
+fn a_folder_that_is_made_while_a_check_of_its_name_runs_is_checked_at_the_next_poll() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(checking_provider(&transport));
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("source");
+    std::fs::write(&source, b"content of a").expect("seed");
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, nothing_listed());
+    transport.push_transport_error("the connection broke");
+    let tried = provider.begin_upload(UploadRequest {
+        folder_known: None,
+        planned_hash: planned_hash(&source),
+        local_source: source,
+        remote_path: RemotePath::new("docs/a.txt").expect("path"),
+        op_id: "dev-x-op0".to_string(),
+        precondition: RemotePrecondition::Absent,
+    });
+    let tried = tried.and_then(|mut session| session.step(u64::MAX));
+    tried.expect_err("no answer for the folder");
+    let stored = stored_after(&provider, Vec::new());
+    assert_eq!(stored.len(), 1, "the create can have landed: {stored:?}");
+
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, nothing_listed());
+    transport.while_request_runs(1, {
+        let (transport, provider) = (transport.clone(), provider.clone());
+        move || {
+            let folder = r#"{"id":"fx"}"#.to_string();
+            let looks = [nothing_listed(), nothing_listed(), folder];
+            let (body, op_id): (&[u8], _) = (b"content of a", "dev-x-op1");
+            make_file(
+                &provider,
+                &transport,
+                "docs/a.txt",
+                body,
+                op_id,
+                "xa",
+                &looks,
+            );
+            // The trash holds nothing of the first create, and the feed is empty.
+            transport.push_response(200, nothing_listed());
+            transport.push_response(200, r#"{"newStartPageToken":"token+","changes":[]}"#);
+        }
+    });
+    let polled = provider.poll_changes(Some("token"), 100);
+    let sent = requests_from(&transport, before);
+    let old_read_judges_it = sent
+        .iter()
+        .any(|request| request.url.contains("/files/fx?"));
+    assert!(
+        !old_read_judges_it,
+        "a look at the new folder by the old read"
+    );
+    polled.unwrap_or_else(|error| {
+        let sent = sent
+            .iter()
+            .map(|sent| format!("{} {}", sent.method, sent.url));
+        panic!("{error:?}: {:#?}", sent.collect::<Vec<_>>())
+    });
+    let create = sent.iter().find(|request| {
+        request.method == "POST" && String::from_utf8_lossy(&request.body).contains("vaporMade")
+    });
+    let token = body_of(create.expect("the create"))["appProperties"]["vaporMade"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let stored = stored_after(&provider, stored);
+    assert_eq!(stored.len(), 2, "the folder and its file: {stored:?}");
+    assert!(stored.iter().any(|record| record.contains(&token)));
+
+    let changes = poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a()])),
+                ok(nothing_listed()),
+                ok(moved()),
+                ok(first_folder()),
+                ok(nothing_listed()),
+            ],
+            the_folder_goes(&token, &[]),
+        ]),
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
+        "the engine walks the folder that holds `docs`"
+    );
+    let stored = stored_after(&provider, stored);
+    assert_eq!(stored.len(), 1, "the file in the first folder: {stored:?}");
+    assert!(stored[0].contains(r#""parentId":"fy""#));
+}
+
 #[test]
 fn a_child_with_other_content_stays_and_its_folder_with_it() {
     let transport = Arc::new(ScriptedHttpTransport::new());
@@ -4184,6 +4287,86 @@ fn a_listing_shows_the_first_of_two_objects_of_one_name_in_the_own_folder() {
             ("docs/z.txt".to_string(), "wz".to_string()),
         ]
     );
+}
+
+/// The feed asks for a walk of a name when one of the objects that share it leaves it, and
+/// for nothing else. What a listing or a lookup read last says who shares a name.
+#[test]
+fn the_feed_tells_of_a_shared_name_when_one_object_leaves_it() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let object = |id: &str, name: &str| file(id, name, ROOT, id.as_bytes(), id, &LONG_AGO);
+    let lists = |objects: &[String]| {
+        transport.push_response(200, listed(objects));
+        provider.enumerate(&RemotePath::root()).expect("listing");
+    };
+    let changes_to = |id: &str, file: &str| format!(r#"{{"fileId":"{id}","file":{file}}}"#);
+    let goes = |id: &str| format!(r#"{{"fileId":"{id}","removed":true}}"#);
+    // The names that the feed tells of, for one entry and the lookup that it costs.
+    let told = |entry: &str, lookup: &[String]| -> Vec<String> {
+        let changes = poll(&provider, &transport, &[], entry, lookup);
+        (changes.into_iter())
+            .filter(|(_, kind)| *kind == RemoteChangeKind::FolderMoved)
+            .map(|(path, _)| path)
+            .collect()
+    };
+    let none = Vec::<String>::new();
+    let [a1, a2] = ["a1", "a2"].map(|id| object(id, "a.txt"));
+    let [c1, c2] = ["c1", "c2"].map(|id| object(id, "c.txt"));
+    lists(&[a1.clone(), a2.clone(), c1.clone(), c2]);
+
+    // An edit leaves the name shared, and the lookup of one name says nothing of another.
+    let lookup = listed(&[a1.clone(), a2.clone()]);
+    assert_eq!(told(&changes_to("a2", &a2), &[lookup]), none);
+    let free = object("c2", "free.txt");
+    let lookup = listed(std::slice::from_ref(&free));
+    assert_eq!(told(&changes_to("c2", &free), &[lookup]), ["c.txt"]);
+
+    // A listing shows one object of the name, and the two share nothing any more.
+    let [d1, d2] = ["d1", "d2"].map(|id| object(id, "d.txt"));
+    let other_folder = folder("other-id", "other", ROOT, "", &LONG_AGO);
+    lists(&[a1, a2, c1, free, d1, d2, other_folder]);
+    let free = object("c1", "free too.txt");
+    let lookup = listed(std::slice::from_ref(&free));
+    assert_eq!(told(&changes_to("c1", &free), &[lookup]), none);
+
+    // An object that goes to another folder leaves the name with it.
+    let moved = file("d2", "d.txt", "other-id", b"d2", "d2", &LONG_AGO);
+    let lookup = listed(std::slice::from_ref(&moved));
+    assert_eq!(told(&changes_to("d2", &moved), &[lookup]), ["d.txt"]);
+
+    // Two devices made one file a moment ago, and one of the two is taken out.
+    let young = |id: &str| file(id, "y.txt", ROOT, b"the same", id, &made_ago(1));
+    let lookup = listed(&["y1", "y2"].map(young));
+    assert_eq!(told(&changes_to("y2", &young("y2")), &[lookup]), none);
+    assert_eq!(told(&goes("y2"), &[]), none);
+
+    // One page has an edit of one object, which costs a lookup, and the end of the other one.
+    let left = listed(&[object("a2", "a.txt")]);
+    let page = [changes_to("a2", &object("a2", "a.txt")), goes("a1")].join(",");
+    assert_eq!(told(&page, &[left]), ["a.txt"]);
+}
+
+/// Two files in `lib` share a name. One page of the feed removes one of them, and gives the folder
+/// another name after that. The word names the path that the folder has now.
+#[test]
+fn a_shared_name_ends_under_the_new_name_of_its_folder() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let lib = |name: &str| folder("lib-id", name, ROOT, "", &LONG_AGO);
+    let object = |id: &str| file(id, "a.txt", "lib-id", id.as_bytes(), id, &LONG_AGO);
+    transport.push_response(200, listed(&[lib("lib")]));
+    transport.push_response(200, listed(&["a1", "a2"].map(object)));
+    let path = RemotePath::new("lib").expect("path");
+    provider.enumerate(&path).expect("the folder");
+    let page = format!(
+        r#"{{"fileId":"a1","removed":true}},{{"fileId":"lib-id","file":{}}}"#,
+        lib("source")
+    );
+    let lookup = listed(&[lib("source")]);
+    let changes = poll(&provider, &transport, &[], &page, &[lookup]);
+    let word = ("source/a.txt".to_string(), RemoteChangeKind::FolderMoved);
+    assert!(changes.contains(&word), "{changes:?}");
 }
 
 #[test]

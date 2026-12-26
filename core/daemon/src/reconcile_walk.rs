@@ -206,7 +206,8 @@ pub struct ReconcileWalker {
     /// another spelling of them.
     names_taken: BTreeMap<PathBuf, crate::unsyncable::TakenHere>,
     /// What the walk found of the names of `names_taken` that it
-    /// compared.
+    /// compared, and which names of the cloud nobody has to be asked
+    /// about any more.
     name_verdicts: Vec<(PathBuf, crate::unsyncable::NameVerdict)>,
     /// Staging folders of restores that stopped part way, found stale.
     /// The walk removes none: a removal walks the folder, and the
@@ -2010,6 +2011,23 @@ impl ReconcileWalker {
                     break;
                 }
                 continue;
+            }
+            // The question about a name of the cloud ends when the listing
+            // of its folder has nothing to say about it any more. A walk of
+            // everything ends these questions when it is done.
+            if !self.is_whole_scope() {
+                for path in crate::unsyncable::asked_about_the_cloud_in(state_db, &directory)? {
+                    let is_compared = (path.file_name())
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !self.outside_the_pass(&directory, name));
+                    let is_there = |name: &crate::unsyncable::UnsyncableName| {
+                        name.in_the_cloud && name.shown_path == path
+                    };
+                    if is_compared && !self.unsyncable_names.iter().any(is_there) {
+                        self.name_verdicts
+                            .push((path, crate::unsyncable::NameVerdict::Free));
+                    }
+                }
             }
             if let Some(folder) = self.set_aside_before.take(&directory) {
                 self.set_aside_dirs_listed.push(folder);

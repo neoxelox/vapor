@@ -5787,6 +5787,18 @@ impl DurableStateDb {
         Ok((self.connection.prepare_cached(marked)?).exists(params![path_to_text(path)?])?)
     }
 
+    /// The files that synced with the cloud object `id`, and whose path stands for another object
+    /// or for none ([`Self::note_displaced`]).
+    pub(crate) fn files_displaced_from(&self, id: &str) -> Result<Vec<PathBuf>, StateDbError> {
+        let mut displaced = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index WHERE displaced_id IS NOT NULL AND displaced_id = ?1",
+        )?;
+        let files = displaced
+            .query_map(params![id], |row| row.get(0).map(path_from_text))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(files)
+    }
+
     /// The files under `folder` for which that is so ([`Self::is_displaced`]). What a rule hides
     /// is left out: no listing takes the mark off it.
     pub(crate) fn displaced_files_under(
@@ -8578,6 +8590,8 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              ON sync_index(remote_id) WHERE remote_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_sync_index_displaced
              ON sync_index(path_text) WHERE displaced_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_sync_index_displaced_id
+             ON sync_index(displaced_id) WHERE displaced_id IS NOT NULL;
          -- The synced folders that have an id at the provider. A file
          -- has its row in sync_index; a folder has only this one.
          CREATE TABLE IF NOT EXISTS sync_folders (

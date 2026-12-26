@@ -543,7 +543,7 @@ impl DeviceRenames<'_> {
     /// the rename waits for it. For a file, and for a change of capitals
     /// only, any work in the queue refuses the rename: the caller then
     /// works file by file, or leaves the capitals to a walk. In `two-way` so
-    /// does a file that is not as its row tells.
+    /// does a file that is not as its row tells, when the row knows its time.
     pub(crate) fn rename(
         &mut self,
         here: &Path,
@@ -635,7 +635,8 @@ impl DeviceRenames<'_> {
             }
             // A save of a moment ago, or of a time with no daemon, is work too, and the queue
             // does not have it yet. The object can be the backup of another program by now.
-            // That one goes some seconds later, and the save would go with it.
+            // That one goes some seconds later, and the save would go with it. A row with no
+            // time does not say whether the file changed, so it refuses nothing.
             if !same_entry
                 && self.sync_mode == SyncMode::TwoWay
                 && let Some(row) = self.state_db.synced_row(rows_at)?
