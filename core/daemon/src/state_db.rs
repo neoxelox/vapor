@@ -13,7 +13,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 17;
+const CURRENT_SCHEMA_VERSION: i64 = 18;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -3734,6 +3734,7 @@ impl DurableStateDb {
                      last_op_id = excluded.last_op_id,
                      updated_at_ms = excluded.updated_at_ms,
                      remote_id = CASE WHEN hidden_by_rule = 2 THEN NULL ELSE remote_id END,
+                     displaced_id = NULL,
                      hidden_since_ms = NULL,
                      hidden_by_rule = 0",
             )?
@@ -3763,7 +3764,8 @@ impl DurableStateDb {
         last_op_id: &str,
     ) -> Result<(), StateDbError> {
         self.connection.execute(
-            "UPDATE sync_index SET remote_modified_at_ms = ?, last_op_id = ? WHERE path_text = ?",
+            "UPDATE sync_index SET remote_modified_at_ms = ?, last_op_id = ?, displaced_id = NULL
+             WHERE path_text = ?",
             params![
                 system_time_to_millis(remote_modified_at)?,
                 last_op_id,
@@ -4150,7 +4152,9 @@ impl DurableStateDb {
             }
             transaction.execute("DELETE FROM sync_index WHERE path_text = ?", params![to])?;
             transaction.execute(
-                "UPDATE sync_index SET path_text = ?, fold_key = ? WHERE path_text = ?",
+                "UPDATE sync_index SET path_text = ?, fold_key = ?,
+                     displaced_id = NULLIF(displaced_id, remote_id)
+                 WHERE path_text = ?",
                 params![to, vapor_shared::paths::fold_name(&to), from],
             )?;
             let record = upload_record_of(&transaction, &from)?;
@@ -4215,7 +4219,8 @@ impl DurableStateDb {
         let folded_from_chars = vapor_shared::paths::fold_name(&lower).chars().count() as i64;
         transaction.execute(
             "UPDATE sync_index SET path_text = ?1 || substr(path_text, ?2),
-                                   fold_key = ?5 || substr(fold_key, ?6)
+                                   fold_key = ?5 || substr(fold_key, ?6),
+                                   displaced_id = NULLIF(displaced_id, remote_id)
              WHERE path_text >= ?3 AND path_text < ?4",
             params![
                 to,
@@ -5602,7 +5607,8 @@ impl DurableStateDb {
     /// Takes the time of the cloud object off the row of the synced file
     /// `path` when the row holds another id than `remote_id`: the size and the
     /// time of another object do not say that it holds the same content, and
-    /// the last write of the row went into another object.
+    /// the last write of the row went into another object. The row keeps the id that
+    /// it had ([`Self::displaced_object`]) until that object has the path again.
     pub(crate) fn compare_another_cloud_object(
         &mut self,
         path: &Path,
@@ -5610,11 +5616,62 @@ impl DurableStateDb {
     ) -> Result<(), StateDbError> {
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET remote_modified_at_ms = NULL
-                 WHERE path_text = ?1 AND remote_id <> ?2",
+                "UPDATE sync_index SET
+                     remote_modified_at_ms = CASE WHEN remote_id = ?2 THEN remote_modified_at_ms END,
+                     displaced_id = CASE WHEN displaced_id = ?2 THEN NULL
+                                         ELSE COALESCE(displaced_id, remote_id) END
+                 WHERE path_text = ?1 AND (remote_id <> ?2 OR displaced_id = ?2)",
             )?
             .execute(params![path_to_text(path)?, remote_id])?;
         Ok(())
+    }
+
+    /// The cloud object that the file at `path` synced with last, also when a look gave the
+    /// row the id of another one at that path since.
+    pub(crate) fn displaced_object(&self, path: &Path) -> Result<Option<String>, StateDbError> {
+        let of_the_row = "SELECT COALESCE(displaced_id, remote_id) FROM sync_index
+             WHERE path_text = ?1 AND hidden_since_ms IS NULL";
+        let id = (self.connection.prepare_cached(of_the_row)?)
+            .query_row(params![path_to_text(path)?], |row| row.get(0))
+            .optional()?;
+        Ok(id.flatten())
+    }
+
+    /// A look said that the objects of the files at and under `path` are alive with no path of
+    /// their own: the path stands for another object. Marks their rows, and says whether one
+    /// had no mark before.
+    pub(crate) fn note_displaced(&mut self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        let marked = self
+            .connection
+            .prepare_cached(
+                "UPDATE sync_index SET displaced_id = remote_id
+                 WHERE displaced_id IS NULL
+                   AND remote_id IS NOT NULL
+                   AND (path_text = ?1 OR path_text >= ?2 AND path_text < ?3)",
+            )?
+            .execute(params![path_to_text(path)?, lower, upper])?;
+        Ok(marked > 0)
+    }
+
+    /// Whether a look said that the object of the file at `path` is alive with no path
+    /// ([`Self::note_displaced`]).
+    pub(crate) fn is_displaced(&self, path: &Path) -> Result<bool, StateDbError> {
+        let marked = "SELECT 1 FROM sync_index WHERE path_text = ?1 AND displaced_id = remote_id";
+        Ok((self.connection.prepare_cached(marked)?).exists(params![path_to_text(path)?])?)
+    }
+
+    /// Whether `folder` holds a synced file whose object is in another cloud folder than the
+    /// one that the path stands for ([`Self::note_displaced`]).
+    pub(crate) fn holds_displaced_files(&self, folder: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM sync_index
+                 WHERE displaced_id = remote_id AND path_text >= ?1 AND path_text < ?2 LIMIT 1",
+            )?
+            .exists(params![lower, upper])?)
     }
 
     /// Records the id that the provider has for the cloud object of
@@ -8357,10 +8414,17 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              hidden_by_rule INTEGER NOT NULL DEFAULT 0,
              -- The id that the provider has for the cloud object, when
              -- it has ids. It stays with the object under a new name.
-             remote_id TEXT
+             remote_id TEXT,
+             -- The id of the object that the file synced with last, from the
+             -- moment when the cloud has another object at the path until the
+             -- two sides are compared. The cloud can hold two of one name, and
+             -- then the file here is of the one that has no path.
+             displaced_id TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_sync_index_remote_id
              ON sync_index(remote_id) WHERE remote_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_sync_index_displaced
+             ON sync_index(path_text) WHERE displaced_id IS NOT NULL;
          -- The synced folders that have an id at the provider. A file
          -- has its row in sync_index; a folder has only this one.
          CREATE TABLE IF NOT EXISTS sync_folders (

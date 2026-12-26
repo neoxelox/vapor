@@ -48,6 +48,8 @@ pub struct UnsyncableName {
     /// The name that the cloud folder holds in the place of this one,
     /// when it cannot tell the two apart.
     pub taken_by: Option<String>,
+    /// Two objects in the cloud have the name: what the two are, in words.
+    pub shared_by: Option<&'static str>,
 }
 
 /// A name here that the cloud folder holds under another spelling.
@@ -83,6 +85,7 @@ impl UnsyncableName {
                 .to_string(),
             in_the_cloud: false,
             taken_by: None,
+            shared_by: None,
         }
     }
 
@@ -104,6 +107,7 @@ impl UnsyncableName {
             ),
             in_the_cloud: false,
             taken_by: Some(stored.to_string()),
+            shared_by: None,
         }
     }
 
@@ -120,6 +124,7 @@ impl UnsyncableName {
             reason: name.reason.clone(),
             in_the_cloud: true,
             taken_by: None,
+            shared_by: name.shared_by,
         }
     }
 
@@ -131,6 +136,7 @@ impl UnsyncableName {
             reason: "the cloud has a folder of this name, which an ignore rule hides".to_string(),
             in_the_cloud: false,
             taken_by: None,
+            shared_by: None,
         }
     }
 
@@ -141,6 +147,7 @@ impl UnsyncableName {
                 .to_string(),
             in_the_cloud: false,
             taken_by: None,
+            shared_by: None,
         }
     }
 
@@ -202,10 +209,23 @@ pub fn was_told(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbE
 }
 
 pub fn question(name: &UnsyncableName) -> String {
+    if let Some(the_two) = name.shared_by {
+        return format!(
+            "The cloud has {the_two} named \"{}\" in one place, and Vapor syncs the one that was \
+             made first. What this device had of the other one stays here, and a change of it \
+             waits. Rename one of the two in the cloud, and both sync; choose skip to stop being \
+             asked about it.",
+            name.shown_path
+                .file_name()
+                .unwrap_or(name.shown_path.as_os_str())
+                .to_string_lossy(),
+        );
+    }
     if name.in_the_cloud {
         return format!(
-            "{} in the cloud folder cannot be synced: {}. It stays in the cloud only. Rename it \
-             there and it syncs; choose skip to stop being asked about it.",
+            "{} in the cloud folder cannot be synced: {}. What this device has of it stays here, \
+             and a change of it waits. Rename it there and it syncs; choose skip to stop being \
+             asked about it.",
             name.shown_path
                 .file_name()
                 .unwrap_or(name.shown_path.as_os_str())

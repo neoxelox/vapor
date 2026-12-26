@@ -603,6 +603,10 @@ impl DeviceRenames<'_> {
             }
         }
         let takes_the_work_along = is_folder && !same_entry;
+        // Two folders of one name were one folder here. Only the files of this one go.
+        if takes_the_work_along && self.state_db.holds_displaced_files(rows_at)? {
+            return refused("the folder here also holds files of another folder of its name");
+        }
         if takes_the_work_along {
             for path in [here, rows_at, to] {
                 if self
