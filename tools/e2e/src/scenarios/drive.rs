@@ -168,7 +168,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S108",
             name: "drive-folder-renamed-here-is-one-move",
-            proves: "with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed; of two files with the same text, one that gets another name while the folder of the other one does, each keeps its own object",
+            proves: "with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed; of two files with the same text, one that gets another name while the folder of the other one does, also right after a save that changed nothing, each keeps its own object",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_renamed_here_is_one_move(ctx)),
@@ -2184,7 +2184,13 @@ fn equal_files_keep_their_objects(
         ctx.settle(TO_THE_CLOUD)?;
     }
     for (from, to) in moves.iter().filter(|(_, to)| to.starts_with("archive/")) {
-        fs::rename(home.local.join(from), home.local.join(to))?;
+        let from = home.local.join(from);
+        // A save that changes nothing, right before the rename: the watcher reports the
+        // old name as written.
+        if from.ends_with("one.txt") {
+            write_file(&from, document("one"))?;
+        }
+        fs::rename(from, home.local.join(to))?;
     }
     fs::rename(
         home.local.join("archive/photos"),

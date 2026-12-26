@@ -10500,6 +10500,36 @@ fn each_of_two_equal_files_keeps_its_object(part: Part) {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Two files have the same text. The user gives one of them another name, and the folder
+/// of the other one while Vapor plans that. macOS can report the old name together with a
+/// write from some seconds before, which was synced long ago. Each file keeps its cloud
+/// object also then.
+#[test]
+#[cfg_attr(windows, ignore = "no number of a file there yet")]
+fn each_of_two_equal_files_keeps_its_object_when_the_rename_comes_with_an_old_write() {
+    let mut wrong = String::new();
+    for order in 1..=6 {
+        let mut run = Run::in_sync_after(order);
+        let objects = ["lib/b/LICENSE", "lib/a/LICENSE"].map(|name| run.drive.book().at(name));
+        let old_name = run.device.local("lib/b/LICENSE");
+        let rename = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+        run.step(Who::Here, &rename("lib/b/LICENSE", "lib/b/own.txt"));
+        run.touched(&old_name, FsEventKind::Modified);
+        run.reaches("and name = 'own.txt'", None, 250);
+        run.step(Who::Here, &rename("lib/a", "pictures"));
+        let mut lines = run.judge();
+        for (name, object) in ["lib/b/own.txt", "pictures/LICENSE"].iter().zip(&objects) {
+            if run.drive.book().at(name) != *object {
+                lines.push(format!("{name} has another object"));
+            }
+        }
+        for line in lines {
+            wrong += &format!("\norder {order}: {line}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Somebody gives the object `id` the path `to` in Google Drive, which another object can
 /// have: Google Drive takes it. A `=` before it says that it is one name in the cloud root,
 /// also with a `/` in it.
