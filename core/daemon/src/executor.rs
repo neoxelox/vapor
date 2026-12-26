@@ -4074,7 +4074,13 @@ impl StagedExecutor {
                     app.release_work(permit);
                     match &plan.asked_to_write {
                         Some(id) if outcome.left_its_name => {
-                            state_db.keep_upload_that_left_its_name(id, &plan.op_id, now)?;
+                            let saved_at = &plan.local_path;
+                            state_db.keep_upload_that_left_its_name(
+                                id,
+                                &plan.op_id,
+                                saved_at,
+                                now,
+                            )?;
                         }
                         _ => the_upload_got_its_answer(state_db, &plan),
                     }
@@ -5594,6 +5600,12 @@ impl StagedExecutor {
                 Some("waiting for the rename of its folder to reach the cloud"),
             )?;
             report.retried += 1;
+            return Ok(None);
+        }
+        if let Some(second_of) = self.comes_back_as_a_copy(state_db, env, &intent, &plan, now)? {
+            app.release_work(permit);
+            report.conflict_paths.push(second_of);
+            self.complete(state_db, &intent, report)?;
             return Ok(None);
         }
         // The deletion of an old path, once it is on its way, takes
@@ -13335,6 +13347,76 @@ impl StagedExecutor {
     }
 }
 
+impl StagedExecutor {
+    /// Another program put a file aside, and a save of the user landed in that backup
+    /// ([`DurableStateDb::keep_upload_that_left_its_name`]). When the backup went, the file
+    /// here goes up again under the name of the backup, which says nothing to the user. With
+    /// another file at the name where the user saved it, it is a second version of that
+    /// file: it gets the name of a conflict copy, and goes up under that. The answer is that
+    /// file, or `None`.
+    ///
+    /// As in [`Self::resolve_upload_conflict`], the file keeps its name until the writes of
+    /// the tick are saved. After a crash before the rename, the next scan sends the file
+    /// under the name that it has.
+    fn comes_back_as_a_copy(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        env: &mut ExecutionEnv<'_>,
+        intent: &DurableIntentRecord,
+        plan: &TransferPlan,
+        now: SystemTime,
+    ) -> Result<Option<PathBuf>, StateDbError> {
+        let Some(hash) = plan.content_hash.as_deref() else {
+            return Ok(None);
+        };
+        if env.sync_mode != vapor_shared::SyncMode::TwoWay
+            || plan.precondition != RemotePrecondition::Absent
+            || !state_db.any_upload_asked()?
+        {
+            return Ok(None);
+        }
+        let Some(saved_at) = state_db.take_where_it_was_saved(&intent.path, hash, now)? else {
+            return Ok(None);
+        };
+        // A rule can hide the copy, or a rule that is not known yet.
+        let is_free_to_sync = env.path_filter.is_none_or(|filter| {
+            !filter.should_ignore_kind(&saved_at, false)
+                && filter.unknown_rules_above(&saved_at).is_none()
+        });
+        if !is_free_to_sync
+            || !crate::remote_move::is_at(&saved_at, false)
+            || local_root_is_in_doubt(env, state_db)
+        {
+            return Ok(None);
+        }
+        let timestamp_ms = intent
+            .enqueued_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let copy = crate::conflict::conflict_copy_path(
+            &saved_at,
+            env.device_id,
+            timestamp_ms,
+            |name: &Path| name.exists() || self.a_held_rename_names(&path_in_work_key(name)),
+        );
+        state_db.enqueue_intents_coalesced(
+            &[(copy.clone(), PendingIntentKind::Upload, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )?;
+        forget_upload_record(state_db, &intent.path);
+        let rename = ConflictRename {
+            from: intent.path.clone(),
+            to: copy,
+            at: now,
+        };
+        match &mut self.held_conflict_renames {
+            Some(held) => held.push(rename),
+            None => rename_to_the_conflict_name(&rename, env.local_echoes, env.tags),
+        }
+        Ok(Some(saved_at))
+    }
+}
+
 /// Moves a local file that lost a race of uploads to its conflict name.
 /// Its index row is gone, and a download of the cloud version waits:
 /// when the rename fails, the file stays at its name with no row, and
@@ -14065,6 +14147,35 @@ fn the_answer_of_a_removal(
     }
 }
 
+/// Whether the text of `row` is a save of the user that landed in the backup of another
+/// program, and a conflict copy of the file that the user saved holds it too. The copy is
+/// here as its own row tells, and in the cloud.
+fn a_copy_holds_the_save(
+    state_db: &DurableStateDb,
+    row: &crate::state_db::SyncIndexEntry,
+) -> Result<bool, StateDbError> {
+    let Some(saved_at) = state_db.where_it_was_saved(row)? else {
+        return Ok(false);
+    };
+    let is_a_copy_of_it = |path: &Path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let copy = name.and_then(crate::conflict::parse_conflict_copy_name);
+        path.parent() == saved_at.parent()
+            && copy.is_some_and(|copy| {
+                (saved_at.file_name()).is_some_and(|saved| saved == &*copy.canonical_file_name)
+            })
+    };
+    let rows_to_read = crate::remote_move::TWIN_SEARCH_ENTRIES;
+    let rows =
+        state_db.sync_index_by_content(&row.content_hash, row.size_bytes, None, rows_to_read)?;
+    Ok(rows.iter().any(|copy| {
+        is_a_copy_of_it(&copy.path)
+            && copy.remote_id.is_some()
+            && fs::symlink_metadata(&copy.path)
+                .is_ok_and(|file| file.is_file() && copy.is_the_file(&file))
+    }))
+}
+
 /// The file at `path` is here, its row says that it synced with a cloud object,
 /// and that object is not at its place: `there` is the id of what the cloud has
 /// there. When this device asked for the removal of the object and never heard the
@@ -14076,7 +14187,8 @@ fn the_answer_of_a_removal(
 /// be over the one of the row by now, and it leaves with the object: to another name, or
 /// into the trash. Nobody else has the newest text then. A file that somebody did remove
 /// comes back one time. An upload that landed after the object got another name is the
-/// same: that can be the backup of a program, which goes some seconds later.
+/// same: that can be the backup of a program, which goes some seconds later. When a
+/// conflict copy holds that save already, the backup goes.
 ///
 /// And the same when an open move of this device took the object, and the cloud has
 /// another one at the name. The file here is not the one of the row: the user put it
@@ -14099,6 +14211,9 @@ fn send_again_what_a_removal_took(
         Some(id) => state_db.removal_is_asked(id)?,
         None => false,
     };
+    if !by_a_removal && there.is_none() && a_copy_holds_the_save(state_db, &row)? {
+        return Ok(false);
+    }
     // The row can be one of a file that left with its folder, and the file here is a
     // new one. With another object at the name, a save on the word of that row would go
     // over the object.
@@ -14110,6 +14225,9 @@ fn send_again_what_a_removal_took(
                 "A removal of this device took the cloud object of a file; the file goes up again"
             }
             false => {
+                if let Some(id) = id {
+                    state_db.note_that_a_save_comes_back(id, path, now)?;
+                }
                 "The cloud object of a file left its name with an older save on its way; the file goes up again"
             }
         }

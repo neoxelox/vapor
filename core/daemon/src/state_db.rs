@@ -2726,6 +2726,8 @@ impl DurableStateDb {
             base_hash: Some(base_hash.to_string()),
             content_hash: content_hash.to_string(),
             landed_elsewhere: None,
+            saved_at: None,
+            back_from: None,
             sent_after_ms: system_time_to_millis(now)?,
         };
         self.put_on_record(id, asked, now)
@@ -2830,14 +2832,16 @@ impl DurableStateDb {
         self.end_on_record::<AskedUpload>(id, op_id)
     }
 
-    /// The upload `op_id` landed in the cloud object `id` at `now`, and the object had
-    /// another name by then. That can be the new name of the file, or the backup of a
-    /// program that goes some seconds later, and the save with it. So the upload stays on
-    /// record with what it brought. Nothing of it can land late, and it ends as the others.
+    /// The upload `op_id` of the file at `saved_at` landed in the cloud object `id` at
+    /// `now`, and the object had another name by then. That can be the new name of the
+    /// file, or the backup of a program that goes some seconds later, and the save with it.
+    /// So the upload stays on record with what it brought. Nothing of it can land late, and
+    /// it ends as the others.
     pub fn keep_upload_that_left_its_name(
         &mut self,
         id: &str,
         op_id: &str,
+        saved_at: &Path,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
         let Some((mut record, _)) = self.entry_on_record::<AskedUpload>(id)? else {
@@ -2847,6 +2851,95 @@ impl DurableStateDb {
         if let Some(sent) = record.requests.iter_mut().find(its_own) {
             (sent.at_ms, sent.is_out) = (system_time_to_millis(now)?, false);
             sent.request.landed_elsewhere = Some(std::mem::take(&mut sent.request.content_hash));
+            sent.request.saved_at = Some(path_to_text(saved_at)?);
+        }
+        self.write_with_its_paths(record, now)
+    }
+
+    /// Where the user saved the text of `row`, when that text landed in its object under
+    /// another name, and no upload of another text into the object is open.
+    pub(crate) fn where_it_was_saved(
+        &self,
+        row: &SyncIndexEntry,
+    ) -> Result<Option<PathBuf>, StateDbError> {
+        let Some(id) = row.remote_id.as_deref() else {
+            return Ok(None);
+        };
+        let asked = self.on_record::<AskedUpload>(id)?;
+        let uploads = asked.into_iter().flat_map(|asked| asked.requests);
+        let mut saved_at = None;
+        for upload in uploads.map(|sent| sent.request) {
+            match upload.landed_elsewhere {
+                Some(landed) if landed == row.content_hash => {
+                    saved_at = saved_at.or(upload.saved_at);
+                }
+                None if upload.content_hash != row.content_hash => return Ok(None),
+                _ => {}
+            }
+        }
+        Ok(saved_at.map(path_from_text))
+    }
+
+    /// The object `id` went, and the file at `path` goes up again with the save that landed
+    /// there ([`Self::keep_upload_that_left_its_name`]).
+    pub(crate) fn note_that_a_save_comes_back(
+        &mut self,
+        id: &str,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let Some((mut record, _)) = self.entry_on_record::<AskedUpload>(id)? else {
+            return Ok(());
+        };
+        let path = path_to_text(path)?;
+        let with_a_place = |sent: &&mut Sent<AskedUpload>| {
+            (sent.request.saved_at.as_ref()).is_some_and(|saved_at| *saved_at != path)
+        };
+        let Some(sent) = record.requests.iter_mut().find(with_a_place) else {
+            return Ok(());
+        };
+        sent.request.back_from = Some(path.clone());
+        self.write_with_its_paths(record, now)
+    }
+
+    /// Where the user saved the content with the hash `content_hash`, when the file at `path`
+    /// goes up again with it ([`Self::note_that_a_save_comes_back`]). The answer comes one
+    /// time.
+    pub(crate) fn take_where_it_was_saved(
+        &mut self,
+        path: &Path,
+        content_hash: &str,
+        now: SystemTime,
+    ) -> Result<Option<PathBuf>, StateDbError> {
+        let path = path_to_text(path)?;
+        for (_, record) in self.entries_before::<AskedUpload>(None)? {
+            let Some(mut record) = record else { continue };
+            let comes_from_there =
+                |sent: &&mut Sent<AskedUpload>| sent.request.back_from.as_ref() == Some(&path);
+            let Some(sent) = record.requests.iter_mut().find(comes_from_there) else {
+                continue;
+            };
+            let is_the_save = sent.request.landed_elsewhere.as_deref() == Some(content_hash);
+            let saved_at = sent.request.saved_at.clone().filter(|_| is_the_save);
+            sent.request.forget_the_paths();
+            self.write_on_record(&record, now)?;
+            return Ok(saved_at.map(path_from_text));
+        }
+        Ok(None)
+    }
+
+    /// An entry has a longest length. One whose paths do not fit goes without them: the file
+    /// comes back under the name that it has.
+    fn write_with_its_paths(
+        &mut self,
+        mut record: OnRecord<AskedUpload>,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let length = serde_json::to_string(&record).map_or(0, |value| value.len());
+        if length > constants::state::MAX_STATE_VALUE_LENGTH {
+            for sent in &mut record.requests {
+                sent.request.forget_the_paths();
+            }
         }
         self.write_on_record(&record, now)
     }
@@ -3411,6 +3504,12 @@ pub struct AskedUpload {
     /// The same, once it landed in the object under another name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_elsewhere: Option<String>,
+    /// The path at which the user saved what landed elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_at: Option<String>,
+    /// The path from which the file with it goes up again, because its object went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    back_from: Option<String>,
     sent_after_ms: i64,
 }
 
@@ -3424,10 +3523,16 @@ impl Request for AskedUpload {
 
     fn is_followed(&mut self) {
         self.base_hash = None;
+        self.forget_the_paths();
     }
 }
 
 impl AskedUpload {
+    /// Whether it held one.
+    fn forget_the_paths(&mut self) -> bool {
+        self.saved_at.take().is_some() | self.back_from.take().is_some()
+    }
+
     /// The upload left after this moment.
     pub fn sent_after(&self) -> Option<SystemTime> {
         millis_to_system_time(self.sent_after_ms).ok()
@@ -9298,8 +9403,8 @@ mod tests {
         let mut state_db =
             DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
         (state_db.record_upload_asked("x", "op1", "base", "hash", hour(1))).expect("it goes out");
-        (state_db.keep_upload_that_left_its_name("x", "op1", hour(2))).expect("it landed");
-        (state_db.keep_upload_that_left_its_name("y", "op1", hour(2))).expect("no record");
+        (state_db.keep_upload_that_left_its_name("x", "op1", &file, hour(2))).expect("it landed");
+        (state_db.keep_upload_that_left_its_name("y", "op1", &file, hour(2))).expect("no record");
 
         let is_asked = |state_db: &mut DurableStateDb, hash| {
             (state_db.set_sync_index(&file, hash, 1, None, None, "op1", hour(2))).expect("a row");
@@ -9314,6 +9419,40 @@ mod tests {
         for (listed_at, stays) in [(25, true), (27, false)] {
             (state_db.end_uploads_that_are_not_in("x", hour(listed_at))).expect("a listing");
             assert_eq!(is_asked(&mut state_db, "hash"), stays, "hour {listed_at}");
+        }
+    }
+
+    /// The save of the user landed in the backup of another program, and the backup went. The
+    /// record says one time where the user saved the file. It says nothing when the file holds
+    /// another text by then or never left its place, and when the path is too long for it.
+    #[test]
+    fn a_record_says_one_time_where_a_save_that_comes_back_was_made() {
+        let long = ["a"; 30].map(|name| name.repeat(200)).join("/");
+        for (saved_at, back_from, holds, says) in [
+            ("a.txt", "a.txt.old", "hash", true),
+            ("a.txt", "a.txt.old", "a newer text", false),
+            ("a.txt", "a.txt", "hash", false),
+            (&*long, "a.txt.old", "hash", false),
+        ] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let [saved_at, back_from] =
+                [saved_at, back_from].map(|name| temp_dir.path().join(name));
+            let mut state_db =
+                DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+            (state_db.record_upload_asked("x", "op1", "base", "hash", hour(1))).expect("it leaves");
+            (state_db.keep_upload_that_left_its_name("x", "op1", &saved_at, hour(2)))
+                .expect("it landed");
+            let take = |state_db: &mut DurableStateDb| {
+                (state_db.take_where_it_was_saved(&back_from, holds, hour(4))).expect("read")
+            };
+            assert_eq!(take(&mut state_db), None, "the backup is there");
+            (state_db.note_that_a_save_comes_back("x", &back_from, hour(3))).expect("it went");
+            assert_eq!(take(&mut state_db), says.then(|| saved_at.clone()));
+            assert_eq!(take(&mut state_db), None, "one time");
+            assert!(
+                state_db.any_upload_asked().expect("read"),
+                "the record stays"
+            );
         }
     }
 

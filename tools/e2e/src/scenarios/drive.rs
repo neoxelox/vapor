@@ -426,6 +426,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(older_file_takes_the_name_of_a_new_one(ctx)),
         },
         Scenario {
+            id: "S313",
+            name: "drive-a-save-in-a-backup-is-a-second-version",
+            proves: "with Google Drive, a save of a large file that is on its way when another device puts the old file aside as a backup and writes a new one is not lost when that device removes the backup: it is one conflict copy of the file that the user saved, on both sides, with an open question, and no file has the name of the backup",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(save_in_a_backup_is_a_second_version(ctx)),
+        },
+        Scenario {
             id: "S281",
             name: "drive-two-folders-that-are-one-name-here",
             proves: "with Google Drive, two cloud folders that this device can hold only as one (Strasse and Straße, Photos and photos, Music and music) are not mixed: the files of one of the two come down, the other one stays in the cloud with its files, also a file with the same name and other content, and a file that another device adds to it moves nowhere; the timeline says so one time for the folder, and the folder comes down when it or the one here gets another name, or when the one here is removed, which takes only its own files out of the cloud; and a folder that gets other capitals while Vapor is off, when another device made a folder of that name, ends as one folder with the files of both",
@@ -1096,6 +1104,85 @@ fn both_stay_when_the_older_one_gets_the_name(
         "{name} is not in the cloud any more"
     );
     ctx.settle(TO_THE_CLOUD)
+}
+
+fn save_in_a_backup_is_a_second_version(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    const SLOW: &str = r#"{"bandwidthPercent": 1}"#;
+    const FAST: &str = r#"{"bandwidthPercent": 100}"#;
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let (here, backup) = (home.local.join("notes.bin"), "notes.bin.old");
+    let mark = ctx.mark();
+    let first = document("before the save");
+    write_file(&here, &first)?;
+    local_change_reaches_the_cloud(ctx, &cloud, &mark, "notes.bin", Some(&first), "a file")?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let object = cloud
+        .id_of("notes.bin")?
+        .ok_or_else(|| Failure::new("notes.bin has no id in the cloud"))?;
+    let drive = ctx.drive()?;
+    let root_id = drive
+        .folder_id(&home.cloud.to_string_lossy())?
+        .ok_or_else(|| Failure::new("the cloud folder of the scenario has no id"))?;
+
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    // The other device needs two requests while the save goes up.
+    let cli = ctx.cli_for(&home);
+    cli.config_set("resourceLimits", SLOW)?;
+    let save: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(5))
+        .collect();
+    write_file(&here, &save)?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of the save to be on its way",
+        || is_uploading(ctx, &home, "notes.bin"),
+    )?;
+    let theirs = document("from the other device");
+    drive.give_name(&object, backup)?;
+    ensure!(
+        is_uploading(ctx, &home, "notes.bin"),
+        "the other device came too late: the upload of the save was over"
+    );
+    drive.make_file(&root_id, "notes.bin", &theirs)?;
+    cli.config_set("resourceLimits", FAST)?;
+    let expected = vapor_providers::gdrive::md5_hex_of_bytes(&save);
+    wait_for_the_cloud(LARGE_UPLOAD, "the save in the backup", || {
+        let there = cloud.entry(backup)?;
+        Ok(there.is_some_and(|entry| entry.content_hash.as_deref() == Some(&*expected)))
+    })?;
+    wait_for_the_cloud(FROM_THE_CLOUD, "the new file on this device", || {
+        Ok(file_holds(&here, &theirs))
+    })?;
+    ctx.settle(LARGE_UPLOAD)?;
+
+    drive.trash(&object)?;
+    let copies = || conflict_copies(&home.local, "notes").collect::<Vec<_>>();
+    wait_for_the_cloud(
+        LARGE_UPLOAD * 2,
+        "the save as a second version on both sides",
+        || {
+            let copies = copies();
+            let [copy] = copies.as_slice() else {
+                return Ok(false);
+            };
+            let name = copy.file_name().unwrap_or_default().to_string_lossy();
+            let there = cloud.entry(&name)?;
+            Ok(!home.local.join(backup).exists()
+                && there.is_some_and(|entry| entry.content_hash.as_deref() == Some(&*expected)))
+        },
+    )?;
+    ctx.settle(LARGE_UPLOAD)?;
+    ensure!(
+        copies().iter().all(|copy| file_holds(copy, &save)) && file_holds(&here, &theirs),
+        "one of the two versions has other content than its device gave it"
+    );
+    wait_for_the_cloud(FROM_THE_CLOUD, "a question about the two versions", || {
+        Ok(open_decisions(&cli)?
+            .iter()
+            .any(|decision| decision["kind"] == constants::decision::KIND_CONFLICT))
+    })
 }
 
 /// The daemon says one time that it renamed an entry of this device

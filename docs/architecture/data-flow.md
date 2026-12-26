@@ -2957,13 +2957,23 @@ new name for good ends as one file with no copy. The record ends as the others t
 a scan that lists the object more than 24 hours later. That is up to 48 hours on a device that
 runs, and longer after a sleep.
 
+**The name of a save that comes back.** The object with the save goes, and the file here has the
+name of the backup by then (`notes.txt.old`), which says nothing to the user. The record keeps the
+path where the user saved the file. When another file is at that path, the file here is a second
+version of it: it gets the name of a conflict copy of that file, it goes up under that name, and the
+usual question comes (§Decisions). It keeps the name that it has when nothing is at that path, when
+it holds another text by then, when a rule hides that path or is not known yet, and when the path
+does not fit into the record. When a conflict copy of that file holds the save already, here and in
+the cloud, the file with the name of the backup goes to the trash of this device, as the removal on
+the other device asks.
+
 No text gets lost by this rule, but there can be a file or a copy too many:
 
 - A file that somebody removes on another device while the record is there comes back one time.
-- The backup of the other program can come back one time too, as a file with its own name,
-  when that program removes it. The save is a conflict copy next to the new file by then.
-  When the user removed the file here before this device heard of the new name, it comes down
-  under the new name and can come back in the same way.
+- The backup of the other program can come back one time too, as a second conflict copy,
+  when that program removes it before the first one is up. When the user removed the file here
+  before this device heard of the new name, it comes down under the new name and can come back
+  one time.
 - A new name for good ends as two files with the save, one under each name, when this device
   hears of the name while the upload still runs. That needs a large file or a slow connection.
 - Two files that trade their names while a save of one is on its way end with one conflict
