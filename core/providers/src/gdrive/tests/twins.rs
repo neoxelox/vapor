@@ -2031,9 +2031,28 @@ fn in_the_first_folder(id: &str, name: &str, content: &[u8], op_id: &str) -> Str
 }
 
 /// The folder `docs` of this device (`fx`) as a read of it by its id
-/// shows it.
+/// shows it, with the note that it is joined into `fy`.
 fn own_folder(token: &str) -> String {
+    let own = own_folder_with_no_note(token);
+    own.replace(r#""vaporMade""#, r#""vaporJoins":"fy","vaporMade""#)
+}
+
+/// The same before the first entry leaves it.
+fn own_folder_with_no_note(token: &str) -> String {
     folder("fx", "docs", ROOT, token, &LATER)
+}
+
+/// The entry `id` in the first folder, with the note of the join that
+/// moved it there, as a listing with the trash shows it after somebody
+/// removed that folder. `alone` says that it went by a request of its own.
+fn joined_and_gone(id: &str, name: &str, of: &str, alone: bool) -> String {
+    let entry = file(id, name, "fy", b"content", "dev-x-op1", &LATER);
+    entry.replace(
+        r#""appProperties":{"#,
+        &format!(
+            r#""trashed":true,"explicitlyTrashed":{alone},"appProperties":{{"vaporJoined":"{of}","#
+        ),
+    )
 }
 
 /// What each pass of a merge reads first: the own folder by its id,
@@ -2115,11 +2134,18 @@ fn one_folder_is_left_when_the_other_file_was_made_at(made: &str) {
         "a move, with no content written: {}",
         sent[6].url
     );
-    assert_eq!(body_of(&sent[6]), serde_json::json!({}));
+    assert_eq!(
+        body_of(&sent[6]),
+        serde_json::json!({"appProperties": {"vaporJoined": "fx"}}),
+        "the note on what moved goes with the move"
+    );
     assert!(sent[11].url.contains("/files/fx?"));
     assert_eq!(
         body_of(&sent[11]),
-        serde_json::json!({"trashed": true, "appProperties": {"vaporTwin": "fy"}})
+        serde_json::json!({
+            "trashed": true,
+            "appProperties": {"vaporTwin": "fy", "vaporJoins": "fy"},
+        })
     );
     let asked = sent[12].url.split("&fields=").next().unwrap_or_default();
     assert!(
@@ -2276,6 +2302,943 @@ fn a_child_with_other_content_stays_and_its_folder_with_it() {
     );
     assert!(changes.is_empty());
     assert!(stored_after(&provider, stored).is_empty());
+}
+
+/// The writes of the requests from the `from`-th on: the address up to the query, and the body.
+fn writes_from(transport: &ScriptedHttpTransport, from: usize) -> Vec<(String, serde_json::Value)> {
+    requests_from(transport, from)
+        .iter()
+        .filter(|request| request.method != "GET")
+        .map(|request| {
+            let address = request.url.split('?').next().unwrap_or_default();
+            let id = address.rsplit('/').next().unwrap_or_default();
+            (id.to_string(), body_of(request))
+        })
+        .collect()
+}
+
+#[test]
+fn the_first_move_of_a_join_waits_for_the_note_on_the_later_folder() {
+    // The note goes first, one time, and each move carries its own. A
+    // note that Drive refuses stops the pass before anything moves.
+    for refused in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, token, _stored) = after_a_new_folder(&transport);
+        let before = transport.recorded_requests().len();
+        let own = own_folder_with_no_note(&token);
+        let mut pass = vec![
+            ok(two_folders(&token)),
+            ok(own),
+            ok(first_folder()),
+            ok(listed(&[own_a(), own_z()])),
+            ok(nothing_listed()),
+        ];
+        if refused {
+            pass.push((500, String::new()));
+        } else {
+            pass.extend([ok(moved()), ok(moved()), ok(moved()), ok(first_folder())]);
+            pass.push(ok(nothing_listed()));
+            pass.extend(the_folder_goes(&token, &[]));
+        }
+        poll(&provider, &transport, &pass, "", &[]);
+        let writes = writes_from(&transport, before);
+        let note = serde_json::json!({"appProperties": {"vaporJoins": "fy"}});
+        assert_eq!(writes[0], ("fx".to_string(), note), "{refused}");
+        let joined = serde_json::json!({"appProperties": {"vaporJoined": "fx"}});
+        let moves = [
+            ("xa".to_string(), joined.clone()),
+            ("xz".to_string(), joined),
+        ];
+        match refused {
+            true => assert_eq!(writes.len(), 1),
+            false => {
+                assert_eq!(writes[1..3], moves);
+                assert_eq!(
+                    writes.len(),
+                    4,
+                    "and the folder goes: no request for the notes"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_join_moved_comes_back_when_somebody_removes_the_first_folder() {
+    // Two files moved, and then the first folder is in the trash. The
+    // file with the note of this join comes back. One that a person put
+    // into the trash by itself stays there, and so does one with the note
+    // of another join, and one with no note.
+    let in_the_trash = first_folder().replace(r#""parents""#, r#""trashed":true,"parents""#);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    let before = transport.recorded_requests().len();
+    let held = listed(&[
+        joined_and_gone("xa", "a.txt", "fx", false),
+        joined_and_gone("xz", "z.txt", "fx", true),
+        joined_and_gone("xo", "o.txt", "another", false),
+        file("yn", "n.txt", "fy", b"content", "dev-y-op1", &FIRST),
+    ]);
+    let changes = poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                ok(nothing_listed()),
+                ok(moved()),
+                ok(moved()),
+                ok(in_the_trash),
+                ok(held),
+                ok(moved()),
+                ok(nothing_listed()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let writes = writes_from(&transport, before);
+    let back = serde_json::json!({"trashed": false, "appProperties": {"vaporJoined": null}});
+    assert_eq!(writes.len(), 3, "two moves, and one back: {writes:?}");
+    assert_eq!(writes[2], ("xa".to_string(), back));
+    let last = requests_from(&transport, before)
+        .into_iter()
+        .rfind(|request| request.method == "PATCH")
+        .expect("the way back");
+    assert!(
+        last.url.contains("addParents=fx") && last.url.contains("removeParents=fy"),
+        "{}",
+        last.url
+    );
+    assert_eq!(
+        changes,
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
+        "the join is over"
+    );
+}
+
+#[test]
+fn a_first_folder_with_another_name_keeps_what_a_join_moved_there() {
+    let renamed = first_folder().replace(r#""name":"docs""#, r#""name":"docs (old)""#);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                ok(nothing_listed()),
+                ok(moved()),
+                ok(moved()),
+                ok(renamed),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    assert_eq!(
+        writes_from(&transport, before).len(),
+        2,
+        "nothing comes back"
+    );
+}
+
+#[test]
+fn what_somebody_took_out_of_the_first_folder_stays_where_it_is() {
+    // Two files moved. A person moved one of them on to another folder,
+    // and then removed the first folder. Only what is in the first folder
+    // comes back.
+    let in_the_trash = first_folder().replace(r#""parents""#, r#""trashed":true,"parents""#);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    let before = transport.recorded_requests().len();
+    let elsewhere = joined_and_gone("xa", "a.txt", "fx", false).replace(r#""fy""#, r#""other""#);
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                ok(nothing_listed()),
+                ok(moved()),
+                ok(moved()),
+                ok(in_the_trash),
+                ok(listed(&[joined_and_gone("xz", "z.txt", "fx", false)])),
+                // The listing can be behind the move of this run, so the
+                // file is read by its id.
+                ok(elsewhere),
+                ok(moved()),
+                ok(nothing_listed()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let sent: Vec<String> = writes_from(&transport, before)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(sent, ["xa", "xz", "xz"], "two moves, and one back");
+}
+
+#[test]
+fn a_join_that_a_stopped_daemon_left_brings_back_what_moved() {
+    // The daemon stopped after a move, and somebody removed the first
+    // folder. The later folder is alone under the name then, and only its
+    // note says that a join was under way.
+    let in_the_trash = first_folder().replace(r#""parents""#, r#""trashed":true,"parents""#);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    check_at_the_next_poll(&provider);
+    // Before the first check of this run, no read says what the folder
+    // holds: a file that moved is not in it.
+    // The later folder can also be in the trash by its join still.
+    let docs = RemotePath::new("docs").expect("path");
+    for named in [vec![own_folder(&token)], vec![]] {
+        let before = transport.recorded_requests().len();
+        transport.push_response(200, listed(&named));
+        let error = provider.enumerate(&docs).expect_err("nothing is known yet");
+        assert_eq!(error.kind, ProviderErrorKind::Transient);
+        assert_eq!(requests_from(&transport, before).len(), 1);
+    }
+
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own_folder(&token)])),
+            ok(own_folder(&token)),
+            ok(in_the_trash),
+            ok(listed(&[joined_and_gone("xa", "a.txt", "fx", false)])),
+            ok(moved()),
+            ok(nothing_listed()),
+        ],
+        "",
+        &[],
+    );
+    let writes = writes_from(&transport, before);
+    let back = serde_json::json!({"trashed": false, "appProperties": {"vaporJoined": null}});
+    assert_eq!(writes, [("xa".to_string(), back)]);
+}
+
+/// Asks for what left the later folder `fx`, with `there` in the first folder `fy` (`None`: `fy` is
+/// gone for good). `moves` answers the moves back, `here` is what `fx` holds after them (`None`: the
+/// call ended before), and `then` answers what follows. Gives the ids of the writes, and whether the
+/// call failed.
+fn what_comes_back(
+    there: Option<&[String]>,
+    moves: &[(u16, String)],
+    here: Option<&[String]>,
+    then: &[(u16, String)],
+) -> (Vec<String>, bool) {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    let before = transport.recorded_requests().len();
+    // Drive lists a folder that is gone for good as an empty one, so an
+    // empty listing is followed by a read of the folder.
+    let mut answers = vec![ok(listed(there.unwrap_or_default()))];
+    match there {
+        Some([_, ..]) => {}
+        Some([]) => answers.push(ok(gone(&first_folder(), true))),
+        None => answers.push((404, String::new())),
+    }
+    answers.extend_from_slice(moves);
+    answers.extend(here.map(|here| ok(listed(here))));
+    answers.extend_from_slice(then);
+    for (status, answer) in &answers {
+        transport.push_response(*status, answer.clone());
+    }
+    let answer = provider.bring_back_what_left("fx", "fy", ROOT);
+    let sent = requests_from(&transport, before).len();
+    assert_eq!(sent, answers.len(), "an answer for each request");
+    let ids = writes_from(&transport, before)
+        .into_iter()
+        .map(|(id, _)| id);
+    (ids.collect(), answer.is_err())
+}
+
+/// `entry` in the trash: `alone` by a request of its own, else with its folder.
+fn gone(entry: &str, alone: bool) -> String {
+    let marks = format!(r#""trashed":true,"explicitlyTrashed":{alone},"parents""#);
+    entry.replace(r#""parents""#, &marks)
+}
+
+/// `entry` with the mark that `twin` has its name.
+fn marked(entry: &str, twin: &str) -> String {
+    let mark = format!(r#""appProperties":{{"vaporTwin":"{twin}","#);
+    entry.replace(r#""appProperties":{"#, &mark)
+}
+
+#[test]
+fn only_what_a_join_took_comes_back_out_of_the_first_folder() {
+    let of_this = |id: &str| joined_and_gone(id, "a.txt", "fx", false);
+    let answered = || (200, moved());
+    let refused = || (403, String::new());
+    let away = || (500, String::new());
+    let cases = [
+        (
+            "it moved",
+            of_this("xa"),
+            vec![answered()],
+            vec!["xa"],
+            false,
+        ),
+        (
+            "a person removed it",
+            joined_and_gone("xa", "a.txt", "fx", true),
+            vec![],
+            vec![],
+            false,
+        ),
+        (
+            "another join",
+            joined_and_gone("xa", "a.txt", "f0", false),
+            vec![],
+            vec![],
+            false,
+        ),
+        ("no note", gone(&their_a(), false), vec![], vec![], false),
+        ("refused", of_this("xa"), vec![refused()], vec!["xa"], true),
+    ];
+    for (case, there, then, writes, fails) in cases {
+        let (sent, failed) = what_comes_back(Some(&[there]), &then, Some(&[]), &[]);
+        assert_eq!(
+            (sent, failed),
+            (writes.into_iter().map(String::from).collect(), fails),
+            "{case}"
+        );
+    }
+    // One that Drive refuses keeps no other one away, and an error of the
+    // cloud itself ends the pass.
+    let both = [of_this("xa"), of_this("xz")];
+    let (sent, failed) = what_comes_back(Some(&both), &[refused(), answered()], Some(&[]), &[]);
+    assert_eq!((sent.len(), failed), (2, true));
+    let (sent, failed) = what_comes_back(Some(&both), &[away()], None, &[]);
+    assert_eq!((sent.len(), failed), (1, true));
+}
+
+#[test]
+fn what_gave_way_comes_back_when_the_other_one_is_in_the_removed_folder() {
+    let double = marked(&gone(&own_a(), true), "ya");
+    let cases = [
+        (
+            "the other one went with its folder",
+            Some(gone(&their_a(), false)),
+            &double,
+            true,
+        ),
+        (
+            "a person removed the other one",
+            Some(gone(&their_a(), true)),
+            &double,
+            false,
+        ),
+        ("the other one is somewhere else", None, &double, false),
+        (
+            "it has no mark",
+            Some(gone(&their_a(), false)),
+            &gone(&own_a(), true),
+            false,
+        ),
+        (
+            "it is not in the trash",
+            Some(gone(&their_a(), false)),
+            &marked(&own_a(), "ya"),
+            false,
+        ),
+    ];
+    for (case, there, here, comes_back) in cases {
+        let there: Vec<String> = there.into_iter().collect();
+        let then = if comes_back {
+            vec![ok(moved())]
+        } else {
+            vec![]
+        };
+        let (sent, failed) =
+            what_comes_back(Some(&there), &[], Some(std::slice::from_ref(here)), &then);
+        assert_eq!(
+            (sent.len(), failed),
+            (usize::from(comes_back), false),
+            "{case}"
+        );
+    }
+    // The first folder is gone for good: nothing says what became of the
+    // other one, and the text is still here.
+    let (sent, _) = what_comes_back(None, &[], Some(&[double]), &[ok(moved())]);
+    assert_eq!(sent, ["xa"]);
+}
+
+#[test]
+fn what_left_a_folder_in_the_later_one_comes_back_by_the_note_on_it() {
+    // `sub` was joined into `sy`, and the note on it says so. The names and
+    // the places of the folders say nothing: `sy` can have left `docs`.
+    let own_sub = folder("sx", "sub", "fx", "token-sx", &LATER);
+    let noted = own_sub.replace(r#""vaporMade""#, r#""vaporJoins":"sy","vaporMade""#);
+    let there = [gone(&folder("s3", "sub", "fy", "token-y", &FIRST), false)];
+    let in_it = joined_and_gone("xs", "s.txt", "sx", false).replace(r#""fy""#, r#""sy""#);
+    let with_its_folder = [ok(first_sub()), ok(gone(&first_folder(), true))];
+    let by_itself = [ok(gone(&first_sub(), true))];
+    // It is asked for the folders in it then.
+    let elsewhere = [
+        ok(first_sub().replace(r#""fy""#, &format!("\"{ROOT}\""))),
+        ok(nothing_listed()),
+    ];
+    let back = [ok(listed(&[in_it])), ok(moved()), ok(nothing_listed())];
+    let gave_way = marked(&gone(&noted, true), "sy");
+    // The folder of this device, the answers after the two listings, and
+    // the ids of the writes.
+    type Case<'a> = (&'a str, &'a String, Vec<(u16, String)>, &'a [&'a str]);
+    let cases: [Case<'_>; 6] = [
+        (
+            "with its folder",
+            &noted,
+            [&with_its_folder[..], &back].concat(),
+            &["xs"],
+        ),
+        (
+            "by itself",
+            &noted,
+            [&by_itself[..], &back].concat(),
+            &["xs"],
+        ),
+        (
+            "it is somewhere else in the synced folder",
+            &noted,
+            elsewhere.to_vec(),
+            &[],
+        ),
+        (
+            "the own one gave way",
+            &gave_way,
+            [&by_itself[..], &back, &[ok(moved())]].concat(),
+            &["xs", "sx"],
+        ),
+        (
+            "a person removed the own one",
+            &gone(&noted, true),
+            vec![],
+            &[],
+        ),
+        ("nothing left it", &own_sub, vec![], &[]),
+    ];
+    for (case, own, then, writes) in cases {
+        let (sent, _) = what_comes_back(Some(&there), &[], Some(std::slice::from_ref(own)), &then);
+        assert_eq!(sent, writes, "{case}");
+    }
+
+    // `sy` got another name, so `sub` moved into `fy` itself. It comes back,
+    // and its note is followed after that.
+    let note = r#""vaporJoins":"sy","vaporJoined":"fx","vaporMade""#;
+    let it_moved = own_sub.replace(r#""vaporMade""#, note);
+    let it_moved = gone(
+        &it_moved.replace(r#""parents":["fx"]"#, r#""parents":["fy"]"#),
+        false,
+    );
+    let moves = [ok(moved())];
+    let then = [&with_its_folder[..], &back].concat();
+    let (sent, _) = what_comes_back(Some(&[it_moved]), &moves, Some(&[noted]), &then);
+    assert_eq!(sent, ["sx", "xs"]);
+}
+
+#[test]
+fn a_first_folder_of_two_pages_is_read_to_its_end() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    let before = transport.recorded_requests().len();
+    let more = listed(&[their_a()]).replacen('{', r#"{"nextPageToken":"more","#, 1);
+    transport.push_response(200, more);
+    transport.push_response(200, listed(&[joined_and_gone("xa", "a.txt", "fx", false)]));
+    transport.push_response(200, moved());
+    transport.push_response(200, nothing_listed());
+    provider
+        .bring_back_what_left("fx", "fy", ROOT)
+        .expect("the way back");
+    let sent = requests_from(&transport, before);
+    assert!(sent[1].url.contains("pageToken=more"), "{}", sent[1].url);
+    assert_eq!(writes_from(&transport, before).len(), 1);
+}
+
+#[test]
+fn a_child_that_moved_out_of_the_trash_comes_back_too() {
+    // The later folder went to the trash, and a child that came into it
+    // moves into the first folder. Somebody removes that one in this
+    // moment. The later folder comes back, and everything with it: in the
+    // pass that put it into the trash, and in the pass after an error.
+    let in_the_trash = gone(&first_folder(), true);
+    let moved_there = listed(&[
+        joined_and_gone("xa", "a.txt", "fx", false),
+        joined_and_gone("xz", "z.txt", "fx", false),
+        joined_and_gone("yl", "late.txt", "fx", false),
+    ]);
+    let the_end = vec![
+        ok(nothing_listed()),
+        ok(moved()),
+        ok(nothing_listed()),
+        ok(in_the_trash),
+        ok(r#"{"id":"fx","trashed":false}"#.to_string()),
+        ok(moved_there),
+        ok(moved()),
+        ok(moved()),
+        ok(moved()),
+        ok(nothing_listed()),
+    ];
+    for in_a_later_pass in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, token, stored) = after_a_new_folder(&transport);
+        let up_to_it = a_merge_up_to_the_trash(&token);
+        let late = ok(listed(&[late_file()]));
+        let before = if in_a_later_pass {
+            let first = answers(&[up_to_it, vec![(500, String::new())]]);
+            poll(&provider, &transport, &first, "", &[]);
+            let checks = listed(&[
+                in_the_first_folder("xa", "a.txt", b"content of a", "dev-x-op1"),
+                in_the_first_folder("xz", "z.txt", b"content of z", "dev-x-op2"),
+            ]);
+            let before = transport.recorded_requests().len();
+            let start = vec![
+                ok(checks),
+                ok(folder_in_the_trash(&token)),
+                ok(first_folder()),
+                late,
+            ];
+            poll(
+                &provider,
+                &transport,
+                &answers(&[start, the_end.clone()]),
+                "",
+                &[],
+            );
+            before
+        } else {
+            let before = transport.recorded_requests().len() + up_to_it.len();
+            let all = answers(&[up_to_it, vec![late, ok(first_folder())], the_end.clone()]);
+            poll(&provider, &transport, &all, "", &[]);
+            before
+        };
+        let sent: Vec<String> = (writes_from(&transport, before).into_iter())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            sent,
+            ["yl", "fx", "xa", "xz", "yl"],
+            "a later pass: {in_a_later_pass}"
+        );
+        let stored = stored_after(&provider, stored);
+        let ended = !stored.iter().any(|record| record.contains("newFolder"));
+        assert!(ended, "the join is over: {stored:?}");
+    }
+}
+
+#[test]
+fn a_child_that_cannot_move_ends_no_join_before_a_look_at_the_first_folder() {
+    // Two files came into the later folder as it went. One moved, and the
+    // name of the other one is taken. Somebody removed the first folder
+    // before that move.
+    let second = file("ym", "more.txt", "fx", b"more", "dev-y-op8", &LATER);
+    let taken = file("yt", "more.txt", "fy", b"another text", "dev-y-op7", &FIRST);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    let up_to_it = a_merge_up_to_the_trash(&token);
+    let before = transport.recorded_requests().len() + up_to_it.len();
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            up_to_it,
+            vec![
+                ok(listed(&[late_file(), second])),
+                ok(first_folder()),
+                ok(nothing_listed()),
+                ok(moved()),
+                ok(listed(&[taken])),
+                ok(gone(&first_folder(), true)),
+                ok(r#"{"id":"fx","trashed":false}"#.to_string()),
+                ok(listed(&[joined_and_gone("yl", "late.txt", "fx", false)])),
+                // The two files that moved before the folder went are not
+                // in the listing yet: they are read by their ids.
+                ok(joined_and_gone("xa", "a.txt", "fx", false)),
+                ok(joined_and_gone("xz", "z.txt", "fx", false)),
+                ok(moved()),
+                ok(moved()),
+                ok(moved()),
+                ok(nothing_listed()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let sent: Vec<String> = (writes_from(&transport, before).into_iter())
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(sent, ["yl", "fx", "yl", "xa", "xz"]);
+}
+
+#[test]
+fn a_join_that_a_stop_cut_goes_back_to_its_own_first_folder() {
+    // The daemon stopped in a join. Somebody removed the first folder, and
+    // a third one has the name by now, made in the same moment. The files
+    // are in the first one.
+    let third = folder("fo", "docs", ROOT, "token-o", &FIRST);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    check_at_the_next_poll(&provider);
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[third, own_folder(&token)])),
+            ok(own_folder(&token)),
+            ok(gone(&first_folder(), true)),
+            ok(listed(&[joined_and_gone("xa", "a.txt", "fx", false)])),
+            ok(moved()),
+            ok(nothing_listed()),
+        ],
+        "",
+        &[],
+    );
+    let writes = writes_from(&transport, before);
+    let back = serde_json::json!({"trashed": false, "appProperties": {"vaporJoined": null}});
+    assert_eq!(writes, [("xa".to_string(), back)]);
+}
+
+#[test]
+fn a_later_folder_that_was_empty_gives_back_what_came_into_it_as_it_went() {
+    // Nothing left the later folder before it went to the trash. A file
+    // that came into it at that moment moved, and the daemon stopped. Then
+    // somebody removed the first folder.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    check_at_the_next_poll(&provider);
+    let went =
+        folder_in_the_trash(&token).replace(r#""vaporMade""#, r#""vaporJoins":"fy","vaporMade""#);
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(nothing_listed()),
+            ok(went),
+            ok(gone(&first_folder(), true)),
+            ok(r#"{"id":"fx","trashed":false}"#.to_string()),
+            ok(own_folder(&token)),
+            ok(gone(&first_folder(), true)),
+            ok(listed(&[joined_and_gone("yl", "late.txt", "fx", false)])),
+            ok(moved()),
+            ok(nothing_listed()),
+        ],
+        "",
+        &[],
+    );
+    let sent: Vec<String> = (writes_from(&transport, before).into_iter())
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(sent, ["fx", "yl"]);
+}
+
+#[test]
+fn a_join_inside_another_one_goes_on_after_a_stop() {
+    // The daemon stopped right after the own `sub` went to the trash.
+    // Somebody removed the `sub` that it was joined into, and the folder
+    // above that one stays. The own `sub` comes back, and then what left it.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, docs_token, sub_token, stored) = after_a_new_folder_in_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    check_at_the_next_poll(&provider);
+    let with_the_note =
+        |sub: String| sub.replace(r#""vaporMade""#, r#""vaporJoins":"sy","vaporMade""#);
+    let went = with_the_note(trashed_folder("sx", "sub", "fx", &sub_token, "sy"));
+    let theirs = gone(&first_sub(), true);
+    let in_it = joined_and_gone("xs", "s.txt", "sx", false).replace(r#""fy""#, r#""sy""#);
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&docs_token))],
+            a_pass(&docs_token),
+            vec![
+                ok(nothing_listed()),
+                ok(went),
+                ok(theirs.clone()),
+                ok(r#"{"id":"sx","trashed":false}"#.to_string()),
+                ok(with_the_note(own_sub(&sub_token))),
+                ok(theirs),
+                ok(listed(&[in_it])),
+                ok(moved()),
+                ok(nothing_listed()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let sent: Vec<String> = (writes_from(&transport, before).into_iter())
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(sent, ["sx", "xs"]);
+}
+
+#[test]
+fn a_cut_join_of_a_folder_inside_goes_on_before_its_name_is_judged() {
+    // The daemon stopped while `sub` was joined, and somebody removed the
+    // `sub` made first. By the next start its name is free, or a third
+    // folder has it. What left the own `sub` comes back first.
+    let third = folder("s3", "sub", "fy", "token-3", &FIRST);
+    for named in [vec![], vec![third]] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, docs_token, sub_token, stored) =
+            after_a_new_folder_in_a_new_folder(&transport);
+        drop(provider);
+        let provider = provider_after_a_stop(&transport, &stored);
+        check_at_the_next_poll(&provider);
+        let noted =
+            own_sub(&sub_token).replace(r#""vaporMade""#, r#""vaporJoins":"sy","vaporMade""#);
+        let in_it = joined_and_gone("xs", "s.txt", "sx", false).replace(r#""fy""#, r#""sy""#);
+        let before = transport.recorded_requests().len();
+        poll(
+            &provider,
+            &transport,
+            &answers(&[
+                vec![ok(two_folders(&docs_token))],
+                a_pass(&docs_token),
+                vec![
+                    ok(listed(std::slice::from_ref(&noted))),
+                    ok(listed(&named)),
+                    ok(noted),
+                    ok(gone(&first_sub(), true)),
+                    ok(listed(&[in_it])),
+                    ok(moved()),
+                    ok(nothing_listed()),
+                ],
+            ]),
+            "",
+            &[],
+        );
+        let sent: Vec<String> = (writes_from(&transport, before).into_iter())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(sent, ["xs"], "{named:?}");
+    }
+}
+
+#[test]
+fn a_third_folder_inside_a_join_says_nothing_before_the_files_are_back() {
+    // `docs` is joined, and so is `sub` in it. Somebody removed the `sub`
+    // made first, a third folder has its name, and Drive did not answer the
+    // request that brings the file back. The third folder is without it.
+    let third = folder("s3", "sub", "fy", "token-3", &FIRST);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, docs_token, sub_token, stored) = after_a_new_folder_in_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    check_at_the_next_poll(&provider);
+    let noted = own_sub(&sub_token).replace(r#""vaporMade""#, r#""vaporJoins":"sy","vaporMade""#);
+    let in_it = joined_and_gone("xs", "s.txt", "sx", false).replace(r#""fy""#, r#""sy""#);
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&docs_token))],
+            a_pass(&docs_token),
+            vec![
+                ok(listed(std::slice::from_ref(&noted))),
+                ok(listed(std::slice::from_ref(&third))),
+                ok(noted),
+                ok(gone(&first_sub(), true)),
+                ok(listed(&[in_it])),
+                (500, String::new()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, two_folders(&docs_token));
+    transport.push_response(200, listed(&[third]));
+    let sub = RemotePath::new("docs/sub").expect("path");
+    let error = provider.enumerate(&sub).expect_err("nothing is known yet");
+    assert_eq!(error.kind, ProviderErrorKind::Transient);
+    let asked = requests_from(&transport, before).len();
+    assert_eq!(
+        asked, 2,
+        "the looks at the two names, and no listing of the third"
+    );
+}
+
+#[test]
+fn a_first_folder_with_another_name_is_no_target_after_a_stop() {
+    // The daemon stopped in a join, and somebody gave the first folder
+    // another name. This run does not know the path of the folder above
+    // them, so the path of the first folder is no path of the join.
+    let above = |folder: String| folder.replace(ROOT, "pdir");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    drop(provider);
+    let in_projects = format!(r#""parentId":"{ROOT}""#);
+    let stored: Vec<String> = (stored.iter())
+        .map(|record| record.replace(&in_projects, r#""parentId":"pdir""#))
+        .collect();
+    let provider = provider_after_a_stop(&transport, &stored);
+    check_at_the_next_poll(&provider);
+    let renamed = first_folder().replace(r#""name":"docs""#, r#""name":"docs (old)""#);
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[above(own_folder(&token))])),
+            ok(above(own_folder(&token))),
+            ok(above(renamed)),
+            ok(folder("pdir", "projects", ROOT, "", &LONG_AGO)),
+        ],
+        "",
+        &[],
+    );
+    let writes = writes_from(&transport, before);
+    assert!(writes.is_empty(), "nothing moves: {writes:?}");
+}
+
+#[test]
+fn a_record_goes_back_with_its_file() {
+    // The first folder went after the moves. The files are in the later
+    // one again, and so are their checks.
+    let with_the_note = |entry: String| {
+        let note = r#""appProperties":{"vaporJoined":"fx","#;
+        gone(&entry.replace(r#""appProperties":{"#, note), false)
+    };
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    let in_the_first = [
+        with_the_note(in_the_first_folder(
+            "xa",
+            "a.txt",
+            b"content of a",
+            "dev-x-op1",
+        )),
+        with_the_note(in_the_first_folder(
+            "xz",
+            "z.txt",
+            b"content of z",
+            "dev-x-op2",
+        )),
+    ];
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                ok(nothing_listed()),
+                ok(moved()),
+                ok(moved()),
+                ok(gone(&first_folder(), true)),
+                ok(listed(&in_the_first)),
+                ok(moved()),
+                ok(moved()),
+                ok(nothing_listed()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let stored = stored_after(&provider, stored);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    let is_back = |record: &String| record.contains(r#""parentId":"fx""#);
+    assert!(stored.iter().all(is_back), "{stored:?}");
+}
+
+#[test]
+fn no_read_says_what_a_folder_holds_before_its_join_gave_everything_back() {
+    // Somebody removed the first folder, and Drive refused the request that
+    // brings the first of two files back. The later folder is under the
+    // name now without them. A listing that says so would take them away on
+    // this device, so it is tried again until they are back.
+    let in_the_trash = first_folder().replace(r#""parents""#, r#""trashed":true,"parents""#);
+    let both = listed(&[
+        joined_and_gone("xa", "a.txt", "fx", false),
+        joined_and_gone("xz", "z.txt", "fx", false),
+    ]);
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                ok(nothing_listed()),
+                ok(moved()),
+                ok(moved()),
+                ok(in_the_trash.clone()),
+                ok(both.clone()),
+                (500, String::new()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let docs = RemotePath::new("docs").expect("path");
+    // A third folder of the name says nothing about them either, and
+    // neither does a name that stands for nothing.
+    let third = folder("fo", "docs", ROOT, "token-o", &LONG_AGO);
+    let with_a_third = vec![third, own_folder(&token)];
+    for named in [vec![own_folder(&token)], with_a_third, vec![]] {
+        let before = transport.recorded_requests().len();
+        transport.push_response(200, listed(&named));
+        let error = provider.enumerate(&docs).expect_err("nothing is known yet");
+        assert_eq!(error.kind, ProviderErrorKind::Transient);
+        let asked = requests_from(&transport, before).len();
+        assert_eq!(
+            asked, 1,
+            "the look at the name, and no listing of the folder"
+        );
+    }
+
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &[
+            // The checks of the two files, in the folder that they moved
+            // into: it is in the trash.
+            ok(nothing_listed()),
+            ok(joined_and_gone("xa", "a.txt", "fx", false)),
+            ok(joined_and_gone("xz", "z.txt", "fx", false)),
+            ok(own_folder(&token)),
+            ok(in_the_trash),
+            ok(both),
+            ok(moved()),
+            ok(moved()),
+            ok(nothing_listed()),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(writes_from(&transport, before).len(), 2, "both are back");
+    transport.push_response(200, listed(&[own_folder(&token)]));
+    transport.push_response(200, listed(&[own_a(), own_z()]));
+    let entries = provider.enumerate(&docs).expect("the listing");
+    assert_eq!(entries.len(), 2);
 }
 
 #[test]
@@ -2484,8 +3447,10 @@ fn a_child_that_came_in_as_the_folder_went_moves_and_the_folder_stays_in_the_tra
                 // The name is free in the folder that stays.
                 ok(nothing_listed()),
                 ok(moved()),
-                // Nothing more came in while it moved.
+                // Nothing more came in while it moved, and the first
+                // folder is still at its path.
                 ok(nothing_listed()),
+                ok(first_folder()),
             ],
         ]),
         "",
@@ -2542,6 +3507,7 @@ fn a_pass_that_finds_the_folder_in_the_trash_moves_what_came_into_it() {
             ok(nothing_listed()),
             ok(moved()),
             ok(nothing_listed()),
+            ok(first_folder()),
         ],
         "",
         &[],
@@ -2743,7 +3709,7 @@ fn a_first_folder_that_left_the_name_ends_the_merge() {
         &transport,
         &[
             ok(two_folders(&token)),
-            ok(own_folder(&token)),
+            ok(own_folder_with_no_note(&token)),
             ok(in_the_trash),
         ],
         "",
@@ -3517,6 +4483,8 @@ fn a_folder_inside_the_later_folder_is_merged_the_same_way() {
             vec![
                 ok(listed(std::slice::from_ref(&own_a))),
                 ok(listed(std::slice::from_ref(&their_a))),
+                // The note of the inner merge, before anything leaves.
+                ok(moved()),
                 ok(file_in_the_trash(
                     "xa",
                     "a.txt",
@@ -3585,8 +4553,9 @@ fn a_folder_inside_the_later_folder_stops_when_the_outer_first_folder_leaves() {
         &transport,
         &answers(&[
             vec![ok(two_folders(&docs_token))],
-            a_pass(&docs_token),
             vec![
+                ok(own_folder(&docs_token)),
+                ok(first_folder()),
                 ok(listed(&[own_sub(&sub_token)])),
                 ok(listed(&[their_sub()])),
                 ok(own_sub(&sub_token)),
@@ -3614,6 +4583,10 @@ fn a_folder_inside_the_later_folder_stops_when_the_outer_first_folder_leaves() {
             )])),
             ok(own_folder(&docs_token)),
             ok(docs_in_the_trash),
+            // What each of the two folders holds: nothing left the later
+            // ones, and `sub` has no note.
+            ok(listed(&[their_sub()])),
+            ok(listed(&[own_sub(&sub_token)])),
         ],
         "",
         &[],
@@ -3703,6 +4676,8 @@ fn three_folders_one_inside_the_other_are_merged_from_the_inside_out() {
             vec![
                 ok(listed(&[own_deep(&deep_token)])),
                 ok(listed(&[their_deep()])),
+                // The note of each inner merge, before anything leaves.
+                ok(moved()),
                 ok(own_deep(&deep_token)),
             ],
             the_path_of_deep(),
@@ -3722,6 +4697,7 @@ fn three_folders_one_inside_the_other_are_merged_from_the_inside_out() {
             vec![
                 ok(listed(std::slice::from_ref(&own_a))),
                 ok(listed(std::slice::from_ref(&their_a))),
+                ok(moved()),
                 ok(file_in_the_trash(
                     "xa",
                     "a.txt",
@@ -3849,6 +4825,7 @@ fn a_removal_that_a_stopped_daemon_left_for_a_folder_is_finished_after_the_start
                     ok(nothing_listed()),
                     ok(moved()),
                     ok(nothing_listed()),
+                    ok(first_folder()),
                 ],
                 "",
                 &[],
@@ -3957,7 +4934,7 @@ fn a_folder_removal_that_failed_after_its_request_is_finished_by_the_next_pass()
             );
         } else {
             // The folder that stays was removed meanwhile: the own one
-            // comes back, and the merge ends.
+            // comes back, then what moved, and the merge ends.
             let gone = first_folder().replace(r#""parents""#, r#""trashed":true,"parents""#);
             poll(
                 &provider,
@@ -3967,6 +4944,13 @@ fn a_folder_removal_that_failed_after_its_request_is_finished_by_the_next_pass()
                     ok(folder_in_the_trash(&token)),
                     ok(gone),
                     ok(r#"{"id":"fx","trashed":false}"#.to_string()),
+                    ok(listed(&[
+                        joined_and_gone("xa", "a.txt", "fx", false),
+                        joined_and_gone("xz", "z.txt", "fx", false),
+                    ])),
+                    ok(moved()),
+                    ok(moved()),
+                    ok(nothing_listed()),
                 ],
                 "",
                 &[],
@@ -3974,6 +4958,11 @@ fn a_folder_removal_that_failed_after_its_request_is_finished_by_the_next_pass()
             let sent = requests_from(&transport, before);
             assert!(sent[3].url.contains("/files/fx?"));
             assert_eq!(body_of(&sent[3])["trashed"], false);
+            let back: Vec<String> = writes_from(&transport, before)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(back, ["fx", "xa", "xz"]);
         }
         assert!(
             !stored_after(&provider, stored)
@@ -4744,7 +5733,7 @@ fn a_save_two_folders_deep_settles_the_folder_at_the_top_first() {
     let (provider, docs_token, sub_token, _stored) = after_a_new_folder_in_a_new_folder(&transport);
     provider.twins.lock().expect("lock").wait = Some(Duration::from_secs(3_600));
     // A lookup binds the path to the own file.
-    transport.push_response(200, listed(&[own_folder(&docs_token)]));
+    transport.push_response(200, listed(&[own_folder_with_no_note(&docs_token)]));
     transport.push_response(200, listed(&[own_sub(&sub_token)]));
     transport.push_response(
         200,
@@ -4951,7 +5940,7 @@ fn two_creates_of_one_name_each_keep_their_check() {
 fn a_merge_ends_when_the_read_after_a_removal_finds_the_folder_that_stays_gone() {
     // A person removes the folder that stays in the moment of a pass.
     // The read after the removal of the own `a.txt` finds it gone: the
-    // own `a.txt` comes back, and nothing more moves.
+    // own `a.txt` comes back, and so does what moved in that pass.
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, token, stored) = after_a_new_folder(&transport);
     let gone = first_folder().replace(r#""parents""#, r#""trashed":true,"parents""#);
@@ -4968,8 +5957,12 @@ fn a_merge_ends_when_the_read_after_a_removal_finds_the_folder_that_stays_gone()
                 ok(own_a_in_the_trash()),
                 ok(moved()),
                 ok(listed(&[their_a()])),
-                ok(gone),
+                ok(gone.clone()),
                 ok(r#"{"id":"xa","trashed":false}"#.to_string()),
+                ok(gone),
+                ok(listed(&[joined_and_gone("xz", "z.txt", "fx", false)])),
+                ok(moved()),
+                ok(listed(&[own_a()])),
             ],
         ]),
         "",
@@ -4979,9 +5972,10 @@ fn a_merge_ends_when_the_read_after_a_removal_finds_the_folder_that_stays_gone()
         .into_iter()
         .filter(|request| request.method != "GET")
         .collect();
-    assert_eq!(writes.len(), 3, "the removal, one move, and the way back");
+    assert_eq!(writes.len(), 4, "the removal, one move, and two ways back");
     assert!(writes[2].url.contains("/files/xa?"));
     assert_eq!(body_of(&writes[2])["trashed"], false);
+    assert!(writes[3].url.contains("/files/xz?") && writes[3].url.contains("addParents=fx"));
     let stored = stored_after(&provider, stored);
     assert!(
         !stored.iter().any(|record| record.contains("newFolder")),

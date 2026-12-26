@@ -30,9 +30,9 @@
 //! that a stop cut goes on with it. It has [`TWIN_GRACE`] more: the record
 //! lives [`ROOT_RECORD_LIFE`]. A merge that has not ended by then is
 //! over, and its folders stay as they are; a folder that it put in the
-//! trash comes back out. Only a Drive that does not answer makes a
-//! record live longer: that folder is never left in the trash with
-//! something in it that moved nowhere.
+//! trash comes back out. Only a Drive that does not answer, or that refuses
+//! a step a few times, makes a record live longer: that folder is never left
+//! in the trash with something in it that moved nowhere.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -41,10 +41,11 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{
     API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, MY_DRIVE,
-    is_google_native_non_folder, names_the_path_first,
+    REPLACED_WORK_ATTEMPTS, is_google_native_non_folder, names_the_path_first,
 };
 use super::{
-    Budget, MADE_PROPERTY, TWIN_GRACE, TWIN_PROPERTY, TwinState, created_at, new_token, property,
+    Budget, JOINS_PROPERTY, MADE_PROPERTY, TWIN_GRACE, TWIN_PROPERTY, TwinState, created_at,
+    new_token, property,
 };
 use crate::{FollowUpChange, ProviderError, RootMerge, logging};
 
@@ -169,6 +170,8 @@ pub(super) struct RootMade {
     /// of the merge: no upload starts into them until they come back
     /// ([`TwinState::note_left`]).
     left: Vec<String>,
+    /// How many times Drive refused a step of the merge.
+    refused: u32,
     /// The time of the merge is over and its last step failed: the log
     /// says so one time.
     last_step_failed: bool,
@@ -180,6 +183,7 @@ impl RootMade {
             record,
             due,
             left: Vec::new(),
+            refused: 0,
             last_step_failed: false,
         }
     }
@@ -291,7 +295,13 @@ impl TwinState {
     pub(super) fn end_root(&mut self, key: &str) {
         if self.roots.remove(key).is_some() {
             self.changes.push(FollowUpChange::Finished(key.to_string()));
+            self.forget_what_joins_moved();
         }
+    }
+
+    /// Whether a merge of two cloud roots is under way.
+    pub(super) fn joins_a_root(&self) -> bool {
+        self.roots.values().any(|made| made.record.joins.is_some())
     }
 
     /// Puts `record` in the place of the record `key`, as
@@ -755,6 +765,15 @@ impl GoogleDriveProvider {
                             && self.this_device_made_the_folder(&own, &child)
                     };
                     if joins {
+                        // Another folder can have the name by now. A note names
+                        // one folder, so what went into the other one comes
+                        // back first, wherever that one is.
+                        if let Some(noted) = property(&child, JOINS_PROPERTY)
+                            && noted != first.id
+                        {
+                            self.bring_back_what_left(&child.id, noted, into_top)?;
+                            self.note_the_join(&child.id, &first.id)?;
+                        }
                         pending.push((child.id.clone(), first.id.clone()));
                         continue;
                     }
@@ -833,14 +852,44 @@ impl GoogleDriveProvider {
         }) else {
             return Ok(RootStep::Off);
         };
-        if !record.is_over(crate::time::wall()) {
-            return self.join_step_of(key, &record, &join, false, leave, budget);
-        }
-        let step = self.join_step_of(key, &record, &join, true, leave, budget);
+        let over = record.is_over(crate::time::wall());
+        let step = self.join_step_of(key, &record, &join, over, leave, budget);
         if let Err(error) = &step {
-            self.the_last_step_failed(key, &record, error);
+            if over {
+                self.the_last_step_failed(key, &record, error);
+            }
+            if !super::waits_for_the_cloud(error) {
+                self.a_step_was_refused(key, &record, &join, error);
+            }
         }
         step
+    }
+
+    /// Counts a step of the merge `key` that Drive refused, and ends the
+    /// merge after as many as end any other check: no try after that can
+    /// come to another end. The own folder does not stay in the trash.
+    fn a_step_was_refused(&self, key: &str, record: &NewRoot, join: &Join, error: &ProviderError) {
+        let ends = {
+            let mut state = self.twin_state();
+            let Some(made) = state.roots.get_mut(key) else {
+                return;
+            };
+            made.refused += 1;
+            made.refused >= REPLACED_WORK_ATTEMPTS
+        };
+        if !ends {
+            return;
+        }
+        let back = (record.ids.get(join.level)).map_or(Ok(()), |id| self.put_back_if_it_left(id));
+        logging::warning(
+            "The merge of two folders on the way to the cloud root in Google Drive ended early: Google Drive refused a request too many times. What it moved, or its own folder, can be in the trash of Google Drive",
+            &[
+                ("folder", record.names.join("/")),
+                ("error", error.message.clone()),
+                ("its folder is back", back.is_ok().to_string()),
+            ],
+        );
+        self.root_merge_ended(key, "Google Drive refused a request too many times");
     }
 
     /// Says one time that the time of the merge `key` is over and that
@@ -898,37 +947,47 @@ impl GoogleDriveProvider {
             self.root_merge_ended(key, "a person put its folder in the trash");
             return Ok(RootStep::Off);
         }
-        let off = |in_the_trash: bool, reason: &str| {
+        // Each early end gives back what moved, unless the folder that it
+        // moved into is still there.
+        let off = |in_the_trash: bool, into_holds: bool, reason: &str| {
+            if into_holds {
+                self.give_back_in(&own_top, into_top, &|_| false)?;
+            } else {
+                self.bring_back_what_left(&own_top, into_top, &own_top)?;
+            }
             self.the_root_join_is_off(key, record, &own, in_the_trash, leave, reason)
         };
-        if own.name != name || own.parents.first() != Some(&place) {
-            return off(
-                ours_in_the_trash,
-                "its folder has another name or place now",
-            );
-        }
-        if over && !ours_in_the_trash {
-            return off(false, "its time is over");
+        let holds = |into: Option<GdFile>| {
+            into.is_some_and(|into| {
+                !into.trashed && into.name == name && into.parents.first() == Some(&place)
+            })
+        };
+        let has_left = own.name != name || own.parents.first() != Some(&place);
+        if has_left || (over && !ours_in_the_trash) {
+            let into_holds = holds(self.read_object(into_top)?);
+            let reason = match has_left {
+                true => "its folder has another name or place now",
+                false => "its time is over",
+            };
+            return off(ours_in_the_trash, into_holds, reason);
         }
         let mut in_the_trash = ours_in_the_trash;
         loop {
             // The folder made first is read again before each round: a
-            // person can remove it while the merge runs, and what moves
-            // into it then goes where it went.
+            // person can remove it while the merge runs, or give it another
+            // name, and what moves into it then goes where it went, out of
+            // the synced folder. It comes back before the merge ends.
             if !budget.spend() {
                 return Ok(RootStep::Later);
             }
-            let into_holds = self.read_object(into_top)?.is_some_and(|into| {
-                !into.trashed && into.name == name && into.parents.first() == Some(&place)
-            });
-            if !into_holds {
-                return off(in_the_trash, "the folder made first left its place");
+            if !holds(self.read_object(into_top)?) {
+                return off(in_the_trash, false, "the folder made first left its place");
             }
             let pass = self.root_pass(record, &own_top, into_top, in_the_trash, budget)?;
             let levels = match &pass {
-                Pass::Off(reason) => return off(in_the_trash, reason),
+                Pass::Off(reason) => return off(in_the_trash, true, reason),
                 Pass::Moves { .. } | Pass::Later if over => {
-                    return off(in_the_trash, "its time is over");
+                    return off(in_the_trash, true, "its time is over");
                 }
                 Pass::Clean { levels } | Pass::Moves { levels, .. } => levels.clone(),
                 Pass::Later => return Ok(RootStep::Later),
@@ -938,10 +997,21 @@ impl GoogleDriveProvider {
             }
             match pass {
                 Pass::Moves { moves, .. } => {
+                    // The way back goes down by the note on each folder, so
+                    // each one has it before something leaves the lowest. The
+                    // record names the highest one.
+                    for (own, into) in levels.iter().skip(1) {
+                        if !self.twin_state().joined.contains_key(own) {
+                            self.note_the_join(own, into)?;
+                        }
+                    }
                     for (child, from, into) in moves {
                         if !budget.spend() {
                             return Ok(RootStep::Later);
                         }
+                        // A folder moves to a free name: the one that
+                        // something of it went into left that name.
+                        self.follow_the_note(&child, into_top)?;
                         if in_the_trash {
                             self.move_out_of_the_trash_into(&child, &from, &into)?;
                         } else {
