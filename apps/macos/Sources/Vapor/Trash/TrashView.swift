@@ -176,7 +176,7 @@ struct TrashView: View {
       case .cloud: isOne ? "trash_confirm_cloud_one" : "trash_confirm_cloud"
       }
     return ((question.isAskedAgain ? ["trash_confirm_changed"] : []) + [place, "cannot_undo"])
-      .map { viewModel.localized($0) }.joined(separator: " ")
+      .map { viewModel.localized($0) }.joined(separator: "\n")
   }
 }
 

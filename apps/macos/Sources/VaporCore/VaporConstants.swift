@@ -382,6 +382,7 @@ public enum VaporConstants {
     /// evidence: the folder that the mirror copies from has no file that
     /// syncs, or it is not the one that the user confirmed.
     public static let nothingSyncs = "nothing-syncs"
+    public static let notAllRead = "not-all-read"
     public static let anotherFolder = "another-folder"
     public static let enable = "enable"
 

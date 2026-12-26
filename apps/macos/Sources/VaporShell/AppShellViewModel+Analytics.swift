@@ -18,7 +18,8 @@ struct StatisticsPane: Equatable {
   }
 
   var summaries: [Subject: StatsSummary] = [:]
-  var failure: String?
+  /// Why the last read of each one failed.
+  var failures: [Subject: String] = [:]
   var viewers: Set<StatsViewer> = []
   var reading: Set<Subject> = []
   /// The numbers that the page showed when a person chose another time.
@@ -53,8 +54,9 @@ extension AppShellViewModel {
       default: .unreadable(reason: noProfileText)
       }
     }
-    guard let summary = statistics.summaries[shownStats(of: profile.id)] else {
-      return statistics.failure.map { .unreadable(reason: $0) } ?? .reading
+    let shown = shownStats(of: profile.id)
+    guard let summary = statistics.summaries[shown] else {
+      return statistics.failures[shown].map { .unreadable(reason: $0) } ?? .reading
     }
     return summary.verdict.isLearning ? .learning : .summary(summary)
   }
@@ -63,7 +65,7 @@ extension AppShellViewModel {
   /// place until those of a time that nobody looked at yet are there.
   private func shownStats(of profile: SyncProfile.ID) -> StatisticsPane.Subject {
     let chosen = StatisticsPane.Subject(range: statsRange, profile: profile)
-    guard statistics.summaries[chosen] == nil, statistics.failure == nil,
+    guard statistics.summaries[chosen] == nil, statistics.failures[chosen] == nil,
       let before = statistics.before, before.profile == profile,
       statistics.summaries[before] != nil
     else {
@@ -160,14 +162,14 @@ extension AppShellViewModel {
     switch result {
     case .success(let summary):
       statistics.summaries[subject] = summary
-      statistics.failure = nil
+      statistics.failures[subject] = nil
     case .failure(let error):
       let reason = localization.reason(for: error)
-      if statistics.failure != reason {
+      if !statistics.failures.values.contains(reason) {
         logger.warning(
           "The statistics could not be read", metadata: ["error": String(describing: error)])
       }
-      statistics.failure = reason
+      statistics.failures[subject] = reason
       // Old numbers would look like new ones.
       statistics.summaries[subject] = nil
     }

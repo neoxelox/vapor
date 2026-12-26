@@ -40,7 +40,7 @@ private struct ProfileQuestions: ViewModifier {
     case .folder(let change, let profile):
       ask(
         viewModel.localized(change.titleKey, forKind: profile.providerKind),
-        change.sentenceKeys.map { viewModel.localized($0) }.joined(separator: " "),
+        change.sentenceKeys.map { viewModel.localized($0) }.joined(separator: "\n"),
         answer: "profiles_settings_change_confirm"
       ) {
         let kind = change.folder == .cloud ? profile.providerKind : nil

@@ -74,12 +74,16 @@ extension OpenQuestion {
     evidence["takenBy"]?.string
   }
 
-  /// The names of the files and folders that only the cloud has.
-  public var namesInTheCloud: [String] {
+  /// The files and folders that only the cloud has.
+  public var objectsInTheCloud: [(name: String, isFolder: Bool)] {
     guard case .array(let objects)? = evidence["objects"] else {
       return []
     }
-    return objects.compactMap { $0["name"]?.string }
+    return objects.compactMap { object in
+      object["name"]?.string.map {
+        ($0, object["kind"]?.string == VaporConstants.Decision.sideFolder)
+      }
+    }
   }
 
   /// A question about a sync folder names its side.
@@ -124,6 +128,12 @@ extension OpenQuestion {
     /// no text says that it is empty.
     public var sourceIsEmpty: Bool {
       asksAgain == VaporConstants.Decision.nothingSyncs
+    }
+
+    /// A look found no file that syncs, in all of the folder or in the part
+    /// that Vapor can read.
+    public var showsNoFile: Bool {
+      sourceIsEmpty || asksAgain == VaporConstants.Decision.notAllRead
     }
   }
 

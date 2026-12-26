@@ -41,17 +41,30 @@ extension AppShellViewModel {
       return QuestionWords(
         title: localized("question_name_format", name), detail: localized("question_name_detail"))
     case VaporConstants.Decision.cloudOnlyFiles:
-      guard let first = question.namesInTheCloud.first else {
+      let objects = question.objectsInTheCloud
+      guard let first = objects.first else {
         return QuestionWords(title: localized("question_cloud_only", forKind: provider))
       }
-      let more = question.namesInTheCloud.count - 1
+      let more = objects.count - 1
+      let title =
+        more > 0
+        ? "question_cloud_only"
+        : first.isFolder ? "question_cloud_only_folder" : "question_cloud_only_one"
+      let detail =
+        more == 0
+        ? localized("question_cloud_only_detail_one_format", forKind: provider, name, first.name)
+        : localized(
+          "question_cloud_only_detail_format", forKind: provider, name, first.name, Int64(more))
+      // A folder there can hold more than anybody sees here.
+      let folders = objects.count { $0.isFolder }
       return QuestionWords(
-        title: localized(
-          more == 0 ? "question_cloud_only_one" : "question_cloud_only", forKind: provider),
-        detail: more == 0
-          ? localized("question_cloud_only_detail_one_format", forKind: provider, name, first)
-          : localized(
-            "question_cloud_only_detail_format", forKind: provider, name, first, Int64(more)))
+        title: localized(title, forKind: provider),
+        detail: sentences(
+          detail,
+          folders == 0
+            ? nil
+            : localized(
+              folders == 1 ? "question_cloud_only_with_all_one" : "question_cloud_only_with_all")))
     case VaporConstants.Decision.oneWayMode:
       guard let mirror = question.mirror else {
         return QuestionWords(title: localized("question_other"))
@@ -119,6 +132,8 @@ extension AppShellViewModel {
     let reason =
       switch mirror.asksAgain {
       case nil: String?.none
+      case VaporConstants.Decision.notAllRead:
+        text("mirror_pull_not_all_read", "mirror_push_not_all_read")
       case VaporConstants.Decision.anotherFolder:
         text("mirror_pull_another_folder", "mirror_push_another_folder")
       default: text("mirror_pull_cannot_tell", "mirror_push_cannot_tell")
@@ -129,7 +144,7 @@ extension AppShellViewModel {
   }
 
   public func answerTitle(of mirror: OpenQuestion.Mirror) -> String {
-    localized(mirror.sourceIsEmpty ? "mirror_replace_anyway" : "mirror_replace")
+    localized(mirror.showsNoFile ? "mirror_replace_anyway" : "mirror_replace")
   }
 
   // MARK: What a question shows
@@ -151,9 +166,11 @@ extension AppShellViewModel {
   }
 
   /// The one version that changed after all others. Two versions of one
-  /// moment have no newer one.
+  /// moment have no newer one, and with one of an unknown time nobody can
+  /// tell.
   public func newestVersion(of question: OpenQuestion) -> ConflictVersion? {
-    guard let newest = question.versions.compactMap(\.modifiedAt).max() else {
+    let times = question.versions.compactMap(\.modifiedAt)
+    guard let newest = times.max(), times.count == question.versions.count else {
       return nil
     }
     let versions = question.versions.filter { $0.modifiedAt == newest }
@@ -307,7 +324,7 @@ extension AppShellViewModel {
     if let mirror = question.mirror {
       return answerTitle(of: mirror)
     }
-    let isOne = question.namesInTheCloud.count == 1
+    let isOne = question.objectsInTheCloud.count == 1
     return switch (question.kind, option.key) {
     case (VaporConstants.Decision.cloudOnlyFiles, VaporConstants.Decision.remove):
       localized(isOne ? "answer_remove_it" : "answer_remove_them")

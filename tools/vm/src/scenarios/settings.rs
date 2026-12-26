@@ -888,7 +888,7 @@ fn cloud_folder_change(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.copy.get("folder_change_asks")?,
         ctx.copy.get("folder_change_keeps_both")?,
     ]
-    .join(" ");
+    .join("\n");
 
     choose_in_panel(ctx, CHANGE_CLOUD, "~/VaporTest/cloud-2")?;
     wait_folder_question(ctx, &title, &words)?;

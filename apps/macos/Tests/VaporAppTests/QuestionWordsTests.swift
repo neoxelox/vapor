@@ -43,8 +43,9 @@ private func question(
     text: text, options: options, evidence: .object(evidence))
 }
 
-private func version(_ file: String, device: String?, at: Int) -> JSONValue {
-  var fields: [String: JSONValue] = ["file": .string(file), "modifiedAtMs": .integer(at)]
+private func version(_ file: String, device: String?, at: Int?) -> JSONValue {
+  var fields: [String: JSONValue] = ["file": .string(file)]
+  fields["modifiedAtMs"] = at.map { .integer($0) }
   fields["device"] = device.map(JSONValue.string)
   return .object(fields)
 }
@@ -111,6 +112,14 @@ func aMirrorSaysWhichFolderIsReplacedAndWhyItAsksAgain() throws {
   #expect(
     words("pull-only", "another-folder").detail?
       .hasPrefix("The folder on the disk isn’t as it was before. It becomes") == true)
+  let unread = OpenQuestion.Mirror(
+    mode: "pull-only", localRoot: "/A", cloudRoot: "/B", provider: "filesystem",
+    asksAgain: "not-all-read")
+  #expect(
+    viewModel.words(for: unread).detail?.hasPrefix(
+      "Vapor couldn’t read all of the folder on the disk, and found nothing to sync in it. "
+        + "It becomes") == true)
+  #expect(viewModel.answerTitle(of: unread) == "Replace Anyway")
   // A reason of a later build is not hidden either.
   #expect(
     words("push-only", "something-new").detail?
@@ -124,7 +133,7 @@ func aMirrorSaysWhichFolderIsReplacedAndWhyItAsksAgain() throws {
 func theNewestVersionIsSelectedAtTheStart() throws {
   let viewModel = try viewModel()
   let names = ["plan.txt", "plan (mac).txt", "plan (other).txt"]
-  func asked(_ times: [Int]) -> OpenQuestion {
+  func asked(_ times: [Int?]) -> OpenQuestion {
     question(
       kinds.conflict, options: names.map { option($0) },
       evidence: [
@@ -136,6 +145,7 @@ func theNewestVersionIsSelectedAtTheStart() throws {
   #expect(viewModel.choices(of: asked([1, 3, 2])).map(\.key) == names)
   #expect(viewModel.proposal(of: asked([1, 3, 2]))?.key == names[1])
   #expect(viewModel.proposal(of: asked([3, 3, 2]))?.key == names[0], "two of one moment")
+  #expect(viewModel.newestVersion(of: asked([nil, 3, 2])) == nil, "nobody knows the time of one")
   #expect(viewModel.answers(to: asked([1, 3, 2])).isEmpty, "the cards have them")
   #expect(viewModel.filesToShow(of: asked([1, 3, 2])).count == 3)
 }
@@ -163,10 +173,17 @@ func aFileAgainstAFolderProposesTheFolderAndKeepsBothOnTheSide() throws {
 @Test
 func filesThatOnlyTheCloudHasAreNamedAndTheMainAnswerIsLast() throws {
   let viewModel = try viewModel(provider: "gdrive")
-  func asked(_ names: [String]) -> OpenQuestion {
+  func asked(_ names: [String], folders: Set<String> = []) -> OpenQuestion {
     question(
       kinds.cloudOnlyFiles, options: [option("remove"), option("keep", .nothing)],
-      evidence: ["objects": .array(names.map { .object(["name": .string($0)]) })])
+      evidence: [
+        "objects": .array(
+          names.map {
+            .object([
+              "name": .string($0), "kind": .string(folders.contains($0) ? "directory" : "file"),
+            ])
+          })
+      ])
   }
   let three = asked(["Budget", "Notes", "Ideas"])
 
@@ -181,6 +198,18 @@ func filesThatOnlyTheCloudHasAreNamedAndTheMainAnswerIsLast() throws {
     viewModel.answers(to: three).map { viewModel.shortTitle(of: $0, in: three) }
       == ["Keep Them", "Remove Them Too"])
   #expect(viewModel.words(for: asked(["Budget"])).title == "Remove the file in Google Drive too?")
+
+  // A folder can hold more than its name says.
+  #expect(
+    viewModel.words(for: asked(["Old"], folders: ["Old"]))
+      == QuestionWords(
+        title: "Remove the folder in Google Drive too?",
+        detail: "You removed “plan.txt” on this Mac. “Old” is only in Google Drive. "
+          + "The folder goes with all that it holds."))
+  #expect(
+    viewModel.words(for: asked(["Budget", "Old"], folders: ["Old"])).detail?
+      .hasSuffix("1 more are only in Google Drive. The folder goes with all that it holds.")
+      == true)
 }
 
 /// A build that does not know the kind has no words for it and puts no

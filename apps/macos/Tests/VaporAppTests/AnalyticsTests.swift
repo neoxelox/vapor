@@ -287,6 +287,29 @@ func theNumbersStayUntilThoseOfAnotherTimeAreThere() async throws {
   await app.settle(AppShellViewModel.statsQueue)
 }
 
+/// Two times are read one after the other. What came of one says nothing
+/// about the other.
+@MainActor
+@Test
+func aTimeThatCouldNotBeReadSaysSoAlsoWhenAnotherOneCould() async throws {
+  let app = try AppFixture()
+  show("gdrive", in: app)
+  app.controller.statsAnswer = try summary(.week)
+  await readStats(app)
+
+  app.controller.statsAnswer = nil
+  app.viewModel.showStats(of: .today)
+  await app.settle(AppShellViewModel.statsQueue)
+  app.controller.statsAnswer = try summary(.month)
+  app.viewModel.showStats(of: .month)
+  await app.settle(AppShellViewModel.statsQueue)
+  app.viewModel.statsRange = .today
+  guard case .unreadable = app.viewModel.analyticsContent else {
+    Issue.record("\(app.viewModel.analyticsContent)")
+    return
+  }
+}
+
 /// A young day says nothing yet, and the week before it does.
 @MainActor
 @Test
