@@ -70,7 +70,6 @@ struct ControlGlass: View, Animatable {
       context.stroke(line, with: .color(look.line), lineWidth: Self.line)
     }
     .padding(-Self.margin)
-    .accessibilityHidden(true)
   }
 
   private func path(in glass: CGRect, inset: CGFloat) -> Path {
@@ -171,6 +170,9 @@ private struct OnGlass: ViewModifier {
           .opacity(showsAtRest || isLit || isPressed ? 1 : 0)
           .animation(Design.Motion.touch, value: light)
           .animation(Design.Motion.touch, value: isLit)
+          // A menu holds its button pressed while it is open. With a hidden
+          // part in the button, SwiftUI hides the lines of the menu too.
+          .accessibilityHidden(!isPressed)
       }
       .opacity(isEnabled || keepsColor ? 1 : 0.4)
       .contentShape(Capsule(style: .continuous))
@@ -190,6 +192,6 @@ struct GlassTag: View {
       .foregroundStyle(Color.vaporText)
       .padding(.horizontal, 7)
       .padding(.vertical, 3)
-      .background { ControlGlass() }
+      .background { ControlGlass().accessibilityHidden(true) }
   }
 }
