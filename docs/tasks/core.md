@@ -2807,34 +2807,6 @@ Vapor's trash off, such a file is gone at once.
       on a runner of GitHub (2026-12-25), which was red by that line alone.
       Done when the second copy takes the next free name with no warning,
       and a test makes both in one millisecond. 2026-12-25.
-- [ ] P-283 (test) Spend less time in the daemon tests on Windows. The job
-      `test (windows-latest)` has a limit of 300 s for the run of Tier 1
-      (`VAPOR_TEST_MAX_SECONDS`), and on a slow runner of GitHub it reaches the
-      limit with no failed test. On 2026-12-25 one run needed 301 s and was red,
-      and one needed 297 s. The same job runs in the workflow of a release.
-      The runner makes the difference, and not the code: the same tests of the
-      same code took 162 s and 301 s.
-
-      | Run of 2026-12-25 | Tier 1 | Daemon tests | Provider tests |
-      |---|---|---|---|
-      | `main` with #322 | 162 s | 2 344 in 141 s | 823 in 7 s |
-      | #323, first | 233 s | 2 346 in 209 s | 823 in 7 s |
-      | #323, last | 297 s | 2 346 in 268 s | 823 in 9 s |
-      | #326, the core of `main` with #322 | 301 s | 2 344 in 263 s | 823 in 12 s |
-
-      Where the time goes, estimated from the time stamps of the two logs with
-      4 threads: on the slow runner 100 tests of 2 s or more take 570 of 1 045 s
-      of thread time, and on the fast one 62 tests take 260 of 558 s. Most of it
-      is in `runtime` (869 tests, 452 s on the fast runner). The longest ones
-      there: `a_move_takes_no_entry_that_came_to_the_old_name` (12.9 s, and
-      21.9 s on the slow one), `a_deletion_that_waits_with_no_place_left_is_planned_at_the_end_of_its_wait`
-      (8.5 s and 13.3 s), and `a_yes_counts_for_the_folder_that_was_there_and_is_adopted`
-      (7.7 s and 16.3 s).
-      First look at what these tests wait for. On macOS a volume in memory for
-      the test folders took out much of the time (#301). Whether Windows has a
-      like way is not known. The limit stays, and no test leaves without a
-      place that covers it. Done when Tier 1 on a slow Windows runner, one whose
-      provider tests take 12 s, needs 240 s or less. 2026-12-25.
 - [ ] P-288 (test) Let the cloud with ids of the daemon tests answer as Google
       Drive does in three more orders. It is `IdCloud` in
       `core/daemon/src/runtime_cloud_rename_tests.rs`, a folder on the disk with
