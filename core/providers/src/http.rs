@@ -105,8 +105,11 @@ impl HttpTransportError {
     /// transient, as every transport failure is, and lasting when its
     /// cause is.
     pub(crate) fn provider_error(&self, context: &str) -> crate::ProviderError {
-        let error = crate::ProviderError::transient(format!("{context}: {}", self.message));
-        if self.lasting { error.lasting() } else { error }
+        crate::ProviderError {
+            lasting: self.lasting,
+            unanswered: true,
+            ..crate::ProviderError::transient(format!("{context}: {}", self.message))
+        }
     }
 }
 

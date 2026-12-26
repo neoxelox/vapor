@@ -2388,6 +2388,7 @@ fn run_transfer(
             // Bucket dry: hold at the checkpoint until a useful grant
             // has refilled.
             Err(wait) => {
+                context.bandwidth.record_wait(direction, wait, now);
                 return ProviderJobOutcome::TransferHeld {
                     session,
                     resume_after: Some(wait),
@@ -2410,6 +2411,7 @@ fn run_transfer(
                         if !probing {
                             refund(context, direction, grant);
                         }
+                        context.bandwidth.record_wait(also, wait, now);
                         return ProviderJobOutcome::TransferHeld {
                             session,
                             resume_after: Some(wait),

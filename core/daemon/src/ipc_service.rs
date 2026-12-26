@@ -13,14 +13,15 @@ use std::time::SystemTime;
 
 use vapor_ipc::{
     AckResponse, DiagnosticsResponse, MirrorCounts, ProfileStatus, ReconcileStatus,
-    ResourcesStatus, Service, StateReason, StatusResponse, TimelineEntry, TimelineResponse,
-    WorkItem, WriterWait, daemon_supported_versions,
+    ResourcesStatus, Service, StateReason, StatsResponse, StatsRow, StatusResponse, TimelineEntry,
+    TimelineResponse, WorkItem, WriterWait, daemon_supported_versions,
 };
 use vapor_shared::ThrottleState;
 use vapor_shared::constants;
 
 use crate::DaemonApp;
 use crate::runtime_control::{ControlRequest, RuntimeControl};
+use crate::statistics::Statistics;
 use crate::timeline::TimelineBuffer;
 
 /// Snapshot of the runtime's view that the IPC server hands out.
@@ -112,6 +113,7 @@ pub struct DaemonIpcService {
     snapshot: Mutex<DaemonStatusSnapshot>,
     control: Arc<RuntimeControl>,
     timeline: Option<Arc<TimelineBuffer>>,
+    statistics: Option<Arc<Statistics>>,
 }
 
 impl std::fmt::Debug for DaemonIpcService {
@@ -126,6 +128,7 @@ impl DaemonIpcService {
             snapshot: Mutex::new(initial),
             control,
             timeline: None,
+            statistics: None,
         }
     }
 
@@ -138,7 +141,13 @@ impl DaemonIpcService {
             snapshot: Mutex::new(initial),
             control,
             timeline: Some(timeline),
+            statistics: None,
         }
+    }
+
+    pub fn with_statistics(mut self, statistics: Option<Arc<Statistics>>) -> Self {
+        self.statistics = statistics;
+        self
     }
 
     pub fn publish(&self, snapshot: DaemonStatusSnapshot) {
@@ -316,6 +325,27 @@ impl Service for DaemonIpcService {
             .map(|timeline| timeline.read())
             .unwrap_or_default();
         answer_timeline(current, snapshot)
+    }
+
+    fn stats(&self) -> StatsResponse {
+        let (written, rows) = self
+            .statistics
+            .as_ref()
+            .map(|statistics| statistics.not_written())
+            .unwrap_or_default();
+        StatsResponse {
+            schema_version: daemon_supported_versions().0,
+            written,
+            rows: rows
+                .into_iter()
+                .map(|row| StatsRow {
+                    profile_id: row.profile,
+                    span_seconds: row.span_seconds,
+                    began_ms: row.began_ms,
+                    counts: row.counts,
+                })
+                .collect(),
+        }
     }
 }
 

@@ -155,6 +155,9 @@ pub struct StagedExecutorReport {
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
     pub cloud_storage_full: Option<String>,
+    /// The work that left the queue in this advance, done or failed for
+    /// good, for the statistics.
+    pub(crate) ended: Vec<crate::statistics::ChangeKey>,
     /// Whether a download found no room on this device during this
     /// advance. It went back to the queue with no try spent, and its row
     /// says why.
@@ -1348,6 +1351,62 @@ impl StagedExecutor {
     /// reclaimed out from under a live execution.
     pub fn active_intent_ids(&self) -> Vec<i64> {
         self.active.keys().copied().collect()
+    }
+
+    /// Each piece of work that is under way, and where it is.
+    pub(crate) fn work_in_hand(
+        &self,
+    ) -> impl Iterator<Item = (&Path, PendingIntentKind, crate::statistics::InHand)> {
+        use crate::statistics::InHand;
+        self.active.values().map(|execution| {
+            let place = match &execution.stage {
+                ActiveStage::WaitingForHash { .. }
+                | ActiveStage::WaitingForUpload { .. }
+                | ActiveStage::WaitingForDownload { .. }
+                | ActiveStage::WaitingForProbePlace { .. } => InHand::Waits,
+                ActiveStage::HashHeld { .. }
+                | ActiveStage::UploadHeld { .. }
+                | ActiveStage::DownloadHeld {
+                    held: HeldDownload::Transfer { .. },
+                    ..
+                } => InHand::Halted,
+                ActiveStage::Planner { .. }
+                | ActiveStage::PlannerProbe { .. }
+                | ActiveStage::HashRunning { .. }
+                | ActiveStage::UploadPreflight { .. }
+                | ActiveStage::DownloadHeld { .. } => InHand::Checks,
+                ActiveStage::UploadRunning { .. }
+                | ActiveStage::MoveRunning { .. }
+                | ActiveStage::RespellRunning { .. }
+                | ActiveStage::DiscardRunning { .. }
+                | ActiveStage::DownloadRunning { .. } => InHand::Moves,
+            };
+            (
+                execution.intent.path.as_path(),
+                execution.intent.kind,
+                place,
+            )
+        })
+    }
+
+    /// Whether a transfer waits until the bandwidth limit allows more
+    /// bytes.
+    pub(crate) fn waits_for_bandwidth(&self) -> bool {
+        self.active.values().any(|execution| {
+            matches!(
+                &execution.stage,
+                ActiveStage::UploadHeld {
+                    resume_at: Some(_),
+                    ..
+                } | ActiveStage::DownloadHeld {
+                    held: HeldDownload::Transfer {
+                        resume_at: Some(_),
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
     }
 
     /// The paths of the work that is under way.
@@ -4148,6 +4207,10 @@ impl StagedExecutor {
                             action,
                             outcome.bytes_total,
                         )
+                        .changed_at(
+                            plan.hashed_local_state
+                                .and_then(|(_, version)| version?.changed_at),
+                        )
                         .because(plan.reverts_the_cloud.then_some(
                             "push-only mirror: it was put back over a change in the cloud",
                         )),
@@ -6105,6 +6168,9 @@ impl StagedExecutor {
             return Ok(());
         }
         note_download_ended(intent, report);
+        report
+            .ended
+            .push(crate::statistics::change_key(&intent.path, intent.kind));
         end_of_a_deletion(state_db, intent)?;
         // The intent that a move was queued for ends when the move is
         // made or no longer owed. A count of waits that stayed would
@@ -6702,6 +6768,9 @@ impl StagedExecutor {
             wait_for_the_file_to_stay(state_db, intent, &error.message, now)?;
             report.retried += 1;
             return Ok(());
+        }
+        if error.unanswered {
+            app.note_try_with_no_answer();
         }
         let failure = error.kind.retry_classification();
         self.resolve_failure(app, state_db, intent, failure, &error.message, now, report)
@@ -12921,6 +12990,9 @@ fn note_download_ended(intent: &DurableIntentRecord, report: &mut StagedExecutor
 /// first one: the timeline names it.
 fn note_failed_for_good(intent: &DurableIntentRecord, report: &mut StagedExecutorReport) {
     report.failed += 1;
+    report
+        .ended
+        .push(crate::statistics::change_key(&intent.path, intent.kind));
     report
         .first_failed
         .get_or_insert_with(|| intent.path.clone());
@@ -24438,6 +24510,38 @@ mod tests {
         moved.sort();
         assert_eq!(moved, vec!["a.txt", "b.txt", "c.txt"]);
         assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
+    #[test]
+    fn a_try_that_the_cloud_refused_or_did_not_answer_is_counted_with_its_cause() {
+        let lost = ProviderError {
+            unanswered: true,
+            ..ProviderError::transient("the connection ended")
+        };
+        for (error, refused, unanswered) in [
+            (ProviderError::rate_limited(None, "slow down"), 1, 0),
+            (lost, 0, 1),
+            (ProviderError::transient("a server error"), 0, 0),
+        ] {
+            let mut fixture = Fixture::new();
+            let file = fixture.local_root.join("a.txt");
+            let intent = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            let mut report = StagedExecutorReport::default();
+            fixture
+                .executor
+                .resolve_provider_failure(
+                    &mut fixture.app,
+                    &mut fixture.state_db,
+                    &intent,
+                    error,
+                    fixture.now,
+                    &mut report,
+                )
+                .expect("the queue");
+            let tries = fixture.app.take_failed_tries();
+            assert_eq!(tries.work.len(), 1);
+            assert_eq!((tries.refused, tries.unanswered), (refused, unanswered));
+        }
     }
 
     /// Only a disk in the way makes the discard of a worker wait. Any

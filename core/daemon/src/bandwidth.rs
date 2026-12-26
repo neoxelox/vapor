@@ -52,9 +52,30 @@ struct DirectionEstimate {
     /// The last capacity the samples gave, kept after they age out.
     last_measured: Option<u64>,
     last_probe_at: Option<Instant>,
+    moved: Moved,
+    /// The end of the last step, or of the last wait, that `moved` counts.
+    moved_until: Option<Instant>,
+}
+
+/// What moved in one direction since the start of the daemon.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Moved {
+    pub bytes: u64,
+    /// The time in which steps ran or waited for the limit. Steps next to
+    /// each other count one time.
+    pub time: Duration,
 }
 
 impl DirectionEstimate {
+    fn count(&mut self, bytes: u64, elapsed: Duration, now: Instant) {
+        let alone = self
+            .moved_until
+            .map_or(elapsed, |until| now.saturating_duration_since(until));
+        self.moved.bytes += bytes;
+        self.moved.time += elapsed.min(alone);
+        self.moved_until = self.moved_until.max(Some(now));
+    }
+
     fn prune(&mut self, now: Instant) {
         let window = Duration::from_secs(constants::engine::LINK_CAPACITY_WINDOW_SECONDS);
         while self
@@ -229,6 +250,7 @@ impl TransferBandwidth {
             return;
         }
         let mut link = self.link();
+        link.direction(direction).count(bytes, elapsed, now);
         link.moved.push_back((now, bytes));
         let usage_window = Duration::from_secs(constants::engine::BANDWIDTH_USAGE_WINDOW_SECONDS);
         while link
@@ -267,6 +289,17 @@ impl TransferBandwidth {
         estimate.last_measured = estimate.fresh_capacity(now);
     }
 
+    /// A transfer in `direction` waits until its bucket has bytes again.
+    /// The limit allows its rate over the steps and their waits together.
+    pub fn record_wait(&self, direction: TransferDirection, wait: Duration, now: Instant) {
+        self.link().direction(direction).count(0, wait, now + wait);
+    }
+
+    /// What moved in `direction` since the start of the daemon.
+    pub fn moved(&self, direction: TransferDirection) -> Moved {
+        self.link().direction(direction).moved
+    }
+
     /// What the daemon moved over the last seconds, both directions
     /// together, in kbit/s.
     pub fn used_kbps(&self, now: Instant) -> u64 {
@@ -291,6 +324,44 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn steps_next_to_each_other_count_their_time_once() {
+        let bandwidth = TransferBandwidth::default();
+        let t0 = Instant::now();
+        let step = |bytes, from_ms: u64, to_ms: u64| {
+            bandwidth.record_step(
+                TransferDirection::Upload,
+                bytes,
+                Duration::from_millis(to_ms - from_ms),
+                t0 + Duration::from_millis(to_ms),
+                StepReading::Link,
+            );
+        };
+        step(100, 0, 1_000);
+        step(100, 500, 1_500);
+        // Nothing ran for a while.
+        step(100, 9_000, 9_200);
+        let moved = bandwidth.moved(TransferDirection::Upload);
+        assert_eq!(moved.bytes, 300);
+        assert_eq!(moved.time, Duration::from_millis(1_700));
+
+        // A wait for the limit counts, and so does no step in it.
+        bandwidth.record_wait(
+            TransferDirection::Upload,
+            Duration::from_millis(800),
+            t0 + Duration::from_millis(9_200),
+        );
+        step(100, 9_300, 9_500);
+        step(100, 10_000, 10_100);
+        let moved = bandwidth.moved(TransferDirection::Upload);
+        assert_eq!(moved.bytes, 500);
+        assert_eq!(moved.time, Duration::from_millis(2_600));
+        assert_eq!(
+            bandwidth.moved(TransferDirection::Download),
+            Moved::default()
+        );
+    }
 
     #[test]
     fn nothing_known_means_no_limit_and_the_first_step_measures() {

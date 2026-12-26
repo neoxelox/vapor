@@ -6807,6 +6807,7 @@ fn each_request_to_drive_counts_once_by_its_kind_and_its_answer() {
             sent: 5,
             rate_limited: 1,
             failed: 2,
+            unanswered: 0,
         }]
     );
 }

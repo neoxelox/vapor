@@ -21,8 +21,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use vapor_ipc::{
-    AckResponse, Client, ClientError, DiagnosticsResponse, FrameError, StatusResponse,
-    TimelineEntry, TimelineResponse, TransportError,
+    AckResponse, Client, ClientError, DiagnosticsResponse, FrameError, StatsResponse,
+    StatusResponse, TimelineEntry, TimelineResponse, TransportError,
 };
 use vapor_shared::{constants, runtime_paths};
 
@@ -215,6 +215,13 @@ pub fn timeline() -> Result<TimelineResponse, IpcCliError> {
 pub fn diagnostics() -> Result<DiagnosticsResponse, IpcCliError> {
     let mut client = connect()?;
     client.diagnostics().map_err(IpcCliError::from)
+}
+
+/// What the daemon counted and did not write to the file of the statistics
+/// yet.
+pub fn stats() -> Result<StatsResponse, IpcCliError> {
+    let mut client = connect()?;
+    client.stats().map_err(IpcCliError::from)
 }
 
 /// Render a [`StatusResponse`] as a human-readable string. The `--json`

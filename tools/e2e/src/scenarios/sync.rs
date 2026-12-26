@@ -341,6 +341,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: timeline_counts_what_it_left_out,
         },
+        Scenario {
+            id: "S312",
+            name: "statistics-over-restarts",
+            proves: "vapor stats counts the files of both directions with a time for each that Vapor saw change, gives the same numbers while Vapor does not run, goes on after a restart, and counts one end that nobody asked for after a kill and none after a stop in order; the export and the file of the statistics hold no name of a file",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: statistics_over_restarts,
+        },
     ]
 }
 
@@ -464,6 +472,109 @@ fn each_synced_file_has_a_row(ctx: &mut Ctx) -> Result<(), Failure> {
         }),
         "vapor timeline --events gives: {events}"
     );
+    Ok(())
+}
+
+fn statistics_over_restarts(ctx: &mut Ctx) -> Result<(), Failure> {
+    const WORD: &str = "marzipan";
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in ["one", "two", "three"] {
+        let name = format!("{WORD}-{name}.txt");
+        write_file(&home.local.join(&name), "from here\n")?;
+        ctx.wait_exists(&home.cloud.join(&name), CONVERGE_TIMEOUT)?;
+    }
+    let back = format!("{WORD}-back.txt");
+    write_file(&home.cloud.join(&back), "born in the cloud\n")?;
+    ctx.wait_exists(&home.local.join(&back), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A week, so that a run over midnight counts the same.
+    let stats = |ctx: &Ctx| {
+        ctx.cli()
+            .json(&["stats", "--range", "week", "--json", "--full"])
+    };
+    let files = |answer: &serde_json::Value| {
+        let detail = &answer["detail"];
+        [
+            &answer["summary"]["files"]["added"],
+            &detail["deviceToCloud"]["files"],
+            &detail["cloudToDevice"]["files"],
+        ]
+        .map(|count| count.as_u64().unwrap_or(0))
+    };
+    let running = stats(ctx)?;
+    ensure!(
+        files(&running) == [4, 3, 1],
+        "the numbers are not the ones of three files up and one down: {running}"
+    );
+    let median = running["detail"]["deviceToCloud"]["median"].as_f64();
+    ensure!(
+        median.is_some_and(|seconds| seconds < CONVERGE_TIMEOUT.as_secs_f64()),
+        "no plausible time from a save to the cloud: {running}"
+    );
+
+    let file = home
+        .dir
+        .join(constants::runtime::STATE_DIRECTORY_NAME)
+        .join(constants::runtime::STATISTICS_DATABASE_FILE_NAME);
+    let marks = crate::db::StateDb::at(&file);
+    let runs = |marks: &crate::db::StateDb| {
+        marks.scalar_i64("SELECT value FROM marks WHERE name = 'runs'")
+    };
+    ctx.stop_daemon(first)?;
+    ensure!(
+        runs(&marks) == Some(0),
+        "the stop in order left the mark of a run"
+    );
+    let stopped = stats(ctx)?;
+    ensure!(
+        files(&stopped) == files(&running),
+        "the numbers changed with the stop: {stopped}"
+    );
+    let glance = ctx.cli().ok(&["stats"])?;
+    ensure!(
+        glance.contains("Vapor does not run now"),
+        "vapor stats does not say that Vapor stopped: {glance}"
+    );
+
+    let second = ctx.start_daemon()?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the mark of the second run", || {
+        runs(&marks) == Some(1)
+    })?;
+    ctx.kill_daemon(second)?;
+    ctx.start_daemon()?;
+    let ends = |ctx: &Ctx| {
+        let answer = stats(ctx).unwrap_or_default();
+        answer["detail"]["stops"].as_u64()
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "the kill to be counted", || {
+        ends(ctx) == Some(1)
+    })?;
+    // A row that is there already takes the numbers of this run too.
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let later = format!("{WORD}-later.txt");
+    write_file(&home.local.join(&later), "after the restarts\n")?;
+    ctx.wait_exists(&home.cloud.join(&later), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let after = stats(ctx)?;
+    ensure!(
+        files(&after) == [5, 4, 1],
+        "the count did not go on after the restarts: {after}"
+    );
+
+    let export = ctx.sandbox.root.join("numbers.json");
+    let shown = export.to_string_lossy().into_owned();
+    ctx.cli().ok(&["stats", "--export", &shown])?;
+    for path in [&export, &file] {
+        let bytes = fs::read(path)?;
+        ensure!(
+            !bytes.windows(WORD.len()).any(|at| at == WORD.as_bytes()),
+            "{} holds the name of a file",
+            path.display()
+        );
+    }
     Ok(())
 }
 

@@ -20,7 +20,7 @@ use vapor_cli::{
         auth as auth_cmd, check as check_cmd, cloud as cloud_cmd, config as config_cmd,
         decisions as decisions_cmd, doctor as doctor_cmd, folders as folders_cmd, init as init_cmd,
         ipc as ipc_cmd, profiles as profiles_cmd, providers as providers_cmd, refusal,
-        run as run_cmd, trash as trash_cmd, uninstall as uninstall_cmd, values,
+        run as run_cmd, stats as stats_cmd, trash as trash_cmd, uninstall as uninstall_cmd, values,
     },
     resolve_configuration_path,
 };
@@ -213,6 +213,34 @@ enum Command {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Show how well Vapor works: how fast files sync, what it costs, and
+    /// what slowed it down. Numbers only, with no name of a file or a folder.
+    Stats {
+        /// The time to look at.
+        #[arg(long, value_enum, default_value = "today")]
+        range: StatsRange,
+        /// Count only the profile with this id.
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// With --json, print the numbers behind the answers too.
+        #[arg(long, requires = "json")]
+        full: bool,
+        /// Print a longer text to share when asking for help.
+        #[arg(long, conflicts_with = "json")]
+        text: bool,
+        /// Write everything to a file to share (default: a new file in the
+        /// current folder).
+        #[arg(
+            long,
+            value_name = "FILE",
+            num_args = 0..=1,
+            conflicts_with_all = ["json", "text", "range", "profile"]
+        )]
+        export: Option<Option<std::path::PathBuf>>,
     },
     /// List queued and in-flight work, with the reason each item waits.
     Diagnostics {
@@ -842,6 +870,27 @@ enum ServiceAction {
     },
 }
 
+/// The ranges of `vapor stats`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+enum StatsRange {
+    /// Since midnight.
+    Today,
+    /// The last 7 days.
+    Week,
+    /// The last 30 days.
+    Month,
+}
+
+impl From<StatsRange> for vapor_shared::statistics::Range {
+    fn from(range: StatsRange) -> Self {
+        match range {
+            StatsRange::Today => Self::Today,
+            StatsRange::Week => Self::Week,
+            StatsRange::Month => Self::Month,
+        }
+    }
+}
+
 /// The answer to a yes-or-no option.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 enum Switch {
@@ -989,6 +1038,28 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             events,
             json,
         } => dispatch_timeline(files, events, json),
+        Command::Stats {
+            range,
+            profile,
+            json,
+            full,
+            text,
+            export,
+        } => {
+            let reading = stats_cmd::read(profile).map_err(|e| e.to_string())?;
+            let range = range.into();
+            if let Some(file) = export {
+                let written = reading.write_export(file).map_err(|e| e.to_string())?;
+                println!("Wrote {}", written.display());
+            } else if json {
+                println!("{}", reading.json(range, full).map_err(|e| e.to_string())?);
+            } else if text {
+                print!("{}", reading.text(range));
+            } else {
+                print!("{}", reading.glance(range));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Diagnostics { json } => dispatch_diagnostics(json),
         Command::Logs { tail } => dispatch_logs(tail),
         Command::Auth { action } => dispatch_auth(action),

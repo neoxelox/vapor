@@ -59,8 +59,10 @@ pub enum RequestAnswer {
     Done,
     /// The cloud refused the request for its rate limit or its quota.
     RateLimited,
-    /// Another failure, or no answer.
+    /// An answer that is another failure.
     Failed,
+    /// No answer came.
+    Unanswered,
 }
 
 /// The requests of one kind.
@@ -70,7 +72,10 @@ pub struct RequestCount {
     /// Every request sent, whatever the answer.
     pub sent: u64,
     pub rate_limited: u64,
+    /// Another failure, or no answer.
     pub failed: u64,
+    /// The ones of `failed` that got no answer.
+    pub unanswered: u64,
 }
 
 /// The counts of one provider, shared by the threads that send.
@@ -79,6 +84,7 @@ pub struct RequestCounter {
     sent: [AtomicU64; RequestKind::ALL.len()],
     rate_limited: [AtomicU64; RequestKind::ALL.len()],
     failed: [AtomicU64; RequestKind::ALL.len()],
+    unanswered: [AtomicU64; RequestKind::ALL.len()],
 }
 
 impl RequestCounter {
@@ -94,6 +100,12 @@ impl RequestCounter {
             RequestAnswer::Failed => {
                 self.failed[index].fetch_add(1, Ordering::Release);
             }
+            // Failed first: a read finds no more without an answer than
+            // failed.
+            RequestAnswer::Unanswered => {
+                self.failed[index].fetch_add(1, Ordering::Release);
+                self.unanswered[index].fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -106,6 +118,7 @@ impl RequestCounter {
                 // The answers first, with Acquire: a request counts as
                 // sent before its answer does, so `sent` is then at
                 // least the answers that were read.
+                let unanswered = self.unanswered[index].load(Ordering::Acquire);
                 let rate_limited = self.rate_limited[index].load(Ordering::Acquire);
                 let failed = self.failed[index].load(Ordering::Acquire);
                 let sent = self.sent[index].load(Ordering::Relaxed);
@@ -114,8 +127,23 @@ impl RequestCounter {
                     sent,
                     rate_limited,
                     failed,
+                    unanswered,
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of the statistics hold the kinds by their place.
+    #[test]
+    fn the_kinds_are_in_the_order_in_which_the_statistics_keep_them() {
+        for (place, kind) in RequestKind::ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, place);
+            assert_eq!(request_kind::ALL[place], kind.wire_name());
+        }
     }
 }

@@ -380,6 +380,7 @@ impl IdCloud {
                 .then(|| metadata.modified().ok())
                 .flatten(),
             id,
+            changed_at: None,
         });
     }
 
@@ -451,6 +452,7 @@ impl IdCloud {
             size_bytes: None,
             modified_at: None,
             id,
+            changed_at: None,
         });
     }
 
@@ -489,6 +491,7 @@ impl IdCloud {
             size_bytes: Some(metadata.len()),
             modified_at: metadata.modified().ok(),
             id,
+            changed_at: None,
         });
     }
 
@@ -553,6 +556,7 @@ impl IdCloud {
             size_bytes: None,
             modified_at: None,
             id,
+            changed_at: None,
         });
     }
 
@@ -3774,6 +3778,7 @@ fn an_ignored_file_that_stays_in_a_folder_the_cloud_removed_is_kept_and_not_sent
             size_bytes: None,
             modified_at: None,
             id: Some(id),
+            changed_at: None,
         });
     }
     device.converge();

@@ -62,6 +62,7 @@ Available now:
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync Now.** Changes wait while paused, and Sync Now compares both folders right away.
 - 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
+- 📊 **Statistics.** `vapor stats` says whether Vapor does well: how long a save takes to reach the cloud, what moved, what it cost in CPU and memory, and what slowed it down, for today, a week, or a month. It holds numbers only, so you can share the export as it is.
 - 🩺 **Diagnostics.** The Mac app shows the pace of each profile and why, the limits it keeps to, the work that waits and the reason, and what your ignore rules hold back. Each file that cannot sync is listed with the cause, and Try Again Now retries them at once. `vapor blocked` gives the same list in a terminal.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
@@ -132,6 +133,7 @@ In flight and coming next:
 | `vapor service check` | `--loop`, `--interval <seconds>`, `--json` | Restarts the daemon if it exited unexpectedly, within the crash-loop limits. The supervisor runs it for you. |
 | `vapor service acknowledge` | `--json` | Clears a crash-loop pause so the daemon may start again. |
 | `vapor timeline` | `--files`, `--events`, `--json` | Shows recent activity, with a line for each file that synced. `--files` shows only those lines, `--events` only the others. |
+| `vapor stats` | `--range today\|week\|month`, `--profile <id>`, `--json`, `--full`, `--text`, `--export [file]` | Shows how fast files sync, what it costs, and what slowed Vapor down, also while it does not run. `--text` prints a longer text to share, and `--export` writes everything to a file. No file name, folder name, or account is in any of it. |
 | `vapor diagnostics` | `--json` | Lists queued and in-flight work, with the reason each item waits. |
 | `vapor logs` | `--tail <lines>` | Prints the daemon log. |
 | `vapor doctor` | `--json` | Checks that this device can run Vapor and says what to fix. On a Linux server it says when Vapor would stop at your logout. |

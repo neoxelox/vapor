@@ -9,6 +9,7 @@ pub mod device_id;
 pub mod logging;
 pub mod paths;
 pub mod runtime_paths;
+pub mod statistics;
 
 /// A wait in the unit a person would use: `30 s`, `4 min`, `2 h`.
 pub fn duration_text(duration: Duration) -> String {
@@ -144,6 +145,10 @@ pub struct ThrottleInputs {
     pub vapor_memory_bytes: Option<u64>,
     /// Physical memory of the device; `None` when unmeasured.
     pub device_memory_bytes: Option<u64>,
+    /// The processor time that this process used since its start. The
+    /// percentage above is a whole number, which says nothing about an
+    /// idle daemon; the statistics count this one. `None` when unmeasured.
+    pub vapor_cpu_time_millis: Option<u64>,
 }
 
 impl Default for ThrottleInputs {
@@ -159,6 +164,7 @@ impl Default for ThrottleInputs {
             user_active: false,
             vapor_memory_bytes: None,
             device_memory_bytes: None,
+            vapor_cpu_time_millis: None,
         }
     }
 }

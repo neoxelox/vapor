@@ -35,7 +35,7 @@ Tasks: `docs/tasks/core.md`.
 ## Status
 
 Every method is implemented end to end: `status`, `pause`, `resume`,
-`reconcile`, `timeline`, and `diagnostics`. Settings are not an IPC
+`reconcile`, `timeline`, `diagnostics`, and `stats`. Settings are not an IPC
 method: `vapor config set` and the app write `vapor.json`, and the
 daemon reloads it. The Windows named-pipe
 transport is the one open item (`docs/tasks/README.md`).

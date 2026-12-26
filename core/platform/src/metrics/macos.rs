@@ -134,8 +134,9 @@ impl NativePlatformMetricsSampler {
         if ticks.is_some() {
             state.cpu_ticks = ticks;
         }
-        if process_cpu.is_some() {
-            state.process_cpu = process_cpu;
+        if let Some(process_cpu) = process_cpu {
+            state.process_cpu = Some(process_cpu);
+            inputs.vapor_cpu_time_millis = u64::try_from(process_cpu.as_millis()).ok();
         }
 
         inputs.on_battery = on_battery();

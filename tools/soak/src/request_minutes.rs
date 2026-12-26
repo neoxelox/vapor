@@ -173,6 +173,9 @@ fn difference(before: &[RequestCount], now: &[RequestCount]) -> Vec<RequestCount
                 failed: count
                     .failed
                     .saturating_sub(earlier.map_or(0, |earlier| earlier.failed)),
+                unanswered: count
+                    .unanswered
+                    .saturating_sub(earlier.map_or(0, |earlier| earlier.unanswered)),
             }
         })
         .collect()
@@ -197,6 +200,8 @@ pub fn daemon_counts(status: &StatusResponse) -> Result<Vec<RequestCount>, Failu
             sent: 0,
             rate_limited: 0,
             failed: 0,
+            // The status counts them among the failed ones.
+            unanswered: 0,
         });
         total.sent += count.sent;
         total.rate_limited += count.rate_limited;
@@ -245,12 +250,14 @@ mod tests {
                 sent: list,
                 rate_limited,
                 failed: 0,
+                unanswered: 0,
             },
             RequestCount {
                 kind: RequestKind::Download,
                 sent: download,
                 rate_limited: 0,
                 failed: 0,
+                unanswered: 0,
             },
         ]
     }

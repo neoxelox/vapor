@@ -2,6 +2,7 @@
 //! basics. Every later scenario relies on what these prove.
 
 use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use vapor_shared::constants::{self, profile::DEFAULT_PROFILE_ID};
@@ -9,6 +10,7 @@ use vapor_shared::constants::{self, profile::DEFAULT_PROFILE_ID};
 use crate::daemon::DaemonKind;
 use crate::host::Need;
 use crate::logs;
+use crate::sandbox::Home;
 use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
 use crate::scenarios::cli::refusal_code;
 use crate::{Failure, ensure};
@@ -122,6 +124,21 @@ pub fn scenarios() -> Vec<Scenario> {
     ]
 }
 
+/// Every database in the state directory, with the files next to it, but
+/// the one of the statistics: that one belongs to no profile and stays.
+fn sync_databases(home: &Home) -> Vec<PathBuf> {
+    walk_files(&home.dir.join(constants::runtime::STATE_DIRECTORY_NAME))
+        .into_iter()
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.contains("sqlite")
+                    && !name.starts_with(constants::runtime::STATISTICS_DATABASE_FILE_NAME)
+            })
+        })
+        .collect()
+}
+
 fn config_round_trip(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.skip_oracle("no daemon runs; the scenario only exercises vapor config");
     let cli = ctx.cli();
@@ -194,11 +211,7 @@ fn fresh_install_is_unconfigured(ctx: &mut Ctx) -> Result<(), Failure> {
         !home.local.exists() && !home.cloud.exists(),
         "an unconfigured daemon creates no sync folder"
     );
-    let state = home.dir.join("state");
-    let databases: Vec<_> = walk_files(&state)
-        .into_iter()
-        .filter(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
-        .collect();
+    let databases = sync_databases(&home);
     ensure!(
         databases.is_empty(),
         "no profile, so no sync state: {databases:?}"
@@ -719,13 +732,7 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
             root.display()
         );
     }
-    let databases: Vec<_> = walk_files(&home.dir.join("state"))
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("sqlite"))
-        })
-        .collect();
+    let databases = sync_databases(&home);
     ensure!(
         databases.is_empty(),
         "the removed profile's sync state must be gone: {databases:?}"

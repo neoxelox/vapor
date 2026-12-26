@@ -17,6 +17,8 @@
     per configured profile, `<vapor_dir>/state/removals/<id>.json` for
     a removal of a profile that is not over, and
     `<vapor_dir>/state/lifecycle.json` for crash-loop bookkeeping;
+    `<vapor_dir>/state/statistics.sqlite` holds what Vapor counted about
+    its own work, in numbers, and losing it loses nothing else;
     `<vapor_dir>/state/app.json` holds what the Mac app remembers
     between two starts (the profile selected last), and losing it loses
     nothing else; a corrupt database is quarantined next to

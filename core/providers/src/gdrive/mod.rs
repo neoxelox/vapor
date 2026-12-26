@@ -7335,6 +7335,7 @@ impl Provider for GoogleDriveProvider {
                 size_bytes: file.size.as_deref().and_then(|size| size.parse().ok()),
                 modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
                 id: Some(file.id.clone()),
+                changed_at: None,
             });
         }
 
@@ -7348,6 +7349,7 @@ impl Provider for GoogleDriveProvider {
                 size_bytes: None,
                 modified_at: None,
                 id: None,
+                changed_at: None,
             });
         }
         // Drive must return a cursor to advance on: `nextPageToken` for more
@@ -7419,6 +7421,7 @@ fn bare_change(
         size_bytes: None,
         modified_at: None,
         id: Some(file_id.to_string()).filter(|id| !id.is_empty()),
+        changed_at: None,
     }
 }
 
@@ -7585,7 +7588,8 @@ fn execute_authed_with(
             error.provider_error("Drive API unreachable")
         })?;
         match answer {
-            RequestAnswer::Done => {}
+            // A request with no answer left above, as an error.
+            RequestAnswer::Done | RequestAnswer::Unanswered => {}
             RequestAnswer::RateLimited => tokens.account.record(),
             // A rate limit is counted, and the lanes slow down for it:
             // a line for each one would fill the log in a burst.
@@ -7620,7 +7624,7 @@ pub fn count_request(
 ) -> (RequestKind, RequestAnswer) {
     let kind = request_kind(method, url);
     let answer = match result {
-        Err(_) => RequestAnswer::Failed,
+        Err(_) => RequestAnswer::Unanswered,
         Ok(response) => request_answer(method, response),
     };
     requests.record(kind, answer);

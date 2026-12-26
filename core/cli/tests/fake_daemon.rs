@@ -11,13 +11,16 @@
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use vapor_ipc::protocol::{
     AckResponse, DiagnosticsResponse, IncompatibleVersion, ProfileStatus, Response, ResponseBody,
-    StateReason, StatusResponse, TimelineEntry, TimelineResponse, daemon_supported_versions,
+    StateReason, StatsResponse, StatsRow, StatusResponse, TimelineEntry, TimelineResponse,
+    daemon_supported_versions,
 };
+use vapor_shared::constants::statistics::HOUR_SPAN_SECONDS;
+use vapor_shared::statistics::{Counts, Files};
 
 /// What the stand-in was asked, in order.
 #[derive(Default)]
@@ -136,6 +139,30 @@ impl vapor_ipc::Service for Scripted {
             truncated: false,
             older_events: Default::default(),
             older_files: Default::default(),
+        }
+    }
+
+    fn stats(&self) -> StatsResponse {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let row = |profile: &str, added| StatsRow {
+            profile_id: profile.to_string(),
+            span_seconds: HOUR_SPAN_SECONDS,
+            began_ms: now_ms - now_ms % (HOUR_SPAN_SECONDS * 1_000),
+            counts: Counts {
+                ran_ms: 60_000,
+                up: Files {
+                    added,
+                    ..Files::default()
+                },
+                ..Counts::default()
+            },
+        };
+        StatsResponse {
+            schema_version: daemon_supported_versions().0,
+            written: None,
+            rows: vec![row("", 0), row("home", 2), row("work", 5)],
         }
     }
 }
@@ -319,6 +346,34 @@ fn every_ipc_command_asks_the_daemon_and_prints_its_answer() {
             "timeline",
         ],
         "each command is one request, with the profile it names"
+    );
+}
+
+/// The runtime directory has no file of the statistics, so every number is
+/// the one of the daemon.
+#[test]
+fn the_statistics_count_what_the_daemon_did_not_write_yet() {
+    let daemon = StandIn::start(Behaviour::Answers);
+    let files = |more: &[&str]| {
+        let mut args = vec!["stats", "--range", "week", "--json"];
+        args.extend(more);
+        let output = daemon.vapor(&args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        json(&output)["files"]["value"].as_u64()
+    };
+    assert_eq!(files(&[]), Some(7));
+    assert_eq!(files(&["--profile", "work"]), Some(5));
+    let glance = daemon.vapor(&["stats"]);
+    assert!(!stdout(&glance).contains("does not run"), "{glance:?}");
+    let unknown = daemon.vapor(&["stats", "--profile", "nope"]);
+    assert_eq!(unknown.status.code(), Some(1));
+
+    let other = StandIn::start(Behaviour::AnotherVersion);
+    let glance = other.vapor(&["stats"]);
+    assert!(glance.status.success(), "{}", stderr(&glance));
+    assert!(
+        stdout(&glance).contains("The daemon gives no answer now"),
+        "{glance:?}"
     );
 }
 

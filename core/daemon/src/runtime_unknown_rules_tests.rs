@@ -1670,6 +1670,7 @@ fn a_synced_file_that_a_rule_hides_now_stays_when_the_cloud_removes_its_folder()
             size_bytes: None,
             modified_at: None,
             id: Some(id),
+            changed_at: None,
         });
     }
     device.converge();

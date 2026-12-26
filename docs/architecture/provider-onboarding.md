@@ -204,7 +204,9 @@ tag when it is there and the content hash when it is not. A change
 also carries the object's size and mtime when the backend reports them
 (`RemoteChange::size_bytes`, `modified_at`); the engine needs both to
 tell an in-place edit of a tagged object from an echo. An entry carries
-a content hash when the listing has one.
+a content hash when the listing has one. The time at which the object got
+its state (`RemoteChange::changed_at`) is for the statistics alone: a
+backend sets it when it knows it, and no decision about a file reads it.
 
 A provider writes the tag of an upload with its content: the
 filesystem provider sets the xattr on the staging file, or writes the

@@ -536,6 +536,9 @@ struct SettlingPath {
     /// The poll that first found the path changed, and the last one.
     first_changed_at: SystemTime,
     last_changed_at: SystemTime,
+    /// When the watcher reported the state in `seen`, or the poll that
+    /// found it.
+    reported_at: SystemTime,
     /// The time the removal carries: when the watcher saw it, or the
     /// poll that found the file gone. With none, the poll that reports
     /// it.
@@ -598,6 +601,7 @@ fn change_of(
         size_bytes: None,
         modified_at: None,
         id: None,
+        changed_at: None,
     }
 }
 
@@ -654,6 +658,7 @@ impl FeedRing {
                 if waiting.seen != seen {
                     waiting.seen = seen;
                     waiting.last_changed_at = now;
+                    waiting.reported_at = change.observed_at;
                     waiting.before_baseline = false;
                 }
                 waiting.removed_at = match (waiting.removed_at, removed_at) {
@@ -670,6 +675,7 @@ impl FeedRing {
                     seen,
                     first_changed_at: now,
                     last_changed_at: now,
+                    reported_at: change.observed_at,
                     removed_at,
                     before_baseline: false,
                     told_waiting: false,
@@ -720,6 +726,7 @@ impl FeedRing {
                 size_bytes: None,
                 modified_at: None,
                 id: None,
+                changed_at: None,
             });
         }
     }
@@ -981,6 +988,7 @@ impl FeedRing {
                 waiting.removed_at = state.is_none().then_some(now);
                 waiting.seen = state;
                 waiting.last_changed_at = now;
+                waiting.reported_at = now;
                 waiting.before_baseline = false;
                 if state.is_some() {
                     writes_waiting.push(now);
@@ -1012,6 +1020,7 @@ impl FeedRing {
                             op_id: tags.read_op_id(&path),
                             size_bytes: Some(version.len),
                             modified_at: version.modified,
+                            changed_at: Some(waiting.reported_at),
                             ..change_of(
                                 &waiting.remote_path,
                                 RemoteChangeKind::CreatedOrModified,
@@ -1713,6 +1722,7 @@ impl Batch<'_> {
                 size_bytes: None,
                 modified_at: None,
                 id: pair.id.clone(),
+                changed_at: None,
             });
             moved.push(pair);
         }
@@ -2007,6 +2017,7 @@ impl Batch<'_> {
                 size_bytes: Some(metadata.len()),
                 modified_at: metadata.modified().ok(),
                 id: None,
+                changed_at: None,
             });
         }
         if let (Some(remote), Some(node), Some(parent)) = (remote, node, parent) {
@@ -2097,6 +2108,7 @@ fn normalize_watch_event(
                 size_bytes: Some(metadata.len()),
                 modified_at: metadata.modified().ok(),
                 id: None,
+                changed_at: None,
             })
         }
         // `NotADirectory` means an ancestor of the path is now a file, so
@@ -2135,6 +2147,7 @@ fn normalize_watch_event(
                 size_bytes: None,
                 modified_at: None,
                 id: None,
+                changed_at: None,
             })
         }
         // A transient stat failure (EACCES during a permission change,
@@ -2159,6 +2172,7 @@ fn normalize_watch_event(
                 size_bytes: None,
                 modified_at: None,
                 id: None,
+                changed_at: None,
             })
         }
     }
@@ -3032,6 +3046,33 @@ mod tests {
                 Some(5)
             )]
         );
+    }
+
+    /// The report comes a quiet window after the last write, and it keeps
+    /// the time of that write next to its own.
+    #[test]
+    fn the_report_of_a_written_file_says_when_it_was_written() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::write(root.join("note.txt"), b"first").expect("a file");
+        handle.emit_created(root.join("note.txt"), ts(60));
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert!(changes.is_empty(), "{changes:?}");
+        std::fs::write(root.join("note.txt"), b"and more").expect("a longer file");
+        handle.emit_modified(root.join("note.txt"), ts(500));
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(600));
+        assert!(changes.is_empty(), "{changes:?}");
+
+        handle.set_poll_time(ts(1_700));
+        let page = expect_page(feed.poll(root, &tags, Some(&cursor), 100).expect("poll"));
+        let times: Vec<_> = page
+            .changes
+            .iter()
+            .map(|change| (change.changed_at, change.observed_at))
+            .collect();
+        assert_eq!(times, [(Some(ts(500)), ts(1_700))]);
     }
 
     #[test]

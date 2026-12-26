@@ -5614,3 +5614,95 @@ Two enabled profiles may have the same local root: each sends it to its own clou
   - A removal in the cloud whose answer was lost gives no row: the retry finds no object, and nothing is left that says who removed it.
 - The throttle reason belongs to the state that the status shows. A relaxation inside the minimum time of a state keeps that state (§User resource budgets). While it holds, the reason is the one for which the state was entered or last kept, in the past tense, with a note that the state is held for a few more seconds. The reason of the state that comes next shows when that state does. A change of the cause, or of whether the state is held, publishes the status again at once.
 - The status says what does not sync for now, and why, besides what the queue holds. It counts the folders on another volume than their sync folder (§Directory and symlink semantics), on this device and in a cloud folder on a disk, and names the first ten: a folder of this device by its path here, a folder of the cloud side by its path in the cloud folder, never by the path that it would have on this device. A whole-scope scan counts them again; a scan of one folder counts again what is at or under that folder, so a disk that left it leaves the count. No event says that a disk came or left, so a worker also checks at the pace of the root checks (15 seconds) that each folder is still on another volume, and finds a disk mounted inside the local root by the list of the mounts; a folder whose disk left is scanned, so what the disk hid syncs then, not at the next daily scan. The check judges a folder by its device, as the walk does: a mount of a folder of the same device (a bind mount) is no disk, a folder that cannot be read keeps its place, and while the local root is held for a decision the check changes nothing. It also counts the files that wait for their writer: a file whose writes never pause as long as its quiet window, on this device in the debounce, in the cloud folder in the changes feed of the provider. Such a file has no queue row. It counts once it has waited longer than the longest quiet window (`MAX_DEBOUNCE_WINDOW_MILLIS`, 8 seconds), so a file that is written for a moment never counts, and only while its writes go on: a file that waits in the debounce for another reason (the ignore rules being read again) does not count. Both counts are read from memory on the tick thread: the debounce map, and the list of paths that the feed stores at the end of each poll (`Provider::files_waiting_for_writer`). The engine leaves out of both counts the paths that it would not sync (an ignore rule, a disk on this device), and counts no cloud file while it does not poll the feed (a pause, `Suspended`, a root that is away), because the list is then as old as the last poll. `vapor ignored` lists every folder on another volume of this device with its own walk, and the folders of the cloud side that the daemon names.
+
+## Statistics
+
+`vapor stats` says how well Vapor works. The daemon counts
+(`core/daemon/src/statistics.rs`), `core/shared/src/statistics.rs` says
+what the counts mean, and the CLI puts the two together. Nothing leaves
+the device by itself, and there is no setting.
+
+**What is counted.** For each profile: the synced files by direction and
+kind with their bytes, the time from a change to the end of its sync, the
+tries that failed, conflicts, events that the watcher had no room for, the
+requests by kind, and how long there was work that went slower on purpose,
+by cause. For the daemon as a whole: how long it ran, its starts, the
+starts after an end that nobody asked for, its processor time, its memory,
+and what moved while the bandwidth limit held. What the count itself costs
+is one of the numbers.
+
+**The time of a file** begins when the file was written, by the clock of
+the file system, or when the watcher reported it. It ends when the other
+side has the change. Only a change that Vapor saw live has a time. A file
+that a scan found, a first sync, and work that a restart took over count
+as files with no time, because their begin is not known. For a change in
+the cloud the begin is the time of the last write, which is known where
+Vapor watches the cloud folder itself.
+A feed that is polled gives no time. The time in which the device sleeps
+is no part of it, and neither is a time in which the profile waits for the
+user: a pause, a sign-in, an answer about a folder.
+
+The time has seven parts:
+
+| Part | What it is |
+|---|---|
+| `quiet` | the quiet window of a change on this device |
+| `poll` | until the daemon took up a change of the cloud, with the quiet window of a cloud folder on a disk |
+| `waiting` | in the queue, with no limit that explains it |
+| `slowed` | in the queue or at a halt: a throttle state, the bandwidth limit, no room, a cloud that is away or that asked for fewer requests |
+| `retrying` | the wait for the next try, after one that failed, without the time in which the cloud is known to be away |
+| `checking` | the comparison of both sides, and the read of the content |
+| `moving` | the transfer, the move, or the removal |
+
+`waiting` has a share in which a place for new work was free. Nothing but
+Vapor lets a file wait then, so this share is the number for its own
+slowness.
+
+**What it costs.** The tick thread adds numbers in memory. It follows a
+change by a hash of its path, never by the path, and at most 10 000 at one
+time. A wait costs no look at the queue: two clocks run in each tick, one
+for a slow state and one for a free place, and a file reads both at the
+begin and at the end of its wait. A few ways out of the queue tell nobody.
+So the changes that are followed are dropped when the queue is empty, which
+one small read in a quiet minute says, and an old one also when others need
+its place. A worker thread writes, in a tick that
+runs anyway: once for each minute in which something happened, and one time
+in an hour in which nothing did. A crash loses the numbers of its last
+minute, and of the quiet minutes of that hour.
+
+**What is kept.** `state/statistics.sqlite` has one table of rows, by
+profile, length, and begin. The counts of a row are a JSON text. Rows of 5
+minutes stay 2 days, and rows of an hour stay 31 days. A minute in which
+nothing happened counts in the row of its hour only. A row that exists is
+added to, so a restart goes on in it. The file
+holds numbers and the ids of profiles. A removed profile takes its rows
+along, and `vapor uninstall` takes the file
+(`state-schema-migrations.md` §The file of the statistics).
+
+**An end that nobody asked for** is known by a mark that the daemon sets
+at its start and clears at an end in order. A device that started again
+after the last write took the daemon with it, and that is not counted. A
+`vapor run` whose terminal window was closed is counted: nothing tells it
+from a kill.
+
+**What the numbers mean.** `Period` adds the rows of a range up, `today`
+since midnight of the device, `week`, or `month`, and gives six answers
+with a series each, and one verdict. The verdict is the first rule that
+hits, in a fixed order, and its limits are in `constants::statistics`.
+Vapor being slowed on purpose is healthy, and the verdict names the cause.
+The rules that see a fault come first, and each asks for enough numbers
+itself. Behind them come the ones that say why there is nothing to judge:
+the user paused Vapor, it ran for less than 2% of the range, or it began a
+moment ago. With no run in the range at all the verdict says so before
+these rules. Only a crash and a profile that waits for the user come before
+that: a Vapor that crashes in its first minute has no time in which it ran.
+What is open now, such as a profile that waits for the user, comes from the
+status of the daemon and not from the rows.
+A rule whose limit no measurement set yet is in `--full`, `--text`, and the
+export, marked as not proved, and never gives the verdict.
+
+**What a user shares.** `vapor stats --export` writes one JSON file, and
+`--text` prints a short form. Both have a number in place of the id of a
+profile, and name the model of the device, its system, the version of
+Vapor, and the limits. Their types have no field for a free text, and a
+test syncs files with a marked word in every name and finds it nowhere.

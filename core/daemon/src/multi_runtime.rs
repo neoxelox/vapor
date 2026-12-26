@@ -43,6 +43,7 @@ use crate::profiles::ResolvedProfile;
 use crate::runtime::{DaemonRuntime, DaemonRuntimeError, TickWaker, is_shutdown_requested};
 use crate::runtime_control::{ControlRequest, RuntimeControl};
 use crate::state_db::DurableStateDb;
+use crate::statistics::{DaemonStatistics, Statistics};
 use crate::sync_directories::SyncScope;
 use crate::throttle::ThrottleCaps;
 use crate::workgate::ThrottleWorkgate;
@@ -259,6 +260,8 @@ pub struct MultiProfileRuntime {
     external_control: Option<Arc<RuntimeControl>>,
     status_publisher: Option<Arc<dyn StatusPublisher>>,
     timeline: Arc<crate::timeline::TimelineBuffer>,
+    /// What the daemon counts about its own work, once it is asked to.
+    statistics: Option<DaemonStatistics>,
     clock: SharedClock,
     tick_interval: Duration,
     idle_tick_interval: Duration,
@@ -446,6 +449,54 @@ impl MultiProfileRuntime {
         }
     }
 
+    /// Counts the work of every profile from now on, and keeps the counts in
+    /// a file of the state directory. The daemon bootstrap calls this once,
+    /// after [`Self::enable_transfer_workers`]; a test that does not call it
+    /// writes no such file.
+    pub fn collect_statistics(&mut self) {
+        let shared = Statistics::new(&self.composer.state_directory(), self.transfer_workers);
+        shared.begin(self.clock.now_system());
+        for slot in &mut self.slots {
+            slot.runtime.attach_statistics(shared.clone());
+        }
+        self.composer.statistics = Some(shared.clone());
+        self.statistics = Some(DaemonStatistics::new(shared));
+    }
+
+    pub fn statistics(&self) -> Option<Arc<Statistics>> {
+        self.composer.statistics.clone()
+    }
+
+    /// Writes what is counted and not written yet, and notes that this run
+    /// ended in order. It waits for the disk, so it comes after the last
+    /// tick.
+    pub fn end_statistics(&self) {
+        if let Some(statistics) = &self.composer.statistics {
+            statistics.end(self.clock.now_system());
+        }
+    }
+
+    fn count_the_tick(&mut self, now: SystemTime) {
+        let Some(statistics) = &mut self.statistics else {
+            return;
+        };
+        let mut running = self
+            .slots
+            .iter()
+            .filter(|slot| slot.failed.is_none())
+            .map(|slot| &slot.runtime);
+        let slowed_by = running.clone().find_map(DaemonRuntime::work_slowed_by);
+        let paused = running.clone().next().is_some()
+            && running.clone().all(DaemonRuntime::counts_as_paused);
+        statistics.look(
+            slowed_by,
+            paused,
+            || running.next()?.usage_sample(),
+            now,
+            self.clock.now(),
+        );
+    }
+
     /// What stops the configuration from giving its profiles; shown in
     /// status when the daemon has none.
     pub fn set_config_problems(&mut self, problems: Vec<String>) {
@@ -577,6 +628,7 @@ impl MultiProfileRuntime {
             device_id: device.id.to_string(),
             shared_workgate,
             timeline: timeline.clone(),
+            statistics: None,
             shared_budget: shared_budget.clone(),
             shared_bandwidth,
             idle_notifier,
@@ -634,6 +686,7 @@ impl MultiProfileRuntime {
             external_control: None,
             status_publisher: None,
             timeline,
+            statistics: None,
             clock,
             tick_interval: Duration::from_millis(constants::engine::DEBOUNCE_TICK_MILLIS),
             idle_tick_interval: Duration::from_millis(constants::engine::IDLE_TICK_MILLIS),
@@ -1905,6 +1958,13 @@ impl MultiProfileRuntime {
             let order = removal.order.clone();
             let state_directory = state_directory.clone();
             let open_secrets = self.open_secrets.clone();
+            if let Some(statistics) = &self.composer.statistics {
+                // The next look, a moment later, starts it.
+                if statistics.is_writing() {
+                    continue;
+                }
+                statistics.forget(&id);
+            }
             removal.work = Some(crate::provider_jobs::ProviderCall::start(
                 &mode,
                 "profile-removal",
@@ -2254,6 +2314,7 @@ impl MultiProfileRuntime {
     /// Ticks every live profile once. Panics and repeated errors
     /// suspend only the offending profile.
     pub fn tick_all(&mut self, now: SystemTime) -> MultiTickReport {
+        let began = self.clock.now();
         let control_forwarded = self.forward_external_control();
         self.apply_config_changes(self.clock.now());
         self.compose_after_retirements(now);
@@ -2276,6 +2337,7 @@ impl MultiProfileRuntime {
             }
             // The wait a profile starts from when it is suspended now.
             let attempts = slot.relapse.map_or(0, |relapse| relapse.attempts);
+            slot.runtime.note_begin_of_ticks(began);
             let outcome = catch_unwind(AssertUnwindSafe(|| slot.runtime.tick(now)));
             match outcome {
                 Ok(Ok(tick_report)) => {
@@ -2416,6 +2478,7 @@ impl MultiProfileRuntime {
             }
         }
         self.last_any_pending_work = report.any_pending_work;
+        self.count_the_tick(now);
         report
     }
 
@@ -3097,6 +3160,7 @@ struct SlotComposer {
     volume_trash_id: String,
     shared_workgate: Arc<Mutex<ThrottleWorkgate>>,
     timeline: Arc<crate::timeline::TimelineBuffer>,
+    statistics: Option<Arc<Statistics>>,
     shared_budget: Arc<Mutex<crate::resource_budget::ResourceBudget>>,
     shared_bandwidth: Arc<crate::bandwidth::TransferBandwidth>,
     idle_notifier: Arc<dyn vapor_platform::IdleNotifier>,
@@ -3569,6 +3633,9 @@ fn compose_slot_next_to(
         runtime.attach_configuration(configuration.clone());
     }
     runtime.attach_timeline(composer.timeline.clone());
+    if let Some(statistics) = &composer.statistics {
+        runtime.attach_statistics(statistics.clone());
+    }
     runtime.attach_resource_management(
         composer.shared_budget.clone(),
         composer.shared_bandwidth.clone(),
@@ -4236,6 +4303,121 @@ mod tests {
                 },
             );
         }
+    }
+
+    /// The runtime tells the statistics why it is slow, and that a pause is
+    /// no slowness.
+    #[test]
+    fn the_statistics_hear_of_the_battery_and_of_a_pause() {
+        use vapor_shared::statistics::{Counts, SlowCause};
+        let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
+        fixture.multi.collect_statistics();
+        fixture.converge(8);
+        let counted = |fixture: &MultiFixture| {
+            let statistics = fixture.multi.statistics().expect("statistics");
+            let mut sum = Counts::default();
+            for row in statistics.not_written().1 {
+                if row.profile == "work" {
+                    sum.add(&row.counts);
+                }
+            }
+            sum
+        };
+        let on_battery = vapor_shared::ThrottleInputs {
+            on_battery: true,
+            ..vapor_shared::ThrottleInputs::default()
+        };
+        let tick = |fixture: &mut MultiFixture| {
+            fixture.clock.advance(Duration::from_secs(1));
+            fixture.now_ms += 1_000;
+            let now = timestamp_ms(fixture.now_ms);
+            let runtime = fixture.multi.runtime_for("work").expect("runtime");
+            runtime.tick_with_inputs(now, on_battery).expect("a tick");
+        };
+        let battery = SlowCause::Battery as usize;
+        // A folder of files, so that there is work for some ticks.
+        for file in 0..40 {
+            let path = fixture.local_roots["work"].join(format!("{file}.txt"));
+            std::fs::write(&path, b"text").expect("a file");
+            fixture.record_local_event("work", &path, WatchEventKind::Created);
+        }
+        for _ in 0..12 {
+            tick(&mut fixture);
+        }
+        let slow = counted(&fixture);
+        assert!(slow.slowed_ms[battery] > 0, "{slow:?}");
+        assert_eq!(slow.paused_ms, 0);
+
+        fixture.multi.slots[0].control.request_pause();
+        for _ in 0..10 {
+            tick(&mut fixture);
+        }
+        let paused = counted(&fixture);
+        // The pause begins with the first of these ticks.
+        assert!(paused.paused_ms >= 8_000, "{paused:?}");
+        assert!(
+            paused.slowed_ms[battery] <= slow.slowed_ms[battery] + 2_000,
+            "{paused:?}"
+        );
+    }
+
+    /// Files with a marked word in every name go both ways. The statistics
+    /// count them, and the word is nowhere in what they keep.
+    #[test]
+    fn the_statistics_count_both_directions_and_keep_no_name() {
+        const WORD: &str = "marzipan";
+        let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
+        fixture.multi.collect_statistics();
+        fixture.converge(8);
+        let local = fixture.local_roots["work"].join(WORD);
+        let cloud = fixture.cloud_roots["work"].clone();
+        std::fs::create_dir(&local).expect("folder");
+        std::fs::write(local.join("up-marzipan.txt"), b"up").expect("a file here");
+        fixture.record_local_event("work", &local, WatchEventKind::Created);
+        fixture.record_local_event(
+            "work",
+            &local.join("up-marzipan.txt"),
+            WatchEventKind::Created,
+        );
+        fixture.converge(16);
+        assert!(cloud.join(WORD).join("up-marzipan.txt").exists());
+        std::fs::write(cloud.join("down-marzipan.txt"), b"down").expect("a file there");
+        let seen_at = timestamp_ms(fixture.now_ms);
+        fixture.feeds["work"].emit_created(cloud.join("down-marzipan.txt"), seen_at);
+        fixture.converge(16);
+        assert!(
+            fixture.local_roots["work"]
+                .join("down-marzipan.txt")
+                .exists()
+        );
+
+        let statistics = fixture.multi.statistics().expect("statistics");
+        statistics.end(timestamp_ms(fixture.now_ms));
+        let state = fixture._temp.path().join("state");
+        let history = crate::statistics::read_history(&state).expect("history");
+        let mut sum = vapor_shared::statistics::Counts::default();
+        for row in &history.rows {
+            if row.profile == "work" && row.span_seconds == constants::statistics::HOUR_SPAN_SECONDS
+            {
+                sum.add(&row.counts);
+            }
+        }
+        assert_eq!((sum.up.added, sum.up.bytes), (1, 2));
+        assert_eq!((sum.down.added, sum.down.bytes), (1, 4));
+        assert_eq!(sum.up.times.files(), 1);
+        assert_eq!(
+            sum.up.times.parts_ms.iter().sum::<u64>(),
+            sum.up.times.slowest_ms
+        );
+        assert!(sum.up.times.slowest_ms > 0);
+        assert!(sum.ran_ms > 0);
+
+        let file = state.join(constants::runtime::STATISTICS_DATABASE_FILE_NAME);
+        let bytes = std::fs::read(file).expect("the file");
+        assert!(
+            !bytes.windows(WORD.len()).any(|at| at == WORD.as_bytes()),
+            "a name is in the file of the statistics"
+        );
     }
 
     /// The trash of a profile has a folder of this install on another

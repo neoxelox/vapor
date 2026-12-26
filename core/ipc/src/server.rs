@@ -13,7 +13,8 @@ use std::io::{Read, Write};
 use crate::framing::{FrameError, read_frame, write_frame};
 use crate::protocol::{
     AckResponse, DiagnosticsResponse, ErrorBody, Hello, HelloAck, IncompatibleVersion, Method,
-    Request, Response, ResponseBody, StatusResponse, TimelineResponse, daemon_supported_versions,
+    Request, Response, ResponseBody, StatsResponse, StatusResponse, TimelineResponse,
+    daemon_supported_versions,
 };
 
 /// Implemented by the daemon to provide the data each method exposes.
@@ -60,6 +61,13 @@ pub trait Service: Send + Sync {
             truncated: false,
             older_events: Default::default(),
             older_files: Default::default(),
+        }
+    }
+
+    fn stats(&self) -> StatsResponse {
+        StatsResponse {
+            schema_version: daemon_supported_versions().0,
+            ..StatsResponse::default()
         }
     }
 }
@@ -250,6 +258,7 @@ fn dispatch_method(service: &dyn Service, method: Method, profile: Option<&str>)
         Method::SignInChanged => Response::Ok(ResponseBody::Ack(service.sign_in_changed(profile))),
         Method::Timeline => Response::Ok(ResponseBody::Timeline(service.timeline())),
         Method::Diagnostics => Response::Ok(ResponseBody::Diagnostics(service.diagnostics())),
+        Method::Stats => Response::Ok(ResponseBody::Stats(service.stats())),
     }
 }
 

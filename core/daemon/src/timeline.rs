@@ -89,6 +89,9 @@ pub struct SyncedFile {
     /// Why, where the user did not ask for it at this path: the cause of
     /// a removal, or that a mirror put a file back.
     pub cause: Option<&'static str>,
+    /// When the content that went to the cloud was written here, by the
+    /// clock of the file system. `None` where nothing says so.
+    pub changed_at: Option<SystemTime>,
 }
 
 impl SyncedFile {
@@ -107,6 +110,7 @@ impl SyncedFile {
             size_bytes: Some(size_bytes),
             is_folder: false,
             cause: None,
+            changed_at: None,
         }
     }
 
@@ -120,6 +124,7 @@ impl SyncedFile {
             size_bytes: None,
             is_folder,
             cause: None,
+            changed_at: None,
         }
     }
 
@@ -132,7 +137,13 @@ impl SyncedFile {
             size_bytes: None,
             is_folder: false,
             cause: Some(cause),
+            changed_at: None,
         }
+    }
+
+    pub fn changed_at(mut self, changed_at: Option<SystemTime>) -> Self {
+        self.changed_at = changed_at;
+        self
     }
 
     pub fn because(mut self, cause: Option<&'static str>) -> Self {

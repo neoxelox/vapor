@@ -77,6 +77,7 @@ pub mod self_write_cache;
 pub mod singleton;
 pub mod spelling_waits;
 pub mod state_db;
+pub mod statistics;
 pub mod storm;
 pub mod sync_directories;
 #[cfg(test)]
@@ -123,6 +124,7 @@ pub struct DaemonApp {
     /// workgate's lanes bound every profile together; these bound the
     /// share of this profile.
     paced_lanes: Option<PacedLanes>,
+    failed_tries: statistics::FailedTries,
     clock: SharedClock,
 }
 
@@ -235,6 +237,7 @@ impl DaemonApp {
             cpu_regulator: crate::throttle::CpuRegulator::default(),
             logged_poll_permission: std::cell::Cell::new(None),
             paced_lanes,
+            failed_tries: statistics::FailedTries::default(),
             clock,
         }
     }
@@ -596,7 +599,23 @@ impl DaemonApp {
                 ))
             })?;
         self.apply_retry_decision(&scheduled.decision, now);
+        self.failed_tries.work.push(statistics::change_key(
+            &scheduled.intent.path,
+            scheduled.intent.kind,
+        ));
+        if matches!(failure_kind, RetryFailureKind::RateLimited { .. }) {
+            self.failed_tries.refused += 1;
+        }
         Ok(scheduled)
+    }
+
+    /// The try that fails now got no answer from the cloud.
+    pub(crate) fn note_try_with_no_answer(&mut self) {
+        self.failed_tries.unanswered += 1;
+    }
+
+    pub(crate) fn take_failed_tries(&mut self) -> statistics::FailedTries {
+        std::mem::take(&mut self.failed_tries)
     }
 
     pub fn restore_retry_slowdown(

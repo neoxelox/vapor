@@ -72,6 +72,9 @@ pub mod runtime {
     pub const TRASH_ENTRY_META_FILE_NAME: &str = "meta.json";
     pub const CONFIGURATION_FILE_NAME: &str = "vapor.json";
     pub const SQLITE_DATABASE_FILE_NAME: &str = "vapor.sqlite";
+    /// Under the state directory: what Vapor counted about its own work,
+    /// for every profile. Numbers only.
+    pub const STATISTICS_DATABASE_FILE_NAME: &str = "statistics.sqlite";
     pub const APP_LOG_FILE_NAME: &str = "vapor.log";
     pub const DAEMON_LOG_FILE_NAME: &str = "vapord.log";
     /// launchd / service-manager stdout & stderr redirection targets for
@@ -691,6 +694,10 @@ pub mod request_kind {
     /// A read of the changes feed.
     pub const CHANGES: &str = "changes";
     pub const OTHER: &str = "other";
+    /// Every kind, in the order in which the statistics count them.
+    pub const ALL: [&str; 9] = [
+        LIST, GET, DOWNLOAD, UPLOAD, CREATE, UPDATE, DELETE, CHANGES, OTHER,
+    ];
 }
 
 pub mod profile {
@@ -1174,6 +1181,147 @@ pub mod timeline {
     /// The fewest entries a list of the timeline keeps: what is left
     /// when memory is short, and what a smaller `timelineLimit` gets.
     pub const MIN_ENTRIES: usize = 64;
+}
+
+/// What Vapor counts about its own work (`vapor stats`): how it is kept,
+/// the words that it is told in, and the limits of the verdict.
+pub mod statistics {
+    /// The version of the file. A file of another version is set aside,
+    /// and the count begins again.
+    pub const FILE_VERSION: i64 = 1;
+    /// What a file that cannot be used is renamed to, over an earlier one.
+    pub const SET_ASIDE_SUFFIX: &str = ".old";
+    /// The version of what `vapor stats --json` and the export print.
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    /// The profile id of the rows that count the whole daemon. No
+    /// profile can have it.
+    pub const WHOLE_DAEMON: &str = "";
+    /// The seconds that a row counts, and how many days it stays.
+    pub const SHORT_SPAN_SECONDS: u64 = 300;
+    pub const HOUR_SPAN_SECONDS: u64 = 3_600;
+    pub const KEPT_DAYS: [(u64, u64); 2] = [(SHORT_SPAN_SECONDS, 2), (HOUR_SPAN_SECONDS, 31)];
+    /// The least time between two writes. A crash loses no more than what
+    /// was counted in it.
+    pub const WRITE_SECONDS: u64 = 60;
+    /// How long a write or a read waits for the other one.
+    pub const FILE_WAIT_MILLIS: u64 = 2_000;
+
+    /// The upper ends of the steps that the times of files are counted
+    /// in. One more step holds what took longer.
+    pub const STEP_ENDS_MILLIS: [u64; 23] = [
+        250, 500, 1_000, 1_500, 2_000, 3_000, 4_000, 6_000, 8_000, 12_000, 16_000, 24_000, 32_000,
+        48_000, 60_000, 120_000, 240_000, 480_000, 900_000, 1_800_000, 3_600_000, 14_400_000,
+        86_400_000,
+    ];
+    /// The upper ends of the first two classes of size that uploads are
+    /// timed in. The third holds the larger files.
+    pub const SIZE_ENDS_BYTES: [u64; 2] = [256 * 1024, 10 * 1024 * 1024];
+    /// The changes that the daemon follows at one time to time them. A
+    /// change over it counts as a file with no time.
+    pub const FOLLOWED_CHANGES: usize = 10_000;
+    /// How long a change is followed when others need the place.
+    pub const FOLLOWED_SECONDS: u64 = 24 * 60 * 60;
+    /// How far the time that the file system gives for a change may lie
+    /// before the report of the watcher. The change of a file that was
+    /// moved here can be older, and nobody waited since then.
+    pub const CHANGE_BEFORE_ITS_REPORT_SECONDS: u64 = 60;
+
+    /// The ranges of `vapor stats --range`.
+    pub const RANGE_TODAY: &str = "today";
+    pub const RANGE_WEEK: &str = "week";
+    pub const RANGE_MONTH: &str = "month";
+
+    /// The states of the verdict.
+    pub const HEALTHY: &str = "healthy";
+    pub const LOOK: &str = "look";
+    pub const LEARNING: &str = "learning";
+    /// The states of an answer and of a point of the verdict.
+    pub const GOOD: &str = "good";
+    pub const NONE: &str = "none";
+
+    /// The answers, in the order in which every surface shows them.
+    pub const ANSWER_SPEED: &str = "speed";
+    pub const ANSWER_DATA: &str = "data";
+    pub const ANSWER_IMPACT: &str = "impact";
+    pub const ANSWER_SLOWED: &str = "slowed";
+    pub const ANSWER_TROUBLES: &str = "troubles";
+    pub const ANSWER_REQUESTS: &str = "requests";
+    /// The second number of an answer.
+    pub const SECOND_CLOUD_TO_DEVICE: &str = "cloud-to-device";
+    pub const SECOND_MEMORY: &str = "memory";
+    pub const SECOND_REFUSED: &str = "refused";
+    pub const UNIT_SECONDS: &str = "seconds";
+    pub const UNIT_BYTES: &str = "bytes";
+    pub const UNIT_PERCENT: &str = "percent";
+    pub const UNIT_COUNT: &str = "count";
+    /// The share of the part `waiting` in which nothing but Vapor let the
+    /// file wait.
+    pub const PART_FREE_WAIT: &str = "waiting-next-to-a-free-place";
+    pub const PART_SENT: &str = "sent";
+    pub const PART_RECEIVED: &str = "received";
+    pub const PART_FAILED_TRIES: &str = "failed-tries";
+    pub const PART_OPEN: &str = "open";
+    pub const PART_RESTARTS: &str = "restarts";
+
+    /// What the verdict says, by the rule that hit.
+    pub const VERDICT_DID_NOT_RUN: &str = "did-not-run";
+    pub const VERDICT_NEEDS_YOU: &str = "needs-you";
+    pub const VERDICT_PAUSED: &str = "paused";
+    pub const VERDICT_RAN_LITTLE: &str = "ran-little";
+    pub const VERDICT_TOO_LITTLE: &str = "too-little";
+    pub const VERDICT_STOPPED: &str = "stopped-by-itself";
+    pub const VERDICT_FILES_STUCK: &str = "files-stuck";
+    pub const VERDICT_SLOWER_THAN_NEEDED: &str = "slower-than-needed";
+    pub const VERDICT_CLOUD_REFUSES: &str = "cloud-refuses";
+    pub const VERDICT_BAD_CONNECTION: &str = "bad-connection";
+    pub const VERDICT_MANY_RETRIES: &str = "many-retries";
+    pub const VERDICT_PROCESSOR: &str = "too-much-processor";
+    pub const VERDICT_MEMORY: &str = "too-much-memory";
+    pub const VERDICT_SLOW_BYTES: &str = "slow-bytes";
+    pub const VERDICT_HELD_BACK: &str = "held-back";
+    pub const VERDICT_ALL_WELL: &str = "all-well";
+    /// What the user can do about it.
+    pub const ACTION_WAIT: &str = "wait";
+    pub const ACTION_SHARE: &str = "share";
+    pub const ACTION_OPEN_STATUS: &str = "open-status";
+    pub const ACTION_OPEN_FILES: &str = "open-files";
+    pub const ACTION_CHECK_CONNECTION: &str = "check-connection";
+    pub const ACTION_CHANGE_LIMITS: &str = "change-limits";
+
+    /// Numbers of less than this share of a range do not speak for it.
+    pub const ENOUGH_OF_THE_RANGE_PERCENT: f64 = 2.0;
+    /// Fewer synced files than this, in less than a day, say nothing.
+    pub const ENOUGH_FILES: u64 = 20;
+    pub const ENOUGH_RUN_SECONDS: u64 = 24 * 60 * 60;
+    /// The ends of the daemon that nobody asked for.
+    pub const STOPS_TO_LOOK_AT: u64 = 2;
+    /// The requests that a share of them needs to say something.
+    pub const ENOUGH_REQUESTS: u64 = 200;
+    pub const REFUSED_PERCENT: f64 = 5.0;
+    pub const UNANSWERED_PERCENT: f64 = 5.0;
+    /// The share of the time of files that went by before another try.
+    pub const RETRYING_PERCENT: f64 = 50.0;
+    /// The targets of the release gate for the processor of an idle
+    /// daemon, on average, and for its memory.
+    pub const IDLE_PROCESSOR_PERCENT: f64 = 1.0;
+    pub const MEMORY_BYTES: u64 = 350 * 1024 * 1024;
+    /// The samples over a limit that a busy moment explains.
+    pub const PROCESSOR_SAMPLES_PERCENT: f64 = 10.0;
+    pub const MEMORY_SAMPLES_PERCENT: f64 = 5.0;
+    /// An idle time shorter than this holds too few samples. Half an hour,
+    /// so that one hour alone can show a fault.
+    pub const ENOUGH_SAMPLE_SECONDS: u64 = 30 * 60;
+    /// A file waits longer than it has to when it waits next to a free
+    /// place: this share of the whole time, and this long on average.
+    pub const FREE_WAIT_PERCENT: f64 = 10.0;
+    pub const FREE_WAIT_MILLIS: u64 = 2_000;
+    /// The bytes that have to move before their rate says something, and
+    /// the share of the allowed rate that is slow.
+    pub const ENOUGH_MOVED_BYTES: u64 = 100_000_000;
+    pub const SLOW_BYTES_PERCENT: f64 = 50.0;
+    /// The share of the time of files that Vapor was slowed on purpose.
+    pub const HELD_BACK_PERCENT: f64 = 50.0;
 }
 
 /// `vapor init`: the steps of a first run, and the state of each.
