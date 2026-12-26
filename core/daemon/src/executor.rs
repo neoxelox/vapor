@@ -14515,8 +14515,11 @@ fn renamed_from(
     }
     let content_hash = plan.content_hash.as_deref()?;
     let (size_bytes, version) = plan.hashed_local_state?;
-    let is_this_file =
-        |entry: &crate::state_db::SyncIndexEntry| entry.is_the_same_file(size_bytes, version);
+    // The rows here have the content of the file. The system can report the old name of a
+    // renamed file with a write from some seconds before, which takes the time off its row.
+    let is_this_file = |entry: &crate::state_db::SyncIndexEntry| {
+        entry.is_the_same_file(size_bytes, version) || entry.has_the_number_of(version)
+    };
     if state_db.sync_index(&intent.path).ok().flatten().is_some() {
         return None;
     }
@@ -21847,6 +21850,40 @@ mod tests {
             assert!(there("a/same.txt"), "{case}: the object of the first");
             assert_eq!(there("b/same.txt"), its_folder_moves, "{case}: its own");
         }
+    }
+
+    /// Many synced files have one text and one time, as the licences of packages have. A
+    /// report of a write took the time off the row of one of them, and the user gives it
+    /// another name. Its number finds its row among them all, so it does not take the
+    /// object of another file whose name is gone.
+    #[test]
+    #[cfg_attr(windows, ignore = "no number of a file there yet")]
+    fn a_renamed_file_finds_its_row_among_many_equal_ones_after_a_write() {
+        let mut fixture = Fixture::new();
+        fixture.state_db.keep_the_numbers_of_files(true);
+        let root = fixture.local_root.clone();
+        let at = |name: &str| root.join(name);
+        let (gone, own) = (at("a/same.txt"), at("b/same.txt"));
+        let more = (0..20).map(|nth| at(&format!("{nth}.txt")));
+        let saved_at = SystemTime::now() - Duration::from_secs(60);
+        for file in [gone.clone()].into_iter().chain(more).chain([own.clone()]) {
+            seed_a_file_and_its_object(&mut fixture, &file, b"one text", 60);
+            let open = std::fs::File::options().write(true).open(&file);
+            (open.and_then(|file| file.set_modified(saved_at))).expect("one time");
+            let version = LocalVersion::of(&file.metadata().expect("the file"));
+            (fixture.state_db)
+                .set_sync_index_local_version(&file, version.expect("its version"))
+                .expect("the row knows the file");
+        }
+        (fixture.state_db.compare_the_content_of(&own)).expect("a write is reported");
+        std::fs::rename(&gone, at("a/other.txt")).expect("another file gets a new name");
+        std::fs::rename(&own, at("b/new.txt")).expect("and this one");
+        let intent = fixture.enqueue_and_lease(&at("b/new.txt"), PendingIntentKind::Rename);
+        start(&mut fixture, intent);
+        fixture.run_to_quiescence(32);
+        let there = |name: &str| fixture.cloud_root.join(name).exists();
+        assert!(there("b/new.txt") && !there("b/same.txt"), "its own object");
+        assert!(there("a/same.txt"), "the object of the other file");
     }
 
     /// A move brings an object to a file, its answer is lost, and a retry succeeds. The
