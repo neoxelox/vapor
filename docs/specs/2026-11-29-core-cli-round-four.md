@@ -590,6 +590,8 @@ Vapor cannot know what the user meant, so it keeps the file.
 | D89 | A removal in the cloud takes only the exact object that the row of the sync index names (owner, 2026-12-25). The other choice was to remove what is at the path, and that took files that this device had never seen. The price: when another device replaces a file or a folder by a copy, and the user removed, renamed, or moved the old one here just before, the copy comes back under the old name one time. |
 | D90 | In `two-way`, when a save to the cloud got no answer and the user saved the file again after it, Vapor keeps the newest text for a day or two, also when another device removes the file or gives its name to another one (owner, 2026-12-25). The other choice was to follow the removal at once, and that could lose the newest text. The price: a file that was really removed in that time can come back one time. The user removes it again, and it stays away. It can also happen when both saves arrived and only the answer to the first one was lost. |
 | D91 | When a move in Google Drive got no answer, Vapor keeps what moved, also when the folder that it went into is in the trash by then (owner, 2026-12-25). The other choice was to follow each removal at once, and that could lose a save that another device made a moment before. The price has two parts. A file or a folder can come back although another device removed the folder around it in the same seconds. And an old folder that the user had removed can come back next to the real one, with `~conflict-replaced` in its name. It can hold files that the user had removed from it in the last 30 days, because Google Drive brings them back with the folder. The user removes it again. |
+| D95 | A file leaves this device on the word of the cloud only when its object is gone, or when the path that the object has now stands for it (coordinator, 2026-12-26). Google Drive lets two folders or two files have one name, and Vapor syncs the one that was made first. The files of the other one stay here. When both hold a file of one name, both texts stay. A name that no path can carry, such as one with a `/`, is the same case: the file is alive and comes down nowhere, so it stays (coordinator, 2026-12-26; it left this device before). The other choice was to join the two folders, as Vapor does for two that devices made at the same moment. But a person made this name, so Vapor asks and joins nothing. The price: until one of the two has another name, a file that the user removes here, or moves to another folder, stays in the cloud, in the folder that does not sync, and it comes down again when that folder gets a name of its own. |
+| D96 | An edit of a file whose folder shares its name waits until one of the two folders has another name, and the status says why (coordinator, 2026-12-26). The other choice was to send it up by its path. It would be a new file in the other folder then, next to its own object with the older text. |
 
 ## Design
 
@@ -1267,6 +1269,9 @@ D87 is built 2026-12-24.
   another one.
 
 D89, D90, and D91 are built 2026-12-25.
+
+D95 and D96 are built 2026-12-26 (`docs/architecture/data-flow.md` §Two objects of one
+name in the cloud).
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.

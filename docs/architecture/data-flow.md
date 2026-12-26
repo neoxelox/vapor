@@ -293,7 +293,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    folder, and the mark can stay on a file that a move took out of
    that folder first. So the question about the path is
    `look_for_removal`, which finds such an object under a chain of
-   live folders (`provider-onboarding.md`, the trait table). An object
+   live folders (`provider-onboarding.md`, the trait table). It also asks
+   where the object of the row is before it answers that nothing is there
+   (§Two objects of one name in the cloud). An object
    that no one removed is not deleted on this device. In `two-way`
    the removal takes the file out of the trash, and the local file
    stays. A marked folder stays in the trash, and the removal waits
@@ -3715,6 +3717,41 @@ A move of this device tags the object too, and it writes no content. The provide
 - The device whose upload holds the name keeps the version of the other device. Until that device runs Vapor and its check reads the versions, the version of the other device is only in the version history of the file in Google Drive, which can remove a version after 30 days. A device that sleeps right after its upload keeps the copy waiting for that long.
 - A state database that is set aside takes the stored records, the records of the uploads, and the index rows with it (`state-schema-migrations.md`). The checks that waited are not made, and the engine has no base for a write that left no record. A version that such a write replaced unseen is only in the version history of the file in Google Drive.
 - What stays open is in `docs/tasks/core.md`.
+
+### Two objects of one name in the cloud
+
+Google Drive lets two folders, or two files, in one folder have one name. A person makes such a pair with a rename or a move in the browser. A path stands for one of the two, the one that Drive made first, and Vapor syncs that one. The other one, with everything in it, is on no path: no listing shows it, and it comes down on no device. The user is asked about the name (`unsyncable-name`).
+
+**No text leaves this device for it.** An object of the pair that is on no path is alive. So "no object at the path" is no removal, and another file at the path is no new version. Vapor asks where the object is that the file here synced with, by its id. This is one look for each reader: a removal in the feed, a scan that misses a file, an upload of a synced file, and a download that finds another file at the path. The answers for a file that has nothing at its path (`Provider::look_for_removal`):
+
+- Its object is in the trash, alone or with a folder above it, it is gone for good, or it is out of the cloud root: the removal goes on.
+- It is alive, and the path that it has now stands for it: somebody moved it (`RemovalLook::Moved`). The removal at the old path goes on, and the file is at the new one. When this device has no room there, because a folder has that name here or a file has the name of the folder, the file stays at the old path. The next whole scan asks again.
+- It is alive, and no path stands for it (`RemovalLook::Shadowed`): the file here stays where it is, with its row. Another object has its name, or the name of a folder above it. Or its new name is one that no path can carry, such as one with a `/`.
+- No answer: the removal waits and looks again, as for each look that fails.
+
+When another file is at the path, and the object of the file here is alive with no path of its own (`Provider::is_shadowed`), both texts stay: the file here becomes a conflict copy, and the other one comes down under the name. A file that somebody takes back out of the trash is such another file, when the user made a new one of its name since. Two equal texts make no copy, and the row is the one of the object that has the path from then on.
+
+A folder and a file can have one name too. The one that is here stays, and the other one does not come down.
+
+A folder here can hold files of both folders. The rows of those that have no path carry a mark (`displaced_id` is their own id then). A look sets it, and so does the moment in which a folder here gets the id of another cloud folder. A listing takes it off each file that is in that folder. When the cloud removes the folder that has the path, no file with a mark goes. In `pull-only` each file of such a folder gets a removal of its own, which asks where its object is, and the folder goes with a later scan.
+
+A scan and the feed give the row the id of the object that has the path. The row keeps the id that it had as well (`sync_index.displaced_id`), until the two sides are compared or that object has the path again.
+
+This holds in `two-way`. A `pull-only` profile removes no file for a name either, and a file that has the path replaces the one here, as each file of the cloud does there. In `push-only` nothing here goes on the word of the cloud: the names of this device hold, so a folder that got the name of another one gets its own name back.
+
+**What a user sees.** A folder `docs` syncs, and somebody gives an older folder the name `docs`. The older one comes down into `docs` here, and the files that were in `docs` stay next to its files. When the folder that got the name is the younger one, it stays here under its old name, and `docs` does not change. Until one of the two has another name:
+
+- An edit of a file that stays so waits, with a reason in the status (`CLOUD_NAME_WAIT_REASON`). By its path it would go up as a new file next to its own object. When the other entry is a folder that an ignore rule hides, the edit ends with the question about that folder, as each edit there does. The wait looks again after one minute, and then after longer times up to 30 minutes. It counts no try. When the folder of the file itself gets the free name, the edit and the new name meet: the edit goes up under the old path as a new file, and the older text comes down under the new name, as for each save that meets a new name.
+- A file that both folders have with one text is the one of the folder that has the path, as after a copy of a whole folder. An edit of it goes into that one at once.
+- A new file in `docs` goes into the folder that has the path.
+- A file that the user removes here, or moves to another folder, stays in the cloud, in the folder that does not sync. Nothing is at its path there, so nothing is removed. It comes down again when that folder gets a name of its own.
+- A file that somebody removes from that folder in the cloud goes here with the next whole scan, at most 24 hours later. The feed gives no path for it.
+- Each device makes its own conflict copies, one for each file that both folders have with two texts. So two folders with 300 such files give 300 copies on each device.
+- The question comes with the listing that shows both, mostly at once. For a folder or a file that Vapor did not know before, it can come only with the next whole scan. When Vapor made both, and the later one less than 10 minutes ago, it comes with the next whole scan ("A listing while the pair is young", below).
+
+**The end.** With one of the two under a free name, both have a path. Edits and new files sync again. The feed names only the object that got the new name, so what somebody changed in the other folder meanwhile can come with the next whole scan, and the question ends with that scan too. A folder here that also holds files of the second one is not renamed in one step: only the files of the folder that got the free name go there. A listing that shows a file at its own path again takes the id of the other folder off the folders above it, so a later rename of that one takes nothing of this folder along. And a file that goes because its object has a new path is brought down there at once. A row that knows no id of its object cannot ask, and its file goes as before.
+
+**Cost.** Nothing for an upload, an edit, a rename, or a removal of this device. A removal that the feed told of costs nothing more. For one that a scan finds, the request with the id takes the place of the one for the trash. A file that is alive under another path costs one lookup more. One that no path stands for costs two requests for each folder above it, and the other files of its folder use that answer for one minute.
 
 ### The check after a Google Drive create
 

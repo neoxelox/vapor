@@ -1532,6 +1532,7 @@ impl FilesystemProvider {
                     name: dir_entry.file_name().to_string_lossy().into_owned(),
                     reason: "its name is not valid UTF-8, which the sync path model cannot carry"
                         .to_string(),
+                    shared_by: None,
                 });
                 continue;
             };
@@ -1572,6 +1573,7 @@ impl FilesystemProvider {
                     reason:
                         "its name has a backslash in it, which the sync path model cannot carry"
                             .to_string(),
+                    shared_by: None,
                 });
                 continue;
             };

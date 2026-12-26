@@ -3110,7 +3110,7 @@ fn a_look_for_a_removal_in_a_folder_that_the_merge_has_not_moved_waits_for_the_m
     );
     transport.push_response(200, nothing_listed());
     let waits = provider
-        .look_for_removal(&RemotePath::new("docs/inner/x.txt").expect("path"))
+        .look_for_removal(&RemotePath::new("docs/inner/x.txt").expect("path"), None)
         .expect_err("no answer before the merge is done");
     assert_eq!(
         waits.kind,

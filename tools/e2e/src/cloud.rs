@@ -341,12 +341,15 @@ impl CloudSide {
     pub fn bring_back_if_hidden(&self, path: &str) -> Result<bool, Failure> {
         let remote_path = Self::path(path)?;
         self.patiently(&format!("look for a removal of {path}"), |_| {
-            match self.provider.look_for_removal(&remote_path)? {
+            match self.provider.look_for_removal(&remote_path, None)? {
                 RemovalLook::Hidden(_) => {
                     self.provider.restore_hidden(&remote_path)?;
                     Ok(true)
                 }
-                RemovalLook::Present(_) | RemovalLook::Absent => Ok(false),
+                RemovalLook::Present(_)
+                | RemovalLook::Absent
+                | RemovalLook::Moved(_)
+                | RemovalLook::Shadowed => Ok(false),
             }
         })
     }
