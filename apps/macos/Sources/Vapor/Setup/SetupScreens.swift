@@ -51,12 +51,38 @@ struct ProviderScreen: View {
       }
       .accessibilityElement(children: .contain)
     } else if setup.flow.failure == nil {
-      HStack(spacing: Design.Space.small) {
-        ProgressView().controlSize(.small)
-        Text(viewModel.localized("setup_provider_reading"))
-          .foregroundStyle(Color.vaporSecondary)
+      // The cards stand there from the first frame, so that the window does
+      // not grow under the pointer when the list comes.
+      HStack(alignment: .top, spacing: Design.Space.medium) {
+        ForEach(0..<2, id: \.self) { _ in
+          words(" ", detail: " ") { Color.clear.frame(width: Self.icon, height: Self.icon) }
+            .tile()
+        }
       }
+      .accessibilityElement()
+      .accessibilityLabel(viewModel.localized("setup_provider_reading"))
     }
+  }
+
+  private static let icon: CGFloat = 52
+
+  private func words(
+    _ title: String, detail: String, @ViewBuilder icon: () -> some View
+  ) -> some View {
+    VStack(spacing: 2) {
+      icon()
+        .padding(.bottom, 10)
+      Text(title)
+        .font(.system(size: 14, weight: .semibold))
+      Text(detail)
+        .font(Design.Font.note)
+        .foregroundStyle(Color.vaporSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .multilineTextAlignment(.center)
+    .padding(.vertical, 20)
+    .padding(.horizontal, Design.Space.medium)
+    .frame(maxWidth: .infinity)
   }
 
   private func card(of provider: ProviderChoice) -> some View {
@@ -66,20 +92,12 @@ struct ProviderScreen: View {
     return Button {
       setup.choose(provider: provider.id)
     } label: {
-      VStack(spacing: 2) {
-        ProviderIcon(kind: provider.id, size: 52, isSelected: isChosen)
-          .padding(.bottom, 10)
-        Text(viewModel.providerName(forKind: provider.id))
-          .font(.system(size: 14, weight: .semibold))
-        Text(detail(of: provider, isCurrent: isCurrent))
-          .font(Design.Font.note)
-          .foregroundStyle(Color.vaporSecondary)
-          .fixedSize(horizontal: false, vertical: true)
+      words(
+        viewModel.providerName(forKind: provider.id),
+        detail: detail(of: provider, isCurrent: isCurrent)
+      ) {
+        ProviderIcon(kind: provider.id, size: Self.icon, isSelected: isChosen)
       }
-      .multilineTextAlignment(.center)
-      .padding(.vertical, 20)
-      .padding(.horizontal, Design.Space.medium)
-      .frame(maxWidth: .infinity)
     }
     .buttonStyle(CardButtonStyle(isSelected: isChosen))
     .opacity(isEnabled ? 1 : 0.5)
