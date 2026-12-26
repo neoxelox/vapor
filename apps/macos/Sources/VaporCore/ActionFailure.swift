@@ -30,6 +30,7 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   case changeFolder
   case signOut
   case removeProfile
+  case exportStats
 
   /// The catalog key of the sentence that says what did not happen. Its
   /// one argument is the reason.
@@ -47,6 +48,8 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_resume_format"
     case .syncNow:
       return "action_failed_sync_now_format"
+    case .exportStats:
+      return "action_failed_export_format"
     case .restart:
       return "action_failed_restart_format"
     case .signIn:

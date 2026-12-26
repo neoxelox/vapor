@@ -1,13 +1,13 @@
 import Foundation
 import VaporCore
 
-/// The Profiles tab of the Settings window: the name, the switch, the
-/// account, the folders, the mode, and the removal of each profile.
+/// The profiles in Settings: the name, the switch, the account, the
+/// folders, the mode, and the removal of each one.
 ///
-/// The providers are read once while the window is open, and the account
-/// of a profile once, when the tab shows it first and again after a
+/// The providers are read once while Settings is on the screen, and the
+/// account of a profile once, when its page shows first and again after a
 /// sign-in, a sign-out, or a change of its provider. The removals that
-/// are not over are read when the tab comes on the screen and with each
+/// are not over are read when Settings comes on the screen and with each
 /// look at the daemon while one is open, because the end of a removal does
 /// not change `vapor.json`.
 ///
@@ -22,13 +22,13 @@ extension AppShellViewModel {
   static let accountsQueue = DispatchQueue(
     label: "sh.arn.vapor.accounts", qos: .userInitiated, attributes: .concurrent)
 
-  /// The profiles that the tab lists, in their order in `vapor.json`.
+  /// The profiles that Settings lists, in their order in `vapor.json`.
   public var settingsProfiles: [SyncProfile] {
     profileSelection.profiles ?? []
   }
 
-  /// The profile that the tab shows: the one that the user selected, or
-  /// the first one. `nil` while the tab shows the last removal.
+  /// The profile whose page is open or was open last, or the first one.
+  /// `nil` while Settings shows the last removal.
   public var settingsProfile: SyncProfile? {
     let profiles = settingsProfiles
     if let selected = profiles.first(where: { $0.id == profilesPane.selectedID }) {
@@ -37,36 +37,45 @@ extension AppShellViewModel {
     return profilesPane.removed == nil ? profiles.first : nil
   }
 
-  public func profilesTabAppeared() {
+  /// Settings shows the file as it is now, and not as the last read of
+  /// the daemon found it. While an uninstall runs, it shows what the app
+  /// read last.
+  public func settingsAppeared() {
+    settingsListAppeared()
     profilesPane.isOnScreen = true
     readRemovals()
     readProviders()
   }
 
-  public func profilesTabDisappeared() {
-    profilesPane.isOnScreen = false
+  /// The list of the profiles is on the screen. It comes with a read of the
+  /// daemon, so a file that changed since the last one starts another: a
+  /// profile that a terminal added shows at once.
+  public func settingsListAppeared() {
+    guard mayUseTheRuntimeDirectory, configurationStore.hasChangedSinceTheLastRead else {
+      return
+    }
+    // The end of an issue starts a read of its own.
+    if !readChangedConfiguration() {
+      refresh()
+    }
   }
 
-  /// The window shows the file as it is now, and not as the last read of
-  /// the daemon found it. While an uninstall runs, it shows what the app
-  /// read last.
-  public func settingsWindowOpened() {
-    isSettingsWindowOpen = true
-    readChangedConfiguration()
+  /// The way back from a page of Settings. A second click can come while the
+  /// page slides away, and it finds nothing to leave.
+  public func leaveSettingsPage() {
+    _ = settingsPath.popLast()
   }
 
-  /// The window closed: what it read is old the next time it opens. The
-  /// confirmations and the mirror counts come from the daemon, and stay.
-  public func settingsWindowClosed() {
+  /// Settings is gone from the screen: what it read is old the next time.
+  /// The confirmations and the mirror counts come from the daemon, and
+  /// stay.
+  public func settingsDisappeared() {
     var pane = ProfilesPane()
     pane.confirmations = profilesPane.confirmations
     pane.returnedConfirmations = profilesPane.returnedConfirmations
     pane.mirrors = profilesPane.mirrors
     profilesPane = pane
     clearProfileFailure()
-    isSettingsWindowOpen = false
-    goOnWithUpdate()
-    leaveDockWithLastWindow()
   }
 
   public func selectSettingsProfile(_ id: SyncProfile.ID?) {
@@ -78,7 +87,7 @@ extension AppShellViewModel {
 
   // MARK: The account
 
-  /// What the tab says about the account of `profile`.
+  /// What Settings says about the account of `profile`.
   public func account(of profile: SyncProfile) -> ProfilesPane.Account {
     guard let providers = profilesPane.providers else {
       return profilesPane.providersFailure.map { .failed(reason: $0) } ?? .reading
@@ -117,12 +126,13 @@ extension AppShellViewModel {
     }
   }
 
-  /// Reads the account of the profile that the tab shows, when nothing
+  /// Reads the account of the profile whose page is open, when nothing
   /// read it yet. Each look at the daemon asks, because the list of the
   /// profiles can come after the providers.
   private func readAccountOfSettingsProfile() {
     guard mayUseTheRuntimeDirectory, profilesPane.isOnScreen, let profile = settingsProfile,
-      profilesPane.providers != nil, account(of: profile) == .reading,
+      profile.id == profilesPane.selectedID, profilesPane.providers != nil,
+      account(of: profile) == .reading,
       profilesPane.accounts[profile.id] == nil
     else {
       return
@@ -173,7 +183,7 @@ extension AppShellViewModel {
     }
   }
 
-  /// A sign-in or a sign-out changed the account: the tab reads it again
+  /// A sign-in or a sign-out changed the account: the page reads it again
   /// when it shows the profile.
   func accountChanged(of profile: String) {
     profilesPane.forgetAccount(of: profile)
@@ -205,6 +215,25 @@ extension AppShellViewModel {
     default:
       return mode
     }
+  }
+
+  /// One sentence about a mode.
+  public func modeDetail(_ mode: String, providerKind: String?) -> String {
+    switch mode {
+    case VaporConstants.SyncModes.pullOnly:
+      localized("setup_mode_pull_only_detail", forKind: providerKind)
+    case VaporConstants.SyncModes.pushOnly:
+      localized("setup_mode_push_only_detail", forKind: providerKind)
+    default: localized("setup_mode_two_way_detail")
+    }
+  }
+
+  /// The question before a one-way mode, by the folder that becomes a
+  /// copy.
+  public func mirrorQuestion(_ mode: String, providerKind: String) -> String {
+    localized(
+      mode == VaporConstants.SyncModes.pullOnly ? "mirror_pull_title" : "mirror_push_title",
+      forKind: providerKind)
   }
 
   // MARK: The changes
@@ -277,7 +306,7 @@ extension AppShellViewModel {
     )
   }
 
-  /// The confirmation that a change returned waits in the tab until the
+  /// The confirmation that a change returned waits in the page until the
   /// daemon lists it. A profile that is in `two-way` waits for none.
   func takeConfirmation(of change: ProfileChange) {
     let id = change.profile.id
@@ -353,7 +382,7 @@ extension AppShellViewModel {
   ) {
     profilesPane.end(profile.id)
     // An answer that comes after the user went on would take the place
-    // of another alert, or open on a tab that the user left.
+    // of another alert, or open on a page that the user left.
     guard profilesPane.isOnScreen, profilesPane.question == nil else {
       logger.info(
         "A check of another folder ended after the tab went on",
@@ -397,9 +426,9 @@ extension AppShellViewModel {
     }
   }
 
-  // MARK: The questions of the tab
+  // MARK: The questions of the page
 
-  /// The user chose the destructive answer of what the tab asked.
+  /// The user chose the destructive answer of what the page asked.
   public func confirmProfileQuestion() {
     guard let question = profilesPane.question else {
       return
@@ -420,7 +449,7 @@ extension AppShellViewModel {
   }
 
   /// Cancel leaves the profile as it is. One that waits for its
-  /// confirmation keeps waiting, and the tab offers both ways out.
+  /// confirmation keeps waiting, and the page offers both ways out.
   public func cancelProfileQuestion() {
     profilesPane.question = nil
   }
@@ -498,7 +527,7 @@ extension AppShellViewModel {
   /// Where the files of a removed profile stay. A folder that nobody
   /// knows any more is left out.
   public func whereFilesStay(after removed: RemovedProfile) -> String {
-    switch (removed.localRoot, removed.cloudRoot) {
+    switch (removed.localRoot.map(Self.name(of:)), removed.cloudRoot.map(Self.name(of:))) {
     case (let local?, let cloud?):
       localized("profiles_settings_removed_files_format", local, cloud)
     case (let folder?, nil), (nil, let folder?):

@@ -398,13 +398,13 @@ file, so it holds the profile instead of failing work
   show a hold of a sync folder, a one-way hold, or a cloud folder
   not reached yet, and after it the ask for a sign-in; sync stays
   paused (`docs/tasks/core.md`). In the macOS app the menu bar mark turns orange, and
-  the Overview shows the notice with a Sign In button for each profile
-  on hold. The menu names the provider in an item that opens the window
-  at that notice. The button runs `vapor auth login --profile <id>
+  Home of each profile on hold says "Sign in to Google Drive" and has the
+  button of the provider. The menu names the provider in an action that
+  opens the window at that button. The button runs `vapor auth login --profile <id>
   --browser` from the bundled CLI. When that command fails, its reason
   shows under the button, such as a login keychain
   that is locked.
-- **Sign In Again.** The button stays active while the browser has the
+- **Another sign-in.** The button stays active while the browser has the
   consent page. A press ends the command that waits and starts a new
   one, with a new page. The page of the ended command then leads to a
   refused connection, and only the newest page signs in. Each command

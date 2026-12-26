@@ -151,6 +151,8 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// Why the install is in `syncState`, in the words of the daemon or of
   /// the CLI (English). `nil` when they give no reason.
   public var syncDetail: String?
+  /// What the state comes from, `nil` when no code says it.
+  public var cause: StateCause?
   /// Each profile that is switched on, in the order of the daemon. One
   /// that the daemon does not speak for now has the state of the
   /// install.
@@ -170,10 +172,6 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// (`vapor decisions list`): a conflict, a missing or replaced sync
   /// root, a file that changed type.
   public var decisions: UInt64
-  /// A scan is queued and has not started. The daemon gives the reason,
-  /// which is in `syncDetail`: sync is suspended, the ignore rules are
-  /// not read yet, or a folder that took a burst settles first.
-  public var scanIsWaiting: Bool
   /// The whole-scope scan holds the reconcile permit right now.
   public var scanIsRunning: Bool
   /// Profiles whose provider refused the sign-in (an expired or revoked
@@ -209,13 +207,13 @@ public struct AppShellState: Equatable, Codable, Sendable {
     crashLoopPaused: Bool = false,
     loginItemRequiresApproval: Bool = false,
     syncDetail: String? = nil,
+    cause: StateCause? = nil,
     profiles: [ProfileState] = [],
     unnamedProfileState: SyncSurfaceState = .checking,
     daemonIsReachable: Bool = false,
     serviceIsStopped: Bool = false,
     restartRequired: String? = nil,
     decisions: UInt64 = 0,
-    scanIsWaiting: Bool = false,
     scanIsRunning: Bool = false,
     signInRequired: [SignInRequest] = [],
     signIns: [String: SignInProgress] = [:],
@@ -238,13 +236,13 @@ public struct AppShellState: Equatable, Codable, Sendable {
     self.crashLoopPaused = crashLoopPaused
     self.loginItemRequiresApproval = loginItemRequiresApproval
     self.syncDetail = syncDetail
+    self.cause = cause
     self.profiles = profiles
     self.unnamedProfileState = unnamedProfileState
     self.daemonIsReachable = daemonIsReachable
     self.serviceIsStopped = serviceIsStopped
     self.restartRequired = restartRequired
     self.decisions = decisions
-    self.scanIsWaiting = scanIsWaiting
     self.scanIsRunning = scanIsRunning
     self.signInRequired = signInRequired
     self.signIns = signIns
@@ -274,11 +272,6 @@ public struct AppShellState: Equatable, Codable, Sendable {
     configurationIssuePath != nil
   }
 
-  /// A scan waits until sync resumes. No other wait does.
-  public var scanWaitsForResume: Bool {
-    scanIsWaiting && syncState == .suspended
-  }
-
   /// A restart can bring the daemon up: there is a background service,
   /// and no crash-loop pause holds its start back.
   public var canRestart: Bool {
@@ -289,6 +282,37 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// several are in it.
   public var worstProfile: ProfileState? {
     ProfileState.worst(of: profiles)
+  }
+
+  /// The same state as one profile sees it. What is of the whole install
+  /// stays: a settings file that does not parse, a service that does not
+  /// run, and an error that no profile explains.
+  public func narrowed(to id: ProfileState.ID) -> AppShellState {
+    guard daemonIsReachable, !hasConfigurationIssue, !crashLoopPaused,
+      syncState != .error || worstProfile?.syncState == .error, !profiles.isEmpty
+    else {
+      return self
+    }
+    var narrowed = self
+    guard let profile = profiles.first(where: { $0.id == id }) else {
+      // The daemon takes it in a moment, and what it says of the others is
+      // not about this one.
+      narrowed.profiles = []
+      narrowed.syncState = unnamedProfileState
+      narrowed.syncDetail = nil
+      narrowed.cause = nil
+      narrowed.signInRequired = []
+      narrowed.decisions = 0
+      return narrowed
+    }
+    narrowed.profiles = [profile]
+    narrowed.syncState = profile.syncState
+    narrowed.syncDetail = profile.reason
+    narrowed.cause = profile.cause
+    narrowed.signInRequired.removeAll { $0.profileId != id }
+    // The question of another profile is not one of this one.
+    narrowed.decisions = profile.syncState == .needsYou ? decisions : 0
+    return narrowed
   }
 
   /// The profiles differ, so a word about the install has to say which

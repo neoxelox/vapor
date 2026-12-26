@@ -1,5 +1,14 @@
 import VaporCore
 
+/// How far a sync is that the user asked for by hand.
+enum AskedSync {
+  case none
+  /// The command runs. A read of the daemon that ends now began before it.
+  case isSent
+  /// The daemon took it, and the reads that follow say when its scan ended.
+  case isTaken
+}
+
 /// What the user asks of the running daemon.
 extension AppShellViewModel {
   /// The user's on-demand sync, of one profile or of all of them when
@@ -14,7 +23,23 @@ extension AppShellViewModel {
       waited >= VaporConstants.Daemon.followUpFirstDelaySeconds
         && reading.isSettled && reading.status?.scanIsRunning != true
     }
-    perform(.syncNow, profile: profile, until: scanEnded) { try $0.reconcile(profile: profile) }
+    askedSync = .isSent
+    perform(.syncNow, profile: profile, until: scanEnded) {
+      try $0.reconcile(profile: profile)
+    } completion: { [weak self] result in
+      self?.askedSync = (try? result.get()) == nil ? .none : .isTaken
+    }
+  }
+
+  /// A sync that the user asked for by hand runs.
+  public var asksForSync: Bool { askedSync != .none }
+
+  /// The last of the reads that follow an action has come. A scan of many
+  /// files can go on after it, and the state of the daemon shows that.
+  func endAskedSync(isFollowedUp: Bool) {
+    if askedSync == .isTaken, !isFollowedUp {
+      askedSync = .none
+    }
   }
 
   /// Holds sync until the user resumes it, of one profile or of all of
@@ -32,6 +57,29 @@ extension AppShellViewModel {
     perform(.resume, profile: profile, until: Self.isPaused(false, profile: profile)) {
       try $0.resume(profile: profile)
     }
+  }
+
+  /// The buttons of Home.
+  public func syncHome() { syncNow(profile: homeProfileID) }
+  public func pauseHome() { pauseSync(profile: homeProfileID) }
+  public func resumeHome() { resumeSync(profile: homeProfileID) }
+
+  /// Home pauses the profile that it shows and no other one.
+  public var homePausesOneOfSeveral: Bool { homeProfileID != nil }
+
+  /// What the pause button of Home does, with the name of the profile when
+  /// there is more than one.
+  public var homePauseTitle: String {
+    pauseTitle(
+      isPaused: homeState.isPaused, profile: homePausesOneOfSeveral ? selectedProfile : nil)
+  }
+
+  /// With `nil` there is one profile, and nobody has to say which one.
+  func pauseTitle(isPaused: Bool, profile: SyncProfile?) -> String {
+    guard let profile else {
+      return localized(isPaused ? "menubar_resume" : "menubar_pause")
+    }
+    return localized(isPaused ? "home_resume_format" : "home_pause_format", profile.name)
   }
 
   /// The daemon takes a pause and a resume a moment after it accepted
@@ -61,7 +109,7 @@ extension AppShellViewModel {
   }
 
   /// Stop and start the daemon. Offered whenever the daemon reports a
-  /// restart-required configuration change, and always in Diagnostics
+  /// restart-required configuration change, and always on the page Help
   /// while `AppShellState.canRestart` holds. With auto-launch off there is
   /// no service to restart; the CLI says so, and the read after it shows
   /// the daemon as stopped rather than failed.

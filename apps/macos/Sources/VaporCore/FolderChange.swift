@@ -83,7 +83,7 @@ public struct FolderChange: Equatable, Sendable {
       words.append(CatalogSentence("profiles_settings_change_makes_format", path))
     }
     if Modes.isOneWay(mode) {
-      words.append(CatalogSentence("profiles_settings_change_mirror_waits_format", mode))
+      words.append(CatalogSentence("profiles_settings_change_mirror_waits"))
     } else if asks {
       words.append(CatalogSentence("profiles_settings_change_keeps_both"))
     } else {

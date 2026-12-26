@@ -1,0 +1,96 @@
+import AppKit
+import SwiftUI
+
+/// Every colour of the app, for both themes, with the one thing it is
+/// for. No view spells a colour of its own.
+///
+/// The greys are matte steps with a trace of warmth, so that they go with
+/// the accent. Depth comes from the step between two of them and from a
+/// hairline, never from glass or gloss. The accent is the one button that
+/// matters, what a person selected or switched on, what needs the user, and
+/// the one important part of a chart.
+extension Color {
+  /// The window and the sidebar.
+  static let vaporSurface = theme(light: 0xF2F1F0, dark: 0x080707)
+  /// The page, which lies on the surface.
+  static let vaporPanel = theme(light: 0xFFFEFD, dark: 0x111110)
+  /// A tile and a box of rows, which lie on the page.
+  static let vaporTile = theme(light: 0xF7F5F4, dark: 0x1D1C1B)
+  /// A button, and what the pointer is over.
+  static let vaporRaised = theme(light: 0xECEBEA, dark: 0x282727)
+  static let vaporPressed = theme(light: 0xDAD9D8, dark: 0x353433)
+  static let vaporLine = theme(
+    light: 0xE5E4E3, dark: 0x2B2A29, highContrastLight: 0x7E7D7C, highContrastDark: 0x91908F)
+  /// An empty track, a dot, and an arrow at the end of a row.
+  static let vaporFaint = theme(
+    light: 0xC8C7C6, dark: 0x504F4F, highContrastLight: 0x656464, highContrastDark: 0xA7A6A5)
+  static let vaporIcon = theme(
+    light: 0x7E7D7C, dark: 0x91908F, highContrastLight: 0x363534, highContrastDark: 0xDFDEDD)
+  /// The line under a title.
+  static let vaporSecondary = theme(
+    light: 0x656464, dark: 0xA7A6A5, highContrastLight: 0x363534, highContrastDark: 0xDFDEDD)
+  static let vaporText = theme(
+    light: 0x1A1919, dark: 0xEEECEB, highContrastLight: 0x000000, highContrastDark: 0xFFFFFF)
+  /// A row of the sidebar that is not selected.
+  static let vaporRowText = theme(
+    light: 0x444342, dark: 0xC0BFBE, highContrastLight: 0x000000, highContrastDark: 0xFFFFFF)
+
+  /// The value of now in a chart.
+  static let vaporChart = theme(light: 0x363534, dark: 0xDFDEDD)
+  /// The other values of a chart.
+  static let vaporChartQuiet = theme(
+    light: 0x8D8C8B, dark: 0x878685, highContrastLight: 0x656464, highContrastDark: 0xA7A6A5)
+
+  /// The brand colour, as the fill under `vaporOnAccent`. White has 3.3 to
+  /// 1 on it, and 5.4 to 1 on the one for more contrast.
+  static let vaporAccent = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      isHighContrast(appearance) ? color(0xC23B00) : .vaporPrimary
+    })
+  static let vaporAccentPressed = theme(
+    light: 0xE64700, dark: 0xFF6A26, highContrastLight: 0x9E3000, highContrastDark: 0x9E3000)
+  static let vaporOnAccent = Color.white
+  /// Lies over the ground of what a person selected. Text keeps its colour
+  /// on it.
+  static let vaporAccentTint = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      return NSColor.vaporPrimary.withAlphaComponent(isDark ? 0.17 : 0.1)
+    })
+  /// The accent as a small sign or a number.
+  static let vaporAccentText = theme(
+    light: 0xC23B00, dark: 0xFF6E30, highContrastLight: 0x9E3000, highContrastDark: 0xFF9466)
+  /// The mark in the menu bar when an error keeps files from syncing.
+  static let vaporErrorOnLight = Color(nsColor: color(0xD9202B))
+  static let vaporErrorOnDark = Color(nsColor: color(0xFF4A50))
+  static let vaporError = theme(light: 0xD9202B, dark: 0xFF4A50)
+  /// Only before something that nobody can undo.
+  static let vaporLoss = theme(
+    light: 0xC4262E, dark: 0xFF5C61, highContrastLight: 0x9C141C, highContrastDark: 0xFF8A8D)
+
+  private static func theme(
+    light: Int, dark: Int, highContrastLight: Int? = nil, highContrastDark: Int? = nil
+  ) -> Color {
+    Color(
+      nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        return isHighContrast(appearance)
+          ? color(isDark ? highContrastDark ?? dark : highContrastLight ?? light)
+          : color(isDark ? dark : light)
+      })
+  }
+
+  /// "Increase contrast" in the settings of macOS.
+  private static func isHighContrast(_ appearance: NSAppearance) -> Bool {
+    let match = appearance.bestMatch(from: [
+      .aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
+    ])
+    return match == .accessibilityHighContrastAqua || match == .accessibilityHighContrastDarkAqua
+  }
+
+  private static func color(_ value: Int) -> NSColor {
+    NSColor(
+      srgbRed: CGFloat(value >> 16 & 0xFF) / 255, green: CGFloat(value >> 8 & 0xFF) / 255,
+      blue: CGFloat(value & 0xFF) / 255, alpha: 1)
+  }
+}

@@ -1,0 +1,323 @@
+import Foundation
+import VaporCore
+
+/// What the app says about a state: a few large words, and at most one
+/// sentence under them.
+public struct Headline: Equatable, Sendable {
+  public var title: String
+  public var detail: String?
+
+  public init(title: String, detail: String? = nil) {
+    self.title = title
+    self.detail = detail
+  }
+
+  /// One sentence for assistive tools.
+  public var spoken: String {
+    detail.map { "\(title). \($0)" } ?? title
+  }
+}
+
+/// What one click does about the state of the install.
+public enum HeadlineAction: Equatable, Sendable {
+  /// The action that the menu offers too.
+  case state(StateAction)
+  case resume
+  /// The page with the files that cannot sync and what sync does now.
+  case showHelp
+  case showSettingsFile
+  case openSettings
+
+  /// The person has to do it before sync goes on.
+  public var isNeeded: Bool {
+    switch self {
+    case .state, .showSettingsFile: true
+    case .resume, .showHelp, .openSettings: false
+    }
+  }
+}
+
+/// How the Vapor mark looks. It has no sign: its colour, its light, and its
+/// movement say the state, and the words next to it name it.
+public enum MarkMood: Equatable, Sendable, CaseIterable {
+  /// All is well.
+  case calm
+  case moving
+  /// Somebody has to do something: a light breathes behind the mark.
+  case needsYou
+  /// Red.
+  case error
+  /// Grey: a pause, and a cloud that is out of reach.
+  case still
+  /// A pale grey: sync is off.
+  case off
+
+  init(_ syncState: SyncSurfaceState) {
+    switch syncState {
+    case .idle, .filesCannotSync: self = .calm
+    case .checking, .throttled, .syncing: self = .moving
+    case .needsYou, .notSetUp: self = .needsYou
+    case .error, .folderNotFound: self = .error
+    case .paused, .suspended: self = .still
+    case .turnedOff, .stopped: self = .off
+    }
+  }
+}
+
+/// The short words of the app for each state. The daemon and the CLI word
+/// a state for a terminal, in English and with their own names for things,
+/// so the app says it by the state and its cause. Their words stay on the
+/// page Help.
+extension AppShellViewModel {
+  /// The state of the whole install.
+  public var headline: Headline { headline(of: state) }
+
+  /// `state` is the one of the install, or `homeState`.
+  public func headline(of state: AppShellState) -> Headline {
+    guard !state.hasConfigurationIssue else {
+      return Headline(
+        title: localized("headline_settings_file"),
+        detail: localized("headline_settings_file_detail"))
+    }
+    return headline(
+      of: state.syncState, cause: state.cause, blockedFiles: state.blockedFiles,
+      providerKind: state.worstProfile?.providerKind)
+  }
+
+  public func headlineAction(of state: AppShellState) -> HeadlineAction? {
+    if state.hasConfigurationIssue {
+      return .showSettingsFile
+    }
+    if let action = state.stateAction {
+      return .state(action)
+    }
+    switch state.syncState {
+    case .paused: return .resume
+    case .error, .filesCannotSync: return .showHelp
+    case .turnedOff: return .openSettings
+    case .folderNotFound, .needsYou, .suspended, .checking, .throttled, .syncing, .idle,
+      .notSetUp, .stopped:
+      return nil
+    }
+  }
+
+  /// The title of the button of an action of `state`.
+  public func title(of action: HeadlineAction, in state: AppShellState) -> String {
+    switch action {
+    case .state(let action): title(of: action, in: state, inMenu: false)
+    case .resume: localized("home_resume")
+    case .showHelp:
+      localized(state.syncState == .filesCannotSync ? "home_show_files" : "home_see_why")
+    case .showSettingsFile: localized("home_show_settings_file")
+    case .openSettings: localized("home_open_settings")
+    }
+  }
+
+  /// `inMenu` is for the menu of the menu bar item, which has no other
+  /// words around the title.
+  func title(of action: StateAction, in state: AppShellState, inMenu: Bool) -> String {
+    switch action {
+    case .showQuestion:
+      if case .question(VaporConstants.Decision.conflict, _, 1)? = state.cause {
+        return localized("home_choose_version")
+      }
+      return localized("menubar_show_question")
+    case .signIn:
+      return inMenu
+        ? localized(
+          "menubar_sign_in_format", state.worstProfile?.providerName ?? state.providerName)
+        : localized("sign_in_button")
+    case .acknowledgeCrashLoop:
+      return localized("menubar_acknowledge_crash_loop_pause")
+    case .start, .turnOnStartAtLogin:
+      return localized(inMenu ? "menubar_start_sync" : "home_turn_on")
+    case .setUp:
+      return localized("setup_open")
+    }
+  }
+
+  // MARK: The mark
+
+  public func markMood(of state: AppShellState) -> MarkMood {
+    state.cause == .cloudIsAway ? .still : MarkMood(state.syncState)
+  }
+
+  // MARK: The words
+
+  private func headline(
+    of syncState: SyncSurfaceState, cause: StateCause?, blockedFiles: UInt64?,
+    providerKind: String?
+  ) -> Headline {
+    if cause == .cloudIsAway, syncState != .filesCannotSync {
+      return Headline(
+        title: localized("headline_cloud_away", forKind: providerKind),
+        detail: localized("headline_cloud_away_detail"))
+    }
+    switch syncState {
+    case .idle:
+      return Headline(title: label(of: syncState, blockedFiles: nil))
+    case .syncing:
+      return Headline(title: progress(cause))
+    case .throttled:
+      return Headline(title: progress(cause), detail: localized("headline_going_easy"))
+    case .filesCannotSync:
+      return Headline(
+        title: label(of: syncState, blockedFiles: blockedFiles),
+        detail: cause == .cloudIsAway
+          ? localized("headline_cloud_away", forKind: providerKind)
+          : localized("sync_state_files_cannot_sync_detail"))
+    case .needsYou:
+      return headlineForTheUser(cause, providerKind: providerKind)
+    case .folderNotFound:
+      return headlineOfAFolder(cause)
+    case .error:
+      if case .failed(let count)? = cause {
+        return Headline(
+          title: count == 1
+            ? localized("headline_failed_one") : localized("headline_failed_format", Int64(count)),
+          detail: localized("headline_failed_detail"))
+      }
+      return words("sync_state_error")
+    case .checking:
+      if case .startsAgain(let seconds)? = cause {
+        return Headline(
+          title: localized("sync_state_checking_label"),
+          detail: localized("sync_state_start_waits_detail_format", seconds))
+      }
+      return words("sync_state_checking")
+    case .paused: return words("sync_state_paused")
+    case .suspended: return words("sync_state_suspended")
+    case .notSetUp: return words("headline_welcome")
+    case .turnedOff: return words("sync_state_turned_off")
+    case .stopped:
+      guard cause == .startAtLoginIsOff else {
+        return words("sync_state_stopped")
+      }
+      return Headline(
+        title: localized("sync_state_stopped_label"),
+        detail: localized("sync_state_stopped_start_at_login_off_detail"))
+    }
+  }
+
+  private func words(_ key: String) -> Headline {
+    // The names of the states in the catalog end in `_label`.
+    let title = key.hasPrefix("sync_state_") ? "\(key)_label" : key
+    return Headline(title: localized(title), detail: localized("\(key)_detail"))
+  }
+
+  private func progress(_ cause: StateCause?) -> String {
+    switch cause {
+    case .scan: localized("headline_looking")
+    case .work(1): localized("headline_syncing_one")
+    case .work(let count) where count > 1: localized("headline_syncing_format", Int64(count))
+    default: localized("sync_state_syncing_label")
+    }
+  }
+
+  private func headlineForTheUser(_ cause: StateCause?, providerKind: String?) -> Headline {
+    switch cause {
+    case .signIn:
+      return Headline(
+        title: localized(
+          "headline_sign_in_format", providerKind.map(providerName(forKind:)) ?? state.providerName),
+        detail: localized("sign_in_required_detail"))
+    case .crashLoop:
+      return words("headline_stopped_by_itself")
+    case .question(let kind, let path, let count):
+      return Headline(
+        title: localized("headline_needs_you"),
+        detail: questionSentence(
+          kind: kind, path: path, count: count, providerKind: providerKind))
+    default:
+      return Headline(
+        title: localized("headline_needs_you"), detail: localized("headline_question_other"))
+    }
+  }
+
+  private func headlineOfAFolder(_ cause: StateCause?) -> Headline {
+    guard case .question(let kind, let path, _)? = cause else {
+      return words("sync_state_folder_not_found")
+    }
+    let name = path.map(Self.name(of:))
+    if kind == VaporConstants.Decision.rootReplaced {
+      return Headline(
+        title: localized("headline_another_folder"),
+        detail: name.map { localized("headline_another_folder_format", $0) })
+    }
+    return Headline(
+      title: localized("sync_state_folder_not_found_label"),
+      detail: name.map { localized("headline_folder_missing_format", $0) }
+        ?? localized("sync_state_folder_not_found_detail"))
+  }
+
+  /// One sentence about what waits for an answer.
+  func questionSentence(
+    kind: String, path: String?, count: Int, providerKind: String?
+  ) -> String {
+    guard count <= 1 else {
+      return localized("headline_questions_format", Int64(count))
+    }
+    guard let name = path.map(Self.name(of:)) else {
+      return localized(
+        kind == VaporConstants.Decision.oneWayMode
+          ? "headline_question_one_way" : "headline_question_other")
+    }
+    return switch kind {
+    case VaporConstants.Decision.conflict: localized("headline_question_conflict_format", name)
+    case VaporConstants.Decision.typeMismatch:
+      localized("headline_question_type_format", name)
+    case VaporConstants.Decision.unsyncableName:
+      localized("headline_question_name_format", name)
+    case VaporConstants.Decision.cloudOnlyFiles:
+      localized("headline_question_cloud_only_format", forKind: providerKind, name)
+    case VaporConstants.Decision.oneWayMode: localized("headline_question_one_way")
+    default: localized("headline_question_other")
+    }
+  }
+
+  // MARK: Names
+
+  /// The two places of a profile in one line, with the way that the
+  /// changes go.
+  public func places(of profile: SyncProfile) -> String {
+    let unset = localized("profiles_settings_folder_not_set")
+    let local = profile.localRoot.map(Self.name(of:))
+    let folder = profile.cloudRoot.map(Self.name(of:))
+    // Two folders of one name need another word for the second one.
+    let cloud =
+      VaporConstants.Provider.isFolderOnADisk(profile.providerKind) && folder != local
+      ? folder ?? unset : shortProviderName(forKind: profile.providerKind)
+    let key =
+      switch profile.syncMode {
+      case VaporConstants.SyncModes.pullOnly: "profile_places_pull_format"
+      case VaporConstants.SyncModes.pushOnly: "profile_places_push_format"
+      default: "profile_places_format"
+      }
+    return localized(key, local ?? unset, cloud)
+  }
+
+  /// The last name of a path, which is what a person calls a folder. The
+  /// top of a cloud has none.
+  public nonisolated static func name(of path: String) -> String {
+    let name = (path as NSString).lastPathComponent
+    return name.isEmpty ? path : name
+  }
+
+  /// What the app calls a provider. One that this build does not know
+  /// shows by its value.
+  public func providerName(forKind kind: String) -> String {
+    VaporConstants.Provider.isFolderOnADisk(kind)
+      ? localized("provider_filesystem") : VaporConstants.Provider.displayName(forKind: kind)
+  }
+
+  /// What the app calls the folder that is not on this Mac.
+  public func placeName(forKind kind: String) -> String {
+    localized("place_cloud", forKind: kind)
+  }
+
+  /// The same where there is room for a word or two.
+  public func shortProviderName(forKind kind: String) -> String {
+    VaporConstants.Provider.isFolderOnADisk(kind)
+      ? localized("provider_filesystem_short") : providerName(forKind: kind)
+  }
+}

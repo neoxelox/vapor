@@ -12,7 +12,7 @@ SCRIPTS="$ROOT_DIR/apps/macos/scripts"
 EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
 NOTICES=Contents/Resources/Acknowledgments.txt
 LIBRARY_NOTICES=Contents/Resources/Acknowledgments-RustStandardLibrary.html
-LUCIDE_PART='Lucide (https://lucide.dev): the glyphs.\n\nISC License\n\n'
+ICONS_PART="Phosphor (https://phosphoricons.com): the icons.\n\nCopyright (c) 2023 Phosphor Icons\n\nGoogle Drive is a trademark of Google Inc.\n\n"
 CRATES_PART='Rust crates\n\nclap 4.5.50: MIT OR Apache-2.0 [MIT]\nring 0.17.14: Apache-2.0 AND ISC [Apache-2.0 AND ISC]\nrusqlite 0.37.0: MIT [MIT]\n'
 ENTITLEMENT="com.apple.security.cs.disable-library-validation"
 
@@ -34,7 +34,7 @@ expect() {
 make_app() {
   local app="$1" executable
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-  printf '%b' "$LUCIDE_PART$CRATES_PART" >"$app/$NOTICES"
+  printf '%b' "$ICONS_PART$CRATES_PART" >"$app/$NOTICES"
   echo '<p>hashbrown</p>' >"$app/$LIBRARY_NOTICES"
   cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -151,25 +151,25 @@ an_installer_without_the_notices_fails() {
   echo "another text" >"$notices"
   make_installer "$work" other false
   check "$SCRIPTS/verify-package.sh" "$work/other.pkg"
-  expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
+  expect 1 "the notices in the installer do not hold the licence of the Phosphor icons"
 
-  # The ISC text of a crate is not the licence of the Lucide icons.
-  printf '%b' "Lucide (https://lucide.dev): the glyphs.\n\n$CRATES_PART\nISC License\n" >"$notices"
-  make_installer "$work" crate-isc false
-  check "$SCRIPTS/verify-package.sh" "$work/crate-isc.pkg"
-  expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
+  # A name after the part of the crates is not the licence of the icons.
+  printf '%b' "Phosphor (https://phosphoricons.com): the icons.\n\n$CRATES_PART\nPhosphor Icons\n" >"$notices"
+  make_installer "$work" late-licence false
+  check "$SCRIPTS/verify-package.sh" "$work/late-licence.pkg"
+  expect 1 "the notices in the installer do not hold the licence of the Phosphor icons"
 
-  printf '%b' "$LUCIDE_PART" >"$notices"
-  make_installer "$work" lucide false
-  check "$SCRIPTS/verify-package.sh" "$work/lucide.pkg"
+  printf '%b' "$ICONS_PART" >"$notices"
+  make_installer "$work" icons false
+  check "$SCRIPTS/verify-package.sh" "$work/icons.pkg"
   expect 1 "the notices in the installer do not hold the notices of the Rust crates"
 
-  printf '%b' "${LUCIDE_PART}Rust crates\n\nserde 1.0.228: MIT OR Apache-2.0 [MIT]\n" >"$notices"
+  printf '%b' "${ICONS_PART}Rust crates\n\nserde 1.0.228: MIT OR Apache-2.0 [MIT]\n" >"$notices"
   make_installer "$work" no-clap false
   check "$SCRIPTS/verify-package.sh" "$work/no-clap.pkg"
   expect 1 "the notices in the installer list no crate clap"
 
-  printf '%b' "$LUCIDE_PART$CRATES_PART" >"$notices"
+  printf '%b' "$ICONS_PART$CRATES_PART" >"$notices"
   echo '<p>another text</p>' >"$library"
   make_installer "$work" library-text false
   check "$SCRIPTS/verify-package.sh" "$work/library-text.pkg"

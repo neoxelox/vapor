@@ -1,16 +1,21 @@
 /// What the menu bar item shows of the state: the Vapor mark, alone or
-/// with one of three signs. Every state has exactly one face.
+/// with a sign. Every state has exactly one face.
 public enum MenuBarFace: CaseIterable, Sendable {
   /// The mark alone.
   case inSync
   case syncing
   case notRunning
+  /// Nothing reaches the cloud, and nobody has to do something.
+  case cloudAway
   case needsYou
+  case error
 
   /// The face of a state while nothing else waits for the user.
   public init(_ syncState: SyncSurfaceState) {
     switch syncState {
-    case .error, .folderNotFound, .needsYou, .notSetUp:
+    case .error, .folderNotFound:
+      self = .error
+    case .needsYou, .notSetUp:
       self = .needsYou
     case .paused, .suspended, .turnedOff, .stopped:
       self = .notRunning
@@ -27,9 +32,16 @@ public enum MenuBarFace: CaseIterable, Sendable {
 }
 
 extension AppShellState {
-  /// A state that does not say that Vapor waits for the user still
-  /// shows it on the mark.
+  /// An error comes first, then what waits for the user in a state that does
+  /// not say so, then a cloud that is out of reach.
   public var menuBarFace: MenuBarFace {
-    needsUserAction ? .needsYou : MenuBarFace(syncState)
+    let face = MenuBarFace(syncState)
+    if face == .error {
+      return face
+    }
+    if needsUserAction {
+      return .needsYou
+    }
+    return cause == .cloudIsAway ? .cloudAway : face
   }
 }

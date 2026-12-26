@@ -1,7 +1,9 @@
-//! The Activity pane: the events of the selected profile, in the words
-//! of the daemon, with a run of synced files as one group. The
-//! installed `vapor timeline --json` gives every expected text, so a
-//! scenario compares the screen with the answer that the app reads too.
+//! Activity: the events of the selected profile, with a run of synced
+//! files as one group. A row of a file says in a few words what happened,
+//! and in the words of the daemon under the pointer; a row of any other
+//! event has the words of the daemon. The installed `vapor timeline
+//! --json` gives every expected text, so a scenario compares the screen
+//! with the answer that the app reads too.
 
 use std::time::Duration;
 
@@ -18,12 +20,15 @@ use vapor_shared::constants::timeline::{
 
 use crate::scenario::{
     APP_PATH, CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_STATUS,
-    PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
+    PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_ACTIVITY, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario,
+    SettingsPage, Start,
 };
+use crate::scenarios::window::{HOME, WORK, select_profile};
 use crate::ui::Node;
 
-const SIDEBAR_ACTIVITY: &str = "id=sidebar.activity";
 const SWITCHER: &str = "id=sidebar.profile-switcher";
+/// The choice between the files and everything.
+const FILTER: &str = "id=activity.filter";
 /// What the pane says when it has no event to show, and why.
 const MESSAGE: &str = "id=activity.message";
 const MESSAGE_DETAIL: &str = "id=activity.message-detail";
@@ -32,8 +37,6 @@ const EVENT_KIND: &str = "id=activity.event-kind";
 const OUTDATED: &str = "id=activity.outdated";
 /// The row of a group of files, and the name and the size of a file.
 const FILE_RUN: &str = "id=activity.file-run";
-/// The control of macOS that opens and closes a group of files.
-const DISCLOSURE: &str = "role=AXDisclosureTriangle";
 const FILE_NAME: &str = "id=activity.file-name";
 const FILE_SIZE: &str = "id=activity.file-size";
 /// The line under the list: how many older files it no longer has.
@@ -44,37 +47,34 @@ const MINIMIZE_BUTTON: &str = "subrole=AXMinimizeButton";
 
 /// The one profile of a guest that starts with one.
 const DEFAULT: &str = DEFAULT_PROFILE_ID;
-/// The two profiles of the other scenarios: the id and the name.
-const WORK: (&str, &str) = ("work", "Work");
-const HOME: (&str, &str) = ("home", "Home");
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
             id: "V72",
             name: "activity-of-a-file",
-            proves: "the Activity pane lists the events of the daemon with the newest first and names a file that reached the cloud folder; after its deletion on this Mac the two rows of the file are one closed group that says what they did, and it opens to the deletion above the upload",
+            proves: "Activity names a file that reached the cloud folder and leaves out what Vapor notes about itself, and with Everything it lists the events of the daemon with the newest first; after its deletion on this Mac the two rows of the file are one closed group that says what they did, and it opens to the deletion above the upload",
             guest: GuestKind::Shared(Start::Profile),
             run: activity_of_a_file,
         },
         Scenario {
             id: "V73",
             name: "activity-of-one-profile",
-            proves: "with no profile the Activity pane says so; with two it lists the events of the selected one, and another selection changes the list; a change of the settings is in both, marked as one of all profiles",
+            proves: "with no profile Activity says so; with two it lists the events of the selected one, and another selection changes the list; a change of the settings is in both, marked as one of all profiles",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: activity_of_one_profile,
         },
         Scenario {
             id: "V74",
             name: "activity-with-no-daemon",
-            proves: "when the daemon stops answering the Activity pane keeps its list under a notice with the reason of the CLI, a pane that opens then shows the reason alone, and the list comes back with the daemon",
+            proves: "when the daemon stops answering Activity keeps its list under a notice with the reason of the CLI, a pane that opens then shows the reason alone, and the list comes back with the daemon",
             guest: GuestKind::Shared(Start::Profile),
             run: activity_with_no_daemon,
         },
         Scenario {
             id: "V75",
             name: "activity-off-the-screen",
-            proves: "the app asks for the timeline with each read of the daemon while the Activity pane is on the screen, and never while another pane shows, the window is minimized, or it is closed",
+            proves: "the app asks for the timeline with each read of the daemon while Activity is on the screen, and never while Settings shows, the window is minimized, or it is closed",
             guest: GuestKind::Shared(Start::Profile),
             run: activity_off_the_screen,
         },
@@ -88,7 +88,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V108",
             name: "activity-of-a-file-alone",
-            proves: "a file alone is a plain row with its name, its size, and the words of the daemon; a move names the old place; when the timeline no longer has older files, the group of the oldest one says \"At least\" and the line under the list gives their number",
+            proves: "a file alone is a plain row with its name, what happened to it, its size, and the words of the daemon under the pointer; those of a move name the old place; when the timeline no longer has older files, the group of the oldest one says \"At least\" and the line under the list gives their number",
             guest: GuestKind::Shared(Start::Profile),
             run: activity_of_a_file_alone,
         },
@@ -132,8 +132,23 @@ fn events(ctx: &Ctx, profile: &str) -> Option<Vec<Value>> {
     Some(events)
 }
 
-pub(super) fn message(event: &Value) -> &str {
+fn message(event: &Value) -> &str {
     event["message"].as_str().unwrap_or_default()
+}
+
+/// A text of the daemon as a line on a page, where it begins with a
+/// capital letter.
+pub fn as_sentence(text: &str) -> String {
+    let mut letters = text.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}
+
+/// The words of the daemon for an event, as Activity shows them.
+pub(super) fn words(event: &Value) -> String {
+    as_sentence(message(event))
 }
 
 /// Waits for an event of this kind that names `subject`.
@@ -224,11 +239,32 @@ fn stop_daemon(ctx: &Ctx) -> Result<(), Failure> {
 
 // -- The pane ---------------------------------------------------------
 
-pub fn open_activity(ctx: &Ctx) -> Result<(), Failure> {
+/// Opens Activity, which shows the files and what concerns the user.
+fn open_files(ctx: &Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     ctx.app()
         .click(SIDEBAR_ACTIVITY, Some(MAIN_WINDOW))
         .map(drop)
+}
+
+/// Opens Activity with everything that the daemon noted.
+pub fn open_activity(ctx: &Ctx) -> Result<(), Failure> {
+    open_files(ctx)?;
+    show_everything(ctx)
+}
+
+fn show_everything(ctx: &Ctx) -> Result<(), Failure> {
+    let item = format!("title={}", ctx.copy.get("activity_filter_everything")?);
+    ctx.app().open_menu(FILTER)?;
+    ctx.app().wait(
+        &item,
+        None,
+        READ_TIMEOUT,
+        "the choice of Activity to offer everything",
+        Node::is_on_screen,
+    )?;
+    ctx.app().click(&item, None)?;
+    ctx.app().wait_gone(&item, None)
 }
 
 /// The controls of the app with this identifier, from the top.
@@ -244,12 +280,24 @@ fn nodes(ctx: &Ctx, selector: &str) -> Option<Vec<Node>> {
     )
 }
 
-/// The messages that the pane shows, from the top.
+/// What the pane says of each event in the words of the daemon, from the
+/// top: the line of the row, and for a file what its name explains.
 pub fn shown(ctx: &Ctx) -> Option<Vec<String>> {
+    let has = |node: &Node, selector: &str| {
+        node.id.as_deref() == Some(selector.trim_start_matches("id="))
+    };
     Some(
-        nodes(ctx, EVENT_MESSAGE)?
+        ctx.app()
+            .tree()
+            .ok()?
             .iter()
-            .map(|node| node.text().to_string())
+            .filter_map(|node| {
+                if has(node, FILE_NAME) {
+                    Some(node.help.clone().unwrap_or_default())
+                } else {
+                    has(node, EVENT_MESSAGE).then(|| node.text().to_string())
+                }
+            })
             .collect(),
     )
 }
@@ -340,8 +388,7 @@ fn wait_run(ctx: &Ctx, what: &str, accept: impl Fn(&Node) -> bool) -> Result<Nod
 }
 
 /// Opens or closes a group of files through accessibility, as VoiceOver
-/// does: a press on the disclosure triangle in the row of the group,
-/// which the driver finds by the label of the group.
+/// does: a press on its row, which the driver finds by its label.
 fn press_run(ctx: &Ctx, run: &Node) -> Result<(), Failure> {
     let attribute = if run.desc.as_deref().is_some_and(|text| !text.is_empty()) {
         "desc"
@@ -349,18 +396,14 @@ fn press_run(ctx: &Ctx, run: &Node) -> Result<(), Failure> {
         "title"
     };
     ctx.app()
-        .press_in_row(
-            DISCLOSURE,
-            &format!("{attribute}={}", label(run)),
-            Some(MAIN_WINDOW),
-        )
+        .press(&format!("{attribute}={}", label(run)), Some(MAIN_WINDOW))
         .map(drop)
 }
 
 /// Opens each closed group of files, so that each event has a row of its
 /// own. Gives whether every group was open already.
 fn open_runs(ctx: &Ctx) -> Option<bool> {
-    let closed = ctx.copy.get("activity_run_closed").ok()?;
+    let closed = ctx.copy.get("row_closed").ok()?;
     let mut were_open = true;
     for run in nodes(ctx, FILE_RUN)? {
         if run.value.as_deref() == Some(closed) {
@@ -386,10 +429,7 @@ pub(super) fn wait_list(ctx: &Ctx, profile: &str) -> Result<Vec<String>, Failure
             if opening {
                 return None;
             }
-            let expected: Vec<String> = events(ctx, profile)?
-                .iter()
-                .map(|event| message(event).to_string())
-                .collect();
+            let expected: Vec<String> = events(ctx, profile)?.iter().map(words).collect();
             let shown = shown(ctx)?;
             let is_same = !shown.is_empty() && expected.starts_with(&shown);
             last = (shown, expected);
@@ -407,23 +447,6 @@ pub(super) fn wait_list(ctx: &Ctx, profile: &str) -> Result<Vec<String>, Failure
             last.0, last.1
         ))
     })
-}
-
-/// Selects a profile in the switcher.
-fn select_profile(ctx: &Ctx, (id, name): (&str, &str)) -> Result<(), Failure> {
-    let item = format!("id=sidebar.profile.{id}");
-    ctx.app().click(SWITCHER, Some(MAIN_WINDOW))?;
-    ctx.app().click(&item, None)?;
-    ctx.app().wait_gone(&item, None)?;
-    ctx.app()
-        .wait(
-            SWITCHER,
-            Some(MAIN_WINDOW),
-            READ_TIMEOUT,
-            &format!("the switcher to name \"{name}\""),
-            |node| node.text() == name,
-        )
-        .map(drop)
 }
 
 /// The reason that the CLI gives when the daemon does not answer.
@@ -455,21 +478,29 @@ fn activity_of_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
 
     let upload = wait_file(ctx, DEFAULT, FILE, ACTION_ADDED)?;
 
-    open_activity(ctx)?;
+    open_files(ctx)?;
+    wait_names(ctx, &[FILE])?;
+    ctx.shot("the-files")?;
+    let files = shown(ctx).unwrap_or_default();
+    ensure!(
+        files == [words(&upload)],
+        "the pane must show the file alone, not {files:?}"
+    );
+    show_everything(ctx)?;
     let before = wait_list(ctx, DEFAULT)?;
     wait_names(ctx, &[FILE])?;
     ctx.shot("after-the-upload")?;
     ensure!(
-        before.iter().any(|shown| shown == message(&upload)),
-        "the pane does not show \"{}\": {before:?}",
-        message(&upload)
+        before.len() > 1 && before.contains(&words(&upload)),
+        "the pane does not show \"{}\" and what Vapor noted: {before:?}",
+        words(&upload)
     );
 
     ctx.guest.sh_ok(&format!("rm ~/{LOCAL_ROOT}/{FILE}"))?;
     let removal = wait_file(ctx, DEFAULT, FILE, ACTION_REMOVED)?;
     // Two rows of one file, a moment apart: one group that counts one
     // file, closed until the user opens it.
-    let closed = ctx.copy.get("activity_run_closed")?;
+    let closed = ctx.copy.get("row_closed")?;
     let title = title_up(ctx, 1)?;
     let actions = [
         did(ctx, "activity_run_added_format", 1)?,
@@ -487,15 +518,13 @@ fn activity_of_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("after-the-deletion")?;
 
     let after = wait_list(ctx, DEFAULT)?;
-    let open = ctx.copy.get("activity_run_open")?;
+    let open = ctx.copy.get("row_open")?;
     wait_run(ctx, "the group to say that it is open", |run| {
         run.value.as_deref() == Some(open) && says(run, &title, &actions)
     })?;
     ctx.shot("the-group-open")?;
     ensure!(
-        after.len() > before.len()
-            && after.ends_with(&before)
-            && after.iter().any(|shown| shown == message(&removal)),
+        after.len() > before.len() && after.ends_with(&before) && after.contains(&words(&removal)),
         "the open group does not show the deletion above the earlier events: {after:?} after {before:?}"
     );
     ctx.note(format!("the group says: {}", label(&run)));
@@ -504,12 +533,7 @@ fn activity_of_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn activity_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     open_activity(ctx)?;
-    ctx.wait_text(
-        MESSAGE,
-        Some(MAIN_WINDOW),
-        "profile_switcher_empty",
-        READ_TIMEOUT,
-    )?;
+    ctx.wait_text(MESSAGE, Some(MAIN_WINDOW), "no_profile_title", READ_TIMEOUT)?;
     ctx.shot("no-profile")?;
 
     for (id, name) in [WORK, HOME] {
@@ -531,7 +555,11 @@ fn activity_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
         "the switcher to name a profile",
-        |node| [WORK.1, HOME.1].contains(&node.text()),
+        |node| {
+            [WORK.1, HOME.1]
+                .iter()
+                .any(|name| node.text().contains(name))
+        },
     )?;
     let mark = ctx
         .copy
@@ -542,7 +570,7 @@ fn activity_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         let list = wait_list(ctx, profile.0)?;
         ctx.shot(&format!("the-events-of-{}", profile.0))?;
         ensure!(
-            list.iter().any(|shown| shown == message(&settings)),
+            list.contains(&words(&settings)),
             "the change of the settings is not in the list of `{}`: {list:?}",
             profile.0
         );
@@ -652,8 +680,8 @@ fn activity_off_the_screen(ctx: &mut Ctx) -> Result<(), Failure> {
         .sh_ok(&format!("open --env VAPOR_LOG_LEVEL=debug '{APP_PATH}'"))?;
     ctx.wait_menu_bar_item()?;
 
-    ctx.open_main_window()?;
-    ctx.app().wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))?;
+    // Home and the menu show the last files, so they read it too.
+    ctx.open_settings(SettingsPage::First)?;
     let expect_none = |ctx: &Ctx, place: &str| {
         let count = timelines_in_two_reads(ctx, place)?;
         ensure!(
@@ -662,9 +690,10 @@ fn activity_off_the_screen(ctx: &mut Ctx) -> Result<(), Failure> {
         );
         Ok(())
     };
-    expect_none(ctx, "with another pane on the screen")?;
+    expect_none(ctx, "with Settings on the screen")?;
 
     ctx.app().click(SIDEBAR_ACTIVITY, Some(MAIN_WINDOW))?;
+    show_everything(ctx)?;
     wait_list(ctx, DEFAULT)?;
     let count = timelines_in_two_reads(ctx, "with the pane on the screen")?;
     ensure!(
@@ -713,8 +742,8 @@ fn activity_of_a_group_of_files(ctx: &mut Ctx) -> Result<(), Failure> {
         "group-5.txt",
     ];
     fresh_timeline(ctx)?;
-    let closed = ctx.copy.get("activity_run_closed")?;
-    let open = ctx.copy.get("activity_run_open")?;
+    let closed = ctx.copy.get("row_closed")?;
+    let open = ctx.copy.get("row_open")?;
 
     write_files(ctx, &FILES[..3])?;
     open_activity(ctx)?;
@@ -759,13 +788,30 @@ fn activity_of_a_group_of_files(ctx: &mut Ctx) -> Result<(), Failure> {
     remove_files(ctx, &FILES)
 }
 
+/// Waits until the row of `name` explains the event in the words of the
+/// daemon.
+fn expect_words(ctx: &Ctx, name: &str, event: &Value) -> Result<(), Failure> {
+    let expected = words(event);
+    wait_until(
+        READ_TIMEOUT,
+        &format!("the row of `{name}` to explain \"{expected}\""),
+        || {
+            nodes(ctx, FILE_NAME).is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.text() == name && row.help.as_deref() == Some(&expected))
+            })
+        },
+    )
+}
+
 fn activity_of_a_file_alone(ctx: &mut Ctx) -> Result<(), Failure> {
     const ALONE: &str = "alone.txt";
     const MOVED: &str = "moved.txt";
     const MANY: &str = "many";
     /// A size and the way macOS writes it for a file.
     const SIZE: (u64, &str) = (5_000, "5 kB");
-    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // macOS puts a space that does not break into a size.
+    let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     fresh_timeline(ctx)?;
 
     ctx.guest.sh_ok(&format!(
@@ -775,15 +821,19 @@ fn activity_of_a_file_alone(ctx: &mut Ctx) -> Result<(), Failure> {
     let added = wait_file(ctx, DEFAULT, ALONE, ACTION_ADDED)?;
     open_activity(ctx)?;
     wait_names(ctx, &[ALONE])?;
+    let detail = ctx
+        .copy
+        .get("facts_format")?
+        .replacen("%@", ctx.copy.get("file_added_cloud")?, 1)
+        .replacen("%@", SIZE.1, 1);
     ctx.app().wait(
         FILE_SIZE,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
-        &format!("the row to give the size \"{}\"", SIZE.1),
-        |node| words(node.text()) == SIZE.1,
+        &format!("the row to say \"{detail}\""),
+        |node| plain(node.text()) == detail,
     )?;
-    ctx.app()
-        .wait_for(&format!("value={}", message(&added)), Some(MAIN_WINDOW))?;
+    expect_words(ctx, ALONE, &added)?;
     ensure!(
         nodes(ctx, FILE_RUN).is_some_and(|runs| runs.is_empty()),
         "a file alone is in a group"
@@ -799,7 +849,7 @@ fn activity_of_a_file_alone(ctx: &mut Ctx) -> Result<(), Failure> {
         "the row of the move does not name the old place: {}",
         message(&moved)
     );
-    let closed = ctx.copy.get("activity_run_closed")?;
+    let closed = ctx.copy.get("row_closed")?;
     let one = title_up(ctx, 1)?;
     let actions = [
         did(ctx, "activity_run_added_format", 1)?,
@@ -811,13 +861,12 @@ fn activity_of_a_file_alone(ctx: &mut Ctx) -> Result<(), Failure> {
         |run| run.value.as_deref() == Some(closed) && says(run, &one, &actions),
     )?;
     press_run(ctx, &run)?;
-    let open = ctx.copy.get("activity_run_open")?;
+    let open = ctx.copy.get("row_open")?;
     wait_run(ctx, "the group to say that it is open", |run| {
         run.value.as_deref() == Some(open) && says(run, &one, &actions)
     })?;
     wait_names(ctx, &[MOVED])?;
-    ctx.app()
-        .wait_for(&format!("value={}", message(&moved)), Some(MAIN_WINDOW))?;
+    expect_words(ctx, MOVED, &moved)?;
     ctx.shot("a-move")?;
 
     // More files than the list keeps.

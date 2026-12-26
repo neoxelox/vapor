@@ -114,7 +114,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// change of what the state database holds of a question, its words
   /// included, so the words and the numbers here stay current. It does
   /// not move when the CLI derives another `loss` or `mark` at the
-  /// read, which is why the Decisions pane reads its own list.
+  /// read, which is why Review reads its own list.
   private struct QuestionCount: Equatable {
     let profileId: String
     let count: UInt64

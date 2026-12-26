@@ -34,7 +34,7 @@ public struct RemovalWait: Equatable, Sendable {
 /// only when the removal is over.
 public struct OpenRemoval: Equatable, Identifiable, Sendable {
   public var id: String
-  /// The name that the profile had, for the words of the tab.
+  /// The name that the profile had, for the words of the page.
   public var name: String
   public var waitsFor: RemovalWait
   /// Whether `vapor.json` names another profile with this id, as after an
@@ -78,7 +78,7 @@ public struct RemovedTrashFolder: Equatable, Sendable {
 /// `vapor.json` for good, whether or not the removal is over.
 public struct RemovedProfile: Equatable, Sendable {
   public var id: String
-  /// The name that the profile had, for the words of the tab.
+  /// The name that the profile had, for the words of the page.
   public var name: String
   /// `nil` for a folder that nobody knows any more.
   public var localRoot: String?
@@ -119,9 +119,9 @@ public struct MirrorCounts: Equatable, Sendable {
   public static let none = MirrorCounts(reverts: 0, deletes: 0)
 }
 
-/// The Profiles tab of the Settings window.
+/// The profiles in Settings.
 public struct ProfilesPane: Equatable, Sendable {
-  /// What the tab says about the account of a profile.
+  /// What the page says about the account of a profile.
   public enum Account: Equatable, Sendable {
     case reading
     /// The cloud folder is a folder on a disk of this device.
@@ -136,7 +136,7 @@ public struct ProfilesPane: Equatable, Sendable {
     case failed(reason: String)
   }
 
-  /// What the tab asks the user now.
+  /// What the page asks the user now.
   public enum Question: Equatable, Sendable {
     /// The daemon's confirmation of a one-way mode.
     case mode(OpenQuestion, mode: String)
@@ -149,26 +149,26 @@ public struct ProfilesPane: Equatable, Sendable {
     case folderStopped(SetupFolder, reason: String, looked: Bool)
   }
 
-  /// The tab is on the screen, so the removals are read with each look
+  /// The page is on the screen, so the removals are read with each look
   /// at the daemon.
   public var isOnScreen = false
-  /// The profile that the tab shows. `nil` shows the first one.
+  /// The profile that the page shows. `nil` shows the first one.
   public var selectedID: String?
   /// Read once for each profile while the window is open, and again
   /// after a sign-in, a sign-out, or a change of the provider.
   public var accounts: [String: Account] = [:]
   /// The provider that each account was read for.
   public var accountProviders: [String: String] = [:]
-  /// The read of each account that the tab waits for. The answer of
+  /// The read of each account that the page waits for. The answer of
   /// another read is old: a sign-in or a sign-out came after it.
   public var accountReads: [String: UUID] = [:]
   /// `nil` until read, once while the window is open.
   public var providers: [ProviderChoice]?
-  /// Why the providers could not be read. The next time that the tab
+  /// Why the providers could not be read. The next time that the page
   /// comes on the screen, it reads them again.
   public var providersFailure: String?
   public var removals: [OpenRemoval] = []
-  /// The last removal, which the tab shows until the user selects a
+  /// The last removal, which the page shows until the user selects a
   /// profile.
   public var removed: RemovedProfile?
   /// How many commands run for each profile now.
@@ -242,6 +242,8 @@ public struct LimitSettings: Equatable, Sendable {
   /// `nil` is automatic: the throttle sets the number.
   public var concurrentTransfers: Int?
   public var usesIdleBoost: Bool
+  /// The share of the processor while nobody uses this Mac.
+  public var awayCpuPercent: Int
 
   public init(limits: JSONValue?, idleBoost: JSONValue?) {
     let keys = VaporConstants.ResourceLimits.self
@@ -251,6 +253,9 @@ public struct LimitSettings: Equatable, Sendable {
     concurrentTransfers = limits.integer(keys.concurrentTransfers)
     usesIdleBoost =
       idleBoost.bool(VaporConstants.IdleBoost.enabled) ?? VaporConstants.IdleBoost.defaultEnabled
+    awayCpuPercent =
+      idleBoost.integer(VaporConstants.IdleBoost.cpuPercent)
+      ?? VaporConstants.IdleBoost.defaultCpuPercent
   }
 }
 

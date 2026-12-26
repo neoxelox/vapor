@@ -6,7 +6,7 @@ import VaporTestSupport
 @testable import VaporCore
 @testable import VaporShell
 
-// The Activity pane: when it reads the timeline, and what it shows of
+// Activity: when it reads the timeline, and what it shows of
 // the answers.
 
 private func event(
@@ -109,7 +109,61 @@ func theTimelineIsReadOnlyWhileThePaneIsOnTheScreen() async throws {
   app.viewModel.closeActivity()
   await app.readDaemon()
   #expect(app.timelineReads == 3)
-  #expect(app.viewModel.activityContent == .reading, "a closed pane keeps nothing")
+  #expect(app.messages == [], "a pane that comes back shows the last list at once")
+}
+
+@MainActor
+@Test
+func theFirstReadOfTheAppReadsTheTimelineForTheMenuBarItem() async throws {
+  let app = try AppFixture()
+  app.controller.profileList = [
+    SyncProfile(id: "home", name: "Home", providerKind: "filesystem")
+  ]
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [file(1, "a.txt")])
+  app.viewModel.awaitActivity()
+  #expect(app.viewModel.menuWaitsForTheState)
+  #expect(app.viewModel.menuWaitsForFiles)
+
+  await app.readDaemon()
+  #expect(!app.viewModel.menuWaitsForTheState)
+  #expect(app.timelineReads == 1)
+  #expect(app.viewModel.menuFiles.count == 1)
+
+  await app.readDaemon()
+  #expect(app.timelineReads == 1, "one time, and then only for somebody who looks")
+
+  app.viewModel.menuOpened()
+  #expect(!app.viewModel.menuWaitsForFiles)
+  #expect(app.viewModel.menuFiles.count == 1, "the last files stand there while it reads")
+  app.viewModel.menuClosed()
+  #expect(app.viewModel.menuFiles.count == 1)
+}
+
+@MainActor
+@Test
+func theMenuSaysWhatADaemonThatStartsDoes() async throws {
+  let app = try AppFixture()
+  #expect(app.viewModel.menuWaitsForTheState)
+  app.controller.statuses = [.sample(runState: "starting")]
+
+  await app.readDaemon()
+
+  #expect(app.viewModel.state.syncState == .checking)
+  #expect(!app.viewModel.menuWaitsForTheState, "it has words for that")
+}
+
+@MainActor
+@Test
+func aMenuWithNoAnswerForItsFilesWaitsForNoneForEver() async throws {
+  let app = try await fixture()
+  app.controller.failures["timeline"] = RecordingServiceController.Failure()
+
+  app.viewModel.menuOpened()
+  #expect(app.viewModel.menuWaitsForFiles)
+  await app.settleActivity()
+
+  #expect(!app.viewModel.menuWaitsForFiles)
+  #expect(app.viewModel.menuFiles.isEmpty)
 }
 
 @MainActor
@@ -171,7 +225,8 @@ func aReadThatRunsIsTheOnlyOneAndItsAnswerIsForAPaneOnTheScreen() async throws {
   app.viewModel.closeActivity()
   await app.settleActivity()
   #expect(app.timelineReads == 2)
-  #expect(app.viewModel.activity == ActivityPane())
+  #expect(app.viewModel.activity.viewers.isEmpty)
+  #expect(app.messages == ["scan"])
 }
 
 @MainActor
@@ -366,7 +421,7 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
   }
 
   let up = try run([file(1, "a.txt"), file(2, "a.txt", action: .changed), file(3, "b.txt")])
-  #expect(app.viewModel.title(of: up, locale: english) == "2 files synced to the cloud")
+  #expect(app.viewModel.title(of: up, locale: english) == "2 files to the disk")
   #expect(app.viewModel.actions(of: up, locale: english) == "2 added and 1 changed")
 
   let down = try run([
@@ -374,12 +429,12 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
     file(2, "c.txt", action: .removed, direction: .down),
   ])
   #expect(
-    app.viewModel.title(of: down, locale: english) == "1 file and 1 folder synced to this device")
-  #expect(app.viewModel.actions(of: down, locale: english) == "1 moved and 1 removed")
+    app.viewModel.title(of: down, locale: english) == "1 file and 1 folder to this Mac")
+  #expect(app.viewModel.actions(of: down, locale: english) == "1 moved and 1 deleted")
 
   let both = try run(
     [file(1, "a.txt"), file(2, "a.txt", direction: .down), file(3, "c.txt")], olderFiles: 9)
-  #expect(app.viewModel.title(of: both, locale: english) == "At least 2 files synced both ways")
+  #expect(app.viewModel.title(of: both, locale: english) == "At least 2 files both ways")
 }
 
 @MainActor
@@ -418,28 +473,16 @@ func aReadThatFailsGivesTheReasonAndMarksTheListAsAnOldOne() async throws {
 
 @MainActor
 @Test
-func aKindThatThisBuildDoesNotKnowHasItsNameAndAGeneralSymbol() throws {
+func aKindThatThisBuildDoesNotKnowHasItsNameAndAGeneralIcon() throws {
   let app = try AppFixture()
   for kind in VaporConstants.TimelineKind.allCases {
     let known = ActivityKind(kind.rawValue)
     let key = try #require(known.titleKey)
-    #expect(app.viewModel.localized(key) != key, "the catalog has no \(key)")
-    #expect(NSImage(systemSymbolName: known.symbolName, accessibilityDescription: nil) != nil)
+    #expect(
+      app.viewModel.localized(key, forKind: nil) != key, "the catalog has no \(key)")
   }
 
   let unknown = ActivityKind("folder-moved")
   #expect(unknown.titleKey == nil)
-  #expect(NSImage(systemSymbolName: unknown.symbolName, accessibilityDescription: nil) != nil)
-
-  var symbols = FileChange.Action.allCases.map {
-    ActivityKind.symbolName(
-      of: FileChange(path: "a", direction: .up, action: $0))
-  }
-  symbols.append(
-    ActivityKind.symbolName(
-      of: FileChange(path: "a", direction: .up, action: .moved, isFolder: true)))
-  symbols += [[.up], [.down], [.up, .down]].map(ActivityKind.symbolName(of:))
-  for symbol in symbols {
-    #expect(NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil, "\(symbol)")
-  }
+  #expect(unknown.icon == .info)
 }

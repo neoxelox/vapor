@@ -1,7 +1,7 @@
 import Foundation
 import VaporCore
 
-/// The Decisions pane: the questions that wait for the user, and their
+/// Review: the questions that wait for the user, and their
 /// answers.
 ///
 /// Each read is one `vapor` process. One starts when the pane comes on
@@ -32,15 +32,6 @@ extension AppShellViewModel {
 
   private func openQuestionCount(of profile: SyncProfile) -> Int {
     profile.isEnabled ? decisions.count(of: profile.id) : 0
-  }
-
-  /// The way to the pane from a notice about the questions. The window
-  /// stays on its profile when that one has a question.
-  public func showOpenQuestions() {
-    let other = profileSelection.profiles?.first { openQuestionCount(of: $0) > 0 }
-    openMainWindow(
-      onProfile: openQuestionCount > 0 ? selectedProfile?.id : other?.id,
-      pane: AccessibilityID.Sidebar.decisions)
   }
 
   public func setDecisionsOnScreen(_ isOnScreen: Bool) {

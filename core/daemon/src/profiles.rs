@@ -184,12 +184,21 @@ pub fn resolve_entry(config: &VaporConfig, entry: &ProfileConfig) -> ResolvedPro
             .name
             .clone()
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| id.clone()),
+            .unwrap_or_else(|| name_of_unnamed(&id)),
         id,
         provider_kind: effective.provider.clone(),
         invalid: scope_problem(&effective, &scope),
         scope,
         enabled: entry.enabled.unwrap_or(true),
+    }
+}
+
+/// What a profile shows that the user gave no name.
+pub fn name_of_unnamed(id: &str) -> String {
+    if id == constants::profile::DEFAULT_PROFILE_ID {
+        constants::profile::DEFAULT_PROFILE_NAME.to_string()
+    } else {
+        id.to_string()
     }
 }
 
@@ -345,7 +354,7 @@ fn implicit_default_profile(config: &VaporConfig) -> Option<ResolvedProfile> {
     let scope = sync_directories::resolve_with_config(config);
     Some(ResolvedProfile {
         id: constants::profile::DEFAULT_PROFILE_ID.to_string(),
-        name: constants::profile::DEFAULT_PROFILE_ID.to_string(),
+        name: constants::profile::DEFAULT_PROFILE_NAME.to_string(),
         provider_kind: config.provider.clone(),
         invalid: scope_problem(config, &scope),
         scope,
@@ -433,7 +442,11 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         let first = constants::profile::DEFAULT_PROFILE_ID;
         assert_eq!(profiles[0].id, first);
-        assert_eq!(profiles[0].name, first, "with no name it shows its id");
+        assert_eq!(
+            profiles[0].name,
+            constants::profile::DEFAULT_PROFILE_NAME,
+            "with no name the first profile shows its own one"
+        );
         assert!(profiles[0].enabled);
         assert_eq!(profiles[0].provider_kind, "filesystem");
         assert_eq!(profiles[0].scope.sync_mode, SyncMode::TwoWay);

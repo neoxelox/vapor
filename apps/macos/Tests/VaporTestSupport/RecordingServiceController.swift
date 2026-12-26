@@ -23,6 +23,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var workList = WorkList()
     var cannotSync: [String: CannotSyncList] = [:]
     var ignored: [String: IgnoredList] = [:]
+    var stats: StatsSummary?
     var trash: [TrashItem] = []
     var unreadTrash: [UnreadTrash] = []
     var trashProblems: [String] = []
@@ -118,6 +119,12 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var timelineAnswer: TimelineEventList {
     get { lock.withLock { answers.timeline } }
     set { lock.withLock { answers.timeline = newValue } }
+  }
+
+  /// The statistics of a profile, `nil` for a read that fails.
+  public var statsAnswer: StatsSummary? {
+    get { lock.withLock { answers.stats } }
+    set { lock.withLock { answers.stats = newValue } }
   }
 
   /// The work that waits or moves, of every profile.
@@ -403,6 +410,25 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
       }
       answers.questions.remove(at: open)
     }
+  }
+
+  public func stats(_ range: StatsRange, profile: String?) throws -> StatsSummary {
+    try record("stats(\(range.rawValue) \(profile ?? "all"))")
+    return try lock.withLock {
+      guard let stats = answers.stats else {
+        throw CocoaError(.featureUnsupported)
+      }
+      return stats
+    }
+  }
+
+  public func statsText(_ range: StatsRange, profile: String?) throws -> String {
+    try record("statsText(\(range.rawValue) \(profile ?? "all"))")
+    return "Vapor"
+  }
+
+  public func exportStats(to _: URL) throws {
+    try record("exportStats")
   }
 
   public func trashListing() throws -> TrashListing {

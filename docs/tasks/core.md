@@ -2157,7 +2157,7 @@ Vapor's trash off, such a file is gone at once.
       files of one come down, and the other one stays in the cloud
       (`docs/architecture/data-flow.md`). Only `vapor timeline` names it,
       and a restart empties the timeline. Done when `vapor status`, its
-      `--json`, and the Diagnostics pane of the Mac app name each such
+      `--json`, and the page Help of the Mac app name each such
       folder and the one that has its name, also after a restart, until
       one of them gets another name. 2026-12-24.
 - [ ] P-145 (fault) Ask one time about a folder that the user keeps, also

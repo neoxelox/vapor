@@ -43,7 +43,7 @@ func aFailureWithNoWordsOfTheCLIGetsTheAppsOwn() {
       == "profile is paused")
   #expect(
     catalog.reason(for: VaporCLIServiceError.timedOut(arguments: [], seconds: 30))
-      == "there was no answer within 30 seconds")
+      == "no answer within 30 seconds")
   #expect(
     catalog.reason(for: VaporCLIServiceError.cliExecutableMissing(path: "/gone"))
       == catalog.text("failure_reason_cli_missing"))

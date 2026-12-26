@@ -371,9 +371,10 @@ public final class SetupModel: ObservableObject {
   // MARK: - Folders
 
   /// A local folder, typed or chosen. A typed one is checked after a
-  /// pause, `delay`, so that each key does not run a command.
+  /// pause, `delay`, so that each key does not run a command. A field that
+  /// goes writes its text one more time, and that asks for nothing.
   public func setLocal(_ path: String, after delay: TimeInterval = 0) {
-    guard flow.setLocal(path) else {
+    guard delay == 0 || path != flow.localPath, flow.setLocal(path) else {
       return
     }
     later(.local, delay) { $0.checkLocal(path) }
@@ -418,7 +419,7 @@ public final class SetupModel: ObservableObject {
   }
 
   public func setCloud(_ path: String, after delay: TimeInterval = 0) {
-    guard flow.setCloud(path) else {
+    guard delay == 0 || path != flow.cloudPath, flow.setCloud(path) else {
       return
     }
     later(.cloud, delay) { $0.checkPair() }

@@ -54,10 +54,13 @@ each_kind_of_title_is_checked() {
     NSMenuItem(title: content.aField, action: nil, keyEquivalent: "")
     Window(viewModel.localized("a_window"), id: "main") { content }
     content.navigationTitle(viewModel.localized("a_window_title"))
-    Section(viewModel.localized("a_section")) { content }'
+    Section(viewModel.localized("a_section")) { content }
+    RowGroup(viewModel.localized("a_group")) { content }
+    PageHeader(viewModel.localized("a_page")) { content }'
   local keys=(a_button a_button_with_a_value a_property another_property a_function
     an_alert_button a_named_button a_menu_item a_sync_item a_menu_title a_tab a_choice
     a_long_choice one_way other_way another_file a_field a_window a_window_title a_section
+    a_group a_page
     notification_question_title notification_blocked_title_format)
   local other='func fromAnotherFile(_ step: Step) -> String { localized("another_file") }'
   local key catalog='{"a_sentence": "This is no title"' output status=0

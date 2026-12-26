@@ -132,7 +132,7 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - Closing the main window is a UI action only:
   - close the window
   - remove Dock presence for the UI app surface, when no other window of
-    Vapor (Settings, the setup) is open: an app that leaves the Dock goes
+    Vapor (the setup) is open: an app that leaves the Dock goes
     behind the other apps with each window that it still has. The rule is
     the same for the close of each window
   - keep menubar surface active
@@ -596,11 +596,17 @@ variable turns the rule off, and none is to be added.
   hand. A new raster joins the set with its generation prompt in
   `assets/source/GENERATION-NOTES.md`.
 - Artwork for a glyph or a status sign that Vapor ships takes an icon
-  of an existing icon set as its base. The Lucide set is in use, with
-  its files and its licence under `assets/source/lucide/`. A
-  contributor draws no glyph, and one set of signs takes all its glyphs
-  this way (owner, 2026-12-11). The notice of the set goes with each
-  copy of the app.
+  of an existing icon set as its base. One set is in use, with its
+  files and its licence: Phosphor in its filled form, for the icons of
+  the interface and for the signs of the menu bar
+  (`assets/icons/phosphor/`). A contributor draws no glyph, and one set
+  of signs takes all its glyphs this way (owner, 2026-12-11). A line of
+  a glyph that is too thin at its size may be thicker than in the file,
+  and the README of the set says so (owner, 2026-12-26). The interface of the Mac app uses no SF Symbol,
+  and its icons are filled (owner, 2026-12-25). The logo of a provider
+  and the button of its sign-in are its own files, unchanged, under
+  `assets/providers/` (owner, 2026-12-25). The notice of each set goes
+  with each copy of the app.
 
 ## 8.9) Code comment policy
 

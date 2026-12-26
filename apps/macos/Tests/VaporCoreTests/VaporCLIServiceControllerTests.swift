@@ -1249,7 +1249,7 @@ func ignoredPathsDecodeTheRuleTheFoldersOnAnotherDiskAndTheUnreadRules() throws 
         isTruncated: false, daemonAnswered: false, otherVolumeFoldersNotListed: 3))
 }
 
-// MARK: - The profiles of the Settings window
+// MARK: - The profiles of Settings
 // The JSON fixtures mirror the shapes that core/cli/tests/binary.rs
 // locks for `vapor profiles`, `vapor auth`, and `vapor providers`.
 

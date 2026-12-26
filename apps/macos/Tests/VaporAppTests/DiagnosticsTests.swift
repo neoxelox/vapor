@@ -5,7 +5,7 @@ import VaporTestSupport
 @testable import VaporCore
 @testable import VaporShell
 
-// The Diagnostics pane: what it reads and when, which rows it shows for
+// The pages Help and Ignored: what they read and when, which rows they show for
 // the selected profile, and the texts that it makes of the answers.
 
 private let homeRoot = "/Users/test/Sync"
@@ -445,19 +445,19 @@ func aFolderWithUnreadRulesIsNamedAndNoTextSaysThatAllIsWell() async throws {
       == .paths([], unread: [row], isCut: false, daemonAnswered: true, notListed: 0))
   #expect(
     app.viewModel.unreadRulesText(row).hasPrefix(
-      "Vapor cannot read the ignore file of this folder, so nothing in the folder syncs."))
-  #expect(app.viewModel.ignoredCountText == "Vapor does not know every ignore rule.")
+      "Vapor can’t read the ignore file of this folder, so nothing in it syncs."))
+  #expect(app.viewModel.ignoredCountText == "Vapor doesn’t know every rule.")
 
   // Nobody knows how many files the folder holds, and no try is due.
   #expect(
     app.viewModel.cannotSyncContent
       == .files(
         held: [heldFolder], waiting: [], stopped: [], count: nil, isCut: false, unread: []))
-  #expect(app.viewModel.cannotSyncCountText(nil) == "Some files cannot sync.")
+  #expect(app.viewModel.cannotSyncCountText(nil) == "Some files can’t sync.")
   #expect(app.viewModel.triesText(of: heldFolder) == "Vapor looks again each minute.")
   #expect(app.viewModel.profileHold == nil, "the other files sync")
   #expect(app.workIds == [])
-  #expect(app.viewModel.noWorkText == "No other work waits.")
+  #expect(app.viewModel.noWorkText == "Nothing else waits.")
 
   // The list is in the state database, and with no daemon nobody looks
   // at the rules again.
@@ -504,7 +504,7 @@ func aFolderThatCannotBeListedAndTheTopFolderAreNamedByTheirOwnPaths() async thr
   #expect(unread.map(\.shownFolder) == ["closed", homeRoot])
   #expect(unread.map(\.shownPath) == ["closed", ".gitignore"])
   #expect(
-    app.viewModel.unreadRulesText(unread[0]).hasPrefix("Vapor cannot look into this folder"))
+    app.viewModel.unreadRulesText(unread[0]).hasPrefix("Vapor can’t look into this folder"))
 }
 
 @MainActor
@@ -645,23 +645,23 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
   let holds: [(DaemonStatusSnapshot, AppShellViewModel.ProfileHold, String)] = [
     (
       status(homeState: VaporConstants.RunState.error, homeReason: reason),
-      .problem(reason: reason), "This profile has a problem, so its files may not sync: \(reason)"
+      .problem(reason: reason), "This profile has a problem: \(reason)"
     ),
     (
       status(homeState: VaporConstants.RunState.paused, homeReason: "user paused"),
-      .doesNotSync(reason: "user paused"), "This profile does not sync now: user paused"
+      .doesNotSync(reason: "user paused"), "This profile doesn’t sync now: user paused"
     ),
     (
       status(homeState: VaporConstants.RunState.starting), .doesNotSync(reason: nil),
-      "This profile does not sync now."
+      "This profile doesn’t sync now."
     ),
     (
       away, .cloudIsAway(reason: watches),
-      "Vapor cannot reach the cloud now, so files may wait: \(watches)"
+      "Can’t reach the disk: \(watches)"
     ),
     (
       hot, .doesNotSync(reason: "critical heat"),
-      "This profile does not sync now: critical heat"
+      "This profile doesn’t sync now: critical heat"
     ),
   ]
   for (snapshot, hold, text) in holds {
@@ -794,15 +794,15 @@ func thePaceIsOfTheSelectedProfileAndTheLimitsOfAll() async throws {
   app.viewModel.selectProfile("work")
   #expect(app.viewModel.paceContent?.throttle == nil)
   #expect(app.viewModel.paceContent?.resources?.cpuLimitPercent == 15)
-  #expect(app.viewModel.ignoredCountText == "The count shows after the first full scan.")
+  #expect(app.viewModel.ignoredCountText == "The count shows after the first full check.")
 }
 
 @MainActor
 @Test
 func theTextsOfThePaceAndTheLimitsAreThoseOfTheCatalog() async throws {
   let viewModel = try await DiagnosticsApp(onScreen: false).viewModel
-  #expect(viewModel.paceLabel(nil) == "Not running")
-  #expect(viewModel.paceLabel(Throttle(state: "throttled", reason: "")) == "Throttled")
+  #expect(viewModel.paceLabel(nil) == "Off")
+  #expect(viewModel.paceLabel(Throttle(state: "throttled", reason: "")) == "Gentle")
   // A state that this build does not know shows as the daemon says it.
   #expect(viewModel.paceLabel(Throttle(state: "resting", reason: "")) == "resting")
   #expect(viewModel.percentText(used: 2, limit: 15) == "2% of 15%")
@@ -811,8 +811,14 @@ func theTextsOfThePaceAndTheLimitsAreThoseOfTheCatalog() async throws {
   #expect(viewModel.speedText(kbps: 20_000) == "20 Mbit/s")
   #expect(
     viewModel.networkText(ResourceUse(bandwidthLimitPercent: 25, usedKbps: 640))
-      == "640 kbit/s now, limit 25% of the link")
+      == "640 kbit/s, limit 25%")
   #expect(viewModel.idleBoostLabel(VaporConstants.IdleBoostState.active) == "On")
+  #expect(viewModel.idleBoostDetail(VaporConstants.IdleBoostState.active) == nil)
+  #expect(
+    viewModel.idleBoostDetail(VaporConstants.IdleBoostState.off) == "Starts when you’re away.")
+  #expect(viewModel.paceDetail(Throttle(state: "idle", reason: "")) == nil)
+  #expect(
+    viewModel.paceDetail(Throttle(state: "light", reason: "")) == "Vapor goes easy on this Mac.")
   #expect(viewModel.itemsText(1) == "1 item")
   #expect(viewModel.itemsText(3) == "3 items")
   #expect(viewModel.stageLabel("waiting-to-upload") == "Waiting to upload")
@@ -833,7 +839,7 @@ func eachFileSaysWhatWasTriedAndWhatComesNext() async throws {
 
   file.attempts = 1
   file.nextAttemptMs = 1_699_999_000_000
-  #expect(viewModel.triesText(of: file, now: now) == "Upload. Tried once. Next try is due.")
+  #expect(viewModel.triesText(of: file, now: now) == "Upload. Tried once. Next try soon.")
 
   var stopped = cannotSync(2, failed: true)
   stopped.action = "download"
@@ -869,4 +875,29 @@ func aPathShowsUnderItsLocalFolder() {
   #expect(AppShellViewModel.shown("\(homeRoot)/a/b.txt", under: homeRoot + "/") == "a/b.txt")
   #expect(AppShellViewModel.shown("\(homeRoot)er/b.txt", under: homeRoot) == "\(homeRoot)er/b.txt")
   #expect(AppShellViewModel.shown("/elsewhere/b.txt", under: nil) == "/elsewhere/b.txt")
+}
+
+/// Help shows the work and walks no folder, and Ignored walks the folder
+/// and asks for no work.
+@MainActor
+@Test
+func eachPageReadsOnlyWhatItShows() async throws {
+  let app = try await DiagnosticsApp(status(homeBlocked: 1), onScreen: false)
+  let viewModel = app.viewModel
+  viewModel.setDiagnosticsOnScreen(true, page: .help)
+  await app.settle()
+  #expect(app.reads == ["blocked(home)", "diagnostics"])
+
+  // The next page comes before the one that goes says so.
+  app.controller.operations = []
+  viewModel.setDiagnosticsOnScreen(true, page: .ignored)
+  viewModel.setDiagnosticsOnScreen(false, page: .help)
+  await app.settle()
+  #expect(app.reads == ["blocked(home)", "ignored(home)"])
+  #expect(viewModel.diagnostics.isOnScreen)
+
+  viewModel.setDiagnosticsOnScreen(false, page: .ignored)
+  app.controller.operations = []
+  await app.readDaemon()
+  #expect(app.reads.isEmpty)
 }

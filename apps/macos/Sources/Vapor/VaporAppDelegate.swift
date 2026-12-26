@@ -18,14 +18,19 @@ final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     }
     let icons = MenuBarIcon.loadSet()
     if icons == nil {
-      let missing = MenuBarFace.allCases.filter { MenuBarIcon.load($0) == nil }
+      let names = Set(
+        MenuBarFace.allCases.flatMap { face in
+          [true, false].map { MenuBarIcon.resourceName(of: face, isDark: $0) }
+        })
+      let missing = names.sorted().filter { MenuBarIcon.load($0) == nil }
       StructuredLogger(component: "app-lifecycle").warning(
-        "Menu bar images missing from the resource bundle; showing the system symbol instead",
+        "Menu bar images missing from the resource bundle; showing the name of the app instead",
         metadata: [
-          "resources": missing.map(MenuBarIcon.resourceName(of:)).joined(separator: ", ")
+          "resources": missing.joined(separator: ", ")
         ]
       )
     }
+    viewModel.awaitActivity()
     statusItemController = StatusItemController(
       viewModel: viewModel, icons: icons,
       statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength))

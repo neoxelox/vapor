@@ -529,7 +529,7 @@ func theLastScreenOfAChangeOfTheProviderSaysWhatHappensToTheFolders() throws {
     (
       "push-only", .new,
       [
-        "profiles_settings_change_makes_format", "profiles_settings_change_mirror_waits_format",
+        "profiles_settings_change_makes_format", "profiles_settings_change_mirror_waits",
         "profiles_settings_change_old_stays_format",
       ]
     ),

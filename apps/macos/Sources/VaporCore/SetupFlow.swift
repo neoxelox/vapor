@@ -135,6 +135,13 @@ public struct SetupFlow: Equatable, Sendable {
     return nil
   }
 
+  /// The id that the core will most likely give a profile of this name,
+  /// for the orb while the user types. The check of the name gives the real
+  /// one.
+  public var likelyID: String {
+    name.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: "-")
+  }
+
   public var provider: ProviderChoice? {
     providers?.first { $0.id == providerId }
   }

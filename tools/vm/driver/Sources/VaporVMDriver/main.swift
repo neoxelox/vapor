@@ -26,14 +26,12 @@
 //   vapor-vm-driver close-notifications
 //   vapor-vm-driver notification-action <desc part> <action>
 //   vapor-vm-driver allow-screen-capture
+//   vapor-vm-driver theme <light|dark>
 //
 // <app> is a bundle identifier, `name:<process name>`, or `pid:<n>`.
 // <selector> is `<attribute>=<text>` for the whole text of an
 // attribute, or `<attribute>~=<text>` for a part of it. The attribute
-// is `id`, `title`, `desc`, `value`, `mark` (the checkmark of a menu
-// item), `role`, or `subrole`. `--row <selector>` after a selector
-// looks in the row of a list that holds the control of that selector:
-// the disclosure triangle of a row has no text of its own.
+// is `id`, `title`, `desc`, `value`, `role`, or `subrole`.
 import AppKit
 import ApplicationServices
 
@@ -103,14 +101,6 @@ func children(_ element: AXUIElement) -> [AXUIElement] {
   (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
 }
 
-func parent(_ element: AXUIElement) -> AXUIElement? {
-  guard let value = attribute(element, kAXParentAttribute),
-    CFGetTypeID(value) == AXUIElementGetTypeID()
-  else { return nil }
-  // The type check above makes the cast safe.
-  return (value as! AXUIElement)
-}
-
 func actions(_ element: AXUIElement) -> [String] {
   var names: CFArray?
   guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
@@ -128,7 +118,7 @@ func describe(_ element: AXUIElement, depth: Int) -> [String: Any] {
   if let title = text(element, kAXTitleAttribute) { node["title"] = title }
   if let label = text(element, kAXDescriptionAttribute) { node["desc"] = label }
   if let value = text(element, kAXValueAttribute) { node["value"] = value }
-  if let mark = text(element, kAXMenuItemMarkCharAttribute) { node["mark"] = mark }
+  if let help = text(element, kAXHelpAttribute) { node["help"] = help }
   if let enabled = attribute(element, kAXEnabledAttribute) as? Bool { node["enabled"] = enabled }
   if let rect = frame(element) {
     node["frame"] = [Int(rect.minX), Int(rect.minY), Int(rect.width), Int(rect.height)]
@@ -185,7 +175,7 @@ struct Selector {
     if contains { key.removeLast() }
     let names = [
       "id": kAXIdentifierAttribute, "title": kAXTitleAttribute, "desc": kAXDescriptionAttribute,
-      "value": kAXValueAttribute, "mark": kAXMenuItemMarkCharAttribute, "role": kAXRoleAttribute,
+      "value": kAXValueAttribute, "role": kAXRoleAttribute,
       "subrole": kAXSubroleAttribute,
     ]
     guard let name = names[key] else {
@@ -234,22 +224,10 @@ func first(_ selector: Selector, under searchRoots: [AXUIElement]) -> AXUIElemen
   return found
 }
 
-/// The row of a list or a table that holds a control.
-func row(of element: AXUIElement) -> AXUIElement? {
-  var current = parent(element)
-  for _ in 0..<maxDepth {
-    guard let candidate = current else { return nil }
-    if text(candidate, kAXRoleAttribute) == kAXRowRole { return candidate }
-    current = parent(candidate)
-  }
-  return nil
-}
-
-/// Resolves `<app> <selector> [--within <selector>] [--row <selector>]`
-/// to one control.
+/// Resolves `<app> <selector> [--within <selector>]` to one control.
 func locate(_ arguments: [String]) -> AXUIElement {
   guard arguments.count >= 2 else {
-    fail(.usage, "expected <app> <selector> [--within <selector>] [--row <selector>]")
+    fail(.usage, "expected <app> <selector> [--within <selector>]")
   }
   var searchRoots = roots(of: pid(of: arguments[0]))
   if let flag = arguments.firstIndex(of: "--within"), flag + 1 < arguments.count {
@@ -257,15 +235,6 @@ func locate(_ arguments: [String]) -> AXUIElement {
       fail(.notFound, "no control matches the scope \(arguments[flag + 1])")
     }
     searchRoots = [scope]
-  }
-  if let flag = arguments.firstIndex(of: "--row"), flag + 1 < arguments.count {
-    guard let control = first(Selector(arguments[flag + 1]), under: searchRoots) else {
-      fail(.notFound, "no control matches the row \(arguments[flag + 1])")
-    }
-    guard let row = row(of: control) else {
-      fail(.notFound, "\(arguments[flag + 1]) is in no row of a list")
-    }
-    searchRoots = [row]
   }
   guard let element = first(Selector(arguments[1]), under: searchRoots) else {
     fail(.notFound, "no control matches \(arguments[1])")
@@ -609,7 +578,7 @@ case "resize":
 case "click":
   // The button goes down only where macOS has the control itself. It
   // is down for the hold. With `--until` it also stays down until that
-  // control, one inside the clicked control, is on the screen. With
+  // control of the app is on the screen. With
   // `--stop-at` the click stops the app, at the moment the app adds the
   // text to the file, and SIGCONT lets it go on.
   let element = locate(rest)
@@ -644,7 +613,8 @@ case "click":
   usleep(hold * 1000)
   var appeared = until == nil
   while let until, !appeared, milliseconds(since: start) < Int(untilSeconds * 1000) {
-    appeared = first(until, under: [element]).flatMap(frame).map { $0.height > 0 } ?? false
+    let shown = first(until, under: [element] + roots(of: pid(of: rest[0])))
+    appeared = shown.flatMap(frame).map { $0.height > 0 } ?? false
   }
   if stopWatch != nil {
     runInRealTime()
@@ -890,6 +860,24 @@ case "allow-screen-capture":
   }
   let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
   printJSON(["pressed": status == .success])
+
+case "theme":
+  // Switches the whole guest while every app runs, as System Settings
+  // does. The setting in the preferences counts at the next login only, and
+  // macOS has no public call for this one.
+  guard rest.count == 1, ["light", "dark"].contains(rest[0]) else {
+    fail(.usage, "theme expects light or dark")
+  }
+  guard
+    let library = dlopen(
+      "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW),
+    let symbol = dlsym(library, "SLSSetAppearanceThemeLegacy")
+  else {
+    fail(.actionFailed, "this macOS has no call that switches the theme")
+  }
+  // A C function with one Boolean and no answer.
+  unsafeBitCast(symbol, to: (@convention(c) (Bool) -> Void).self)(rest[0] == "dark")
+  printJSON(["theme": rest[0]])
 
 default:
   fail(.usage, "unknown command \(command)")

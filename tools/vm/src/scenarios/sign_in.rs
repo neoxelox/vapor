@@ -1,7 +1,7 @@
 //! The browser sign-in that a user starts from the app: the button
 //! works while a sign-in waits, each profile has its own, the app comes
 //! back when the browser is done, no command outlives what started it,
-//! and the Profiles tab of Settings signs a profile in and out. The
+//! and the page of a profile in Settings signs it in and out. The
 //! guest has no route to the Internet, so a page of Google that has to
 //! answer is a stand-in in the guest (`google.py`).
 
@@ -19,10 +19,11 @@ use super::keychain::{
 };
 use crate::guest::guest_results;
 use crate::scenario::{
-    APP_BUNDLE_ID, Ctx, GuestKind, MAIN_WINDOW, MENU_QUIT, MENU_SETTINGS, NOTICE_ACTION_FAILURE,
-    NOTICE_SIGN_IN_BUTTON, OVERVIEW_STATUS, PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT,
-    Scenario, SettingsTab, Start,
+    APP_BUNDLE_ID, Ctx, GuestKind, MAIN_WINDOW, MENU_QUIT, NOTICE_ACTION_FAILURE,
+    NOTICE_SIGN_IN_BUTTON, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT,
+    SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
+use crate::scenarios::window::{HOME, WORK, select_profile, wait_switcher};
 use crate::ui::{self, Node, Ui};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -37,14 +38,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V68",
             name: "sign-in-brings-the-app-back",
-            proves: "with the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed; the browser shows the page that says so, and the notice of that profile goes once the daemon read the sign-in",
+            proves: "with the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed; the browser shows the page that says so, and the button on Home of that profile goes once the daemon read the sign-in",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_in_brings_the_app_back,
         },
         Scenario {
             id: "V69",
             name: "sign-ins-of-two-profiles",
-            proves: "with two profiles that need a sign-in, each has its own button and both can wait at one time, and a sign-in that fails says why under the button of its profile while the other still waits",
+            proves: "with two profiles that need a sign-in, Home of each has its own button and both can wait at one time, and a sign-in that fails says why under the button of its profile while the other still waits",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_ins_of_two_profiles,
         },
@@ -58,21 +59,19 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V146",
             name: "sign-in-and-out-in-settings",
-            proves: "in the Profiles tab of Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in; while Drive cannot be reached the account row says so and still offers Sign Out; with Drive there it names the account, and Sign Out asks first, signs the profile out, and offers Sign In again",
+            proves: "on the page of a profile in Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in; while Drive cannot be reached the account row says so and still offers Sign Out; with Drive there it names the account, and Sign Out asks first, signs the profile out, and offers Sign In again",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_in_and_out_in_settings,
         },
     ]
 }
 
-const NOTICE_SIGN_IN_PROGRESS: &str = "id=notice.sign-in-progress";
+const SWITCHER: &str = "id=sidebar.profile-switcher";
 const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
-const PROFILES_TAB: &str = "id=settings.tab.profiles";
-const PROFILE_NAME: &str = "id=settings.profile.name";
 const ACCOUNT: &str = "id=settings.profile.account";
 const SIGN_IN: &str = "id=settings.profile.sign-in";
 const SIGN_OUT: &str = "id=settings.profile.sign-out";
-/// The question of the Profiles tab, which macOS puts over the window.
+/// The question of the page, which macOS puts over the window.
 const QUESTION: &str = "role=AXSheet";
 const CONFIRM: &str = "id=settings.profile.confirm";
 /// The address of the account that `google.py drive` gives.
@@ -84,8 +83,6 @@ const ACCOUNT_TIMEOUT: Duration =
 
 /// A profile of a scenario: its id, and its name in the app.
 type Profile = (&'static str, &'static str);
-const HOME: Profile = ("home", "Home");
-const WORK: Profile = ("work", "Work");
 
 pub(super) const GOOGLE: &str = include_str!("google.py");
 
@@ -128,16 +125,29 @@ fn ask_for_sign_ins(ctx: &mut Ctx, profiles: &[Profile]) -> Result<(), Failure> 
     )?;
     ctx.restart_app()?;
     ctx.open_main_window()?;
-    for (id, _) in profiles {
+    for profile in profiles {
+        if profiles.len() > 1 {
+            select_profile(ctx, *profile)?;
+        }
         ctx.app().wait(
             NOTICE_SIGN_IN_BUTTON,
-            Some(&row(id)),
+            Some(&row(profile.0)),
             STATUS_TIMEOUT,
-            &format!("the Overview to offer the sign-in of `{id}`"),
+            &format!("Home to offer the sign-in of `{}`", profile.0),
             Node::is_enabled,
         )?;
     }
     Ok(())
+}
+
+/// Shows Home of `profile` in the open window.
+fn show_home_of(ctx: &Ctx, profile: Profile) -> Result<(), Failure> {
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+    let switcher = ctx.app().wait_for(SWITCHER, Some(MAIN_WINDOW))?;
+    if switcher.text().contains(profile.1) {
+        return Ok(());
+    }
+    select_profile(ctx, profile)
 }
 
 /// How many profiles the daemon holds for a sign-in.
@@ -155,7 +165,7 @@ fn asking(ctx: &Ctx) -> usize {
         .unwrap_or_default()
 }
 
-/// The part of the notice that is about one profile.
+/// The part of Home with the sign-in of one profile.
 fn row(profile: &str) -> String {
     format!("id=notice.sign-in-profile.{profile}")
 }
@@ -190,8 +200,10 @@ fn go_back_to_the_browser(ctx: &Ctx) -> Result<(), Failure> {
 
 /// Presses the button of `profile`, waits for the browser, and gives
 /// the one process of the sign-in, which is none of `before`.
-fn press_sign_in(ctx: &Ctx, profile: &str, before: &[String]) -> Result<String, Failure> {
+fn press_sign_in(ctx: &Ctx, of: Profile, before: &[String]) -> Result<String, Failure> {
+    let (profile, _) = of;
     go_back_to_the_app(ctx)?;
+    show_home_of(ctx, of)?;
     ctx.app()
         .click(NOTICE_SIGN_IN_BUTTON, Some(&row(profile)))?;
     let mut last = Vec::new();
@@ -211,22 +223,20 @@ fn press_sign_in(ctx: &Ctx, profile: &str, before: &[String]) -> Result<String, 
     Ok(process)
 }
 
-/// Waits until the row of `profile` says that its sign-in waits, with
-/// an active button that starts another.
-fn wait_for_the_wait(ctx: &Ctx, profile: &str) -> Result<(), Failure> {
-    let row = row(profile);
+/// Waits until Home of `profile` says that its sign-in waits, with an
+/// active button that starts another.
+fn wait_for_the_wait(ctx: &Ctx, of: Profile) -> Result<(), Failure> {
+    let (profile, _) = of;
+    show_home_of(ctx, of)?;
     ctx.wait_text(
-        NOTICE_SIGN_IN_PROGRESS,
-        Some(&row),
+        OVERVIEW_STATUS_DETAIL,
+        Some(MAIN_WINDOW),
         "sign_in_waiting_for_browser",
         READ_TIMEOUT,
     )?;
-    let button = ctx.wait_text(
-        NOTICE_SIGN_IN_BUTTON,
-        Some(&row),
-        "sign_in_again_button",
-        READ_TIMEOUT,
-    )?;
+    let button = ctx
+        .app()
+        .wait_for(NOTICE_SIGN_IN_BUTTON, Some(&row(profile)))?;
     ensure!(
         button.is_enabled(),
         "the button of `{profile}` is off while its sign-in waits"
@@ -236,14 +246,13 @@ fn wait_for_the_wait(ctx: &Ctx, profile: &str) -> Result<(), Failure> {
 
 fn sign_in_again(ctx: &mut Ctx) -> Result<(), Failure> {
     with_profiles_that_ask(ctx, &[HOME], |ctx| {
-        let (home, _) = HOME;
         ctx.shot("sign-in-required")?;
-        let first = press_sign_in(ctx, home, &[])?;
+        let first = press_sign_in(ctx, HOME, &[])?;
         go_back_to_the_app(ctx)?;
-        wait_for_the_wait(ctx, home)?;
+        wait_for_the_wait(ctx, HOME)?;
         ctx.shot("sign-in-waits")?;
 
-        let second = press_sign_in(ctx, home, std::slice::from_ref(&first))?;
+        let second = press_sign_in(ctx, HOME, std::slice::from_ref(&first))?;
         ensure!(
             !ctx.guest.succeeds(&format!("kill -0 {first}")),
             "the process {first} of the first sign-in still runs"
@@ -257,7 +266,7 @@ fn sign_in_again(ctx: &mut Ctx) -> Result<(), Failure> {
             sign_in_processes(ctx, None).is_ok_and(|all| all == [second.clone()])
                 && ctx.app().lacks(NOTICE_ACTION_FAILURE, Some(MAIN_WINDOW))
         })?;
-        wait_for_the_wait(ctx, home)?;
+        wait_for_the_wait(ctx, HOME)?;
         ctx.shot("the-second-sign-in-waits")
     })
 }
@@ -266,11 +275,11 @@ fn sign_ins_of_two_profiles(ctx: &mut Ctx) -> Result<(), Failure> {
     with_profiles_that_ask(ctx, &[HOME, WORK], |ctx| {
         let ((home, _), (work, _)) = (HOME, WORK);
         ctx.shot("two-sign-ins-required")?;
-        let at_home = press_sign_in(ctx, home, &[])?;
-        press_sign_in(ctx, work, &[])?;
+        let at_home = press_sign_in(ctx, HOME, &[])?;
+        press_sign_in(ctx, WORK, &[])?;
         go_back_to_the_app(ctx)?;
-        wait_for_the_wait(ctx, home)?;
-        wait_for_the_wait(ctx, work)?;
+        wait_for_the_wait(ctx, HOME)?;
+        wait_for_the_wait(ctx, WORK)?;
         ctx.shot("both-sign-ins-wait")?;
 
         // The CLI looks at the keychain before it opens the browser, so
@@ -287,14 +296,15 @@ fn sign_ins_of_two_profiles(ctx: &mut Ctx) -> Result<(), Failure> {
         )?;
         ctx.note(format!("under the button of Work: {}", reason.text()));
         ctx.wait_text(
-            NOTICE_SIGN_IN_BUTTON,
-            Some(&row(work)),
-            "sign_in_button",
+            OVERVIEW_STATUS_DETAIL,
+            Some(MAIN_WINDOW),
+            "sign_in_required_detail",
             READ_TIMEOUT,
         )?;
-        ctx.shot("one-failed-and-one-waits")?;
+        ctx.shot("one-failed")?;
 
-        wait_for_the_wait(ctx, home)?;
+        wait_for_the_wait(ctx, HOME)?;
+        ctx.shot("and-one-waits")?;
         ensure!(
             ctx.app().lacks(NOTICE_ACTION_FAILURE, Some(&row(home))),
             "the reason of one profile shows at the other"
@@ -314,7 +324,7 @@ fn sign_ins_of_two_profiles(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn quit_ends_a_sign_in(ctx: &mut Ctx) -> Result<(), Failure> {
     with_profiles_that_ask(ctx, &[HOME], |ctx| {
-        let waiting = press_sign_in(ctx, HOME.0, &[])?;
+        let waiting = press_sign_in(ctx, HOME, &[])?;
         ctx.click_menu_item(MENU_QUIT)?;
         wait_until(PROCESS_TIMEOUT, "the app to end", || {
             !ctx.process_runs("Vapor")
@@ -333,24 +343,23 @@ fn sign_in_brings_the_app_back(ctx: &mut Ctx) -> Result<(), Failure> {
         google(ctx, "start")?;
         // The window is open behind the browser. Open Vapor brings it to
         // the front, and so does a sign-in that the user accepts.
-        press_sign_in(ctx, HOME.0, &[])?;
+        press_sign_in(ctx, HOME, &[])?;
         ctx.shot("the-browser-is-in-front")?;
         go_back_to_the_app(ctx)?;
         ctx.shot("open-vapor-brings-the-window-back")?;
         go_back_to_the_browser(ctx)?;
-        accept_and_come_back(ctx, HOME.0, "window-open")?;
-        ensure!(
-            ctx.app().exists(&row(WORK.0), Some(MAIN_WINDOW)),
-            "the sign-in of one profile took the notice of the other away"
-        );
+        accept_and_come_back(ctx, HOME, "window-open")?;
+        // The other profile still asks.
+        show_home_of(ctx, WORK)?;
+        ctx.app().wait_for(&row(WORK.0), Some(MAIN_WINDOW))?;
 
         // The user closed the window while the browser had the page.
-        press_sign_in(ctx, WORK.0, &[])?;
+        press_sign_in(ctx, WORK, &[])?;
         go_back_to_the_app(ctx)?;
         ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
         ctx.app().wait_gone(MAIN_WINDOW, None)?;
         go_back_to_the_browser(ctx)?;
-        accept_and_come_back(ctx, WORK.0, "window-closed")?;
+        accept_and_come_back(ctx, WORK, "window-closed")?;
         go_back_to_the_browser(ctx)?;
         ctx.shot("the-page-at-the-end")
     });
@@ -370,18 +379,23 @@ pub(super) fn google(ctx: &Ctx, step: &str) -> Result<(), Failure> {
 }
 
 /// The user accepts in the browser. The browser shows the page of Vapor,
-/// the app comes to the front with its window, and the notice of
-/// `profile` goes.
-fn accept_and_come_back(ctx: &mut Ctx, profile: &str, shot: &str) -> Result<(), Failure> {
+/// the app comes to the front with Home of the profile in its window, and
+/// the button for the sign-in goes.
+fn accept_and_come_back(
+    ctx: &mut Ctx,
+    (profile, name): Profile,
+    shot: &str,
+) -> Result<(), Failure> {
     google(ctx, "accept")?;
     wait_for_the_app_in_front(ctx)?;
     Ui::new(ctx.guest, SAFARI).wait_for(AUTHORIZED_PAGE, None)?;
+    wait_switcher(ctx, name)?;
     ctx.shot(&format!("{shot}-the-app-is-back"))?;
     // Well inside one tick of the timer, the daemon has read the
     // sign-in and the app has read the daemon.
     wait_until(
         Duration::from_secs(25),
-        &format!("the notice of `{profile}` to go"),
+        &format!("Home of `{profile}` to ask for no sign-in"),
         || {
             ctx.app().exists(OVERVIEW_STATUS, Some(MAIN_WINDOW))
                 && ctx.app().lacks(&row(profile), Some(MAIN_WINDOW))
@@ -437,7 +451,7 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
     fs::write(ctx.dir().join("google.py"), GOOGLE)?;
     let result = with_profiles_that_ask(ctx, &[HOME], |ctx| {
         google(ctx, "start")?;
-        open_profiles_tab(ctx)?;
+        ctx.profile_page(HOME.0)?;
         let signed_out = filled(ctx, "profiles_settings_signed_out_format", "Google Drive")?;
         wait_account(ctx, &signed_out, |text| text == signed_out)?;
         ctx.shot("signed-out")?;
@@ -447,7 +461,7 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
         let refused = filled(ctx, "action_failed_sign_in_format", "")?;
         let reason = ctx.app().wait(
             NOTICE_ACTION_FAILURE,
-            Some(PROFILES_TAB),
+            Some(MAIN_WINDOW),
             READ_TIMEOUT,
             "the reason of the refused sign-in under its button",
             // The code that Google gives for a person who says no.
@@ -458,10 +472,12 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
             sign_in_state(ctx, HOME.0)? == auth::STATE_SIGNED_OUT,
             "a refused sign-in signed the profile in"
         );
-        open_profiles_tab(ctx)?;
+        // The browser is in front after a refusal.
+        ctx.open_main_window()?;
+        ctx.profile_page(HOME.0)?;
         ctx.shot("refused")?;
 
-        // An accepted sign-in brings the main window to the front, and
+        // An accepted sign-in brings the window to the front at Home, and
         // the user goes back to Settings.
         press_settings_sign_in(ctx)?;
         google(ctx, "accept")?;
@@ -470,7 +486,7 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
             sign_in_state(ctx, HOME.0)? == auth::STATE_SIGNED_IN,
             "an accepted sign-in left the profile signed out"
         );
-        open_profiles_tab(ctx)?;
+        ctx.profile_page(HOME.0)?;
         let unread = filled(ctx, "profiles_settings_account_failed_format", "")?;
         let row = wait_account(ctx, &format!("{unread}<a reason>"), |text| {
             text.strip_prefix(&unread)
@@ -479,39 +495,32 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.note(format!("with no Drive: {}", row.text()));
         ctx.app().wait(
             SIGN_OUT,
-            Some(PROFILES_TAB),
+            Some(MAIN_WINDOW),
             READ_TIMEOUT,
             "Sign Out next to an account that cannot be read",
             Node::is_enabled,
         )?;
         ctx.shot("drive-cannot-be-reached")?;
 
-        // The tab reads the account once each time the window opens.
+        // The page reads the account once each time Settings opens.
         google(ctx, "drive")?;
-        close_settings(ctx)?;
-        open_profiles_tab(ctx)?;
-        let named = filled(ctx, "profiles_settings_signed_in_format", ACCOUNT_ADDRESS)?;
-        wait_account(ctx, &named, |text| text == named)?;
+        ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+        ctx.profile_page(HOME.0)?;
+        wait_account(ctx, ACCOUNT_ADDRESS, |text| text == ACCOUNT_ADDRESS)?;
         ctx.shot("signed-in")?;
 
-        ctx.app().click(SIGN_OUT, Some(PROFILES_TAB))?;
+        ctx.app().click(SIGN_OUT, Some(MAIN_WINDOW))?;
         let title = filled(
             ctx,
             "profiles_settings_sign_out_title_format",
             ACCOUNT_ADDRESS,
         )?;
-        ctx.app().wait(
-            &format!("value={title}"),
-            Some(QUESTION),
-            READ_TIMEOUT,
-            &format!("the question \"{title}\""),
-            Node::is_on_screen,
-        )?;
+        ctx.app().wait_says(&title, Some(QUESTION))?;
         ctx.shot("sign-out-asks")?;
         ctx.app().click(CONFIRM, Some(QUESTION))?;
         ctx.app().wait_gone(QUESTION, None)?;
         wait_account(ctx, &signed_out, |text| text == signed_out)?;
-        ctx.app().wait_for(SIGN_IN, Some(PROFILES_TAB))?;
+        ctx.app().wait_for(SIGN_IN, Some(MAIN_WINDOW))?;
         let state = sign_in_state(ctx, HOME.0)?;
         ensure!(
             state == auth::STATE_SIGNED_OUT,
@@ -523,48 +532,10 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
     result.and(stopped)
 }
 
-/// Opens Settings from the menu on the Profiles tab, which shows the one
-/// profile of the scenario.
-fn open_profiles_tab(ctx: &Ctx) -> Result<(), Failure> {
-    ctx.click_menu_item(MENU_SETTINGS)?;
-    ctx.settings_tab(SettingsTab::Profiles)?;
-    let (_, name) = HOME;
-    ctx.app()
-        .wait(
-            PROFILE_NAME,
-            Some(PROFILES_TAB),
-            READ_TIMEOUT,
-            &format!("the tab to show the profile \"{name}\""),
-            |node| node.text() == name,
-        )
-        .map(drop)
-}
-
-/// Closes the Settings window with its close button. The window has no
-/// identifier: it is the window that holds the tab.
-fn close_settings(ctx: &Ctx) -> Result<(), Failure> {
-    let nodes = ctx.app().tree()?;
-    let tab = PROFILES_TAB.trim_start_matches("id=");
-    let title = nodes
-        .iter()
-        .position(|node| node.id.as_deref() == Some(tab))
-        .and_then(|at| {
-            nodes[..at]
-                .iter()
-                .rev()
-                .find(|node| node.role == "AXWindow")
-        })
-        .and_then(|window| window.title.clone())
-        .filter(|title| !title.is_empty())
-        .ok_or_else(|| Failure::new("Settings must be a window with a title"))?;
-    ctx.app()
-        .press(CLOSE_BUTTON, Some(&format!("title={title}")))?;
-    ctx.app().wait_gone(PROFILES_TAB, None)
-}
-
-/// Presses Sign In in the Profiles tab and waits for the browser.
+/// Presses the sign-in on the page of the profile and waits for the
+/// browser.
 fn press_settings_sign_in(ctx: &Ctx) -> Result<(), Failure> {
-    ctx.app().click(SIGN_IN, Some(PROFILES_TAB))?;
+    ctx.app().click(SIGN_IN, Some(MAIN_WINDOW))?;
     wait_for_the_front(ctx, SAFARI)
 }
 
@@ -572,7 +543,7 @@ fn press_settings_sign_in(ctx: &Ctx) -> Result<(), Failure> {
 fn wait_account(ctx: &Ctx, what: &str, accept: impl Fn(&str) -> bool) -> Result<Node, Failure> {
     ctx.app().wait(
         ACCOUNT,
-        Some(PROFILES_TAB),
+        Some(MAIN_WINDOW),
         ACCOUNT_TIMEOUT,
         &format!("the account row to say \"{what}\""),
         |node| accept(node.text()),

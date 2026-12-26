@@ -9,7 +9,7 @@ use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 
 use crate::scenario::{
-    Ctx, DIAGNOSTICS_VERSION, GuestKind, MAIN_WINDOW, SIDEBAR_DIAGNOSTICS, Scenario, Start,
+    Ctx, GuestKind, MAIN_WINDOW, OVERVIEW_STATUS, SIDEBAR_ACTIVITY, Scenario, Start,
 };
 use crate::scenarios::app::CLOSE_BUTTON;
 use crate::scenarios::finder::FINDER;
@@ -114,7 +114,7 @@ fn under_another_app(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     finder(ctx).move_window(COVER_WINDOW, corner)?;
 
-    let clicked = ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW));
+    let clicked = ctx.app().click(SIDEBAR_ACTIVITY, Some(MAIN_WINDOW));
     ctx.shot_with_notifications("a-window-over-the-control")?;
     let Err(refused) = clicked else {
         return Err(Failure::new(
@@ -126,7 +126,7 @@ fn under_another_app(ctx: &mut Ctx) -> Result<(), Failure> {
         "the click on a covered control must name what covers it: {refused}"
     );
     ensure!(
-        ctx.app().lacks(DIAGNOSTICS_VERSION, Some(MAIN_WINDOW)),
+        ctx.app().exists(OVERVIEW_STATUS, Some(MAIN_WINDOW)),
         "the click that failed reached the sidebar of the app"
     );
     ctx.note(format!("under a Finder window: {refused}"));

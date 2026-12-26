@@ -1,0 +1,44 @@
+import SwiftUI
+import VaporCore
+import VaporShell
+
+/// A setting changed that only a restart of the background service takes.
+struct RestartNote: View {
+  @ObservedObject var viewModel: AppShellViewModel
+
+  var body: some View {
+    if let reason = viewModel.state.restartRequired {
+      HomeNote(
+        icon: .sync, text: viewModel.localized("restart_required"),
+        identifier: AccessibilityID.Notice.restartRequired
+      ) {
+        Button(viewModel.localized("restart_button")) { viewModel.restartDaemon() }
+          .disabled(!viewModel.state.canRestart)
+          .accessibilityIdentifier(AccessibilityID.Notice.restart)
+      }
+      // The words of the daemon name the setting.
+      .help(reason)
+    }
+  }
+}
+
+/// macOS blocks the login item: the switch alone would say "starts at
+/// login" while the app never does. The button opens the place in System
+/// Settings that ends it.
+struct LoginItemNote: View {
+  @ObservedObject var viewModel: AppShellViewModel
+
+  var body: some View {
+    if viewModel.state.loginItemRequiresApproval {
+      HomeNote(
+        icon: .locked, text: viewModel.localized("login_item_blocked"),
+        identifier: AccessibilityID.Notice.loginItemApproval
+      ) {
+        Button(viewModel.localized("login_item_open_settings")) {
+          viewModel.openLoginItemSettings()
+        }
+        .accessibilityIdentifier(AccessibilityID.Notice.openLoginItemSettings)
+      }
+    }
+  }
+}

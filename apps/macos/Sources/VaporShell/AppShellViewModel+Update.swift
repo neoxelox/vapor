@@ -70,7 +70,6 @@ extension AppShellViewModel {
 
   /// A window with a title bar closed, whichever it was.
   public func handleWindowClosed() {
-    settingsWereOpened = false
     goOnWithUpdate()
   }
 
@@ -113,7 +112,7 @@ extension AppShellViewModel {
   /// it on the screen. The new app takes the daemon as it is, so a start
   /// that waits for the repair of `vapor.json` comes first.
   private func mayEndForUpdate(_ starter: any InstalledAppStarting) -> Bool {
-    let isInUse = hasOpenWindow || settingsWereOpened || starter.isInUse
+    let isInUse = hasOpenWindow || starter.isInUse
     return !isInUse && !isQuitting && !startWaitsForTheRepair && signInCancellations.isEmpty
       && uninstallFlow == .idle
   }

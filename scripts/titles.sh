@@ -28,7 +28,7 @@ LOWERCASE = set(
 CONTROL = re.compile(
     r"\bButton\(|\baddButton\(withTitle:|\bbutton:\s*(?=\")|\bNSMenuItem\(title:"
     r"|\.tabItem\s*\{\s*Label\(|\bText\("
-    r"|\bWindow\(|\.navigationTitle\(|\bSection\("
+    r"|\bWindow\(|\.navigationTitle\(|\bSection\(|\bRowGroup\(|\bPageHeader\("
 )
 MENU_ITEM = re.compile(r"\btitle:\s*(?=\w+\()|\bsyncItem\(")
 NOTIFICATION = re.compile(r"notification_\w*title")

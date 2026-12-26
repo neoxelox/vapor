@@ -12,25 +12,23 @@ struct UninstallSettings: View {
   @ObservedObject var viewModel: AppShellViewModel
 
   var body: some View {
-    Section {
+    RowGroup {
       HStack {
         Button(viewModel.localized("settings_uninstall")) {
           viewModel.prepareUninstall()
         }
+        .buttonStyle(.plain)
         .disabled(isBusy)
         .accessibilityIdentifier(AccessibilityID.Settings.uninstall)
         if viewModel.uninstallFlow == .removing {
+          Spacer(minLength: Design.Space.medium)
           ProgressView()
             .controlSize(.small)
           Text(viewModel.localized("settings_uninstalling"))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Color.vaporSecondary)
             .accessibilityIdentifier(AccessibilityID.Settings.uninstalling)
         }
       }
-    } footer: {
-      Text(viewModel.localized("settings_uninstall_hint"))
-        .font(.caption)
-        .foregroundStyle(.secondary)
     }
   }
 
@@ -44,9 +42,9 @@ struct UninstallSettings: View {
   }
 }
 
-/// The alerts of "Uninstall Vapor…", as sheets on Settings. They live as
-/// long as the app: the person can close Settings while the command
-/// runs, and the alert at its end must still come.
+/// The alerts of "Uninstall Vapor…", as sheets on the main window. They
+/// live as long as the app: the person can close the window while the
+/// command runs, and the alert at its end must still come.
 @MainActor
 final class UninstallAlerts {
   private let viewModel: AppShellViewModel
@@ -94,49 +92,23 @@ final class UninstallAlerts {
     present(alert) { _ in then() }
   }
 
-  /// As a sheet on Settings, which comes to the front first: the person
-  /// can have closed it, or gone to another window, while the app waited.
+  /// As a sheet on the main window, which comes to the front first: the
+  /// person can have closed it, or gone to another app, while Vapor waited.
   private func present(
     _ alert: NSAlert, then answer: @escaping @MainActor (NSApplication.ModalResponse) -> Void
   ) {
     viewModel.openSettings()
-    // Settings is on the screen one turn later.
+    // The window is on the screen one turn later.
     DispatchQueue.main.async {
-      guard let window = SettingsWindow.shown else {
+      let mainWindow = NSApp.windows.first {
+        $0.identifier?.rawValue == AccessibilityID.mainWindow && $0.isVisible
+      }
+      guard let window = mainWindow else {
         answer(alert.runModal())
         return
       }
       alert.beginSheetModal(for: window) { response in
         MainActor.assumeIsolated { answer(response) }
-      }
-    }
-  }
-}
-
-/// The window of Settings, which a reader in it names.
-@MainActor
-private enum SettingsWindow {
-  static weak var window: NSWindow?
-
-  /// Settings, when it is on the screen.
-  static var shown: NSWindow? {
-    window?.isVisible == true ? window : nil
-  }
-}
-
-/// Names the window that it is in as the one of Settings.
-struct SettingsWindowReader: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSView {
-    Reader()
-  }
-
-  func updateNSView(_ nsView: NSView, context: Context) {}
-
-  final class Reader: NSView {
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      if let window {
-        SettingsWindow.window = window
       }
     }
   }
@@ -240,7 +212,9 @@ private struct UninstallQuestion {
     case Words.keptLocalFolder:
       return viewModel.localized("uninstall_kept_local_folder_format", place)
     case Words.keptCloudFolder:
-      return viewModel.localized("uninstall_kept_cloud_folder_format", place)
+      return viewModel.localized(
+        "uninstall_kept_cloud_folder_format",
+        forKind: viewModel.settingsProfiles.first { $0.id == kept.profileId }?.providerKind, place)
     case Words.keptTrash where kept.reason != nil:
       return viewModel.localized("uninstall_kept_trash_unread_format", place)
     case Words.keptTrash:

@@ -9,6 +9,8 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   /// In the words of the daemon or of the CLI (English). `nil` when they
   /// give no reason.
   public var reason: String?
+  /// What the state comes from, `nil` when no code says it.
+  public var cause: StateCause?
   /// How many files cannot sync for now, `nil` when that is not known.
   public var blockedFiles: UInt64?
   /// A pause of the user holds the profile, whatever its state says.
@@ -20,6 +22,7 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
     providerKind: String,
     syncState: SyncSurfaceState,
     reason: String? = nil,
+    cause: StateCause? = nil,
     blockedFiles: UInt64? = 0,
     isPaused: Bool = false
   ) {
@@ -28,6 +31,7 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
     self.providerKind = providerKind
     self.syncState = syncState
     self.reason = reason
+    self.cause = cause
     self.blockedFiles = blockedFiles
     self.isPaused = isPaused
   }
@@ -39,9 +43,13 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   public var needsUser: Bool { syncState.needsUser }
 
   /// The profile with the worst state, the first one when several have
-  /// it.
+  /// it. Of two in one state the one with its cloud out of reach is worse.
   static func worst(of profiles: [ProfileState]) -> ProfileState? {
-    profiles.min { $0.syncState.isWorse(than: $1.syncState) }
+    profiles.min { one, other in
+      one.syncState.isWorse(than: other.syncState)
+        || one.syncState == other.syncState && one.cause == .cloudIsAway
+          && other.cause != .cloudIsAway
+    }
   }
 
   /// The profile while no daemon speaks for it.
@@ -60,7 +68,7 @@ extension ProfileState {
     questions: OpenQuestionList?,
     copy: VaporLocalizedCatalog
   ) {
-    let (syncState, reason) = Self.state(
+    let (syncState, reason, cause) = Self.state(
       of: profile, in: status, questions: questions, copy: copy)
     self.init(
       id: profile.id,
@@ -68,6 +76,7 @@ extension ProfileState {
       providerKind: profile.provider,
       syncState: syncState,
       reason: reason.flatMap { $0.isEmpty ? nil : $0 },
+      cause: cause,
       blockedFiles: profile.blockedFileCount,
       isPaused: profile.runState == VaporConstants.RunState.paused
     )
@@ -78,44 +87,54 @@ extension ProfileState {
     in status: DaemonStatusSnapshot,
     questions: OpenQuestionList?,
     copy: VaporLocalizedCatalog
-  ) -> (SyncSurfaceState, String?) {
+  ) -> (SyncSurfaceState, String?, StateCause?) {
     let isInError = profile.runState == VaporConstants.RunState.error
 
     // What holds the whole profile comes first: it explains an error
     // that the daemon reports, and it says what ends it. A pause keeps
     // its run state under a hold, so its reason is not the one to show.
     if profile.signInRequired {
-      return (.needsYou, isInError ? profile.runReason : nil)
+      return (.needsYou, isInError ? profile.runReason : nil, .signIn)
     }
     let open = questions?.questions(of: profile.id)
+    let cause = { (question: OpenQuestion) in
+      StateCause.question(kind: question.kind, path: question.path, count: open?.count ?? 1)
+    }
     if let hold = open?.first(where: \.holdsTheProfile) {
-      return (hold.isAboutASyncFolder ? .folderNotFound : .needsYou, hold.text)
+      return (
+        hold.isAboutASyncFolder ? .folderNotFound : .needsYou, hold.text, cause(hold)
+      )
     }
 
     let questionWaits = profile.decisions > 0 && open?.isEmpty != true
     if isInError {
       // With no list to read, the count is what is left to go by.
-      return (questionWaits && open == nil ? .needsYou : .error, profile.runReason)
+      return (questionWaits && open == nil ? .needsYou : .error, profile.runReason, nil)
     }
     if profile.failed > 0 {
       // The reason of a profile that runs is the one of a healthy run.
-      return (.error, copy.formatted("sync_detail_failed_format", String(profile.failed)))
+      return (
+        .error, copy.formatted("sync_detail_failed_format", String(profile.failed)),
+        .failed(count: profile.failed)
+      )
     }
     if questionWaits {
-      return (.needsYou, open?.first?.text)
+      return (.needsYou, open?.first?.text, open?.first.map(cause))
     }
 
     if profile.runState == VaporConstants.RunState.paused {
-      return (.paused, profile.runReason)
+      return (.paused, profile.runReason, nil)
     }
     if status.throttleState == VaporConstants.ThrottleState.suspended {
-      return (.suspended, status.throttleReason)
+      return (.suspended, status.throttleReason, nil)
     }
+    // The cloud can be out of reach while the profile runs.
+    let cloudIsAway = profile.cloudIsUnreachable == true ? StateCause.cloudIsAway : nil
     if profile.runState == VaporConstants.RunState.starting {
-      return (.checking, profile.runReason)
+      return (.checking, profile.runReason, cloudIsAway)
     }
     if profile.blocked > 0 {
-      return (.filesCannotSync, profile.firstBlockedFile?.sentence)
+      return (.filesCannotSync, profile.firstBlockedFile?.sentence, cloudIsAway)
     }
     if profile.queued > 0 || profile.hasScan {
       let isThrottled = status.throttleState == VaporConstants.ThrottleState.throttled
@@ -124,10 +143,13 @@ extension ProfileState {
       return (
         isThrottled ? .throttled : .syncing,
         profile.hasScan && !profile.reconcileDetail.isEmpty
-          ? profile.reconcileDetail : status.throttleReason
+          ? profile.reconcileDetail : status.throttleReason,
+        // The scan is an item of the queue too.
+        cloudIsAway
+          ?? (profile.hasScan && profile.queued <= 1 ? .scan : .work(count: profile.queued))
       )
     }
-    return (.idle, profile.runReason)
+    return (.idle, profile.runReason, cloudIsAway)
   }
 }
 
@@ -143,10 +165,11 @@ extension BlockedFile {
 struct InstallState: Equatable {
   var syncState: SyncSurfaceState
   var reason: String?
+  var cause: StateCause?
 
   /// `profiles` are those of the status in `reading`.
   init(_ reading: DaemonReading, profiles: [ProfileState], copy: VaporLocalizedCatalog) {
-    (syncState, reason) = Self.state(of: reading, profiles: profiles, copy: copy)
+    (syncState, reason, cause) = Self.state(of: reading, profiles: profiles, copy: copy)
     if reason?.isEmpty == true {
       reason = nil
     }
@@ -154,26 +177,29 @@ struct InstallState: Equatable {
 
   private static func state(
     of reading: DaemonReading, profiles: [ProfileState], copy: VaporLocalizedCatalog
-  ) -> (SyncSurfaceState, String?) {
+  ) -> (SyncSurfaceState, String?, StateCause?) {
     // With no profile there is nothing that a daemon would sync: the
     // setup starts it.
-    let stopped =
-      reading.profiles?.isEmpty == true
-      ? (SyncSurfaceState.notSetUp, nil)
-      : (
-        SyncSurfaceState.stopped,
-        reading.service.autoLaunchEnabled != false
-          ? nil : copy.text("sync_state_stopped_start_at_login_off_detail")
+    let stopped: (SyncSurfaceState, String?, StateCause?)
+    if reading.profiles?.isEmpty == true {
+      stopped = (.notSetUp, nil, nil)
+    } else if reading.service.autoLaunchEnabled == false {
+      stopped = (
+        .stopped, copy.text("sync_state_stopped_start_at_login_off_detail"), .startAtLoginIsOff
       )
+    } else {
+      stopped = (.stopped, nil, nil)
+    }
     switch reading.service.health {
     case .crashLoopPaused:
-      return (.needsYou, copy.text("crash_loop_paused_detail"))
+      return (.needsYou, copy.text("crash_loop_paused_detail"), .crashLoop)
     case .notInstalled, .stoppedExpected:
       return stopped
     case .restartDeferred(let seconds) where seconds > 0:
+      let wait = Int64(seconds.rounded(.up))
       return (
-        .checking,
-        copy.formatted("sync_state_start_waits_detail_format", Int64(seconds.rounded(.up)))
+        .checking, copy.formatted("sync_state_start_waits_detail_format", wait),
+        .startsAgain(seconds: wait)
       )
     case .restartDeferred, .running:
       break
@@ -181,7 +207,7 @@ struct InstallState: Equatable {
     // A daemon that gave no answer is still checked while another read
     // follows, and stopped after the last one.
     guard let status = reading.status else {
-      return reading.isFollowedUp ? (.checking, nil) : stopped
+      return reading.isFollowedUp ? (.checking, nil, nil) : stopped
     }
     // The daemon skips an entry of `profiles` that it cannot use. The
     // entry has no row, so the state of the install alone speaks of it.
@@ -190,22 +216,23 @@ struct InstallState: Equatable {
     if isInError, !profiles.contains(where: { $0.syncState == .error }),
       !status.profiles.contains(where: { $0.runState == status.runState })
     {
-      return (.error, status.runReason)
+      return (.error, status.runReason, nil)
     }
     if let worst = ProfileState.worst(of: profiles) {
       // Every profile is at rest, so no single one is the reason.
       return worst.syncState == .idle && profiles.count > 1
-        ? (.idle, status.throttleReason) : (worst.syncState, worst.reason)
+        ? (.idle, status.throttleReason, worst.cause)
+        : (worst.syncState, worst.reason, worst.cause)
     }
     if reading.daemonIsBehindTheFile {
-      return (.checking, nil)
+      return (.checking, nil, nil)
     }
     switch status.runState {
     case VaporConstants.RunState.unconfigured:
-      return (reading.everyProfileIsOff ? .turnedOff : .notSetUp, status.runReason)
+      return (reading.everyProfileIsOff ? .turnedOff : .notSetUp, status.runReason, nil)
     default:
       // A profile that takes new settings has no row for a moment.
-      return (.checking, status.runReason)
+      return (.checking, status.runReason, nil)
     }
   }
 }
@@ -233,9 +260,11 @@ extension AppShellState {
       let isInError = reading.status?.runState == VaporConstants.RunState.error
       syncState = .error
       syncDetail = isInError ? install.reason : configurationIssueReason
+      cause = nil
       return
     }
     syncState = install.syncState
     syncDetail = install.reason
+    cause = install.cause
   }
 }

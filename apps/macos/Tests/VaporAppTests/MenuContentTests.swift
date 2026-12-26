@@ -8,42 +8,88 @@ import VaporTestSupport
 // What the menu of the menu bar item offers in each state. How macOS
 // draws it and what a click does on the screen are for Tier VM.
 
+/// The controls of the window of the menu bar item in the order of the
+/// arrow keys, and only those that a person can use.
 @MainActor
 @Test
-func theMenuHasAPlaceForEveryItem() {
-  #expect(StatusItemController.groups.flatMap { $0 } == AccessibilityID.MenuItem.allCases)
-}
-
-/// A hidden item in an open menu makes AppKit cut off the title of an
-/// item below it.
-@MainActor
-@Test
-func theMenuHoldsOnlyTheItemsThatItShows() throws {
+func theArrowKeysGoThroughTheControlsThatShow() throws {
   let app = try AppFixture()
-  let controller = StatusItemController(viewModel: app.viewModel, icons: nil, statusItem: nil)
-  func items(_ status: DaemonStatusSnapshot?, _ health: ServiceHealthOutcome) -> [String] {
+  func controls(
+    _ status: DaemonStatusSnapshot?, _ health: ServiceHealthOutcome = .running
+  ) -> [String] {
     app.viewModel.apply(
       DaemonReading(
         service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: true),
         status: status, questions: OpenQuestionList(questions: [])))
-    controller.update()
-    return controller.menu.items.map { item in
-      (item.representedObject as? AccessibilityID.MenuItem).map(\.rawValue)
-        ?? (item.isSeparatorItem ? "-" : "?")
+    return MenuPanelControl.all(in: app.viewModel.menuContent, profiles: ["default"]).map {
+      if case .item(let id) = $0 { id.rawValue } else { "?" }
     }
   }
-  let rest = [
-    "menu.sync-now", "-", "menu.open-vapor", "menu.settings", "-", "menu.start-at-login", "-",
-    "menu.quit",
-  ]
 
-  #expect(items(.sample(), .running) == ["menu.status", "-", "menu.pause"] + rest)
+  #expect(controls(.sample()) == ["menu.open-vapor", "menu.pause", "menu.quit"])
   #expect(
-    items(.sample(profiles: [.sample(runState: "paused")]), .running)
-      == ["menu.status", "-", "menu.resume"] + rest)
+    controls(.sample(profiles: [.sample(runState: "paused")]))
+      == ["menu.open-vapor", "menu.resume", "menu.quit"])
   #expect(
-    items(nil, .stoppedExpected) == ["menu.status", "menu.state-action", "-", "menu.pause"] + rest)
-  #expect(items(.sample(), .running) == ["menu.status", "-", "menu.pause"] + rest)
+    controls(nil, .stoppedExpected) == ["menu.state-action", "menu.open-vapor", "menu.quit"],
+    "with no daemon there is nothing to pause")
+
+  let content = app.viewModel.menuContent
+  let ids = ["home", "work"]
+  func next(_ control: MenuPanelControl?, _ step: Int) -> MenuPanelControl? {
+    .next(after: control, by: step, in: content, profiles: ids)
+  }
+  #expect(next(nil, 1) == .profile("home"))
+  #expect(next(nil, -1) == .item(.quit))
+  #expect(next(.profile("work"), 1) == .item(.stateAction))
+  #expect(next(.item(.quit), 1) == .profile("home"), "it goes on at the other end")
+  #expect(next(.item(.pause), 1) == .profile("home"), "a control that went away")
+}
+
+/// With several profiles the window shows one of them: the one that needs
+/// the user, else the one of the main window. A click on an orb shows
+/// another one and leaves the main window on its own.
+@MainActor
+@Test
+func theMenuShowsOneProfileOfSeveral() async throws {
+  let app = try AppFixture()
+  func apply(_ profiles: [ProfileStatusSnapshot]) {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: profiles),
+        profiles: [
+          SyncProfile(id: "home", name: "Home", providerKind: "gdrive"),
+          SyncProfile(id: "work", name: "Work", providerKind: "gdrive"),
+        ],
+        questions: nil))
+  }
+  func title(_ item: AccessibilityID.MenuItem) -> String? {
+    app.viewModel.menuContent.items[item]?.title
+  }
+
+  apply([.sample(id: "home"), .sample(id: "work", runState: "paused")])
+  app.viewModel.menuOpened()
+  #expect(app.viewModel.menuProfileID == "home", "the one of the main window")
+  #expect(title(.status) == "Up to date")
+  #expect(title(.pause) == "Pause Home")
+
+  app.viewModel.showInMenu("work")
+  #expect(title(.status) == "Paused")
+  #expect(title(.resume) == "Resume Work")
+  #expect(app.viewModel.selectedProfile?.id == "home")
+  app.viewModel.choose(.resume)
+  await app.settle()
+  // The read at the opening of the menu can come before or after it.
+  #expect(
+    app.controller.operations.filter { $0.hasPrefix("resume") } == ["resume(work)"],
+    "that profile and no other one")
+  app.viewModel.menuClosed()
+
+  apply([.sample(id: "home"), .sample(id: "work", decisions: 1)])
+  app.viewModel.menuOpened()
+  #expect(app.viewModel.menuProfileID == "work", "what needs the user comes first")
+  #expect(title(.stateAction) != nil)
 }
 
 @MainActor
@@ -74,12 +120,12 @@ func theMenuOffersWhatTheStateNeeds() throws {
         provider: "gdrive",
         signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")]))
       == "Sign In to Google Drive…")
-  #expect(action(nil, .crashLoopPaused) == "Acknowledge and Resume")
-  #expect(action(nil, .stoppedExpected) == "Start Sync")
-  #expect(action(nil, .notInstalled) == "Start Sync", "the start installs the service again")
+  #expect(action(nil, .crashLoopPaused) == "Start Again")
+  #expect(action(nil, .stoppedExpected) == "Turn On Sync")
+  #expect(action(nil, .notInstalled) == "Turn On Sync", "the start installs the service again")
   // No start works with the setting off.
-  #expect(action(nil, .stoppedExpected, autoLaunch: false) == "Turn On Start Vapor at Login")
-  #expect(action(nil, .notInstalled, autoLaunch: false) == "Turn On Start Vapor at Login")
+  #expect(action(nil, .stoppedExpected, autoLaunch: false) == "Turn On Sync")
+  #expect(action(nil, .notInstalled, autoLaunch: false) == "Turn On Sync")
 }
 
 /// The mark in the menu bar says that Vapor needs the user, and the
@@ -108,10 +154,10 @@ func theMenuNamesEachCauseOfTheMarkThatTheStateDoesNotSpeakOf() throws {
   #expect(notice("deviceId changed")?.title == "Restart Sync")
   #expect(notice("deviceId changed")?.detail == "Restart needed: deviceId changed")
   let login = notice(nil, loginItemIsBlocked: true)
-  #expect(login?.title == "Open Login Items Settings…")
-  #expect(login?.detail == "macOS does not let Vapor start at login.")
+  #expect(login?.title == "Open Login Items…")
+  #expect(login?.detail == "macOS doesn’t let Vapor start at login.")
   app.viewModel.state.actionFailure = ActionFailure(action: .restart, reason: "launchd said no")
-  #expect(notice("deviceId changed")?.detail == "Sync did not restart: launchd said no")
+  #expect(notice("deviceId changed")?.detail == "Sync didn’t restart: launchd said no")
   app.viewModel.state.actionFailure = nil
   // One at a time, and the daemon works with the old setting until then.
   #expect(notice("deviceId changed", loginItemIsBlocked: true)?.title == "Restart Sync")
@@ -140,11 +186,11 @@ func whatWaitedBeforeAStopCountsAgainWhenSyncRuns() throws {
     provider: "gdrive",
     signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])
   asking.decisions = 1
-  #expect(says(asking) == "Needs you · Google Drive")
+  #expect(says(asking) == "Sign in to Google Drive")
   #expect(app.viewModel.state.needsUserAction)
-  #expect(says(nil) == "Stopped · Google Drive")
+  #expect(says(nil) == "Sync is off")
   #expect(!app.viewModel.state.needsUserAction)
-  #expect(says(asking) == "Needs you · Google Drive")
+  #expect(says(asking) == "Sign in to Google Drive")
   #expect(app.viewModel.state.needsUserAction)
 }
 
@@ -164,10 +210,27 @@ func theMenuKeepsTheWholeReasonInTheTooltipOfTheState() throws {
   }
 
   let long = "The folder is missing. " + String(repeating: "Vapor waits. ", count: 12)
-  #expect(status(asking: long)?.detail == "The folder is missing.")
-  #expect(status(asking: long)?.hint == long)
-  #expect(status(asking: "The folder is missing.")?.hint == nil, "nothing is left to say")
+  #expect(status(asking: long)?.detail == "Sync waits for it.", "the short words of the app")
+  #expect(status(asking: long)?.hint == long, "all the words of the daemon")
   #expect(status(asking: long)?.isEnabled == true, "macOS dims the text of an item that is off")
+
+  // With no daemon there are no more words than those of the app.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .stoppedExpected, autoLaunchEnabled: true),
+      status: nil))
+  let stopped = try #require(app.viewModel.menuContent.items[.status])
+  #expect(stopped.detail == "Turn it on to keep your files the same.")
+  #expect(stopped.hint == nil, "nothing is left to say")
+
+  // The action of the menu turns that setting on, so the menu says it.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .stoppedExpected, autoLaunchEnabled: false),
+      status: nil))
+  #expect(
+    app.viewModel.menuContent.items[.status]?.detail
+      == "Sync runs only while Start at Login is on.")
 }
 
 @Test
@@ -209,8 +272,8 @@ func theMenuShortensALongReasonAtASentenceOrAtAWord() {
 @Test
 func theMenuShowsPauseOrResumeAndOnlyWhenADaemonCanDoIt() throws {
   let app = try AppFixture()
-  /// Whether pause, resume, and sync now can be clicked; `nil` is an
-  /// item that does not show.
+  /// Whether pause and resume can be clicked; `nil` is a control that
+  /// does not show.
   func offered(_ status: DaemonStatusSnapshot?) -> [Bool?] {
     app.viewModel.apply(
       DaemonReading(
@@ -218,13 +281,13 @@ func theMenuShowsPauseOrResumeAndOnlyWhenADaemonCanDoIt() throws {
           health: status == nil ? .stoppedExpected : .running, autoLaunchEnabled: true),
         status: status))
     let items = app.viewModel.menuContent.items
-    return [.pause, .resume, .syncNow].map { items[$0]?.isEnabled }
+    return [.pause, .resume].map { items[$0]?.isEnabled }
   }
 
-  #expect(offered(.sample()) == [true, nil, true])
-  #expect(offered(.sample(runState: "paused")) == [nil, true, true])
-  #expect(offered(.sample(runState: "unconfigured", profiles: [])) == [false, nil, false])
-  #expect(offered(nil) == [false, nil, false])
+  #expect(offered(.sample()) == [true, nil])
+  #expect(offered(.sample(runState: "paused")) == [nil, true])
+  #expect(offered(.sample(runState: "unconfigured", profiles: [])) == [false, nil])
+  #expect(offered(nil) == [false, nil])
 }
 
 @MainActor
@@ -237,7 +300,7 @@ func theMenuSaysWhyTheLastClickDidNotWorkUnderTheItemOfTheClick() throws {
       status: nil))
   let items: [ShellAction: AccessibilityID.MenuItem] = [
     .bootstrap: .status, .restart: .status, .acknowledgeCrashLoop: .stateAction, .pause: .pause,
-    .resume: .pause, .syncNow: .syncNow, .startAtLogin: .startAtLogin,
+    .resume: .pause,
   ]
   for action in ShellAction.allCases {
     app.viewModel.state.actionFailure = ActionFailure(action: action, reason: "launchd said no")
@@ -267,9 +330,8 @@ func theMenuSaysWhyTheLastClickDidNotWorkUnderTheItemOfTheClick() throws {
       status: nil))
   app.viewModel.state.actionFailure = ActionFailure(action: .startAtLogin, reason: long)
   #expect(app.viewModel.menuContent.items[.stateAction]?.detail?.hasSuffix(long) == true)
-  #expect(app.viewModel.menuContent.items[.startAtLogin]?.detail == nil, "said one time")
 
-  // The Overview shows the failure of one profile.
+  // Home shows the failure of one profile.
   app.viewModel.state.actionFailure = ActionFailure(
     action: .pause, profileId: "work", reason: "launchd said no")
   #expect(app.viewModel.menuContent.items[.pause]?.detail == nil)
@@ -281,8 +343,9 @@ func theMenuSaysWhyTheLastClickDidNotWorkUnderTheItemOfTheClick() throws {
 func aClickOnAMenuItemDoesWhatItSays() async throws {
   let app = try AppFixture()
   var opened: [String] = []
-  app.viewModel.presentMainWindow = { opened.append("window") }
-  app.viewModel.presentSettings = { opened.append("settings") }
+  app.viewModel.presentMainWindow = { opened.append(app.viewModel.selectedPane ?? "window") }
+  let sidebar = AccessibilityID.Sidebar.self
+  app.viewModel.panes = [sidebar.overview]
   func operation(of item: AccessibilityID.MenuItem) async -> String? {
     app.controller.operations = []
     app.viewModel.choose(item)
@@ -292,18 +355,14 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
 
   #expect(await operation(of: .pause) == "pause(all)")
   #expect(await operation(of: .resume) == "resume(all)")
-  #expect(await operation(of: .syncNow) == "reconcile")
-  #expect(await operation(of: .startAtLogin) == "uninstall")
   app.viewModel.choose(.openVapor)
-  app.viewModel.choose(.settings)
-  #expect(opened == ["window", "settings"])
+  #expect(opened == ["window"])
   opened = []
 
   // The action of the state leads to the profile that the state is of,
   // and to the place that answers it.
-  let sidebar = AccessibilityID.Sidebar.self
-  app.viewModel.panes = [sidebar.overview, sidebar.decisions, sidebar.diagnostics]
-  app.viewModel.selectedPane = sidebar.diagnostics
+  app.viewModel.panes = [sidebar.overview, sidebar.decisions, sidebar.activity]
+  app.viewModel.selectedPane = sidebar.activity
   app.viewModel.apply(
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
@@ -314,19 +373,20 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
       ],
       questions: nil))
   app.viewModel.choose(.stateAction)
-  #expect(opened == ["window"])
+  #expect(opened == [sidebar.decisions])
   #expect(app.viewModel.selectedProfile?.id == "work")
   #expect(app.viewModel.selectedPane == sidebar.decisions)
   // In a build with no such pane, the state says what the question is.
-  app.viewModel.panes = [sidebar.overview, sidebar.diagnostics]
-  app.viewModel.selectedPane = sidebar.diagnostics
+  app.viewModel.panes = [sidebar.overview, sidebar.activity]
+  app.viewModel.selectedPane = sidebar.activity
   app.viewModel.choose(.stateAction)
   #expect(app.viewModel.selectedPane == sidebar.overview)
-  app.viewModel.selectedPane = sidebar.diagnostics
+  app.viewModel.selectedPane = sidebar.activity
   // The state itself leads to where the window explains it.
   app.viewModel.openMainWindow(onProfile: "home")
   app.viewModel.choose(.status)
-  #expect(opened == ["window", "window", "window", "window"])
+  #expect(
+    opened == [sidebar.decisions, sidebar.overview, sidebar.activity, sidebar.overview])
   #expect(app.viewModel.selectedProfile?.id == "work")
   #expect(app.viewModel.selectedPane == sidebar.overview)
 
@@ -335,8 +395,9 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
       status: .sample(
         provider: "gdrive",
-        signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])))
-  app.viewModel.selectedPane = sidebar.diagnostics
+        signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")]),
+      profiles: [SyncProfile(id: "default", name: "Home", providerKind: "gdrive")]))
+  app.viewModel.selectedPane = sidebar.activity
   app.viewModel.choose(.stateAction)
   #expect(app.viewModel.selectedPane == sidebar.overview, "the Sign In button is there")
 
@@ -344,7 +405,11 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
   app.viewModel.apply(
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
-      status: .sample(profiles: [.sample(id: "home"), .sample(id: "work")])))
+      status: .sample(profiles: [.sample(id: "home"), .sample(id: "work")]),
+      profiles: [
+        SyncProfile(id: "home", name: "Home", providerKind: "gdrive"),
+        SyncProfile(id: "work", name: "Work", providerKind: "gdrive"),
+      ]))
   app.viewModel.openMainWindow(onProfile: "work")
   app.viewModel.choose(.status)
   #expect(app.viewModel.selectedProfile?.id == "work")
@@ -366,4 +431,65 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
       service: ServiceStatusSnapshot(health: .notInstalled, autoLaunchEnabled: false),
       status: nil))
   #expect(await operation(of: .stateAction) == "install", "the setting starts sync again")
+}
+
+/// The profile that the window shows can go away while the window is open.
+/// The next one takes its place, and no action is for all of them.
+@MainActor
+@Test
+func theMenuShowsAProfileThatIsStillThere() async throws {
+  let app = try AppFixture()
+  func apply(_ ids: [String]) {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: ids.map { .sample(id: $0) }),
+        profiles: ids.map { SyncProfile(id: $0, name: $0, providerKind: "gdrive") },
+        questions: nil))
+  }
+
+  apply(["home", "work", "photos"])
+  app.viewModel.menuOpened()
+  app.viewModel.showInMenu("work")
+  #expect(app.viewModel.shownMenuProfileID == "work")
+
+  apply(["home", "photos"])
+  #expect(app.viewModel.shownMenuProfileID == "home")
+  app.viewModel.choose(.pause)
+  await app.settle()
+  #expect(app.controller.operations.filter { $0.hasPrefix("pause") } == ["pause(home)"])
+
+  apply(["home"])
+  #expect(app.viewModel.shownMenuProfileID == nil, "one profile needs no name")
+}
+
+/// A cloud that is away is no healthy state, and no error of the user.
+@MainActor
+@Test
+func aCloudOutOfReachIsNamedEverywhere() throws {
+  let app = try AppFixture()
+  var row = ProfileStatusSnapshot.sample(
+    id: "home", provider: "gdrive", runReason: "no answer from the cloud")
+  row.cloudIsUnreachable = true
+  let home = SyncProfile(id: "home", name: "Home", providerKind: "gdrive")
+  func apply() {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: [row]), profiles: [home], questions: nil))
+  }
+
+  apply()
+  let viewModel = app.viewModel
+  #expect(viewModel.state.syncState == .idle)
+  #expect(viewModel.stateText(of: home) == "Can’t reach Google Drive")
+  #expect(viewModel.menuBarItemTitle.contains("Can’t reach Google Drive"))
+  #expect(viewModel.helpDetail.contains("no answer from the cloud"))
+  #expect(!viewModel.isAsItShouldBe(home))
+  #expect(viewModel.markMood(of: viewModel.state) == .still)
+
+  row.cloudIsUnreachable = false
+  apply()
+  #expect(viewModel.stateText(of: home) == "Up to date")
+  #expect(viewModel.isAsItShouldBe(home))
 }

@@ -13,63 +13,121 @@ struct SetupWindowContent: View {
         SetupView(viewModel: viewModel, setup: setup)
       }
     }
+    .focusRingsForTheKeyboard()
     // Off while Vapor is removed, as the other windows are.
     .disabled(!viewModel.mayUseTheRuntimeDirectory)
     .onDisappear { viewModel.handleSetupWindowClosed() }
   }
 }
 
-/// One screen of the setup with one decision, and the buttons that go
-/// back, on, or out.
+/// One screen of the setup with one decision: a few large words, the thing
+/// to decide in the middle, and the way back, on, and out at the bottom. The
+/// window is as high as the screen needs.
 struct SetupView: View {
   @ObservedObject var viewModel: AppShellViewModel
   @ObservedObject var setup: SetupModel
-
-  static let size = CGSize(width: 560, height: 480)
+  @Environment(\.accessibilityReduceMotion) private var reducesMotion
+  /// The height of the screen, which the window follows.
+  @State private var height: CGFloat?
 
   var body: some View {
     let flow = setup.flow
     VStack(spacing: 0) {
-      VStack(alignment: .leading, spacing: 10) {
+      VStack(spacing: 0) {
+        art
         Text(title)
-          .font(.title2.weight(.semibold))
-          .accessibilityIdentifier(AccessibilityID.Setup.title)
-        Text(message)
-          .foregroundStyle(.secondary)
+          .font(.system(size: 30, weight: .semibold))
+          .tracking(-0.7)
           .fixedSize(horizontal: false, vertical: true)
+          .accessibilityAddTraits(.isHeader)
+          .accessibilityIdentifier(AccessibilityID.Setup.title)
+        messageText
+          .font(Design.Font.headlineDetail)
+          .foregroundStyle(Color.vaporSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: 420)
+          .padding(.top, 6)
           .accessibilityIdentifier(AccessibilityID.Setup.message)
         screen
-          .padding(.top, 6)
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          .padding(.top, Design.Space.huge)
         if let failure = flow.failure {
-          Text(failure)
-            .foregroundStyle(.red)
-            .fixedSize(horizontal: false, vertical: true)
+          SetupProblem(text: failure)
+            .padding(.top, Design.Space.medium)
             .accessibilityIdentifier(AccessibilityID.Setup.failure)
         }
       }
-      .padding(24)
-      Divider()
+      .multilineTextAlignment(.center)
+      .padding(.horizontal, 52)
+      .padding(.top, 38)
+      .padding(.bottom, 36)
+      .frame(maxWidth: .infinity)
+      .id(flow.screen)
+      .transition(.opacity)
+      .fixedSize(horizontal: false, vertical: true)
+      .onGeometryChange(for: CGFloat.self) {
+        $0.size.height
+      } action: { new in
+        withAnimation(height == nil || reducesMotion ? nil : .smooth(duration: 0.3)) {
+          height = new
+        }
+      }
+      .frame(height: height, alignment: .top)
       buttons
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+        .padding(.horizontal, Design.Space.huge)
+        .frame(height: 68)
     }
-    .frame(width: Self.size.width, height: Self.size.height)
+    .frame(width: Design.Size.setupWidth)
+    .background {
+      ZStack {
+        Color.vaporPanel.movesWindow()
+        if showsMark {
+          Glow(mood: .calm, center: UnitPoint(x: 0.5, y: 0.24))
+        }
+      }
+      .ignoresSafeArea()
+    }
+    .foregroundStyle(Color.vaporText)
+    .buttonStyle(.vapor)
+    .animation(.smooth(duration: 0.3), value: flow.screen)
     .navigationTitle(windowTitle)
-    .alert(
-      viewModel.localized(
-        "decisions_confirm_title_format",
-        viewModel.localized("setup_one_way_enable_format", modeName)),
+    .sheet(
       isPresented: Binding(
-        get: { flow.oneWay?.declined == false && !flow.isBusy }, set: { _ in }),
-      presenting: flow.oneWay
-    ) { _ in
-      Button(enableTitle, role: .destructive) { setup.enableOneWay() }
-        .accessibilityIdentifier(AccessibilityID.Setup.oneWayEnable)
-      Button(viewModel.localized("setup_cancel"), role: .cancel) { setup.declineOneWay() }
-        .accessibilityIdentifier(AccessibilityID.Setup.oneWayCancel)
-    } message: { oneWay in
-      Text(oneWay.question.text)
+        get: { flow.oneWay?.declined == false && !flow.isBusy }, set: { _ in })
+    ) {
+      if let oneWay = flow.oneWay {
+        MirrorSheet(
+          viewModel: viewModel, mode: flow.mode,
+          places: MirrorPlaces(
+            local: flow.chosenLocal, cloud: flow.chosenCloud, providerKind: flow.providerId ?? ""),
+          warning: oneWay.question.text, confirmID: AccessibilityID.Setup.oneWayEnable,
+          cancelID: AccessibilityID.Setup.oneWayCancel,
+          confirm: { setup.enableOneWay() }, cancel: { setup.declineOneWay() })
+      }
+    }
+  }
+
+  /// The mark says hello and good-bye, and it is the picture of no other
+  /// screen.
+  private var showsMark: Bool {
+    let flow = setup.flow
+    return flow.purpose == .firstRun && flow.oneWay == nil
+      && (flow.screen == .provider || flow.screen == .start)
+  }
+
+  @ViewBuilder private var art: some View {
+    let flow = setup.flow
+    if showsMark {
+      VaporMark(mood: flow.screen == .start ? .moving : .calm, width: 212)
+        .padding(.top, -6)
+        .padding(.bottom, Design.Space.huge)
+    } else if flow.screen == .signIn {
+      ProviderIcon(kind: flow.providerId ?? "", size: 64)
+        .padding(.top, Design.Space.small)
+        .padding(.bottom, Design.Space.huge)
+    } else if flow.screen == .name {
+      Orb(colors: viewModel.orb(of: flow.likelyID), size: 108)
+        .animation(.smooth(duration: 0.4), value: flow.likelyID)
+        .padding(.bottom, Design.Space.huge)
     }
   }
 
@@ -94,42 +152,61 @@ struct SetupView: View {
     }
   }
 
+  // MARK: The buttons
+
   @ViewBuilder private var buttons: some View {
     let flow = setup.flow
-    HStack {
-      if flow.oneWay?.declined == true {
-        // The profile is written: what is left is its mode.
-        Spacer()
-        Button(viewModel.localized("setup_one_way_enable_again_format", modeTitle)) {
-          setup.askOneWayAgain()
-        }
-        .disabled(flow.isBusy)
-        .accessibilityIdentifier(AccessibilityID.Setup.oneWayEnableAgain)
-        Button(viewModel.localized("setup_use_two_way")) { setup.useTwoWay() }
+    ZStack {
+      if flow.oneWay == nil {
+        SetupDots(count: flow.screens.count, index: flow.screens.firstIndex(of: flow.screen) ?? 0)
+      }
+      HStack(spacing: Design.Space.small) {
+        if flow.oneWay?.declined == true {
+          // The profile is written: what is left is its mode.
+          Spacer()
+          Button(viewModel.localized("mirror_enable_format", viewModel.modeTitle(flow.mode))) {
+            setup.askOneWayAgain()
+          }
           .disabled(flow.isBusy)
-          .accessibilityIdentifier(AccessibilityID.Setup.useTwoWay)
-        Button(viewModel.localized("setup_done")) { setup.finishWithQuestion() }
-          .keyboardShortcut(.defaultAction)
-          .disabled(flow.isBusy)
-          .accessibilityIdentifier(AccessibilityID.Setup.done)
-      } else {
-        Button(viewModel.localized("setup_cancel")) { setup.cancel() }
-          .keyboardShortcut(.cancelAction)
-          .disabled(flow.screen == .start && flow.isBusy)
-          .accessibilityIdentifier(AccessibilityID.Setup.cancel)
-        Spacer()
-        if flow.isBusy {
-          ProgressView().controlSize(.small)
+          .accessibilityIdentifier(AccessibilityID.Setup.oneWayEnableAgain)
+          Button(viewModel.localized("setup_use_two_way")) { setup.useTwoWay() }
+            .disabled(flow.isBusy)
+            .accessibilityIdentifier(AccessibilityID.Setup.useTwoWay)
+          Button(viewModel.localized("setup_done")) { setup.finishWithQuestion() }
+            .buttonStyle(.vaporProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(flow.isBusy)
+            .accessibilityIdentifier(AccessibilityID.Setup.done)
+        } else {
+          Button(viewModel.localized("cancel")) { setup.cancel() }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.vaporSecondary)
+            .padding(.horizontal, Design.Space.small)
+            .padding(.vertical, Design.Space.tight)
+            .contentShape([.interaction, .focusEffect], squircle(Design.Radius.small))
+            .padding(.horizontal, -Design.Space.small)
+            .keyboardShortcut(.cancelAction)
+            .disabled(flow.screen == .start && flow.isBusy)
+            .accessibilityIdentifier(AccessibilityID.Setup.cancel)
+          Spacer()
+          if flow.isBusy {
+            ProgressView().controlSize(.small)
+          }
+          if flow.screens.first != flow.screen {
+            Button(viewModel.localized("setup_back")) { setup.goBack() }
+              .disabled(!flow.canGoBack)
+              .accessibilityIdentifier(AccessibilityID.Setup.back)
+          }
+          // Before the sign-in there is one thing to do, and its button
+          // stands in the middle.
+          if flow.screen != .signIn || flow.canContinue {
+            Button(viewModel.localized(goOnKey)) { setup.goOn() }
+              .buttonStyle(.vaporProminent)
+              .keyboardShortcut(.defaultAction)
+              .disabled(!flow.canContinue)
+              .accessibilityIdentifier(AccessibilityID.Setup.goOn)
+          }
         }
-        if flow.screens.first != flow.screen {
-          Button(viewModel.localized("setup_back")) { setup.goBack() }
-            .disabled(!flow.canGoBack)
-            .accessibilityIdentifier(AccessibilityID.Setup.back)
-        }
-        Button(viewModel.localized(goOnKey)) { setup.goOn() }
-          .keyboardShortcut(.defaultAction)
-          .disabled(!flow.canContinue)
-          .accessibilityIdentifier(AccessibilityID.Setup.goOn)
       }
     }
   }
@@ -145,6 +222,8 @@ struct SetupView: View {
     }
   }
 
+  // MARK: The words
+
   private var windowTitle: String {
     switch setup.flow.purpose {
     case .firstRun:
@@ -157,43 +236,54 @@ struct SetupView: View {
   }
 
   private var providerName: String {
-    setup.flow.provider?.name ?? ""
-  }
-
-  /// The mode inside a sentence.
-  private var modeName: String {
-    viewModel.localized(
-      setup.flow.mode == VaporConstants.SyncModes.pushOnly
-        ? "setup_mode_push_only_name" : "setup_mode_pull_only_name")
-  }
-
-  /// The mode inside the title of a button.
-  private var modeTitle: String {
-    viewModel.modeTitle(setup.flow.mode)
-  }
-
-  private var enableTitle: String {
-    viewModel.localized("setup_one_way_enable_format", modeTitle)
+    viewModel.providerName(forKind: setup.flow.providerId ?? "")
   }
 
   private var title: String {
-    switch setup.flow.screen {
+    let flow = setup.flow
+    switch flow.screen {
     case .name:
       return viewModel.localized("setup_name_title")
     case .provider:
-      return setup.flow.before.map {
-        viewModel.localized("setup_change_provider_title_format", $0.name)
-      } ?? viewModel.localized("setup_provider_title")
+      switch flow.purpose {
+      case .firstRun: return viewModel.localized("setup_welcome_title")
+      case .addProfile: return viewModel.localized("setup_provider_title")
+      case .changeProvider: return viewModel.localized("setup_change_provider_title")
+      }
     case .signIn:
-      return viewModel.localized("setup_sign_in_title_format", providerName)
+      return viewModel.localized("headline_sign_in_format", providerName)
     case .localFolder:
       return viewModel.localized("setup_local_title")
     case .cloudFolder:
-      return viewModel.localized("setup_cloud_title")
+      return viewModel.localized("setup_cloud_title", forKind: flow.providerId)
     case .start:
-      return setup.flow.before.map {
-        viewModel.localized("setup_change_title_format", $0.name)
-      } ?? viewModel.localized("setup_start_title")
+      if flow.oneWay?.declined == true {
+        return viewModel.localized("setup_one_way_waits_title")
+      }
+      return viewModel.localized(
+        flow.before == nil ? "setup_start_title" : "setup_change_title")
+    }
+  }
+
+  /// The last screen of a first run shows the sign of the menu bar inside
+  /// its sentence.
+  @ViewBuilder private var messageText: some View {
+    if setup.flow.screen == .start, setup.flow.purpose == .firstRun, setup.flow.oneWay == nil {
+      let parts = viewModel.localized("setup_start_message_format")
+        .components(separatedBy: "%@")
+      HStack(spacing: 5) {
+        Text(parts.first ?? "")
+        if let icon = MenuBarIcon.load(.inSync) {
+          Image(nsImage: icon)
+            .renderingMode(.template)
+            .foregroundStyle(Color.vaporText)
+        }
+        Text(parts.count > 1 ? parts[1] : "")
+      }
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(viewModel.localized("setup_start_message_spoken"))
+    } else {
+      Text(message)
     }
   }
 
@@ -203,38 +293,60 @@ struct SetupView: View {
     case .name:
       return viewModel.localized("setup_name_message")
     case .provider:
-      return flow.before.map {
-        viewModel.localized("setup_change_provider_message_format", $0.name, $0.providerName)
-      } ?? viewModel.localized("setup_provider_message")
-    case .signIn:
-      return viewModel.localized("setup_sign_in_message_format", providerName)
-    case .localFolder:
-      return viewModel.localized(
-        SetupFolder.local.isSource(of: flow.mode)
-          ? "setup_local_source_message" : "setup_local_message")
-    case .cloudFolder:
-      let onDevice = flow.provider?.cloudOnDevice == true
-      if flow.before != nil {
-        return onDevice
-          ? viewModel.localized("setup_change_cloud_on_device_message")
-          : viewModel.localized("setup_change_cloud_message_format", providerName)
-      }
-      let isSource = SetupFolder.cloud.isSource(of: flow.mode)
-      return onDevice
-        ? viewModel.localized(
-          isSource ? "setup_cloud_on_device_source_message" : "setup_cloud_on_device_message")
-        : viewModel.localized(
-          isSource ? "setup_cloud_source_message_format" : "setup_cloud_message_format",
-          providerName)
-    case .start:
-      if let oneWay = flow.oneWay, oneWay.declined {
-        return viewModel.localized("setup_one_way_waits_format", modeName)
-      }
       switch flow.purpose {
-      case .firstRun: return viewModel.localized("setup_start_message")
-      case .addProfile: return viewModel.localized("setup_add_message")
-      case .changeProvider: return viewModel.localized("setup_change_message")
+      case .firstRun: return viewModel.localized("setup_welcome_message")
+      case .addProfile: return viewModel.localized("setup_provider_message")
+      case .changeProvider(let before):
+        return viewModel.localized("setup_change_provider_message_format", before.name)
+      }
+    case .signIn:
+      return viewModel.localized("setup_sign_in_message")
+    case .localFolder:
+      return viewModel.localized("setup_local_message")
+    case .cloudFolder:
+      return viewModel.localized(
+        SetupFolder.cloud.isSource(of: flow.mode)
+          ? "setup_cloud_source_message" : "setup_cloud_message")
+    case .start:
+      if flow.oneWay?.declined == true {
+        return viewModel.localized("setup_one_way_waits_detail")
+      }
+      return viewModel.localized(
+        flow.before == nil ? "setup_add_message" : "setup_change_message")
+    }
+  }
+}
+
+/// How far the setup is.
+private struct SetupDots: View {
+  let count: Int
+  let index: Int
+
+  var body: some View {
+    HStack(spacing: 7) {
+      ForEach(0..<count, id: \.self) { step in
+        Circle()
+          .fill(step == index ? Color.vaporAccent : Color.vaporFaint)
+          .frame(width: 6, height: 6)
       }
     }
+    .accessibilityHidden(true)
+  }
+}
+
+/// What keeps the setup from going on.
+struct SetupProblem: View {
+  let text: String
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 6) {
+      IconImage(.attention, size: 15)
+        .foregroundStyle(Color.vaporAccentText)
+      Text(text)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
+    .font(Design.Font.tileDetail)
+    .multilineTextAlignment(.leading)
   }
 }

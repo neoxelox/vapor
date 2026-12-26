@@ -1,7 +1,7 @@
 import Foundation
 import VaporCore
 
-/// The texts of the Diagnostics pane, in the language of the app. A value
+/// The texts of the pages Help and Ignored, in the language of the app. A value
 /// that this build does not know shows as the CLI gives it.
 extension AppShellViewModel {
   private var displayLocale: Locale {
@@ -19,6 +19,19 @@ extension AppShellViewModel {
     case VaporConstants.ThrottleState.throttled: localized("diagnostics_pace_throttled")
     case VaporConstants.ThrottleState.suspended: localized("diagnostics_pace_suspended")
     case let other: other
+    }
+  }
+
+  /// What a slower pace means. Why it is slower is in the words of the
+  /// daemon, which give no code.
+  public func paceDetail(_ throttle: Throttle?) -> String? {
+    switch throttle?.state {
+    case VaporConstants.ThrottleState.light, VaporConstants.ThrottleState.throttled:
+      localized("sync_state_throttled_detail")
+    case VaporConstants.ThrottleState.suspended:
+      localized("sync_state_suspended_detail")
+    default:
+      nil
     }
   }
 
@@ -49,6 +62,16 @@ extension AppShellViewModel {
       Int64(resources.bandwidthLimitPercent))
   }
 
+  /// When sync gets faster, while it is not.
+  public func idleBoostDetail(_ state: String) -> String? {
+    guard state == VaporConstants.IdleBoostState.off else {
+      return nil
+    }
+    return localized(
+      limitSettings.usesIdleBoost
+        ? "diagnostics_idle_boost_waits" : "diagnostics_idle_boost_disabled")
+  }
+
   public func idleBoostLabel(_ state: String) -> String {
     switch state {
     case VaporConstants.IdleBoostState.off: localized("diagnostics_idle_boost_off")
@@ -72,7 +95,8 @@ extension AppShellViewModel {
     case .download: localized("diagnostics_action_download")
     case .rename: localized("diagnostics_action_rename")
     case .localDelete: localized("diagnostics_action_local_delete")
-    case .cloudDelete: localized("diagnostics_action_cloud_delete")
+    case .cloudDelete:
+      localized("diagnostics_action_cloud_delete", forKind: selectedProfile?.providerKind)
     case .reconcile: localized("diagnostics_action_reconcile")
     case .compare: localized("diagnostics_action_compare")
     case nil: action
@@ -113,6 +137,24 @@ extension AppShellViewModel {
     formatter.allowedUnits = [.day, .hour, .minute, .second]
     formatter.maximumUnitCount = 2
     return formatter.string(from: TimeInterval(milliseconds / 1_000)) ?? ""
+  }
+
+  /// One short sentence about a file that cannot sync. The CLI gives the
+  /// cause in words only, with no code, so the sentence says what does not
+  /// work and the page shows those words next to it.
+  public func shortReason(of file: CannotSyncFile) -> String {
+    if file.waitsForItsRules {
+      return localized("cannot_sync_rules")
+    }
+    return switch VaporConstants.Work.Action(rawValue: file.action) {
+    case .upload:
+      localized("cannot_sync_upload", forKind: selectedProfile?.providerKind)
+    case .download: localized("cannot_sync_download")
+    case .rename: localized("cannot_sync_rename")
+    case .localDelete, .cloudDelete: localized("cannot_sync_delete")
+    case .reconcile: localized("cannot_sync_folder")
+    case .compare, nil: localized("cannot_sync_other")
+    }
   }
 
   /// What was tried, and what comes next: "Upload. Tried 7 times. Next
@@ -166,7 +208,9 @@ extension AppShellViewModel {
     switch hold {
     case .unknown: localized("diagnostics_cannot_sync_hold_unknown")
     case .problem(let reason): localized("diagnostics_cannot_sync_profile_problem_format", reason)
-    case .cloudIsAway(let reason): localized("diagnostics_cannot_sync_cloud_away_format", reason)
+    case .cloudIsAway(let reason):
+      localized(
+        "diagnostics_cannot_sync_cloud_away_format", forKind: selectedProfile?.providerKind, reason)
     case .doesNotSync(let reason?) where !reason.isEmpty:
       localized("diagnostics_cannot_sync_profile_waits_format", reason)
     case .doesNotSync: localized("diagnostics_cannot_sync_profile_waits")

@@ -48,18 +48,22 @@ or durable state in Swift.
      The filesystem provider is the CLI's and the test suite's default,
      never the app's assumption.
    - Settings UI (app-global + per-profile overrides).
-   - Menubar status: the worst state of the profiles, with its reason.
-     The states and their order are in `apps/macos/README.md` ("The
-     states").
+   - Menubar status: the mark has a sign for the worst state of the
+     profiles. The states and their order are in `apps/macos/README.md`
+     ("The states").
    - Controls: `Pause`/`Resume`, `Sync Now`, the one action that the
-     state needs, diagnostics panel.
-   - Activity pane: the recent events of the selected profile, newest
+     state needs, and Help for what went wrong.
+   - Home: the state of the selected profile in a few words, its two
+     folders, and what synced today.
+   - Activity: the recent events of the selected profile, newest
      first, as the daemon holds them. The app writes none of them down,
      so a daemon that starts again starts an empty list.
-   - Decisions pane: the questions of the selected profile, answered with
+   - Analytics: how Vapor does, in five questions. The core computes
+     every number and every verdict; the app words and draws them.
+   - Review: the questions of the selected profile, answered with
      a button. The CLI and the daemon decide what an answer does and say
      which one has no undo; the app confirms that one first.
-   - Trash pane: what Vapor removed for the selected profile, with a
+   - Trash: what Vapor removed for the selected profile, with a
      Restore for each item and one Empty that asks first, once for each
      place, where the sync mode allows them. The CLI moves and deletes,
      and says what the mode allows; the app names the item and the
@@ -92,17 +96,15 @@ or durable state in Swift.
 
 ## 4) App component model and lifecycle semantics
 
-- **Main window** (`Window` single-instance scene): primary configuration and
-  diagnostics UI; Dock-visible while open. A sidebar with a profile
-  switcher at its top, always there, and the places below it in a fixed
-  order: Overview, Activity, Decisions, Trash, Diagnostics. A place is
-  in the sidebar once its pane exists. The Overview shows every profile;
-  every other place shows the selected one. Both follow the Human
-  Interface Guidelines: a pop-up button for one choice out of a flat
-  list, and a system symbol for each item of a sidebar.
-- **Menubar** (`NSStatusItem` with a native `NSMenu`): always-on quick
+- **Main window** (`Window` single-instance scene): the whole UI;
+  Dock-visible while open. A sidebar with the places in a fixed order:
+  Home, Review while a question waits, Activity, Analytics, Trash, and
+  Settings, and at its bottom the profile switcher. Every place shows the
+  selected profile. How it looks and why:
+  `docs/specs/2026-12-26-mac-app-redesign.md`.
+- **Menubar** (`NSStatusItem` with a small window of the app): always-on quick
   status and control surface while the app process is running; owns
-  `Open Vapor` and `Quit Vapor`.
+  `Open` and `Quit`.
 - **Daemon** (`vapord`): independent runtime; keeps running when the UI
   window is closed; ships at `Contents/MacOS/vapord`.
 

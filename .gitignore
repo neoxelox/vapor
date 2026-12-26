@@ -56,6 +56,7 @@ data/runtime/
 # --- Generated resource mirrors (source of truth is assets/) ---
 apps/macos/Sources/VaporCore/Resources/locales/*.json
 apps/macos/Sources/VaporCore/Resources/*.png
+apps/macos/Sources/VaporCore/Resources/*.svg
 
 # --- Icon rebuild tool dependencies (assets/source/tools) ---
 assets/source/tools/node_modules/

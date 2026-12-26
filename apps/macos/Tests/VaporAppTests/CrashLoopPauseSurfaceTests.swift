@@ -68,7 +68,7 @@ func aStartThatTheGuardHoldsIsAFailureOnlyWhenTheUserHasToAct() async throws {
   await app.settle()
   #expect(app.viewModel.state.actionFailure == nil)
   #expect(!app.viewModel.state.needsUserAction)
-  #expect(app.viewModel.statusReason == "The next start waits 4 s. Vapor does it by itself.")
+  #expect(app.viewModel.statusReason == "Vapor starts again in 4 seconds.")
 
   app.controller.restartResult = .relaunchDeferred(.infinity)
   app.viewModel.restartDaemon()

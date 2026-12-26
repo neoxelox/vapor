@@ -15,6 +15,8 @@ struct CloudFolderBrowserView: View {
   /// Vapor makes the folder that does not exist yet, but not one that a
   /// mirror copies from.
   let offersNewFolder: Bool
+  /// The folder that is chosen now, which can be one that Vapor makes.
+  var chosen = ""
   let choose: (String) -> Void
   /// Where the user signs in again when the cloud does not take the
   /// sign-in. `nil` hides the button.
@@ -27,17 +29,21 @@ struct CloudFolderBrowserView: View {
   @State private var newFolderName = ""
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack {
-        Button(viewModel.localized("folders_up")) {
+    VStack(alignment: .leading, spacing: Design.Space.small) {
+      HStack(spacing: Design.Space.small) {
+        Button(viewModel.localized("folders_up"), icon: .back) {
           model.open(model.browser.upPath)
         }
+        .buttonStyle(.vaporIcon)
+        .help(viewModel.localized("folders_up"))
         .disabled(!model.browser.canGoUp)
         .accessibilityIdentifier(AccessibilityID.CloudFolders.up)
-        Text(model.browser.path ?? "/")
+        Text(shownName)
+          .font(Design.Font.section)
           .lineLimit(1)
           .truncationMode(.middle)
-          .foregroundStyle(.secondary)
+          .help(model.browser.path ?? "/")
+          .accessibilityValue(model.browser.path ?? "/")
           .accessibilityIdentifier(AccessibilityID.CloudFolders.path)
         Spacer()
         if offersNewFolder {
@@ -48,19 +54,26 @@ struct CloudFolderBrowserView: View {
           .disabled(shown == nil)
           .accessibilityIdentifier(AccessibilityID.CloudFolders.newFolder)
         }
-        Button(viewModel.localized("folders_use_this_folder")) {
-          shown.map { choose($0.path) }
-        }
         // The top of an account cannot be a sync folder.
-        .disabled(shown?.parent == nil)
-        .accessibilityIdentifier(AccessibilityID.CloudFolders.useThisFolder)
+        if let shown, shown.parent != nil {
+          Button(viewModel.localized("folders_use_this_folder")) { choose(shown.path) }
+            .accessibilityIdentifier(AccessibilityID.CloudFolders.useThisFolder)
+        }
       }
+      .buttonStyle(.vapor)
       level
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
+    .multilineTextAlignment(.leading)
     .sheet(isPresented: $namesNewFolder) {
       newFolderSheet
     }
+  }
+
+  /// The top of an account has the name of its cloud.
+  private var shownName: String {
+    let name = model.browser.path.map(AppShellViewModel.name(of:)) ?? "/"
+    return name == "/" ? providerName : name
   }
 
   private var shown: CloudFolderListing? {
@@ -82,17 +95,30 @@ struct CloudFolderBrowserView: View {
         if listing.folders.isEmpty {
           message(viewModel.localized("folders_empty"))
         } else {
-          List(listing.folders) { folder in
-            FolderRow(viewModel: viewModel, folder: folder) {
-              folder.path.map(model.open)
+          ScrollView {
+            LazyVStack(spacing: 0) {
+              ForEach(listing.folders) { folder in
+                FolderRow(
+                  viewModel: viewModel, folder: folder,
+                  isChosen: folder.path != nil && folder.path == chosen
+                ) {
+                  folder.path.map(model.open)
+                }
+                .overlay(alignment: .top) {
+                  if folder.id != listing.folders.first?.id {
+                    Hairline().padding(.leading, 46)
+                  }
+                }
+              }
             }
           }
-          .listStyle(.bordered)
+          .tile(Design.Radius.card)
+          .clipShape(squircle(Design.Radius.card))
         }
         if listing.truncated {
           Text(viewModel.localized("folders_truncated"))
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .font(Design.Font.note)
+            .foregroundStyle(Color.vaporSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier(AccessibilityID.CloudFolders.truncated)
         }
@@ -106,7 +132,7 @@ struct CloudFolderBrowserView: View {
       VStack(alignment: .leading, spacing: 8) {
         message(viewModel.localized("folders_sign_in_needed_format", providerName))
         if let signInAgain {
-          Button(viewModel.localized("folders_sign_in_again")) { signInAgain() }
+          Button(viewModel.localized("sign_in_button")) { signInAgain() }
             .accessibilityIdentifier(AccessibilityID.CloudFolders.signInAgain)
         }
       }
@@ -119,13 +145,13 @@ struct CloudFolderBrowserView: View {
   }
 
   private var tryAgainButton: some View {
-    Button(viewModel.localized("folders_try_again")) { tryAgain?() ?? model.tryAgain() }
+    Button(viewModel.localized("try_again")) { tryAgain?() ?? model.tryAgain() }
       .accessibilityIdentifier(AccessibilityID.CloudFolders.tryAgain)
   }
 
   private func message(_ text: String) -> some View {
     Text(text)
-      .foregroundStyle(.secondary)
+      .foregroundStyle(Color.vaporSecondary)
       .fixedSize(horizontal: false, vertical: true)
       .accessibilityIdentifier(AccessibilityID.CloudFolders.message)
   }
@@ -133,15 +159,15 @@ struct CloudFolderBrowserView: View {
   private var newFolderSheet: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text(viewModel.localized("folders_new_folder_title"))
-        .font(.headline)
+        .font(Design.Font.page)
       Text(viewModel.localized("folders_new_folder_message"))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Color.vaporSecondary)
       TextField(viewModel.localized("setup_name_label"), text: $newFolderName)
         .textFieldStyle(.roundedBorder)
         .accessibilityIdentifier(AccessibilityID.CloudFolders.newFolderName)
       HStack {
         Spacer()
-        Button(viewModel.localized("setup_cancel")) { namesNewFolder = false }
+        Button(viewModel.localized("cancel")) { namesNewFolder = false }
           .keyboardShortcut(.cancelAction)
           .accessibilityIdentifier(AccessibilityID.CloudFolders.newFolderCancel)
         Button(viewModel.localized("folders_new_folder_add")) {
@@ -150,13 +176,16 @@ struct CloudFolderBrowserView: View {
             choose((shown.path as NSString).appendingPathComponent(newFolderName))
           }
         }
+        .buttonStyle(.vaporProminent)
         .keyboardShortcut(.defaultAction)
         .disabled(newFolderName.isEmpty || newFolderName.contains("/"))
         .accessibilityIdentifier(AccessibilityID.CloudFolders.newFolderAdd)
       }
     }
-    .padding(20)
+    .buttonStyle(.vapor)
+    .padding(Design.Space.huge)
     .frame(width: 360)
+    .background(Color.vaporPanel)
   }
 }
 
@@ -165,31 +194,42 @@ struct CloudFolderBrowserView: View {
 private struct FolderRow: View {
   @ObservedObject var viewModel: AppShellViewModel
   let folder: CloudFolderListing.Folder
+  let isChosen: Bool
   let open: () -> Void
 
   var body: some View {
     Button {
       open()
     } label: {
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 6) {
-          Image(nsImage: NSWorkspace.shared.icon(for: .folder))
-            .resizable()
-            .frame(width: 16, height: 16)
+      HStack(spacing: Design.Space.small) {
+        FileIcon(name: folder.name, isFolder: true, size: 26)
+        VStack(alignment: .leading, spacing: 1) {
           Text(folder.name)
-          Spacer()
+            .lineLimit(1)
+            .truncationMode(.middle)
+          if let note {
+            Text(note)
+              .font(Design.Font.rowDetail)
+              .foregroundStyle(Color.vaporSecondary)
+              .accessibilityIdentifier(AccessibilityID.CloudFolders.folderNote(folder.name))
+          }
         }
-        if let note {
-          Text(note)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier(AccessibilityID.CloudFolders.folderNote(folder.name))
+        Spacer(minLength: Design.Space.small)
+        if isChosen {
+          IconImage(.check)
+            .foregroundStyle(Color.vaporAccent)
+        } else {
+          LeadSign(.forward)
         }
       }
+      .padding(.horizontal, Design.Space.medium)
+      .frame(minHeight: 38)
+      .background(isChosen ? Color.vaporAccentTint : .clear)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(RowButtonStyle(edge: EdgeInsets()))
     .disabled(folder.path == nil)
+    .accessibilityAddTraits(isChosen ? .isSelected : [])
     .accessibilityIdentifier(AccessibilityID.CloudFolders.folder(folder.name))
   }
 

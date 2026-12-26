@@ -14,6 +14,10 @@ public enum AnswerLoss: String, Sendable {
 /// One version of a file in conflict.
 public struct ConflictVersion: Equatable, Sendable {
   public var url: URL
+  /// The `deviceId` whose edit a copy holds, or
+  /// `VaporConstants.Decision.replacedVersion`. `nil` for the file under
+  /// the name.
+  public var device: String?
   public var sizeBytes: Int64?
   public var modifiedAt: Date?
 }
@@ -34,11 +38,64 @@ extension OpenQuestion {
       }
       return ConflictVersion(
         url: folder.appending(path: file, directoryHint: .notDirectory),
+        device: version["device"]?.string,
         sizeBytes: version["sizeBytes"]?.number.flatMap { Int64(exactly: $0) },
         modifiedAt: version["modifiedAtMs"]?.number.map {
           Date(timeIntervalSince1970: $0 / 1000)
         })
     }
+  }
+
+  /// Whether the name of a `type-mismatch` is a folder on this device,
+  /// with a file in the cloud. `nil` when it is a link or a special file
+  /// here.
+  public var isFolderOnThisDevice: Bool? {
+    switch evidence["local"]?.string {
+    case VaporConstants.Decision.sideFolder: true
+    case VaporConstants.Decision.sideFile: false
+    default: nil
+    }
+  }
+
+  /// The same for one of the two sides.
+  public func isFolder(onThisDevice: Bool) -> Bool {
+    let side = evidence[onThisDevice ? "local" : "cloud"]?.string
+    return side == VaporConstants.Decision.sideFolder
+  }
+
+  /// The cloud has two entries with this name, and one of them syncs.
+  public var isAboutTwoInTheCloud: Bool {
+    evidence["sharedBy"]?.string != nil
+  }
+
+  /// The name that the cloud has in the place of this one, because it
+  /// cannot tell the two apart.
+  public var nameInTheWay: String? {
+    evidence["takenBy"]?.string
+  }
+
+  /// A question about a sync folder names its side.
+  public var isAboutTheCloudFolder: Bool {
+    evidence["side"]?.string == VaporConstants.Decision.sideCloud
+  }
+
+  /// The mirror that the daemon asks about. The profile can have other
+  /// settings by now, and another one can be on the screen. `nil` when the
+  /// evidence does not say it.
+  public var mirror: Mirror? {
+    guard kind == VaporConstants.Decision.oneWayMode, let mode = evidence["mode"]?.string else {
+      return nil
+    }
+    return Mirror(
+      mode: mode, localRoot: evidence["localRoot"]?.string,
+      cloudRoot: evidence["cloudRoot"]?.string, provider: evidence["provider"]?.string ?? "")
+  }
+
+  public struct Mirror: Equatable, Sendable {
+    public var mode: String
+    public var localRoot: String?
+    public var cloudRoot: String?
+    public var provider: String
   }
 
   /// The version that an option of a conflict keeps: its key is the name
@@ -53,6 +110,10 @@ extension JSONValue {
     if case .object(let fields) = self { fields[key] } else { nil }
   }
 
+  fileprivate var string: String? {
+    if case .string(let text) = self { text } else { nil }
+  }
+
   fileprivate var number: Double? {
     switch self {
     case .integer(let number): Double(number)
@@ -63,7 +124,7 @@ extension JSONValue {
   }
 }
 
-/// What the Decisions pane knows: the questions of the last read, the
+/// What Review knows: the questions of the last read, the
 /// answers that run, and the one that waits for a confirmation.
 public struct DecisionsPane: Equatable, Sendable {
   /// What the last read of the list gave.

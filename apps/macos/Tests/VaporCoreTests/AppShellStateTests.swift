@@ -93,19 +93,6 @@ func needsUserActionFollowsEveryStateOnlyTheUserCanClear() {
 }
 
 @Test
-func onlyASuspensionMakesAScanWaitForSyncToResume() {
-  var state = AppShellState.initial
-  state.scanIsWaiting = true
-  for syncState in SyncSurfaceState.allCases {
-    state.syncState = syncState
-    #expect(state.scanWaitsForResume == (syncState == .suspended))
-  }
-  state.syncState = .suspended
-  state.scanIsWaiting = false
-  #expect(!state.scanWaitsForResume)
-}
-
-@Test
 func eachStateHasTheOneActionThatItNeeds() {
   func action(
     _ syncState: SyncSurfaceState, _ change: (inout AppShellState) -> Void = { _ in }
@@ -183,4 +170,62 @@ func syncNeedsADaemonAndAProfile() {
   #expect(state.canSync)
   state.daemonIsReachable = false
   #expect(!state.canSync)
+}
+
+// MARK: - The state of one profile
+
+private func twoProfiles() -> AppShellState {
+  var state = AppShellState.initial
+  state.daemonIsReachable = true
+  state.syncState = .folderNotFound
+  state.syncDetail = "The folder is gone."
+  state.cause = .question(kind: VaporConstants.Decision.rootMissing, path: "/s/Work", count: 1)
+  state.decisions = 1
+  state.profiles = [
+    ProfileState(id: "main", name: "Main", providerKind: "gdrive", syncState: .idle),
+    ProfileState(
+      id: "work", name: "Work", providerKind: "filesystem", syncState: .folderNotFound,
+      reason: "The folder is gone.", cause: state.cause),
+  ]
+  return state
+}
+
+/// The trouble of another profile is not on the Home of this one.
+@Test
+func theStateOfOneProfileLeavesOutTheOthers() {
+  let main = twoProfiles().narrowed(to: "main")
+
+  #expect(main.syncState == .idle)
+  #expect(main.cause == nil)
+  #expect(main.decisions == 0)
+  #expect(main.stateAction == nil)
+  #expect(!main.needsUserAction)
+
+  let work = twoProfiles().narrowed(to: "work")
+  #expect(work.syncState == .folderNotFound)
+  #expect(work.stateAction == .showQuestion)
+}
+
+/// What is of the whole install shows whatever profile is open.
+@Test
+func theStateOfTheInstallStaysWithNoDaemonAndWithABrokenFile() {
+  var stopped = twoProfiles()
+  stopped.daemonIsReachable = false
+  stopped.syncState = .stopped
+  #expect(stopped.narrowed(to: "main") == stopped)
+
+  var broken = twoProfiles()
+  broken.configurationIssuePath = "/v/vapor.json"
+  #expect(broken.narrowed(to: "main") == broken)
+
+  var skipped = twoProfiles()
+  skipped.syncState = .error
+  #expect(skipped.narrowed(to: "main") == skipped)
+
+  // One that the daemon does not name yet does not show the state of the
+  // others.
+  let new = twoProfiles().narrowed(to: "new")
+  #expect(new.syncState == .checking)
+  #expect(new.cause == nil && new.signInRequired.isEmpty && new.decisions == 0)
+  #expect(!new.canSync)
 }
