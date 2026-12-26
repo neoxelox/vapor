@@ -25,6 +25,7 @@
 
 pub mod allocator;
 pub mod app_install;
+pub mod device;
 pub mod fs_caps;
 pub mod fs_ops;
 pub mod fs_watch;

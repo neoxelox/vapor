@@ -24,6 +24,21 @@ pub fn local_time(at: SystemTime) -> Option<LocalTime> {
     local_time_impl(i64::try_from(seconds).ok()?)
 }
 
+/// The local time of the host less the UTC time, at the moment `at`. Zero
+/// when the host cannot say.
+pub fn utc_offset_millis(at: SystemTime) -> i64 {
+    let Some(local) = local_time(at) else {
+        return 0;
+    };
+    let utc = utc_time(at);
+    let seconds = |time: &LocalTime| {
+        days_from_civil(time.year, time.month, time.day) * 86_400
+            + i64::from(time.hour) * 3_600
+            + i64::from(time.minute) * 60
+    };
+    (seconds(&local) - seconds(&utc)) * 1_000
+}
+
 /// `at` in UTC. Never fails for a time at or after the epoch.
 pub fn utc_time(at: SystemTime) -> LocalTime {
     let seconds = at
@@ -190,5 +205,18 @@ mod tests {
         let day_gap = (i32::from(local.day) - i32::from(utc.day)).abs();
         assert!(day_gap <= 1 || day_gap >= 27, "{local:?} against {utc:?}");
         assert_eq!(local.second, utc.second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_offset_turns_the_utc_time_into_the_local_time() {
+        for seconds in [1_709_210_096, 1_720_000_000, 1_735_689_599] {
+            let moment = at(seconds);
+            let offset = utc_offset_millis(moment);
+            assert_eq!(offset % 60_000, 0);
+            let shifted =
+                UNIX_EPOCH + Duration::from_millis((seconds * 1_000).saturating_add_signed(offset));
+            assert_eq!(Some(utc_time(shifted)), local_time(moment));
+        }
     }
 }

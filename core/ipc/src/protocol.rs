@@ -92,6 +92,9 @@ pub enum Method {
     Timeline,
     /// Per-intent "why stuck" diagnostics.
     Diagnostics,
+    /// Read what the daemon counted about its own work and did not write
+    /// to its file yet.
+    Stats,
 }
 
 /// Top-level request envelope.
@@ -127,6 +130,7 @@ pub enum ResponseBody {
     Ack(AckResponse),
     Timeline(TimelineResponse),
     Diagnostics(DiagnosticsResponse),
+    Stats(StatsResponse),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -238,6 +242,33 @@ pub struct TimelineResponse {
     /// The same count for the synced files of each profile.
     #[serde(default)]
     pub older_files: BTreeMap<String, u64>,
+}
+
+/// The counts that are not in the file of the statistics. A reader adds
+/// them to the rows of the file.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsResponse {
+    pub schema_version: u32,
+    /// The number of the last write that is in the file. When the file has
+    /// a later one, it holds some of these rows too: ask again. `None`
+    /// while the daemon wrote nothing.
+    #[serde(default)]
+    pub written: Option<u64>,
+    #[serde(default)]
+    pub rows: Vec<StatsRow>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsRow {
+    /// Empty for the row of the whole daemon.
+    #[serde(default)]
+    pub profile_id: String,
+    pub span_seconds: u64,
+    pub began_ms: u64,
+    #[serde(default)]
+    pub counts: vapor_shared::statistics::Counts,
 }
 
 /// Wrapper response sent over the wire. Distinguishes success

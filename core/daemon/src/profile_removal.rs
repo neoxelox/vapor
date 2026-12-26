@@ -317,6 +317,16 @@ fn try_to_carry_out(
     put_back_what_waits_in_the_cloud(state_directory, order);
     end_the_old_files(state_directory, order);
     delete_state(state_directory, profile_id).map_err(|error| WaitsFor::state(&error))?;
+    // Numbers with no name in them: they never hold a removal.
+    if let Err(error) = crate::statistics::forget_in_the_file(state_directory, profile_id) {
+        logging::info(
+            "Could not delete the statistics of a removed profile",
+            &[
+                ("profile_id", profile_id.clone()),
+                ("error", error.to_string()),
+            ],
+        );
+    }
     match delete_sign_ins(profile_id, open_secrets) {
         Ok(()) => {}
         // With a provider that needs no sign-in, one can be left only
@@ -602,6 +612,10 @@ mod tests {
             seed(state, &store, profile);
         }
         std::fs::write(state.join("lifecycle.json"), b"{}").expect("seed");
+        crate::statistics::seed_history(
+            state,
+            &["work", "home", constants::profile::DEFAULT_PROFILE_ID],
+        );
         let secrets = store.clone();
         let open = move || Ok(secrets.clone() as Arc<dyn SecretStore>);
         let has_state = |profile: &str| database(state, profile).exists();
@@ -617,6 +631,9 @@ mod tests {
             write_order(state, &order).expect("order");
             carry_out(state, &order, &open).expect("removed");
             assert!(!has_state(profile) && !signed_in(profile), "{profile}");
+            let counted = crate::statistics::read_history(state).expect("history");
+            assert!(counted.rows.iter().all(|row| row.profile != profile));
+            assert!(counted.rows.iter().any(|row| row.profile == "home"));
             assert_eq!(read_order(state, profile), None);
             assert!(has_state("home") && signed_in("home"));
         }
@@ -631,7 +648,15 @@ mod tests {
             })
             .collect();
         left.sort();
-        assert_eq!(left, ["lifecycle.json", "profiles", "removals"]);
+        assert_eq!(
+            left,
+            [
+                "lifecycle.json",
+                "profiles",
+                "removals",
+                constants::runtime::STATISTICS_DATABASE_FILE_NAME
+            ]
+        );
 
         // Again, with nothing left to delete.
         carry_out(state, &order("work", None), &open).expect("removed");

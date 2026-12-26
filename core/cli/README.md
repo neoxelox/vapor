@@ -13,7 +13,7 @@ Tasks: `docs/tasks/cli.md`.
 `profiles list|add|check|enable|disable|rename|set|remove`, `folders list`, `decisions list|show|resolve`, `ignored`, `blocked`,
 `trash list|restore|empty`, `config get|set`,
 `providers`, `auth login|logout|status|account`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
-`timeline`, `diagnostics`, `logs`, `doctor`, `report`, `uninstall`, `run`, `version`.
+`timeline`, `stats`, `diagnostics`, `logs`, `doctor`, `report`, `uninstall`, `run`, `version`.
 `run` becomes the `vapord` next to the CLI (its sibling in a build
 directory, `Contents/MacOS/vapord` in the app), so one binary is the
 daemon however it was started. A CLI with no `vapord` next to it runs
@@ -268,6 +268,46 @@ synced. `--files` gives the entries of the kind `file` only, and
 quiet profile next to a busy one shows that its older events are
 gone. With a flag the filter runs in the CLI, so the three still speak
 of the whole answer.
+
+`stats --json` gives one range as the page of an app shows it. Times are
+milliseconds since the Unix epoch, and each series has its own
+`stepSeconds`, with one point for each step up to the one that runs.
+
+- `range`, `from`, `to`, `running`, whether Vapor runs now, and
+  `runningSeconds`, how long it ran in the range.
+- `files`: `value`, split in `added`, `changed` (a move counts here), and
+  `removed`, and a `series`.
+- `verdict`: `state` (`healthy`, `look`, `learning`, or `none` when there
+  is nothing to judge), `code`, the
+  `values` that belong to the code, the `answer` that it is about, an
+  English `text` and `action` for a surface with no words of its own, and
+  a `series` of `good`, `look`, or `none` (Vapor did not run). The codes
+  are in `constants::statistics`.
+- `answers`: always these six, in this order: `speed`, `data`, `impact`,
+  `slowed`, `troubles`, and `requests`. Each has a `state` (`good`,
+  `look`, or `none`), a `value` with its `unit`, a `series`, its `parts`,
+  and some a `second` number. `limit` is there for `impact`, `slowest` for
+  `speed`. The part `open` of `troubles` is the files that fail now, also
+  when they began before the range. A `value` that is `null` was not measured: a time with no file,
+  the processor on a system that does not say it, the way from a cloud
+  whose changes are polled.
+
+| Points | `today` | `week` | `month` |
+|---|---|---|---|
+| an answer | each hour | each 6 hours | each day |
+| `data`, `files`, the verdict | each hour | each day | each day |
+
+`--full` gives `summary`, which is the above, and `detail`: the files with
+a time and the ones `filesNotSeenLive`, the median, nine of ten, and the
+slowest for each direction with the parts for one file, the requests by
+kind, and each rule of the verdict with its value and its limit. A rule
+with `proved: false` never gives the verdict. `--export` writes one JSON
+file with this for every range, the device, the limits, and the rows
+behind the numbers. It is always about every profile, and a profile is a
+number in it. The numbers of the other forms are the ones of every profile
+together, or of the one that `--profile` names, with the processor, the
+memory, and the restarts of the whole daemon. A file that the user names is
+written over, and one with the default name never is.
 
 The option of `decisions resolve` and the id of `trash restore` can be
 file names, and they match in each Unicode form of an accent. When two

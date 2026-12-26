@@ -68,6 +68,8 @@ vapor service start|stop|restart|status
 vapor service check [--loop]            # one crash-loop supervision tick; the supervisor job runs the loop
 vapor service acknowledge               # clear a crash-loop pause
 vapor timeline [--files|--events] [--json]  # recent daemon activity, with each file that synced
+vapor stats [--range today|week|month] [--profile <id>] [--json [--full]] [--text] [--export [FILE]]
+                                        # how well Vapor works, in numbers with no names; also with no daemon
 vapor diagnostics [--json]              # per-intent "why is this stuck"
 vapor logs [--tail N]
 vapor doctor [--json]                   # sanity checks, exit 1 on failure
@@ -190,6 +192,13 @@ profile without it.
   if no daemon is running; never hang. `reconcile` is the user's own
   request for a whole-scope scan: it runs under any throttle state but
   `suspended`, and `--json` returns the daemon's ack for the app shim.
+- `stats`: reads the file of the statistics itself and asks a running
+  daemon for what it did not write yet. With no daemon the file alone
+  answers, with exit code 0. `--json` gives one range as the app shows
+  it, `--full` the numbers behind it, `--text` a text to paste, and
+  `--export` one JSON file with every range. Nothing that it prints
+  names a file, a folder, an account, or the id of a profile. The fields
+  are in `core/cli/README.md`.
 - `decisions`: reads and answers the questions with or without a
   daemon. `resolve --mark` binds an answer to the question that a
   caller showed to the user. The fields and the codes of a refusal are

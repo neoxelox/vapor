@@ -46,6 +46,9 @@ pub struct ProviderError {
     /// tried again as `kind` says. A check of the cloud root shows it
     /// as an error, not as a cloud that is away for now.
     pub lasting: bool,
+    /// The cloud gave no answer. The statistics name the cause of a try
+    /// that failed by it.
+    pub unanswered: bool,
     /// The two names of a [`ProviderErrorKind::NameTaken`].
     pub taken: Option<Box<TakenName>>,
 }
@@ -77,6 +80,7 @@ impl ProviderError {
             kind,
             message: message.into(),
             lasting: false,
+            unanswered: false,
             taken: None,
         }
     }
@@ -618,6 +622,11 @@ pub struct RemoteChange {
     pub path: RemotePath,
     pub kind: RemoteChangeKind,
     pub observed_at: SystemTime,
+    /// When the object got its state, where the backend knows it better
+    /// than `observed_at`: a backend that waits until a file is written
+    /// reports it later. It is for the statistics alone. No decision about
+    /// a file may read it.
+    pub changed_at: Option<SystemTime>,
     /// Engine op-id tag when the changed object carries one (primary
     /// self-write correlator; `None` for removals).
     pub op_id: Option<String>,

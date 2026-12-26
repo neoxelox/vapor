@@ -661,6 +661,7 @@ mod tests {
             size_bytes: None,
             modified_at: None,
             id: Some("id".to_string()),
+            changed_at: None,
         };
         let waiting = WaitingMove {
             from: from.clone(),

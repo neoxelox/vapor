@@ -2100,6 +2100,17 @@ Vapor's trash off, such a file is gone at once.
       with a Google Drive in memory. Done when a test removes the file
       between the plan and the opening, with both providers, and nothing
       counts as failed. 2026-12-25.
+- [ ] P-290 (improvement) Build the second part of the statistics
+      (`docs/specs/2026-12-25-statistics.md`, stage 2). Four things are
+      missing. The way from Google Drive to this device has no time: ask for
+      the time of a change in the request that goes out anyway, correct it
+      by the clock of the answer, and check both on the test account. The
+      latency suite does not check what the statistics cost, and does not
+      compare its own times with theirs. Rows for days, for a year, are not
+      kept. `vapor report` does not take the export along. Done when each
+      one has a test or a measured budget, and the numbers of a week of a
+      real user set the limits of the rules `slower-than-needed` and
+      `slow-bytes`, or remove them. 2026-12-25.
 
 ### Speed
 

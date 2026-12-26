@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use crate::framing::{FrameError, read_frame, write_frame};
 use crate::protocol::{
     AckResponse, DiagnosticsResponse, ErrorBody, Hello, IncompatibleVersion, Method, Request,
-    Response, ResponseBody, StatusResponse, TimelineResponse, daemon_supported_versions,
+    Response, ResponseBody, StatsResponse, StatusResponse, TimelineResponse,
+    daemon_supported_versions,
 };
 use crate::transport::{StreamHandle, TransportError, connect_to_socket_with_timeout};
 
@@ -194,6 +195,13 @@ impl Client {
     pub fn timeline(&mut self) -> Result<TimelineResponse, ClientError> {
         match self.call(Method::Timeline)? {
             ResponseBody::Timeline(value) => Ok(value),
+            other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn stats(&mut self) -> Result<StatsResponse, ClientError> {
+        match self.call(Method::Stats)? {
+            ResponseBody::Stats(value) => Ok(value),
             other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
         }
     }

@@ -192,6 +192,14 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["resume"], 1),
         (&["reconcile"], 1),
         (&["timeline"], 1),
+        // The statistics need none: the file answers, also one that is not
+        // there yet.
+        (&["stats"], 0),
+        (&["stats", "--range", "week", "--json", "--full"], 0),
+        (&["stats", "--profile", "nope"], 1),
+        (&["stats", "--profile", ""], 1),
+        (&["stats", "--full"], 2),
+        (&["stats", "--export", "--profile", FIRST], 2),
         (&["diagnostics"], 1),
         // 2: a command line that is wrong.
         (&["nope"], 2),

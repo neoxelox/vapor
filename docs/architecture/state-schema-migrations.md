@@ -16,6 +16,23 @@ Durable queue/state schema rules for daemon persistence.
   itself for the last user and removes the write-ahead log, and what
   the daemon writes after that is lost with a crash.
 
+## The file of the statistics
+
+`state/statistics.sqlite` is no part of the state of sync. It holds what
+Vapor counted about its own work (`data-flow.md` §Statistics), for every
+profile, and losing it loses numbers and nothing else.
+
+- Its version is `PRAGMA user_version`. A file of another version, and
+  one that is damaged, is renamed to `statistics.sqlite.old`, over an
+  earlier one, with one INFO line, and the count begins again.
+- It uses a rollback journal and no write-ahead log: one write a minute at
+  most gains nothing from a log, and between two writes there is no file
+  next to it.
+- A full disk, a lock, or a permission error leaves the numbers in
+  memory, within bounds, and the next write takes them. The log has one
+  INFO line when that begins and one when it ends. The run state does not
+  change.
+
 ## Before GA: no migrations
 
 Vapor has no users yet, so a schema change ships with no migration

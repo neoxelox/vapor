@@ -57,6 +57,7 @@ mod tests {
             sent,
             rate_limited,
             failed,
+            unanswered: 0,
         };
         let counts = [
             count(RequestKind::List, 3, 1, 0),

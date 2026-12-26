@@ -14,6 +14,7 @@ use vapor_daemon::lane_pace::{HALVING_GAP, LanePace};
 use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions};
 use vapor_daemon::retry::{RetryFailureKind, RetryPolicy};
 use vapor_daemon::scheduler::KeyedSupersedingScheduler;
+use vapor_shared::statistics::Counts;
 
 /// A path component the way a filesystem event could spell one: a
 /// plain name, a dot, a parent step, or an empty piece from a doubled
@@ -315,6 +316,31 @@ fn cases() -> u32 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(256)
+}
+
+/// The counts of a few files, each with its parts, its wait next to a free
+/// place, and its size.
+fn counts_of_files() -> impl Strategy<Value = Counts> {
+    let part = || 0u64..200_000;
+    let file = (
+        prop::array::uniform7(part()),
+        part(),
+        prop::option::of(0u64..100_000_000),
+    );
+    (
+        prop::collection::vec(file, 0..6),
+        prop::array::uniform4(0u64..1_000),
+    )
+        .prop_map(|(files, requests)| {
+            let mut counts = Counts::default();
+            for (parts, free, size) in files {
+                counts.up.added += 1;
+                counts.up.times.record(parts, free, size);
+            }
+            counts.requests[1] = requests.into();
+            counts.usage.memory_most_bytes = requests[0];
+            counts
+        })
 }
 
 proptest! {
@@ -815,5 +841,59 @@ proptest! {
             }
             extra_before = lane.width - lane.floor;
         }
+    }
+    /// A range of the statistics is the sum of its rows, and a row holds
+    /// what several spans added to it. So the order in which counts come
+    /// together changes nothing, and neither does a trip through the JSON
+    /// of the file.
+    #[test]
+    fn the_counts_of_a_time_are_the_same_in_whatever_order_they_come_together(
+        parts in prop::collection::vec(counts_of_files(), 1..6),
+        cut in 0usize..6,
+    ) {
+        let sum = |parts: &[Counts]| {
+            let mut sum = Counts::default();
+            parts.iter().for_each(|part| sum.add(part));
+            sum
+        };
+        let forward = sum(&parts);
+        let backward: Vec<Counts> = parts.iter().rev().cloned().collect();
+        prop_assert_eq!(&sum(&backward), &forward);
+        let (first, second) = parts.split_at(cut.min(parts.len()));
+        let stored = |counts: Counts| -> Counts {
+            let text = serde_json::to_string(&counts).expect("json");
+            serde_json::from_str(&text).expect("counts")
+        };
+        prop_assert_eq!(&sum(&[stored(sum(first)), stored(sum(second))]), &forward);
+    }
+
+    /// The median of the statistics comes from the steps of a histogram. It
+    /// is never further from the median of the files than the step that
+    /// holds that one is wide.
+    #[test]
+    fn the_median_of_the_statistics_is_in_the_step_of_the_real_one(
+        mut times in prop::collection::vec(0u64..2_000_000, 1..60),
+    ) {
+        use vapor_shared::constants::statistics::{HOUR_SPAN_SECONDS, STEP_ENDS_MILLIS};
+        use vapor_shared::statistics::{Now, Period, Range, Row};
+        let mut counts = Counts::default();
+        for time in &times {
+            counts.up.times.record([0, 0, 0, 0, 0, 0, *time], 0, None);
+        }
+        times.sort_unstable();
+        let real = times[times.len().div_ceil(2) - 1];
+        let row = Row {
+            profile: "one".to_string(),
+            span_seconds: HOUR_SPAN_SECONDS,
+            began_ms: 0,
+            counts,
+        };
+        let detail = Period::of(Range::Today, &[row], None, Now::default()).detail();
+        let told = detail.device_to_cloud.median.expect("a median").as_f64() * 1_000.0;
+        let step = STEP_ENDS_MILLIS.partition_point(|end| *end < real);
+        let begin = step.checked_sub(1).map_or(0, |before| STEP_ENDS_MILLIS[before]) as f64;
+        let end = STEP_ENDS_MILLIS[step] as f64;
+        // The number is told in tenths of a second.
+        prop_assert!(told >= begin - 50.0 && told <= end + 50.0, "{} for {}", told, real);
     }
 }

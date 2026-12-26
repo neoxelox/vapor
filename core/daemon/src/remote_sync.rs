@@ -92,6 +92,9 @@ pub struct RemotePollReport {
     /// The work under each waits from now, and not only from the walk
     /// that compares it.
     pub spellings_left_to_a_walk: Vec<(PathBuf, u64)>,
+    /// The changes of files that this poll queued, each with the time at
+    /// which it came to the cloud, for the statistics.
+    pub(crate) queued: Vec<(crate::statistics::ChangeKey, SystemTime)>,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -1220,6 +1223,13 @@ impl RemotePoller {
                                 event_time,
                             )?;
                             self.cloud_sizes.note(&local_target, change.size_bytes);
+                            report.queued.push((
+                                crate::statistics::change_key(
+                                    &local_target,
+                                    PendingIntentKind::Download,
+                                ),
+                                change.changed_at.unwrap_or(event_time),
+                            ));
                             batch.push((local_target, PendingIntentKind::Download, event_time));
                         }
                         RemoteChangeKind::FolderMoved => {
@@ -1308,6 +1318,13 @@ impl RemotePoller {
                                     event_time
                                 };
                             self.removals_taken.insert(local_target.clone(), now);
+                            report.queued.push((
+                                crate::statistics::change_key(
+                                    &local_target,
+                                    PendingIntentKind::ApplyRemoteDelete,
+                                ),
+                                removed_at,
+                            ));
                             batch.push((
                                 local_target,
                                 PendingIntentKind::ApplyRemoteDelete,
@@ -1936,6 +1953,7 @@ fn finish_move(
                 size_bytes: None,
                 modified_at: None,
                 id: change.id.clone(),
+                changed_at: None,
             };
             if is_folder {
                 vec![
@@ -2835,6 +2853,7 @@ mod tests {
                 size_bytes: None,
                 modified_at: None,
                 id: Some("id-docs".to_string()),
+                changed_at: None,
             },
             reported: ts(0),
             work_ended: None,
@@ -2967,6 +2986,7 @@ mod tests {
             size_bytes: None,
             modified_at: None,
             id: None,
+            changed_at: None,
         };
         // The folder got another spelling, then moved to the top. Then
         // another device made a tree of folders. Then the provider
@@ -3161,6 +3181,7 @@ mod tests {
                 size_bytes: None,
                 modified_at: None,
                 id: Some("id-docs".to_string()),
+                changed_at: None,
             };
             let provider = ScriptedFeed {
                 pages: std::sync::Mutex::new(vec![Ok(vec![renamed])]),
@@ -3378,6 +3399,7 @@ mod tests {
             size_bytes: None,
             modified_at: None,
             id: None,
+            changed_at: None,
         };
         let provider = ScriptedFeed {
             pages: std::sync::Mutex::new(vec![Ok(vec![removed]), Ok(Vec::new()), Ok(Vec::new())]),
@@ -3639,6 +3661,7 @@ mod tests {
                 size_bytes: Some(22),
                 modified_at: Some(ts(5)),
                 id: None,
+                changed_at: None,
             };
             assert_eq!(
                 is_durable_self_write_echo(&mut fixture.state_db, &local, &change),

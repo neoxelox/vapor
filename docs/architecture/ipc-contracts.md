@@ -441,6 +441,22 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   What gives a row, and what gives none: `data-flow.md` §Control and
   observability.
 
+### Statistics
+
+- `Stats` returns what the daemon counted about its own work and did not
+  write to `state/statistics.sqlite` yet: `written` and `rows` of
+  `{profileId, spanSeconds, beganMs, counts}`. A row with an empty
+  `profileId` counts the whole daemon. `counts` has the form of the file,
+  with short keys and nothing that is zero
+  (`core/shared/src/statistics.rs`, `Counts`).
+- A reader adds these rows to the ones of the file. `written` is the
+  number of the last write that is in the file. When the file has a later
+  one, a write came in between, some rows are in both, and the reader asks
+  again.
+- The daemon judges nothing. The reader asks `core/shared` for the
+  summary, so the answer is the same with a daemon and with none.
+- No row has room for a path or a name.
+
 ### Diagnostics (per item of work)
 
 - For each queued or in-flight item the daemon exposes `id`,

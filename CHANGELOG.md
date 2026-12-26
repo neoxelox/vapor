@@ -11,6 +11,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Added
 
+- `vapor stats` says how well Vapor works: how long a save takes to reach the cloud, how long a change in a cloud folder on a disk takes to come here, what moved, what it cost in CPU and memory, what slowed it down, and what the cloud refused, for today, 7 days, or 30 days. It also says in one sentence whether that is good. `--export` writes everything to a file to share. It holds numbers only: no file name, no folder name, no account.
 - After an install of another version, the Mac app that is open starts itself again as that version within seconds, in the menu bar, once no window of Vapor is open. Sync goes on. The version that runs has to know this already, so it works from the update after this one.
 - A profile can change its provider: "Change…" next to the provider in Settings > Profiles signs in to the new one, asks for the cloud folder, and says what happens before it changes anything. In a terminal, `vapor auth login --profile <id> --provider <provider>` and then `vapor profiles set` do the same. Settings also stays in front when the main window closes next to it.
 - "Uninstall Vapor…" in the Settings of the Mac app removes Vapor as `vapor uninstall` does, after one question. A removal also takes Vapor off "Open at Login" in System Settings.

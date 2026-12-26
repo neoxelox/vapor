@@ -243,6 +243,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     // RTT never stalls the tick loop; tests keep the inline mode for
     // deterministic single-threaded ticks.
     runtime.enable_transfer_workers();
+    runtime.collect_statistics();
     runtime.set_config_problems(config_problems);
     runtime.watch_config(&config_path, config.clone(), loaded_stamp);
     runtime.share_user_activity(
@@ -287,11 +288,10 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     runtime.attach_control(runtime_control.clone());
     runtime.set_timeline_limit(config.timeline_limit);
     runtime.configure_trash(crate::trash::TrashSettings::resolve(&config));
-    let ipc_service = Arc::new(DaemonIpcService::with_timeline(
-        initial_snapshot,
-        runtime_control,
-        runtime.timeline(),
-    ));
+    let ipc_service = Arc::new(
+        DaemonIpcService::with_timeline(initial_snapshot, runtime_control, runtime.timeline())
+            .with_statistics(runtime.statistics()),
+    );
     runtime.attach_status_publisher(ipc_service.clone());
     let ipc_handle = match ipc_server::spawn(ipc_service as Arc<dyn Service>) {
         Ok(handle) => Some(handle),
@@ -336,6 +336,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     // Drop the IPC handle explicitly so the socket file is removed on
     // clean shutdown even if drop order is later modified.
     drop(ipc_handle);
+    runtime.end_statistics();
     drop(runtime);
     drop(workers_done);
 

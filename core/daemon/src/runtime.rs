@@ -9,6 +9,7 @@ use vapor_platform::fs_watch::native_watcher_available;
 use vapor_providers::Provider;
 use vapor_providers::root_marker::DiskNames;
 use vapor_providers::tags::OpIdTagStore;
+use vapor_shared::statistics::SlowCause;
 use vapor_shared::{RunState, constants};
 
 use crate::clock::{SharedClock, system_clock};
@@ -31,8 +32,9 @@ use crate::remote_sync::{RemotePollReport, RemotePoller};
 use crate::scheduler::KeyedSupersedingScheduler;
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableIntentRecord, DurableStateDb, StateDbError};
+use crate::statistics::{Conditions, Moment, ProfileStatistics, Statistics, TickEnd};
 use crate::sync_directories::SyncScope;
-use crate::throttle::ThrottleInputs;
+use crate::throttle::{ThrottleCause, ThrottleInputs};
 use crate::timeline::{FileDirection, SyncedFile};
 use crate::{DaemonApp, event_intents::PendingIntentKind};
 
@@ -1725,6 +1727,12 @@ pub struct DaemonRuntime {
     conflict_count: u64,
     /// Daemon-wide activity timeline; shared across profiles.
     timeline: Option<Arc<crate::timeline::TimelineBuffer>>,
+    /// When the caller read the time of the tick that runs.
+    tick_began: Option<Instant>,
+    /// What this profile counts about its own work.
+    statistics: Option<ProfileStatistics>,
+    /// The work that left the queue in this tick, for the statistics.
+    ended_work: Vec<crate::statistics::ChangeKey>,
     /// The files that the tick synced so far. They reach the timeline
     /// when the tick is saved.
     synced_files: Vec<SyncedFile>,
@@ -2083,6 +2091,11 @@ impl DaemonRuntime {
                 now,
             );
         }
+        if committed.is_ok()
+            && let Some(statistics) = &mut self.statistics
+        {
+            statistics.saved(&synced_files, self.clock.now());
+        }
         match outcome {
             Ok(report) => {
                 if let Err(error) = committed {
@@ -2188,7 +2201,7 @@ impl DaemonRuntime {
             drained_pending_intents: self.drain_pending_intents(),
             stabilized_events,
             suppressed_local_echoes,
-            durable_enqueues: self.flush_scheduler_to_durable_queue()?,
+            durable_enqueues: self.flush_scheduler_to_durable_queue(now)?,
             ..RuntimeTickReport::default()
         };
 
@@ -2242,6 +2255,7 @@ impl DaemonRuntime {
                 now,
                 &self.provider_call_mode,
             )?;
+            self.follow_changes_of_the_cloud(&mut report.remote_poll, now);
         }
         if work_may_run {
             // Also while an earlier poll is out: the waits of folders
@@ -2902,10 +2916,132 @@ impl DaemonRuntime {
 
         report.staged_executor = self.staged_executor.snapshot();
         self.emit_timeline_events(&report, now);
+        self.count_the_tick(&report, now);
 
         self.publish_status();
 
         Ok(report)
+    }
+
+    /// Follows the changes that the feed reported from now on. The time of
+    /// a change is known where the provider watches the cloud folder. Any
+    /// other feed says when it was read, which is no begin of a wait.
+    fn follow_changes_of_the_cloud(&mut self, poll: &mut RemotePollReport, now: SystemTime) {
+        let queued = std::mem::take(&mut poll.queued);
+        let moment = self.moment(now);
+        if let Some(statistics) = &mut self.statistics
+            && !queued.is_empty()
+            && self.app.provider().capabilities().changes_feed_is_watched
+        {
+            statistics.queued(queued, moment);
+        }
+    }
+
+    /// Gives the end of a tick to the statistics.
+    fn count_the_tick(&mut self, report: &RuntimeTickReport, now: SystemTime) {
+        let put_off = self.app.take_failed_tries();
+        let ended = std::mem::take(&mut self.ended_work);
+        if self.statistics.is_none() {
+            return;
+        }
+        let paused = self.app.snapshot().run_state == RunState::Paused;
+        let admits_no_work = self.admits_no_work();
+        let moment = self.moment(now);
+        let tick = TickEnd {
+            conditions: Conditions {
+                paused,
+                held: !paused && self.waits_for_the_user(),
+                cloud_is_away: self.cloud_unreachable(),
+                slowed_by: self.slowed_by(now),
+                place_is_free: !admits_no_work
+                    && self.staged_executor.admission_capacity(&self.app) > 0,
+                has_work: self.has_pending_work(report),
+            },
+            ended,
+            put_off,
+            failed: report.failed_intents,
+            conflicts: report.conflicts,
+        };
+        if let Some(statistics) = &mut self.statistics {
+            statistics.look(self.staged_executor.work_in_hand(), tick, moment);
+            if statistics.may_have_leftovers(moment.now)
+                && let Ok(queued) = self.state_db.queue_depth()
+            {
+                statistics.forget_leftovers(queued, moment.now);
+            }
+        }
+    }
+
+    fn moment(&self, now: SystemTime) -> Moment {
+        let ended = self.clock.now();
+        Moment {
+            calendar: now,
+            began: self.tick_began.unwrap_or(ended),
+            now: ended,
+        }
+    }
+
+    /// The moment at which the caller read the time that it gives to the
+    /// ticks. The profiles tick one after another, and a slow one before
+    /// this one is no sleep of the device.
+    pub(crate) fn note_begin_of_ticks(&mut self, began: Instant) {
+        self.tick_began = Some(began);
+    }
+
+    /// Whether the profile does nothing until the user does something. A
+    /// check that Vapor makes itself is none of it, and neither is a cloud
+    /// that does not answer: both end with no user.
+    fn waits_for_the_user(&self) -> bool {
+        self.sign_in_hold
+            || self.one_way_hold.is_some()
+            || self
+                .root_holds
+                .any()
+                .is_some_and(|hold| hold.merging.is_none())
+            || self.local_root_in_doubt.is_some()
+            || self.local_root_unknown.is_some()
+            || self.local_root_rules_unknown.is_some()
+    }
+
+    /// What makes this profile slower on purpose now: the cause that says
+    /// most, when more than one holds.
+    fn slowed_by(&self, now: SystemTime) -> Option<SlowCause> {
+        if self.app.snapshot().run_state == RunState::Paused {
+            return None;
+        }
+        if self.cloud_unreachable() {
+            return Some(SlowCause::Connection);
+        }
+        if self
+            .app
+            .retry_slowdown_until()
+            .is_some_and(|until| until > now)
+        {
+            return Some(SlowCause::CloudLimit);
+        }
+        if self.cloud_full.is_some() || self.device_full.is_some() {
+            return Some(SlowCause::NoRoom);
+        }
+        self.app
+            .throttle_decision()
+            .filter(|decision| decision.state != vapor_shared::ThrottleState::Idle)
+            .and_then(|decision| match decision.cause {
+                ThrottleCause::IdleReady => None,
+                ThrottleCause::OnBattery => Some(SlowCause::Battery),
+                ThrottleCause::LowPowerMode => Some(SlowCause::LowPower),
+                ThrottleCause::ThermalPressure => Some(SlowCause::Heat),
+                ThrottleCause::SystemCpuLoad | ThrottleCause::NetworkThroughput => {
+                    Some(SlowCause::BusyDevice)
+                }
+                ThrottleCause::VaporCpuLoad => Some(SlowCause::OwnLimit),
+                ThrottleCause::NetworkErrors => Some(SlowCause::Connection),
+                ThrottleCause::UserActivity => Some(SlowCause::InUse),
+            })
+            .or_else(|| {
+                self.staged_executor
+                    .waits_for_bandwidth()
+                    .then_some(SlowCause::Bandwidth)
+            })
     }
 
     /// Runs `step` over the old files that wait until no program has them
@@ -3003,6 +3139,7 @@ impl DaemonRuntime {
             // went.
             self.remote_poller.request_immediate_poll();
         }
+        self.ended_work.extend(executor_report.ended);
         report.completed_intents += executor_report.completed;
         report.requeued_intents += executor_report.retried;
         report.failed_intents += executor_report.failed;
@@ -4529,6 +4666,9 @@ impl DaemonRuntime {
             mirror_delete_count: 0,
             conflict_count: 0,
             timeline: None,
+            tick_began: None,
+            statistics: None,
+            ended_work: Vec::new(),
             synced_files: Vec::new(),
             resource_budget: Arc::new(Mutex::new(crate::resource_budget::ResourceBudget::new(
                 crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -4656,6 +4796,48 @@ impl DaemonRuntime {
     /// Wires the shared daemon activity timeline in.
     pub fn attach_timeline(&mut self, timeline: Arc<crate::timeline::TimelineBuffer>) {
         self.timeline = Some(timeline);
+    }
+
+    /// Counts the work of this profile from now on.
+    pub(crate) fn attach_statistics(&mut self, statistics: Arc<Statistics>) {
+        self.statistics = Some(ProfileStatistics::new(statistics, self.profile_id.clone()));
+    }
+
+    /// What slows this profile down now, while there is something that it
+    /// slows.
+    pub(crate) fn work_slowed_by(&self) -> Option<SlowCause> {
+        self.statistics.as_ref()?.slowed_by()
+    }
+
+    /// Whether the user paused this profile, as the statistics count it.
+    pub(crate) fn counts_as_paused(&self) -> bool {
+        self.statistics
+            .as_ref()
+            .is_some_and(ProfileStatistics::is_paused)
+    }
+
+    /// What the daemon uses now, against its limits. `None` until the
+    /// first sample.
+    pub(crate) fn usage_sample(&self) -> Option<crate::statistics::Sample> {
+        use crate::bandwidth::TransferDirection;
+        let ceilings = self.latest_ceilings.as_ref()?;
+        let now = self.clock.now();
+        let moved = |direction| {
+            let allowed = self
+                .bandwidth
+                .capacity_bytes_per_second(direction, now)
+                .map(|capacity| capacity * u64::from(ceilings.bandwidth_percent) / 100);
+            (self.bandwidth.moved(direction), allowed)
+        };
+        Some(crate::statistics::Sample {
+            inputs: self.last_sampled_inputs?,
+            processor_limit_percent: ceilings.cpu_percent,
+            memory_limit_percent: ceilings.memory_percent,
+            moved: [
+                moved(TransferDirection::Upload),
+                moved(TransferDirection::Download),
+            ],
+        })
     }
 
     /// Switches this runtime's provider I/O (probes, transfer sessions,
@@ -8547,6 +8729,10 @@ impl DaemonRuntime {
             self.apply_memory_ceiling(ceilings.memory_percent, &inputs);
             self.latest_ceilings = Some(ceilings);
             self.last_sampled_inputs = Some(inputs);
+            let lost_events = self.dropped_incoming_event_count();
+            if let Some(statistics) = &mut self.statistics {
+                statistics.sample(&self.app.provider().request_counts(), lost_events);
+            }
         }
     }
 
@@ -9294,7 +9480,7 @@ impl DaemonRuntime {
         self.stop_cloud_only_removals(|_| false);
         self.stabilize_events_with(now, true);
         self.drain_pending_intents();
-        let flushed = self.flush_scheduler_to_durable_queue()?;
+        let flushed = self.flush_scheduler_to_durable_queue(now)?;
         // A transfer that ended after the last tick has no outcome in
         // the database. The work its provider owes for it is stored
         // all the same, so the next start does it.
@@ -11848,7 +12034,10 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    fn flush_scheduler_to_durable_queue(&mut self) -> Result<usize, DaemonRuntimeError> {
+    fn flush_scheduler_to_durable_queue(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<usize, DaemonRuntimeError> {
         // Claim everything first, then persist in ONE transaction with
         // per-(path, kind) coalescing against already-pending durable
         // rows: N pending intents cost one fsync instead of N, and the
@@ -11904,7 +12093,21 @@ impl DaemonRuntime {
             }
         }
         self.note_requests_for_the_walk();
-        Ok(enqueued?)
+        let enqueued = enqueued?;
+        let moment = self.moment(now);
+        if let Some(statistics) = &mut self.statistics {
+            let changes = claimed
+                .iter()
+                .filter(|intent| intent.kind != PendingIntentKind::ReconcileSubtree)
+                .map(|intent| {
+                    (
+                        crate::statistics::change_key(&intent.path, intent.kind),
+                        intent.last_observed_at,
+                    )
+                });
+            statistics.queued(changes, moment);
+        }
+        Ok(enqueued)
     }
 
     /// The scan of `root` paused and goes on from its place later. A change
@@ -12488,6 +12691,7 @@ impl DaemonRuntime {
                     size_bytes: None,
                     modified_at: None,
                     id: Some(rename.id),
+                    changed_at: None,
                 },
                 reported: now,
                 work_ended: None,

@@ -576,5 +576,6 @@ mod tests {
         transport.push_transport_error("dns failure");
         let error = refresh_tokens(&transport, "client", None, "rt", 0).expect_err("must fail");
         assert_eq!(error.kind, ProviderErrorKind::Transient);
+        assert!(error.unanswered);
     }
 }
