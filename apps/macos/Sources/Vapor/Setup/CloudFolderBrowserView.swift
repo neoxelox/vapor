@@ -216,11 +216,11 @@ private struct FolderRow: View {
         }
         Spacer(minLength: Design.Space.small)
         IconImage(isChosen ? .check : .forward)
-          .foregroundStyle(isChosen ? Color.vaporIcon : Color.vaporFaint)
+          .foregroundStyle(isChosen ? Color.vaporAccent : Color.vaporFaint)
       }
       .padding(.horizontal, Design.Space.medium)
       .frame(minHeight: 38)
-      .background(isChosen ? Color.vaporRaised : .clear)
+      .background(isChosen ? Color.vaporAccentTint : .clear)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)

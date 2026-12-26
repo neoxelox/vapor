@@ -214,7 +214,7 @@ private struct ProfileListRow: View {
       Spacer(minLength: Design.Space.small)
       if isSelected {
         IconImage(.check, size: 14)
-          .foregroundStyle(Color.vaporIcon)
+          .foregroundStyle(Color.vaporAccent)
       }
       // Command-1 to Command-9 are in the menu bar too.
       if position < 10 {
@@ -226,6 +226,7 @@ private struct ProfileListRow: View {
     }
     .padding(.horizontal, 7)
     .frame(height: 44)
+    .background(isSelected ? Color.vaporAccentTint : .clear, in: squircle(Design.Radius.row))
     .background(
       isMarked ? (colorScheme == .dark ? Color.vaporPressed : Color.vaporRaised) : .clear,
       in: squircle(Design.Radius.row)

@@ -27878,7 +27878,7 @@ mod tests {
         assert!(
             open[0]
                 .question
-                .starts_with("back\\slash.txt in the cloud folder cannot be synced"),
+                .starts_with("back\\slash.txt in the cloud cannot be synced"),
             "{}",
             open[0].question
         );

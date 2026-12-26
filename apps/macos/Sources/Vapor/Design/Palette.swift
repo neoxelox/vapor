@@ -6,9 +6,9 @@ import SwiftUI
 ///
 /// The greys are matte steps with a trace of warmth, so that they go with
 /// the accent. Depth comes from the step between two of them and from a
-/// hairline, never from glass or gloss. The accent is rare: the one button
-/// that matters, what needs the user, and the one important part of a
-/// chart.
+/// hairline, never from glass or gloss. The accent is the one button that
+/// matters, what a person selected or switched on, what needs the user, and
+/// the one important part of a chart.
 extension Color {
   /// The window and the sidebar.
   static let vaporSurface = theme(light: 0xF2F1F0, dark: 0x080707)
@@ -35,13 +35,11 @@ extension Color {
   static let vaporRowText = theme(
     light: 0x444342, dark: 0xC0BFBE, highContrastLight: 0x000000, highContrastDark: 0xFFFFFF)
 
-  /// The value of now in a chart, and a switch that is on.
+  /// The value of now in a chart.
   static let vaporChart = theme(light: 0x363534, dark: 0xDFDEDD)
   /// The other values of a chart.
   static let vaporChartQuiet = theme(
     light: 0x8D8C8B, dark: 0x878685, highContrastLight: 0x656464, highContrastDark: 0xA7A6A5)
-  /// The knob of a switch is white in both themes.
-  static let vaporSwitchOn = theme(light: 0x363534, dark: 0x787776)
 
   /// The brand colour, as the fill under `vaporOnAccent`. White has 3.3 to
   /// 1 on it, and 5.4 to 1 on the one for more contrast.
@@ -52,6 +50,13 @@ extension Color {
   static let vaporAccentPressed = theme(
     light: 0xE64700, dark: 0xFF6A26, highContrastLight: 0x9E3000, highContrastDark: 0x9E3000)
   static let vaporOnAccent = Color.white
+  /// Lies over the ground of what a person selected. Text keeps its colour
+  /// on it.
+  static let vaporAccentTint = Color(
+    nsColor: NSColor(name: nil) { appearance in
+      let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      return NSColor.vaporPrimary.withAlphaComponent(isDark ? 0.17 : 0.1)
+    })
   /// The accent as a small sign or a number.
   static let vaporAccentText = theme(
     light: 0xC23B00, dark: 0xFF6E30, highContrastLight: 0x9E3000, highContrastDark: 0xFF9466)

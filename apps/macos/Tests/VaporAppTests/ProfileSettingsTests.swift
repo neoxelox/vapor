@@ -427,7 +427,7 @@ func aRemovalThatIsNotOverIsListedAndReadAgainWithEachLookAtTheDaemon() async th
   known.localRoot = nil
   #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in “Work”.")
   known.cloudRoot = nil
-  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in both places.")
+  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in both folders.")
 }
 
 /// The command that tries a removal again takes the profile in

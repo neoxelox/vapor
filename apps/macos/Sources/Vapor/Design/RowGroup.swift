@@ -66,9 +66,24 @@ struct RowLabeledContentStyle: LabeledContentStyle {
   }
 }
 
+/// The name of a row that has a line under it stands out from that line.
+struct RowTitle: View {
+  let title: String
+  var hasCaption = true
+
+  init(_ title: String, hasCaption: Bool = true) {
+    self.title = title
+    self.hasCaption = hasCaption
+  }
+
+  var body: some View {
+    Text(title)
+      .fontWeight(hasCaption ? .semibold : .regular)
+  }
+}
+
 /// A switch at the end of its row, with its name and what it does at the
-/// start. The switch says on and off by its place and by a grey. The accent
-/// is for what needs somebody.
+/// start.
 ///
 /// For assistive tools the switch is an element of its own, so that a press
 /// in its middle is one on the switch and not on the empty part of the row.
@@ -82,7 +97,7 @@ struct SwitchRow: View {
   var body: some View {
     HStack(spacing: Design.Space.medium) {
       VStack(alignment: .leading, spacing: 2) {
-        Text(title)
+        RowTitle(title, hasCaption: caption != nil)
           .accessibilityHidden(true)
         if let caption {
           SettingsCaption(text: caption, identifier: captionID)
@@ -92,7 +107,7 @@ struct SwitchRow: View {
       Toggle(title, isOn: $isOn)
         .toggleStyle(.switch)
         .labelsHidden()
-        .tint(Color.vaporSwitchOn)
+        .tint(Color.vaporAccent)
         .accessibilityIdentifier(identifier)
     }
   }

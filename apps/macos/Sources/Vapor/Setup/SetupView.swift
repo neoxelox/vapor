@@ -21,10 +21,14 @@ struct SetupWindowContent: View {
 }
 
 /// One screen of the setup with one decision: a few large words, the thing
-/// to decide in the middle, and the way back, on, and out at the bottom.
+/// to decide in the middle, and the way back, on, and out at the bottom. The
+/// window is as high as the screen needs.
 struct SetupView: View {
   @ObservedObject var viewModel: AppShellViewModel
   @ObservedObject var setup: SetupModel
+  @Environment(\.accessibilityReduceMotion) private var reducesMotion
+  /// The height of the screen, which the window follows.
+  @State private var height: CGFloat?
 
   var body: some View {
     let flow = setup.flow
@@ -51,19 +55,28 @@ struct SetupView: View {
             .padding(.top, Design.Space.medium)
             .accessibilityIdentifier(AccessibilityID.Setup.failure)
         }
-        Spacer(minLength: 0)
       }
       .multilineTextAlignment(.center)
       .padding(.horizontal, 52)
-      .padding(.top, 46)
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+      .padding(.top, 38)
+      .padding(.bottom, 36)
+      .frame(maxWidth: .infinity)
       .id(flow.screen)
       .transition(.opacity)
+      .fixedSize(horizontal: false, vertical: true)
+      .onGeometryChange(for: CGFloat.self) {
+        $0.size.height
+      } action: { new in
+        withAnimation(height == nil || reducesMotion ? nil : .smooth(duration: 0.3)) {
+          height = new
+        }
+      }
+      .frame(height: height, alignment: .top)
       buttons
         .padding(.horizontal, Design.Space.huge)
         .frame(height: 68)
     }
-    .frame(width: Design.Size.setup.width, height: Design.Size.setup.height)
+    .frame(width: Design.Size.setupWidth)
     .background {
       ZStack {
         Color.vaporPanel.movesWindow()
@@ -105,19 +118,16 @@ struct SetupView: View {
     let flow = setup.flow
     if showsMark {
       VaporMark(mood: flow.screen == .start ? .moving : .calm, width: 212)
-        .padding(.top, -14)
+        .padding(.top, -6)
         .padding(.bottom, Design.Space.huge)
     } else if flow.screen == .signIn {
       ProviderIcon(kind: flow.providerId ?? "", size: 64)
-        .padding(.top, 76)
+        .padding(.top, Design.Space.small)
         .padding(.bottom, Design.Space.huge)
     } else if flow.screen == .name {
       Orb(colors: viewModel.orb(of: flow.likelyID), size: 108)
         .animation(.smooth(duration: 0.4), value: flow.likelyID)
-        .padding(.top, 40)
         .padding(.bottom, Design.Space.huge)
-    } else {
-      Color.clear.frame(height: 22)
     }
   }
 
@@ -318,7 +328,7 @@ private struct SetupDots: View {
     HStack(spacing: 7) {
       ForEach(0..<count, id: \.self) { step in
         Circle()
-          .fill(step == index ? Color.vaporText : Color.vaporFaint)
+          .fill(step == index ? Color.vaporAccent : Color.vaporFaint)
           .frame(width: 6, height: 6)
       }
     }

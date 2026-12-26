@@ -58,7 +58,7 @@ struct MirrorSummary: View {
           .help(path ?? "")
         Text(
           isCloud
-            ? viewModel.providerName(forKind: places.providerKind)
+            ? viewModel.placeName(forKind: places.providerKind)
             : viewModel.localized("place_mac")
         )
         .font(Design.Font.rowDetail)
@@ -74,7 +74,7 @@ struct MirrorSummary: View {
     HStack(alignment: .top, spacing: Design.Space.small) {
       IconImage(icon)
         .foregroundStyle(Color.vaporIcon)
-      Text(viewModel.localized(key))
+      Text(viewModel.localized(key, forKind: places.providerKind))
         .fixedSize(horizontal: false, vertical: true)
     }
   }
@@ -98,7 +98,7 @@ struct MirrorSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Design.Space.large) {
-      Text(viewModel.mirrorQuestion(mode))
+      Text(viewModel.mirrorQuestion(mode, providerKind: places.providerKind))
         .font(Design.Font.question)
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityAddTraits(.isHeader)

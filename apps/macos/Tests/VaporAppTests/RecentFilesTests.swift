@@ -46,8 +46,8 @@ func aSecondVersionHasTheNameOfItsFileAndWordsOfItsOwn() throws {
   }
 
   #expect(change(copy, .added).shownName == "Budget.xlsx")
-  #expect(app.viewModel.text(of: change(copy, .added)) == "Second version kept")
-  #expect(app.viewModel.text(of: change(copy, .removed)) == "Second version deleted")
+  #expect(app.viewModel.text(of: change(copy, .added)) == "Both versions kept")
+  #expect(app.viewModel.text(of: change(copy, .removed)) == "Other version deleted")
   #expect(change("plans/Budget.xlsx", .added).shownName == "Budget.xlsx")
   #expect(app.viewModel.text(of: change("plans/Budget.xlsx", .added)) == "Added to the cloud")
 }

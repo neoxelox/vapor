@@ -222,9 +222,10 @@ extension AppShellViewModel {
 
   /// The question before a one-way mode, by the folder that becomes a
   /// copy.
-  public func mirrorQuestion(_ mode: String) -> String {
+  public func mirrorQuestion(_ mode: String, providerKind: String) -> String {
     localized(
-      mode == VaporConstants.SyncModes.pullOnly ? "mirror_pull_title" : "mirror_push_title")
+      mode == VaporConstants.SyncModes.pullOnly ? "mirror_pull_title" : "mirror_push_title",
+      forKind: providerKind)
   }
 
   // MARK: The changes

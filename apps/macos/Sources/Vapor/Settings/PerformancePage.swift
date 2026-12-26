@@ -85,7 +85,7 @@ private struct PercentSlider: View {
           }
         }
         .labelsHidden()
-        .tint(Color.vaporChartQuiet)
+        .tint(Color.vaporAccent)
         .frame(width: 200)
         .accessibilityValue(percent(shown))
         .accessibilityIdentifier(identifier)

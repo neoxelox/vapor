@@ -313,6 +313,21 @@ extension AppShellViewModel {
       ? localized("provider_filesystem") : VaporConstants.Provider.displayName(forKind: kind)
   }
 
+  /// What the app calls the folder that is not on this Mac. A folder on a
+  /// disk or on a server is in no cloud.
+  public func placeName(forKind kind: String) -> String {
+    VaporConstants.Provider.isFolderOnADisk(kind)
+      ? localized("place_disk") : localized("place_cloud_format", providerName(forKind: kind))
+  }
+
+  /// A text about that folder. The catalog has a second one, whose key ends
+  /// in `_disk`, where the words differ.
+  public func localized(_ key: String, forKind kind: String?) -> String {
+    let ofADisk = "\(key)_disk"
+    return kind.map(VaporConstants.Provider.isFolderOnADisk) == true && has(ofADisk)
+      ? localized(ofADisk) : localized(key)
+  }
+
   /// The same where there is room for a word or two.
   public func shortProviderName(forKind kind: String) -> String {
     VaporConstants.Provider.isFolderOnADisk(kind)

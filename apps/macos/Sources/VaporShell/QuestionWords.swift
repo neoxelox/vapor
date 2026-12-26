@@ -40,15 +40,18 @@ extension AppShellViewModel {
     case VaporConstants.Decision.cloudOnlyFiles:
       return QuestionWords(title: localized("question_cloud_only_format", name))
     case VaporConstants.Decision.oneWayMode:
-      guard let mode = question.mirror?.mode else {
+      guard let mirror = question.mirror else {
         return QuestionWords(title: localized("question_other"))
       }
-      return QuestionWords(title: mirrorQuestion(mode), detail: modeDetail(mode))
+      return QuestionWords(
+        title: mirrorQuestion(mirror.mode, providerKind: mirror.provider),
+        detail: modeDetail(mirror.mode))
     case VaporConstants.Decision.rootMissing:
       return QuestionWords(
         title: localized("question_missing_format", folderName(of: question)),
         detail: localized(
-          question.isAboutTheCloudFolder ? "question_missing_cloud" : "question_missing_mac"))
+          question.isAboutTheCloudFolder ? "question_missing_cloud" : "question_missing_mac",
+          forKind: profileSelection.profiles?.first { $0.id == question.profileId }?.providerKind))
     case VaporConstants.Decision.rootReplaced:
       return QuestionWords(
         title: localized("question_replaced_format", folderName(of: question)),

@@ -95,7 +95,7 @@ struct MenuPanelView: View {
           }
           .padding(.horizontal, Design.Space.small)
           .frame(height: 32)
-          .background(isShown ? Color.vaporRaised : .clear, in: squircle(Design.Radius.card))
+          .background(isShown ? Color.vaporAccentTint : .clear, in: squircle(Design.Radius.card))
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -302,7 +302,7 @@ extension View {
   fileprivate func menuMark(_ isMarked: Bool, radius: CGFloat) -> some View {
     overlay {
       if isMarked {
-        squircle(radius).strokeBorder(Color.vaporText.opacity(0.7), lineWidth: 1.5).padding(-2.5)
+        squircle(radius).strokeBorder(Color.vaporAccent, lineWidth: 1.5).padding(-2.5)
       }
     }
   }

@@ -27,7 +27,7 @@ enum Design {
     /// Home and Analytics fit in it with no scroll.
     static let window = CGSize(width: 820, height: 580)
     static let windowMinimum = CGSize(width: 740, height: 500)
-    static let setup = CGSize(width: 620, height: 570)
+    static let setupWidth: CGFloat = 620
     static let sidebar: CGFloat = 186
     /// The surface around the page.
     static let panelGap: CGFloat = 8
@@ -72,8 +72,8 @@ func squircle(_ radius: CGFloat) -> RoundedRectangle {
 
 extension View {
   /// A card on the page. Every card of the app has this ground.
-  func tile(_ radius: CGFloat = Design.Radius.tile) -> some View {
-    background { CardSurface(radius: radius) }
+  func tile(_ radius: CGFloat = Design.Radius.tile, isSelected: Bool = false) -> some View {
+    background { CardSurface(radius: radius, isSelected: isSelected) }
   }
 
   /// The content of a page: from edge to edge in a small window, and one

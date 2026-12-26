@@ -80,12 +80,7 @@ struct ProviderScreen: View {
       .padding(.vertical, 20)
       .padding(.horizontal, Design.Space.medium)
       .frame(maxWidth: .infinity)
-      .tile()
-      .overlay {
-        if isChosen {
-          squircle(Design.Radius.tile).strokeBorder(Color.vaporText, lineWidth: 1.5)
-        }
-      }
+      .tile(isSelected: isChosen)
       .contentShape(squircle(Design.Radius.tile))
     }
     .buttonStyle(.plain)
@@ -168,6 +163,8 @@ struct SignInScreen: View {
 /// the Finder can be dropped on it, and the path can be typed.
 private struct FolderCard<Result: View>: View {
   @ObservedObject var viewModel: AppShellViewModel
+  /// Which of the two folders it is, for assistive tools.
+  let place: String
   let path: String
   let setPath: (String, TimeInterval) -> Void
   let pathID: String
@@ -187,7 +184,7 @@ private struct FolderCard<Result: View>: View {
         .frame(minHeight: 18)
       HStack(spacing: Design.Space.small) {
         TextField(
-          viewModel.localized("setup_folder_label"),
+          place,
           text: Binding(get: { path }, set: { setPath($0, typingPause) })
         )
         .textFieldStyle(.plain)
@@ -211,12 +208,7 @@ private struct FolderCard<Result: View>: View {
     }
     .padding(Design.Space.large)
     .frame(width: 380)
-    .tile()
-    .overlay {
-      if isUnderDrop {
-        squircle(Design.Radius.tile).strokeBorder(Color.vaporText, lineWidth: 1.5)
-      }
-    }
+    .tile(isSelected: isUnderDrop)
     .onDrop(of: [.fileURL], isTargeted: $isUnderDrop) { items in
       guard let item = items.first else {
         return false
@@ -240,7 +232,8 @@ struct LocalFolderScreen: View {
   var body: some View {
     VStack(spacing: Design.Space.medium) {
       FolderCard(
-        viewModel: viewModel, path: setup.flow.localPath,
+        viewModel: viewModel, place: viewModel.localized("place_mac"),
+        path: setup.flow.localPath,
         setPath: { setup.setLocal($0, after: $1) }, pathID: AccessibilityID.Setup.localPath,
         chooseID: AccessibilityID.Setup.chooseLocal
       ) {
@@ -284,7 +277,7 @@ struct CloudFolderScreen: View {
             tryAgain: { setup.askCloudAgain() })
           HStack(spacing: Design.Space.small) {
             TextField(
-              viewModel.localized("setup_folder_label"),
+              cloudPlace,
               text: Binding(
                 get: { setup.flow.cloudPath }, set: { setup.setCloud($0, after: typingPause) })
             )
@@ -300,7 +293,7 @@ struct CloudFolderScreen: View {
         .frame(width: 420)
       } else {
         FolderCard(
-          viewModel: viewModel, path: flow.cloudPath,
+          viewModel: viewModel, place: cloudPlace, path: flow.cloudPath,
           setPath: { setup.setCloud($0, after: $1) }, pathID: AccessibilityID.Setup.cloudPath,
           chooseID: AccessibilityID.Setup.chooseCloud
         ) {
@@ -329,6 +322,10 @@ struct CloudFolderScreen: View {
         .accessibilityIdentifier(AccessibilityID.Setup.advanced)
       }
     }
+  }
+
+  private var cloudPlace: String {
+    viewModel.placeName(forKind: setup.flow.providerId ?? "")
   }
 
   private var result: some View {
@@ -374,7 +371,7 @@ struct SetupPlaces: View {
       }
       .accessibilityHidden(true)
       place(
-        cloud, viewModel.providerName(forKind: providerKind), AccessibilityID.Setup.summaryCloud
+        cloud, viewModel.placeName(forKind: providerKind), AccessibilityID.Setup.summaryCloud
       ) { ProviderIcon(kind: providerKind, size: 34) }
     }
   }
@@ -436,8 +433,9 @@ struct StartScreen: View {
             viewModel.localized("settings_start_at_login"),
             isOn: Binding(get: { setup.flow.startAtLogin }, set: { setup.setStartAtLogin($0) })
           )
+          .fontWeight(.semibold)
           .toggleStyle(.switch)
-          .tint(Color.vaporSwitchOn)
+          .tint(Color.vaporAccent)
           .accessibilityIdentifier(AccessibilityID.Setup.startAtLogin)
           Text(
             viewModel.localized(
@@ -491,7 +489,7 @@ struct ProviderChangeScreen: View {
           .help(folder)
           .accessibilityValue(folder)
           .accessibilityIdentifier(identifier)
-        Text(viewModel.providerName(forKind: provider))
+        Text(viewModel.placeName(forKind: provider))
           .font(Design.Font.rowDetail)
           .foregroundStyle(Color.vaporSecondary)
       }

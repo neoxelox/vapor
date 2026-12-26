@@ -120,7 +120,7 @@ struct ProfilePage: View {
   private var cloudFolder: some View {
     PlaceRow(
       name: name(of: profile.cloudRoot),
-      place: viewModel.providerName(forKind: profile.providerKind), path: profile.cloudRoot,
+      place: viewModel.placeName(forKind: profile.providerKind), path: profile.cloudRoot,
       identifier: AccessibilityID.Settings.cloudFolder
     ) {
       ProviderIcon(kind: profile.providerKind, size: 36)
@@ -359,7 +359,7 @@ private struct ModeRows: View {
       .accessibilityIdentifier(AccessibilityID.Settings.mode)
     } label: {
       VStack(alignment: .leading, spacing: 2) {
-        Text(viewModel.localized("profiles_settings_mode"))
+        RowTitle(viewModel.localized("profiles_settings_mode"))
         SettingsCaption(text: viewModel.modeDetail(profile.syncMode))
       }
     }

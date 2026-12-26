@@ -603,18 +603,18 @@ pub fn question(mode: SyncMode, local_root: &Path, cloud_root: &str) -> String {
     let local = local_root.display();
     match mode {
         SyncMode::PullOnly => format!(
-            "This profile is set to pull-only. Vapor makes {local} an exact copy of the cloud \
-             folder {cloud_root}. It overwrites each file that differs on this device, and it \
+            "This profile is set to pull-only. Vapor makes the folder {local} on this \
+             device an exact copy of the folder {cloud_root} in the cloud. It overwrites each file that differs on this device, and it \
              removes each file that is only on this device. A removed file goes to the Vapor \
              trash for the retention time, or until a transfer needs its room. With the trash \
              turned off, Vapor keeps no copy of it. An overwritten file has no undo. Enable \
              pull-only for these two folders?"
         ),
         SyncMode::PushOnly => format!(
-            "This profile is set to push-only. Vapor makes the cloud folder {cloud_root} an \
-             exact copy of {local}. It overwrites each file that differs in the cloud, and it \
+            "This profile is set to push-only. Vapor makes the folder {cloud_root} in the \
+             cloud an exact copy of the folder {local} on this device. It overwrites each file that differs in the cloud, and it \
              removes each file that is only in the cloud. A removed file goes to the trash of \
-             the provider for a limited time. With the trash turned off, a cloud folder on a \
+             the provider for a limited time. With the trash turned off, a folder on a \
              disk keeps no copy of it. An overwritten file has no undo. Enable push-only for \
              these two folders?"
         ),
@@ -633,7 +633,7 @@ fn question_that_asks_again(
 ) -> String {
     let local = local_root.display().to_string();
     let (source, side) = match mode {
-        SyncMode::PushOnly => (local.as_str(), "in the cloud folder"),
+        SyncMode::PushOnly => (local.as_str(), "in the folder in the cloud"),
         SyncMode::PullOnly => (cloud_root, "in the folder on this device"),
         SyncMode::TwoWay => return String::new(),
     };
@@ -897,10 +897,16 @@ mod tests {
     fn the_question_names_the_side_that_is_overwritten() {
         let local = Path::new("/home/sam/Photos");
         let pull = question(SyncMode::PullOnly, local, "/Photos");
-        assert!(pull.contains("makes /home/sam/Photos an exact copy of the cloud folder /Photos"));
+        assert!(pull.contains(
+            "makes the folder /home/sam/Photos on this device an exact copy of the folder /Photos in \
+             the cloud"
+        ));
         assert!(pull.contains("removes each file that is only on this device"));
         let push = question(SyncMode::PushOnly, local, "/Photos");
-        assert!(push.contains("makes the cloud folder /Photos an exact copy of /home/sam/Photos"));
+        assert!(push.contains(
+            "makes the folder /Photos in the cloud an exact copy of the folder /home/sam/Photos on \
+             this device"
+        ));
         assert!(push.contains("removes each file that is only in the cloud"));
         assert_eq!(options(SyncMode::PushOnly)[0].key, "enable");
     }

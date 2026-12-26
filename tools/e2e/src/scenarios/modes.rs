@@ -3385,9 +3385,9 @@ pub(crate) fn wait_for_a_taken_name(
     ensure!(
         question["kind"] == "unsyncable-name"
             && question["path"].as_str().map(Path::new) == Some(path)
-            && question["question"]
-                .as_str()
-                .is_some_and(|text| text.contains(&format!("the cloud folder has \"{stored}\""))),
+            && question["question"].as_str().is_some_and(
+                |text| text.contains(&format!("the folder in the cloud has \"{stored}\""))
+            ),
         "the question names the two: {question}"
     );
     ensure!(
@@ -3498,7 +3498,7 @@ fn unsyncable_cloud_name_decision(ctx: &mut Ctx) -> Result<(), Failure> {
         })
         .unwrap_or_default();
     ensure!(
-        question.starts_with("back\\slash.txt in the cloud folder cannot be synced")
+        question.starts_with("back\\slash.txt in the cloud cannot be synced")
             && question.contains("backslash"),
         "the question says where the file is and why: {question}"
     );

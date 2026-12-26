@@ -279,7 +279,7 @@ pub fn question(path: &Path, local_is_dir: bool, shown: &[Unvouched]) -> String 
                 format!(" The cloud file is one that {since}.")
             } else {
                 format!(
-                    " The cloud folder holds {}, which {since}.",
+                    " The folder in the cloud holds {}, which {since}.",
                     file.path.display()
                 )
             }
@@ -287,9 +287,9 @@ pub fn question(path: &Path, local_is_dir: bool, shown: &[Unvouched]) -> String 
         .unwrap_or_default();
     format!(
         "{} is {here} on this device and {there} in the cloud.{why} Vapor is leaving both untouched. \
-         Keep both (the local one moves to a conflict name and the cloud one comes down under \
-         the original name), keep this device's (the cloud one is removed), or keep the cloud's \
-         (the local one is removed)?",
+         Keep both (the one on this device moves to a conflict name and the one in the cloud \
+         comes down under the original name), keep this device's (the one in the cloud is \
+         removed), or keep the cloud's (the one on this device is removed)?",
         path.display()
     )
 }

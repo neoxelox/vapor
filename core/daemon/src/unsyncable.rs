@@ -108,7 +108,7 @@ impl UnsyncableName {
         Self {
             shown_path: path.to_path_buf(),
             reason: format!(
-                "the cloud folder has \"{stored}\", and it cannot hold two names {which}"
+                "the folder in the cloud has \"{stored}\", and it cannot hold two names {which}"
             ),
             in_the_cloud: false,
             taken_by: Some(stored.to_string()),
@@ -231,7 +231,7 @@ pub fn question(name: &UnsyncableName) -> String {
     }
     if name.in_the_cloud {
         return format!(
-            "{} in the cloud folder cannot be synced: {}. What this device has of it stays here, \
+            "{} in the cloud cannot be synced: {}. What this device has of it stays here, \
              and a change of it waits. Rename it there and it syncs; choose skip to stop being \
              asked about it.",
             name.shown_path
@@ -279,7 +279,7 @@ mod tests {
             let asked = question(&taken);
             for part in [
                 path.display().to_string(),
-                format!("the cloud folder has \"{stored}\""),
+                format!("the folder in the cloud has \"{stored}\""),
                 apart.to_string(),
                 format!("rename \"{stored}\" in the cloud"),
             ] {

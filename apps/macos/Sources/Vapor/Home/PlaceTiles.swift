@@ -24,7 +24,7 @@ struct PlaceTiles: View {
       }
       PlaceTile(
         name: name(of: profile.cloudRoot),
-        place: viewModel.providerName(forKind: profile.providerKind), path: profile.cloudRoot,
+        place: viewModel.placeName(forKind: profile.providerKind), path: profile.cloudRoot,
         opensInFinder: VaporConstants.Provider.isFolderOnADisk(profile.providerKind), hint: hint,
         identifier: AccessibilityID.Overview.profileCloudFolder(profile.id)
       ) {

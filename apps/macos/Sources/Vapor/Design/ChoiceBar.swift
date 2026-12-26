@@ -1,8 +1,7 @@
 import SwiftUI
 
-/// A few choices next to each other, with the chosen one raised. The control
-/// of the system fills the chosen part with the accent, which is for what
-/// needs somebody.
+/// A few choices next to each other, with the chosen one raised and in the
+/// brand colour, as every other thing that a person selects.
 struct ChoiceBar<Choice: Hashable>: View {
   let choices: [Choice]
   let selected: Choice
@@ -17,14 +16,15 @@ struct ChoiceBar<Choice: Hashable>: View {
         Button(title(choice)) { choose(choice) }
           .buttonStyle(.plain)
           .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(isSelected ? Color.vaporText : Color.vaporSecondary)
+          .foregroundStyle(isSelected ? Color.vaporAccentText : Color.vaporSecondary)
           .padding(.horizontal, 11)
           .frame(height: 24)
           .background {
             if isSelected {
               Capsule(style: .continuous)
                 .fill(Color.vaporPanel)
-                .strokeBorder(Color.vaporLine, lineWidth: 0.5)
+                .fill(Color.vaporAccentTint)
+                .strokeBorder(Color.vaporAccent.opacity(0.5), lineWidth: 1)
             }
           }
           .contentShape(Capsule(style: .continuous))

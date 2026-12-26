@@ -11,6 +11,8 @@ import SwiftUI
 struct CardSurface: View {
   var radius = Design.Radius.tile
   var fill = Color.vaporTile
+  /// A person selected this card.
+  var isSelected = false
   /// How much of the card lies over and under this view. A long list draws
   /// its card row by row, so that only the rows on the screen exist.
   var above: CGFloat = 0
@@ -44,8 +46,12 @@ struct CardSurface: View {
 
       if isFlat {
         context.fill(shape, with: .color(fill))
-        context.stroke(
-          squircle(radius).inset(by: 0.5).path(in: card), with: .color(.vaporLine), lineWidth: 1)
+        if isSelected {
+          select(card, in: context)
+        } else {
+          context.stroke(
+            squircle(radius).inset(by: 0.5).path(in: card), with: .color(.vaporLine), lineWidth: 1)
+        }
         return
       }
       context.drawLayer { layer in
@@ -65,9 +71,19 @@ struct CardSurface: View {
           Gradient(colors: [.black.opacity(0), .black.opacity(look.depth)]),
           startPoint: end.moved(along: Self.direction, by: -Self.depthReach), endPoint: end))
       edge(of: card, look: look, in: context)
+      if isSelected {
+        select(card, in: context)
+      }
     }
     .padding(-Self.margin)
     .accessibilityHidden(true)
+  }
+
+  /// The brand colour lies over the glass and around it.
+  private func select(_ card: CGRect, in context: GraphicsContext) {
+    context.fill(squircle(radius).path(in: card), with: .color(.vaporAccentTint))
+    context.stroke(
+      squircle(radius).inset(by: 1).path(in: card), with: .color(.vaporAccent), lineWidth: 2)
   }
 
   private func edge(of card: CGRect, look: Look, in context: GraphicsContext) {
