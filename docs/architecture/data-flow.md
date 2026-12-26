@@ -2596,6 +2596,21 @@ takes only the object that the row names, as each removal does. A folder that so
 made again goes when nothing is in it. The record only keeps a file:
 with none, everything goes as for a removal by somebody else.
 
+All of these go by the id in the row, so no row is written after half a look. The last
+look before an upload asks for the object and for its hash. When the first of the two
+fails for now, the look failed, and the upload looks again after the wait of a retry. A
+hash counts for the object that the same look found, and a provider that gives the hash
+with the object gets no second request. Else a file whose text is in the cloud already
+could count as synced with a row that names no object, and a removal on record that lands
+later would take the file here.
+
+A row can still name no object: another file has the object now, a `push-only` upload
+sent nothing for bytes that the cloud held already, or the write of the id failed. The
+next scan that lists the file gives the row its id, and so does the next upload of it.
+When the object left the cloud before that, the file follows the cloud and goes to the
+trash of this device, also when a removal of this device that had no answer took it:
+nothing tells that removal from one by somebody else then.
+
 An id names one object, so the row that gets it takes it from the row that had it.
 With a file at that other path, the row there stays and names no object. So does a row
 with the mark of a name that left both sides: it is no row of its path already. Else it
