@@ -12069,6 +12069,207 @@ fn no_text_leaves_when_a_late_name_meets_the_new_folder() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// This device makes the folder `docs` with the files `here`. Another device made one of the same name a
+/// moment before, with the files `there`, and Google Drive shows it when the files of this device are
+/// in the later folder. The poll that finds the two waits until then. The other device writes one file
+/// into the later folder too. Gives the run before the first write of the join, the first folder, and
+/// the later one.
+fn with_two_new_folders(here: &[(&str, &str)], there: &[(&str, &str)]) -> (Run, String, String) {
+    let mut run = Run::in_sync();
+    grow_old(&mut run);
+    run.reaches("GET changes", None, 250);
+    let poll = run.waiting("GET changes");
+    for (path, text) in here {
+        run.step(Who::Here, &write(path, text));
+    }
+    let are_up = (0..400).any(|_| {
+        run.let_others_go(Some(poll), None);
+        run.tick(250);
+        let there = run.drive.book().files();
+        here.iter()
+            .all(|(path, _)| there.iter().any(|(up, _)| up == path))
+    });
+    assert!(are_up, "the files of this device: {:#?}", run.told);
+    let (first, later) = {
+        let mut book = run.drive.book();
+        let later = book.at("docs").expect("the later folder");
+        let before = book.objects[&later].made_ms - 500;
+        let mut make = |above: &str, name: &str, text: Option<&str>| {
+            let body = text.unwrap_or_default().as_bytes().to_vec();
+            let id = book.make(above, name, text.is_none(), body, BTreeMap::new());
+            book.objects.get_mut(&id).expect("it").made_ms = before;
+            if text.is_some() {
+                book.other_makes(&id);
+            }
+            id
+        };
+        let first = make(ROOT, "docs", None);
+        let mut inner = None;
+        for (path, text) in there {
+            match path.strip_prefix("sub/") {
+                None => _ = make(&first, path, Some(text)),
+                Some(name) => {
+                    let sub = inner
+                        .get_or_insert_with(|| make(&first, "sub", None))
+                        .clone();
+                    make(&sub, name, Some(text));
+                }
+            }
+        }
+        let theirs = make(&later, "theirs.txt", Some("own c00002"));
+        book.note(&theirs);
+        (first, later)
+    };
+    run.let_go(poll, Fault::None);
+    (run, first, later)
+}
+
+/// A join of two folders ([`with_two_new_folders`]) that waits before its first move. Gives the first
+/// folder.
+fn with_a_join_under_way() -> (Run, String) {
+    let here = [("docs/a.txt", "own h00001"), ("docs/b.txt", "own h00002")];
+    let (mut run, first, _) = with_two_new_folders(&here, &[("first.txt", "own c00001")]);
+    run.reaches(&format!(" to {first}"), None, 250);
+    (run, first)
+}
+
+/// How a write of a join ends in [`the_first_folder_goes_at_each_write`].
+#[derive(Clone, Copy, PartialEq)]
+enum JoinWrite {
+    Answered,
+    AnswerLost,
+    Stopped,
+}
+
+/// Somebody removes the first of two folders of one name while Vapor joins them, before each write of
+/// the join, and that write ends with `end`. The person removed that folder, and not what came into it
+/// or gave way to it in that moment. The files of the later folder stand on both sides at the end: the
+/// one of the other device, one that both sides have, and one in a folder that is joined by itself.
+fn the_first_folder_goes_at_each_write(end: JoinWrite) {
+    const WRITE: &str = "PATCH files/";
+    let here = [
+        ("docs/a.txt", "own h00001"),
+        ("docs/same.txt", "own h00003"),
+        ("docs/sub/b.txt", "own h00002"),
+    ];
+    let there = [
+        ("first.txt", "own c00001"),
+        ("same.txt", "own h00003"),
+        ("sub/c.txt", "own c00003"),
+    ];
+    let mut wrong = String::new();
+    let mut writes = 0;
+    loop {
+        let (mut run, first, _) = with_two_new_folders(&here, &there);
+        for _ in 0..writes {
+            run.reaches(WRITE, None, 250);
+            let one = run.waiting(WRITE);
+            run.let_go(one, Fault::None);
+        }
+        if !run.run_up_to(WRITE, None, 250) {
+            break;
+        }
+        somebody_removes(&mut run, &first);
+        let next = run.waiting(WRITE);
+        let words = run.drive.gate.state().waiting[&next].label.clone();
+        run.let_go(
+            next,
+            match end {
+                JoinWrite::Answered => Fault::None,
+                JoinWrite::AnswerLost | JoinWrite::Stopped => Fault::AnswerLost,
+            },
+        );
+        if end == JoinWrite::Stopped {
+            run.restart();
+        }
+        run.run_for(180_000);
+        run.asks_for_a_scan();
+        run.run_for(60_000);
+        run.rest(&words);
+        let (here, there) = run.both_sides();
+        for text in ["own h00001", "own h00002", "own h00003", "own c00002"] {
+            let has = |files: &Files| files.iter().any(|(_, body)| body == text);
+            if !has(&here) || !has(&there) {
+                wrong += &format!("\n{writes} writes, then {words}: {text}: {here:?} {there:?}");
+                if wrong.len() < 20_000 {
+                    wrong += &format!("\n{:#?}", run.told);
+                }
+            }
+        }
+        writes += 1;
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // The two notes, the two moves of `docs`, the one of `sub`, `same.txt`, and the two folders.
+    assert_eq!(writes, 8, "the writes of the join");
+}
+
+#[test]
+fn what_left_a_folder_in_a_join_comes_back_when_the_first_one_goes() {
+    the_first_folder_goes_at_each_write(JoinWrite::Answered);
+}
+
+#[test]
+fn what_left_a_folder_in_a_join_comes_back_after_a_lost_answer() {
+    the_first_folder_goes_at_each_write(JoinWrite::AnswerLost);
+}
+
+#[test]
+fn what_left_a_folder_in_a_join_comes_back_after_a_stop() {
+    the_first_folder_goes_at_each_write(JoinWrite::Stopped);
+}
+
+/// What somebody did with a file that a join moved stays so. They put the file into the trash by
+/// itself, or made a copy of it in another place, which carries the note of the join too, and then
+/// removed the first folder. A first folder that only gets another name keeps what came into it.
+#[test]
+fn a_join_takes_back_only_what_went_with_the_first_folder() {
+    for what in ["the trash", "a copy", "another name"] {
+        let (mut run, first) = with_a_join_under_way();
+        let label = format!(" to {first}");
+        let one = run.waiting(&label);
+        run.let_go(one, Fault::None);
+        run.reaches(&label, None, 250);
+        let moved = {
+            let book = run.drive.book();
+            let came_in = |one: &&Object| one.parent == first && one.name != "first.txt";
+            let moved = book.objects.values().find(came_in);
+            moved.expect("a file that the join moved").clone()
+        };
+        let mut copy = None;
+        match what {
+            "the trash" => _ = somebody_removes(&mut run, &moved.id),
+            "a copy" => {
+                let mut book = run.drive.book();
+                let (text, notes) = (moved.body.clone(), moved.properties.clone());
+                copy = Some(book.make(ROOT, "a copy.txt", false, text, notes));
+                book.other_makes(copy.as_deref().expect("the copy"));
+            }
+            _ => somebody_gives_the_path(&mut run, &first, "old"),
+        }
+        if what != "another name" {
+            somebody_removes(&mut run, &first);
+        }
+        run.run_for(180_000);
+        run.asks_for_a_scan();
+        run.run_for(60_000);
+        run.rest(what);
+        let (here, there) = run.both_sides();
+        assert_eq!(here, there, "{what}");
+        let name = moved.name.as_str();
+        let has = |name: &str| there.iter().any(|(path, _)| path == name);
+        let (back, kept) = (has(&format!("docs/{name}")), has(&format!("old/{name}")));
+        match what {
+            "the trash" => assert!(!back, "it came back out of the trash: {there:?}"),
+            "a copy" => assert!(back && has("a copy.txt"), "{there:?}"),
+            _ => assert!(kept && !back, "{there:?}"),
+        }
+        if let Some(copy) = copy {
+            let book = run.drive.book();
+            assert_eq!(book.objects[&copy].parent, ROOT, "the copy moved");
+        }
+    }
+}
+
 /// `lib` gets the name `src` in the cloud, and it is the older one. The files that were in
 /// `src` are in the second folder of that name, with the id that is the answer.
 fn with_a_second_folder(mode: SyncMode) -> (Run, String, String) {

@@ -457,6 +457,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(one_name_for_two(ctx)),
         },
+        Scenario {
+            id: "S316",
+            name: "drive-first-folder-goes-in-a-join",
+            proves: "with Google Drive, two devices make one new folder at the same moment, and while Vapor joins the two somebody removes the first one: every file of the later folder stays on both sides, in one live folder of that name, with no question, and no file that the join moved is in the trash of this device; also when Vapor stops after some of the moves and starts again after the removal",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(the_first_folder_goes_in_a_join(ctx)),
+        },
     ]
 }
 
@@ -1653,6 +1661,135 @@ fn one_name_for_two(ctx: &mut Ctx) -> Result<(), Failure> {
         asked().is_empty()
     })?;
     ctx.settle(FROM_THE_CLOUD)
+}
+
+fn the_first_folder_goes_in_a_join(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    const FILES: usize = 24;
+    /// How long a join takes to begin at most.
+    const JOIN_BEGINS: Duration = Duration::from_secs(60);
+    /// Vapor looks for a second folder one time, some seconds after it made
+    /// its own, so the first one has to be there by then.
+    const LOOK_AGAIN: Duration = Duration::from_millis(150);
+
+    let (home, cloud, mut daemon) = signed_in_device(ctx)?;
+    let (cli, drive) = (ctx.cli_for(&home), ctx.drive()?);
+    let top = drive
+        .folder_id(&home.cloud.to_string_lossy())?
+        .ok_or_else(|| Failure::new("the cloud folder has no id"))?;
+    let made = drive
+        .object_state(&top)?
+        .map(|state| state.created_time)
+        .ok_or_else(|| Failure::new("the cloud folder has no time"))?;
+    ctx.allow_warning("share one name");
+
+    for (folder, stops) in [("docs", false), ("pics", true)] {
+        let name = |number: usize| format!("{number:02}.txt");
+        let path = |number: usize| format!("{folder}/{}", name(number));
+        let names = |id: &str| -> Result<BTreeSet<String>, Failure> {
+            Ok((drive.children(id)?.into_iter())
+                .map(|child| child.name)
+                .collect())
+        };
+        // The one file of this device can go straight into the first folder, and
+        // then it goes with that one. So only the others count.
+        let by_this_device = name(0);
+        write_file(&home.local.join(path(0)), document(&path(0)))?;
+        let mut own = None;
+        ctx.wait_until(TO_THE_CLOUD, "the folder of this device", || {
+            std::thread::sleep(LOOK_AGAIN);
+            own = cloud.id_of(folder).ok().flatten();
+            own.is_some()
+        })?;
+        let own = own.ok_or_else(|| Failure::new("the folder has no id"))?;
+        // Drive made the folder of the other device a moment before.
+        let first = drive.make_folder_of_another_device(&top, folder, &made)?;
+        let started = Instant::now();
+        let joined = || -> Result<usize, Failure> {
+            Ok((names(&first)?.iter())
+                .filter(|name| **name != by_this_device)
+                .count())
+        };
+        let enough = if stops { 3 } else { 1 };
+        let mut next = 1;
+        while joined()? < enough {
+            ensure!(
+                started.elapsed() < JOIN_BEGINS,
+                "{folder}: no join began, so this run proves nothing"
+            );
+            if next < FILES {
+                drive.make_file(&own, &name(next), &document(&path(next)))?;
+                next += 1;
+            }
+        }
+        if stops {
+            ctx.kill_daemon(daemon)?;
+        }
+        let moved = joined()?;
+        drive.trash(&first)?;
+        ctx.note(format!(
+            "{folder}: the first folder went {:.1}s after it was made; files that another device put into the later one: {}, moved by the join by then: {moved}",
+            started.elapsed().as_secs_f64(),
+            next - 1
+        ));
+        for number in next..FILES {
+            drive.make_file(&own, &name(number), &document(&path(number)))?;
+        }
+        if stops {
+            daemon = start(ctx, &home)?;
+        }
+
+        let started = Instant::now();
+        let every_name: BTreeSet<String> = (1..FILES).map(name).collect();
+        let all_are_back = || -> Result<bool, Failure> {
+            Ok(names(&own)?.is_superset(&every_name)
+                && drive
+                    .object_state(&own)?
+                    .is_some_and(|state| !state.trashed)
+                && cloud.id_of(folder)?.as_ref() == Some(&own))
+        };
+        wait_for_the_cloud(
+            4 * TO_THE_CLOUD,
+            "every file back in the later folder",
+            all_are_back,
+        )?;
+        let missing = |home: &Home| -> Vec<String> {
+            (1..FILES)
+                .map(path)
+                .filter(|path| !file_holds(&home.local.join(path), &document(path)))
+                .collect()
+        };
+        ctx.wait_until(2 * FROM_THE_CLOUD, "every file on this device", || {
+            missing(&home).is_empty()
+        })?;
+        measured(ctx, &format!("{folder}: every file on both sides"), started);
+        ctx.settle(FROM_THE_CLOUD)?;
+        cli.reconcile()?;
+        cloud.write(&format!("after-{folder}.txt"), &document(folder))?;
+        ctx.wait_until(2 * FROM_THE_CLOUD, "the next news of the cloud", || {
+            home.local.join(format!("after-{folder}.txt")).exists()
+        })?;
+        ctx.settle(FROM_THE_CLOUD)?;
+        ensure!(
+            missing(&home).is_empty() && all_are_back()?,
+            "{folder}: a file is gone after a whole scan: {:?} here, {:?} in the cloud",
+            missing(&home),
+            names(&own)?
+        );
+        let open = open_decisions(&cli)?;
+        ensure!(open.is_empty(), "{folder}: a question is open: {open:?}");
+    }
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    let entries = trash["entries"].as_array();
+    let entries = entries.ok_or_else(|| Failure::new("the trash has no entries"))?;
+    ensure!(
+        entries.iter().all(|entry| {
+            (entry["originalPath"].as_str()).is_some_and(|path| path.ends_with("/00.txt"))
+        }),
+        "a file of the later folder is in the trash of this device: {entries:?}"
+    );
+    Ok(())
 }
 
 fn conflict_keeps_both(ctx: &mut Ctx) -> Result<(), Failure> {

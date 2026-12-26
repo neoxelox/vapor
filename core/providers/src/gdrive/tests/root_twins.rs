@@ -420,7 +420,10 @@ fn a_file_that_came_into_the_folder_in_the_trash_moves_into_the_first_one() {
         "{:?}",
         sent[7]
     );
-    assert_eq!(body_of(&sent[7]), serde_json::json!({ "trashed": false }));
+    assert_eq!(
+        body_of(&sent[7]),
+        serde_json::json!({ "trashed": false, "appProperties": { "vaporJoined": "later" } })
+    );
     assert!(sent[9].url.contains("explicitlyTrashed"));
     let (_, sent) = poll(&provider, &transport, &[]);
     assert_eq!(sent.len(), 1, "the merge ended");
@@ -473,7 +476,7 @@ fn a_device_that_took_its_own_later_cloud_root_merges_it_only_while_the_engine_h
     assert!(is_a_move(&sent[4], "xa", "later", "first"), "{:?}", sent[4]);
     assert_eq!(
         body_of(&sent[4]),
-        serde_json::json!({}),
+        serde_json::json!({ "appProperties": { "vaporJoined": "later" } }),
         "a move writes no content"
     );
     assert!(is_the_trash_of(&sent[7], "later", "first"));
@@ -504,7 +507,13 @@ fn a_merge_whose_time_is_over_ends_and_moves_nothing() {
     // The folder is not in the trash, so the record ends. Drive holds
     // no end of a merge: the engine asks about the root as for any
     // other folder at the path.
-    let (answer, sent) = answered(&transport, &[own_vapor(&token), own_vapor(&token)], || {
+    let reads = [
+        own_vapor(&token),
+        first_vapor(),
+        listed(&[]),
+        own_vapor(&token),
+    ];
+    let (answer, sent) = answered(&transport, &reads, || {
         provider.root_merge("later", "first", true).expect("merge")
     });
     assert_eq!(answer, RootMerge::None);
@@ -526,11 +535,10 @@ fn a_file_that_this_device_did_not_send_stops_the_merge() {
     let theirs = file("ya", "a.txt", "first", "dev-y-op2");
 
     the_merge_starts(&provider, &transport, both_vapors(&token));
-    let (root_changed, sent) = poll(
-        &provider,
-        &transport,
-        &the_first_pass(&token, &[ours], &[theirs]),
-    );
+    let mut answers = the_first_pass(&token, std::slice::from_ref(&ours), &[theirs]);
+    // The end asks whether a folder in the own one gave something away.
+    answers.push(listed(&[ours]));
+    let (root_changed, sent) = poll(&provider, &transport, &answers);
     assert!(!root_changed, "no merge waits for the engine");
     assert!(sent.iter().all(|request| request.method == "GET"));
     assert!(
@@ -558,6 +566,7 @@ fn a_later_cloud_root_that_holds_more_than_one_page_is_not_merged() {
             own_vapor(&token),
             first_vapor(),
             format!(r#"{{"files":[{a}],"nextPageToken":"more"}}"#),
+            listed(&[a]),
         ],
     );
     assert!(!root_changed);
@@ -615,6 +624,44 @@ impl Nested {
         }
     }
 
+    /// `a` after a pass moved it into the cloud root made first, and
+    /// somebody removed the folder that holds that one.
+    fn a_that_moved(&self) -> String {
+        let mut a: serde_json::Value = serde_json::from_str(&self.a).expect("an object");
+        a["parents"] = serde_json::json!(["first-d"]);
+        a["trashed"] = true.into();
+        a["appProperties"]["vaporJoined"] = "later-d".into();
+        a.to_string()
+    }
+
+    /// The answers to the note on the cloud root of this device, and to the
+    /// move of `a` out of it.
+    fn the_move(&self) -> [String; 2] {
+        [r#"{"id":"later-d"}"#.to_string(), moved()]
+    }
+
+    /// `folder`, the cloud root of this device, with the note that it is
+    /// joined into the one made first.
+    fn with_the_note(folder: &str) -> String {
+        let mut noted: serde_json::Value = serde_json::from_str(folder).expect("an object");
+        noted["appProperties"]["vaporJoins"] = "first-d".into();
+        noted.to_string()
+    }
+
+    /// The answers to the reads and the write that bring `a` back out of
+    /// the folder made first, which `first_d` is now. `above` answers the
+    /// reads of the folders above that one: it is not in the own folder.
+    fn the_way_back(&self, first_d: &str, above: &[String]) -> Vec<String> {
+        let mut answers = vec![
+            listed(&[first_d.to_string()]),
+            listed(&[Self::with_the_note(&self.own_d)]),
+            first_d.to_string(),
+        ];
+        answers.extend_from_slice(above);
+        answers.extend([listed(&[self.a_that_moved()]), moved(), listed(&[])]);
+        answers
+    }
+
     /// The answers to the reads of one pass, with `held` in the cloud
     /// root of this device.
     fn one_pass(&self, held: &[String]) -> Vec<String> {
@@ -634,7 +681,8 @@ impl Nested {
     fn up_to_the_trash(&self) -> Vec<String> {
         let mut answers = vec![self.own_v.clone(), self.first_v.clone()];
         answers.extend(self.one_pass(std::slice::from_ref(&self.a)));
-        answers.extend([moved(), self.first_v.clone()]);
+        answers.extend(self.the_move());
+        answers.push(self.first_v.clone());
         answers.extend(self.one_pass(&[]));
         answers.push(r#"{"id":"later-d"}"#.to_string());
         answers
@@ -716,16 +764,16 @@ fn a_cloud_root_under_a_later_folder_is_merged_into_the_first_one_and_marked() {
         });
         assert_eq!(answer, RootMerge::Done);
         assert!(
-            is_a_move(&sent[6], "xa", "later-d", "first-d"),
+            is_a_move(&sent[7], "xa", "later-d", "first-d"),
             "{:?}",
-            sent[6]
+            sent[7]
         );
         assert!(
-            is_the_mark_of(&sent[11], "later-d", "first-d".into()),
+            is_the_mark_of(&sent[12], "later-d", "first-d".into()),
             "the root says where it went: {:?}",
-            sent[11]
+            sent[12]
         );
-        assert!(is_the_trash_of(&sent[12], "later-v", "first-v"));
+        assert!(is_the_trash_of(&sent[13], "later-v", "first-v"));
         assert!(stored_after(&provider, stored).is_empty());
     }
 }
@@ -740,7 +788,7 @@ fn a_merge_that_stops_leaves_no_mark_on_the_cloud_root() {
         merge_of_the_nested_root(&provider, true)
     });
     answer.expect_err("the refusal reaches the engine");
-    assert!(is_the_mark_of(&sent[11], "later-d", "first-d".into()));
+    assert!(is_the_mark_of(&sent[12], "later-d", "first-d".into()));
 
     // A person removes the folder made first: no merge, and the mark
     // would say that the root went into it.
@@ -749,6 +797,14 @@ fn a_merge_that_stops_leaves_no_mark_on_the_cloud_root() {
         &[
             nested.own_v.clone(),
             serde_json::json!({ "id": "first-v", "name": "Vapor", "trashed": true }).to_string(),
+            // `a.txt` moved before the refusal, and comes back.
+            listed(std::slice::from_ref(&nested.first_d)),
+            listed(&[Nested::with_the_note(&nested.own_d_marked)]),
+            nested.first_d.clone(),
+            removed(&nested.first_v),
+            listed(&[nested.a_that_moved()]),
+            moved(),
+            listed(&[]),
             nested.own_d_marked.clone(),
             r#"{"id":"later-d"}"#.to_string(),
             nested.own_d.clone(),
@@ -757,9 +813,9 @@ fn a_merge_that_stops_leaves_no_mark_on_the_cloud_root() {
     );
     assert_eq!(answer, RootMerge::None);
     assert!(
-        is_the_mark_of(&sent[3], "later-d", serde_json::Value::Null),
+        is_the_mark_of(&sent[10], "later-d", serde_json::Value::Null),
         "{:?}",
-        sent[3]
+        sent[10]
     );
     assert!(stored_after(&provider, stored).is_empty());
 }
@@ -801,6 +857,7 @@ fn a_merge_whose_time_is_over_takes_its_folder_back_out_of_the_trash() {
     let late = file("late", "late.txt", "later-d", "dev-x-op9");
     let mut last_step = vec![nested.own_v_in_the_trash.clone(), nested.first_v.clone()];
     last_step.extend(nested.one_pass(std::slice::from_ref(&late)));
+    last_step.push(listed(std::slice::from_ref(&nested.own_d)));
     // Drive refuses the way back: the record stays, and the engine gets
     // the cause.
     let (answer, sent) = refused_after(&transport, &last_step, || {
@@ -831,8 +888,8 @@ fn a_merge_whose_time_is_over_takes_its_folder_back_out_of_the_trash() {
     assert_eq!(answer, RootMerge::None, "the engine asks about the root");
     // The root keeps its mark until the folder above it is back: with
     // no mark, nothing says where a root in the trash went.
-    assert!(is_the_way_back_of(&sent[6], "later-v"));
-    assert!(is_the_mark_of(&sent[8], "later-d", serde_json::Value::Null));
+    assert!(is_the_way_back_of(&sent[7], "later-v"));
+    assert!(is_the_mark_of(&sent[9], "later-d", serde_json::Value::Null));
     assert!(stored_after(&provider, stored).is_empty());
     assert_eq!(
         uploads_may_start(&provider),
@@ -850,16 +907,19 @@ fn a_way_back_whose_answer_got_lost_lets_uploads_start_again() {
     let late = file("late", "late.txt", "later-d", "dev-x-op9");
     let mut answers = vec![nested.own_v_in_the_trash.clone(), nested.first_v.clone()];
     answers.extend(nested.one_pass(&[late]));
+    answers.push(listed(std::slice::from_ref(&nested.own_d)));
     let (answer, sent) = refused_after(&transport, &answers, || {
         merge_of_the_nested_root(&provider, false)
     });
     answer.expect_err("the lost answer reaches the engine");
-    assert!(is_the_way_back_of(&sent[6], "later-v"));
+    assert!(is_the_way_back_of(&sent[7], "later-v"));
 
     let (answer, sent) = answered(
         &transport,
         &[
             nested.own_v.clone(),
+            nested.first_v.clone(),
+            listed(std::slice::from_ref(&nested.own_d)),
             nested.own_d_marked.clone(),
             r#"{"id":"later-d"}"#.to_string(),
             nested.own_d.clone(),
@@ -867,7 +927,7 @@ fn a_way_back_whose_answer_got_lost_lets_uploads_start_again() {
         || merge_of_the_nested_root(&provider, false).expect("merge"),
     );
     assert_eq!(answer, RootMerge::None, "the engine asks about the root");
-    assert!(is_the_mark_of(&sent[2], "later-d", serde_json::Value::Null));
+    assert!(is_the_mark_of(&sent[4], "later-d", serde_json::Value::Null));
     assert!(stored_after(&provider, stored).is_empty());
     assert_eq!(uploads_may_start(&provider), [true, true]);
 }
@@ -884,6 +944,8 @@ fn a_folder_that_a_person_took_out_of_the_trash_keeps_no_mark() {
         &transport,
         &[
             back.to_string(),
+            nested.first_v.clone(),
+            listed(std::slice::from_ref(&nested.own_d)),
             r#"{"id":"later-v"}"#.to_string(),
             nested.own_d_marked.clone(),
             r#"{"id":"later-d"}"#.to_string(),
@@ -892,8 +954,8 @@ fn a_folder_that_a_person_took_out_of_the_trash_keeps_no_mark() {
         || merge_of_the_nested_root(&provider, true).expect("merge"),
     );
     assert_eq!(answer, RootMerge::None);
-    assert!(is_the_mark_of(&sent[1], "later-v", serde_json::Value::Null));
-    assert!(is_the_mark_of(&sent[3], "later-d", serde_json::Value::Null));
+    assert!(is_the_mark_of(&sent[3], "later-v", serde_json::Value::Null));
+    assert!(is_the_mark_of(&sent[5], "later-d", serde_json::Value::Null));
     assert!(stored_after(&provider, stored).is_empty());
 }
 
@@ -926,6 +988,7 @@ fn a_folder_of_the_path_that_is_no_twin_stops_the_merge() {
                 nested.first_v.clone(),
                 listed(std::slice::from_ref(&nested.own_d)),
                 listed(&[old]),
+                listed(std::slice::from_ref(&nested.own_d)),
                 // The root carries no mark to take off.
                 nested.own_d.clone(),
             ],
@@ -957,26 +1020,323 @@ fn a_listing_that_is_behind_does_not_send_the_cloud_root_to_the_trash() {
     assert_eq!(stored_after(&provider, stored.clone()), stored);
 }
 
+/// `folder` in the trash by a request of its own.
+fn removed(folder: &str) -> String {
+    let mut gone: serde_json::Value = serde_json::from_str(folder).expect("an object");
+    gone["trashed"] = true.into();
+    gone["explicitlyTrashed"] = true.into();
+    gone.to_string()
+}
+
 #[test]
 fn a_merge_ends_when_the_folder_made_first_goes_while_it_runs() {
+    // After the first file moved, a person removes the folder made first,
+    // or gives it another name: then it is out of the cloud folder too. Or
+    // they remove the `Docs` in it first, and then the folder. The file
+    // comes back into the cloud root of this device, and only then the
+    // engine asks about the root.
+    let theirs = serde_json::json!({ "vaporMade": "token-y" });
+    let old = folder("first-v", "Vapor (old)", MY_DRIVE_ID, &FIRST, theirs);
+    for case in ["removed", "renamed", "one after the other"] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, nested, stored) = a_nested_root_in_question(&transport);
+        let gone = removed(&nested.first_v);
+        let my_drive = serde_json::json!({
+            "id": MY_DRIVE_ID, "name": "My Drive", "mimeType": "application/vnd.google-apps.folder",
+        });
+        let (first_now, first_d, above) = match case {
+            "removed" => (gone.clone(), nested.first_d.clone(), vec![gone]),
+            "renamed" => {
+                let above = vec![old.clone(), my_drive.to_string()];
+                (old.clone(), nested.first_d.clone(), above)
+            }
+            _ => (gone, removed(&nested.first_d), vec![]),
+        };
+        let mut answers = vec![nested.own_v.clone(), nested.first_v.clone()];
+        answers.extend(nested.one_pass(std::slice::from_ref(&nested.a)));
+        answers.extend(nested.the_move());
+        answers.push(first_now);
+        answers.extend(nested.the_way_back(&first_d, &above));
+        // The root carries no mark, and Drive holds no end of a merge.
+        answers.extend([nested.own_d.clone(), nested.own_d.clone()]);
+        let (answer, sent) = answered(&transport, &answers, || {
+            merge_of_the_nested_root(&provider, true).expect("merge")
+        });
+        assert_eq!(
+            answer,
+            RootMerge::None,
+            "the engine asks about the root: {case}"
+        );
+        assert_eq!(
+            body_of(&sent[6]),
+            serde_json::json!({ "appProperties": { "vaporJoins": "first-d" } }),
+            "{case}"
+        );
+        let back = sent.len() - 4;
+        assert!(is_a_move(&sent[back], "xa", "first-d", "later-d"), "{case}");
+        assert_eq!(
+            body_of(&sent[back]),
+            serde_json::json!({ "trashed": false, "appProperties": { "vaporJoined": null } })
+        );
+        assert!(
+            only_reads(&sent[8..back]) && only_reads(&sent[back + 1..]),
+            "{case}"
+        );
+        assert!(stored_after(&provider, stored).is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn a_merge_whose_time_is_over_gives_back_what_a_removed_folder_took() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, nested, stored) = a_nested_root_in_question(&transport);
-    // A person removes the folder made first after the first file moved.
+    // The file moved, and Drive refused the read after it.
     let mut answers = vec![nested.own_v.clone(), nested.first_v.clone()];
     answers.extend(nested.one_pass(std::slice::from_ref(&nested.a)));
-    answers.extend([
-        moved(),
-        serde_json::json!({ "id": "first-v", "name": "Vapor", "trashed": true }).to_string(),
-        // The root carries no mark, and Drive holds no end of a merge.
-        nested.own_d.clone(),
-        nested.own_d.clone(),
-    ]);
+    answers.extend(nested.the_move());
+    let (answer, _) = refused_after(&transport, &answers, || {
+        merge_of_the_nested_root(&provider, true)
+    });
+    answer.expect_err("the refusal reaches the engine");
+
+    make_the_walk_older(&provider, PAST_THE_TIME_OF_A_MERGE);
+    let gone = removed(&nested.first_v);
+    let mut answers = vec![nested.own_v.clone(), gone.clone()];
+    answers.extend(nested.the_way_back(&nested.first_d, &[gone]));
+    answers.extend([nested.own_d.clone(), nested.own_d.clone()]);
     let (answer, sent) = answered(&transport, &answers, || {
         merge_of_the_nested_root(&provider, true).expect("merge")
     });
-    assert_eq!(answer, RootMerge::None, "the engine asks about the root");
-    assert!(only_reads(&sent[7..]), "nothing goes to the trash");
+    assert_eq!(answer, RootMerge::None);
+    assert!(is_a_move(&sent[sent.len() - 4], "xa", "first-d", "later-d"));
     assert!(stored_after(&provider, stored).is_empty());
+}
+
+#[test]
+fn a_folder_that_pairs_with_a_new_one_first_takes_back_what_left_it() {
+    // `a.txt` moved into the `Docs` made first. A person removes that
+    // `Docs`, or gives it another name, and another device makes a new one
+    // at once. The own `Docs` pairs with the new one only after `a.txt` is
+    // back: its note names one folder.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, nested, _stored) = a_nested_root_in_question(&transport);
+    let new_d = nested.first_d.replace("first-d", "new-d");
+    let mut answers = vec![nested.own_v.clone(), nested.first_v.clone()];
+    answers.extend(nested.one_pass(std::slice::from_ref(&nested.a)));
+    answers.extend(nested.the_move());
+    answers.extend([
+        nested.first_v.clone(),
+        listed(&[Nested::with_the_note(&nested.own_d)]),
+        listed(&[new_d]),
+        listed(&[nested.a_that_moved()]),
+        moved(),
+        listed(&[]),
+        // The note names the new one from now on.
+        r#"{"id":"later-d"}"#.to_string(),
+        listed(std::slice::from_ref(&nested.a)),
+        listed(&[]),
+        moved(),
+    ]);
+    let (_, sent) = refused_after(&transport, &answers, || {
+        merge_of_the_nested_root(&provider, true)
+    });
+    assert!(is_a_move(&sent[12], "xa", "first-d", "later-d"));
+    assert_eq!(
+        body_of(&sent[14]),
+        serde_json::json!({ "appProperties": { "vaporJoins": "new-d" } })
+    );
+    assert!(is_a_move(&sent[17], "xa", "later-d", "new-d"));
+}
+
+#[test]
+fn what_left_a_folder_under_one_that_gave_away_nothing_comes_back() {
+    // The path has three folders, and the file moves out of the lowest one.
+    // The one between gives away nothing itself. Each of them has its note
+    // before the file moves, so the way back finds the lowest one.
+    let own_ids = ["own-a", "own-b", "own-c"];
+    let first_ids = ["first-a", "first-b", "first-c"];
+    let of = |ids: [&str; 3], made: &str, token: &str| -> Vec<serde_json::Value> {
+        let parents = [MY_DRIVE_ID, ids[0], ids[1]];
+        (0..3)
+            .map(|level| {
+                let marks = serde_json::json!({ "vaporMade": token });
+                let name = ["A", "B", "C"][level];
+                let entry = folder(ids[level], name, parents[level], made, marks);
+                serde_json::from_str(&entry).expect("an object")
+            })
+            .collect()
+    };
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token) = after_a_new_root(&transport, "/A/B/C", &own_ids);
+    let mut own = of(own_ids, &LATER, &token);
+    let first = of(first_ids, &FIRST, "token-y");
+    let [a, b, c] = [0, 1, 2].map(|level: usize| own[level].to_string());
+    let [first_a, first_b, first_c] = [0, 1, 2].map(|level: usize| first[level].to_string());
+    let one = |entry: &String| listed(std::slice::from_ref(entry));
+    let held = file("xa", "a.txt", "own-c", "dev-x-op1");
+    let first_pass = [
+        a.clone(),
+        first_a.clone(),
+        one(&b),
+        one(&first_b),
+        one(&c),
+        one(&first_c),
+        one(&held),
+        listed(&[]),
+    ];
+    the_merge_starts(&provider, &transport, listed(&[a, first_a.clone()]));
+    let (root_changed, _) = poll(&provider, &transport, &first_pass);
+    assert!(root_changed, "the engine holds the profile first");
+
+    for level in [1, 2] {
+        own[level]["appProperties"]["vaporJoins"] = first_ids[level].into();
+    }
+    let mut in_the_first: serde_json::Value = serde_json::from_str(&held).expect("an object");
+    in_the_first["parents"] = serde_json::json!(["first-c"]);
+    in_the_first["appProperties"]["vaporJoined"] = "own-c".into();
+    let gone = removed(&first_a);
+    let mut answers = first_pass.to_vec();
+    answers.extend([
+        r#"{"id":"own-b"}"#.to_string(),
+        r#"{"id":"own-c"}"#.to_string(),
+        moved(),
+        gone.clone(),
+        // The highest one, and where the folder of the next note is.
+        one(&first_b),
+        listed(&[own[1].to_string()]),
+        first_b.clone(),
+        gone.clone(),
+        // The one between.
+        one(&first_c),
+        listed(&[own[2].to_string()]),
+        first_c,
+        first_b,
+        gone,
+        // The lowest one.
+        listed(&[in_the_first.to_string()]),
+        moved(),
+        listed(&[]),
+        c.clone(),
+        c,
+    ]);
+    let (answer, sent) = answered(&transport, &answers, || {
+        provider
+            .root_merge("own-c", "first-c", true)
+            .expect("merge")
+    });
+    assert_eq!(answer, RootMerge::None);
+    assert!(is_a_move(&sent[10], "xa", "own-c", "first-c"));
+    assert!(is_a_move(&sent[22], "xa", "first-c", "own-c"));
+}
+
+#[test]
+fn a_merge_that_ends_early_asks_each_folder_in_its_own_one() {
+    // `a.txt` moved into the `Docs` made first, and the daemon stopped. A
+    // person removed that `Docs`. The time of the merge is over at the next
+    // start, and the folder above is still there.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, nested, stored) = a_nested_root_in_question(&transport);
+    drop(provider);
+    let stored = vec![older(&stored[0], Duration::from_secs(86_400))];
+    let provider = the_next_run(&transport, &stored);
+    let answers = [
+        nested.own_v.clone(),
+        nested.first_v.clone(),
+        listed(&[Nested::with_the_note(&nested.own_d)]),
+        removed(&nested.first_d),
+        listed(&[nested.a_that_moved()]),
+        moved(),
+        listed(&[]),
+        nested.own_d.clone(),
+        nested.own_d.clone(),
+    ];
+    let (answer, sent) = answered(&transport, &answers, || {
+        merge_of_the_nested_root(&provider, false).expect("merge")
+    });
+    assert_eq!(answer, RootMerge::None);
+    assert!(is_a_move(&sent[5], "xa", "first-d", "later-d"));
+    assert!(stored_after(&provider, stored).is_empty());
+}
+
+#[test]
+fn a_merge_that_google_drive_refuses_again_and_again_ends() {
+    // Somebody removed the folder made first, and Drive refuses the way
+    // back of the file each time. The record does not stay for ever: the
+    // checks of what this device makes in its cloud root wait for it.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, nested, stored) = a_nested_root_in_question(&transport);
+    let gone = removed(&nested.first_v);
+    let mut answers = vec![nested.own_v.clone(), gone.clone()];
+    answers.extend(nested.the_way_back(&nested.first_d, &[gone]));
+    let mut answers: Vec<(u16, String)> = (answers.into_iter().enumerate())
+        .map(|(at, answer)| (if at == 7 { 403 } else { 200 }, answer))
+        .collect();
+    let asks = |answers: &[(u16, String)]| {
+        let (answer, _) = answered_with(&transport, answers, || {
+            merge_of_the_nested_root(&provider, true)
+        });
+        answer.expect_err("the refusal reaches the engine");
+        stored_after(&provider, stored.clone())
+    };
+    for _ in 0..19 {
+        assert_eq!(asks(&answers), stored, "tried again");
+    }
+    // The own folder is asked for: it does not stay in the trash.
+    answers.push((200, nested.own_v.clone()));
+    assert!(asks(&answers).is_empty(), "the merge ended");
+}
+
+#[test]
+fn a_folder_that_moves_to_a_free_name_first_takes_back_what_went_with_the_one_there() {
+    // `a.txt` moved into the `Docs` made first. A person removes that
+    // `Docs`, or gives it another name or another place in the folder above
+    // it, which stays. The name is free there, so the own `Docs` moves with
+    // everything in it. `a.txt` comes back before that when its folder was
+    // removed. In the other two it stays: the person has it there.
+    for case in ["removed", "another name", "another place"] {
+        let is_removed = case == "removed";
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, nested, _stored) = a_nested_root_in_question(&transport);
+        let archive = folder(
+            "archive",
+            "Archive",
+            "first-v",
+            &FIRST,
+            serde_json::json!({}),
+        );
+        let first_d = match case {
+            "removed" => vec![removed(&nested.first_d)],
+            "another name" => vec![nested.first_d.replace("Docs", "Docs (old)")],
+            _ => vec![nested.first_d.replace("first-v", "archive"), archive],
+        };
+        let looks = first_d.len();
+        let mut answers = vec![nested.own_v.clone(), nested.first_v.clone()];
+        answers.extend(nested.one_pass(std::slice::from_ref(&nested.a)));
+        answers.extend(nested.the_move());
+        answers.extend([
+            nested.first_v.clone(),
+            listed(&[Nested::with_the_note(&nested.own_d)]),
+            listed(&[]),
+        ]);
+        answers.extend(first_d);
+        if is_removed {
+            answers.extend([listed(&[nested.a_that_moved()]), moved(), listed(&[])]);
+        } else {
+            // The folders in the own `Docs` are asked.
+            answers.push(listed(&[]));
+        }
+        answers.push(moved());
+        let (_, sent) = refused_after(&transport, &answers, || {
+            merge_of_the_nested_root(&provider, true)
+        });
+        let moves = &sent[11 + looks..sent.len() - 1];
+        if is_removed {
+            assert!(is_a_move(&moves[1], "xa", "first-d", "later-d"));
+        }
+        assert_eq!(moves.len(), if is_removed { 4 } else { 2 }, "{case}");
+        let last = moves.last().expect("the folder");
+        assert!(is_a_move(last, "later-d", "later-v", "first-v"));
+    }
 }
 
 #[test]
@@ -1088,6 +1448,7 @@ fn a_merge_that_a_stop_cut_goes_on_whatever_the_age_of_its_record() {
     let mut answers = vec![nested.own_v_in_the_trash.clone(), nested.first_v.clone()];
     answers.extend(nested.one_pass(std::slice::from_ref(&nested.a)));
     answers.extend([
+        listed(std::slice::from_ref(&nested.own_d)),
         nested.own_v.clone(),
         nested.own_d_marked.clone(),
         r#"{"id":"later-d"}"#.to_string(),
@@ -1097,7 +1458,7 @@ fn a_merge_that_a_stop_cut_goes_on_whatever_the_age_of_its_record() {
         merge_of_the_nested_root(&provider, false).expect("merge")
     });
     assert_eq!(answer, RootMerge::None);
-    assert!(is_the_way_back_of(&sent[6], "later-v"), "{:?}", sent[6]);
+    assert!(is_the_way_back_of(&sent[7], "later-v"), "{:?}", sent[7]);
     assert!(stored_after(&provider, stored).is_empty());
 }
 
@@ -1138,9 +1499,10 @@ fn the_last_step_of_a_merge_takes_more_requests_than_a_poll_has() {
         r#"{"files":[],"nextPageToken":"more"}"#.to_string(),
     ];
     answers.extend(late.iter().map(|_| listed(&[])));
+    answers.push(listed(&late));
     answers.push(own_vapor(&token));
     let (_, sent) = poll(&provider, &transport, &answers);
-    assert!(is_the_way_back_of(&sent[14], "later"), "{:?}", sent[14]);
+    assert!(is_the_way_back_of(&sent[15], "later"), "{:?}", sent[15]);
     assert!(stored_after(&provider, stored).is_empty());
 }
 

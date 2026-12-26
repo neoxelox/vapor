@@ -5229,6 +5229,7 @@ impl GoogleDriveProvider {
                     None => self.find_child(&parent_id, segment)?,
                 },
             };
+            self.the_join_has_to_end((&parent_id, &joining), segment, found.as_ref())?;
             let Some(file) = found else {
                 return Ok(Found {
                     file: None,
