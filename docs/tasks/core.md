@@ -1004,6 +1004,107 @@ Vapor's trash off, such a file is gone at once.
       Found by reading. No random search and no user met it. After the first
       release. Done when a forced test of each of the two orders keeps the new
       file. 2026-12-26.
+- [ ] P-314 (fault) Never leave a file in a folder that went to the trash while
+      Vapor joined two folders of one name. Google Drive only. This device and
+      another one make a folder of the same name in the same time, and Google
+      Drive holds two. Vapor joins them: it moves the files of its own, later
+      folder into the first one (`merge_step` in
+      `core/providers/src/gdrive/twins.rs`). Each pass looks first whether the
+      first folder is still at its path, reads both folders, and then moves
+      file by file. When a person removes the first folder between that look and
+      the moves, the files go into the folder in the trash. Google Drive takes
+      such a move with no error. The look after the moves finds the folder gone
+      and ends the join (`the_merge_is_off`), but nobody brings back what this
+      pass moved. A comment in the loop names that moment.
+      What a user sees: a file that was just saved is gone. Vapor finds its
+      object in the trash, takes that for a removal, and puts the file here in
+      the trash of this device. When the other device had written its files into
+      the later folder already, these go the same way, and nothing here names
+      them. The texts are in the trash of Google Drive, in the removed folder.
+      Found on 2026-12-26 on `f156f230b`: 2 of 288 582 random programs with acts
+      on the web page of Google Drive.
+      - 727012165 (`727012165:727012165:0:false+page`): the user writes a new
+        `lib/a/package.json` in a new folder. Somebody takes the old folder
+        `lib/a` out of the trash and removes it again. The file of the user goes
+        into that one.
+      - 725003030 (`725003030:725003030:8000:false+page`): both sides make a new
+        folder `src`. The other device removes the first one and writes three
+        files into the later one. The three go into the removed folder.
+      In the model one request can take 20 seconds, so the gap is wide there.
+      With the real Google Drive it is the time of a few requests.
+      The repair: the pass knows which files it moved. When the look after the
+      moves says that the folder left its path, or when the pass ends early, it
+      moves those files back into the own folder, which is still there, and only
+      then ends the join. A stop of the daemon in that moment needs the same:
+      the record of the join names the files before they move, or the next start
+      reads what the first folder holds and takes back what carries the tag of a
+      create of this device. The files of another device carry no such tag, so
+      the names in the record are the safer way.
+      Done when a test removes the first folder between the look and each of the
+      moves, with a file of the user and a file of the other device in the later
+      folder, with a lost answer and with a stop of the daemon, and each file
+      stands on both sides after it. 2026-12-26.
+- [ ] P-312 (fault) A save goes along with an older file of the same name and the
+      same text. The user has `new.txt` in sync. Somebody gives the name to an
+      older file in the web page of Google Drive, so two objects have it, and
+      Vapor syncs the older one. The user saves `new.txt` with exactly the text
+      of that older file. Vapor finds the text in the cloud already and sends
+      nothing, so the own object of the user keeps the text from before the
+      save. When somebody then removes the older file, or gives it another
+      name, the save goes with it on this device. The own object has the name
+      alone now, and its old text comes down to `new.txt`. No question names
+      that.
+      The text of the save is not gone: it is in the trash of Google Drive with
+      the older file, or in the older file under its other name. But the user
+      sees an old text in the file and no word about it.
+      Found on 2026-12-26 in random programs with an act made for equal files:
+      46 of 47 062 programs on `main` (`ba5420d9d`), and 42 of 43 256 with the
+      repair of the new file that an older one took along (#338). It is the same
+      with both: 40 and 40 of the 38 773 programs that ran on both sides. In
+      about half of them Vapor had asked about the second file of the name
+      before. No program without that act met it.
+      Numbers of programs: 710001998, 710002035, 712001888, 712004474 (the words
+      are `<number>:<number>:<lag>:<faults>+equal`, some with `+page`).
+      Two ways to think of: the save goes to the own object also when another
+      object under the name has the text already; or the row names the object
+      that it stands for, so the end of another object says nothing about the
+      save.
+      Done when a test does the four steps, with a removal and with a rename as
+      the last one, and the save stands on both sides after it, or a question
+      names it. 2026-12-26.
+- [ ] P-313 (fault) A file goes along with another one that had its name and its
+      text before. Two files here have the same text, and both are synced. The
+      user gives one of them another name, or saves another text in it, and
+      gives its old name to the other file. In the same time another device
+      removes the file of that name in the cloud, or saves another text in it.
+      Vapor looks at the name: the text there is the one that it synced last, so
+      it takes the file for the one of before, and nobody seems to have changed
+      it. It does with it what the other device did: the file goes to the trash
+      of this device, or gets the new text of the other device. The own object of
+      the file goes too, because nothing has its old name any more. Then the text
+      is on no side, only in the trash, and nobody removed this file.
+      It needs two equal files, a name that goes from one to the other, and an
+      act of another device at that name before the next look.
+      Found on 2026-12-26 in random programs with an act made for moves and
+      equal files: 2 of 137 502 programs, one with the change of #339 and one
+      without it, and one more in a short run before, which was red two times.
+      The large count before the release, without that act, had one case near to
+      it in 1.4 million programs (556011181, which stands under P-245).
+      Numbers of programs: 790000198 and 731004398 (a removal takes the file),
+      736000605 (a save of the other device replaces it). The words are
+      `<number>:<number>:<lag>:<faults>+moves`.
+      An idea: the row keeps the number of its file. When the file at the name
+      has another number than the row, it is another file, also with the same
+      text, so a removal or a new version in the cloud says nothing about it. It
+      then counts as a new file at a name that is taken: it goes up, or it stays
+      next to the other version. On a volume that keeps no numbers all stays as
+      it is. Look first at the cases that need the rule of today: a save by a new
+      file with the same text, a folder that comes back from a backup, and a
+      restore from the trash all give a file another number, and there the
+      removal of the other device has to go on.
+      Done when a test does the steps with a removal and with a save of the other
+      device, the file that got the name stays on both sides, and the three cases
+      above end as today. 2026-12-26.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
@@ -1778,6 +1879,57 @@ Vapor's trash off, such a file is gone at once.
       It takes a new file in the minutes between the two names, so it is rare.
       A way to look at: join the folder that Vapor made for the upload into the older
       one, as for two devices that make one folder at the same moment.
+- [ ] P-305 (fault) End the mark of a shared name when the name is free again. Google
+      Drive only.
+      The order: somebody gives the file `lib/b/LICENSE` the name and the place of its own
+      folder, `lib/b`, and the folder goes into the trash or gets another name. For a
+      moment the cloud has a file and a folder of one name, so Vapor keeps the files of
+      the folder here, as it must. Then the folder is gone, and nothing takes that
+      decision back.
+      What a user sees: Google Drive has a FILE `lib/b`, and this device still has the
+      FOLDER `lib/b` with `LICENSE` in it. It stays so after a whole scan, and no
+      question says it. Every text is on both sides, and nothing leaves this device.
+      A second form: a younger folder gets the name of a file, and then the file goes or
+      gets another name. The file stays here, and the files of the folder never come
+      down.
+      Seen in about 1 of 3 000 random programs with a person on the web page of Google
+      Drive. Forced: 24 of 24 orders for each form. The program to try: `510003385`.
+      A repair is written, and its review is not over.
+      Done when both forms end with the same files on both sides, with the folder gone
+      in the same moment and later, and a file here with an edit still stays or asks.
+      2026-12-26.
+- [ ] P-289 (fault) Send a save over its own object when the answer of the
+      move before it was lost. The user moves a file, and Vapor sends the
+      move to Google Drive. The connection goes away before the job of the
+      move is over, so the move lands and Vapor does not know it. The user
+      saves the file with no connection. When it is back, Vapor finds the
+      moved object under the new name and takes it for the version of
+      somebody else. The old text keeps the name of the file, and the save
+      goes into a conflict copy, on both devices, with a question that
+      nobody needs. No text is lost. Seen one time on the real Google Drive,
+      in a round of two people. A forced order on the model of Google Drive
+      gives it each time: 18 of 18 with the answer of the move lost, for a
+      move to another folder, to the top folder, and a new name, with a save
+      0, 6, or 40 s later. It comes too when the move is answered and the
+      look at the new folder after it is lost: 12 of 12, and none of 6 for
+      a move to the top folder, which needs no such look. With one second of
+      connection after the move it is right, 54 of 54. The code before #328
+      does exactly the same. The record of the move
+      (`AskedMove` in `core/daemon/src/state_db.rs`) names the object and its
+      new path. The plan of the next try looks for a file with the same
+      content to pair with the object, and the save changed the content, so
+      it finds none and plans a first upload onto an object of somebody else.
+      The plan of an upload can ask the record first: an object with the tag
+      of a move to this very path is the own one, so the row follows it and
+      the save is an edit. P-224 is the same loss for a first save. It waits
+      for the time after the first release, because no text is lost.
+      A first repair (#335) is not merged: its review found two orders in which it
+      sends a new file over an older text that `main` keeps. In both, the line at the
+      path says which text was there and not which file. So the line has to end when
+      the file leaves the path. The two orders come into the tests first.
+      Done when a test loses the answer of a move and saves the file before
+      the next try, and the save goes over the moved object with no conflict
+      copy. 2026-12-26.
 
 ### A change comes late, waits, or goes file by file
 
@@ -2141,6 +2293,35 @@ Vapor's trash off, such a file is gone at once.
       a try failed. First write that reason into the log of the daemon, for
       each provider. Done when a run names the reason, and the edits of S298
       arrive with no wait of minutes. 2026-12-26.
+- [ ] P-302 (fault) End a download when the user is asked about its name. A folder `lib`
+      syncs, and somebody brings an older FILE with the name `lib` into the cloud. The
+      scan sees the file first and asks both questions about the name. Then the feed
+      tells of the file, and its download waits with "waiting for the files of the
+      folder that the cloud replaced to leave", although nothing takes these files
+      away before the answer. It comes when the index does not know which cloud folder
+      `lib` is.
+      What a user sees: one piece of work that waits next to the open question.
+      Nothing is lost, it counts no try, and the answer ends it. It costs one small
+      request for each look, 94 in ten minutes in the forced test, and fewer later.
+      A second form has no question: both files of the folder have a save of the user on
+      its way when one of them takes the name of the folder and the folder goes. Or the
+      user writes a new file into the folder in that moment, or a file comes back out of
+      the trash. Nothing takes the files away, and nobody asks.
+      Seen in about 1 of 1 000 random programs with a person on the web page of Google
+      Drive. The programs: 502005416, 500000998, 514002429, 620002143, and 620002131.
+      A repair for both forms is written and not tested on `main`.
+      Done when the download ends with the question open and the answer brings the file
+      down, and when each order of the second form ends with the same files on both sides
+      or with a question. 2026-12-26.
+- [ ] P-297 (fault) Bring the younger of two cloud files of one name back when the older
+      one gives the name free. Google Drive only. Two files in one folder have one name,
+      so Vapor syncs the older one and asks about the name. Then somebody removes the
+      older one or gives it another name. The younger one has the name alone now, but it
+      does not come to this device before the next whole scan, which can be a day away.
+      Nothing leaves Google Drive. Seen on the test account: three minutes after the name
+      was free, the file was not here.
+      Done when the word of the feed about the older file brings the younger one down with
+      no scan. 2026-12-26.
 
 ### A question, the status, or an ignore rule is not right
 
@@ -2305,6 +2486,12 @@ Vapor's trash off, such a file is gone at once.
       Done when such work ends or waits with the question about the file and the folder,
       with no failed piece of work, and a test with an older folder proves it. The
       message stays for a real Google document. 2026-12-26.
+- [ ] P-298 (fault) End the question about two cloud files of one name when only one of
+      them has the name. Google Drive only. The question stays open in the app until the
+      next whole scan, although nothing is left to decide. Seen on the test account, for
+      three minutes. It belongs to P-297: the same word of the feed can end both.
+      Done when the question goes with the second name, and stays while both have it.
+      2026-12-26.
 
 ### Speed
 
