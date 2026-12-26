@@ -7011,10 +7011,216 @@ fn a_save_that_lands_in_a_backup_does_not_go_with_it() {
                 let (here, there) = run.both_sides();
                 let has = |text: &str| here.iter().any(|(_, body)| body == text);
                 let all_are_here = has("own h00001") && (new_one.is_none() || has("own c00001"));
-                if !lines.is_empty() || here != there || !all_are_here {
+                // Next to another file of its name, the save is one second version of that
+                // one. With no such file, it stays under the name that it has here: the one
+                // of the backup, or its own after a stop and when a rule hides the backup.
+                let saves = here.iter().filter(|(_, body)| body == "own h00001");
+                let saves: Vec<&str> = saves.map(|(name, _)| name.as_str()).collect();
+                let is_one_copy = matches!(&*saves, [name] if name.starts_with("src/main~"));
+                let has_its_own = stops || aside.ends_with(".bak");
+                let its_name = if has_its_own { file } else { aside };
+                let asks = !open_questions(&run.device).is_empty();
+                let has_its_name = match new_one {
+                    Some(_) => is_one_copy && asks,
+                    None => saves == [its_name] && !asks,
+                };
+                if !lines.is_empty() || here != there || !all_are_here || !has_its_name {
                     wrong += &format!("\n{case}: {lines:?}, here {here:?}, in the cloud {there:?}");
                 }
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The text of the new file of the other device in [`a_save_lands_in_a_backup`].
+const LONGER: &str = "own c00001, and more of it";
+
+/// A save of `file` is on its way when another device puts the file aside and writes a new
+/// one. The save lands in the file aside. The answer is the object of the new file.
+fn a_save_lands_in_a_backup(run: &mut Run, file: &str, aside: &str) -> String {
+    let object = run.drive.book().at(file).expect("the object");
+    let upload = format!("PATCH files/{object}");
+    run.step(Who::Here, &write(file, "own h00001"));
+    run.reaches(&upload, None, 250);
+    let moves = Step::Rename(file.to_string(), aside.to_string());
+    run.step(Who::Cloud, &moves);
+    run.let_go(run.waiting(&upload), Fault::None);
+    run.step(Who::Cloud, &write(file, LONGER));
+    run.drive.book().at(file).expect("the new object")
+}
+
+/// The files of a side that hold `text`.
+fn names_with(files: &[(String, String)], text: &str) -> Vec<String> {
+    let these = files.iter().filter(|(_, body)| body == text);
+    these.map(|(name, _)| name.clone()).collect()
+}
+
+/// The backup goes while the new file is still on its way down. The save is a second
+/// version of that file all the same. The new file has another size: with the same one the
+/// removal first waits for it, because it could be the old file under its new name.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_from_a_backup_is_a_copy_of_a_file_that_still_comes_down() {
+    let (file, aside) = ("src/main.rs", "src/main.rs.old");
+    let mut run = Run::in_sync();
+    let new = a_save_lands_in_a_backup(&mut run, file, aside);
+    let comes_down = format!("GET files/{new}");
+    let holds = |run: &mut Run, passes: usize| {
+        for _ in 0..passes {
+            run.passes(1_000, &|_, words| words.contains(&comes_down));
+        }
+    };
+    holds(&mut run, 20);
+    let is_aside = run.device.local(aside).exists() && !run.device.local(file).exists();
+    assert!(is_aside, "the file followed, and nothing has its old name");
+    run.step(Who::Cloud, &Step::Remove(aside.to_string()));
+    holds(&mut run, 90);
+    let is_worked = !run.device.local(aside).exists() && !run.device.local(file).exists();
+    assert!(
+        is_worked,
+        "the backup went, and the new file is not here yet"
+    );
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+    let (here, there) = run.both_sides();
+    let saves = names_with(&here, "own h00001");
+    assert!(
+        matches!(&*saves, [name] if name.starts_with("src/main~conflict-")),
+        "{saves:?}"
+    );
+    assert_eq!(names_with(&here, LONGER), [file]);
+    assert_eq!(here, there);
+}
+
+/// The name of the file has no room for the name of a copy. The save goes up under the name
+/// of the backup then, within a minute.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_from_a_backup_with_a_name_too_long_for_a_copy_goes_up_as_it_is() {
+    let file = format!("src/{}.rs", "n".repeat(230));
+    let aside = format!("{file}.old");
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write(&file, "own h00009"));
+    run.run_for(20_000);
+    a_save_lands_in_a_backup(&mut run, &file, &aside);
+    run.run_for(20_000);
+    run.step(Who::Cloud, &Step::Remove(aside.clone()));
+    run.run_for(60_000);
+    let (_, there) = run.both_sides();
+    assert_eq!(names_with(&there, "own h00001"), [aside]);
+    // No work is left for a name that no file can have.
+    let lines = run.judge();
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+/// The folder takes no new name at the moment, so the save does not get the name of a copy.
+/// It goes up under the name of the backup, within a minute.
+#[test]
+#[cfg(unix)]
+fn a_save_from_a_backup_that_gets_no_new_name_goes_up_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let (file, aside) = ("src/main.rs", "src/main.rs.old");
+    let mut run = Run::in_sync();
+    a_save_lands_in_a_backup(&mut run, file, aside);
+    run.run_for(20_000);
+    let folder = run.device.local("src");
+    let allow = |mode: u32| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, mode).expect("its mode");
+    };
+    allow(0o555);
+    run.step(Who::Cloud, &Step::Remove(aside.to_string()));
+    run.run_for(90_000);
+    allow(0o755);
+    let (_, there) = run.both_sides();
+    assert_eq!(names_with(&there, "own h00001"), [aside]);
+}
+
+/// A rule of the user hides each conflict copy. As a copy the save would never reach the
+/// cloud, so it goes up under the name of the backup.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_from_a_backup_is_no_copy_when_a_rule_hides_copies() {
+    let (file, aside) = ("src/main.rs", "src/main.rs.old");
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write(".vaporignore", "*~conflict-*\n"));
+    run.run_for(20_000);
+    a_save_lands_in_a_backup(&mut run, file, aside);
+    run.run_for(20_000);
+    run.step(Who::Cloud, &Step::Remove(aside.to_string()));
+    run.run_for(90_000);
+    let (_, there) = run.both_sides();
+    assert_eq!(names_with(&there, "own h00001"), [aside]);
+}
+
+/// A backup with a save goes only when another file holds the save: the file that the user
+/// saved, or a conflict copy of it, here and in the cloud. When the copy is another one by
+/// then, or nobody can say so, the save comes back.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_backup_goes_only_when_another_file_holds_its_save() {
+    let (file, aside) = ("src/main.rs", "src/main.rs.old");
+    let mut wrong = String::new();
+    for what in [
+        "nothing",
+        "the user takes the copy",
+        "the user edits the copy",
+        "the user removes the copy",
+        "the other device edits the copy",
+        "the other device removes the copy",
+    ] {
+        let mut run = Run::in_sync();
+        // The new file is there before the save lands, so the save is a copy at once, and
+        // the backup comes down next to it.
+        let object = run.drive.book().at(file).expect("the object");
+        let upload = format!("PATCH files/{object}");
+        run.step(Who::Here, &write(file, "own h00001"));
+        run.reaches(&upload, None, 250);
+        run.step(
+            Who::Cloud,
+            &Step::Rename(file.to_string(), aside.to_string()),
+        );
+        run.step(Who::Cloud, &write(file, "own c00001"));
+        run.let_go(run.waiting(&upload), Fault::None);
+        run.run_for(60_000);
+        let (here, _) = run.both_sides();
+        let saves = names_with(&here, "own h00001");
+        let [aside_here, copy] = &*saves else {
+            panic!("{what}: a backup and a copy: {here:?}");
+        };
+        assert!(aside_here == aside && copy.starts_with("src/main~conflict-"));
+        match what {
+            "the user takes the copy" => {
+                run.step(Who::Here, &Step::Remove(copy.clone()));
+                run.step(Who::Here, &write(file, "own h00001"));
+                run.run_for(20_000);
+            }
+            "the user edits the copy" => {
+                run.step(Who::Here, &write(copy, "own h00002"));
+            }
+            "the user removes the copy" => {
+                run.step(Who::Here, &Step::Remove(copy.clone()));
+            }
+            "the other device edits the copy" => {
+                run.step(Who::Cloud, &write(copy, "own c00002"));
+            }
+            "the other device removes the copy" => {
+                run.step(Who::Cloud, &Step::Remove(copy.clone()));
+            }
+            _ => {}
+        }
+        run.step(Who::Cloud, &Step::Remove(aside.to_string()));
+        let lines = run.judge();
+        let (here, there) = run.both_sides();
+        let saves = names_with(&here, "own h00001");
+        let is_right = match what {
+            "nothing" => saves == [copy.clone()],
+            "the user takes the copy" => saves == [file],
+            _ => matches!(&*saves, [name] if name != aside && name != file),
+        };
+        if !lines.is_empty() || !is_right || here != there {
+            wrong += &format!("\n{what}: {lines:?}, here {here:?}, in the cloud {there:?}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

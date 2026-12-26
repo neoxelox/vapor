@@ -202,6 +202,9 @@ pub(crate) struct TouchedFileCheck {
     pub local_root: Option<PathBuf>,
     /// The index row of the file, or every row under the folder.
     pub rows: Vec<SyncIndexEntry>,
+    /// One more file, which is read in any case and whatever its size: its
+    /// content has to stand for the one that goes.
+    pub read_whole: Option<PathBuf>,
     pub algorithm: HashAlgorithm,
 }
 
@@ -228,6 +231,15 @@ impl TouchedFileCheck {
             }
             if let Some(hash) = hash_small_file(&row.path, self.algorithm) {
                 hashes.insert(row.path.clone(), hash);
+            }
+        }
+        if let Some(path) = &self.read_whole
+            && version_in(self.local_root.as_deref(), path).is_some()
+        {
+            match hash_in_steps(path, self.algorithm, may_read) {
+                Ok(Some(hash)) => drop(hashes.insert(path.clone(), hash)),
+                Ok(None) => {}
+                Err(HashingOnHold) => cut_short = true,
             }
         }
         LocalHashes { hashes, cut_short }
@@ -410,6 +422,7 @@ mod tests {
                     Some(synced_at),
                 ),
             ],
+            read_whole: None,
             algorithm: HashAlgorithm::Sha256,
         };
         let reads_before = content_reads_on_this_thread();
@@ -457,6 +470,7 @@ mod tests {
         let hashes = TouchedFileCheck {
             local_root: Some(root.clone()),
             rows: vec![index_row(&behind, b"same bytes", None)],
+            read_whole: None,
             algorithm: HashAlgorithm::Sha256,
         }
         .run(&|| true);
@@ -485,6 +499,7 @@ mod tests {
         let hashes = TouchedFileCheck {
             local_root: None,
             rows: vec![index_row(&file, b"first", None)],
+            read_whole: None,
             algorithm: HashAlgorithm::Sha256,
         }
         .run(&|| true);
