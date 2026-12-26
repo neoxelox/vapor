@@ -2957,15 +2957,35 @@ new name for good ends as one file with no copy. The record ends as the others t
 a scan that lists the object more than 24 hours later. That is up to 48 hours on a device that
 runs, and longer after a sleep.
 
+**The name of a save that comes back.** The object with the save goes, and the file here has the
+name of the backup by then (`notes.txt.old`), which says nothing to the user. The record keeps the
+path where the user saved the file. When another file is at that path, or is on its way down to it,
+the file here is a second version of that one: it gets the name of a conflict copy, it goes up under
+that name, and the usual question comes (§Decisions). It keeps the name that it has in these cases:
+
+- Nothing is at that path, and this device knows of no new file there.
+- The file holds another text by then, or another save of it went up after that one.
+- A rule hides the copy or is not known yet, or the local root is in doubt.
+- The path does not fit into the record, or the new name fails. A name can be too long for a copy.
+
+**When another file holds that save already**, nothing comes back. It is the file at that path, or
+a conflict copy of it. The worker that asks the cloud about the backup also reads that file here,
+whatever its size, and asks the cloud for the content of its object. When both are the save, and the
+file did not change since, the backup goes to the trash of this device, as the other device asked.
+In every other case, and when somebody does not answer, the save comes back.
+
 No text gets lost by this rule, but there can be a file or a copy too many:
 
 - A file that somebody removes on another device while the record is there comes back one time.
-- The backup of the other program can come back one time too, as a file with its own name,
-  when that program removes it. The save is a conflict copy next to the new file by then.
-  When the user removed the file here before this device heard of the new name, it comes down
-  under the new name and can come back in the same way.
+- The backup of the other program can come back one time too, as a second conflict copy,
+  when that program removes it before the first one is up. When the user removed the file here
+  before this device heard of the new name, it comes down under the new name and can come back
+  one time.
 - A new name for good ends as two files with the save, one under each name, when this device
   hears of the name while the upload still runs. That needs a large file or a slow connection.
+- A person gives the file a new name for good while a save is on its way, somebody makes a new
+  file of the old name, and the renamed one is removed within a day. It comes back as a conflict
+  copy of the new file, although the two can have nothing in common.
 - Two files that trade their names while a save of one is on its way end with one conflict
   copy more.
 
