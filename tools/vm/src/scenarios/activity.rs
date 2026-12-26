@@ -301,6 +301,16 @@ pub fn shown(ctx: &Ctx) -> Option<Vec<String>> {
     )
 }
 
+/// What the row of each file says under its name, from the top.
+pub(super) fn what_happened(ctx: &Ctx) -> Option<Vec<String>> {
+    Some(
+        nodes(ctx, FILE_SIZE)?
+            .iter()
+            .map(|node| node.text().to_string())
+            .collect(),
+    )
+}
+
 /// The names of the files that the pane shows, from the top.
 fn names(ctx: &Ctx) -> Option<Vec<String>> {
     Some(

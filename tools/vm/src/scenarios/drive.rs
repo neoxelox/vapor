@@ -16,13 +16,15 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::timeline::{ACTION_ADDED, DIRECTION_DOWN, DIRECTION_UP};
 use vapor_shared::constants::{auth, provider};
 
-use super::activity::{fresh_timeline, open_activity, wait_file_within, wait_list, words};
+use super::activity::{
+    fresh_timeline, open_activity, wait_file_within, wait_list, what_happened, words,
+};
 use super::diagnostics::expect_link_speed;
 use super::menu::{expect_item, expect_state, expect_status};
 use super::settings::{ACCOUNT, CANCEL, CONFIRM, DEFAULT, QUESTION, profile_row, sign_in_state};
 use super::setup::{
-    ADVANCED, CLOUD_PATH, CLOUD_RESULT, LOCAL_PATH, LOCAL_RESULT, exists, expect_go_on, go_on,
-    home, is_new, open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
+    CLOUD_PATH, CLOUD_RESULT, LOCAL_PATH, LOCAL_RESULT, exists, expect_go_on, go_on, home, is_new,
+    open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
     wait_step_of_drive,
 };
 use super::window::wait_profile_state;
@@ -33,6 +35,7 @@ use crate::scenario::{
 };
 use crate::ui::Node;
 
+const FOLDERS_UP: &str = "id=folders.up";
 const FOLDERS_PATH: &str = "id=folders.path";
 const USE_THIS_FOLDER: &str = "id=folders.use-this-folder";
 const SIGN_OUT: &str = "id=settings.profile.sign-out";
@@ -43,6 +46,9 @@ const GOOGLE_DRIVE: &str = "Google Drive";
 /// How long a file takes at most from one side to the other, and the
 /// daemon to hear from Google that a sign-in is refused.
 const DRIVE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the way to a folder far down in the list of the account takes at
+/// most.
+const LONG_LIST_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -56,7 +62,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V161",
             name: "drive-both-ways",
-            proves: "a file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, Activity names both, each with its direction, and Help gives the speed of the link",
+            proves: "a file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, Activity names both, one as added to Google Drive and one as added to this Mac, and Help gives the speed of the link",
             guest: GuestKind::Drive,
             run: both_ways,
         },
@@ -239,40 +245,71 @@ fn note_requests(ctx: &mut Ctx) {
 /// name of the folder follows.
 const FOLDER_ROW: &str = "folders.folder.";
 
-/// Brings the row of a folder into the list, which shows about seven of
-/// them, and gives its selector. macOS gives no row that is far below, so
-/// the wheel turns on the last one in sight until the row is there. One turn
-/// is most of a list: the account can hold a hundred folders of other runs.
+/// How many rows the list moves with one turn of the wheel. It shows about
+/// six of them whole, so no row passes unseen.
+const ROWS_OF_A_TURN: i64 = 4;
+
+/// The rows of the list that a person sees whole, each with its top: under
+/// the head of the list, and over the field with the path. macOS gives the
+/// rows behind these two as well, and a wheel over the field moves nothing.
+fn rows_in_sight(ctx: &Ctx) -> Option<Vec<(String, i64)>> {
+    let app = ctx.app();
+    let [_, head, _, height] = app.find(FOLDERS_UP, Some(SETUP_WINDOW)).ok()??.frame?;
+    let [_, end, _, _] = app.find(CLOUD_PATH, Some(SETUP_WINDOW)).ok()??.frame?;
+    Some(
+        app.tree()
+            .ok()?
+            .into_iter()
+            .filter_map(|node| Some((node.id?, node.frame?)))
+            .filter(|(id, [_, y, _, row])| {
+                id.starts_with(FOLDER_ROW) && *row > 0 && *y >= head + height && y + row <= end
+            })
+            .map(|(id, [_, y, _, _])| (id, y))
+            .collect(),
+    )
+}
+
+/// The lines of the next turn, from what the last one did: a turn of `lines`
+/// moved the rows from `before` to `now`. The system decides how far a line
+/// goes.
+fn next_turn(before: &[(String, i64)], now: &[(String, i64)], lines: i32) -> i32 {
+    let moved = now.iter().find_map(|(id, y)| {
+        let (_, old) = before.iter().find(|(other, _)| other == id)?;
+        Some(old - y)
+    });
+    let row = match now {
+        [(_, first), (_, second), ..] => second - first,
+        _ => 0,
+    };
+    match moved {
+        Some(moved) if moved > 0 && row > 0 => {
+            let wanted = i64::from(lines) * ROWS_OF_A_TURN * row / moved;
+            i32::try_from(wanted.clamp(1, 60)).unwrap_or(lines)
+        }
+        _ => lines,
+    }
+}
+
+/// Brings the row of a folder into the list, and gives its selector. The
+/// wheel turns on the last row in sight until the folder is there. The
+/// account can hold hundreds of folders of other runs.
 fn reveal_folder(ctx: &Ctx, name: &str) -> Result<String, Failure> {
     let wanted = format!("{FOLDER_ROW}{name}");
-    let in_sight = || -> Option<Vec<String>> {
-        // The first control below the list.
-        let [_, end, _, _] = ctx.app().find(ADVANCED, Some(SETUP_WINDOW)).ok()??.frame?;
-        Some(
-            ctx.app()
-                .tree()
-                .ok()?
-                .into_iter()
-                .filter(|node| {
-                    node.frame
-                        .is_some_and(|[_, y, _, height]| height > 0 && y + height <= end)
-                })
-                .filter_map(|node| node.id)
-                .filter(|id| id.starts_with(FOLDER_ROW))
-                .collect(),
-        )
-    };
+    let mut before = Vec::new();
+    let mut lines = 2;
     wait_until(
-        DRIVE_TIMEOUT,
+        LONG_LIST_TIMEOUT,
         &format!("the list to have the folder {name}"),
         || {
-            let rows = in_sight().unwrap_or_default();
-            if rows.contains(&wanted) {
+            let rows = rows_in_sight(ctx).unwrap_or_default();
+            if rows.iter().any(|(id, _)| *id == wanted) {
                 return true;
             }
-            if let Some(last) = rows.last() {
+            if let Some((last, _)) = rows.last() {
+                lines = next_turn(&before, &rows, lines);
                 let last = format!("id={last}");
-                let _ = ctx.app().scroll(&last, Some(SETUP_WINDOW), 12, false);
+                let _ = ctx.app().scroll(&last, Some(SETUP_WINDOW), lines, false);
+                before = rows;
             }
             false
         },
@@ -391,11 +428,15 @@ fn both_ways(ctx: &mut Ctx) -> Result<(), Failure> {
             words(row)
         );
     }
-    ensure!(
-        words(&up).replace(UP, "") != words(&down).replace(DOWN, ""),
-        "the pane says the same for both directions: \"{}\"",
-        words(&up)
-    );
+    let rows = what_happened(ctx).unwrap_or_default();
+    let copy = ctx.copy.of_drive();
+    for key in ["file_added_cloud", "file_added_mac"] {
+        let expected = copy.get(key)?;
+        ensure!(
+            rows.iter().filter(|row| row.starts_with(expected)).count() == 1,
+            "the pane must say \"{expected}\" of one file: {rows:?}"
+        );
+    }
     note_requests(ctx);
     ctx.shot("both-files-in-the-activity")?;
 
@@ -533,4 +574,26 @@ fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
         "the daemon is another process than before the good sign-in"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_turn;
+
+    fn rows(tops: &[(&str, i64)]) -> Vec<(String, i64)> {
+        tops.iter().map(|(id, y)| (id.to_string(), *y)).collect()
+    }
+
+    #[test]
+    fn a_turn_of_the_wheel_leaves_no_row_out() {
+        let before = rows(&[("a", 340), ("b", 378), ("c", 416)]);
+        // Two lines moved the rows by 20 points, so 4 rows of 38 points need
+        // 15 lines.
+        let now = rows(&[("b", 358), ("c", 396), ("d", 434)]);
+        assert_eq!(next_turn(&before, &now, 2), 15);
+        // At its end the list moves no more.
+        assert_eq!(next_turn(&now, &now, 15), 15);
+        // A list that was just read has nothing to compare with.
+        assert_eq!(next_turn(&[], &before, 2), 2);
+    }
 }
