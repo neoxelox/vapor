@@ -870,8 +870,9 @@ Vapor's trash off, such a file is gone at once.
       folders of one name, and Vapor joins them: the device that made the later
       one moves its files into the first one. In one rare order nobody does.
       The files of this device are then in the later folder, and the path
-      stands for the first one. So Vapor takes them for removed by another
-      device, and puts them into its trash here.
+      stands for the first one. They stay on this device, but they do not sync
+      any more (`docs/architecture/data-flow.md`, "Two objects of one name in
+      the cloud").
       The order: the create of a new folder gets no answer. The next try looks,
       finds no folder, and makes one. Between that look and that create, some
       tenths of a second, a folder of the name appears: the first create, which
@@ -885,13 +886,11 @@ Vapor's trash off, such a file is gone at once.
       list for the first create, so it also finds the record of the second
       folder, and the old read says "not there". The look by its id finds the
       folder, and the record ends. Nothing joins the two any more.
-      What a user sees: new files go from the folder here, with no question. No
-      file is lost: they are in the trash of Vapor, and in the second folder in
-      Google Drive. To get them back, restore them from the trash of Vapor, or
-      move them in Google Drive from the second folder into the first one. From
-      reading the code: the pair counts as a young one for 10 minutes. After
-      that, the next whole scan names the folder as one that cannot sync,
-      because a second object has its name.
+      What a user sees: an edit of these files waits, and Google Drive shows two
+      folders of one name that the user did not make. To end it, move the files
+      in Google Drive from the second folder into the first one. The pair counts
+      as a young one for 10 minutes. After that, the next whole scan asks about
+      the name.
       Seen in 1 of about 2,400 runs of programs that were red before, all with
       many lost answers (15007124, order 23187451). The repair that fits is
       about five lines in `check_names`: note the keys of the records right

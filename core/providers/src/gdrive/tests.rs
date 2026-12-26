@@ -2131,7 +2131,7 @@ fn the_look_for_a_removal_walks_from_the_root_under_a_confirmed_folder_too() {
     transport.push_response(200, r#"{"files":[]}"#); // none in the trash
     assert!(matches!(
         provider
-            .look_for_removal(&RemotePath::new("t/p/gone.txt").expect("path"))
+            .look_for_removal(&RemotePath::new("t/p/gone.txt").expect("path"), None)
             .expect("look"),
         RemovalLook::Absent
     ));
@@ -2205,7 +2205,7 @@ fn the_look_for_a_removal_checks_the_folder_of_a_known_id_from_the_root() {
     );
     assert!(matches!(
         provider
-            .look_for_removal(&RemotePath::new("t/p/q/f.txt").expect("path"))
+            .look_for_removal(&RemotePath::new("t/p/q/f.txt").expect("path"), None)
             .expect("look"),
         RemovalLook::Present(_)
     ));
@@ -2627,7 +2627,7 @@ fn a_removal_of_a_known_path_reads_each_folder_by_its_id_up_to_the_root() {
     );
     assert!(matches!(
         provider
-            .look_for_removal(&RemotePath::new("t/p/f.txt").expect("path"))
+            .look_for_removal(&RemotePath::new("t/p/f.txt").expect("path"), None)
             .expect("look"),
         RemovalLook::Present(_)
     ));
@@ -12987,7 +12987,7 @@ fn a_look_for_a_removal_brings_back_a_file_that_drive_left_marked_under_a_live_f
         )]),
     );
     let path = RemotePath::new("sub/kept.txt").expect("path");
-    let look = provider.look_for_removal(&path).expect("look");
+    let look = provider.look_for_removal(&path, None).expect("look");
     let RemovalLook::Hidden(entry) = look else {
         panic!("a file that no one removed, under a live folder, is hidden, not gone: {look:?}");
     };
@@ -13042,6 +13042,203 @@ fn an_object_is_there_under_any_name_until_it_is_in_the_trash_or_gone() {
     assert!(provider.has_object("a-id").is_err());
 }
 
+/// A look for a removal finds nothing at `docs/new.txt`. The folder `x-id` has the name
+/// `docs`. What Drive says of the object that the index has there decides.
+#[test]
+fn a_look_for_a_removal_asks_where_the_object_is_that_the_index_has() {
+    let gone_for_good = (404, r#"{"error":{"code":404}}"#.to_string());
+    let ok = |body: String| (200, body);
+    let docs = a_folder("x-id", "docs", "root-folder");
+    let second = a_folder("y-id", "docs", "root-folder");
+    let other = a_folder("z-id", "other", "root-folder");
+    let at = |folder: &str| a_file("new-id", "new.txt", folder);
+    let my_drive = r#"{"id":"mine-id","name":"My Drive","mimeType":"folder"}"#.to_string();
+    let old = |id: &str| a_file(id, "old.txt", "root-folder");
+    let nothing_in_the_trash = ok(listed(&[]));
+    let there = |look: &RemovalLook| match look {
+        RemovalLook::Present(entry) => entry.id.as_deref() == Some("new-id"),
+        _ => false,
+    };
+    let shadowed = |look: &RemovalLook| *look == RemovalLook::Shadowed;
+    let absent = |look: &RemovalLook| *look == RemovalLook::Absent;
+    let moved = |look: &RemovalLook| match look {
+        RemovalLook::Moved(to) => to.as_str() == "other/new.txt",
+        _ => false,
+    };
+    type Says<'a> = &'a dyn Fn(&RemovalLook) -> bool;
+    type Story<'a> = (&'a str, Vec<(u16, String)>, Option<Says<'a>>);
+    let stories: [Story; 15] = [
+        (
+            "in the second folder of the name",
+            vec![
+                ok(at("y-id")),
+                ok(listed(&[at("y-id")])),
+                ok(second.clone()),
+                ok(listed(&[docs.clone(), second.clone()])),
+            ],
+            Some(&shadowed),
+        ),
+        (
+            "a second file of a name that another one has",
+            vec![ok(old("new-id")), ok(listed(&[old("a-id"), old("new-id")]))],
+            Some(&shadowed),
+        ),
+        (
+            "in a folder of the second folder",
+            vec![
+                ok(at("in-id")),
+                ok(listed(&[at("in-id")])),
+                ok(a_folder("in-id", "in", "y-id")),
+                ok(listed(&[a_folder("in-id", "in", "y-id")])),
+                ok(second.clone()),
+                ok(listed(&[docs.clone(), second.clone()])),
+            ],
+            Some(&shadowed),
+        ),
+        (
+            "a name that no path can carry",
+            vec![ok(a_file("new-id", "a/b.txt", "root-folder"))],
+            Some(&shadowed),
+        ),
+        (
+            "in a folder with such a name",
+            vec![
+                ok(at("n-id")),
+                ok(listed(&[at("n-id")])),
+                ok(a_folder("n-id", "1/2", "root-folder")),
+            ],
+            Some(&shadowed),
+        ),
+        (
+            "in the folder of the look, and the listing was behind",
+            vec![ok(at("x-id")), ok(listed(&[at("x-id")]))],
+            Some(&there),
+        ),
+        (
+            "moved to another folder",
+            vec![
+                ok(at("z-id")),
+                ok(listed(&[at("z-id")])),
+                ok(other.clone()),
+                ok(listed(std::slice::from_ref(&other))),
+            ],
+            Some(&moved),
+        ),
+        (
+            "in the trash alone",
+            vec![ok(in_the_trash(&at("x-id"), true))],
+            Some(&absent),
+        ),
+        (
+            "in the trash with its folder",
+            vec![
+                ok(at("y-id")),
+                ok(listed(&[at("y-id")])),
+                ok(in_the_trash(&second, true)),
+                nothing_in_the_trash.clone(),
+            ],
+            Some(&absent),
+        ),
+        (
+            "in the trash with a folder above its folder",
+            vec![
+                ok(at("in-id")),
+                ok(listed(&[at("in-id")])),
+                ok(a_folder("in-id", "in", "y-id")),
+                ok(listed(&[a_folder("in-id", "in", "y-id")])),
+                ok(in_the_trash(&second, true)),
+                nothing_in_the_trash.clone(),
+            ],
+            Some(&absent),
+        ),
+        (
+            "gone for good",
+            vec![gone_for_good, nothing_in_the_trash.clone()],
+            Some(&absent),
+        ),
+        (
+            "out of the cloud root",
+            vec![
+                ok(at("mine-id")),
+                ok(listed(&[at("mine-id")])),
+                ok(my_drive),
+                nothing_in_the_trash,
+            ],
+            Some(&absent),
+        ),
+        (
+            "no answer about the object",
+            vec![(503, String::new())],
+            None,
+        ),
+        (
+            "no answer about its folder",
+            vec![
+                ok(at("y-id")),
+                ok(listed(&[at("y-id")])),
+                (503, String::new()),
+            ],
+            None,
+        ),
+        (
+            "alive, and no listing shows it",
+            vec![
+                ok(at("z-id")),
+                ok(listed(&[])),
+                ok(other.clone()),
+                ok(listed(&[other])),
+            ],
+            None,
+        ),
+    ];
+    let path = RemotePath::new("docs/new.txt").expect("path");
+    for (story, answers, says) in stories {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        transport.push_response(200, listed(&[docs.clone(), second.clone()]));
+        transport.push_response(200, listed(&[]));
+        let before = transport.recorded_requests().len();
+        let sent = answers.len() + 2;
+        for (status, body) in answers {
+            transport.push_response(status, body);
+        }
+        let look = provider.look_for_removal(&path, Some("new-id"));
+        match says {
+            Some(says) => assert!(look.as_ref().is_ok_and(says), "{story}: {look:?}"),
+            // No answer is no "gone".
+            None => assert!(look.is_err(), "{story}: {look:?}"),
+        }
+        let asked = transport.recorded_requests().split_off(before);
+        assert_eq!(asked.len(), sent, "{story}: {asked:#?}");
+        assert!(
+            asked.iter().all(|request| request.method == "GET"),
+            "{story}"
+        );
+    }
+}
+
+/// A folder that no path stands for can hold thousands of files. The first one asks for the
+/// names above it, and the others ask only where they are.
+#[test]
+fn the_files_of_a_second_folder_ask_for_its_name_one_time() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let folders = listed(&["x-id", "y-id"].map(|id| a_folder(id, "docs", "root-folder")));
+    let a = a_file("a-id", "a.txt", "y-id");
+    transport.push_response(200, a.clone());
+    transport.push_response(200, listed(&[a]));
+    transport.push_response(200, a_folder("y-id", "docs", "root-folder"));
+    transport.push_response(200, folders);
+    assert!(provider.is_shadowed("a-id").expect("an answer"));
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, a_file("b-id", "b.txt", "y-id"));
+    assert!(provider.is_shadowed("b-id").expect("an answer"));
+    // One that somebody removed there is no file of it any more.
+    transport.push_response(200, in_the_trash(&a_file("c-id", "c.txt", "y-id"), true));
+    assert!(!provider.is_shadowed("c-id").expect("an answer"));
+    assert_eq!(transport.recorded_requests().len(), before + 2);
+}
+
 #[test]
 fn a_hidden_file_that_is_gone_for_good_before_its_restore_asks_for_another_look() {
     let transport = Arc::new(ScriptedHttpTransport::new());
@@ -13058,7 +13255,7 @@ fn a_hidden_file_that_is_gone_for_good_before_its_restore_asks_for_another_look(
     );
     let path = RemotePath::new("sub/kept.txt").expect("path");
     assert!(matches!(
-        provider.look_for_removal(&path).expect("look"),
+        provider.look_for_removal(&path, None).expect("look"),
         RemovalLook::Hidden(_)
     ));
     // Someone empties the trash between the look and the restore.
@@ -13086,7 +13283,7 @@ fn a_look_for_a_removal_leaves_a_file_that_a_request_put_in_the_trash() {
     );
     let path = RemotePath::new("sub/gone.txt").expect("path");
     assert_eq!(
-        provider.look_for_removal(&path).expect("look"),
+        provider.look_for_removal(&path, None).expect("look"),
         RemovalLook::Absent,
         "a file that someone removed stays removed"
     );
@@ -13128,7 +13325,7 @@ fn files_of_a_folder_that_a_request_put_in_the_trash_cost_one_query_for_the_tras
         }
         let path = RemotePath::new(format!("big/{file}")).expect("path");
         assert_eq!(
-            provider.look_for_removal(&path).expect("look"),
+            provider.look_for_removal(&path, None).expect("look"),
             RemovalLook::Absent
         );
     }
@@ -13155,7 +13352,7 @@ fn a_folder_that_came_back_is_found_live_whatever_the_memory_of_its_trash_says()
     );
     let first = RemotePath::new("big/a.txt").expect("path");
     assert_eq!(
-        provider.look_for_removal(&first).expect("look"),
+        provider.look_for_removal(&first, None).expect("look"),
         RemovalLook::Absent
     );
 
@@ -13163,7 +13360,8 @@ fn a_folder_that_came_back_is_found_live_whatever_the_memory_of_its_trash_says()
     transport.push_response(200, listed(&[a_folder("big-id", "big", "root-folder")]));
     transport.push_response(200, listed(&[a_file("b-id", "b.txt", "big-id")]));
     let second = RemotePath::new("big/b.txt").expect("path");
-    let RemovalLook::Present(entry) = provider.look_for_removal(&second).expect("look") else {
+    let RemovalLook::Present(entry) = provider.look_for_removal(&second, None).expect("look")
+    else {
         panic!("the memory of the trash never answers for a folder that is live");
     };
     assert_eq!(entry.id.as_deref(), Some("b-id"));
@@ -13191,7 +13389,7 @@ fn a_look_for_a_removal_goes_through_a_marked_folder_and_the_restore_leaves_the_
         listed(&[in_the_trash(&a_file("x-id", "x.txt", "inner-id"), false)]),
     );
     let path = RemotePath::new("sub/inner/x.txt").expect("path");
-    let look = provider.look_for_removal(&path).expect("look");
+    let look = provider.look_for_removal(&path, None).expect("look");
     assert!(
         matches!(&look, RemovalLook::Hidden(entry) if entry.id.as_deref() == Some("x-id")),
         "{look:?}"
@@ -13231,7 +13429,7 @@ fn a_look_for_a_removal_reads_every_page_and_goes_through_the_marked_entry_of_th
         )]),
     );
     let look = provider
-        .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"))
+        .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"), None)
         .expect("look");
     assert!(
         matches!(&look, RemovalLook::Hidden(entry) if entry.id.as_deref() == Some("kept-id")),
@@ -13334,7 +13532,7 @@ fn a_look_for_a_removal_goes_only_through_an_entry_that_a_lookup_would_take() {
     );
     assert_eq!(
         provider
-            .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"))
+            .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"), None)
             .expect("look"),
         RemovalLook::Absent
     );
@@ -13348,7 +13546,7 @@ fn a_look_for_a_removal_goes_only_through_an_entry_that_a_lookup_would_take() {
     );
     assert_eq!(
         provider
-            .look_for_removal(&RemotePath::new("sub/inner/x.txt").expect("path"))
+            .look_for_removal(&RemotePath::new("sub/inner/x.txt").expect("path"), None)
             .expect("look"),
         RemovalLook::Absent
     );
@@ -13371,7 +13569,7 @@ fn a_look_for_a_removal_goes_only_through_an_entry_that_a_lookup_would_take() {
         ]),
     );
     let look = provider
-        .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"))
+        .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"), None)
         .expect("look");
     assert!(
         matches!(&look, RemovalLook::Hidden(entry) if entry.id.as_deref() == Some("first-id")),
@@ -13428,7 +13626,7 @@ fn look_for_x(
         transport.push_response(200, answer.clone());
     }
     let look = provider
-        .look_for_removal(&RemotePath::new("x.txt").expect("path"))
+        .look_for_removal(&RemotePath::new("x.txt").expect("path"), None)
         .expect("look");
     let asked = transport
         .recorded_requests()
@@ -13578,14 +13776,14 @@ fn every_note_of_the_trash_goes_at_the_cap() {
     for index in 0..TRASH_NOTES_MAX {
         provider.note_trashed_by_request(
             ("folder-id".to_string(), format!("{index}.txt")),
-            TrashNote::Reported,
+            TrashNote::Reported(format!("id-{index}")),
         );
     }
     let count = || provider.trashed_by_request.lock().expect("notes").len();
     assert_eq!(count(), TRASH_NOTES_MAX);
     provider.note_trashed_by_request(
         ("folder-id".to_string(), "one-more.txt".to_string()),
-        TrashNote::Reported,
+        TrashNote::Reported("id-one-more".to_string()),
     );
     assert_eq!(count(), 1);
 }

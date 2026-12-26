@@ -10458,3 +10458,483 @@ fn each_of_two_equal_files_keeps_its_object(part: Part) {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// Somebody gives the object `id` the path `to` in Google Drive, which another object can
+/// have: Google Drive takes it. A `=` before it says that it is one name in the cloud root,
+/// also with a `/` in it.
+fn somebody_gives_the_path(run: &mut Run, id: &str, to: &str) {
+    run.tell(format!("Cloud gives {id} the path {to}"));
+    let mut book = run.drive.book();
+    let (folder, name) = match (to.strip_prefix('='), to.rsplit_once('/')) {
+        (Some(name), _) => (ROOT.to_string(), name),
+        (None, Some((folder, name))) => (book.at(folder).expect("the folder"), name),
+        (None, None) => (ROOT.to_string(), to),
+    };
+    let object = book.objects.get_mut(id).expect("an object");
+    (object.parent, object.name) = (folder, name.to_string());
+    book.note(id);
+}
+
+/// Ten minutes and more go by: from then on, two folders of one name are a question.
+fn grow_old(run: &mut Run) {
+    for _ in 0..110 {
+        run.tick(6_000);
+        while run.grant(false) {}
+    }
+}
+
+/// Says which of `texts` no file has here, before a whole scan and after it, and what else is
+/// wrong at the end of the work.
+fn texts_that_left(run: &mut Run, texts: &BTreeSet<String>) -> String {
+    let missing = |run: &Run, when: &str| -> Vec<String> {
+        let (here, _) = run.both_sides();
+        let has = |text: &&String| here.iter().any(|(_, body)| body == *text);
+        let missing = texts.iter().filter(|text| !has(text));
+        let line = |text: &String| format!("no file here has {text:?} {when}: {here:?}");
+        missing.map(line).collect()
+    };
+    run.run_for(60_000);
+    let mut lines = missing(run, "with no scan");
+    lines.extend(run.judge());
+    lines.extend(missing(run, "after a scan"));
+    lines.iter().map(|line| format!("\n  {line}")).collect()
+}
+
+/// Somebody gives a folder or a file a name that another one next to it has. The path stands
+/// for the one that Google Drive made first. The other one is alive, and nobody can sync it, so
+/// no text leaves this device, and the user is asked about the name. With a free name for one of
+/// the two, both sides are the same again.
+#[test]
+fn no_text_leaves_when_two_folders_in_the_cloud_get_one_name() {
+    // What gets the name, the name, whether it is the older one, and whether the daemon runs.
+    // `docs` is a new folder of this device.
+    let wrong = [
+        ("lib/b", "docs", true, true),
+        ("docs", "lib/b", false, true),
+        ("lib/b", "d\u{ed}as", true, false),
+        ("lib", "src", true, true),
+        ("lib", "src", false, false),
+        ("lib/a", "lib/b", true, true),
+        ("lib/a", "lib/b", false, true),
+        // A name in the cloud root that no path can carry.
+        ("src", "=src/old", false, true),
+    ]
+    .map(what_a_name_in_use_does);
+    assert!(wrong.concat().is_empty(), "{}", wrong.concat());
+}
+
+/// The same for two files, and for a file and a folder.
+#[test]
+fn no_text_leaves_when_a_file_in_the_cloud_gets_a_name_in_use() {
+    let wrong = [
+        ("src/main.rs", "src/util.rs", true, true),
+        ("src/main.rs", "src/util.rs", false, true),
+        ("lib/a/index.js", "notes.txt", true, false),
+        ("notes.txt", "=notes 1/2.txt", false, true),
+        ("lib/b", "notes.txt", true, true),
+        ("lib/b", "notes.txt", false, true),
+        ("notes.txt", "lib/b", true, true),
+        ("notes.txt", "lib/b", false, true),
+    ]
+    .map(what_a_name_in_use_does);
+    assert!(wrong.concat().is_empty(), "{}", wrong.concat());
+}
+
+fn what_a_name_in_use_does(story: (&str, &str, bool, bool)) -> String {
+    let (from, to, is_older, daemon_runs) = story;
+    let mut wrong = String::new();
+    let case = format!("\n{from} gets the name {to}, older {is_older}, running {daemon_runs}");
+    let mut run = Run::in_sync();
+    for new in [from, to].iter().filter(|name| name.starts_with('d')) {
+        run.step(Who::Here, &write(&format!("{new}/new.txt"), "own h00001"));
+    }
+    run.run_for(5_000);
+    if !to.starts_with('=') {
+        let (older, other) = if is_older { (from, to) } else { (to, from) };
+        the_older_of(&mut run, older, other);
+    }
+    grow_old(&mut run);
+    let (here, _) = run.both_sides();
+    let texts: BTreeSet<String> = here.into_iter().map(|(_, body)| body).collect();
+    let moves = run.drive.book().at(from).expect("the object");
+    let is_taken = to.starts_with('=') || run.drive.book().at(to).is_some();
+    assert!(is_taken, "{case}: the name is in use");
+    if !daemon_runs {
+        run.drive.gate.set_open(true);
+        run.device.stop();
+    }
+    somebody_gives_the_path(&mut run, &moves, to);
+    if !daemon_runs {
+        run.start();
+    }
+    wrong += &tagged(&case, texts_that_left(&mut run, &texts));
+    if !asks_about_a_name(&run) {
+        wrong += &format!("{case}: nobody asks about the name");
+    }
+    // A name after the shared one: then the folder with the shared name is compared first.
+    somebody_gives_the_path(&mut run, &moves, "zfree");
+    let case = format!("{case}, a free name");
+    wrong += &tagged(&case, texts_that_left(&mut run, &texts));
+    let (here, there) = run.both_sides();
+    if here != there || asks_about_a_name(&run) {
+        wrong += &format!("{case}: here {here:?}, there {there:?}, or a question stays");
+    }
+    wrong
+}
+
+/// Somebody brings an old file into a synced folder, and it has the name of a folder there. Only
+/// the feed tells of it. The files of the folder stay, the file waits with the question about the
+/// name, and nothing asks for it again and again. With a free name it comes down.
+#[test]
+fn an_older_file_with_the_name_of_a_folder_waits_for_the_name() {
+    let mut run = Run::in_sync();
+    grow_old(&mut run);
+    let (here, _) = run.both_sides();
+    let mut texts: BTreeSet<String> = here.into_iter().map(|(_, body)| body).collect();
+    let file = {
+        let mut book = run.drive.book();
+        let above = book.at("lib").expect("the folder above");
+        let body = b"own c00001".to_vec();
+        let id = book.make(&above, "a", false, body, BTreeMap::new());
+        book.objects.get_mut(&id).expect("it").made_ms -= 86_400_000;
+        book.other_makes(&id);
+        id
+    };
+    let mut wrong = tagged("\nthe file is there", texts_that_left(&mut run, &texts));
+    if !asks_about_a_name(&run) {
+        wrong += "\nnobody asks about the name";
+    }
+    run.told.lock().expect("lines").clear();
+    run.run_for(3_600_000);
+    let looks = format!("GET files/{file}");
+    let told = run.told.lock().expect("lines").clone();
+    let looks = told.iter().filter(|line| line.contains(&looks)).count();
+    if looks > 0 {
+        wrong += &format!("\n{looks} looks at the file in an hour");
+    }
+
+    somebody_gives_the_path(&mut run, &file, "free");
+    texts.insert("own c00001".to_string());
+    wrong += &tagged("\na free name", texts_that_left(&mut run, &texts));
+    let (here, there) = run.both_sides();
+    if here != there || asks_about_a_name(&run) {
+        wrong += &format!("\na free name: here {here:?}, there {there:?}, or a question stays");
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+fn asks_about_a_name(run: &Run) -> bool {
+    let kind = vapor_shared::constants::decision::KIND_UNSYNCABLE_NAME;
+    open_questions(&run.device)
+        .iter()
+        .any(|one| one.kind == kind)
+}
+
+fn tagged(case: &str, lines: String) -> String {
+    match lines.is_empty() {
+        true => lines,
+        false => format!("{case}{lines}"),
+    }
+}
+
+/// Somebody removes a file of the older folder, and then gives that folder the name of another
+/// one, which has a file of the same name. What the feed says of the first file is no word about
+/// the second one.
+#[test]
+fn a_removed_file_says_nothing_of_the_file_with_its_name_in_the_second_folder() {
+    let mut run = Run::in_sync();
+    let first = the_older_of(&mut run, "lib", "src");
+    run.step(Who::Here, &write("lib/main.rs", "own h00001"));
+    grow_old(&mut run);
+    let (here, _) = run.both_sides();
+    let texts = here.into_iter().map(|(_, body)| body);
+    let texts = texts.filter(|body| body != "own h00001").collect();
+    run.step(Who::Cloud, &Step::Remove("lib/main.rs".to_string()));
+    somebody_gives_the_path(&mut run, &first, "src");
+    assert_eq!(texts_that_left(&mut run, &texts), "");
+}
+
+/// The two folders of one name each have a folder `sub`, so the files of both are in one folder
+/// here. Somebody removes the one of the older folder. Only its own files go, also when the user
+/// gave a folder above another name before.
+#[test]
+fn a_removed_folder_takes_no_file_of_the_second_folder_of_its_name() {
+    for user_renames in [false, true] {
+        let mut run = Run::in_sync();
+        for (name, text) in [("first", "own h00001"), ("second", "own h00002")] {
+            run.step(
+                Who::Here,
+                &write(&format!("top/{name}/sub/{name}.txt"), text),
+            );
+        }
+        run.run_for(20_000);
+        let first = the_older_of(&mut run, "top/first", "top/second");
+        grow_old(&mut run);
+        somebody_gives_the_path(&mut run, &first, "top/second");
+        let both = ["own h00001", "own h00002"].map(str::to_string).into();
+        assert_eq!(texts_that_left(&mut run, &both), "", "{user_renames}");
+        let top = if user_renames { "top2" } else { "top" };
+        if user_renames {
+            let rename = Step::Rename("top".to_string(), top.to_string());
+            run.step(Who::Here, &rename);
+            run.run_for(60_000);
+        }
+        run.step(Who::Cloud, &Step::Remove(format!("{top}/second/sub")));
+        run.run_for(60_000);
+        let is_here = |name: &str| {
+            run.device
+                .local(&format!("{top}/second/sub/{name}.txt"))
+                .exists()
+        };
+        let here = (is_here("first"), is_here("second"));
+        assert_eq!(here, (false, true), "{user_renames}: {:#?}", run.told);
+    }
+}
+
+/// While no daemon runs, a file gets another date, and an older file gets its name. The text is
+/// the one that synced, so the file is no save. It stays all the same.
+#[test]
+fn a_file_with_only_another_date_stays_when_an_older_one_gets_its_name() {
+    let mut run = Run::in_sync();
+    let first = the_older_of(&mut run, "src/main.rs", "src/util.rs");
+    grow_old(&mut run);
+    run.drive.gate.set_open(true);
+    run.device.stop();
+    run.step(Who::Here, &write("src/util.rs", "own s00005"));
+    somebody_gives_the_path(&mut run, &first, "src/util.rs");
+    run.start();
+    let both = ["own s00004", "own s00005"].map(str::to_string).into();
+    assert_eq!(texts_that_left(&mut run, &both), "");
+}
+
+/// Makes `older` older than `other`, which the first sync makes at the same moment, and gives its
+/// id.
+fn the_older_of(run: &mut Run, older: &str, other: &str) -> String {
+    let mut book = run.drive.book();
+    let ids = [older, other].map(|path| book.at(path).expect("a folder"));
+    let made_ms = book.objects[&ids[1]].made_ms;
+    book.objects.get_mut(&ids[0]).expect("it").made_ms = made_ms - 60_000;
+    ids.into_iter().next().expect("the older one")
+}
+
+/// In `pull-only`, the user saves a file of the second folder, and the look at the cloud gets no
+/// answer. The download then finds nothing at the path. The file stays all the same. When
+/// somebody removes the second folder, its files go, and nothing keeps their folder.
+#[test]
+fn a_pull_only_device_asks_for_each_file_of_the_second_folder() {
+    let (mut run, first, second) = with_a_second_folder(SyncMode::PullOnly);
+    let file = files_with_their_ids(&run, &second)["main.rs"].clone();
+    run.step(Who::Here, &write("src/main.rs", "own h00001"));
+    let look = format!("GET files/{file}");
+    let mut failed = 0;
+    for _ in 0..60 {
+        for ticket in run.all_waiting(&look) {
+            if failed < 3 {
+                failed += 1;
+                run.let_go(ticket, Fault::NotMade);
+            }
+        }
+        run.passes(1_000, &|_, words| failed < 3 && words.contains(&look));
+    }
+    assert!(failed > 0, "a look at the object: {:#?}", run.told);
+    run.rest("the look that failed");
+    assert!(run.device.local("src/main.rs").exists(), "{:#?}", run.told);
+
+    let mut book = run.drive.book();
+    book.objects.get_mut(&second).expect("it").trashed = true;
+    let now = book.now_ms;
+    book.gone_at.insert(second.clone(), now);
+    book.note_tree(&second);
+    drop(book);
+    for _ in 0..2 {
+        run.asks_for_a_scan();
+        run.run_for(60_000);
+        run.rest("the second folder is gone");
+    }
+    let (here, there) = run.both_sides();
+    assert_eq!(here, there, "{first}: {:#?}", run.told);
+}
+
+/// The ids of the live files that the cloud folder `id` holds itself, by their names.
+fn files_with_their_ids(run: &Run, id: &str) -> BTreeMap<String, String> {
+    let book = run.drive.book();
+    let children = book.children(id).into_iter();
+    let files = children.filter(|child| !child.folder && !child.trashed);
+    files
+        .map(|file| (file.name.clone(), file.id.clone()))
+        .collect()
+}
+
+/// The user gives a folder a new name, and the answer of Google Drive does not come. Vapor makes
+/// a new folder of that name and works file by file. Then Google Drive carries out the late
+/// rename, so the two folders have one name. No text leaves this device.
+#[test]
+fn no_text_leaves_when_a_late_name_meets_the_new_folder() {
+    let mut wrong = String::new();
+    for lands_after_ms in [6_000, 20_000] {
+        let mut run = Run::in_sync();
+        let (here, _) = run.both_sides();
+        let texts: BTreeSet<String> = here.into_iter().map(|(_, body)| body).collect();
+        let folder = run.drive.book().at("lib/a").expect("the folder");
+        let rename = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+        run.step(Who::Here, &rename("lib/a", "lib/a-h0"));
+        let moves = format!("PATCH files/{folder}");
+        run.reaches(&moves, None, 250);
+        run.let_go(run.waiting(&moves), Fault::Late(lands_after_ms));
+        // A new folder comes to the old name, so the old one does not go as one move.
+        run.step(Who::Here, &rename("lib/b", "lib/a/h1"));
+        let case = format!("\nlands after {lands_after_ms} ms");
+        wrong += &tagged(&case, texts_that_left(&mut run, &texts));
+        let (here, _) = run.both_sides();
+        for name in ["lib/a-h0/LICENSE", "lib/a-h0/index.js"] {
+            if !here.iter().any(|(path, _)| path == name) {
+                wrong += &format!("{case}: {name} is gone here");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// `lib` gets the name `src` in the cloud, and it is the older one. The files that were in
+/// `src` are in the second folder of that name, with the id that is the answer.
+fn with_a_second_folder(mode: SyncMode) -> (Run, String, String) {
+    let mut run = Run::in_sync();
+    let first = the_older_of(&mut run, "lib", "src");
+    let second = run.drive.book().at("src").expect("the folder");
+    grow_old(&mut run);
+    if mode != SyncMode::TwoWay {
+        run.quits();
+        run.drive.gate.set_open(true);
+        run.device.stop();
+        run.device.sync_mode = mode;
+        run.start();
+        run.rest("the mirror");
+    }
+    somebody_gives_the_path(&mut run, &first, "src");
+    run.run_for(60_000);
+    run.rest("two folders of one name");
+    (run, first, second)
+}
+
+/// The live files that the cloud folder `id` holds itself, by their names.
+fn files_in_the_cloud_folder(run: &Run, id: &str) -> BTreeMap<String, String> {
+    let book = run.drive.book();
+    let children = book.children(id).into_iter();
+    let files = children.filter(|child| !child.folder && !child.trashed);
+    let text = |body: &[u8]| String::from_utf8_lossy(body).into_owned();
+    files
+        .map(|file| (file.name.clone(), text(&file.body)))
+        .collect()
+}
+
+/// An edit of a file in the second folder waits with a reason: by its path it would go into the
+/// other folder. With two names again it goes up into its own object.
+#[test]
+fn an_edit_in_the_second_folder_of_a_name_waits_for_the_name() {
+    let (mut run, first, second) = with_a_second_folder(SyncMode::TwoWay);
+    run.step(Who::Here, &write("src/main.rs", "own h00001"));
+    let here = run.device.local("src/main.rs");
+    let reason = vapor_shared::constants::engine::CLOUD_NAME_WAIT_REASON;
+    let mut waited = 0;
+    for _ in 0..60 {
+        run.run_for(10_000);
+        let queued = run.device.runtime().state_db().list_queue_intents(8);
+        let mut at_the_file = queued.expect("the queue").into_iter();
+        let Some(intent) = at_the_file.find(|intent| intent.path == here) else {
+            continue;
+        };
+        assert_eq!(intent.attempt_count, 0);
+        waited += usize::from(intent.last_error.as_deref() == Some(reason));
+    }
+    assert!(
+        waited > 40,
+        "{waited} of 60 looks at the queue: {:#?}",
+        run.told
+    );
+    let texts_of = |run: &Run, id: &str| files_in_the_cloud_folder(run, id);
+    assert_eq!(texts_of(&run, &second)["main.rs"], "own s00004");
+    assert!(!texts_of(&run, &first).contains_key("main.rs"));
+
+    run.told.lock().expect("lines").clear();
+    somebody_gives_the_path(&mut run, &first, "free");
+    run.run_for(2_000_000);
+    let lines = run.judge();
+    let (here, there) = run.both_sides();
+    let told = format!("{lines:?}\n{here:?}\n{there:?}\n{:#?}", run.told);
+    assert!(lines.is_empty() && here == there, "{told}");
+    let with_the_edit = there.iter().filter(|(_, body)| body == "own h00001");
+    let with_the_edit: Vec<&str> = with_the_edit.map(|(name, _)| name.as_str()).collect();
+    assert_eq!(with_the_edit, ["src/main.rs"], "{told}");
+    assert_eq!(texts_of(&run, &second)["main.rs"], "own h00001", "{told}");
+}
+
+/// What somebody removes in the second folder goes here too: one file, and then the folder.
+/// What the user removes here stays there, because nothing is at its path.
+#[test]
+fn a_removal_in_the_second_folder_of_a_name_goes_here() {
+    let (mut run, first, second) = with_a_second_folder(SyncMode::TwoWay);
+    let is_here = |run: &Run, name: &str| run.device.local(name).exists();
+    let remove = |run: &mut Run, id: &str| {
+        run.tell(format!("Cloud removes {id}"));
+        let mut book = run.drive.book();
+        book.objects.get_mut(id).expect("an object").trashed = true;
+        let now = book.now_ms;
+        book.gone_at.insert(id.to_string(), now);
+        book.note_tree(id);
+        drop(book);
+        run.run_for(60_000);
+        run.asks_for_a_scan();
+        run.rest("a removal in the cloud");
+    };
+    let file = {
+        let book = run.drive.book();
+        let children = book.children(&second).into_iter();
+        let mut named = children.filter(|child| child.name == "util.rs");
+        named.next().expect("the file").id.clone()
+    };
+    remove(&mut run, &file);
+    assert!(!is_here(&run, "src/util.rs") && is_here(&run, "src/main.rs"));
+
+    run.told.lock().expect("lines").clear();
+    run.step(Who::Here, &Step::Remove("src/same.rs".to_string()));
+    run.run_for(60_000);
+    run.asks_for_a_scan();
+    run.rest("a removal here");
+    assert!(!is_here(&run, "src/same.rs"));
+    let stays = files_in_the_cloud_folder(&run, &second);
+    assert!(stays.contains_key("same.rs"), "{:#?}", run.told);
+
+    remove(&mut run, &second);
+    assert!(!is_here(&run, "src/main.rs"), "{:#?}", run.told);
+    // The folder that has the path is as before.
+    assert!(is_here(&run, "src/a/index.js") && !run.drive.book().is_in_the_trash(&first));
+}
+
+/// A mirror removes no file here for a name either. In `push-only` the names of this device
+/// hold, so the folder that got the name gets its own one back.
+#[test]
+fn a_mirror_keeps_the_files_of_the_second_folder_of_a_name() {
+    for mode in [SyncMode::PullOnly, SyncMode::PushOnly] {
+        let (run, first, second) = with_a_second_folder(mode);
+        for (name, text) in [("main.rs", "own s00004"), ("util.rs", "own s00005")] {
+            let body = std::fs::read_to_string(run.device.local(&format!("src/{name}")));
+            assert_eq!(
+                body.ok().as_deref(),
+                Some(text),
+                "{mode:?} {name}: {:#?}",
+                run.told
+            );
+            assert_eq!(
+                files_in_the_cloud_folder(&run, &second)[name],
+                text,
+                "{mode:?}"
+            );
+        }
+        let own = if mode == SyncMode::PushOnly {
+            "lib"
+        } else {
+            "src"
+        };
+        assert_eq!(run.drive.book().at(own), Some(first), "{mode:?}");
+    }
+}
