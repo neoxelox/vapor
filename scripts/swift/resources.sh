@@ -29,12 +29,11 @@ echo "[swift-resources] Synced locale catalogs to $LOCALES_TARGET_DIR"
 # The menu bar template images land at the bundle root, not in a
 # subdirectory: AppKit's image lookup by name (which pairs the 1x and 2x
 # files and marks a *Template image as a template) has no subdirectory
-# parameter. There is one pair for each face of the mark: the mark
-# alone, then the mark with each state sign. The last two are the parts
-# of the face whose sign turns. Only the scales macOS renders are
-# shipped.
+# parameter. There is one pair for the mark alone, and for each state sign
+# one for a dark and one for a light menu bar. Only the scales macOS
+# renders are shipped.
 menubar_images=()
-for part in "" Syncing NotRunning NeedsYou SyncingMark Ring; do
+for part in "" {Syncing,NotRunning,NeedsYou,Blocked}{Dark,Light}; do
   menubar_images+=("VaporMenuBar${part}Template.png" "VaporMenuBar${part}Template@2x.png")
 done
 for image in "${menubar_images[@]}"; do

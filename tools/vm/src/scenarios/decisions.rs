@@ -302,6 +302,15 @@ fn click_answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
     ctx.app().click(&button, Some(MAIN_WINDOW)).map(drop)
 }
 
+/// What the button of an answer says. The daemon words an answer for every
+/// system and every provider. The app names this Mac, and these profiles sync
+/// with a folder on a disk.
+fn shown_label(option: &Value) -> Result<String, Failure> {
+    Ok(field(option, "label")?
+        .replace("This Device's", "This Mac\u{2019}s")
+        .replace("the Cloud's", "the Disk\u{2019}s"))
+}
+
 /// Waits for the confirmation. The one of a mirror has the whole question of
 /// the daemon, and each other one names the answer and says that it has no
 /// undo.
@@ -316,7 +325,7 @@ fn wait_confirmation(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failu
     let title = ctx
         .copy
         .get("decisions_confirm_title_format")?
-        .replace("%@", field(option(question, key)?, "label")?);
+        .replace("%@", &shown_label(option(question, key)?)?);
     ctx.app().wait_says(&title, Some(CONFIRMATION))?;
     let for_good = ctx.copy.get("cannot_undo")?;
     ctx.app()
@@ -765,7 +774,7 @@ fn refuse_after_the_trash_went_off(ctx: &mut Ctx) -> Result<Value, Failure> {
     let asks_first = ctx
         .copy
         .get("decisions_confirm_option_format")?
-        .replace("%@", field(option(&now, file)?, "label")?);
+        .replace("%@", &shown_label(option(&now, file)?)?);
     ctx.app().wait(
         &format!("{}.{file}", part("option", &now)),
         Some(MAIN_WINDOW),
@@ -785,8 +794,8 @@ fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
     click_answer(ctx, question, file)?;
     wait_confirmation(ctx, question, file)?;
     remove_copies(ctx, question)?;
-    let keep = field(option(question, file)?, "label")?;
-    close_confirmation(ctx, CONFIRM_ANSWER, keep)?;
+    let keep = shown_label(option(question, file)?)?;
+    close_confirmation(ctx, CONFIRM_ANSWER, &keep)?;
     ctx.app()
         .wait_gone(&part("title", question), Some(MAIN_WINDOW))?;
     ctx.wait_text(
@@ -839,7 +848,7 @@ fn answer_sizes(ctx: &Ctx, question: &Value) -> Result<Vec<(String, [i64; 2])>, 
     let window = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
     let mut sizes = Vec::new();
     for option in &options {
-        let (key, label) = (field(option, "key")?, field(option, "label")?);
+        let (key, label) = (field(option, "key")?, shown_label(option)?);
         let selector = format!("{}.{key}", part("option", question));
         ctx.reveal(&selector)?;
         let button = ctx.app().wait(

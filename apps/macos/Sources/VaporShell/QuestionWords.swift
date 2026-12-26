@@ -45,7 +45,7 @@ extension AppShellViewModel {
       }
       return QuestionWords(
         title: mirrorQuestion(mirror.mode, providerKind: mirror.provider),
-        detail: modeDetail(mirror.mode))
+        detail: modeDetail(mirror.mode, providerKind: mirror.provider))
     case VaporConstants.Decision.rootMissing:
       return QuestionWords(
         title: localized("question_missing_format", folderName(of: question)),
@@ -121,6 +121,34 @@ extension AppShellViewModel {
   /// The second look at an answer that has no undo.
   public func confirmation(of question: OpenQuestion) -> String {
     [lossText(of: question), localized("cannot_undo")].compactMap { $0 }.joined(separator: " ")
+  }
+
+  // MARK: The answers
+
+  /// The daemon words an answer for every system and every provider: "This
+  /// Device", and "the Cloud". The app knows both better.
+  public func title(of option: OpenQuestion.Option, in question: OpenQuestion) -> String {
+    let kind = profileSelection.profiles?.first { $0.id == question.profileId }?.providerKind
+    switch question.kind {
+    case VaporConstants.Decision.typeMismatch where question.isFolderOnThisDevice != nil:
+      let isLocal = option.key == VaporConstants.Decision.preferLocal
+      guard isLocal || option.key == VaporConstants.Decision.preferCloud else {
+        return option.label
+      }
+      let what = question.isFolder(onThisDevice: isLocal) ? "folder" : "file"
+      return localized("answer_keep_\(isLocal ? "mac" : "cloud")_\(what)", forKind: kind)
+    case VaporConstants.Decision.conflict where question.options.count > 1:
+      guard let version = question.version(keptBy: option) else {
+        return option.label
+      }
+      switch version.device {
+      case nil: return localized("answer_keep_cloud_version", forKind: kind)
+      case configuration.deviceId: return localized("answer_keep_mac_version")
+      default: return option.label
+      }
+    default:
+      return option.label
+    }
   }
 
   // MARK: The versions of a file

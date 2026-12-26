@@ -86,7 +86,7 @@ extension AppShellViewModel {
   private static let momentSeconds: TimeInterval = 10
 
   /// What the sync of one file did, and on which side.
-  public func text(of change: FileChange) -> String {
+  public func text(of change: FileChange, in profile: SyncProfile?) -> String {
     // The name of a second version shows as the one of its file, so the
     // words must not say that something happened to the file.
     if change.originalName != nil {
@@ -94,12 +94,14 @@ extension AppShellViewModel {
         change.action == .removed ? "file_second_version_removed" : "file_second_version")
     }
     let side = change.direction == .up ? "cloud" : "mac"
-    return switch change.action {
-    case .added: localized("file_added_\(side)")
-    case .changed: localized("file_changed_\(side)")
-    case .moved: localized("file_moved_\(side)")
-    case .removed: localized("file_removed_\(side)")
-    }
+    let action =
+      switch change.action {
+      case .added: "added"
+      case .changed: "changed"
+      case .moved: "moved"
+      case .removed: "removed"
+      }
+    return localized("file_\(action)_\(side)", forKind: profile?.providerKind)
   }
 
   /// The rows of Activity: the files and what concerns the user,

@@ -7,55 +7,57 @@ import VaporCore
 // The image files of the menu bar mark as the app loads them. How a face
 // looks is for the pictures of a Tier VM run.
 
+private let bars = [true, false]
+
 @Test
 func eachFaceLoadsAsATemplateImageAtMenuBarPointSize() throws {
   for face in MenuBarFace.allCases {
-    let image = try #require(MenuBarIcon.load(face), "\(face)")
+    for isDark in bars {
+      let image = try #require(MenuBarIcon.load(face, isDark: isDark), "\(face)")
 
-    #expect(image.isTemplate, "\(face)")
-    #expect(image.size == NSSize(width: 22, height: 18), "\(face)")
+      #expect(image.isTemplate, "\(face)")
+      #expect(image.size == NSSize(width: 22, height: 18), "\(face)")
 
-    let pixelSizes = Set(image.representations.map { "\($0.pixelsWide)x\($0.pixelsHigh)" })
-    #expect(pixelSizes == ["22x18", "44x36"], "\(face)")
+      let pixelSizes = Set(image.representations.map { "\($0.pixelsWide)x\($0.pixelsHigh)" })
+      #expect(pixelSizes == ["22x18", "44x36"], "\(face)")
+    }
   }
 }
 
+/// An error and a cloud out of reach have one shape in two colours. The
+/// others differ in shape, and a face with a sign has another width of the
+/// clear band in a light menu bar.
 @Test
-func eachFaceHasAnImageOfItsOwn() throws {
-  let pixels = try MenuBarFace.allCases.map { face in
-    try #require(MenuBarIcon.load(face)?.tiffRepresentation, "\(face)")
+func eachFaceHasAShapeOfItsOwn() throws {
+  var pictures: Set<Data> = []
+  let faces = MenuBarFace.allCases.filter { $0 != .error }
+  for face in faces {
+    for isDark in bars {
+      pictures.insert(
+        try #require(MenuBarIcon.load(face, isDark: isDark)?.tiffRepresentation, "\(face)"))
+    }
   }
-  #expect(Set(pixels).count == MenuBarFace.allCases.count)
+  #expect(pictures.count == faces.count * 2 - 1, "the mark alone has no band")
 }
 
-/// The face of a sync in two parts, for the ring that turns: the mark at the
-/// size of the face, and the ring on a square with whole points.
+@MainActor
 @Test
-func theRingOfASyncIsAPartOfItsOwn() throws {
-  let icons = try #require(MenuBarIcon.loadSet())
-
-  #expect(icons.syncingMark.isTemplate && icons.ring.isTemplate)
-  #expect(icons.syncingMark.size == NSSize(width: 22, height: 18))
-  #expect(icons.ring.size == NSSize(width: 9, height: 9))
-  let whole = try #require(icons.image(of: .syncing)?.tiffRepresentation)
-  #expect(icons.syncingMark.tiffRepresentation != whole, "the mark has no ring")
-}
-
-@Test
-func onlyTheFaceThatNeedsTheUserHasAColour() throws {
+func onlyWhatAPersonHasToLookAtHasAColour() throws {
   let icons = try #require(MenuBarIcon.loadSet())
   for face in MenuBarFace.allCases {
-    let image = try #require(icons.image(of: face), "\(face)")
-    #expect(image.isTemplate == (face != .needsYou), "\(face)")
-    #expect(image.size == NSSize(width: 22, height: 18), "\(face)")
+    for isDark in bars {
+      let image = try #require(icons.image(of: face, isDark: isDark), "\(face)")
+      #expect(image.isTemplate == (face != .needsYou && face != .error), "\(face)")
+      #expect(image.size == NSSize(width: 22, height: 18), "\(face)")
+    }
   }
 }
 
 @Test
-func attentionIconKeepsTheShapeInTheBrandColourAndIsNotATemplate() throws {
+func aFilledFaceKeepsTheShapeAndIsNotATemplate() throws {
   let template = try #require(MenuBarIcon.load(.needsYou))
 
-  let attention = MenuBarIcon.attention(from: template)
+  let attention = MenuBarIcon.filled(template, with: .vaporPrimary)
 
   #expect(!attention.isTemplate)
   #expect(attention.size == template.size)

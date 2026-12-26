@@ -65,13 +65,15 @@ struct ProviderIcon: View {
   let kind: String
   /// A logo has 64 points at most.
   var size = Design.Size.folderIcon
+  /// A person selected its card. A logo keeps its colours.
+  var isSelected = false
 
   var body: some View {
     Group {
       switch ProviderArt.of(kind).icon {
       case .pictogram(let icon):
         IconImage(icon, size: size * 0.8)
-          .foregroundStyle(Color.vaporIcon)
+          .foregroundStyle(isSelected ? Color.vaporAccent : Color.vaporIcon)
       case .logo(let logo):
         Image(nsImage: logo)
           .resizable()

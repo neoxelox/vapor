@@ -18,11 +18,11 @@ final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     }
     let icons = MenuBarIcon.loadSet()
     if icons == nil {
-      let names =
-        MenuBarFace.allCases.map(MenuBarIcon.resourceName(of:)) + [
-          MenuBarIcon.syncingMark, MenuBarIcon.ring,
-        ]
-      let missing = names.filter { MenuBarIcon.load($0) == nil }
+      let names = Set(
+        MenuBarFace.allCases.flatMap { face in
+          [true, false].map { MenuBarIcon.resourceName(of: face, isDark: $0) }
+        })
+      let missing = names.sorted().filter { MenuBarIcon.load($0) == nil }
       StructuredLogger(component: "app-lifecycle").warning(
         "Menu bar images missing from the resource bundle; showing the name of the app instead",
         metadata: [

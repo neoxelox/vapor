@@ -64,7 +64,9 @@ struct RecentTile: View {
       ForEach(files) { event in
         if let file = event.file {
           FileRow(
-            name: file.shownName, isFolder: file.isFolder, detail: viewModel.text(of: file),
+            name: file.shownName, isFolder: file.isFolder,
+            detail:
+              viewModel.text(of: file, in: viewModel.selectedProfile),
             hint: file.path,
             nameID: AccessibilityID.Overview.recentFile
           ) {

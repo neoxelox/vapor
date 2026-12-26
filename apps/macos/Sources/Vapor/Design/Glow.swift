@@ -21,7 +21,7 @@ struct Glow: View {
           .init(color: .vaporAccent.opacity(0), location: 1),
         ], center: center, startRadiusFraction: 0, endRadiusFraction: 0.48
       )
-      .opacity(mood == .still ? 0 : 1)
+      .opacity(mood == .calm || mood == .moving || mood == .needsYou ? 1 : 0)
       .animation(.smooth(duration: 1), value: mood)
       .allowsHitTesting(false)
       .accessibilityHidden(true)

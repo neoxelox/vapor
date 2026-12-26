@@ -779,7 +779,7 @@ fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     let summary = format!(
         "{}: {}",
         ctx.copy.get("profiles_settings_mode_pull_only")?,
-        ctx.copy.get("setup_mode_pull_only_detail")?
+        ctx.copy.get("setup_mode_pull_only_detail_disk")?
     );
     wait_shows(ctx, SUMMARY_MODE, &summary)?;
     ctx.shot("start-with-pull-only")?;

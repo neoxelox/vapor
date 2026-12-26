@@ -46,10 +46,14 @@ func aSecondVersionHasTheNameOfItsFileAndWordsOfItsOwn() throws {
   }
 
   #expect(change(copy, .added).shownName == "Budget.xlsx")
-  #expect(app.viewModel.text(of: change(copy, .added)) == "Both versions kept")
-  #expect(app.viewModel.text(of: change(copy, .removed)) == "Other version deleted")
+  #expect(app.viewModel.text(of: change(copy, .added), in: nil) == "Both versions kept")
+  #expect(app.viewModel.text(of: change(copy, .removed), in: nil) == "Other version deleted")
   #expect(change("plans/Budget.xlsx", .added).shownName == "Budget.xlsx")
-  #expect(app.viewModel.text(of: change("plans/Budget.xlsx", .added)) == "Added to the cloud")
+  let sheet = change("plans/Budget.xlsx", .added)
+  #expect(app.viewModel.text(of: sheet, in: nil) == "Added to the cloud")
+  // A folder on a disk is in no cloud.
+  let disk = SyncProfile(id: "home", name: "Home", providerKind: "filesystem")
+  #expect(app.viewModel.text(of: sheet, in: disk) == "Added to the disk")
 }
 
 @Test(arguments: [

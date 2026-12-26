@@ -75,6 +75,9 @@ extension AppShellViewModel {
     return needsUser?.id ?? selectedProfile?.id ?? menuProfiles[0].id
   }
 
+  /// The same with one profile, where it needs no name.
+  public var shownMenuProfile: SyncProfile? { menuProfile ?? menuProfiles.first }
+
   private var menuProfile: SyncProfile? {
     menuProfiles.first { $0.id == shownMenuProfileID }
   }

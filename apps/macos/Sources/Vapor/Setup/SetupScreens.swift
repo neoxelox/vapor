@@ -67,7 +67,7 @@ struct ProviderScreen: View {
       setup.choose(provider: provider.id)
     } label: {
       VStack(spacing: 2) {
-        ProviderIcon(kind: provider.id, size: 52)
+        ProviderIcon(kind: provider.id, size: 52, isSelected: isChosen)
           .padding(.bottom, 10)
         Text(viewModel.providerName(forKind: provider.id))
           .font(.system(size: 14, weight: .semibold))
@@ -339,7 +339,8 @@ struct CloudFolderScreen: View {
     RadioChoices(
       choices: VaporConstants.SyncModes.all.map { mode in
         .init(
-          id: mode, title: viewModel.modeTitle(mode), detail: viewModel.modeDetail(mode),
+          id: mode, title: viewModel.modeTitle(mode),
+          detail: viewModel.modeDetail(mode, providerKind: setup.flow.providerId),
           accessibilityID: AccessibilityID.Setup.mode(mode))
       },
       selectedID: setup.flow.mode,
@@ -421,10 +422,12 @@ struct StartScreen: View {
       }
       // The mode of nearly everybody needs no word.
       if VaporConstants.SyncModes.isOneWay(flow.mode) {
-        Text("\(viewModel.modeTitle(flow.mode)): \(viewModel.modeDetail(flow.mode))")
-          .font(Design.Font.note)
-          .foregroundStyle(Color.vaporSecondary)
-          .accessibilityIdentifier(AccessibilityID.Setup.summaryMode)
+        Text(
+          "\(viewModel.modeTitle(flow.mode)): \(viewModel.modeDetail(flow.mode, providerKind: flow.providerId))"
+        )
+        .font(Design.Font.note)
+        .foregroundStyle(Color.vaporSecondary)
+        .accessibilityIdentifier(AccessibilityID.Setup.summaryMode)
       }
       // An added profile keeps the settings of the install.
       if flow.purpose == .firstRun, flow.oneWay == nil {

@@ -13,7 +13,7 @@ struct HeroTile: View {
   var body: some View {
     let state = viewModel.homeState
     HeroLayout(
-      mood: viewModel.markMood(of: state), sign: viewModel.markSign(of: state),
+      mood: viewModel.markMood(of: state),
       headline: headline(of: state), hasAction: viewModel.headlineAction(of: state) != nil,
       isOnScreen: isOnScreen
     ) {
@@ -116,7 +116,6 @@ struct HeroTile: View {
 /// come from.
 struct HeroLayout<Action: View>: View {
   let mood: MarkMood
-  let sign: MarkSign?
   let headline: Headline
   /// The mark is a little smaller over a button.
   var hasAction = false
@@ -126,7 +125,7 @@ struct HeroLayout<Action: View>: View {
   var body: some View {
     VStack(spacing: 0) {
       VaporMark(
-        mood: mood, sign: sign, width: hasAction ? 150 : Design.Size.mark, isOnScreen: isOnScreen
+        mood: mood, width: hasAction ? 150 : Design.Size.mark, isOnScreen: isOnScreen
       )
       .padding(.bottom, 20)
       Text(headline.title)
@@ -192,24 +191,24 @@ struct SignInButton: View {
   Grid(horizontalSpacing: 12, verticalSpacing: 12) {
     GridRow {
       HeroLayout(
-        mood: .calm, sign: nil,
+        mood: .calm,
         headline: Headline(title: "Up to date", detail: "Last change 2 minutes ago")
       ) {}
       HeroLayout(
-        mood: .moving, sign: nil,
+        mood: .moving,
         headline: Headline(title: "Syncing 3 items", detail: "Going easy on this Mac.")
       ) {}
     }
     GridRow {
       HeroLayout(
-        mood: .still, sign: .paused,
+        mood: .still,
         headline: Headline(title: "Paused", detail: "Your changes wait until you resume."),
         hasAction: true
       ) {
         Button("Resume") {}.buttonStyle(.vapor)
       }
       HeroLayout(
-        mood: .calm, sign: .needsYou,
+        mood: .needsYou,
         headline: Headline(title: "Vapor needs you", detail: "“Budget” has two versions."),
         hasAction: true
       ) {

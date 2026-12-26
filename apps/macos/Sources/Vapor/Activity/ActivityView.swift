@@ -305,7 +305,7 @@ private struct ActivityRow: View {
 
   /// What happened, and the size of what was sent.
   private func detail(of file: FileChange) -> String {
-    let text = viewModel.text(of: file)
+    let text = viewModel.text(of: file, in: viewModel.selectedProfile)
     guard let size = file.size else {
       return text
     }

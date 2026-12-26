@@ -498,3 +498,33 @@ func aNameThatIsTakenIsNoNameThatCannotSync() throws {
         title: "The cloud already has “Photos”",
         detail: "Give “photos” another name, or leave it out."))
 }
+
+/// The daemon speaks for every system and every provider. The app names this
+/// Mac, and a disk is no cloud.
+@MainActor
+@Test
+func anAnswerNamesThisMacAndTheDisk() throws {
+  let app = try AppFixture()
+  func titles(_ provider: String) -> [String] {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: [.sample(id: "home")]),
+        profiles: [SyncProfile(id: "home", name: "Home", providerKind: provider)],
+        questions: nil))
+    let question = OpenQuestion(
+      profileId: "home", kind: VaporConstants.Decision.typeMismatch, scope: "path",
+      path: "/Users/ada/Drive/plans", text: "Which one?",
+      options: [
+        .init(key: VaporConstants.Decision.preferLocal, label: "Keep This Device's Folder"),
+        .init(key: VaporConstants.Decision.preferCloud, label: "Keep the Cloud's File"),
+        .init(key: "keep-both", label: "Keep Both"),
+      ],
+      evidence: .object(["local": .string("directory"), "cloud": .string("file")]))
+    return question.options.map { app.viewModel.title(of: $0, in: question) }
+  }
+
+  #expect(
+    titles("filesystem") == ["Keep This Mac’s Folder", "Keep the Disk’s File", "Keep Both"])
+  #expect(titles("gdrive") == ["Keep This Mac’s Folder", "Keep the Cloud’s File", "Keep Both"])
+}

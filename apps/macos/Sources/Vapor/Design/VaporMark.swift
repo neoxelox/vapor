@@ -1,15 +1,14 @@
 import SwiftUI
 import VaporShell
 
-/// The Vapor mark as the state of the app. It drifts while something
-/// syncs and is grey when nothing does. A state that is not well has the sign
-/// that it has in the menu bar. A click makes it puff.
+/// The Vapor mark as the state of the app. Its tails flow while something
+/// syncs, a light breathes behind it when somebody has to act, it is red for
+/// an error, and grey when nothing syncs. A click makes it puff.
 ///
 /// It says nothing that the words next to it do not say, so assistive
 /// tools skip it.
 struct VaporMark: View {
   let mood: MarkMood
-  var sign: MarkSign?
   var width = Design.Size.mark
   /// False while nobody sees the window.
   var isOnScreen = true
@@ -22,24 +21,27 @@ struct VaporMark: View {
   var body: some View {
     let moves = mood == .moving && mayMove
     ZStack {
+      if mood == .needsYou {
+        BreathingLight(moves: mayMove)
+          .frame(width: width * 1.9, height: width * 1.3)
+          .transition(.opacity)
+      }
       if moves {
-        DriftingMark()
+        FlowingMark()
           .transition(.opacity)
       } else {
         ZStack {
-          MarkShadow(width: width, isGrey: mood == .still)
+          MarkShadow(width: width, tone: tone)
             .offset(x: width * 0.06, y: width * 0.33)
           sculpture
             .offset(y: 2)
         }
         .frame(width: width, height: width / MarkImage.aspectRatio)
-        .overlay(alignment: .bottomTrailing) { signDisc }
-        .compositingGroup()
         .transition(.opacity)
       }
       ForEach(puffs) { PuffView(puff: $0) }
     }
-    .animation(.smooth(duration: 0.6), value: moves)
+    .animation(.smooth(duration: 0.6), value: mood)
     .phaseAnimator([false, true], trigger: clicks) { view, jumps in
       view
         .scaleEffect(x: jumps ? 1.05 : 1, y: jumps ? 0.96 : 1)
@@ -59,10 +61,19 @@ struct VaporMark: View {
     isOnScreen && !reducesMotion && !savesPower
   }
 
+  private var tone: MarkShadow.Tone {
+    switch mood {
+    case .calm, .moving, .needsYou: .brand
+    case .error: .red
+    case .still: .grey
+    case .off: .pale
+    }
+  }
+
   @ViewBuilder private var sculpture: some View {
-    let isStill = mood == .still
+    let isGrey = mood == .still || mood == .off
     Group {
-      if let image = MarkImage.shared {
+      if let image = mood == .error ? MarkImage.red : MarkImage.shared {
         Image(nsImage: image)
           .resizable()
           .interpolation(.high)
@@ -72,39 +83,11 @@ struct VaporMark: View {
       }
     }
     .aspectRatio(contentMode: .fit)
-    .saturation(isStill ? 0 : 1)
-    .contrast(isStill ? 0.55 : 1)
-    .brightness(isStill ? 0.16 : 0)
+    .saturation(isGrey ? 0 : 1)
+    .contrast(isGrey ? 0.55 : 1)
+    .brightness(isGrey ? 0.16 : 0)
+    .opacity(mood == .off ? 0.34 : 1)
     .animation(.smooth(duration: 0.8), value: mood)
-  }
-
-  /// The sign of the state on a disc, with a clear band cut out of the mark
-  /// around it.
-  @ViewBuilder private var signDisc: some View {
-    if let sign {
-      // On a small mark the sign keeps a size that a person can read.
-      let size = max(width * 0.22, 20)
-      ZStack {
-        Circle()
-          .frame(width: size * 1.2, height: size * 1.2)
-          .blendMode(.destinationOut)
-        Circle()
-          .fill(sign == .needsYou ? Color.vaporAccent : Color.vaporIcon)
-          .frame(width: size, height: size)
-        IconImage(icon(of: sign), size: size * 0.6)
-          .foregroundStyle(sign == .needsYou ? Color.vaporOnAccent : Color.vaporTile)
-      }
-      .offset(x: size * 0.06, y: size * 0.2)
-      .transition(.scale.combined(with: .opacity))
-    }
-  }
-
-  private func icon(of sign: MarkSign) -> Pictogram {
-    switch sign {
-    case .needsYou: .alert
-    case .paused: .pause
-    case .off: .off
-    }
   }
 
   private func puff() {
@@ -166,10 +149,7 @@ private struct PuffView: View {
 
 #Preview("Marks") {
   HStack(spacing: 40) {
-    VaporMark(mood: .calm)
-    VaporMark(mood: .moving)
-    VaporMark(mood: .still, sign: .paused)
-    VaporMark(mood: .calm, sign: .needsYou)
+    ForEach(MarkMood.allCases, id: \.self) { VaporMark(mood: $0, width: 120) }
   }
   .padding(60)
 }

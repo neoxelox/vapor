@@ -360,7 +360,8 @@ private struct ModeRows: View {
     } label: {
       VStack(alignment: .leading, spacing: 2) {
         RowTitle(viewModel.localized("profiles_settings_mode"))
-        SettingsCaption(text: viewModel.modeDetail(profile.syncMode))
+        SettingsCaption(
+          text: viewModel.modeDetail(profile.syncMode, providerKind: profile.providerKind))
       }
     }
     if viewModel.profilesPane.confirmations[profile.id] != nil {

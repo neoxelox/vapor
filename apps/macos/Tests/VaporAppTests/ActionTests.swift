@@ -360,18 +360,18 @@ func helpHasTheWordsOfTheDaemonForWhatIsWrong() throws {
   #expect(app.viewModel.helpDetail == "Can’t reach the cloud", "no other file syncs now")
 }
 
-/// The sign on the mark says what the words next to it say. The item in the
-/// menu bar has no words, so it shows what else waits too.
+/// The mark says what the words next to it say. The item in the menu bar has
+/// no words, so it shows what else waits too.
 @MainActor
 @Test
-func theMarkOfAProfileThatIsWellHasNoSign() throws {
+func theMarkOfAProfileThatIsWellIsCalm() throws {
   let app = try AppFixture()
   var status = DaemonStatusSnapshot.sample(profiles: [.sample(id: "home")])
   status.restartRequired = "syncMode changed"
   app.viewModel.apply(reading(status))
 
   #expect(app.viewModel.state.menuBarFace == .needsYou)
-  #expect(app.viewModel.markSign(of: app.viewModel.homeState) == nil)
+  #expect(app.viewModel.markMood(of: app.viewModel.homeState) == .calm)
 }
 
 @MainActor

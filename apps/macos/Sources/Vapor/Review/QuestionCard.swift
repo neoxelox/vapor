@@ -171,13 +171,14 @@ struct AnswerButton: View {
 
   var body: some View {
     let isForGood = option.loss == .permanent
+    let title = viewModel.title(of: option, in: question)
     let button = Button {
       withAnimation(.smooth(duration: 0.3)) { viewModel.answer(question, with: option) }
     } label: {
       // An answer can say at its end what it does, so no end is cut.
       Text(
         isForGood
-          ? viewModel.localized("decisions_confirm_option_format", option.label) : option.label
+          ? viewModel.localized("decisions_confirm_option_format", title) : title
       )
       .lineLimit(nil)
       .fixedSize(horizontal: false, vertical: true)
@@ -230,11 +231,15 @@ private struct AnswerConfirmation: ViewModifier {
       }
       .alert(
         viewModel.localized(
-          "decisions_confirm_title_format", viewModel.decisions.unconfirmed?.option.label ?? ""),
+          "decisions_confirm_title_format",
+          viewModel.decisions.unconfirmed.map { viewModel.title(of: $0.option, in: $0.question) }
+            ?? ""),
         isPresented: isAsking(forMirror: false), presenting: viewModel.decisions.unconfirmed
       ) { answer in
-        Button(answer.option.label, role: .destructive) { viewModel.confirmAnswer() }
-          .accessibilityIdentifier(AccessibilityID.Decisions.confirmAnswer)
+        Button(viewModel.title(of: answer.option, in: answer.question), role: .destructive) {
+          viewModel.confirmAnswer()
+        }
+        .accessibilityIdentifier(AccessibilityID.Decisions.confirmAnswer)
         Button(viewModel.localized("cancel"), role: .cancel) { viewModel.cancelAnswer() }
           .accessibilityIdentifier(AccessibilityID.Decisions.cancelAnswer)
       } message: { answer in

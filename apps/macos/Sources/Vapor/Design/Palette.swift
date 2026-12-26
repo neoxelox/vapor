@@ -60,6 +60,10 @@ extension Color {
   /// The accent as a small sign or a number.
   static let vaporAccentText = theme(
     light: 0xC23B00, dark: 0xFF6E30, highContrastLight: 0x9E3000, highContrastDark: 0xFF9466)
+  /// The mark in the menu bar when an error keeps files from syncing.
+  static let vaporErrorOnLight = Color(nsColor: color(0xD9202B))
+  static let vaporErrorOnDark = Color(nsColor: color(0xFF4A50))
+  static let vaporError = theme(light: 0xD9202B, dark: 0xFF4A50)
   /// Only before something that nobody can undo.
   static let vaporLoss = theme(
     light: 0xC4262E, dark: 0xFF5C61, highContrastLight: 0x9C141C, highContrastDark: 0xFF8A8D)

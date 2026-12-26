@@ -238,7 +238,7 @@ public final class AppShellViewModel: ObservableObject {
   /// state in the first line of the menu. While Vapor waits for the user
   /// and that state does not say so, they say that it needs the user.
   public var menuBarItemTitle: String {
-    let waits = state.needsUserAction && MenuBarFace(state.syncState) != .needsYou
+    let waits = state.menuBarFace == .needsYou && MenuBarFace(state.syncState) != .needsYou
     let label =
       waits
       ? localized(SyncSurfaceState.needsYou.labelLocalizationKey)

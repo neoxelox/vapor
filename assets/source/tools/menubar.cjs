@@ -3,11 +3,14 @@
 // one in marks/vapor-mark-orange.svg, at one place in every face, so the mark
 // sits on the same pixels whatever the state.
 //
-// The glyph of a sign is an icon of the Lucide set, read from source/lucide/,
-// where its licence is. No glyph is drawn here: the tool takes the shapes of
-// the icon as the file has them, scales them, and cuts them out of the sign.
-// The ring of a sync is a sign by itself, with no circle around it. The app
-// turns it, so it is also a file of its own, and so is the mark behind it.
+// The glyph of a sign is an icon of the Phosphor set, read from
+// icons/phosphor/, where its licence is. The tool scales the shape of the
+// file and cuts it out of the sign. One sign has a heavier line than its
+// icon, because the line is too thin to read at this size.
+//
+// A clear band keeps the sign apart from the mark. A light band looks wider
+// than a dark one of the same width, so each face with a sign has two forms:
+// one for a dark menu bar, and one for a light menu bar.
 //
 // `node menubar.cjs` writes each face to macos/menubar/ as a template SVG and
 // as template PNGs at 1x and 2x. `node menubar.cjs <directory>` writes them
@@ -15,69 +18,49 @@
 const fs=require('fs'),path=require('path'),zlib=require('zlib'),{execFileSync}=require('child_process');
 const root=path.resolve(__dirname,'..','..');
 const W=22,H=18,PLACE='translate(1 3.3) scale(0.0775)';
-const n=v=>Number(v.toFixed(3));
+const n=v=>Number(v.toFixed(5));
 const markPath=()=>fs.readFileSync(path.join(root,'marks/vapor-mark-orange.svg'),'utf8').match(/ d="([^"]+)"/)[1];
 
 // The sign is a solid circle with the glyph of the state cut out of it. It
-// cuts a clear band of `gap` out of the mark around itself. Its centre is on
-// the half-point grid, so an upright line through it is sharp at 1x and 2x.
-const SIGN={cx:17.5,cy:13.5,radius:4.5,gap:1.4};
-// The side of the picture that holds the ring alone, with the centre of the
-// ring in its middle. It is a whole number of points, and so is its place on
-// the face, which `MenuBarRing` in the app has too.
-const RING=9;
+// cuts the clear band out of the mark around itself. Its centre is on the
+// half-point grid, so an upright line through it is sharp at 1x and 2x.
+const SIGN={cx:17.5,cy:13.5,radius:4.5};
+// The width of the clear band, by the end of the name of the file.
+const BANDS={Dark:1.4,Light:1.05};
 
-// The file name of each face, and the glyph of its sign. The first face is
-// the mark alone: with all in sync the menu bar shows no sign.
+// The part of the file name of each face, and the glyph of its sign. The
+// first face is the mark alone: with all in sync the menu bar shows no sign.
 //
-// A glyph is the `take` elements of a Lucide icon, with the centre of the
-// icon on the centre of the sign. `leave` names the elements of the icon
-// that the glyph does not have. `scale` is the size in points of one unit
-// of the icon, which is 24 units wide. `line` is the width of its line in
-// points: Lucide draws 2 units, which is too thin to read at this size.
-// `fill` cuts out the inside of each shape and no line. `open` draws the
-// glyph as the sign, with no circle to cut it out of.
+// `size` is the width in points of the 256 units of an icon, which has its
+// middle on the middle of the sign. `line` draws the one line of the icon in
+// units of it, with round ends, in place of its shape: the circle of that
+// icon is the sign itself.
 const FACES={
- VaporMenuBarTemplate:null,
- // The open ring, as wide as the circle of the other signs but for half a
- // point on each side. Its opening is wider than its line.
- VaporMenuBarSyncingTemplate:{icon:'loader-circle',take:'path',scale:0.367,line:1.5,open:true},
- // The two bars, solid: the outline of a bar closes up at this size.
- VaporMenuBarNotRunningTemplate:{icon:'pause',take:'rect',scale:0.286,fill:true},
- // The exclamation mark without its circle: the sign is the circle. The
- // mark has less line than the arrows, so its line is heavier to look as
- // heavy. The scale makes the mark as tall as the two bars, which keeps
- // the dot apart from the line.
- VaporMenuBarNeedsYouTemplate:{icon:'circle-exclamation-point',take:'line',leave:['circle'],scale:0.5,line:1.25},
+ '':null,
+ // A sync is the circle with no glyph.
+ Syncing:{},
+ NotRunning:{icon:'pause-fill',size:5.8},
+ NeedsYou:{icon:'hand-palm-fill',size:6.9},
+ // Vapor cannot go on: an error, and a cloud that is out of reach. The
+ // circle of the icon is 208 units wide, and its line 16. Here it has 28.
+ Blocked:{icon:'prohibit-inset-fill',size:2*SIGN.radius*256/208,line:{from:93,to:163,width:28}},
 };
 
-// The parts of a face whose sign moves, by the name of their files.
-const PARTS={mark:'VaporMenuBarSyncingMarkTemplate',ring:'VaporMenuBarRingTemplate'};
-
-// An icon that holds an element that its face neither takes nor leaves out
-// stops the tool: after an update of the set, a glyph loses no part without
-// a word.
-function glyphBody({icon,take,leave=[],scale,line=0,fill=false},paint){
- const file=path.join(root,'source/lucide',`${icon}.svg`),source=fs.readFileSync(file,'utf8');
- const shapes=source.match(new RegExp(`<${take} [^>]*/>`,'g'));
- if(!shapes)throw new Error(`${file} has no <${take}> element`);
- const other=[...source.matchAll(/<([a-zA-Z]+)/g)].map(found=>found[1]).find(tag=>tag!=='svg'&&tag!==take&&!leave.includes(tag));
- if(other)throw new Error(`${file} holds a <${other}> element, which its face neither takes nor leaves out`);
- const colour=fill?`fill="${paint}" stroke="none"`:`fill="none" stroke="${paint}" stroke-width="${n(line/scale)}" stroke-linecap="round" stroke-linejoin="round"`;
- return `<g transform="scale(${scale}) translate(-12 -12)" ${colour}>${shapes.join('')}</g>`;
+function glyphBody({icon,size,line}){
+ if(!icon)return '';
+ const file=path.join(root,'icons/phosphor',`${icon}.svg`),shapes=[...fs.readFileSync(file,'utf8').matchAll(/<path d="([^"]+)"\/>/g)];
+ if(shapes.length!==1)throw new Error(`${file} has ${shapes.length} shapes, and one is expected`);
+ const shape=line?`<path d="M${line.from} ${line.from}L${line.to} ${line.to}" fill="none" stroke="#000" stroke-width="${line.width}" stroke-linecap="round"/>`:`<path d="${shapes[0][1]}" fill="#000"/>`;
+ return `<g transform="scale(${n(size/256)}) translate(-128 -128)">${shape}</g>`;
 }
 
-// `id` keeps the mask names apart when one document holds several faces.
-// `sign` and `glyph` draw another form of a face, for a sheet that compares
-// forms.
-function faceBody(name,paint='#000',id=name,{sign=SIGN,glyph=FACES[name]}={}){
- const mark=`<path fill="${paint}" transform="${PLACE}" d="${markPath()}"/>`;
+function faceBody(part,band){
+ const mark=`<path fill="#000" transform="${PLACE}" d="${markPath()}"/>`,glyph=FACES[part];
  if(!glyph)return mark;
- const {cx,cy,radius,gap}=sign,box=`maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"`;
- return `<defs><mask id="${id}-bite" ${box}><rect width="${W}" height="${H}" fill="#fff"/><circle cx="${cx}" cy="${cy}" r="${n(radius+gap)}" fill="#000"/></mask>`
-  +(glyph.open?'</defs>':`<mask id="${id}-sign" ${box}><circle cx="${cx}" cy="${cy}" r="${radius}" fill="#fff"/><g transform="translate(${cx} ${cy})">${glyphBody(glyph,'#000')}</g></mask></defs>`)
-  +`<g mask="url(#${id}-bite)">${mark}</g>`
-  +(glyph.bare?'':glyph.open?`<g transform="translate(${cx} ${cy})">${glyphBody(glyph,paint)}</g>`:`<rect width="${W}" height="${H}" fill="${paint}" mask="url(#${id}-sign)"/>`);
+ const {cx,cy,radius}=SIGN,box=`maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"`;
+ return `<defs><mask id="bite" ${box}><rect width="${W}" height="${H}" fill="#fff"/><circle cx="${cx}" cy="${cy}" r="${n(radius+band)}" fill="#000"/></mask>`
+  +`<mask id="sign" ${box}><circle cx="${cx}" cy="${cy}" r="${radius}" fill="#fff"/><g transform="translate(${cx} ${cy})">${glyphBody(glyph)}</g></mask></defs>`
+  +`<g mask="url(#bite)">${mark}</g><rect width="${W}" height="${H}" fill="#000" mask="url(#sign)"/>`;
 }
 const svg=(body,width=W,height=H)=>`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${body}</svg>\n`;
 
@@ -90,18 +73,15 @@ function png(document,scale){
  return Buffer.concat([out.subarray(0,afterHeader),chunk,out.subarray(afterHeader)]);
 }
 
-// Every file of the menu bar mark: the faces, and the two parts of the one
-// that moves.
+// Every file of the menu bar mark. AppKit takes an image for a template when
+// its name ends in that word.
 function documents(){
- const syncing=FACES.VaporMenuBarSyncingTemplate;
- return {
-  ...Object.fromEntries(Object.keys(FACES).map(name=>[name,svg(faceBody(name))])),
-  [PARTS.mark]:svg(faceBody(PARTS.mark,'#000',PARTS.mark,{glyph:{...syncing,bare:true}})),
-  [PARTS.ring]:svg(`<g transform="translate(${RING/2} ${RING/2})">${glyphBody(syncing,'#000')}</g>`,RING,RING),
- };
+ return Object.fromEntries(Object.entries(FACES).flatMap(([part,glyph])=>
+  glyph?Object.entries(BANDS).map(([bar,band])=>[`VaporMenuBar${part}${bar}Template`,svg(faceBody(part,band))])
+   :[[`VaporMenuBar${part}Template`,svg(faceBody(part))]]));
 }
 
-module.exports={W,H,SIGN,FACES,faceBody,svg,png};
+module.exports={W,H,SIGN,BANDS,FACES,faceBody,svg,png};
 
 if(require.main===module){
  const dir=process.argv[2]||path.join(root,'macos/menubar');

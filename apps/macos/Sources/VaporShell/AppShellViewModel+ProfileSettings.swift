@@ -212,12 +212,14 @@ extension AppShellViewModel {
   }
 
   /// One sentence about a mode.
-  public func modeDetail(_ mode: String) -> String {
-    switch mode {
-    case VaporConstants.SyncModes.pullOnly: localized("setup_mode_pull_only_detail")
-    case VaporConstants.SyncModes.pushOnly: localized("setup_mode_push_only_detail")
-    default: localized("setup_mode_two_way_detail")
-    }
+  public func modeDetail(_ mode: String, providerKind: String?) -> String {
+    let key =
+      switch mode {
+      case VaporConstants.SyncModes.pullOnly: "setup_mode_pull_only_detail"
+      case VaporConstants.SyncModes.pushOnly: "setup_mode_push_only_detail"
+      default: "setup_mode_two_way_detail"
+      }
+    return localized(key, forKind: providerKind)
   }
 
   /// The question before a one-way mode, by the folder that becomes a

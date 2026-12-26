@@ -8,33 +8,40 @@ import VaporCore
 /// one image, marks it as a template, and tints it for the current menu
 /// bar appearance.
 ///
-/// The face for the moments Vapor is waiting on the user
-/// (`AppShellState.menuBarFace`) is its shape filled with the brand
-/// colour. That one is deliberately not a template, so AppKit leaves the
-/// colour alone whatever the menu bar appearance.
+/// The faces that need the user and that say an error are the same shapes
+/// filled with a colour. They are deliberately no templates, so AppKit leaves
+/// the colour alone.
 enum MenuBarIcon {
-  /// The two parts of the face of a sync, whose ring turns.
-  static let syncingMark = "VaporMenuBarSyncingMarkTemplate"
-  static let ring = "VaporMenuBarRingTemplate"
+  /// A light line between two dark shapes looks wider than a dark one of the
+  /// same width, so a face with a sign has a picture for each of the two.
+  static func resourceName(of face: MenuBarFace, isDark: Bool) -> String {
+    let sign: String? =
+      switch face {
+      case .inSync: nil
+      case .syncing: "Syncing"
+      case .notRunning: "NotRunning"
+      case .cloudAway, .error: "Blocked"
+      case .needsYou: "NeedsYou"
+      }
+    return sign.map { "VaporMenuBar\($0)\(isDark ? "Dark" : "Light")Template" }
+      ?? "VaporMenuBarTemplate"
+  }
 
-  static func resourceName(of face: MenuBarFace) -> String {
+  /// The colour of a face, `nil` for the one of the menu bar.
+  @MainActor
+  private static func fill(of face: MenuBarFace, isDark: Bool) -> NSColor? {
     switch face {
-    case .inSync:
-      return "VaporMenuBarTemplate"
-    case .syncing:
-      return "VaporMenuBarSyncingTemplate"
-    case .notRunning:
-      return "VaporMenuBarNotRunningTemplate"
-    case .needsYou:
-      return "VaporMenuBarNeedsYouTemplate"
+    case .needsYou: .vaporPrimary
+    case .error: NSColor(isDark ? .vaporErrorOnDark : .vaporErrorOnLight)
+    case .inSync, .syncing, .notRunning, .cloudAway: nil
     }
   }
 
   /// The template image of a face. `nil` when the resource is missing or
   /// holds no pixels (a truncated file), so the caller shows the name of
   /// the app instead of an empty status item.
-  static func load(_ face: MenuBarFace) -> NSImage? {
-    load(resourceName(of: face))
+  static func load(_ face: MenuBarFace, isDark: Bool = true) -> NSImage? {
+    load(resourceName(of: face, isDark: isDark))
   }
 
   static func load(_ name: String) -> NSImage? {
@@ -49,24 +56,25 @@ enum MenuBarIcon {
 
   /// Every face as the status item shows it, or `nil` when a file is
   /// missing.
+  @MainActor
   static func loadSet() -> MenuBarIconSet? {
-    var images: [MenuBarFace: NSImage] = [:]
+    var images: [MenuBarIconSet.Key: NSImage] = [:]
     for face in MenuBarFace.allCases {
-      guard let template = load(face) else {
-        return nil
+      for isDark in [true, false] {
+        guard let template = load(face, isDark: isDark) else {
+          return nil
+        }
+        images[.init(face: face, isDark: isDark)] =
+          fill(of: face, isDark: isDark).map { filled(template, with: $0) } ?? template
       }
-      images[face] = face == .needsYou ? attention(from: template) : template
     }
-    guard let syncingMark = load(Self.syncingMark), let ring = load(Self.ring) else {
-      return nil
-    }
-    return MenuBarIconSet(images: images, syncingMark: syncingMark, ring: ring)
+    return MenuBarIconSet(images: images)
   }
 
   /// The shape of a template filled with `fill`, rasterised once per
   /// scale the template carries so the status item gets crisp 1x and 2x
   /// pixels.
-  static func attention(from template: NSImage, fill: NSColor = .vaporPrimary) -> NSImage {
+  static func filled(_ template: NSImage, with fill: NSColor) -> NSImage {
     let image = NSImage(size: template.size)
     image.isTemplate = false
     for representation in template.representations {
@@ -104,19 +112,21 @@ enum MenuBarIcon {
   }
 
   private static func contains(_ bundle: Bundle) -> Bool {
-    bundle.url(forResource: resourceName(of: .inSync), withExtension: "png") != nil
+    bundle.url(forResource: resourceName(of: .inSync, isDark: true), withExtension: "png") != nil
   }
 }
 
-/// The image of each face. `MenuBarIcon.loadSet` makes one only when it
+/// The images of each face. `MenuBarIcon.loadSet` makes one only when it
 /// has them all.
 struct MenuBarIconSet {
-  fileprivate let images: [MenuBarFace: NSImage]
-  /// The mark behind the ring, and the ring that turns.
-  let syncingMark: NSImage
-  let ring: NSImage
+  struct Key: Hashable {
+    let face: MenuBarFace
+    let isDark: Bool
+  }
 
-  func image(of face: MenuBarFace) -> NSImage? {
-    images[face]
+  fileprivate let images: [Key: NSImage]
+
+  func image(of face: MenuBarFace, isDark: Bool) -> NSImage? {
+    images[Key(face: face, isDark: isDark)]
   }
 }

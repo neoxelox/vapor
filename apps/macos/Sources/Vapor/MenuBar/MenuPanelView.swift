@@ -121,8 +121,7 @@ struct MenuPanelView: View {
       } label: {
         HStack(spacing: Design.Space.medium) {
           VaporMark(
-            mood: viewModel.markMood(of: state), sign: viewModel.markSign(of: state), width: 62,
-            isOnScreen: isOpen
+            mood: viewModel.markMood(of: state), width: 62, isOnScreen: isOpen
           )
           .allowsHitTesting(false)
           VStack(alignment: .leading, spacing: 1) {
@@ -199,7 +198,9 @@ struct MenuPanelView: View {
         ForEach(recent) { event in
           if let file = event.file {
             FileRow(
-              name: file.shownName, isFolder: file.isFolder, detail: viewModel.text(of: file),
+              name: file.shownName, isFolder: file.isFolder,
+              detail:
+                viewModel.text(of: file, in: viewModel.shownMenuProfile),
               hint: file.path
             ) {
               RowTime(text: viewModel.shortTimeAgo(event.date))

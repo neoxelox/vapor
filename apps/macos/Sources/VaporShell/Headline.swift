@@ -37,26 +37,31 @@ public enum HeadlineAction: Equatable, Sendable {
   }
 }
 
-/// How the Vapor mark looks. It is grey only when nothing syncs.
-public enum MarkMood: Equatable, Sendable {
+/// How the Vapor mark looks. It has no sign: its colour, its light, and its
+/// movement say the state, and the words next to it name it.
+public enum MarkMood: Equatable, Sendable, CaseIterable {
+  /// All is well.
   case calm
   case moving
+  /// Somebody has to do something: a light breathes behind the mark.
+  case needsYou
+  /// Red.
+  case error
+  /// Grey: a pause, and a cloud that is out of reach.
   case still
+  /// A pale grey: sync is off.
+  case off
 
   init(_ syncState: SyncSurfaceState) {
     switch syncState {
-    case .idle, .filesCannotSync, .needsYou, .notSetUp: self = .calm
+    case .idle, .filesCannotSync: self = .calm
     case .checking, .throttled, .syncing: self = .moving
-    case .error, .folderNotFound, .paused, .suspended, .turnedOff, .stopped: self = .still
+    case .needsYou, .notSetUp: self = .needsYou
+    case .error, .folderNotFound: self = .error
+    case .paused, .suspended: self = .still
+    case .turnedOff, .stopped: self = .off
     }
   }
-}
-
-/// The sign on the mark, in the shapes of the menu bar item.
-public enum MarkSign: Equatable, Sendable {
-  case needsYou
-  case paused
-  case off
 }
 
 /// The short words of the app for each state. The daemon and the CLI word
@@ -134,21 +139,7 @@ extension AppShellViewModel {
   // MARK: The mark
 
   public func markMood(of state: AppShellState) -> MarkMood {
-    state.cause == .cloudIsAway && state.syncState != .filesCannotSync
-      ? .still : MarkMood(state.syncState)
-  }
-
-  /// The sign says what the words next to the mark say. What else waits for
-  /// the user has a place of its own on the page.
-  public func markSign(of state: AppShellState) -> MarkSign? {
-    switch MenuBarFace(state.syncState) {
-    case .needsYou:
-      return .needsYou
-    case .notRunning:
-      return state.syncState == .stopped || state.syncState == .turnedOff ? .off : .paused
-    case .inSync, .syncing:
-      return nil
-    }
+    state.cause == .cloudIsAway ? .still : MarkMood(state.syncState)
   }
 
   // MARK: The words

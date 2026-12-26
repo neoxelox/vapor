@@ -13,9 +13,9 @@ final class StatusItemController: NSObject, NSWindowDelegate {
   private let viewModel: AppShellViewModel
   private let icons: MenuBarIconSet?
   private let statusItem: NSStatusItem?
-  private let ring: MenuBarRing?
   private var panel: MenuPanel?
   private var updates: Set<AnyCancellable> = []
+  private var appearance: NSKeyValueObservation?
   /// Clicks in other apps while the window is open. One on an empty part of
   /// the menu bar takes the keys from nobody.
   private var clicksElsewhere: Any?
@@ -26,11 +26,9 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     self.viewModel = viewModel
     self.icons = icons
     self.statusItem = statusItem
-    ring = icons.map { MenuBarRing(image: $0.ring) }
     super.init()
 
     if let button = statusItem?.button {
-      ring.map(button.addSubview)
       button.target = self
       button.action = #selector(toggle)
       // A menu opens with the press and not with the release.
@@ -54,13 +52,11 @@ final class StatusItemController: NSObject, NSWindowDelegate {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in self?.close() }
       .store(in: &updates)
-    // What decides whether the ring may turn.
-    NSWorkspace.shared.notificationCenter
-      .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
-      .merge(with: NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange))
-      .receive(on: DispatchQueue.main)
-      .sink { [weak self] _ in self?.update() }
-      .store(in: &updates)
+    // The picture behind the menu bar decides whether it is dark, whatever
+    // the theme.
+    appearance = statusItem?.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
+      DispatchQueue.main.async { self?.update() }
+    }
   }
 
   var isMenuOpen: Bool { panel?.isVisible == true }
@@ -192,24 +188,15 @@ final class StatusItemController: NSObject, NSWindowDelegate {
       return
     }
     button.setAccessibilityTitle(viewModel.menuBarItemTitle)
-    guard let icons, let ring else {
+    guard let icons else {
       button.title = viewModel.localized("app_title")
       return
     }
-    let face = viewModel.state.menuBarFace
-    let turns = face == .syncing && mayMove
-    button.image = turns ? icons.syncingMark : icons.image(of: face)
-    if turns, let cell = button.cell as? NSButtonCell {
-      ring.show(in: cell.imageRect(forBounds: button.bounds))
-    } else {
-      ring.hide()
+    let isDark = button.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    let image = icons.image(of: viewModel.state.menuBarFace, isDark: isDark)
+    if button.image !== image {
+      button.image = image
     }
-  }
-
-  /// Without this the ring stands still in the image of the face.
-  private var mayMove: Bool {
-    !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-      && !ProcessInfo.processInfo.isLowPowerModeEnabled
   }
 }
 
