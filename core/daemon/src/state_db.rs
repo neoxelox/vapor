@@ -8362,6 +8362,14 @@ fn configure_every_connection(connection: &mut Connection) -> Result<(), StateDb
 
 fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError> {
     configure_every_connection(connection)?;
+    // A unit test lives through no loss of power, and a process that ends
+    // loses nothing that it wrote. Thousands of these files paid for flushes
+    // that no test looks at: more than a sixth of their time on Windows. The
+    // change to a WAL file makes some too, so this comes before it. The tests
+    // under `tests/` and Tier E2E run with the value of the product.
+    if cfg!(test) {
+        connection.execute_batch("PRAGMA synchronous = OFF;")?;
+    }
     // Two connections that make a new file a WAL file at the same moment
     // (the daemon and a command at a first start) both read it first.
     // SQLite refuses the second one at once instead of waiting, since it
@@ -8377,10 +8385,10 @@ fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError>
     // The queue's at-least-once semantics plus the startup whole-scope
     // reconcile already reconstruct anything lost that way, so paying
     // `FULL`'s per-commit fsync bought nothing the design needs.
-    connection.execute_batch(
-        "PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
-    )?;
+    if !cfg!(test) {
+        connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
+    }
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(())
 }
 

@@ -4,16 +4,17 @@
 //!
 //! A run works in `/VaporE2E-<run id>` and nowhere else. The harness
 //! makes that folder, gives each scenario a folder of its own in it,
-//! and moves it to the trash of the account when the run ends, whatever
-//! the verdict. Other people and other runs use the same account at
-//! the same time, so the harness never looks for folders by a pattern:
-//! it removes a folder only through the provider that made it, or by
-//! the id that a run wrote down when it made it.
+//! and takes it out of the account when the run ends: for good after a
+//! green run, else to the trash. Other people and other runs use the
+//! same account at the same time, so the harness never looks for folders
+//! by a pattern: it removes a folder only by the id that a run got when
+//! it made it.
 //!
 //! The sign-in is read from the environment or from the gitignored
 //! `.env` of the checkout, and stays in the memory of the harness. It
 //! reaches a sandbox on the standard input of `vapor auth login`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,9 +28,7 @@ use vapor_providers::gdrive::{GdriveConfig, GoogleDriveProvider, oauth};
 use vapor_providers::http::{
     HttpRequest, HttpResponse, HttpTransport, HttpTransportError, NativeHttpTransport,
 };
-use vapor_providers::{
-    Provider, ProviderError, RemoteEntry, RemotePath, RequestCount, RequestCounter,
-};
+use vapor_providers::{Provider, ProviderError, RemoteEntry, RequestCount, RequestCounter};
 use vapor_shared::ProviderErrorKind;
 
 use crate::Failure;
@@ -57,7 +56,7 @@ pub const GUEST_RUN_FOLDER_PREFIX: &str = "VaporVM-";
 const HARNESS_PROFILE: &str = "e2e-harness";
 /// What a run writes down about its folder, in its run directory, for
 /// the next run to read if this one is stopped hard.
-const RECORD_FILE: &str = "drive-run.json";
+pub const RECORD_FILE: &str = "drive-run.json";
 /// The folder under the repo-local `.vapor/` with the records of the
 /// folders that outlive their run (a soak that froze keeps its folder
 /// as long as its sandbox). `./scripts/clean.sh` keeps it, so the first
@@ -406,9 +405,9 @@ pub struct DriveRun {
     gave_up_busy: AtomicU64,
     gave_up_maybe_landed: AtomicU64,
     pub guard: Arc<SecretGuard>,
-    /// The provider that made the run folder, until the folder is in
-    /// the trash.
-    root: Mutex<Option<GoogleDriveProvider>>,
+    /// The id that Google Drive gave the run folder when this run made it,
+    /// until the run ended in the account.
+    folder_id: Mutex<Option<String>>,
     record: PathBuf,
 }
 
@@ -421,6 +420,51 @@ pub struct DriveChild {
     /// None for a document of Google, which has no bytes of its own.
     pub md5: Option<String>,
     pub size: u64,
+}
+
+/// Waits until a look by the name finds the folder `folder_id` at `path`, as a
+/// device looks for it: right after it was made it can be missing there.
+/// Another folder with the name is the one of another run, and an error.
+fn wait_until_found(
+    provider: &GoogleDriveProvider,
+    path: &str,
+    folder_id: &str,
+) -> Result<(), Failure> {
+    for _ in 0..NEW_FOLDER_LOOKS {
+        match provider.root_identity(path) {
+            Ok(Some(id)) if id == folder_id => return Ok(()),
+            Ok(Some(_)) => {
+                return Err(Failure::new(format!(
+                    "another folder in the test account has the name of this run: {path}"
+                )));
+            }
+            Ok(None) => {}
+            Err(error) if error.kind == ProviderErrorKind::NotFound => {}
+            Err(error) => return Err(sign_in_refused(&error)),
+        }
+        std::thread::sleep(BUSY_PAUSE);
+    }
+    Err(Failure::new(format!(
+        "Google Drive does not find the folder that this run made: {path}"
+    )))
+}
+
+/// The change that moves an object to the trash.
+fn in_the_trash() -> serde_json::Value {
+    serde_json::json!({ "trashed": true })
+}
+
+/// How often a run looks for the folder that it made, [`BUSY_PAUSE`] apart.
+const NEW_FOLDER_LOOKS: usize = 10;
+
+/// How many folders one question about their content names. The length of
+/// a question has a limit, and an id has 33 characters.
+const FOLDERS_IN_ONE_QUESTION: usize = 20;
+
+/// The part of a query that finds what is in a folder.
+fn is_in(folder_id: &str) -> String {
+    let id = folder_id.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("'{id}' in parents")
 }
 
 /// The objects of one page of a `files.list` answer.
@@ -650,7 +694,7 @@ impl DriveRun {
             gave_up_busy: AtomicU64::new(0),
             gave_up_maybe_landed: AtomicU64::new(0),
             guard,
-            root: Mutex::new(None),
+            folder_id: Mutex::new(None),
             record: place.record,
         };
         run.store
@@ -659,9 +703,9 @@ impl DriveRun {
 
         run.remove_what_stopped_runs_left(repo_root);
 
-        let root = run.provider();
+        let provider = run.provider();
         let path = format!("/{}", run.folder);
-        match root.root_identity(&path) {
+        match provider.root_identity(&path) {
             Err(error) if error.kind == ProviderErrorKind::NotFound => {}
             Err(error) => return Err(sign_in_refused(&error)),
             Ok(_) => {
@@ -671,17 +715,24 @@ impl DriveRun {
                 )));
             }
         }
-        root.ensure_cloud_root(&path)
-            .map_err(|error| sign_in_refused(&error))?;
-        let folder_id = root.root_identity(&path);
-        // The folder is there from now on. A step below that fails
-        // drops the run, and the drop moves the folder to the trash.
-        *run.root
+        // The run makes the folder itself and keeps the id of that answer. A
+        // look by the name can find the folder of another run.
+        let folder_id = run
+            .create_folder(&serde_json::json!({
+                "name": run.folder,
+                "mimeType": FOLDER_MIME_TYPE,
+                "parents": ["root"],
+            }))
+            .map_err(|error| {
+                Failure::new(format!(
+                    "{error}. {path} can be in the test account all the same"
+                ))
+            })?;
+        // From here a step that fails drops the run, and the drop moves the
+        // folder to the trash.
+        *run.folder_id
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(root);
-        let folder_id = folder_id
-            .map_err(|error| sign_in_refused(&error))?
-            .ok_or_else(|| Failure::new("Google Drive gave the run folder no id"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(folder_id.clone());
         if let Some(parent) = run.record.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -690,10 +741,11 @@ impl DriveRun {
             serde_json::to_string(&RunRecord {
                 pid: std::process::id(),
                 folder: run.folder.clone(),
-                folder_id,
+                folder_id: folder_id.clone(),
                 sandbox: place.sandbox,
             })?,
         )?;
+        wait_until_found(&provider, &path, &folder_id)?;
         println!("[e2e] Google Drive folder of this run: /{}", run.folder);
         Ok(Arc::new(run))
     }
@@ -929,17 +981,31 @@ impl DriveRun {
     /// name both show, and so does a document of Google that no device
     /// can hold.
     pub fn children(&self, folder_id: &str) -> Result<Vec<DriveChild>, Failure> {
-        let query = oauth::url_encode(&format!(
-            "'{}' in parents and trashed = false",
-            folder_id.replace('\\', "\\\\").replace('\'', "\\'")
-        ));
         let mut children = Vec::new();
+        self.each_page(
+            &format!("{} and trashed = false", is_in(folder_id)),
+            "id,name,mimeType,md5Checksum,size",
+            |page| {
+                children.extend(drive_children(page)?);
+                Ok(())
+            },
+        )?;
+        Ok(children)
+    }
+
+    /// Gives every page of a listing to `take`: the objects that `query`
+    /// finds, with these `fields` of each.
+    fn each_page(
+        &self,
+        query: &str,
+        fields: &str,
+        mut take: impl FnMut(&serde_json::Value) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let query = oauth::url_encode(query);
         let mut page_token: Option<String> = None;
         loop {
-            let mut path = format!(
-                "/files?q={query}&fields=nextPageToken,files(id,name,mimeType,md5Checksum,size)\
-                 &pageSize=1000"
-            );
+            let mut path =
+                format!("/files?q={query}&fields=nextPageToken,files({fields})&pageSize=1000");
             if let Some(token) = &page_token {
                 path.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
             }
@@ -950,12 +1016,91 @@ impl DriveRun {
             );
             let value: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|_| Failure::new("Google Drive answered no JSON to a listing"))?;
-            children.extend(drive_children(&value)?);
+            take(&value)?;
             match value["nextPageToken"].as_str() {
                 Some(token) => page_token = Some(token.to_string()),
-                None => return Ok(children),
+                None => return Ok(()),
             }
         }
+    }
+
+    /// How many objects are in the folder `folder_id` and in the folders
+    /// under it. Those in the trash count too: they leave with the folder.
+    fn objects_in(&self, folder_id: &str) -> Result<usize, Failure> {
+        let mut folders = vec![folder_id.to_string()];
+        let mut found = BTreeSet::new();
+        while !folders.is_empty() {
+            let mut under = Vec::new();
+            for some in folders.chunks(FOLDERS_IN_ONE_QUESTION) {
+                let any_of_them: Vec<String> = some.iter().map(|id| is_in(id)).collect();
+                self.each_page(&any_of_them.join(" or "), "id,mimeType", |page| {
+                    let objects = page["files"].as_array();
+                    let objects = objects
+                        .ok_or_else(|| Failure::new("a listing of Google Drive has no files"))?;
+                    for object in objects {
+                        let id = object["id"].as_str().unwrap_or_default().to_string();
+                        // Two pages can name one object while Drive settles.
+                        if found.insert(id.clone()) && object["mimeType"] == FOLDER_MIME_TYPE {
+                            under.push(id);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            folders = under;
+        }
+        Ok(found.len())
+    }
+
+    /// Removes the run folder for good, and gives the number of objects
+    /// that went with it. `id` is the one that this run got when it made the
+    /// folder, and the folder must still have the name of the run. After a
+    /// failure the folder can still be there.
+    fn remove_for_good(&self, id: &str) -> Result<usize, Failure> {
+        let objects = self.objects_in(id)?;
+        crate::ensure!(
+            self.name_of(id)?.as_ref() == Some(&self.folder),
+            "no folder with the id of this run has its name now"
+        );
+        self.take_out("DELETE", id, None)?;
+        Ok(objects)
+    }
+
+    /// The name of the folder `id`. `None` when the account does not have it any
+    /// more, or has it in the trash.
+    fn name_of(&self, id: &str) -> Result<Option<String>, Failure> {
+        let look = format!("/files/{}?fields=name,trashed", oauth::url_encode(id));
+        let (status, body) = self.send_to_drive_patiently("GET", &look, None)?;
+        if status == 404 {
+            return Ok(None);
+        }
+        crate::ensure!(
+            status == 200,
+            "Google Drive answered {status} to a look at the folder"
+        );
+        let folder: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| Failure::new("Google Drive answered no JSON to a look at the folder"))?;
+        Ok(folder["name"]
+            .as_str()
+            .filter(|_| folder["trashed"] == false)
+            .map(str::to_string))
+    }
+
+    /// Sends the removal of the run folder `id`. A folder that is not there is
+    /// an end too: an earlier try can have removed it with its answer lost.
+    fn take_out(
+        &self,
+        method: &'static str,
+        id: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(), Failure> {
+        let path = format!("/files/{}", oauth::url_encode(id));
+        let (status, _) = self.send_to_drive_patiently(method, &path, body)?;
+        crate::ensure!(
+            matches!(status, 200..=299 | 404),
+            "Google Drive answered {status} to the removal"
+        );
+        Ok(())
     }
 
     /// Whether the object `id` is in the trash, and the folders that
@@ -1176,17 +1321,19 @@ impl DriveRun {
         name: &str,
         created_time: &str,
     ) -> Result<String, Failure> {
-        let made = self.ask_drive(
-            "POST",
-            "/files?fields=id",
-            Some(serde_json::json!({
-                "name": name,
-                "mimeType": FOLDER_MIME_TYPE,
-                "parents": [folder_id],
-                "createdTime": created_time,
-                "appProperties": { MADE_BY_VAPOR: "another-device" },
-            })),
-        )?;
+        self.create_folder(&serde_json::json!({
+            "name": name,
+            "mimeType": FOLDER_MIME_TYPE,
+            "parents": [folder_id],
+            "createdTime": created_time,
+            "appProperties": { MADE_BY_VAPOR: "another-device" },
+        }))
+    }
+
+    /// One request that makes a folder. It is not sent again, since a create
+    /// that went twice makes two folders. The id of the new folder.
+    fn create_folder(&self, what: &serde_json::Value) -> Result<String, Failure> {
+        let made = self.ask_drive("POST", "/files?fields=id", Some(what.clone()))?;
         made["id"]
             .as_str()
             .map(str::to_string)
@@ -1263,7 +1410,7 @@ impl DriveRun {
     /// [`Self::start_kept`].
     pub fn keep(&self) {
         let kept = self
-            .root
+            .folder_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
@@ -1276,38 +1423,58 @@ impl DriveRun {
         }
     }
 
-    /// Moves the run folder to the trash of the account. Safe to call
-    /// twice. The call names the folder by the id that this provider
-    /// got when it made the folder.
-    pub fn finish(&self) -> Result<(), Failure> {
+    /// Ends the run in the account. The folder of a green run leaves it for
+    /// good: what is in the trash of Google Drive counts as storage for 30
+    /// days, and the runs of a month fill the account. The folder of any
+    /// other run goes to the trash, and so does one that could not be
+    /// removed. Safe to call twice. Each request names the folder by the id
+    /// that it got when this run made it.
+    pub fn finish(&self, green: bool) -> Result<(), Failure> {
         // The access token of the last refresh joins the search before
         // the last scan of the run.
         let _ = self.sign_in();
-        let Some(root) = self
-            .root
+        let Some(folder_id) = self
+            .folder_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
         else {
             return Ok(());
         };
-        match root.delete(&RemotePath::root(), "e2e-end-of-run", None) {
-            Ok(_) => {}
-            Err(error) if error.kind == ProviderErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Failure::new(format!(
-                    "could not move /{} to the trash of the test account: {error}. Its record \
-                     stays in {}, and the next Google Drive run removes the folder",
-                    self.folder,
-                    self.record.display()
-                )));
-            }
+        let removed = if green {
+            self.remove_for_good(&folder_id)
+                .map_err(|error| {
+                    println!(
+                        "[e2e] /{} could not be removed for good, so it goes to the trash: {error}",
+                        self.folder
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
+        if removed.is_none() {
+            self.take_out("PATCH", &folder_id, Some(in_the_trash()))
+                .map_err(|error| {
+                    Failure::new(format!(
+                        "could not move /{} to the trash of the test account: {error}. Its \
+                     record stays in {}, and the next Google Drive run removes the folder",
+                        self.folder,
+                        self.record.display()
+                    ))
+                })?;
         }
         let _ = fs::remove_file(&self.record);
+        let ended = match removed {
+            Some(objects) => format!(
+                "removed /{} from the test account for good, with {objects} objects in it",
+                self.folder
+            ),
+            None => format!("moved /{} to the trash of the test account", self.folder),
+        };
         println!(
-            "[e2e] moved /{} to the trash of the test account; the harness sent {} requests to \
-             Google (the daemons under test sent their own)",
-            self.folder,
+            "[e2e] {ended}; the harness sent {} requests to Google (the daemons under test sent \
+             their own)",
             self.requests.load(Ordering::Relaxed)
         );
         Ok(())
@@ -1343,32 +1510,12 @@ impl DriveRun {
             if !run_has_ended(&record_path, &record, harness_is_alive) {
                 continue;
             }
-            let provider = self.provider();
-            let path = format!("/{}", record.folder);
-            // `ensure_cloud_root` gives the provider the folder as its
-            // root, which the removal needs. It makes a folder that is
-            // missing, so it runs only for a folder that is there, and
-            // the id is read again after it.
-            let still_that_folder = || {
-                provider
-                    .root_identity(&path)
-                    .map(|id| id == Some(record.folder_id.clone()))
-            };
-            let outcome = match still_that_folder() {
-                Ok(true) => provider
-                    .ensure_cloud_root(&path)
-                    .and_then(|()| still_that_folder())
-                    .and_then(|same| {
-                        if same {
-                            provider
-                                .delete(&RemotePath::root(), "e2e-stopped-run", None)
-                                .map(|_| "moved to the trash of the test account")
-                        } else {
-                            Ok("left alone: the folder of that name is another folder now")
-                        }
-                    }),
-                Ok(false) => Ok("left alone: the folder of that name is another folder now"),
-                Err(error) if error.kind == ProviderErrorKind::NotFound => Ok("already gone"),
+            let outcome = match self.name_of(&record.folder_id) {
+                Ok(Some(name)) if name == record.folder => self
+                    .take_out("PATCH", &record.folder_id, Some(in_the_trash()))
+                    .map(|()| "moved to the trash of the test account"),
+                Ok(Some(_)) => Ok("left alone: the folder has another name now"),
+                Ok(None) => Ok("already gone"),
                 Err(error) => Err(error),
             };
             match outcome {
@@ -1396,7 +1543,7 @@ impl DriveRun {
 impl Drop for DriveRun {
     fn drop(&mut self) {
         // A panic on the way must not leave the folder in the account.
-        if let Err(error) = self.finish() {
+        if let Err(error) = self.finish(false) {
             println!("[e2e] {error}");
         }
     }
@@ -1406,8 +1553,8 @@ impl Drop for DriveRun {
 /// sign-in, without a daemon and without a sandbox: Google accepts the
 /// sign-in, the harness makes a folder of its own, and the other device
 /// makes, edits, renames, moves, and removes a file and a folder in it.
-/// The folder goes to the trash of the account at the end. Each step
-/// prints how long it took.
+/// The folder leaves the account at the end ([`DriveRun::finish`]). Each
+/// step prints how long it took.
 pub fn check(repo_root: &Path) -> Result<(), Failure> {
     check_with(repo_root, None)
 }
@@ -1418,7 +1565,7 @@ fn check_with(repo_root: &Path, sign_in: Option<SignIn>) -> Result<(), Failure> 
     crate::runner::stop_on_a_signal();
     let run = DriveRun::start_with(repo_root, &run_root, &run_id, sign_in)?;
     let exercised = exercise_the_cloud_side(&run, &run_root);
-    let trashed = run.finish();
+    let ended = run.finish(exercised.is_ok() && !crate::wait::stop_requested());
     let mut leaks = run.guard.scan_tree(&run_root);
     leaks.extend(
         run.guard
@@ -1429,11 +1576,14 @@ fn check_with(repo_root: &Path, sign_in: Option<SignIn>) -> Result<(), Failure> 
     }
     // A folder that is still in the account keeps its record, so the
     // next run removes it.
-    if trashed.is_ok() {
+    if ended.is_ok() {
         crate::sandbox::remove_tree(&run_root)?;
     }
+    if let (Err(_), Err(error)) = (&exercised, &ended) {
+        println!("[e2e] {error}");
+    }
     exercised?;
-    trashed?;
+    ended?;
     if let Some(leak) = leaks.first() {
         return Err(Failure::new(format!(
             "{} held {}; the file was removed",

@@ -549,9 +549,9 @@ run stops there, starts no guest, and names the command that renews it
 (`./scripts/e2e.sh --drive-sign-in`).
 
 **The folder.** A run works in `/VaporVM-<run id>`, and each scenario in
-a folder of its own in it. At the end the folder goes to the trash of
-the account, whatever the verdict, also after a SIGINT, a SIGTERM, or a
-terminal that was closed.
+a folder of its own in it. At the end of a green run the folder leaves
+the account for good. After any other run it goes to the trash of the
+account, also after a SIGINT, a SIGTERM, or a terminal that was closed.
 
 **After a hard stop** (a `kill -9`, or a second signal) two things are
 left. The folder has a record under `.vapor/drive-runs/`, and the next
