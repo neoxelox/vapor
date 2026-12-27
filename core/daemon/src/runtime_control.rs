@@ -16,6 +16,9 @@
 //!   once.
 //! - `sign_in_changed`: the sign-in of a profile changed in the secret
 //!   store, so the one in memory is not used again.
+//!
+//! A pause acts at once. The others start work, and a profile takes them
+//! only while the settings that it runs with are the ones in `vapor.json`.
 
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +52,15 @@ struct RuntimeControlInner {
     /// Set by `DaemonRuntime::attach_control` so control requests wake
     /// the tick loop immediately instead of waiting out the sleep.
     waker: Option<Arc<TickWaker>>,
+}
+
+/// What a profile took from its control for one tick.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct TakenRequests {
+    /// `Some(true)` for a pause, `Some(false)` for a resume.
+    pub(crate) pause: Option<bool>,
+    pub(crate) reconcile: bool,
+    pub(crate) sign_in_changed: bool,
 }
 
 impl RuntimeControl {
@@ -112,6 +124,33 @@ impl RuntimeControl {
     /// Returns + clears the requests that name a profile.
     pub fn take_profile_requests(&self) -> Vec<(String, ControlRequest)> {
         self.with_inner(|inner| std::mem::take(&mut inner.for_profile))
+    }
+
+    /// Returns + clears the requests that can act now. A pause always
+    /// can. The others start work, and stay here for a later tick while
+    /// `settings_are_current` says no. It is asked after the requests are
+    /// seen, so a change of the settings that came before one of them
+    /// never escapes it, and only when there is such a request.
+    pub(crate) fn take_requests(
+        &self,
+        settings_are_current: impl FnOnce() -> bool,
+    ) -> TakenRequests {
+        self.with_inner(|inner| {
+            let starts_work = inner.pause_request == Some(false)
+                || inner.reconcile_pending
+                || inner.sign_in_changed;
+            if starts_work && !settings_are_current() {
+                return TakenRequests {
+                    pause: inner.pause_request.take_if(|pause| *pause),
+                    ..TakenRequests::default()
+                };
+            }
+            TakenRequests {
+                pause: inner.pause_request.take(),
+                reconcile: std::mem::take(&mut inner.reconcile_pending),
+                sign_in_changed: std::mem::take(&mut inner.sign_in_changed),
+            }
+        })
     }
 
     /// Returns + clears any pending pause/resume request.
@@ -208,5 +247,42 @@ mod tests {
         control.request_reconcile();
         assert!(control.take_reconcile_request());
         assert!(!control.take_reconcile_request());
+    }
+
+    #[test]
+    fn what_starts_work_waits_for_the_settings_and_a_pause_does_not() {
+        let control = RuntimeControl::new();
+        assert_eq!(
+            control.take_requests(|| unreachable!("no request, no look at the file")),
+            TakenRequests::default()
+        );
+
+        control.request_resume();
+        control.request_reconcile();
+        control.note_sign_in_change();
+        assert_eq!(control.take_requests(|| false), TakenRequests::default());
+
+        // A pause that comes later takes the place of the resume that
+        // waits, and acts now.
+        control.request_pause();
+        assert_eq!(
+            control.take_requests(|| false),
+            TakenRequests {
+                pause: Some(true),
+                ..TakenRequests::default()
+            }
+        );
+
+        control.request_resume();
+        assert_eq!(
+            control.take_requests(|| true),
+            TakenRequests {
+                pause: Some(false),
+                reconcile: true,
+                sign_in_changed: true,
+            },
+            "nothing that waited is lost"
+        );
+        assert_eq!(control.take_requests(|| true), TakenRequests::default());
     }
 }

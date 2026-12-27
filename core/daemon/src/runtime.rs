@@ -8138,18 +8138,21 @@ impl DaemonRuntime {
         &mut self,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        // Snapshot the pending requests up-front so we can drop the
-        // immutable borrow on `self.runtime_control` before mutating
-        // `self` via `enqueue_startup_reconstruction_reconcile`.
-        let (pause_request, reconcile_request, sign_in_changed) =
-            match self.runtime_control.as_ref() {
-                Some(control) => (
-                    control.take_pause_request(),
-                    control.take_reconcile_request(),
-                    control.take_sign_in_change(),
-                ),
-                None => (None, false, false),
-            };
+        // The user asks for work under the settings of `vapor.json`: the
+        // mode, the ignore rules. This tick can have left a change of the
+        // file for a later one, as when a writer emptied it and did not
+        // write it yet. The request then waits for that tick.
+        let configuration = self.configuration.as_ref();
+        let crate::runtime_control::TakenRequests {
+            pause: pause_request,
+            reconcile: reconcile_request,
+            sign_in_changed,
+        } = match self.runtime_control.as_ref() {
+            Some(control) => {
+                control.take_requests(|| configuration.is_none_or(|read| read.is_current()))
+            }
+            None => Default::default(),
+        };
         if sign_in_changed {
             self.follow_the_sign_in(now)?;
         }

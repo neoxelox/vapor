@@ -1827,13 +1827,13 @@ impl MultiProfileRuntime {
     }
 
     /// Carries out the removals that `vapor profiles remove` ordered: a
-    /// look at the orders at the pace of the configuration poll, and the
-    /// end of a removal on any tick. The disks, the state files, and the
-    /// secret store are a worker's.
+    /// look at the orders once a second, and the end of a removal on any
+    /// tick. The disks, the state files, and the secret store are a
+    /// worker's.
     fn carry_out_removals(&mut self, now: SystemTime) {
         self.harvest_removals(now);
         let now_inst = self.clock.now();
-        let interval = Duration::from_millis(constants::engine::CONFIG_RELOAD_POLL_MILLIS);
+        let interval = Duration::from_millis(constants::engine::REMOVAL_LOOK_MILLIS);
         if self
             .last_removal_look_inst
             .is_some_and(|last| now_inst.saturating_duration_since(last) < interval)
@@ -2317,13 +2317,24 @@ impl MultiProfileRuntime {
         let began = self.clock.now();
         let control_forwarded = self.forward_external_control();
         self.apply_config_changes(self.clock.now());
-        self.compose_after_retirements(now);
-        self.retry_missing_roots_if_due(now);
-        self.retry_suspended_profiles(now);
+        // While a writer has the settings empty, no profile is composed
+        // from the ones of before: the user may have resumed it for the
+        // ones that come.
+        let settings_are_there = self
+            .config_reloader
+            .as_ref()
+            .is_none_or(|reloader| !reloader.waits_for_the_file());
+        if settings_are_there {
+            self.compose_after_retirements(now);
+            self.retry_missing_roots_if_due(now);
+            self.retry_suspended_profiles(now);
+        }
         self.purge_other_trash_if_due(now);
         self.composer.forget_ended_polls();
         self.carry_out_removals(now);
-        self.look_again_at_held_neighbours(now);
+        if settings_are_there {
+            self.look_again_at_held_neighbours(now);
+        }
         // A profile composed since the last tick is judged before it
         // ticks, from the folders that its last run recorded.
         self.hold_profiles_whose_cloud_roots_hold_each_other(now);
@@ -9694,14 +9705,84 @@ mod tests {
         }
 
         fn tick(&mut self) {
+            self.tick_after(Duration::from_secs(6));
+        }
+
+        fn tick_after(&mut self, wait: Duration) {
             use crate::clock::Clock as _;
-            self.clock.advance(Duration::from_secs(6));
-            self.clock.advance_system(Duration::from_secs(6));
+            self.clock.advance(wait);
+            self.clock.advance_system(wait);
             self.multi.tick_all(self.clock.now_system());
         }
 
         fn tick_until(&mut self, done: impl FnMut(&mut Self) -> bool) -> bool {
             passes_until(self, 80, Self::tick, done)
+        }
+
+        /// Ticks that come one millisecond after each other, as in a
+        /// daemon that has much to do.
+        fn tick_fast_until(&mut self, done: impl FnMut(&mut Self) -> bool) -> bool {
+            passes_until(
+                self,
+                80,
+                |profile| profile.tick_after(Duration::from_millis(1)),
+                done,
+            )
+        }
+
+        fn runs_in(&self, mode: SyncMode) -> bool {
+            self.multi
+                .profile_summaries()
+                .iter()
+                .any(|profile| profile.sync_mode == mode)
+        }
+
+        /// Gives the daemon a control, as the bootstrap does.
+        fn attach_control(&mut self) -> Arc<RuntimeControl> {
+            let control = Arc::new(RuntimeControl::new());
+            self.multi.attach_control(control.clone());
+            control
+        }
+
+        /// A confirmed `pull-only` profile that is in step and does no
+        /// work, with the file `cloud.txt` on both sides.
+        fn a_mirror_at_rest() -> (Self, Arc<RuntimeControl>) {
+            let mut profile =
+                Self::at_its_first_contact("home", "cloud", "pull-only", &["home", "cloud"]);
+            let control = profile.attach_control();
+            assert!(
+                profile.tick_until(|profile| {
+                    profile.path("home/cloud.txt").is_file()
+                        && profile.runs()
+                        && profile.database().queue_depth().expect("queue") == 0
+                }),
+                "{:?}",
+                profile.open_questions()
+            );
+            (profile, control)
+        }
+
+        /// An edit of `cloud.txt` on this device, with the work of a
+        /// `pull-only` mirror for it in the queue: a download over it.
+        fn edit_what_the_mirror_takes_back(&self) {
+            use crate::clock::Clock as _;
+            std::fs::write(self.path("home/cloud.txt"), b"the edit").expect("edit");
+            self.database()
+                .enqueue_intent(
+                    &self.indexed("home", "cloud.txt"),
+                    crate::event_intents::PendingIntentKind::Download,
+                    self.clock.now_system(),
+                )
+                .expect("intent");
+        }
+
+        fn has_the_edit(&self, side: &str) -> bool {
+            self.read(&format!("{side}/cloud.txt")).as_deref() == Some(&b"the edit"[..])
+        }
+
+        /// Whether the edit comes to the cloud and stays here.
+        fn syncs_the_edit(&mut self) -> bool {
+            self.tick_until(|profile| profile.has_the_edit("cloud")) && self.has_the_edit("home")
         }
 
         /// A second handle on the state database of the profile, as a
@@ -9795,6 +9876,156 @@ mod tests {
         fn read(&self, name: &str) -> Option<Vec<u8>> {
             std::fs::read(self.path(name)).ok()
         }
+    }
+
+    /// The user ends a mirror to keep an edit. No look at the settings
+    /// is due by the clock when the work comes.
+    #[test]
+    fn a_mirror_that_the_user_ended_takes_no_edit_whatever_starts_the_work() {
+        let mut lost = Vec::new();
+        for case in ["no pause", "resume", "resume of the profile"] {
+            let (mut profile, control) = ChangingProfile::a_mirror_at_rest();
+            if case != "no pause" {
+                control.request_pause();
+                profile.tick();
+                assert!(!profile.runs(), "{case}");
+            }
+            profile.edit_what_the_mirror_takes_back();
+            let two_way = ChangingProfile::config(profile.temp.path(), "home", "cloud", "two-way");
+            profile.write(&two_way);
+            match case {
+                "resume" => control.request_resume(),
+                "resume of the profile" => {
+                    control.request_for_profile("home", ControlRequest::Resume);
+                }
+                _ => {}
+            }
+            profile.tick_fast_until(|profile| {
+                profile.runs_in(SyncMode::TwoWay) || !profile.has_the_edit("home")
+            });
+            if !profile.has_the_edit("home") {
+                lost.push(case);
+                continue;
+            }
+            assert!(
+                profile.syncs_the_edit(),
+                "{case}: {:?}",
+                profile.open_questions()
+            );
+        }
+        assert_eq!(lost, Vec::<&str>::new(), "the mirror overwrote the edit");
+    }
+
+    /// A writer empties `vapor.json` and then writes it. A resume that
+    /// comes in between waits for what the file says.
+    #[test]
+    fn a_resume_while_the_settings_are_written_waits_for_them() {
+        let (mut profile, control) = ChangingProfile::a_mirror_at_rest();
+        control.request_pause();
+        profile.tick();
+        profile.edit_what_the_mirror_takes_back();
+
+        profile.write("");
+        control.request_resume();
+        for _ in 0..20 {
+            profile.tick_after(Duration::from_millis(10));
+            assert!(
+                profile.runs_in(SyncMode::PullOnly) && !profile.runs(),
+                "the profile stays, and stays paused"
+            );
+        }
+        let two_way = ChangingProfile::config(profile.temp.path(), "home", "cloud", "two-way");
+        profile.write(&two_way);
+        assert!(profile.tick_fast_until(|profile| profile.runs_in(SyncMode::TwoWay)));
+        assert!(profile.syncs_the_edit(), "{:?}", profile.open_questions());
+        assert!(profile.runs(), "the resume reached the new runtime");
+    }
+
+    /// The same for a profile that waits for its folder: the folder comes
+    /// back in the moment in which the file is empty.
+    #[test]
+    fn a_profile_is_not_composed_while_the_settings_are_written() {
+        let (mut profile, _) = ChangingProfile::a_mirror_at_rest();
+        profile.edit_what_the_mirror_takes_back();
+        std::fs::rename(profile.path("home"), profile.path("away")).expect("unplug");
+        profile.restart();
+        let control = profile.attach_control();
+        control.request_pause();
+        profile.tick();
+
+        profile.write("");
+        control.request_resume();
+        std::fs::rename(profile.path("away"), profile.path("home")).expect("plug in");
+        profile.tick_after(Duration::from_secs(60));
+        for _ in 0..20 {
+            profile.tick_after(Duration::from_millis(10));
+            assert!(!profile.runs(), "the mirror of before starts");
+        }
+        let two_way = ChangingProfile::config(profile.temp.path(), "home", "cloud", "two-way");
+        profile.write(&two_way);
+        assert!(profile.syncs_the_edit(), "{:?}", profile.open_questions());
+        assert!(profile.runs_in(SyncMode::TwoWay) && profile.runs());
+    }
+
+    /// A file that waits to go up, and a new rule that hides it.
+    #[test]
+    fn a_file_that_a_new_rule_hides_stays_on_the_device_whatever_starts_the_work() {
+        let mut leaked = Vec::new();
+        for case in ["no request", "resume", "reconcile"] {
+            let mut profile = ChangingProfile::with_one_synced_file("home", "cloud");
+            let control = profile.attach_control();
+            assert!(
+                profile.tick_until(|profile| {
+                    profile.database().queue_depth().expect("queue") == 0
+                }),
+                "the first scan ends"
+            );
+            if case == "resume" {
+                control.request_pause();
+                profile.tick();
+            }
+            if case == "reconcile" {
+                std::fs::write(profile.path("home/private.txt"), b"hidden").expect("file");
+            } else {
+                profile.queue_an_upload("home", "private.txt");
+            }
+            let mut config: serde_json::Value = serde_json::from_str(&ChangingProfile::config(
+                profile.temp.path(),
+                "home",
+                "cloud",
+                "two-way",
+            ))
+            .expect("json");
+            config["postIgnoreRules"] = serde_json::json!(["private.txt"]);
+            profile.write(&config.to_string());
+            match case {
+                "resume" => control.request_resume(),
+                "reconcile" => control.request_reconcile(),
+                _ => {}
+            }
+            let before = profile.multi.config_generation;
+            profile.tick_fast_until(|profile| {
+                profile.multi.config_generation != before
+                    || profile.path("cloud/private.txt").exists()
+            });
+            // The profile works on: a file that no rule hides syncs.
+            profile.queue_an_upload("home", "open.txt");
+            assert!(
+                profile.tick_until(|profile| {
+                    profile.path("cloud/open.txt").is_file()
+                        && profile.database().queue_depth().expect("queue") == 0
+                }),
+                "{case}"
+            );
+            if profile.path("cloud/private.txt").exists() {
+                leaked.push(case);
+            }
+        }
+        assert_eq!(
+            leaked,
+            Vec::<&str>::new(),
+            "a hidden file went to the cloud"
+        );
     }
 
     #[test]
@@ -12203,8 +12434,6 @@ mod tests {
 
     #[test]
     fn an_answer_is_applied_with_the_trash_setting_that_the_user_had_when_they_answered() {
-        use crate::clock::Clock as _;
-        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
         let with_trash = |enabled: bool, root: &Path| {
             let mut document: serde_json::Value =
                 serde_json::from_str(&ChangingProfile::config(root, "home", "cloud-a", "two-way"))
@@ -12212,33 +12441,42 @@ mod tests {
             document["trash"] = serde_json::json!({ "enabled": enabled });
             document.to_string()
         };
-        let off = with_trash(false, profile.temp.path());
-        let on = with_trash(true, profile.temp.path());
-        profile.write(&off);
-        profile.ask_about_a_file_against_a_folder("home", "cloud-a");
+        for written_in_two_steps in [false, true] {
+            let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+            let off = with_trash(false, profile.temp.path());
+            let on = with_trash(true, profile.temp.path());
+            profile.write(&off);
+            profile.ask_about_a_file_against_a_folder("home", "cloud-a");
 
-        // The trash goes on, the answer follows at once, and the daemon
-        // ticks before it looks at the file again.
-        profile.write(&on);
-        profile.answer("type-mismatch", crate::type_mismatch::OPTION_PREFER_CLOUD);
-        profile.clock.advance(Duration::from_millis(100));
-        profile.clock.advance_system(Duration::from_millis(100));
-        profile.multi.tick_all(profile.clock.now_system());
-        assert!(
-            profile.path("home/notes").is_file(),
-            "the answer waits until the daemon read the file"
-        );
-        assert!(profile.tick_until(|profile| !profile.path("home/notes").is_file()));
-        let kept: Vec<_> = profile
-            .multi
-            .runtime_for("home")
-            .and_then(|runtime| runtime.trash())
-            .expect("the trash of the profile")
-            .list()
-            .into_iter()
-            .map(|entry| entry.original_path)
-            .collect();
-        assert_eq!(kept, [profile.indexed("home", "notes")]);
+            // The trash goes on, and the answer follows at once. A writer
+            // can also empty the file first, and the answer comes before
+            // the settings are there again.
+            profile.write(if written_in_two_steps { "" } else { &on });
+            profile.answer("type-mismatch", crate::type_mismatch::OPTION_PREFER_CLOUD);
+            profile.tick_after(Duration::from_millis(100));
+            if written_in_two_steps {
+                assert!(
+                    profile.path("home/notes").is_file(),
+                    "the answer waits until the daemon read the file"
+                );
+                profile.write(&on);
+            }
+            assert!(profile.tick_until(|profile| !profile.path("home/notes").is_file()));
+            let kept: Vec<_> = profile
+                .multi
+                .runtime_for("home")
+                .and_then(|runtime| runtime.trash())
+                .expect("the trash of the profile")
+                .list()
+                .into_iter()
+                .map(|entry| entry.original_path)
+                .collect();
+            assert_eq!(
+                kept,
+                [profile.indexed("home", "notes")],
+                "in two steps: {written_in_two_steps}"
+            );
+        }
     }
 
     #[test]

@@ -74,6 +74,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: one_way_mode_asks_first,
         },
         Scenario {
+            id: "S320",
+            name: "resume-reads-the-settings",
+            proves: "after vapor pause, a change of vapor.json that comes right before vapor resume holds for all the work of the resume: a pull-only mirror that the user set to two-way does not run one more time over an edit of this device, which comes to both sides, for vapor resume and for vapor resume --profile; and a file that a new ignore rule hides does not go to the cloud",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: resume_reads_the_settings,
+        },
+        Scenario {
             id: "S237",
             name: "profile-add-gives-the-one-way-question",
             proves: "vapor profiles add --json of a pull-only profile with no terminal opens the question of the mode and gives it: vapor decisions list has that question, with the same id and mark, and no other; the daemon holds the profile on it and asks no second one; the answer enable with that mark lets the mirror run",
@@ -712,6 +720,79 @@ fn one_way_mode_asks_first(ctx: &mut Ctx) -> Result<(), Failure> {
         CONVERGE_TIMEOUT,
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// Writes a file of this device while the profile is paused, and waits
+/// until its work is in the queue: the resume then starts it at once.
+fn write_and_wait_for_its_intent(ctx: &Ctx, path: &Path, text: &str) -> Result<(), Failure> {
+    let queue = ctx.db_for(&ctx.primary);
+    let before = queue.enqueue_high_water().unwrap_or(0);
+    write_file(path, text)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the work of the paused profile", || {
+        queue.enqueue_high_water().is_some_and(|now| now > before)
+    })
+}
+
+fn resume_reads_the_settings(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let (here, there) = (home.local.join("notes.txt"), home.cloud.join("notes.txt"));
+    write_file(&there, "the first text\n")?;
+    ctx.wait_same_content(&there, &here, Duration::from_secs(90))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let profile = cli.json(&["profiles", "list", "--json"])?["profiles"][0]["id"]
+        .as_str()
+        .ok_or_else(|| Failure::new("the profile has no id"))?
+        .to_string();
+
+    // The mirror ends to keep an edit of this device. The resume comes
+    // right after that, before the daemon would look at the file again
+    // on its own.
+    let every: &[&str] = &["resume"];
+    let one: &[&str] = &["resume", "--profile", &profile];
+    for (resume, edit) in [(every, "the second text\n"), (one, "the third text\n")] {
+        cli.config_set("syncMode", "pull-only")?;
+        ctx.confirm_one_way(&home)?;
+        cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+
+        cli.pause()?;
+        cli.wait_run_state("paused", CONVERGE_TIMEOUT)?;
+        write_and_wait_for_its_intent(ctx, &here, edit)?;
+        cli.config_set("syncMode", "two-way")?;
+        // For a moment the daemon refuses a request that names this
+        // profile, because it composes the profile again.
+        ctx.wait_until(
+            Duration::from_secs(5),
+            "the daemon to take the resume",
+            || cli.run(resume).is_ok_and(|answer| answer.success()),
+        )?;
+        ctx.wait_until(CONVERGE_TIMEOUT, "the edit to come to the cloud", || {
+            read_string(&there).is_ok_and(|text| text == edit)
+        })?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+        ensure!(
+            read_string(&here)? == edit,
+            "the edit stays on this device after {resume:?}"
+        );
+    }
+
+    // A file that waits to go up, and a new rule that hides it.
+    cli.pause()?;
+    cli.wait_run_state("paused", CONVERGE_TIMEOUT)?;
+    write_and_wait_for_its_intent(ctx, &home.local.join("private.txt"), "not for the cloud\n")?;
+    cli.config_set("postIgnoreRules", "[\"private.txt\"]")?;
+    ctx.oracle_ignore("private.txt");
+    cli.resume()?;
+    write_file(&home.local.join("open.txt"), "for the cloud\n")?;
+    ctx.wait_exists(&home.cloud.join("open.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !home.cloud.join("private.txt").exists(),
+        "a file that a rule hides went to the cloud"
+    );
     Ok(())
 }
 
