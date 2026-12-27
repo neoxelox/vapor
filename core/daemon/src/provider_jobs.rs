@@ -1730,7 +1730,7 @@ impl ProviderJobOutcome {
     /// waits between two parts is out still, and its next job brings the outcome.
     pub(crate) fn tells_what_a_request_did(&self) -> bool {
         use vapor_shared::ProviderErrorKind::{
-            FolderGone, NotFound, Permanent, PreconditionFailed,
+            FolderGone, NameTaken, NotFound, Permanent, PreconditionFailed,
         };
         match self {
             Self::Move(Ok(()))
@@ -1740,7 +1740,7 @@ impl ProviderJobOutcome {
             | Self::RulesNotKnown => true,
             Self::Move(Err(error)) => matches!(
                 error.kind,
-                FolderGone | NotFound | PreconditionFailed | Permanent
+                FolderGone | NameTaken | NotFound | PreconditionFailed | Permanent
             ),
             _ => false,
         }

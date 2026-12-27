@@ -5507,6 +5507,10 @@ impl GoogleDriveProvider {
                 return Err(ProviderError::folder_gone(known, object));
             }
             parent_id = match existing {
+                Some(existing) if existing.mime_type != FOLDER_MIME => {
+                    let folder = RemotePath::new(walked).unwrap_or_else(|_| folder.clone());
+                    return Err(ProviderError::a_file_has_the_name_of(&folder));
+                }
                 Some(existing) => existing.id,
                 None => self.create_folder_for_an_upload(&parent_id, segment)?,
             };
