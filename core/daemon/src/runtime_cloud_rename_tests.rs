@@ -13709,9 +13709,9 @@ fn tier_one_runs_each_kind_of_another_folder_at_the_old_place() {
 /// (`scripts/perf.sh`).
 const BOTH_MOVED_IT_BACK: ([usize; 3], usize) = ([9, 4, 2], 4);
 
-/// Tier 1 runs these too: a case that found a fault, and one where the file that
+/// Tier 1 runs these too: three cases that found a fault, and one where the file that
 /// the user removes comes back.
-const BOTH_MOVED_IT_BACK_ALWAYS: [[usize; 3]; 2] = [[6, 0, 1], [6, 2, 1]];
+const BOTH_MOVED_IT_BACK_ALWAYS: [[usize; 3]; 4] = [[1, 0, 0], [2, 0, 0], [6, 0, 1], [6, 2, 1]];
 
 fn cases_where_both_moved_it_back(part: same_folder::Part) -> Vec<[usize; 3]> {
     let (kinds, every) = BOTH_MOVED_IT_BACK;
@@ -13840,6 +13840,86 @@ fn the_whole_table_of_what_the_user_does_after_both_sides_moved_an_entry_back() 
     what_the_user_does_after_both_moved_it_back(same_folder::Part::All);
 }
 
+/// The user gives a folder another name or another place, and removes or renames a file in it
+/// while the cloud still works on that move. The user can also take the folder back in that
+/// time. No other device does anything. What they did with the file stands.
+#[test]
+fn what_the_user_does_in_a_folder_while_its_move_is_out_stands() {
+    let mut wrong = Vec::new();
+    for (without_ids, place, is_back) in [
+        (true, "album", false),
+        (true, "pics/in", false),
+        (true, "album", true),
+        (false, "album", false),
+        (false, "pics/in", false),
+        (false, "album", true),
+    ] {
+        for renames in [false, true] {
+            for (before_ms, after_ms) in [(0, 0), (1_000, 3_000)] {
+                let files: [(&str, &[u8]); 4] = [
+                    ("in/a.txt", b"first"),
+                    ("in/x.raw", b"second"),
+                    ("in/more/c.txt", b"the third"),
+                    ("pics/p.txt", b"the fourth"),
+                ];
+                let mut device = Device::synced_on(SyncMode::TwoWay, &files, without_ids);
+                device.start();
+                device.converge();
+                let waker = Arc::new(TickWaker::default());
+                (device.running().runtime).enable_transfer_workers(Some(waker.clone()));
+                let moving = OpenAtTheEnd(device.cloud.book().moving.clone());
+                moving.hold();
+                let requests = moving.passes();
+                the_user_renames(&device.local("in"), &device.local(place));
+                tick_with_workers_until(&mut device, &waker, |_| moving.passes() > requests);
+                let goes_on = |device: &mut Device, ms: u64| {
+                    for _ in 0..ms / 250 {
+                        device.tick(250);
+                        waker.wait_for_a_worker(Duration::from_millis(2));
+                    }
+                };
+                goes_on(&mut device, before_ms);
+                let ends_at = if is_back { "in" } else { place };
+                if is_back {
+                    the_user_renames(&device.local(place), &device.local("in"));
+                }
+                let file = device.local(ends_at).join("x.raw");
+                let mut wanted = vec![
+                    (format!("{ends_at}/a.txt"), b"first".to_vec()),
+                    (format!("{ends_at}/more/c.txt"), b"the third".to_vec()),
+                    ("pics/p.txt".to_string(), b"the fourth".to_vec()),
+                ];
+                if renames {
+                    the_user_renames(&file, &file.with_file_name("new.name"));
+                    wanted.push((format!("{ends_at}/new.name"), b"second".to_vec()));
+                } else {
+                    std::fs::remove_file(&file).expect("removal");
+                }
+                goes_on(&mut device, after_ms);
+                moving.release();
+                rest_with_workers(&mut device, &waker, "the move and what the user did");
+                wanted.sort();
+                let sides = [&device.watch_root, &device.cloud.root].map(|root| {
+                    let mut files = names_and_bodies(root);
+                    files.sort();
+                    files
+                });
+                if sides.iter().any(|files| *files != wanted) {
+                    let names = sides.map(|files| {
+                        let names = files.into_iter().map(|(name, _)| name);
+                        names.collect::<Vec<_>>()
+                    });
+                    wrong.push(format!(
+                        "no ids {without_ids}, {place}, back {is_back}, renames {renames}, \
+                         {before_ms}+{after_ms} ms: {names:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Tier 1 leaves out no kind, and the release gate no case.
 #[test]
 fn tier_one_runs_each_kind_of_act_after_both_sides_moved_an_entry_back() {
@@ -13849,7 +13929,7 @@ fn tier_one_runs_each_kind_of_act_after_both_sides_moved_an_entry_back() {
     let [all, mut tier_one] = [Part::All, Part::TierOne].map(cases_where_both_moved_it_back);
     tier_one.sort();
     tier_one.dedup();
-    assert_eq!((all.len(), tier_one.len()), (72, 20));
+    assert_eq!((all.len(), tier_one.len()), (72, 22));
 }
 
 /// The watcher reports that `folder` went, and nothing of what it held: it

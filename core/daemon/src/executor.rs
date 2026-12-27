@@ -15072,7 +15072,8 @@ fn reconcile_local_directory_left_behind(
         PendingIntentKind::ReconcileSubtree,
         now,
     )];
-    let queued = state_db.wake_retries_under(local_path, now).and_then(|_| {
+    let woken = state_db.wake_what_waits_for_a_name_under(local_path, now);
+    let queued = woken.and_then(|_| {
         state_db.enqueue_intents_coalesced(&walk, crate::safeguards::IntentSource::Fresh)
     });
     if let Err(error) = queued {

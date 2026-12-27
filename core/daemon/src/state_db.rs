@@ -1565,6 +1565,30 @@ impl DurableStateDb {
         )?)
     }
 
+    /// Makes each edit at `path` or under it due now that waits for its name in the cloud.
+    /// Other work there keeps its wait: a removal can wait until the rows of a folder that
+    /// moved are at its place again, and it finds none before that.
+    pub(crate) fn wake_what_waits_for_a_name_under(
+        &mut self,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self.connection.execute(
+            "UPDATE queue_intents SET available_at_ms = ?1
+             WHERE (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))
+               AND state = ?5 AND available_at_ms > ?1 AND last_error = ?6",
+            params![
+                system_time_to_millis(now)?,
+                path_to_text(path)?,
+                lower,
+                upper,
+                STATE_PENDING,
+                sanitize_persisted_error(constants::engine::CLOUD_NAME_WAIT_REASON)
+            ],
+        )?)
+    }
+
     /// Makes every retry due now: the user asked for a sync.
     pub fn wake_all_retries(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
         Ok(self.connection.execute(
