@@ -11658,6 +11658,152 @@ fn an_edit_under_the_name_of_a_hidden_folder_ends_with_the_question() {
     assert!(hidden(&run), "{:#?}", open_questions(&run.device));
 }
 
+/// Two entries of the cloud share a name, and one of the two leaves it. The feed tells of that one
+/// only. This device and the cloud are the same again with no scan, and nobody is asked any more.
+#[test]
+fn the_end_of_a_shared_name_needs_no_scan() {
+    let names = [
+        ("src/main.rs", "src/util.rs"),
+        ("lib/a", "lib/b"),
+        ("notes.txt", "lib/b"),
+    ];
+    let ends = [
+        NameEnd::ItGetsAFreeName,
+        NameEnd::TheOtherGetsAFreeName,
+        NameEnd::ItIsRemoved,
+        NameEnd::TheOtherIsRemoved,
+    ];
+    let of_a_name = |(from, to): (&'static str, &'static str)| {
+        let mut wrong = String::new();
+        for (end, is_older) in ends.iter().flat_map(|end| [(*end, true), (*end, false)]) {
+            let case = format!("\n{from} gets {to}, older {is_older}, {end:?}");
+            let mut run = Run::in_sync();
+            let (older, other) = if is_older { (from, to) } else { (to, from) };
+            the_older_of(&mut run, older, other);
+            grow_old(&mut run);
+            let ids = [from, to].map(|path| run.drive.book().at(path));
+            let [it, the_other] = ids.map(|id| id.expect("an object"));
+            somebody_gives_the_path(&mut run, &it, to);
+            run.run_for(20_000);
+            run.asks_for_a_scan();
+            run.run_for(60_000);
+            if !asks_about_a_name(&run) {
+                wrong += &format!("{case}: nobody asks about the name");
+            }
+            match end {
+                NameEnd::ItGetsAFreeName => somebody_gives_the_path(&mut run, &it, "zfree"),
+                NameEnd::TheOtherGetsAFreeName => {
+                    somebody_gives_the_path(&mut run, &the_other, "zfree");
+                }
+                NameEnd::ItIsRemoved => _ = somebody_removes(&mut run, &it),
+                NameEnd::TheOtherIsRemoved => _ = somebody_removes(&mut run, &the_other),
+            }
+            run.run_for(180_000);
+            if asks_about_a_name(&run) {
+                wrong += &format!("{case}: the question stays");
+            }
+            // The object that went can have a file here under the name that it had before it
+            // shared one. The news of Google Drive says nothing of that name.
+            if matches!(end, NameEnd::ItIsRemoved) {
+                run.asks_for_a_scan();
+                run.run_for(60_000);
+            }
+            let (here, there) = run.both_sides();
+            if here != there {
+                wrong += &format!("{case}: here {here:?}, there {there:?}");
+            }
+        }
+        wrong
+    };
+    let wrong: String = std::thread::scope(|all| {
+        let runs = names.map(|name| all.spawn(move || of_a_name(name)));
+        let ends = runs.into_iter().map(|run| run.join().expect("a run"));
+        ends.collect()
+    });
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Two files in the cloud have one name, and the user is asked. A walk of another name in the same
+/// folder, and a walk of the name itself while both have it, leave the question open.
+#[test]
+fn the_question_about_a_shared_name_stays_while_two_have_it() {
+    let mut run = Run::in_sync();
+    grow_old(&mut run);
+    an_older_file(&mut run, ROOT, "notes.txt");
+    run.run_for(20_000);
+    run.asks_for_a_scan();
+    run.run_for(60_000);
+    assert!(asks_about_a_name(&run), "{:#?}", run.told);
+    let ids = |run: &Run| -> Vec<i64> {
+        let questions = open_questions(&run.device);
+        questions.into_iter().map(|question| question.id).collect()
+    };
+    let asked = ids(&run);
+    for name in ["src", "notes.txt"] {
+        let (path, now) = (run.device.local(name), run.now());
+        let runtime = &mut run.device.running().runtime;
+        // The walk compares the name in the folder above first.
+        runtime.give_a_holder_pass(&path);
+        let walk = [(path, PendingIntentKind::ReconcileSubtree, now)];
+        let fresh = crate::safeguards::IntentSource::Fresh;
+        (runtime
+            .state_db_mut()
+            .enqueue_intents_coalesced(&walk, fresh))
+        .expect("queue a walk");
+        run.run_for(60_000);
+        // The same question, and not a new one in its place.
+        assert_eq!(ids(&run), asked, "{name}: {:#?}", run.told);
+    }
+}
+
+/// Another device puts a second file of one name into a folder, next to an older one or next to a
+/// younger one. The feed tells of it, and no scan runs. An hour later the one that Vapor syncs goes.
+/// The folder above got another name meanwhile, or not. The other file comes with no scan.
+#[test]
+fn a_second_file_that_only_the_feed_showed_comes_when_the_first_one_goes() {
+    let mut wrong = String::new();
+    for (is_older, is_moved) in [(false, false), (true, false), (false, true)] {
+        let mut run = Run::in_sync();
+        grow_old(&mut run);
+        let folder = run.drive.book().at("src").expect("the folder");
+        let first = run.drive.book().at("src/util.rs").expect("the first one");
+        let second = {
+            let mut book = run.drive.book();
+            let text = b"of another device".to_vec();
+            let second = book.make(&folder, "util.rs", false, text, BTreeMap::new());
+            let made_ms = book.objects[&first].made_ms;
+            let made_ms = if is_older {
+                made_ms - 86_400_000
+            } else {
+                made_ms + 60_000
+            };
+            book.objects.get_mut(&second).expect("it").made_ms = made_ms;
+            book.other_makes(&second);
+            second
+        };
+        run.run_for(600_000);
+        if is_moved {
+            somebody_gives_the_path(&mut run, &folder, "source");
+            run.run_for(120_000);
+        }
+        let (goes, stays) = if is_older {
+            (&second, &first)
+        } else {
+            (&first, &second)
+        };
+        somebody_removes(&mut run, goes);
+        run.run_for(180_000);
+        let text = String::from_utf8_lossy(&run.drive.book().objects[stays].body).into_owned();
+        let folder = if is_moved { "source" } else { "src" };
+        let (here, there) = run.both_sides();
+        if here != there || !here.contains(&(format!("{folder}/util.rs"), text)) {
+            wrong +=
+                &format!("\nolder {is_older}, moved {is_moved}: here {here:?}, there {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Each end of each shared name, at each moment.
 #[test]
 #[ignore = "a table of 288 runs"]

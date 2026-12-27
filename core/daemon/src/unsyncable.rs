@@ -208,6 +208,23 @@ pub fn asks_about_the_cloud(state_db: &DurableStateDb, path: &Path) -> Result<bo
     Ok(asked.is_some_and(|asked| asked.evidence["side"] == "cloud"))
 }
 
+/// The names in `folder` that the user is asked about for an entry of the cloud
+/// ([`asks_about_the_cloud`]).
+pub fn asked_about_the_cloud_in(
+    state_db: &DurableStateDb,
+    folder: &Path,
+) -> Result<Vec<PathBuf>, StateDbError> {
+    let asked = state_db.open_decision_paths(DECISION_KIND, "side")?;
+    let is_in_it = |path: &Path, side: &Option<String>| {
+        side.as_deref() == Some("cloud") && path.parent() == Some(folder)
+    };
+    Ok(asked
+        .into_iter()
+        .filter(|(path, side)| is_in_it(path, side))
+        .map(|(path, _)| path)
+        .collect())
+}
+
 /// Whether the user is asked about the name at `path`, or answered that
 /// they want to hear no more of it.
 pub fn was_told(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
