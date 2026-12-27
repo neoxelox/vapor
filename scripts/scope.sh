@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Says what a CI job has to run for the change under test. Prints two
-# lines in the form of `$GITHUB_OUTPUT`: `mode=<full|docs|skip|passed>`
+# lines in the form of `$GITHUB_OUTPUT`: `mode=<full|docs|skip|passed|tested>`
 # and `record=<name>`.
 #
 #   usage: scope.sh <workflow> <os> [<os>...]
@@ -21,6 +21,8 @@ set -euo pipefail
 #   skip    run nothing: the change touches nothing that the job checks
 #   passed  an earlier run of this pull request ran the job in full on
 #           this system, green, on the same code (below)
+#   tested  the job has nothing to do on `main`: a run of the pull request
+#           did all of its work on exactly this tree (below)
 #
 #   record  the name of the artifact that says "this code passed this
 #           job in full on this system". A job that ran in full and is
@@ -76,12 +78,35 @@ set -euo pipefail
 # pass is not known: no record, an expired record, a record from a
 # fork, from another branch, or from a run that is not a pull request
 # run of the job, a run again, an API that does not answer.
+#
+# A merge often gives `main` the very tree that the last run of the pull
+# request tested. `lint`, `test`, and `build` then do not repeat it on
+# `main` (owner, 2026-12-27). The proof is the entry of that run, which
+# GitHub alone writes (scripts/ran.sh), and never a file that a job
+# uploads. Each of these has to hold, or the answer is `full`:
+#
+#   - The push is one commit on the `main` of before, as a merge makes it.
+#   - The run is a pull request run of this workflow, of this repository.
+#   - The job of this system is green in it, on a runner of GitHub, in the
+#     last seven days, and did each step of its work. A pass of only the same
+#     code (`passed`) left them out, so it does not count here.
+#   - One of these steps has the tree of this commit in its name. The job
+#     asks git for the tree of its checkout, which is the merge of the pull
+#     request into its base. So it does not matter what the base was. Who can
+#     push a branch with another workflow file can write any name there, and
+#     can also change this script: they are trusted.
+#   - `main` has the caches of this job (`VAPOR_SCOPE_CACHES`, one key on a
+#     line), and this commit changes no file that a key is made of. Pull
+#     requests read the caches of `main`, and only a full run on `main`
+#     writes them.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAB=$'\t'
 
 # shellcheck source=scripts/parts.sh
 source "$ROOT_DIR/scripts/parts.sh"
+# shellcheck source=scripts/ran.sh
+source "$ROOT_DIR/scripts/ran.sh"
 
 usage() {
   echo "usage: $0 <lint|test|build> <macos|linux|windows> [<os>...]" >&2
@@ -99,7 +124,7 @@ esac
 # answer that is not known the job keeps the runner of its system.
 runner_for() {
   case "$2:$WORKFLOW:$1" in
-    skip:*) echo ubuntu-latest ;;
+    skip:* | tested:*) echo ubuntu-latest ;;
     # It compiles the Swift tests, which no other system can.
     passed:test:macos-*) echo "$1" ;;
     passed:*) echo ubuntu-latest ;;
@@ -337,6 +362,83 @@ passed_before() {
   return 1
 }
 
+# Whether a pull request run of this workflow did the work of the job on the
+# runner `$1`, on exactly the tree of this push to `main` (see the top of
+# this file). Prints the id of that run. Fails, and says why, when that is
+# not known.
+tested_before_the_merge() {
+  local label="$1" gh="${VAPOR_SCOPE_GH:-gh}" before="${VAPOR_SCOPE_BEFORE:-}" system tree parents work caches=0
+  local key count lines line run repo head_repo event path step steps=()
+  if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+    echo "[scope] this run is attempt ${GITHUB_RUN_ATTEMPT}: a run again runs in full" >&2
+    return 1
+  fi
+  if [[ -z "${GITHUB_REPOSITORY:-}" ]] || ! command -v "$gh" >/dev/null 2>&1; then
+    echo "[scope] the repository is not known, or $gh is not installed" >&2
+    return 1
+  fi
+  case "$OS:$label" in
+    macos:macos-*) system=macOS ;;
+    linux:ubuntu-*) system=Linux ;;
+    windows:windows-*) system=Windows ;;
+    *)
+      echo "[scope] $label is not the runner in the name of a job" >&2
+      return 1
+      ;;
+  esac
+  parents="$(git -C "$ROOT_DIR" rev-list --parents -n 1 HEAD)" || parents=""
+  if [[ ! "$parents" =~ ^[0-9a-f]{40}\ [0-9a-f]{40}$ || "${parents#* }" != "$before" ]]; then
+    echo "[scope] this push is not one commit on the main of before" >&2
+    return 1
+  fi
+  if ! git -C "$ROOT_DIR" diff --quiet "$before" HEAD -- ':(glob)**/Cargo.lock' Cargo.toml; then
+    echo "[scope] the caches of this job get another key: main runs, and writes them" >&2
+    return 1
+  fi
+  while IFS= read -r key; do
+    [[ "$key" == "$system-"* ]] || continue
+    count="$("$gh" api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=$key&per_page=1" --jq .total_count)" || count=""
+    if [[ ! "${count%$'\r'}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "[scope] main has no cache $key: it runs, and writes one" >&2
+      return 1
+    fi
+    caches=$((caches + 1))
+  done <<<"${VAPOR_SCOPE_CACHES:-}"
+  if ((caches == 0)); then
+    echo "[scope] the workflow names no cache of this job" >&2
+    return 1
+  fi
+  if ! work="$(vapor_work_of "$WORKFLOW" "$OS")" || [[ -z "$work" ]] ||
+    ! tree="$(git -C "$ROOT_DIR" rev-parse --verify --quiet 'HEAD^{tree}')" || [[ -z "$tree" ]]; then
+    echo "[scope] the work of this job, or the tree of this commit, is not known" >&2
+    return 1
+  fi
+  while IFS= read -r step; do steps+=("$step"); done <<<"$work"$'\n'"Work on the tree $tree"
+  # The head of a pull request that holds all of `main` has the tree of the
+  # merge. That finds the run, one line for each, and it proves nothing.
+  if ! lines="$(VAPOR_TREE="$tree" "$gh" api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW.yml/runs?event=pull_request&status=success&per_page=100" \
+    --jq '.workflow_runs[] | select(.head_commit.tree_id == env.VAPOR_TREE)
+      | [.id, .repository.id, .head_repository.id, .event, .path]
+      | map(if . == null then "" else tostring end) | join(":")')"; then
+    echo "[scope] the API did not list the runs of the pull requests" >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    IFS=: read -r run repo head_repo event path <<<"${line%$'\r'}"
+    if [[ -z "$repo" || "$repo" != "$head_repo" ]]; then
+      echo "[scope] run $run comes from a fork: not counted" >&2
+    elif [[ "$event:$path" != "pull_request:.github/workflows/$WORKFLOW.yml" ]]; then
+      echo "[scope] run $run is not a pull request run of $WORKFLOW.yml: not counted" >&2
+    elif vapor_job_did "$run" "$WORKFLOW ($label)" "${steps[@]}"; then
+      echo "$run"
+      return 0
+    fi
+  done <<<"$lines"
+  echo "[scope] no run of a pull request did the work of this job on this tree" >&2
+  return 1
+}
+
 # A line for the log, and for the summary of the job when there is one.
 say() {
   echo "[scope] $1" >&2
@@ -362,6 +464,12 @@ if [[ "$MODE" == full ]] && reuses_a_pass; then
     else
       say "$WORKFLOW on $OS: full. No earlier pass of this code is known. A green run records one as $RECORD."
     fi
+  fi
+fi
+if [[ "$MODE" == full && "${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" == push:refs/heads/main ]]; then
+  if RUN="$(tested_before_the_merge "$2")" && [[ -n "$RUN" ]]; then
+    MODE=tested
+    say "$WORKFLOW on $OS: tested. Run ${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$RUN did all the work of this job on exactly this tree. This run does not repeat it."
   fi
 fi
 echo "[scope] $WORKFLOW on $OS: $MODE" >&2

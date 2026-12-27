@@ -78,6 +78,14 @@ run_cases() {
   shift 2
   local cases=("$@") pids=()
 
+  # A case that nobody lists says nothing, and the test would be green.
+  for name in $(compgen -A function case_ || true); do
+    if [[ " ${cases[*]} " != *" $name "* ]]; then
+      printf '[%s] %s is a case that is not in the list\n' "$tag" "$name" >&2
+      failed=true
+    fi
+  done
+
   for name in "${cases[@]}"; do
     (
       trap 'echo "$?" >"$log_dir/$name.status"' EXIT

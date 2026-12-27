@@ -9,6 +9,9 @@ on:
 
 permissions:
   contents: read
+  # scripts/scope.sh reads the earlier runs: the one that did the work of
+  # this job on the tree of `main`.
+  actions: read
 
 env:
   # The version of cargo-deny that `scripts/lint.sh` runs. It is part
@@ -51,6 +54,14 @@ jobs:
         shell: bash
         env:
           VAPOR_SCOPE_BEFORE: ${{ github.event.before }}
+          # The caches that this workflow writes on `main`. The files of a
+          # Windows checkout have other line ends, so other hashes: there the
+          # begin of the key has to do.
+          VAPOR_SCOPE_CACHES: |
+            macOS-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+            Linux-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+            Windows-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-
+          GH_TOKEN: ${{ github.token }}
         run: ./scripts/scope.sh lint macos-latest ubuntu-latest windows-latest >> "$GITHUB_OUTPUT"
 
   lint:
@@ -92,7 +103,12 @@ jobs:
           MODE: ${{ needs.scope.outputs[format('{0}-mode', matrix.os)] }}
         run: |
           mode="${MODE:-full}"
+          # Who runs a job again asks for the checks.
+          if [[ "$mode" == tested && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            mode=full
+          fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       # A shell that ends early leaves no mode, and then each step below
       # is left out. That is no pass.
@@ -102,6 +118,15 @@ jobs:
         run: |
           echo "The step before this one wrote no mode. Run the job again." >&2
           exit 1
+
+      # GitHub writes this name into its entry of the run. It is the proof of
+      # what this job worked on, for scripts/scope.sh on `main`.
+      - name: Work on the tree ${{ steps.scope.outputs.tree }}
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        env:
+          TREE: ${{ steps.scope.outputs.tree }}
+        run: '[[ "$TREE" =~ ^[0-9a-f]{40}$ ]]'
 
       - name: Select Xcode
         if: steps.scope.outputs.mode == 'full' && matrix.scope == 'full'
@@ -129,13 +154,6 @@ jobs:
           key: ${{ runner.os }}-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-
-
-      - name: Cache SwiftPM dependencies
-        if: steps.scope.outputs.mode == 'full' && matrix.scope == 'full'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: apps/macos/.build
-          key: ${{ runner.os }}-spm-lint-${{ hashFiles('apps/macos/Package.swift') }}
 
       # A cargo subcommand built from crates.io, not an action. The
       # binary lands in ~/.cargo/bin, which the Rust cache above keeps.

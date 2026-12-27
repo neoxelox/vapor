@@ -9,8 +9,8 @@ on:
 
 permissions:
   contents: read
-  # scripts/scope.sh lists the artifacts of earlier runs: the record
-  # that the same code passed this job.
+  # scripts/scope.sh reads the earlier runs: the record that the same code
+  # passed this job, and the run that did its work on the tree of `main`.
   actions: read
 
 # Inside a reusable-workflow call the `github` context is the caller's,
@@ -29,7 +29,9 @@ jobs:
   # on its system gives `passed`, and the job runs nothing: clippy in
   # `lint` compiles every Rust target of the tree that a rebase made, the
   # macOS `test` job compiles the Swift app and its tests, and `main`
-  # builds and packages the tree at the merge.
+  # builds and packages the tree at the merge. When the pull request did
+  # that on the very tree that `main` gets, the answer there is `tested`,
+  # and the job does nothing.
   scope:
     name: scope
     runs-on: ubuntu-latest
@@ -57,6 +59,14 @@ jobs:
         shell: bash
         env:
           VAPOR_SCOPE_BEFORE: ${{ github.event.before }}
+          # The caches that this workflow writes on `main`. The files of a
+          # Windows checkout have other line ends, so other hashes: there the
+          # begin of the key has to do.
+          VAPOR_SCOPE_CACHES: |
+            macOS-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+            macOS-spm-build-${{ hashFiles('apps/macos/Package.swift') }}
+            Linux-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+            Windows-cargo-build-
           VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/scope.sh build macos-latest ubuntu-latest windows-latest >> "$GITHUB_OUTPUT"
@@ -102,10 +112,11 @@ jobs:
         run: |
           mode="${MODE:-full}"
           # Who runs a job again asks for the tests.
-          if [[ "$mode" == passed && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-            mode=full
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            case "$mode" in passed | tested) mode=full ;; esac
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           echo "record=$RECORD" >> "$GITHUB_OUTPUT"
 
       # A shell that ends early leaves no mode, and then each step below
@@ -116,6 +127,15 @@ jobs:
         run: |
           echo "The step before this one wrote no mode. Run the job again." >&2
           exit 1
+
+      # GitHub writes this name into its entry of the run. It is the proof of
+      # what this job worked on, for scripts/scope.sh on `main`.
+      - name: Work on the tree ${{ steps.scope.outputs.tree }}
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        env:
+          TREE: ${{ steps.scope.outputs.tree }}
+        run: '[[ "$TREE" =~ ^[0-9a-f]{40}$ ]]'
 
       - name: Select Xcode
         if: steps.scope.outputs.mode == 'full' && matrix.scope == 'full'

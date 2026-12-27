@@ -134,7 +134,9 @@ hook").
   the Mac app are in title case, and no tracked file holds an em dash).
   `skip` runs nothing. `passed` is for a push
   that keeps the code of an earlier green run ("A push with the same
-  code", below).
+  code", below). `tested` runs nothing: the pull request did all of the
+  work on the tree that `main` gets ("A merge of a tree that was tested",
+  below).
 - A job with nothing to do on its own system runs on Ubuntu, under its
   own name: `lint (macos-latest)` of a change to documents waits for no
   macOS runner. Those are the scarce ones, and a pull request of
@@ -152,7 +154,7 @@ hook").
 - With no answer from the job `scope`, a job runs in full on the runner
   of its system. A run again of one job does not ask again, because
   GitHub gives it the answer of the first attempt. It always takes the
-  runner of its system, and `passed` becomes `full`.
+  runner of its system, and `passed` and `tested` become `full`.
 - The changed files of a pull request are the difference between the
   merge that the job checks out and the first parent of that merge,
   the base. For a push to `main` they are what came after the commit
@@ -271,8 +273,8 @@ and 7.5 to 9 for `build (macos-latest)`.
   from a fork, from another branch, or from a run that is not a pull
   request run of the job.
 - A release, a tag, and a push to `main` never look for a record. A
-  release and a tag run every step, and a push to `main` runs what its
-  changed files need.
+  release and a tag run every step. A push to `main` runs what its
+  changed files need, unless its tree was tested (below).
 - To get a wrong `passed`, an author must make an earlier run of the
   pull request upload a record for code that it did not test: a
   change to a workflow or a script, in an earlier head. A force push
@@ -280,8 +282,54 @@ and 7.5 to 9 for `build (macos-latest)`.
   pull request keeps the force push and the run of that head. The gain
   is small: `main` runs every test after the merge, so the break shows
   there, at that merge or at the next one that touches code.
-- `release.yml` calls `test.yml`, so it gives that job `actions: read`
-  too. A called workflow cannot ask for more than its caller gives.
+- `release.yml` calls `lint.yml` and `test.yml`, so it gives those jobs
+  `actions: read` too. A called workflow cannot ask for more than its
+  caller gives.
+
+## A merge of a tree that was tested
+
+A pull request that holds all of `main` gives `main` its own tree when it
+merges. Its last run tested exactly that tree, so `lint`, `test`, and
+`build` do not repeat it on `main` (owner, 2026-12-27). Each job gets the
+mode `tested`, runs nothing on Ubuntu, and the summary of the job `scope`
+links the run that did the work. In 40 merges before this rule, `test`
+could have been left out 15 times, `build` 14 times, and `lint` 21 times.
+A full round on `main` takes about 40 minutes of macOS runners, and the
+account has five of them.
+
+The proof is GitHub's own entry of the run, which no job can write
+(`scripts/ran.sh`). An artifact is no proof here: each job of the
+repository can upload one with any name. All of these have to hold, or the
+job runs in full and the log of `scope` says why:
+
+- The push is one commit on the `main` of before, as each merge makes it.
+- The run is a green `pull_request` run of the same workflow, of this
+  repository.
+- In it, the job of this system is green, it ran on a runner of GitHub in
+  the last seven days, and each step of its work ran and is green. A job is
+  green too when it had nothing to do, so its colour says little. A run
+  with the mode `passed` left those steps out, and does not count: `main`
+  tests what a rebase put together, as before.
+- One of these steps is named "Work on the tree" with the tree of the
+  commit on `main`. The job asks git for the tree of its checkout, which is
+  the merge of the pull request into its base, and GitHub writes the name
+  of the step into the entry. So a pull request into another branch, or on
+  an older `main`, counts only when its merge had the same tree.
+- `main` has the caches that the job writes, and the commit changes no file
+  that their keys are made of (`VAPOR_SCOPE_CACHES` in the workflow). A pull
+  request reads the caches of `main`, and only a full run on `main` writes
+  them. On Windows an older cache of the job counts too: its files have
+  other line ends, so Ubuntu cannot calculate the key. When a run on `main`
+  failed before it wrote a new cache, Windows compiles a little more until
+  the next full run.
+
+A person who can push a branch can write a workflow file that names any
+tree. That person can change `scope.sh` too, so the repository trusts
+everybody who can push.
+
+`scripts/ran.sh` lists the steps of the work of each job. A step that runs
+a command and is not in the list fails the test of `scope.sh`, so a new
+check cannot be left out with no notice.
 
 ## Toolchain defaults in CI
 
@@ -326,10 +374,11 @@ and the repository enforces `sha_pinning_required`:
 - `maxim-lobanov/setup-xcode` v1.7.0
 - `actions-rust-lang/setup-rust-toolchain` v1.17.0
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
-  of `lint.yml`, `test.yml`, and `build.yml` has its own word in both
-  keys (`cargo-lint-`, `spm-lint-`, and the same for `test` and
-  `build`), so the three do not overwrite each other inside one
-  release run. The lint key also carries the cargo-deny version,
+  of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
+  Rust key (`cargo-lint-`, and the same for `test` and `build`), and the
+  last two have one in the SwiftPM key (`spm-test-`, `spm-build-`), so
+  they do not overwrite each other inside one release run. `lint` builds
+  no Swift. The lint key also carries the cargo-deny version,
   because the cache holds that binary. The Rust keys follow
   `Cargo.lock`, and in `lint.yml`, `test.yml`, `soak.yml`, and
   `perf.yml` the root `Cargo.toml` too: it holds the profile of the

@@ -91,4 +91,19 @@ sed 's/^run_cases /wait() { builtin wait "$@" || true; return 127; }; &/' "$fixt
 grep -q '^wait()' "$fixture/lost/sample.sh" || fail "the sample keeps its wait"
 check "$fixture/lost"
 
+# A green case that is not in the list makes the run red.
+mkdir "$fixture/unlisted"
+sed 's/^run_cases .*/case_nobody_lists() { :; }\
+run_cases sample "$2" case_green/' "$fixture/sample.sh" >"$fixture/unlisted/sample.sh"
+for name in case_silent_command case_silent_substitution case_assertion case_silent_pipeline case_early_end; do
+  echo "s/^$name() {/un$name() {/"
+done >"$fixture/unlisted/names.sed"
+sed -f "$fixture/unlisted/names.sed" "$fixture/unlisted/sample.sh" >"$fixture/unlisted/one.sh"
+if bash "$fixture/unlisted/one.sh" "$ROOT_DIR/scripts/tests/cases.sh" "$fixture/unlisted" >"$fixture/unlisted/said" 2>&1; then
+  fail "a case that is in no list went by with no notice"
+fi
+said="$(cat "$fixture/unlisted/said")"
+[[ "$said" == "[sample] case_nobody_lists is a case that is not in the list" ]] ||
+  fail "want the one case that is not in the list, got: $said"
+
 echo "[failures-test] OK"
