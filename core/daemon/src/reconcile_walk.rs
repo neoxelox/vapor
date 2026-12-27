@@ -272,6 +272,10 @@ pub struct ReconcileWalker {
     /// compared: the folder would read as two, and a file that the user
     /// removed here as one that left both sides.
     waiting_renames: Vec<[PathBuf; 2]>,
+    /// The names that this device changed and whose move in the cloud is
+    /// out. Both sides can have the new name before the answer is here.
+    /// The rows are under the old one until then, and go to the new one.
+    names_on_their_way: Vec<PathBuf>,
     /// The renames that this walk found and that wait for work, until
     /// the runtime takes them.
     renames_to_wait_for: Vec<WaitingRename>,
@@ -403,6 +407,7 @@ impl ReconcileWalker {
             spelling_waits_here: Vec::new(),
             spelling_verdicts: Vec::new(),
             waiting_renames: Vec::new(),
+            names_on_their_way: Vec::new(),
             found_in_the_cloud: Vec::new(),
             renames_to_wait_for: Vec::new(),
             set_aside_before: std::collections::BTreeSet::new(),
@@ -764,6 +769,12 @@ impl ReconcileWalker {
     /// the walk.
     pub(crate) fn set_waiting_renames(&mut self, renames: Vec<[PathBuf; 2]>) {
         self.waiting_renames = renames;
+    }
+
+    /// The names whose rows stay in the next step of the walk, also when
+    /// neither side has them.
+    pub(crate) fn keep_the_rows_of(&mut self, names: Vec<PathBuf>) {
+        self.names_on_their_way = names;
     }
 
     /// The renames that this walk found and that wait for the work under
@@ -1809,7 +1820,9 @@ impl ReconcileWalker {
             // it another name. Its rows pair the two when the rename in
             // the cloud is reported, and a later walk forgets them.
             let path = directory.join(&name);
-            if crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)? {
+            if self.names_on_their_way.contains(&path)
+                || crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)?
+            {
                 continue;
             }
             // Rows with an id pair the cloud entry of that id, which can

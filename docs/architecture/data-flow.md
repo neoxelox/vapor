@@ -3199,6 +3199,9 @@ a copy of one of its files, made somewhere else, is sent as a new
 file.
 
 The index rows move with the outcome of the move and never before it.
+The cloud can have the entry under its new name before the outcome is
+here. Neither side has the old name then, and a scan keeps the rows under
+it, because they go to the new one.
 The write that records the move also moves the rows and the ids of the
 folders, withdraws the deletions that wait under the old name and the
 uploads that wait under the new one, and queues one comparison of the

@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 One line for each change a user can notice. The detail of each one is
 in its pull request and in the documents under `docs/`.
 
+### Fixed
+
+- An edit in a folder whose name you just changed from `docs` to `Docs` keeps its place. It could become a conflict copy next to the old text, and a file that you removed there could come back.
+
 ## [1.0.0-alpha.2] - 2026-12-27
 
 **Background cloud sync that won't melt your device.**

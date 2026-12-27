@@ -12881,6 +12881,7 @@ impl DaemonRuntime {
             .expect("walker was just ensured");
         walker.set_listings_in_flight(listings);
         walker.set_waiting_renames(self.folder_waits.places());
+        walker.keep_the_rows_of(self.staged_executor.names_with_a_move_that_is_out());
         let done = walker.process(
             self.app.provider_handle(),
             &self.provider_call_mode,
