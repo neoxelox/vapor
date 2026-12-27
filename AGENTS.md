@@ -908,7 +908,9 @@ on every PR (`scripts/scope.sh`, `docs/ci/overview.md`).
 A push that keeps the code of a green run of the same PR, on a `main`
 that changed none of its files of code, does not repeat `test` and
 `build`: `lint` and the macOS `test` job compile the rebased tree, and
-`main` tests and builds it at the merge (owner, 2026-12-05).
+`main` tests and builds it at the merge (owner, 2026-12-05). A merge that
+gives `main` the very tree that the last run of the PR tested in full
+repeats nothing there (owner, 2026-12-27). A release runs everything.
 
 ### 9.6) Flaky-test policy
 

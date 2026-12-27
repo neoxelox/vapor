@@ -220,7 +220,7 @@ new_repo() {
   set -e
   local repo="$fixture/$1"
   mkdir -p "$repo/scripts" "$repo/core" "$repo/docs"
-  cp "$SCOPE" "$ROOT_DIR/scripts/parts.sh" "$repo/scripts/"
+  cp "$SCOPE" "$ROOT_DIR/scripts/parts.sh" "$ROOT_DIR/scripts/ran.sh" "$repo/scripts/"
   git_in "$repo" init --quiet
   # Never go on with a git that looks at another repository: from the
   # fixture, the repository is `.git` right here, and the fixture is
@@ -791,19 +791,334 @@ case_the_runner_of_each_job() {
 }
 
 case_records_of_lint_and_a_push() {
-  local out before ref
+  local out before
   records_repo records-lint-push
   # Lint never takes a pass: its clippy compiles the tree that a rebase
   # made. It does not ask for a record.
   out="$(with_runs lint "$pass")"
   [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "lint took a pass: $out"
 
-  # With no pull request, a pass is never asked for: a push to main and
-  # a tag run in full.
+  # A record counts for a pull request only. A push to main asks for the
+  # runs of the pull requests, and a tag asks for nothing.
   before="$(git_in "$repo" rev-parse HEAD^1)"
-  for ref in refs/heads/main refs/tags/v1.0.0; do
-    out="$(with_runs test "$pass" GITHUB_EVENT_NAME=push GITHUB_REF="$ref" VAPOR_SCOPE_BEFORE="$before")"
-    [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a push to $ref took a pass: $out"
+  out="$(with_runs test "$pass" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main VAPOR_SCOPE_BEFORE="$before")"
+  [[ "$out" == $'mode=full\nrecord=' ]] || fail "a push to main took a record: $out"
+  if grep -q artifacts "$FAKE_GH_LOG"; then fail "a push to main asked for a record"; fi
+  out="$(with_runs test "$pass" GITHUB_EVENT_NAME=push GITHUB_REF=refs/tags/v1.0.0 VAPOR_SCOPE_BEFORE="$before")"
+  [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a tag took a pass: $out"
+}
+
+# A push to `main` whose tree a pull request tested. The repository holds
+# one commit of code on the commit `before`. The fake `gh` has the answers of
+# GitHub in files, and runs the filter of the script on them with `jq`. For
+# a cache it counts the keys of `main` that begin as the one that is asked
+# for. `RUNS` and `JOBS` change an answer, `RAW_JOBS` gives the lines of one,
+# and `FAIL_AT` names the question that gets no answer.
+main_repo() {
+  local name="$1"
+  command -v jq >/dev/null || fail "this test needs jq"
+  fake_gh="$fixture/$name-bin/gh"
+  mkdir -p "$fixture/$name-bin"
+  cat >"$fake_gh" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$2" >>"$FAKE_GH_LOG"
+[[ "$1 $3 $#" == "api --jq 4" ]] || exit 1
+at=repos/example/vapor/actions
+case "$2" in
+  "$at/caches?ref=refs/heads/main&key="*"&per_page=1")
+    question=caches key="${2#*&key=}"
+    key="${key%%&*}"
+    json="{\"total_count\": $(awk -v key="$key" 'index($0, key) == 1' <<<"$MAIN_CACHES" | wc -l)}"
+    ;;
+  "$at/workflows/$WORKFLOW.yml/runs?event=pull_request&status=success&per_page=100")
+    question=runs json="$(jq "${RUNS:-.}" "$ANSWERS/runs.json")"
+    ;;
+  "$at/runs/201/jobs?per_page=100") question=jobs json="$(jq "${JOBS:-.}" "$ANSWERS/jobs.json")" ;;
+  *) question=unknown json="" ;;
+esac
+if [[ "$question" == "${FAIL_AT:-}" || "$question" == unknown ]]; then
+  echo "HTTP 403: Resource not accessible by integration" >&2
+  exit 1
+fi
+if [[ "$question" == jobs && -n "${RAW_JOBS:-}" ]]; then
+  printf '%s\n' "$RAW_JOBS"
+else
+  jq -r "$4" <<<"$json" | { if [[ -n "${CARRIAGE_RETURN:-}" ]]; then sed $'s/$/\r/'; else cat; fi; }
+fi
+FAKE
+  chmod +x "$fake_gh"
+  export FAKE_GH_LOG="$fixture/$name-gh.log" ANSWERS="$fixture/$name-answers"
+  mkdir -p "$ANSWERS"
+
+  repo="$(new_repo "$name")"
+  mkdir -p "$repo/.github/workflows" "$repo/tools/fuzz"
+  echo "name: test" >"$repo/.github/workflows/test.yml"
+  echo "version = 4" | tee "$repo/Cargo.lock" >"$repo/tools/fuzz/Cargo.lock"
+  echo "[workspace]" >"$repo/Cargo.toml"
+  git_in "$repo" add -A
+  git_in "$repo" commit --quiet -m "older"
+  echo "// before" >>"$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "the main of before"
+  echo "// change" >>"$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "code change"
+  main_caches=$'macOS-cargo-test-1f\nmacOS-spm-test-2f\nLinux-cargo-test-3f\nWindows-cargo-test-4f'
+  a_tested_main test
+}
+
+# What GitHub has when a pull request ran `$1` in full on the tree of the
+# newest commit.
+a_tested_main() {
+  local tree began os step steps
+  WORKFLOW="$1"
+  before="$(git_in "$repo" rev-parse HEAD^)"
+  tree="$(git_in "$repo" rev-parse 'HEAD^{tree}')"
+  began="$(jq -nr 'now - 3600 | todate')"
+  jq -n --arg tree "$tree" --arg path ".github/workflows/$WORKFLOW.yml" '{workflow_runs: [
+    {id: 202, head_commit: {tree_id: "another"}, repository: {id: 7}, head_repository: {id: 7}, event: "pull_request", path: $path},
+    {id: 201, head_commit: {tree_id: $tree}, repository: {id: 7}, head_repository: {id: 7}, event: "pull_request", path: $path}
+  ]}' >"$ANSWERS/runs.json"
+  # shellcheck source=scripts/ran.sh
+  source "$ROOT_DIR/scripts/ran.sh"
+  for os in macos ubuntu windows; do
+    steps="Checkout"$'\n'"Work on the tree $tree"
+    while IFS= read -r step; do steps+=$'\n'"$step"; done < <(vapor_work_of "$WORKFLOW" "${os/ubuntu/linux}")
+    jq -n --arg name "$WORKFLOW ($os-latest)" --arg began "$began" --arg steps "$steps" \
+      '{name: $name, status: "completed", conclusion: "success", runner_group_name: "GitHub Actions",
+        started_at: $began, steps: [$steps | split("\n")[] | {name: ., conclusion: "success"}]}'
+  done | jq -s '{total_count: length, jobs: .}' >"$ANSWERS/jobs.json"
+}
+
+# The output of the job on that push. Each case changes one thing.
+on_main() {
+  : >"$FAKE_GH_LOG"
+  run_in "$repo" "$WORKFLOW" "${SYSTEMS:-ubuntu-latest}" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main \
+    GITHUB_REPOSITORY=example/vapor VAPOR_SCOPE_BEFORE="$before" VAPOR_SCOPE_GH="$fake_gh" \
+    VAPOR_SCOPE_CACHES="$main_caches" MAIN_CACHES="$main_caches" WORKFLOW="$WORKFLOW" "$@"
+}
+
+# `$1` says what is not right, and the rest is given to `on_main`.
+expect_full_on_main() {
+  local what="$1" out
+  shift
+  out="$(on_main "$@")"
+  [[ "$out" == $'mode=full\nrecord=' ]] || fail "$what: want mode=full and no record, got $out"
+}
+
+# The job of Linux in the answer about the jobs, for a filter.
+linux='.jobs[] | select(.name | contains("ubuntu"))'
+
+case_main_with_a_tree_that_was_tested() {
+  local out summary workflow
+  main_repo main-tested
+  summary="$fixture/main-tested-summary.md"
+  out="$(on_main GITHUB_STEP_SUMMARY="$summary")"
+  [[ "$out" == $'mode=tested\nrecord=' ]] || fail "a tree that was tested: want mode=tested, got $out"
+  grep -q "https://github.com/example/vapor/actions/runs/201" "$summary" ||
+    fail "the summary does not name the run: $(cat "$summary")"
+
+  # A run of a fork on the same tree is before the one that counts, and
+  # each line ends in a carriage return.
+  out="$(on_main CARRIAGE_RETURN=1 RUNS='.workflow_runs = [(.workflow_runs[1] | .head_repository.id = 9)] + .workflow_runs')"
+  [[ "$out" == $'mode=tested\nrecord=' ]] || fail "lines with a carriage return: want mode=tested, got $out"
+
+  # No job of it waits for a macOS or Windows runner, in each workflow.
+  SYSTEMS="macos-latest ubuntu-latest windows-latest"
+  for workflow in test lint build; do
+    main_caches="${main_caches//-test-/-$workflow-}"
+    a_tested_main "$workflow"
+    expect_runners "a tree that was tested, $workflow" "$(on_main)" \
+      tested:ubuntu-latest tested:ubuntu-latest tested:ubuntu-latest
+    main_caches="${main_caches//-$workflow-/-test-}"
+  done
+}
+
+case_main_with_a_run_that_does_not_count() {
+  main_repo main-runs
+  expect_full_on_main "no run" RUNS='.workflow_runs = []'
+  expect_full_on_main "a run on another tree" RUNS='.workflow_runs[1].head_commit.tree_id = "another"'
+  expect_full_on_main "a run of a fork" RUNS='.workflow_runs[1].head_repository.id = 9'
+  expect_full_on_main "a run of a deleted fork" RUNS='.workflow_runs[1].head_repository = null'
+  expect_full_on_main "a run with no repository" \
+    RUNS='.workflow_runs[1] |= (.repository = null | .head_repository = null)'
+  expect_full_on_main "a run by hand" RUNS='.workflow_runs[1].event = "workflow_dispatch"'
+  expect_full_on_main "a run of another workflow" RUNS='.workflow_runs[1].path = ".github/workflows/lint.yml"'
+  expect_full_on_main "a run with no number" RUNS='.workflow_runs[1].id = null'
+}
+
+case_main_with_a_job_that_did_not_do_its_work() {
+  local step steps
+  main_repo main-jobs
+  expect_full_on_main "no such job" JOBS="del($linux)"
+  expect_full_on_main "a red job" JOBS="($linux).conclusion = \"failure\""
+  expect_full_on_main "a job that still runs" JOBS="($linux) |= (.status = \"in_progress\" | .conclusion = null)"
+  expect_full_on_main "a runner that is not of GitHub" JOBS="($linux).runner_group_name = \"Default\""
+  expect_full_on_main "an answer with no count of the jobs" JOBS='.total_count = null'
+  expect_full_on_main "more jobs than one page holds" JOBS='.total_count = 101'
+  expect_full_on_main "two jobs of one name" JOBS=".jobs += [($linux | .conclusion = \"failure\")]"
+  # Only the red jobs of a run ran again, days after the green ones.
+  expect_full_on_main "a job that is eight days old" JOBS="($linux).started_at = (now - 8 * 86400 | todate)"
+  expect_full_on_main "a job with no time" JOBS="($linux).started_at = null"
+  # The last push of the pull request kept its code, so its run had the mode
+  # `passed`: each job is green, and none did its work on this tree.
+  expect_full_on_main "a run that left the work to an earlier one" \
+    JOBS="($linux).steps[] |= (if .name == \"Checkout\" then . else .conclusion = \"skipped\" end)"
+  # The pull request went into another branch, so its merge was another tree.
+  expect_full_on_main "a job on the tree of another merge" \
+    JOBS="($linux).steps[] |= (.name |= sub(\"Work on the tree .*\"; \"Work on the tree 0123456789abcdef0123456789abcdef01234567\"))"
+  steps="$(vapor_work_of test linux)"$'\n'"Work on the tree $(git_in "$repo" rev-parse 'HEAD^{tree}')"
+  while IFS= read -r step; do
+    expect_full_on_main "the step $step was left out" \
+      JOBS="($linux).steps[] |= (if .name == \"$step\" then .conclusion = \"skipped\" else . end)"
+    expect_full_on_main "the step $step is not there" JOBS="del(($linux).steps[] | select(.name == \"$step\"))"
+    expect_full_on_main "a second step $step was left out" \
+      JOBS="($linux).steps += [{name: \"$step\", conclusion: \"skipped\"}]"
+  done <<<"$steps"
+}
+
+# The question about a job, asked with less than it needs.
+case_a_job_with_no_name_or_no_work() {
+  local -x VAPOR_SCOPE_GH GITHUB_REPOSITORY=example/vapor WORKFLOW=test
+  main_repo ran
+  VAPOR_SCOPE_GH="$fake_gh"
+  vapor_job_did 201 "test (ubuntu-latest)" "Run tests" 2>/dev/null || fail "the job did its work"
+  : >"$FAKE_GH_LOG"
+  if vapor_job_did "" "test (ubuntu-latest)" "Run tests" 2>/dev/null; then fail "a run with no number"; fi
+  if vapor_job_did 201 "" "Run tests" 2>/dev/null; then fail "a job with no name"; fi
+  if vapor_job_did 201 "test (ubuntu-latest)" 2>/dev/null; then fail "a job with no work"; fi
+  [[ ! -s "$FAKE_GH_LOG" ]] || fail "a question with no run, no job, or no work went to GitHub"
+  if vapor_job_did 201 "test (ubuntu-latest)" "Run tests" "" 2>/dev/null; then fail "a step with no name"; fi
+  if vapor_work_of test solaris >/dev/null; then fail "work on no system"; fi
+  if vapor_work_of tset linux >/dev/null; then fail "work of no workflow"; fi
+
+  # A clock that says nothing proves no age.
+  printf '#!/bin/sh\n' >"$fixture/ran-bin/date"
+  chmod +x "$fixture/ran-bin/date"
+  if PATH="$fixture/ran-bin:$PATH" vapor_job_did 201 "test (ubuntu-latest)" "Run tests" 2>/dev/null; then
+    fail "a job counts with no time of now"
+  fi
+}
+
+case_main_that_has_to_run() {
+  local question file
+  main_repo main-runs-itself
+  for question in caches runs jobs; do
+    expect_full_on_main "no answer to the question about the $question" FAIL_AT="$question"
+  done
+  expect_full_on_main "main has no cache" MAIN_CACHES=
+  expect_full_on_main "main has the cache of another key" MAIN_CACHES="${main_caches/cargo-test-3f/cargo-test-9f}"
+  expect_full_on_main "the workflow names no cache" VAPOR_SCOPE_CACHES=
+  expect_full_on_main "the workflow names no cache of this system" VAPOR_SCOPE_CACHES=macOS-cargo-test-1f
+  SYSTEMS=macos-latest expect_full_on_main "main lost one of two caches" MAIN_CACHES="${main_caches/macOS-spm-test-2f/}"
+  expect_full_on_main "a run again" GITHUB_RUN_ATTEMPT=2
+  [[ ! -s "$FAKE_GH_LOG" ]] || fail "a run again asked for an earlier run"
+  expect_full_on_main "no gh" VAPOR_SCOPE_GH="$fixture/no-gh"
+  expect_full_on_main "no repository" GITHUB_REPOSITORY=
+  expect_full_on_main "another branch" GITHUB_REF=refs/heads/other
+  expect_full_on_main "a tag" GITHUB_REF=refs/tags/v1.0.0
+  expect_full_on_main "a run by hand on main" GITHUB_EVENT_NAME=workflow_dispatch
+  expect_full_on_main "no commit of before" VAPOR_SCOPE_BEFORE=
+  expect_full_on_main "the first push of a branch" VAPOR_SCOPE_BEFORE=0000000000000000000000000000000000000000
+  expect_full_on_main "two commits in one push" VAPOR_SCOPE_BEFORE="$(git_in "$repo" rev-parse HEAD~2)"
+
+  # The name of the job holds the runner, and `linux` names none.
+  SYSTEMS=linux expect_full_on_main "a system that is not the runner of a job"
+
+  # The key of a cache changes: only a run on main writes the new one.
+  for file in Cargo.lock tools/fuzz/Cargo.lock Cargo.toml; do
+    echo "# another" >>"$repo/$file"
+    git_in "$repo" commit --quiet -am "another $file"
+    a_tested_main test
+    expect_full_on_main "another $file"
+  done
+  echo "// more" >>"$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "more code"
+  a_tested_main test
+  [[ "$(on_main)" == mode=tested* ]] || fail "one more change of code only is a tree that was tested"
+
+  # A merge commit, with the main of before as one of its two parents.
+  git_in "$repo" checkout --quiet -b side HEAD^
+  echo "side" >"$repo/side.rs"
+  git_in "$repo" add side.rs
+  git_in "$repo" commit --quiet -m "a side"
+  git_in "$repo" checkout --quiet main
+  git_in "$repo" merge --quiet --no-ff -m "a merge" side
+  a_tested_main test
+  expect_full_on_main "a merge commit"
+  before="$(git_in "$repo" rev-parse HEAD^2)"
+  expect_full_on_main "a merge commit whose second parent is the main of before"
+}
+
+# A list of the work that is empty, or a tree that git does not name, proves
+# nothing.
+case_main_with_work_that_is_not_known() {
+  local broken
+  main_repo main-no-work
+  while IFS= read -r broken; do
+    cp "$ROOT_DIR/scripts/ran.sh" "$repo/scripts/ran.sh"
+    echo "$broken" >>"$repo/scripts/ran.sh"
+    expect_full_on_main "with $broken"
+  done <<'BROKEN'
+vapor_work_of() { :; }
+vapor_work_of() { echo "Run tests"; return 1; }
+git() { [[ "$*" == *"{tree}"* ]] || command git "$@"; }
+git() { [[ "$*" != *"{tree}"* ]] && command git "$@"; }
+BROKEN
+  cp "$ROOT_DIR/scripts/ran.sh" "$repo/scripts/ran.sh"
+  [[ "$(on_main)" == mode=tested* ]] || fail "the whole script finds the tree that was tested"
+}
+
+# Each step of a job that runs a command is work, or it is in the list below.
+# So a new one cannot be left out with no notice. The end of a name says that
+# the step is for one system only.
+case_the_list_of_the_work() {
+  local workflow os listed in_the_file no_work names_the_tree="Work on the tree \${{ steps.scope.outputs.tree }}"
+  # shellcheck source=scripts/ran.sh
+  source "$ROOT_DIR/scripts/ran.sh"
+  # What prepares the work, what tells of it, and what another mode does.
+  no_work="Read what this job runs
+Stop with no mode
+$names_the_tree
+Install cargo-deny
+Run the text checks
+Compile the Swift tests (macOS)
+Make a volume in memory for the tests (macOS)
+Take the volume in memory away (macOS)
+Write the record of this pass"
+  for workflow in lint test build; do
+    grep -Fxq "      - name: $names_the_tree" "$ROOT_DIR/.github/workflows/$workflow.yml" ||
+      fail "no step of $workflow.yml names the tree that it works on"
+    for os in macos linux windows; do
+      listed="$(vapor_work_of "$workflow" "$os" | sort)"
+      in_the_file="$(awk -v os="$os" '
+        /^  [a-z]+:$/ { job = $1 }
+        /^      - / { name = "" }
+        /^      - name: / { name = $0; sub(/^      - name: /, "", name) }
+        /^        run: / && job != "scope:" {
+          only = name ~ /\(macOS\)$/ ? "macos" : name ~ /\(Linux\)$/ ? "linux" : name ~ /\(Windows\)$/ ? "windows" : os
+          if (only == os) print (name == "" ? "a step with no name" : name)
+        }' "$ROOT_DIR/.github/workflows/$workflow.yml" | grep -Fxv -e "$no_work" | sort)"
+      [[ -n "$listed" && "$listed" == "$in_the_file" ]] ||
+        fail "the work of $workflow on $os in scripts/ran.sh is not the one in its workflow: [$listed] and [$in_the_file]"
+    done
+  done
+}
+
+# The keys that `scope` asks for are the ones that the steps write. SwiftPM
+# has a cache on macOS only, and a key of Windows ends before its hash.
+case_the_list_of_the_caches() {
+  local workflow system file asked written
+  for workflow in lint test build; do
+    file="$ROOT_DIR/.github/workflows/$workflow.yml"
+    for system in macOS Linux Windows; do
+      asked="$(sed -n "/VAPOR_SCOPE_CACHES: |/,/GH_TOKEN/s/^            $system-/-/p" "$file" | sort)"
+      written="$(sed -n 's/^          key: \${{ runner.os }}//p' "$file" | sort)"
+      case "$system" in
+        Linux) written="$(grep -v '^-spm-' <<<"$written")" ;;
+        Windows) written="$(grep -v '^-spm-' <<<"$written" | sed 's/\${{ hashFiles.*//')" ;;
+      esac
+      [[ -n "$asked" && "$asked" == "$written" ]] ||
+        fail "$workflow.yml asks for other caches of $system than it writes: [$asked] and [$written]"
+    done
   done
 }
 
@@ -845,6 +1160,14 @@ CASES=(
   case_records_that_cannot_be_read
   case_a_shell_that_ends_early
   case_the_runner_of_each_job
+  case_main_with_a_job_that_did_not_do_its_work
+  case_main_that_has_to_run
+  case_main_with_a_run_that_does_not_count
+  case_main_with_a_tree_that_was_tested
+  case_the_list_of_the_work
+  case_the_list_of_the_caches
+  case_main_with_work_that_is_not_known
+  case_a_job_with_no_name_or_no_work
   case_records_of_a_checkout_with_no_code
   case_records_of_lint_and_a_push
   case_core_files_of_the_runtime
