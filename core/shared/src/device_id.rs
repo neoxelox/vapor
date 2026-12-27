@@ -110,9 +110,13 @@ pub fn use_for_process(device_id: &str, stored: bool) {
 /// The device id `vapor.json` holds, without deriving one: `None`
 /// until the daemon's first run has written it.
 pub fn persisted(config_path: &Path) -> Option<String> {
-    read_config_object(config_path)
-        .ok()?
-        .get(constants::config::KEY_DEVICE_ID)?
+    let document = read_config_object(config_path).ok()?;
+    as_an_id(document.get(constants::config::KEY_DEVICE_ID)?)
+}
+
+/// The device id that the value of the key holds.
+pub(crate) fn as_an_id(value: &serde_json::Value) -> Option<String> {
+    value
         .as_str()
         .map(str::trim)
         .filter(|id| !id.is_empty())
