@@ -62,7 +62,12 @@ When the kernel drops events (an inotify queue overflow, an FSEvents
 "must rescan" flag) the watcher emits an `Other` event on the watch
 root and the runtime answers with a whole-scope reconcile, so a burst
 too large for the queue is picked up by the walk instead of being
-lost. A Linux host whose `fs.inotify.max_user_watches` is too small
+lost. One limit stays on macOS: while other programs write very many
+files, FSEvents can lose the events of single files for every program
+that listens, with no flag. Such a change syncs when the file is touched
+again, or with the next whole-scope scan, 24 hours later at most.
+`vapor reconcile`, or Sync Now in the app, reads the whole folder at
+once. A Linux host whose `fs.inotify.max_user_watches` is too small
 for the tree fails to start the watcher with a message naming that
 sysctl. inotify refuses a watch on a folder that the user may not read.
 The watcher leaves that folder out, watches the rest of the tree, and

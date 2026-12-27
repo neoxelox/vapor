@@ -2358,22 +2358,21 @@ mod tests {
         )
         .expect("start watcher");
 
-        let file = watcher.watch_root().join("hello.txt");
-        fs::write(&file, b"payload").expect("write file");
-
-        // Blocking receive with a generous ceiling: the event arrives at
-        // FSEvents latency (typically well under a second); only a real
-        // platform-watcher → bridge → recorder wiring bug exhausts it.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let event = rx
-                .recv_timeout(remaining)
-                .expect("watch event must reach the recorder");
-            if event.path == file {
-                break;
-            }
-        }
+        // A new file each second, until the event of one of them comes. This
+        // test proves the way from the platform watcher over the bridge to the
+        // recorder. While the event service of a Mac is overloaded, it loses the
+        // events of single writes, so one silent write proves no fault here.
+        let mut wrote = Vec::new();
+        let is_heard = (0..60).any(|number| {
+            let file = watcher.watch_root().join(format!("hello-{number}.txt"));
+            fs::write(&file, b"payload").expect("write file");
+            wrote.push(file);
+            let next = Instant::now() + Duration::from_secs(1);
+            let left = || next.saturating_duration_since(Instant::now());
+            std::iter::from_fn(|| rx.recv_timeout(left()).ok())
+                .any(|event| wrote.contains(&event.path))
+        });
+        assert!(is_heard, "no write of 60 reached the recorder");
     }
 
     #[derive(Default)]

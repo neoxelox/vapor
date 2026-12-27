@@ -28241,7 +28241,13 @@ mod tests {
             .state_db_mut()
             .resolve_decision(again.id, "prefer-cloud", after_this_test())
             .expect("answer");
-        tick_for_a_minute(&mut runtime, &clock);
+        // The system can report only now that the cloud file was written.
+        // The provider then waits until that file is quiet, by the real
+        // clock.
+        crate::test_wait::until("the cloud file at its name", || {
+            tick_for_a_minute(&mut runtime, &clock);
+            local.is_file()
+        });
         assert_eq!(std::fs::read(&local).expect("it came"), b"the cloud file");
     }
 
