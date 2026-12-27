@@ -96,6 +96,35 @@ ships unsigned (`AGENTS.md` §7.1).
       it before it goes into an issue. Today a person needs a terminal
       for it. Done when a person can make it with no terminal, and a
       Tier VM scenario presses the button. 2026-12-24.
+- [ ] M3-27 (fault) Show the question of the direction that a profile has now. The daemon
+      is stopped, and a person changes the direction of a profile two times, for example to
+      "Push only" and back to "Pull only". Settings then opens the question of "Push only"
+      for a profile that pulls. Nothing wrong starts: the core compares the answer with the
+      profile, refuses a yes for the other direction, and the app says why. The app takes
+      the first question of a profile by its kind alone (`applyProfileSettings`). Done when
+      it compares the mode, the provider, and the two folders too, and a test has both
+      questions in the list. 2026-12-26.
+- [ ] M3-28 (fault) Name the side of the disk in each question. Two cases say it wrong. A
+      link or a special file on this Mac has the name of a file in a cloud folder on a disk:
+      the button says "Keep the Cloud's File". And a question that shows before the app read
+      the profiles says "On the disk" for Google Drive, until the next read. The words are
+      made in `apps/macos/Sources/VaporShell/QuestionWords.swift`. Done when the app words
+      the answer of the cloud side also in the first case, an unknown provider says "the
+      cloud", and a test has both. 2026-12-26.
+- [ ] M3-29 (fault) Say "This is settled" in Activity only for a question that is settled.
+      When one read of the questions fails, the row of an open question says it until the
+      next good read, 30 seconds at most. A read with no list means "no question" and also
+      "no answer" (`remember` in `AppShellViewModel+Decisions.swift`). Done when the app
+      tells the two apart, and a test lets one read fail. 2026-12-26.
+- [ ] M3-30 (test) Look whether a menu button stays lit after its menu closed: Export in
+      Analytics, and the filter of Activity, when the pointer leaves the button while the
+      menu is open. From reading the code, and nobody saw it. Done when a Tier VM scenario
+      or a manual guest shows the button after the menu closed, and it is repaired if it
+      stays lit. 2026-12-26.
+- [ ] M3-31 (gap) Keep the keys of `state/app.json` that this build does not know, as
+      `vapor.json` does. Today an older build that saves its own keys removes the setting of
+      a later one. Before the first stable release that is allowed (`AGENTS.md` §1.1). Done
+      when a test saves over an unknown key, and the key stays. 2026-12-26.
 - [ ] M5-1 (test) Verify signed + notarized path end-to-end against a
       clean macOS host every release cycle, for the app and for the
       installer. `package.sh` reads the notarization status of each and

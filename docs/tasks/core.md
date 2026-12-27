@@ -331,6 +331,27 @@ device and in a cloud folder on a disk, keeps one for 7 days by default
 (`trash.retentionDays`), and for less time when the disk is full. With
 Vapor's trash off, such a file is gone at once.
 
+- [ ] P-317 (fault) Keep the file that a question about a file against a folder does
+      not name. Seen with the model of Google Drive. The order needs no race:
+      1. `notes.txt` is in sync. In the cloud somebody gives it the name `lib/b`. This
+         device has a folder of that name, with a file that the cloud does not have.
+      2. Vapor asks which of the two stays at `lib/b`. `notes.txt` stays on this device
+         under its old name, because the new name has no room.
+      3. The user keeps the folder. The answer moves the file `lib/b` of the cloud to the
+         trash of Google Drive.
+      4. The next whole scan sees that the object of `notes.txt` is gone, and it moves
+         `notes.txt` to the trash of this device.
+      What a user sees: `notes.txt` is gone on both sides, up to a day after the answer.
+      The question named `lib/b` and never `notes.txt`. The text is in both trashes. With
+      the trash of Vapor off, only the one of Google Drive has it.
+      Seen one time, in a test of another repair. No test forces it yet.
+      The form (coordinator, 2026-12-26): the answer keeps `notes.txt` and sends it up
+      again as a new file. A way to do it: when the answer removes the file of the cloud,
+      the row that has the id of that object at another path goes, and the file there goes
+      up. The move of a file does that already (`send_again_what_lost_its_object`).
+      Done when a test forces the order, red before the repair, and `notes.txt` stands on
+      both sides after the answer; the same with an edit of `notes.txt` that waits, with a
+      cloud folder on a disk, and with the answer that keeps both. 2026-12-26.
 - [ ] P-139 (fault) Keep the cloud copy of a renamed file in the rare
       orders that are left (`docs/architecture/data-flow.md`, "Some cases
       are left"; `core/daemon/src/rule_marks.rs`). The user gives a file
@@ -988,6 +1009,32 @@ Vapor's trash off, such a file is gone at once.
       A way to do it: the join tells the engine which files it moved and cannot find any
       more. The engine then sends the file of this device up again as a new one.
       The owner decides whether this is a limit or work. 2026-12-26.
+- [ ] P-318 (gap) Bring back also the file whose move lands after the join of two
+      folders ended. Google Drive only. Two devices make one new folder at the same moment,
+      and Vapor joins the two: it moves the files of the later folder into the first one.
+      The order:
+      1. Vapor joins its folder into the first one. Another device removes the first one in
+         the same moment.
+      2. The move of one file gets no answer: the connection drops. The request lands some
+         seconds later.
+      3. The join finds the first folder in the trash and brings back what it moved. The
+         one file is still in its old folder, so there is nothing to bring back, and the
+         join ends.
+      4. The late move lands. The file is now in the removed folder, in the trash of Google
+         Drive.
+      5. Vapor takes that for a removal, and the file goes to the trash of this device.
+      What a user sees: one new file is gone from the folder on both sides. It is in the
+      trash of this device for 7 days (`trash.retentionDays`), and `vapor trash restore`
+      brings it back. It is in the trash of Google Drive too.
+      Seen in 1 of 4 602 random programs that force the removal during the join.
+      Two ways to do it. A move with no answer stays open until a look finds its file, and
+      the join does not end before that, also after a stop of the daemon. Or the move puts
+      the note of the join on the file (`vaporJoined`), and a file with that note in the
+      trash is no evidence of a removal. The second one needs no limit in time. A file that
+      a person removed by itself (`explicitlyTrashed`) stays removed.
+      Done when a test removes the first folder during the join, drops the answer of one
+      move, lets that move land after the join ended, and the file stands on both sides; the
+      same with a stop of the daemon in between. 2026-12-26.
 - [ ] P-312 (fault) A save goes along with an older file of the same name and the
       same text. The user has `new.txt` in sync. Somebody gives the name to an
       older file in the web page of Google Drive, so two objects have it, and
@@ -2933,6 +2980,17 @@ Vapor's trash off, such a file is gone at once.
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
+- [ ] TR-32 (test) Run `./scripts/perf.sh` with no provider as a leg of
+      `./scripts/release.sh`, before the leg of the scenarios. The gate runs
+      only the Google Drive cases of it. The property tests at 4 000
+      cases, the whole table of what both sides did at one folder, and the
+      soak cell of `perf.sh` run in CI, after the tag is pushed, and a pushed tag
+      does not move. So the tag `v1.0.0-alpha.1` has no release: that
+      table was red in its run, after a gate with no red leg. With no
+      `--budgets` the leg gates none of its latency figures, and it needs
+      no link. Done when a gate runs the leg, a red part of it ends the
+      gate, and `docs/operations/release-process.md` names it in the list
+      of the legs. 2026-12-27.
 
 ## Backlog
 
