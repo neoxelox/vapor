@@ -68,7 +68,7 @@ Available now:
 - ⏮️ **Offline catch-up.** Edits, renames, and deletions made while Vapor was off sync at the next start.
 - 🔀 **Sync modes.** Two-way, or a one-way mirror for backups, which runs only after you confirm it.
 - 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall`, or Uninstall Vapor… in Settings, takes Vapor off a Mac again, and leaves your folders alone.
-- 🚪 **First-run setup.** The first start of the Mac app opens a short setup: the cloud, the sign-in, the two folders, and start at login. Nothing lands on your Mac until you press Start, and the same window adds another profile.
+- 🚪 **First-run setup.** The first start of the Mac app opens a short setup: the cloud, the sign-in, the two folders, and start at login. Nothing lands on your Mac until you press Start Syncing, and the same window adds another profile.
 - 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.
 - 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add Profile… in the Mac app, or `vapor profiles add`). The Mac app gives each one a colour of its own, shows one at a time, and can pause one while the rest go on. Its Settings rename a profile, turn it off, switch its mode, move it to other folders or to another cloud, sign it out, or remove it.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
