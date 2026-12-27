@@ -402,9 +402,9 @@ pub mod config {
     /// `user_activity::*`.
     pub const KEY_USER_ACTIVITY: &str = "userActivity";
 
-    /// Keys a running daemon applies within one poll interval of the
-    /// file changing, without a restart. The CLI tells the user which
-    /// class a key falls in after `config set`.
+    /// Keys a running daemon applies at its first tick after the file
+    /// changed, without a restart. The CLI tells the user which class a
+    /// key falls in after `config set`.
     pub const LIVE_RELOAD_KEYS: &[&str] = &[
         KEY_USE_GITIGNORE,
         KEY_USE_VAPORIGNORE,
@@ -1993,9 +1993,11 @@ pub mod engine {
     /// this many times in a row is failed as transient, so a misbehaving
     /// endpoint cannot spin a worker at full speed forever.
     pub const MAX_ZERO_PROGRESS_TRANSFER_STEPS: u32 = 8;
-    /// How often the daemon stats `vapor.json` for a change. One stat
-    /// per second is the cost of settings that apply without a restart.
-    pub const CONFIG_RELOAD_POLL_MILLIS: u64 = 1_000;
+    /// How long `vapor.json` is gone or empty before that counts as what
+    /// the user did, and not as a file that is being written.
+    pub const CONFIG_GONE_WAIT_MILLIS: u64 = 1_000;
+    /// How often the daemon looks for orders to remove a profile.
+    pub const REMOVAL_LOOK_MILLIS: u64 = 1_000;
     pub const STARTUP_RECONSTRUCTION_BARRIER_DEADLINE_MILLIS: u64 = 60_000;
     /// A profile that the runtime suspended (a panic, repeated tick
     /// errors) is composed again after these waits; the last one

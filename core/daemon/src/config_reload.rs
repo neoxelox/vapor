@@ -6,13 +6,15 @@
 //! and rules, the timeline length, and who counts as a user at the
 //! device. Those are
 //! `constants::config::LIVE_RELOAD_KEYS`, and the multi-profile runtime
-//! applies them within one poll interval of the file changing. So is
+//! applies them at the first tick after the file changed. So is
 //! the profile set: a profile that joins is composed and one that
 //! leaves ends, and a profile whose roots, provider, or sync direction
 //! changed ends and is composed again. Only `deviceId` waits for a
 //! restart, and status reports it as `restartRequired` until then.
 //!
-//! The poll is one `stat` per second. A file that does not parse is
+//! The poll is one `stat` per tick, before a profile does any work, so
+//! no work of a tick runs under settings that the user changed before
+//! it. An idle daemon ticks once a second. A file that does not parse is
 //! reported and left alone: the daemon keeps the configuration it last
 //! applied rather than dropping to defaults because of a typo. A file
 //! that parses with some bad keys still applies its valid keys; a key
@@ -101,11 +103,9 @@ pub struct ConfigReloader {
     /// and op-ids, so a new one waits for a restart.
     started_device_id: Option<String>,
     read: Arc<ReadVersion>,
-    /// The last poll found the file gone or empty and did not act on
-    /// it yet.
-    saw_gone: bool,
-    last_poll: Option<Instant>,
-    poll_interval: Duration,
+    /// When a poll first found the file gone or empty, while none acted
+    /// on it yet.
+    gone_since: Option<Instant>,
 }
 
 /// The modification time and the length of a file, or `None` when
@@ -145,9 +145,7 @@ impl ConfigReloader {
             }),
             started_device_id: vapor_shared::device_id::persisted(path),
             applied,
-            saw_gone: false,
-            last_poll: None,
-            poll_interval: Duration::from_millis(constants::engine::CONFIG_RELOAD_POLL_MILLIS),
+            gone_since: None,
         }
     }
 
@@ -159,36 +157,37 @@ impl ConfigReloader {
         &self.path
     }
 
+    /// Whether the last poll found the file gone or empty and left it for
+    /// a later one.
+    pub fn waits_for_the_file(&self) -> bool {
+        self.gone_since.is_some()
+    }
+
     pub fn read_version(&self) -> Arc<ReadVersion> {
         self.read.clone()
     }
 
     /// Returns the change and the freshly loaded configuration when the
-    /// file changed since the last poll and parses. Rate-limited to one
-    /// `stat` per poll interval.
+    /// file changed since the last poll and parses. One `stat`.
     pub fn poll(&mut self, now: Instant) -> Option<(ConfigChange, VaporConfig)> {
-        if self
-            .last_poll
-            .is_some_and(|last| now.saturating_duration_since(last) < self.poll_interval)
-        {
-            return None;
-        }
-        self.last_poll = Some(now);
         let stamp = file_stamp(&self.path);
         if stamp == *self.read.stamp() {
-            self.saw_gone = false;
+            self.gone_since = None;
             return None;
         }
         // A file that is gone or empty names no profile, and the daemon
         // then ends every profile that runs. A writer that truncates
         // the file and then writes it shows the same for a moment, so
-        // this state counts only when the next poll finds it again.
-        let gone = stamp.is_none_or(|(_, length)| length == 0);
-        if gone && !self.saw_gone {
-            self.saw_gone = true;
-            return None;
+        // this state counts only when it lasts. Two ticks can be a few
+        // milliseconds apart, so the clock says how long it lasted.
+        if stamp.is_none_or(|(_, length)| length == 0) {
+            let since = *self.gone_since.get_or_insert(now);
+            let wait = Duration::from_millis(constants::engine::CONFIG_GONE_WAIT_MILLIS);
+            if now.saturating_duration_since(since) < wait {
+                return None;
+            }
         }
-        self.saw_gone = false;
+        self.gone_since = None;
         *self.read.stamp() = stamp;
         let loaded = load_from(&self.path);
         if loaded.unreadable {
@@ -308,20 +307,23 @@ mod tests {
             "a change is reported once"
         );
 
-        // Same length, later mtime: still a change. Inside the poll
-        // interval nothing is even stat-ed.
+        // Same length, later mtime: still a change, and the next poll
+        // sees it, however soon it comes.
         write_at(
             &path,
             "{\"timelineLimit\": 43}\n",
             epoch + Duration::from_secs(20),
         );
-        assert!(reloader.poll(start + Duration::from_secs(4)).is_none());
-        assert!(reloader.poll(start + Duration::from_secs(6)).is_some());
+        assert!(reloader.poll(start + Duration::from_secs(4)).is_some());
 
         // A file that fails to load leaves the applied config alone.
         write_at(&path, "{ not json", epoch + Duration::from_secs(30));
         assert!(reloader.poll(start + Duration::from_secs(8)).is_none());
         assert_eq!(reloader.applied().timeline_limit, 43);
+        assert!(
+            reloader.read_version().is_current(),
+            "that version is read, so the next tick does not warn again"
+        );
     }
 
     #[test]
@@ -393,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_empty_for_one_poll_changes_nothing() {
+    fn a_file_that_is_empty_for_a_moment_changes_nothing() {
         let temp = tempfile::TempDir::new().expect("temp");
         let path = temp.path().join("vapor.json");
         let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -405,10 +407,18 @@ mod tests {
 
         // A writer truncated the file and has not written it yet.
         write_at(&path, "", epoch + Duration::from_secs(10));
-        assert!(
-            reloader.poll(start + Duration::from_secs(2)).is_none(),
-            "an empty file seen one time is a file that is being written"
-        );
+        for millis in [2_000, 2_010, 2_999] {
+            assert!(
+                reloader
+                    .poll(start + Duration::from_millis(millis))
+                    .is_none(),
+                "a file that is empty for a moment is a file that is being written"
+            );
+            assert!(
+                !reloader.read_version().is_current(),
+                "what waits for the settings goes on waiting"
+            );
+        }
         write_at(&path, with_roots, epoch + Duration::from_secs(11));
         assert!(
             reloader.poll(start + Duration::from_secs(4)).is_none(),
@@ -420,7 +430,7 @@ mod tests {
         assert!(reloader.poll(start + Duration::from_secs(6)).is_none());
         let (change, _) = reloader
             .poll(start + Duration::from_secs(8))
-            .expect("the second look acts on it");
+            .expect("a file that stays empty counts");
         assert_eq!(
             change.live,
             vec![
@@ -526,8 +536,8 @@ mod tests {
         let mut reloader = ConfigReloader::new(&path, applied, stamp);
         let start = Instant::now();
 
-        // As at any later poll, a file that is gone counts at the second
-        // look.
+        // As at any later poll, a file that is gone counts when it stays
+        // gone.
         assert!(reloader.poll(start).is_none());
         let (change, _) = reloader
             .poll(start + Duration::from_secs(2))

@@ -73,6 +73,11 @@ setting changed in one place survives a save in another.
 
 `vapor config set` prints which case applies to the key it changed.
 
+A setting that applies while the daemon runs holds for all work that
+starts after the change. So you can pause, set another mode or a new
+ignore rule, and resume at once. An upload that already runs goes to
+its end.
+
 ## Keys
 
 ### `autoLaunch`
