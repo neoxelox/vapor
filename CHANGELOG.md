@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 One line for each change a user can notice. The detail of each one is
 in its pull request and in the documents under `docs/`.
 
+### Fixed
+
+- A file that you delete or rename in a folder stays deleted or renamed when you and another device both moved that folder back a moment before. The file could come back, or be there under both names.
+
 ## [1.0.0-alpha.1] - 2026-12-27
 
 **Background cloud sync that won't melt your device.**

@@ -12857,3 +12857,61 @@ fn a_mirror_keeps_the_files_of_the_second_folder_of_a_name() {
         assert_eq!(run.drive.book().at(own), Some(first), "{mode:?}");
     }
 }
+
+/// The user gives a folder another name, and removes or renames a file in it while Google Drive
+/// still works on that move. They can also take the folder back in that time. What they did with
+/// the file stands.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn what_the_user_does_in_a_folder_while_google_drive_moves_it_stands() {
+    let mut wrong = String::new();
+    for is_back in [false, true] {
+        for renames in [false, true] {
+            for (before_ms, after_ms) in [(0, 0), (1_000, 5_000)] {
+                let case = format!("back {is_back}, renames {renames}, {before_ms}+{after_ms} ms");
+                let mut run = Run::in_sync();
+                let folder = run.drive.book().at("src").expect("the folder");
+                let change = format!("PATCH files/{folder}");
+                let gives = |from: &str, to: &str| Step::Rename(from.to_string(), to.to_string());
+                run.step(Who::Here, &gives("src", "moved"));
+                run.reaches(&change, None, 250);
+                let held = run.waiting(&change);
+                let goes_on = |run: &mut Run, ms: u64| {
+                    let until = run.device.now_ms + ms;
+                    while run.device.now_ms < until {
+                        run.let_others_go(Some(held), None);
+                        if !run.waits_for_a_worker(Some(held)) {
+                            run.tick(250);
+                        }
+                    }
+                };
+                goes_on(&mut run, before_ms);
+                let place = if is_back { "src" } else { "moved" };
+                if is_back {
+                    run.step(Who::Here, &gives("moved", "src"));
+                }
+                let (old, new) = (format!("{place}/util.rs"), format!("{place}/new.rs"));
+                match renames {
+                    true => run.step(Who::Here, &gives(&old, &new)),
+                    false => run.step(Who::Here, &Step::Remove(old.clone())),
+                }
+                goes_on(&mut run, after_ms);
+                run.let_go(held, Fault::None);
+                run.run_for(60_000);
+                run.rest(&case);
+                let (here, there) = run.both_sides();
+                let has = |files: &Files, name: &str| files.iter().any(|(path, _)| path == name);
+                let of_the_folder =
+                    |name: &str| ["moved", "src"].map(|folder| format!("{folder}/{name}"));
+                let is_right = here == there
+                    && !of_the_folder("util.rs").iter().any(|old| has(&here, old))
+                    && has(&here, &new) == renames
+                    && has(&here, &format!("{place}/main.rs"));
+                if !is_right {
+                    wrong += &format!("\n{case}: here {here:?}, in the cloud {there:?}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
