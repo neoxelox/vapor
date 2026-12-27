@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use vapor_shared::config::{VaporConfig, load_from};
+use vapor_shared::config::{VaporConfig, VaporConfigLoadResult, load_from};
 use vapor_shared::constants;
 
 use crate::logging;
@@ -103,9 +103,11 @@ pub struct ConfigReloader {
     /// and op-ids, so a new one waits for a restart.
     started_device_id: Option<String>,
     read: Arc<ReadVersion>,
-    /// When a poll first found the file gone or empty, while none acted
-    /// on it yet.
-    gone_since: Option<Instant>,
+    /// The file that a poll found gone or empty, and when one first did,
+    /// while none acted on it yet.
+    gone_since: Option<(FileStamp, Instant)>,
+    /// The last poll read the file in the middle of a save.
+    is_being_saved: bool,
 }
 
 /// The modification time and the length of a file, or `None` when
@@ -146,6 +148,7 @@ impl ConfigReloader {
             started_device_id: vapor_shared::device_id::persisted(path),
             applied,
             gone_since: None,
+            is_being_saved: false,
         }
     }
 
@@ -157,10 +160,10 @@ impl ConfigReloader {
         &self.path
     }
 
-    /// Whether the last poll found the file gone or empty and left it for
-    /// a later one.
+    /// Whether the last poll found the file gone, empty, or in the middle
+    /// of a save, and left it for a later one.
     pub fn waits_for_the_file(&self) -> bool {
-        self.gone_since.is_some()
+        self.is_being_saved || self.gone_since.is_some()
     }
 
     pub fn read_version(&self) -> Arc<ReadVersion> {
@@ -168,20 +171,48 @@ impl ConfigReloader {
     }
 
     /// Returns the change and the freshly loaded configuration when the
-    /// file changed since the last poll and parses. One `stat`.
+    /// file changed since the last poll and parses. One `stat`, and one
+    /// more for a file that changed.
     pub fn poll(&mut self, now: Instant) -> Option<(ConfigChange, VaporConfig)> {
+        self.poll_with(now, load_from)
+    }
+
+    /// [`Self::poll`] with the read of the file.
+    fn poll_with(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce(&Path) -> VaporConfigLoadResult,
+    ) -> Option<(ConfigChange, VaporConfig)> {
         let stamp = file_stamp(&self.path);
         if stamp == *self.read.stamp() {
+            self.gone_since = None;
+            self.is_being_saved = false;
+            return None;
+        }
+        let loaded = read(&self.path);
+        // A writer can change the file after the look above. What was read is
+        // then neither of the two files, or a part of one. It counts for
+        // nothing, and the next poll reads the file again.
+        self.is_being_saved = file_stamp(&self.path) != stamp;
+        if self.is_being_saved {
             self.gone_since = None;
             return None;
         }
         // A file that is gone or empty names no profile, and the daemon
         // then ends every profile that runs. A writer that truncates
         // the file and then writes it shows the same for a moment, so
-        // this state counts only when it lasts. Two ticks can be a few
-        // milliseconds apart, so the clock says how long it lasted.
-        if stamp.is_none_or(|(_, length)| length == 0) {
-            let since = *self.gone_since.get_or_insert(now);
+        // this state counts only when it lasts. The text says that it is
+        // empty, and not the length: a coarse file time can hide a
+        // truncation from both looks. Two ticks can be a few milliseconds
+        // apart, so the clock says how long it lasted. An idle daemon has
+        // a second between two ticks, and the file can have had a text in
+        // that time. So it has to be the same empty file.
+        if loaded.empty || loaded.missing {
+            let since = match self.gone_since {
+                Some((seen, since)) if seen == stamp => since,
+                _ => now,
+            };
+            self.gone_since = Some((stamp, since));
             let wait = Duration::from_millis(constants::engine::CONFIG_GONE_WAIT_MILLIS);
             if now.saturating_duration_since(since) < wait {
                 return None;
@@ -189,7 +220,6 @@ impl ConfigReloader {
         }
         self.gone_since = None;
         *self.read.stamp() = stamp;
-        let loaded = load_from(&self.path);
         if loaded.unreadable {
             logging::warning(
                 "Configuration file changed but does not parse; keeping the applied configuration",
@@ -214,7 +244,7 @@ impl ConfigReloader {
             fresh.take_key_from(&self.applied, key);
         }
         let mut change = diff(&self.applied, &fresh);
-        if vapor_shared::device_id::persisted(&self.path) != self.started_device_id {
+        if loaded.device_id != self.started_device_id {
             change.restart.push(constants::config::KEY_DEVICE_ID);
         }
         if change.is_empty() {
@@ -438,6 +468,133 @@ mod tests {
                 constants::config::KEY_CLOUD_ROOT
             ]
         );
+    }
+
+    const SETTINGS: &str = "{\"localRoot\": \"/a\", \"cloudRoot\": \"/b\", \"deviceId\": \"mac-studio\", \"timelineLimit\": 41}\n";
+
+    /// A reloader that applied [`SETTINGS`], and the folder and the path of its file.
+    fn with_settings() -> (tempfile::TempDir, PathBuf, ConfigReloader) {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        write_at(&path, SETTINGS, at_second(0));
+        let (applied, stamp) = load(&path);
+        let reloader = ConfigReloader::new(&path, applied, stamp);
+        (temp, path, reloader)
+    }
+
+    fn at_second(second: u64) -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + second)
+    }
+
+    /// The look before the read finds the whole file. Then a program saves it
+    /// again, by a truncation and a write, and the read is somewhere in that.
+    #[test]
+    fn a_save_during_the_read_changes_nothing() {
+        let (_temp, path, mut reloader) = with_settings();
+        let [first, second] = ["42", "43"].map(|limit| SETTINGS.replace("41", limit));
+        let start = Instant::now();
+        let saved = at_second(10);
+
+        // The read comes before the truncation or after it. After the read, the
+        // file is empty still, or it has the text of the save. The last save has
+        // the time and the length of the file before, as on a volume with coarse
+        // times.
+        for (tenths, reads_it_empty, text, time) in [
+            (1, false, "", at_second(11)),
+            (2, false, second.as_str(), at_second(11)),
+            (3, true, "", at_second(11)),
+            (4, true, second.as_str(), at_second(11)),
+            (5, true, second.as_str(), saved),
+        ] {
+            write_at(&path, &first, saved);
+            let found = reloader.poll_with(start + Duration::from_millis(100 * tenths), |path| {
+                let whole = load_from(path);
+                std::fs::write(path, "").expect("a truncation");
+                let loaded = if reads_it_empty {
+                    load_from(path)
+                } else {
+                    whole
+                };
+                write_at(path, text, time);
+                loaded
+            });
+            let case = format!("reads it empty {reads_it_empty}, then [{text}]");
+            assert!(found.is_none(), "{case}: a save says nothing");
+            assert!(
+                !reloader.read_version().is_current() && reloader.waits_for_the_file(),
+                "{case}: what waits for the settings goes on waiting"
+            );
+        }
+
+        // The save is over, and the next look finds the file as the last one did.
+        // The settings and the id are of one text: another id that comes right
+        // after the read is no news of that text.
+        let (change, fresh) = reloader
+            .poll_with(start + Duration::from_millis(600), |path| {
+                let loaded = load_from(path);
+                write_at(path, &second.replace("studio", "folder"), saved);
+                loaded
+            })
+            .expect("the save counts");
+        assert_eq!(change.live, vec![constants::config::KEY_TIMELINE_LIMIT]);
+        assert_eq!(fresh.timeline_limit, 43);
+        assert!(change.restart.is_empty(), "the device has its id still");
+        assert!(reloader.read_version().is_current() && !reloader.waits_for_the_file());
+    }
+
+    /// The second that an empty file has to last begins again when the file had
+    /// a text in between, also when nobody could read it.
+    #[test]
+    fn an_empty_file_counts_from_the_last_time_that_it_had_a_text() {
+        let (_temp, path, mut reloader) = with_settings();
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+
+        write_at(&path, "", at_second(1));
+        assert!(reloader.poll(at(0)).is_none(), "empty for the first time");
+        write_at(&path, SETTINGS, at_second(2));
+        let found = reloader.poll_with(at(900), |path| {
+            let loaded = load_from(path);
+            write_at(path, "", at_second(3));
+            loaded
+        });
+        assert!(found.is_none(), "a save during the read");
+        for millis in [1_000, 1_900, 1_999] {
+            assert!(reloader.poll(at(millis)).is_none(), "{millis} ms");
+        }
+        // Two saves, and no poll between the truncation of the first one and
+        // the one of the second.
+        write_at(&path, "", at_second(4));
+        assert!(reloader.poll(at(2_000)).is_none(), "another empty file");
+
+        // The file is back as the daemon read it, with nothing to apply: after
+        // an empty one, and after a save during a read.
+        write_at(&path, SETTINGS, at_second(0));
+        assert!(reloader.poll(at(2_500)).is_none());
+        assert!(!reloader.waits_for_the_file(), "the settings are there");
+        write_at(&path, SETTINGS, at_second(5));
+        let found = reloader.poll_with(at(2_600), |path| {
+            write_at(path, SETTINGS, at_second(0));
+            load_from(path)
+        });
+        assert!(found.is_none() && reloader.waits_for_the_file());
+        assert!(reloader.poll(at(2_700)).is_none());
+        assert!(!reloader.waits_for_the_file(), "the settings are there");
+
+        write_at(&path, "", at_second(4));
+        assert!(reloader.poll(at(3_000)).is_none(), "empty again");
+        assert!(reloader.poll(at(4_000)).is_some(), "empty for a second");
+    }
+
+    /// A file with a line break and nothing else has a length, and no settings.
+    #[test]
+    fn a_file_with_blanks_only_is_an_empty_one() {
+        let (_temp, path, mut reloader) = with_settings();
+        let start = Instant::now();
+        write_at(&path, " \n", at_second(1));
+        assert!(reloader.poll(start).is_none() && reloader.waits_for_the_file());
+        assert!(reloader.poll(start + Duration::from_secs(1)).is_some());
+        assert!(reloader.read_version().is_current() && !reloader.waits_for_the_file());
     }
 
     #[test]

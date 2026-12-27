@@ -12,6 +12,7 @@ in its pull request and in the documents under `docs/`.
 ### Fixed
 
 - An edit in a folder whose name you just changed from `docs` to `Docs` keeps its place. It could become a conflict copy next to the old text, and a file that you removed there could come back.
+- Sync no longer stops for a moment, with a warning about `deviceId` in the log, when another program saves `vapor.json` at the moment that Vapor reads it.
 
 ## [1.0.0-alpha.2] - 2026-12-27
 

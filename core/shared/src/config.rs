@@ -470,6 +470,9 @@ pub struct VaporConfigLoadResult {
     /// There is no file: a fresh install, or one whose file is gone at
     /// this moment.
     pub missing: bool,
+    /// The `deviceId` in the same text that `config` comes from. A second
+    /// read of the file can find another text.
+    pub device_id: Option<String>,
 }
 
 impl VaporConfigLoadResult {
@@ -720,6 +723,7 @@ fn config_from_object(map: &serde_json::Map<String, serde_json::Value>) -> Vapor
         unreadable: false,
         empty: false,
         missing: false,
+        device_id: (map.get(keys::KEY_DEVICE_ID)).and_then(crate::device_id::as_an_id),
     }
 }
 
