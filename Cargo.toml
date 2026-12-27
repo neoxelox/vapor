@@ -21,7 +21,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 # No crate here goes to crates.io: Vapor ships as binaries.
 publish = false
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 
 # Shared external dependencies are pinned once here and inherited via
 # `{ workspace = true }` in each member crate, so a version bump lands in

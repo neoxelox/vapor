@@ -9,22 +9,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 One line for each change a user can notice. The detail of each one is
 in its pull request and in the documents under `docs/`.
 
-### Fixed
-
-- A file that you delete or rename in a folder stays deleted or renamed when you and another device both moved that folder back a moment before. The file could come back, or be there under both names.
-- A change of the settings now holds for everything that comes after it, also in the first second: a mirror that you set to `two-way` no longer overwrites a file that you edited, and a file that a new ignore rule hides no longer goes to the cloud.
-
-## [1.0.0-alpha.1] - 2026-12-27
+## [1.0.0-alpha.2] - 2026-12-27
 
 **Background cloud sync that won't melt your device.**
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/neoxelox/vapor/v1.0.0-alpha.1/assets/github/vapor-home-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/neoxelox/vapor/v1.0.0-alpha.1/assets/github/vapor-home-light.png">
-  <img src="https://raw.githubusercontent.com/neoxelox/vapor/v1.0.0-alpha.1/assets/github/vapor-home-light.png" alt="Home in the Mac app: the flame, the state, and the two folders" width="820">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/neoxelox/vapor/v1.0.0-alpha.2/assets/github/vapor-home-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/neoxelox/vapor/v1.0.0-alpha.2/assets/github/vapor-home-light.png">
+  <img src="https://raw.githubusercontent.com/neoxelox/vapor/v1.0.0-alpha.2/assets/github/vapor-home-light.png" alt="Home in the Mac app: the flame, the state, and the two folders" width="820">
 </picture>
 
-Vapor keeps the folder on your Mac and the folder in the cloud in step. It works with Google Drive, and with a folder on another disk or on a network share. This is the first version that syncs: `0.2.0-alpha.3` moved no file.
+Vapor keeps the folder on your Mac and the folder in the cloud in step. It works with Google Drive, and with a folder on another disk or on a network share. This is the first version that syncs: `0.2.0-alpha.3` moved no file. `1.0.0-alpha.1` was never published, because its last tests found a fault.
 
 ### New since 0.2.0-alpha.3
 
@@ -40,7 +35,7 @@ Vapor keeps the folder on your Mac and the folder in the cloud in step. It works
 - **Use a test folder with copies of your files.** This is an alpha. The Finder shows it as 1.0.0, and `vapor --version` shows the full version.
 - The installer is not signed, so macOS stops it. Allow it under System Settings > Privacy & Security > Open Anyway.
 - Google Drive works only for accounts on Vapor's test list, and each sign-in ends after 7 days. Sync then waits, and goes on after Sign In in the app.
-- Folders such as `node_modules`, `build`, and `dist` do not sync by default, and `.env` files do ([ignore rules](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.1/docs/product/ignore-rules.md)). Symbolic links, empty folders, and Finder tags never sync ([what syncs](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.1/docs/product/what-syncs.md)).
+- Folders such as `node_modules`, `build`, and `dist` do not sync by default, and `.env` files do ([ignore rules](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.2/docs/product/ignore-rules.md)). Symbolic links, empty folders, and Finder tags never sync ([what syncs](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.2/docs/product/what-syncs.md)).
 - When something is wrong, run `vapor report` in a terminal. It writes a folder with the settings, the logs, and the state, and puts codes in place of your file names. A few names can stay, so read it before you add it to an [issue](https://github.com/neoxelox/vapor/issues).
 
 ### Known limits
@@ -49,7 +44,8 @@ When a file or a text is missing, press Sync Now in the app or run `vapor reconc
 
 - **Two devices that change one folder in the same seconds:** when one of them gives the folder another name or place, a file can be missing here, or stay in the old folder too. It is in the cloud. Sync Now puts it right, and so does the full scan that runs once a day.
 - **A file that you delete can come back** when another device gives its folder another name or place at that moment. Delete it again.
-- **A one-way mirror** makes the other side equal. It asks before it starts. What it overwrites is gone for good.
+- **A one-way mirror** makes the other side equal. It asks before it starts. What it overwrites is gone for good. A pause does not stop a transfer that runs: it can still replace a file that you save after the pause.
+- **While other programs write very many files,** macOS can fail to tell Vapor about a file that you changed. That file syncs when you change it again or press Sync Now, and otherwise with the full scan that runs once a day.
 - **Network shares, exFAT, and FAT32:** when another device or program saves a file in the instant in which Vapor writes one with that name, one of the two is lost. The instant is some milliseconds long, and longer on a slow network. Vapor has no copy of the lost one.
 - **Sync with a folder on such a disk:** another device replaces a folder with a new one of the same name while Vapor is off, and you put a backup at its place here. A file of the backup can then get the text of the new one. The old text is still in your backup.
 - **Google Drive, and two folders or two files with one name in one folder:** Google Drive allows that, and your Mac does not. Vapor syncs the one that was made first. The files of the other one stay on your Mac, an edit of them waits, and Vapor asks you to rename one of the two in Google Drive. With a free name both sync again, within a minute or two. When both folders have a file of one name with different texts, both texts stay, as two files.
@@ -90,7 +86,7 @@ Each one needs several things to come together, most of them in the same moment.
 | A file whose name starts with `._` comes into a folder at the moment in which Vapor removes that folder. | The file is gone. macOS removes it with the folder. | Nothing brings it back. |
 | In the first 15 seconds after the setup you copy the folder that Vapor syncs with to a disk of another kind, and Vapor is off at that time. | A file can be missing, or have the text of another one. | Take it from the folder that you copied. |
 
-In other rare cases a file that you removed comes back. Remove it again: that is enough in almost every case. Or a conflict copy appears that nobody needs, or a question stays open for up to a day when there is nothing left to decide. No text is lost then. The [list of tasks](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.1/docs/tasks/core.md#after-the-first-release) has these cases too.
+In other rare cases a file that you removed comes back. Remove it again: that is enough in almost every case. Or a conflict copy appears that nobody needs, or a question stays open for up to a day when there is nothing left to decide. No text is lost then. The [list of tasks](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.2/docs/tasks/core.md#after-the-first-release) has these cases too.
 
 </details>
 
@@ -227,7 +223,7 @@ In other rare cases a file that you removed comes back. Remove it again: that is
 - The soak has a load `person`: short stories of what somebody does with files on two devices (save, rename, move, duplicate, delete, put back, close the lid, lose the internet), on a disk and on Google Drive. Both devices must be right after each story with no scan, and a story that ends wrong is printed line by line. A release runs it on both.
 - The script tests of Tier 1 run in the `lint` jobs of CI and take no more time from the `test` jobs, which have a limit of 5 minutes. `./scripts/test.sh` still runs all of Tier 1. With `--branch`, it and `./scripts/lint.sh` check everything that a branch changes, and the pre-commit hook does so for an amend with nothing staged. Run `./scripts/hooks.sh` again to get the new hook.
 
-This list has no faults that came after 0.2.0-alpha.3 and are repaired already, because no released version had them. The [history of this file](https://github.com/neoxelox/vapor/commits/v1.0.0-alpha.1/CHANGELOG.md) has each one.
+This list has no faults that came after 0.2.0-alpha.3 and are repaired already, because no released version had them. The [history of this file](https://github.com/neoxelox/vapor/commits/v1.0.0-alpha.2/CHANGELOG.md) has each one.
 
 </details>
 
@@ -274,8 +270,8 @@ This list has no faults that came after 0.2.0-alpha.3 and are repaired already, 
 - Script-first build, lint, test, and packaging workflows.
 - Baseline CI workflows for lint and test on `main` and pull requests.
 
-[Unreleased]: https://github.com/neoxelox/vapor/compare/v1.0.0-alpha.1...HEAD
-[1.0.0-alpha.1]: https://github.com/neoxelox/vapor/releases/tag/v1.0.0-alpha.1
+[Unreleased]: https://github.com/neoxelox/vapor/compare/v1.0.0-alpha.2...HEAD
+[1.0.0-alpha.2]: https://github.com/neoxelox/vapor/releases/tag/v1.0.0-alpha.2
 [0.2.0-alpha.3]: https://github.com/neoxelox/vapor/releases/tag/v0.2.0-alpha.3
 [0.2.0-alpha.2]: https://github.com/neoxelox/vapor/releases/tag/v0.2.0-alpha.2
 [0.2.0-alpha.1]: https://github.com/neoxelox/vapor/releases/tag/v0.2.0-alpha.1
