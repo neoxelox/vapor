@@ -13920,6 +13920,113 @@ fn what_the_user_does_in_a_folder_while_its_move_is_out_stands() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// This device gave a folder another name, the cloud made the move, and the answer is still on
+/// its way. A scan of the folder above runs in that moment. It finds the old name on neither
+/// side, while the rows of the folder are still under it. They are what the edit and the removal
+/// of the user are judged by. The other name can be one with other capitals only.
+#[test]
+fn a_scan_while_the_answer_of_a_folder_move_is_on_its_way_forgets_no_row() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Act {
+        Nothing,
+        Edits,
+        Removes,
+    }
+    let mut wrong = Vec::new();
+    for without_ids in [true, false] {
+        for name in ["docs", "album"] {
+            for act in [Act::Nothing, Act::Edits, Act::Removes] {
+                let case = format!("no ids {without_ids}, Docs to {name}, {act:?}");
+                let files: [(&str, &[u8]); 3] = [
+                    ("Docs/a.txt", b"first"),
+                    ("Docs/b.txt", b"second"),
+                    ("Docs/more/c.txt", b"the third"),
+                ];
+                let mut device = Device::synced_on(SyncMode::TwoWay, &files, without_ids);
+                device.start();
+                device.converge();
+                let waker = Arc::new(TickWaker::default());
+                (device.running().runtime).enable_transfer_workers(Some(waker.clone()));
+                let landed = OpenAtTheEnd(device.cloud.book().landed.clone());
+                landed.hold();
+                let answers = landed.passes();
+
+                // The watcher of a Mac names the folder alone, and not its files.
+                let (before, now) = (device.local("Docs"), device.local(name));
+                the_user_renames(&before, &now);
+                let there = local_tree_state(&device.watch_root);
+                device.running().watched = there;
+                device.report_local_event(&before, FsEventKind::Renamed);
+                device.report_local_event(&now, FsEventKind::Renamed);
+                let mut ticks = 0;
+                while landed.passes() == answers {
+                    ticks += 1;
+                    assert!(ticks < 2_000, "{case}: the move does not start");
+                    device.tick(50);
+                    waker.wait_for_a_worker(Duration::from_millis(2));
+                }
+
+                let mut wanted = vec![
+                    (format!("{name}/a.txt"), b"first".to_vec()),
+                    (format!("{name}/b.txt"), b"second".to_vec()),
+                    (format!("{name}/more/c.txt"), b"the third".to_vec()),
+                ];
+                match act {
+                    Act::Nothing => {}
+                    Act::Edits => {
+                        std::fs::write(now.join("a.txt"), b"FIRST").expect("an edit");
+                        wanted[0].1 = b"FIRST".to_vec();
+                    }
+                    Act::Removes => {
+                        std::fs::remove_file(now.join("b.txt")).expect("a removal");
+                        wanted.remove(1);
+                    }
+                }
+                let rows = |device: &Device| {
+                    let is_there = |file: &&(&str, &[u8])| device.has_row(file.0);
+                    files.iter().filter(is_there).count()
+                };
+                let rows_before = rows(&device);
+                ask_for_a_scan(&mut device);
+                let root = device.watch_root.clone();
+                let is_scanning = |device: &Device| {
+                    let queue = device.runtime().state_db().list_queue_intents(256);
+                    (queue.expect("queue").iter()).any(|intent| {
+                        intent.kind == PendingIntentKind::ReconcileSubtree && intent.path == root
+                    })
+                };
+                let mut ticks = 0;
+                while is_scanning(&device) {
+                    ticks += 1;
+                    assert!(ticks < 2_000, "{case}: the scan does not end");
+                    device.tick(5);
+                    waker.wait_for_a_worker(Duration::from_millis(2));
+                }
+                let forgotten = rows_before - rows(&device);
+                println!("ORDER {case}: rows {rows_before}, forgotten by the scan {forgotten}");
+                landed.release();
+                rest_with_workers(&mut device, &waker, "the move and what the user did");
+
+                let sides = [&device.watch_root, &device.cloud.root].map(|root| {
+                    let mut files = names_and_bodies(root);
+                    files.sort();
+                    files
+                });
+                if forgotten > 0 || sides.iter().any(|files| *files != wanted) {
+                    let texts = sides.map(|files| {
+                        let texts = files.into_iter().map(|(name, body)| {
+                            format!("{name}={}", String::from_utf8_lossy(&body))
+                        });
+                        texts.collect::<Vec<_>>()
+                    });
+                    wrong.push(format!("{case}: {forgotten} rows forgotten, {texts:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Tier 1 leaves out no kind, and the release gate no case.
 #[test]
 fn tier_one_runs_each_kind_of_act_after_both_sides_moved_an_entry_back() {

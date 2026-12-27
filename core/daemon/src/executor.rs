@@ -6298,6 +6298,12 @@ impl StagedExecutor {
         })
     }
 
+    /// The old name of each entry whose move in the cloud is out. The index rows are under it
+    /// until the answer is here.
+    pub(crate) fn names_with_a_move_that_is_out(&self) -> Vec<PathBuf> {
+        self.respells_running.keys().cloned().collect()
+    }
+
     /// Whether a worker has a job in hand, or its answer waits for the next tick.
     #[cfg(test)]
     pub(crate) fn waits_for_a_worker(&self) -> bool {
