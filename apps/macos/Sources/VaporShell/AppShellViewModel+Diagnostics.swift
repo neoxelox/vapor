@@ -21,11 +21,13 @@ struct RuleWaits: Equatable {
   var reasons: Set<String> = []
 }
 
-/// What the Diagnostics pane holds. It lives as long as the app, so a
+/// What the pages Help and Ignored hold. It lives as long as the app, so a
 /// pane that comes back shows what it had, and nothing writes it
 /// anywhere.
 struct DiagnosticsPane: Equatable {
   var isOnScreen = false
+  /// The page that shows, `nil` for one that reads everything.
+  var page: SettingsPage?
   /// The last answer of the daemon, which the app reads anyway.
   var status: DaemonStatusSnapshot?
   var work = PaneAnswer<WorkList>()
@@ -40,7 +42,7 @@ struct DiagnosticsPane: Equatable {
   var ignoredWalkIsDue = false
 }
 
-/// The Diagnostics pane: the pace and the limits, the files that cannot
+/// The pages Help and Ignored: the pace and the limits, the files that cannot
 /// sync, the work that waits, and what does not sync, of the selected
 /// profile.
 ///
@@ -341,10 +343,18 @@ extension AppShellViewModel {
   /// A pane whose window is covered or minimized, or that is closed, is
   /// not on the screen: it keeps its answers, and the walk that runs for
   /// it ends.
-  public func setDiagnosticsOnScreen(_ isOnScreen: Bool) {
-    guard diagnostics.isOnScreen != isOnScreen else {
+  ///
+  /// `page` is the one that shows: Help lists the work, and Ignored walks
+  /// the folder.
+  public func setDiagnosticsOnScreen(_ isOnScreen: Bool, page: SettingsPage? = nil) {
+    let isAnotherPage = page != diagnostics.page
+    // The page that goes can say so after the next one came.
+    guard isOnScreen ? !diagnostics.isOnScreen || isAnotherPage : !isAnotherPage,
+      isOnScreen || diagnostics.isOnScreen
+    else {
       return
     }
+    diagnostics.page = page
     diagnostics.isOnScreen = isOnScreen
     if isOnScreen {
       readDiagnostics()
@@ -388,10 +398,15 @@ extension AppShellViewModel {
     guard diagnostics.isOnScreen, selectedProfile != nil else {
       return
     }
-    readWork()
+    if diagnostics.page != .ignored {
+      readWork()
+    }
     readCannotSync()
     readIgnored(again: false)
   }
+
+  /// A walk over the ignored paths runs.
+  public var readsIgnored: Bool { diagnostics.ignored.isReading }
 
   /// The Refresh of the ignored paths.
   public func readIgnoredAgain() {
@@ -527,7 +542,8 @@ extension AppShellViewModel {
   }
 
   private func readIgnored(again: Bool) {
-    guard diagnostics.isOnScreen, let profile = selectedProfile?.id, mayUseTheRuntimeDirectory
+    guard diagnostics.isOnScreen, diagnostics.page != .help, let profile = selectedProfile?.id,
+      mayUseTheRuntimeDirectory
     else {
       return
     }

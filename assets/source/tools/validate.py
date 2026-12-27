@@ -64,10 +64,10 @@ report['native_layers'] = {'foreground_alpha_bounds': fg.getchannel('A').getbbox
 # macOS menu bar: each face is a template image (black and clear only) at
 # the density that loads it at 22 x 18 points, and left of its sign the
 # mark is the one of the face with no sign. A sign is a solid disc around
-# the point (17.5, 13.5) with a glyph cut out of it, and no two faces are
-# the same picture.
+# the point (17.5, 13.5) with a glyph cut out of it, but for the plain disc
+# of a sync, and no two files are the same picture.
 plain, pictures = {}, set()
-for face in ['', 'Syncing', 'NotRunning', 'NeedsYou']:
+for face in [''] + [sign + bar for sign in ('Syncing', 'NotRunning', 'NeedsYou', 'Blocked') for bar in ('Dark', 'Light')]:
     for scale in [1, 2]:
         im = opened(f'macos/menubar/VaporMenuBar{face}Template{"@2x" if scale == 2 else ""}.png')
         assert im.size == (22 * scale, 18 * scale) and im.mode == 'RGBA'
@@ -84,8 +84,8 @@ for face in ['', 'Syncing', 'NotRunning', 'NeedsYou']:
         y, x = np.mgrid[:18 * scale, :22 * scale]
         sign = alpha[np.hypot((x + 0.5) / scale - 17.5, (y + 0.5) / scale - 13.5) < 3.5]
         assert (sign == 255).any(), 'A menu bar face has no sign'
-        assert (sign < 64).any(), 'The sign of a menu bar face has no glyph'
-report['macos_menubar_faces'] = 4
+        assert (sign < 64).any() != face.startswith('Syncing'), 'The sign of a menu bar face has the wrong glyph'
+report['macos_menubar_files'] = 9
 
 # Windows
 win_sizes = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256]

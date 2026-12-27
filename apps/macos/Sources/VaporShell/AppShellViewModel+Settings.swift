@@ -71,6 +71,12 @@ extension AppShellViewModel {
     }
   }
 
+  /// "Kept for 7 days".
+  public func daysText(_ days: Int) -> String {
+    days == 1
+      ? localized("settings_kept_days_one") : localized("settings_kept_days_format", Int64(days))
+  }
+
   public func setTrashEnabled(_ enabled: Bool) {
     guard trashSettings.isEnabled != enabled else {
       return
@@ -244,6 +250,7 @@ extension AppShellViewModel {
     state.actionFailure = nil
     state.syncState = .checking
     state.syncDetail = nil
+    state.cause = nil
     if startWaitsForTheRepair {
       startSync()
     } else {
@@ -259,6 +266,7 @@ extension AppShellViewModel {
     if issue != nil {
       state.syncState = .error
       state.syncDetail = state.configurationIssueReason
+      state.cause = nil
     }
   }
 

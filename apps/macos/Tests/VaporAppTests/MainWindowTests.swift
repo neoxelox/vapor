@@ -156,14 +156,18 @@ func eachProfileOfTheListHasTheStateThatTheAppKnowsForIt() async throws {
   #expect(viewModel.state(of: work)?.syncState == .checking, "the daemon takes it in a moment")
   #expect(viewModel.state(of: disabled) == nil)
 
-  #expect(viewModel.canPause(home))
-  #expect(!viewModel.canPause(work), "there is nothing to pause yet")
+  viewModel.selectProfile("work")
+  #expect(viewModel.homeState.syncState == .checking, "the pause is of the other one")
+  #expect(!viewModel.homeState.canSync, "there is nothing to pause yet")
+  viewModel.selectProfile("home")
+  #expect(viewModel.homeState.syncState == .paused)
+  #expect(viewModel.homeState.canSync)
 
   fixture.controller.healths = [.stoppedExpected]
   try await fixture.read()
   #expect(viewModel.state(of: home)?.syncState == .stopped)
   #expect(viewModel.state(of: work)?.syncState == .stopped)
-  #expect(!viewModel.canPause(home))
+  #expect(!viewModel.homeState.canSync)
 
   // A daemon that started with a file that it cannot read.
   fixture.controller.healths = [.running]
@@ -172,7 +176,7 @@ func eachProfileOfTheListHasTheStateThatTheAppKnowsForIt() async throws {
   ]
   try await fixture.read()
   #expect(viewModel.state(of: home)?.syncState == .error)
-  #expect(!viewModel.canPause(home))
+  #expect(!viewModel.homeState.canSync)
 }
 
 @MainActor
@@ -198,7 +202,7 @@ func theSwitcherSaysWhyItHasNoProfile() async throws {
 
   fixture.controller.failures["profiles"] = RecordingServiceController.Failure()
   try await fixture.read()
-  #expect(viewModel.noProfileText == "Profiles unavailable")
+  #expect(viewModel.noProfileText == "Can’t read the profiles")
 
   fixture.controller.failures = [:]
   try await fixture.read()

@@ -371,9 +371,10 @@ public final class SetupModel: ObservableObject {
   // MARK: - Folders
 
   /// A local folder, typed or chosen. A typed one is checked after a
-  /// pause, `delay`, so that each key does not run a command.
+  /// pause, `delay`, so that each key does not run a command. A field that
+  /// goes writes its text one more time, and that asks for nothing.
   public func setLocal(_ path: String, after delay: TimeInterval = 0) {
-    guard flow.setLocal(path) else {
+    guard delay == 0 || path != flow.localPath, flow.setLocal(path) else {
       return
     }
     later(.local, delay) { $0.checkLocal(path) }
@@ -418,7 +419,7 @@ public final class SetupModel: ObservableObject {
   }
 
   public func setCloud(_ path: String, after delay: TimeInterval = 0) {
-    guard flow.setCloud(path) else {
+    guard delay == 0 || path != flow.cloudPath, flow.setCloud(path) else {
       return
     }
     later(.cloud, delay) { $0.checkPair() }
@@ -682,7 +683,7 @@ public final class SetupModel: ObservableObject {
 
   // MARK: - One-way mode
 
-  /// The user closed the alert of the one-way mode with Cancel. The
+  /// The user closed the sheet of the one-way mode with Cancel. The
   /// profile stays, and it syncs nothing.
   public func declineOneWay() {
     flow.declineOneWay()
@@ -707,7 +708,27 @@ public final class SetupModel: ObservableObject {
       let result = Result {
         try manager.answer(oneWay.question, with: VaporConstants.Decision.enable)
       }
-      DispatchQueue.main.async { self?.oneWayEnded(result, oneWay) }
+      // The daemon looked into the folder while the user read, and asks
+      // something else now, mostly under another number. An answer to the
+      // old words never counts.
+      var now: OpenQuestion?
+      if case .failure(let error as AnswerRefused) = result,
+        [
+          VaporConstants.Decision.refusalVersionsChanged,
+          VaporConstants.Decision.refusalQuestionClosed,
+        ].contains(error.code)
+      {
+        now = try? manager.openQuestions().questions.first {
+          $0.profileId == oneWay.profileId && $0.kind == VaporConstants.Decision.oneWayMode
+        }
+      }
+      DispatchQueue.main.async { [now] in
+        if let now {
+          self?.flow.asks(SetupFlow.OneWay(profileId: oneWay.profileId, question: now))
+        } else {
+          self?.oneWayEnded(result, oneWay)
+        }
+      }
     }
   }
 
@@ -727,7 +748,7 @@ public final class SetupModel: ObservableObject {
     }
   }
 
-  /// No answer while Vapor is removed: the alert closes as after a
+  /// No answer while Vapor is removed: the sheet closes as after a
   /// Cancel, and "Enable …" asks again.
   private func mayAnswer() -> Bool {
     guard mayRun() else {

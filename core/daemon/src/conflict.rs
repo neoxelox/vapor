@@ -711,14 +711,14 @@ pub fn question(conflict: &Conflict, this_device: &str, trash_enabled: bool) -> 
             key: file_name(version),
             label: match (&conflict.clash, device_of(version)) {
                 (Some(_), _) => format!("Keep Only {}", file_name(version)),
-                (None, None) => "Keep the Version Already Under the Name".to_string(),
+                (None, None) => "Keep the Cloud's Version".to_string(),
                 (None, Some(device)) if device == this_device => {
-                    "Keep This Device's Edit".to_string()
+                    "Keep This Device's Version".to_string()
                 }
                 (None, Some(device)) if device == constants::conflict::REPLACED_VERSION => {
-                    "Keep the Version That Another Upload Replaced".to_string()
+                    "Keep the Replaced Version".to_string()
                 }
-                (None, Some(device)) => format!("Keep the Edit Made on {device}"),
+                (None, Some(device)) => format!("Keep the Version from {device}"),
             },
         })
         .collect();
@@ -873,9 +873,9 @@ mod tests {
         assert_eq!(
             options,
             vec![
-                ("report.md", "Keep the Version Already Under the Name"),
-                (MINE, "Keep This Device's Edit"),
-                (THEIRS, "Keep the Edit Made on other-mac"),
+                ("report.md", "Keep the Cloud's Version"),
+                (MINE, "Keep This Device's Version"),
+                (THEIRS, "Keep the Version from other-mac"),
             ]
         );
         let versions = asked.evidence["versions"].as_array().expect("versions");

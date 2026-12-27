@@ -9676,7 +9676,7 @@ fn assert_asks_about_top(device: &Device, unsynced: &str, changed: bool, case: &
         "{case}"
     );
     let why = format!(
-        "The cloud folder holds {}, which {}.",
+        "The folder in the cloud holds {}, which {}.",
         device.local(unsynced).display(),
         if changed {
             "changed in the cloud since the last sync"
@@ -10927,7 +10927,7 @@ fn keep_this_devices_file_asks_again_when_another_device_adds_a_file_to_the_clou
         crate::type_mismatch::OPTION_PREFER_LOCAL,
     );
     let why = format!(
-        "The cloud folder holds {}, which this device never synced.",
+        "The folder in the cloud holds {}, which this device never synced.",
         device.local("Top/later.txt").display()
     );
     let mut cloud = TOP_IN_THE_CLOUD_WITH_A_NEW_FILE.to_vec();
@@ -10966,7 +10966,7 @@ fn keep_this_devices_file_asks_again_when_another_device_changes_a_synced_file_o
         crate::type_mismatch::OPTION_PREFER_LOCAL,
     );
     let why = format!(
-        "The cloud folder holds {}, which changed in the cloud since the last sync.",
+        "The folder in the cloud holds {}, which changed in the cloud since the last sync.",
         device.local("Top/c.txt").display()
     );
     assert_asked_again(
@@ -11087,7 +11087,7 @@ fn keep_this_devices_file_asks_again_when_a_question_with_no_listing_finds_such_
     let (mut device, id) = a_question_with_no_listing();
     answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
     let why = format!(
-        "The cloud folder holds {}, which this device never synced.",
+        "The folder in the cloud holds {}, which this device never synced.",
         device.local("Top/old.txt").display()
     );
     assert_asked_again(&device, id, &why, &["Top"], &["Top/old.txt"]);
@@ -11137,7 +11137,7 @@ fn keep_this_devices_file_keeps_a_synced_cloud_file_that_changes_before_its_remo
         b"written again by another device"
     );
     let why = format!(
-        "The cloud folder holds {}, which changed in the cloud since the last sync.",
+        "The folder in the cloud holds {}, which changed in the cloud since the last sync.",
         device.local("Top/c.txt").display()
     );
     assert_asked_again(
@@ -11210,7 +11210,7 @@ fn keep_this_devices_file_asks_again_for_a_cloud_file_that_its_look_did_not_list
 
     answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
     let why = format!(
-        "The cloud folder holds {}, which this device never synced.",
+        "The folder in the cloud holds {}, which this device never synced.",
         device.local("Top/later.txt").display()
     );
     let mut cloud = TOP_IN_THE_CLOUD_WITH_A_NEW_FILE.to_vec();
@@ -11278,7 +11278,7 @@ fn keep_this_devices_file_asks_again_when_a_cloud_file_that_a_download_showed_ch
     assert_ne!(asked.id, first, "a question that shows the file");
     assert!(
         asked.question.contains(&format!(
-            "The cloud folder holds {}, which this device never synced.",
+            "The folder in the cloud holds {}, which this device never synced.",
             device.local("Top/old.txt").display()
         )),
         "{}",
@@ -11310,7 +11310,7 @@ fn keep_this_devices_file_asks_again_when_a_cloud_file_that_a_download_showed_ch
         crate::type_mismatch::OPTION_PREFER_LOCAL,
     );
     let why = format!(
-        "The cloud folder holds {}, which changed in the cloud after the last question.",
+        "The folder in the cloud holds {}, which changed in the cloud after the last question.",
         device.local("Top/old.txt").display()
     );
     assert_asked_again(&device, asked.id, &why, &["Top"], &["Top/old.txt"]);

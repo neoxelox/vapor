@@ -34,21 +34,21 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V104",
             name: "notification-click",
-            proves: "a conflict comes as one banner that names the file, and a click on the banner opens the window at the question in the Decisions pane",
+            proves: "a conflict comes as one banner that names the file, and a click on the banner opens the window at the question in Review",
             guest: GuestKind::Shared(Start::Profile),
             run: click,
         },
         Scenario {
             id: "V105",
             name: "notification-several",
-            proves: "what came while the app did not run comes at its next start as one banner for all of it, and a click on the banner opens the window at the Overview",
+            proves: "what came while the app did not run comes at its next start as one banner for all of it, and a click on the banner opens the window at Home",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: several,
         },
         Scenario {
             id: "V106",
             name: "notifications-refused",
-            proves: "after Don't Allow the app posts nothing for a question that waits, and the menu still says Needs you",
+            proves: "after Don't Allow the app posts nothing for a question that waits, and the menu still says Vapor needs you",
             guest: GuestKind::Fresh,
             run: refused,
         },
@@ -185,10 +185,10 @@ fn several(ctx: &mut Ctx) -> Result<(), Failure> {
         OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the window to open at the Overview",
+        "the window to open at Home",
         |node| node.is_on_screen(),
     )?;
-    ctx.shot("the-overview-after-the-click")
+    ctx.shot("home-after-the-click")
 }
 
 fn refused(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -205,11 +205,6 @@ fn refused(ctx: &mut Ctx) -> Result<(), Failure> {
         told.join(" | ")
     );
     // The menu says what the banner would have said.
-    expect_status(
-        ctx,
-        "sync_state_needs_you_label",
-        "",
-        "needs-you-with-no-banner",
-    )?;
+    expect_status(ctx, "headline_needs_you", "", "needs-you-with-no-banner")?;
     ctx.close_menu()
 }

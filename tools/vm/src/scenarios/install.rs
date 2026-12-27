@@ -16,8 +16,8 @@ use crate::e2e;
 use crate::guest::{guest_results, guest_stage};
 use crate::scenario::{
     APP_MENU_SETTINGS, APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, NOTICE_ACTION_FAILURE,
-    OVERVIEW_AUTO_LAUNCH, PROCESS_TIMEOUT, SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT, Scenario,
-    SettingsTab,
+    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT, Scenario,
+    SettingsPage,
 };
 use crate::service_contract::{PROGRAM, PointResult, Report};
 use crate::ui::{self, Node};
@@ -36,7 +36,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V01",
             name: "install",
-            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Lucide icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing",
+            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Phosphor icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing",
             guest: GuestKind::Fresh,
             run: install,
         },
@@ -71,7 +71,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V31",
             name: "auto-launch-follows-the-key",
-            proves: "`vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and after a refused toggle the switch shows the key and the Overview says why under it",
+            proves: "`vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and after a refused toggle the switch shows the key and Settings says why under it",
             guest: GuestKind::Fresh,
             run: auto_launch_follows_the_key,
         },
@@ -166,7 +166,7 @@ fn install(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 /// The licence notices of the work of other projects in the installed
-/// app: the Lucide icons, then a line and a text for each Rust crate
+/// app: the two icon sets, then a line and a text for each Rust crate
 /// that the two binaries link, and the file of the Rust project for its
 /// standard library. `clap` is in the CLI, `ring` and `rusqlite` are in
 /// both, and `hashbrown` is in the standard library.
@@ -178,8 +178,13 @@ fn ensure_notices(ctx: &Ctx) -> Result<(), Failure> {
         .split_once("\nRust crates\n")
         .unwrap_or((notices.as_str(), ""));
     ensure!(
-        head.contains("Lucide (https://lucide.dev)") && head.contains("ISC License"),
-        "the notices in the app do not hold the licence of the Lucide icons"
+        head.contains("Phosphor (https://phosphoricons.com)")
+            && head.contains("(c) 2023 Phosphor Icons"),
+        "the notices in the app do not hold the licence of the Phosphor icons"
+    );
+    ensure!(
+        head.contains("Google Drive is a trademark of Google"),
+        "the notices in the app do not hold the line about the trademark of Google Drive"
     );
     ensure!(
         !rust.is_empty(),
@@ -306,7 +311,7 @@ fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
     // The window reads the settings too, and Settings shows them all.
     ctx.open_main_window()?;
     ctx.app().press(APP_MENU_SETTINGS, None)?;
-    ctx.settings_tab(SettingsTab::IgnoreRules)?;
+    ctx.settings_page(SettingsPage::Ignored)?;
     let toggle = ctx.app().wait_for(SETTINGS_USE_GITIGNORE, None)?;
     let keys = written_keys(ctx)?;
     ensure!(
@@ -533,13 +538,15 @@ fn auto_launch_key(ctx: &Ctx) -> Result<String, Failure> {
     Ok(ctx.vapor_ok("config get autoLaunch")?.trim().to_string())
 }
 
+/// Opens Settings and waits until its switch is on or off.
 fn switch_shows(ctx: &Ctx, on: bool) -> Result<Node, Failure> {
+    ctx.open_settings(SettingsPage::First)?;
     ctx.app().wait(
-        OVERVIEW_AUTO_LAUNCH,
+        SETTINGS_AUTO_LAUNCH,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
         &format!(
-            "the auto-launch switch to show {}",
+            "the switch of Start at login to show {}",
             if on { "on" } else { "off" }
         ),
         |node| node.is_on() == on,
@@ -561,7 +568,6 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         "the first start to register the login item of the app",
         || ctx.login_item_registered(),
     )?;
-    ctx.open_main_window()?;
     switch_shows(ctx, true)?;
     ctx.shot("switch-on")?;
 
@@ -578,7 +584,6 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         "`vapor config set autoLaunch false` did not write the key"
     );
     ctx.restart_app()?;
-    ctx.open_main_window()?;
     switch_shows(ctx, false)?;
     // Only the app can remove its own login item: it does at its start.
     wait_until(
@@ -610,7 +615,6 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         "the app to register its login item again while the key is on",
         || ctx.login_item_registered(),
     )?;
-    ctx.open_main_window()?;
     switch_shows(ctx, true)?;
 
     // The jobs of another install refuse the toggle of the app. The
@@ -627,9 +631,8 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_service_running()?;
     let before = definitions(ctx)?;
     ctx.restart_app()?;
-    ctx.open_main_window()?;
     switch_shows(ctx, false)?;
-    ctx.app().click(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().click(SETTINGS_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
     // The app says so under the switch, in the words of the CLI.
     let lead = ctx
         .copy
@@ -639,7 +642,7 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         NOTICE_ACTION_FAILURE,
         Some(MAIN_WINDOW),
         PROCESS_TIMEOUT,
-        "the Overview to show why the toggle was refused",
+        "Settings to show why the toggle was refused",
         |node| {
             let text = node.text();
             text.starts_with(&lead)
@@ -648,7 +651,12 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
     ctx.note(format!("under the switch: {}", refusal.text()));
-    switch_shows(ctx, false)?;
+    ensure!(
+        !ctx.app()
+            .wait_for(SETTINGS_AUTO_LAUNCH, Some(MAIN_WINDOW))?
+            .is_on(),
+        "after a refused toggle the switch shows what was asked for"
+    );
     ctx.shot("switch-after-refusal")?;
     ensure!(
         auto_launch_key(ctx)? == "false",

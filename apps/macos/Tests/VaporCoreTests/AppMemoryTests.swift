@@ -75,6 +75,8 @@ func whatWasNotifiedOutlivesTheAppAndAnOlderFileKeepsItsProfile() throws {
     fixture.store.load() == AppMemory(selectedProfile: "work"), "a file with no notifications")
 
   var memory = AppMemory(selectedProfile: "work")
+  memory.orbs = ["work": "violet"]
+  memory.appearance = "dark"
   memory.notifications.questions = ["work": ["3/1700000000000"]]
   memory.notifications.signIns = ["home"]
   memory.notifications.blockedFiles = ["home": 2]

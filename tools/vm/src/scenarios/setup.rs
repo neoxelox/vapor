@@ -10,6 +10,7 @@ use serde_json::Value;
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::env;
+use vapor_shared::constants::folders;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
@@ -29,7 +30,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V116",
             name: "setup-opens-at-first-start",
-            proves: "the first start of an install with no profile opens the setup window in front, the menu says Not set up and offers Set Up Vapor…, nothing is registered or written before Start, and after a Cancel the next start opens no window and the menu opens the setup",
+            proves: "the first start of an install with no profile opens the setup window in front and at the size that it keeps when the list of providers comes, the menu says Welcome to Vapor and offers Set Up Vapor…, nothing is registered or written before Start, and after a Cancel the next start opens no window and the menu opens the setup",
             guest: GuestKind::Fresh,
             run: opens_at_first_start,
         },
@@ -57,7 +58,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V120",
             name: "setup-sign-in-refused",
-            proves: "a sign-in that the user refuses in the browser says so on the sign-in step and keeps Continue off, and after a second sign-in that the user accepts Continue goes on to the local folder",
+            proves: "a sign-in that the user refuses in the browser says so on the sign-in step and offers no Continue, and after a second sign-in that the user accepts Continue goes on to the local folder",
             guest: GuestKind::Fresh,
             run: sign_in_refused,
         },
@@ -78,14 +79,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V158",
             name: "setup-mirror-needs-its-folder",
-            proves: "a local folder that does not exist shows as a problem on the cloud step once push-only is chosen under Advanced, with Continue off; the local step then says that Vapor does not make the folder, and a folder that exists turns Continue on; no folder is made and the cloud folder keeps its file; once the user makes the missing folder, Try Again on the cloud step turns Continue on",
+            proves: "a local folder that does not exist shows as a problem on the cloud step once push-only is chosen under Advanced, with Continue off; the local step then says that the folder does not exist, and a folder that exists turns Continue on; no folder is made and the cloud folder keeps its file; once the user makes the missing folder, Try Again on the cloud step turns Continue on",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: mirror_needs_its_folder,
         },
         Scenario {
             id: "V124",
             name: "setup-one-way-cancel",
-            proves: "pull-only under Advanced asks its warning after Start, Enable Pull-Only… after its Cancel shows the warning again, and Cancel there then Use Two-Way gives a profile that syncs two-way",
+            proves: "pull-only under Advanced asks its warning after Start, Enable Pull Only after its Cancel shows the warning again, and Cancel there then Use Two-Way gives a profile that syncs two-way",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: one_way_cancel,
         },
@@ -129,6 +130,7 @@ pub(super) const CLOUD_RESULT: &str = "id=setup.cloud-result";
 pub(super) const ADVANCED: &str = "id=setup.advanced";
 const SUMMARY_MODE: &str = "id=setup.summary-mode";
 const START_AT_LOGIN: &str = "id=setup.start-at-login";
+const SETUP_LANGUAGE: &str = "id=setup.language";
 const USE_TWO_WAY: &str = "id=setup.use-two-way";
 /// The two buttons of the warning of a one-way mode. Their text is the
 /// description of the button, not its title.
@@ -141,7 +143,6 @@ const ADD_PROFILE: &str = "id=sidebar.add-profile";
 /// A sheet on the setup window: the folder panel of macOS, or the
 /// warning of a one-way mode.
 const SHEET: &str = "role=AXSheet";
-const DISCLOSURE: &str = "role=AXDisclosureTriangle";
 /// The button of the folder panel that chooses. Its title is the text
 /// of macOS, not of Vapor.
 const PANEL_OPEN: &str = "title=Open";
@@ -188,9 +189,18 @@ pub(super) fn wait_shows(ctx: &Ctx, selector: &str, expected: &str) -> Result<No
     )
 }
 
-/// Waits until the window shows the step with the title of `key`.
+/// Waits until the window shows the step with the title of `key`, whole on
+/// the screen.
 pub(super) fn wait_step(ctx: &Ctx, key: &str, values: &[&str]) -> Result<(), Failure> {
-    wait_shows(ctx, TITLE, &text(ctx, key, values)?).map(drop)
+    wait_shows(ctx, TITLE, &text(ctx, key, values)?)?;
+    ctx.stands_on_the_screen(SETUP_WINDOW)
+}
+
+/// The same for a text about Google Drive.
+pub(super) fn wait_step_of_drive(ctx: &Ctx, key: &str) -> Result<(), Failure> {
+    let copy = ctx.copy.of_drive();
+    wait_shows(ctx, TITLE, copy.get(key)?)?;
+    ctx.stands_on_the_screen(SETUP_WINDOW)
 }
 
 pub(super) fn go_on(ctx: &Ctx) -> Result<(), Failure> {
@@ -225,12 +235,38 @@ pub(super) fn open_from_the_menu(ctx: &Ctx) -> Result<(), Failure> {
     wait_window(ctx).map(drop)
 }
 
-/// Chooses a provider on the first step and goes on.
+fn provider_card(provider: &str) -> String {
+    format!("id=setup.provider.{provider}")
+}
+
+/// Chooses a provider and goes on. The title of the step depends on what
+/// the setup is for.
 fn choose_provider(ctx: &Ctx, provider: &str) -> Result<(), Failure> {
-    wait_step(ctx, "setup_provider_title", &[])?;
-    ctx.app()
-        .click(&format!("id=setup.provider.{provider}"), Some(SETUP_WINDOW))?;
+    let card = provider_card(provider);
+    ctx.app().wait_for(&card, Some(SETUP_WINDOW))?;
+    ctx.app().click(&card, Some(SETUP_WINDOW))?;
     go_on(ctx)
+}
+
+/// Shows the modes in the place of the folder, chooses one, and goes back
+/// to the folder.
+fn choose_mode(ctx: &mut Ctx, mode: &str, step: &str) -> Result<(), Failure> {
+    ctx.app().click(ADVANCED, Some(SETUP_WINDOW))?;
+    let choice = format!("id=setup.mode.{mode}");
+    ctx.app().wait_for(&choice, Some(SETUP_WINDOW))?;
+    ctx.app().click(&choice, Some(SETUP_WINDOW))?;
+    ctx.shot(step)?;
+    ctx.app().click(ADVANCED, Some(SETUP_WINDOW))?;
+    ctx.app().wait_gone(&choice, Some(SETUP_WINDOW))
+}
+
+/// Before the sign-in the step has one thing to do, and no Continue.
+fn expect_no_go_on(ctx: &Ctx) -> Result<(), Failure> {
+    ensure!(
+        ctx.app().lacks(GO_ON, Some(SETUP_WINDOW)),
+        "the sign-in step offers Continue before the sign-in"
+    );
+    Ok(())
 }
 
 /// The home folder of the user of the guest.
@@ -251,8 +287,14 @@ pub(super) fn set_folder(
     wait_shows(ctx, result_field, result).map(drop)
 }
 
-pub(super) fn is_new(ctx: &Ctx, path: &str) -> Result<String, Failure> {
-    text(ctx, "setup_folder_new_format", &[path])
+/// The line under a folder that Start makes, and under one that is there.
+/// The field next to it has the path.
+pub(super) fn is_new(ctx: &Ctx) -> Result<String, Failure> {
+    text(ctx, "setup_folder_new", &[])
+}
+
+pub(super) fn exists(ctx: &Ctx) -> Result<String, Failure> {
+    text(ctx, "setup_folder_exists", &[])
 }
 
 /// Nothing of Vapor is registered or written: no job, no login item,
@@ -333,7 +375,7 @@ fn sign_in(ctx: &mut Ctx, answer: &str) -> Result<(), Failure> {
     wait_shows(
         ctx,
         SIGN_IN_STATE,
-        &text(ctx, "setup_sign_in_waiting", &[])?,
+        &text(ctx, "sign_in_waiting_for_browser", &[])?,
     )?;
     ctx.shot("the-browser-asks")?;
     google(ctx, answer)
@@ -348,15 +390,15 @@ fn signed_in_to_google(ctx: &mut Ctx) -> Result<(), Failure> {
 
 /// The sign-in step, up to the sign-in that the browser gives.
 pub(super) fn accept_in_the_browser(ctx: &mut Ctx) -> Result<(), Failure> {
-    wait_step(ctx, "setup_sign_in_title_format", &["Google Drive"])?;
-    expect_go_on(ctx, false)?;
+    wait_step(ctx, "headline_sign_in_format", &["Google Drive"])?;
+    expect_no_go_on(ctx)?;
     sign_in(ctx, "accept")?;
     wait_for_the_front(ctx, APP_BUNDLE_ID)?;
     // The stand-in has no Drive to read the address of the account from.
     wait_shows(
         ctx,
         SIGN_IN_STATE,
-        &text(ctx, "setup_signed_in_to_format", &["Google Drive"])?,
+        &text(ctx, "profiles_settings_signed_in_unnamed", &[])?,
     )?;
     expect_go_on(ctx, true)?;
     ctx.shot("signed-in")
@@ -367,14 +409,23 @@ pub(super) fn accept_in_the_browser(ctx: &mut Ctx) -> Result<(), Failure> {
 fn opens_at_first_start(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
     ctx.launch_app()?;
-    wait_window(ctx)?;
+    let first = wait_window(ctx)?.frame;
+    ctx.app()
+        .wait_for(&provider_card(FILESYSTEM), Some(SETUP_WINDOW))?;
+    // A window that grows moves Cancel away under the pointer.
+    std::thread::sleep(Duration::from_millis(500));
+    let last = wait_window(ctx)?.frame;
+    ensure!(
+        first == last,
+        "the setup window opened with the frame {first:?} and has {last:?} with its providers"
+    );
     wait_for_the_front(ctx, APP_BUNDLE_ID)?;
-    wait_step(ctx, "setup_provider_title", &[])?;
+    wait_step(ctx, "setup_welcome_title", &[])?;
     expect_go_on(ctx, false)?;
     ctx.shot("first-start")?;
     nothing_set_up(ctx)?;
 
-    expect_status(ctx, "sync_state_not_set_up_label", "", "menu")?;
+    expect_status(ctx, "headline_welcome", "", "menu")?;
     expect_item(ctx, MENU_STATE_ACTION, ctx.copy.get("setup_open")?)?;
     ctx.close_menu()?;
     ctx.shot_menu_bar_item("mark-not-set-up")?;
@@ -394,7 +445,7 @@ fn opens_at_first_start(ctx: &mut Ctx) -> Result<(), Failure> {
         || ctx.app().lacks(SETUP_WINDOW, None) && ctx.main_window_absent(),
     )?;
     open_from_the_menu(ctx)?;
-    wait_step(ctx, "setup_provider_title", &[])?;
+    wait_step(ctx, "setup_welcome_title", &[])?;
     ctx.shot("set-up-from-the-menu")?;
     nothing_set_up(ctx)
 }
@@ -409,20 +460,21 @@ fn filesystem(ctx: &mut Ctx) -> Result<(), Failure> {
     choose_provider(ctx, FILESYSTEM)?;
     wait_step(ctx, "setup_local_title", &[])?;
     wait_shows(ctx, LOCAL_PATH, &local)?;
-    wait_shows(ctx, LOCAL_RESULT, &is_new(ctx, &local)?)?;
+    wait_shows(ctx, LOCAL_RESULT, &is_new(ctx)?)?;
     ctx.shot("local-folder")?;
     go_on(ctx)?;
 
     wait_step(ctx, "setup_cloud_title", &[])?;
-    wait_shows(ctx, MESSAGE, ctx.copy.get("setup_cloud_on_device_message")?)?;
+    wait_shows(ctx, MESSAGE, ctx.copy.get("setup_cloud_message")?)?;
     wait_shows(ctx, CLOUD_PATH, &cloud)?;
-    wait_shows(ctx, CLOUD_RESULT, &is_new(ctx, &cloud)?)?;
+    wait_shows(ctx, CLOUD_RESULT, &is_new(ctx)?)?;
     ctx.shot("cloud-folder")?;
     go_on(ctx)?;
 
     wait_step(ctx, "setup_start_title", &[])?;
     let switch = ctx.app().wait_for(START_AT_LOGIN, Some(SETUP_WINDOW))?;
     ensure!(switch.is_on(), "Start Vapor at login is off at first");
+    ctx.app().wait_for(SETUP_LANGUAGE, Some(SETUP_WINDOW))?;
     ctx.shot("start")?;
     nothing_set_up(ctx)?;
 
@@ -455,7 +507,7 @@ fn google_drive(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_local_title", &[])?;
     go_on(ctx)?;
 
-    wait_step(ctx, "setup_cloud_title", &[])?;
+    wait_step_of_drive(ctx, "setup_cloud_title")?;
     wait_shows(ctx, CLOUD_PATH, "/Vapor")?;
     // The guest reaches the two hosts of the sign-in only.
     ctx.app().wait(
@@ -504,11 +556,11 @@ fn goes_on_at_the_folders(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("set-up-goes-on-at-the-folders")?;
 
     ctx.app().click(BACK, Some(SETUP_WINDOW))?;
-    wait_step(ctx, "setup_sign_in_title_format", &["Google Drive"])?;
+    wait_step(ctx, "headline_sign_in_format", &["Google Drive"])?;
     wait_shows(
         ctx,
         SIGN_IN_STATE,
-        &text(ctx, "setup_signed_in_to_format", &["Google Drive"])?,
+        &text(ctx, "profiles_settings_signed_in_unnamed", &[])?,
     )?;
     ctx.shot("the-sign-in-is-kept")
 }
@@ -519,15 +571,15 @@ fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.launch_app()?;
     wait_window(ctx)?;
     choose_provider(ctx, GDRIVE)?;
-    wait_step(ctx, "setup_sign_in_title_format", &["Google Drive"])?;
+    wait_step(ctx, "headline_sign_in_format", &["Google Drive"])?;
 
     sign_in(ctx, "deny")?;
     wait_shows(
         ctx,
         SIGN_IN_STATE,
-        &text(ctx, "setup_sign_in_refused_format", &["Google Drive"])?,
+        &text(ctx, "setup_sign_in_refused", &[])?,
     )?;
-    expect_go_on(ctx, false)?;
+    expect_no_go_on(ctx)?;
     ctx.guest.sh_ok(&format!("open -a '{}'", "Vapor"))?;
     wait_for_the_front(ctx, APP_BUNDLE_ID)?;
     ctx.shot("refused")?;
@@ -536,7 +588,7 @@ fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_shows(
         ctx,
         SIGN_IN_STATE,
-        &text(ctx, "setup_signed_in_to_format", &["Google Drive"])?,
+        &text(ctx, "profiles_settings_signed_in_unnamed", &[])?,
     )?;
     expect_go_on(ctx, true)?;
     ctx.shot("accepted")?;
@@ -575,18 +627,14 @@ fn local_folder_panel(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().click(PANEL_OPEN, Some(SHEET))?;
     ctx.app().wait_gone(SHEET, Some(SETUP_WINDOW))?;
     wait_shows(ctx, LOCAL_PATH, &chosen)?;
-    wait_shows(
-        ctx,
-        LOCAL_RESULT,
-        &text(ctx, "setup_folder_exists_format", &[&chosen])?,
-    )?;
+    wait_shows(ctx, LOCAL_RESULT, &exists(ctx)?)?;
     ctx.shot("folder-chosen")?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW)).map(drop)
 }
 
-/// The message of the first problem that `vapor profiles check` gives
-/// for `folder` with these folders of a new filesystem profile in
-/// `mode`.
+/// What the app says about the first problem that `vapor profiles check`
+/// gives for `folder` with these folders of a new filesystem profile in
+/// `mode`. The app words a problem by its code.
 fn problem(
     ctx: &Ctx,
     local: &str,
@@ -604,20 +652,32 @@ fn problem(
         "printf '%s' '{request}' | '{CLI_PATH}' profiles check --stdin --json"
     ))?;
     let answer: Value = serde_json::from_slice(&output.stdout)?;
-    answer["problems"]
+    let code = answer["problems"]
         .as_array()
         .and_then(|problems| {
             problems
                 .iter()
-                .find(|problem| problem["folder"] == folder)?["message"]
+                .find(|problem| problem["folder"] == folder)?["code"]
                 .as_str()
-                .map(str::to_string)
         })
         .ok_or_else(|| {
             Failure::new(format!(
                 "the CLI finds no problem of the {folder} folder: {answer}"
             ))
-        })
+        })?;
+    let key = match code {
+        folders::PROBLEM_MISSING => "setup_folder_source_missing",
+        folders::PROBLEM_UNUSABLE => "setup_folder_unusable",
+        folders::PROBLEM_OVERLAP => "setup_folder_overlap",
+        folders::PROBLEM_SHARED => "setup_folder_taken",
+        folders::REFUSAL_REFUSED => "setup_folder_refused",
+        _ => {
+            return Err(Failure::new(format!(
+                "the app has no words for the problem `{code}`"
+            )));
+        }
+    };
+    text(ctx, key, &[])
 }
 
 fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -641,13 +701,7 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
         format!("{home}/VaporTest/sync"),
         format!("{home}/VaporTest/sync/inside"),
     );
-    set_folder(
-        ctx,
-        LOCAL_PATH,
-        &inside,
-        LOCAL_RESULT,
-        &is_new(ctx, &inside)?,
-    )?;
+    set_folder(ctx, LOCAL_PATH, &inside, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
     wait_step(ctx, "setup_cloud_title", &[])?;
     let overlap = problem(ctx, &inside, Some(&sync), TWO_WAY, "cloud")?;
@@ -657,7 +711,7 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
 
     ctx.app().click(BACK, Some(SETUP_WINDOW))?;
     wait_step(ctx, "setup_local_title", &[])?;
-    wait_shows(ctx, LOCAL_RESULT, &is_new(ctx, &inside)?)?;
+    wait_shows(ctx, LOCAL_RESULT, &is_new(ctx)?)?;
     expect_go_on(ctx, true)?;
     ctx.shot("the-local-step-on-the-way-back")?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW)).map(drop)
@@ -676,19 +730,15 @@ fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     open_from_the_menu(ctx)?;
     choose_provider(ctx, FILESYSTEM)?;
     wait_step(ctx, "setup_local_title", &[])?;
-    let is_new = is_new(ctx, &mistyped)?;
-    set_folder(ctx, LOCAL_PATH, &mistyped, LOCAL_RESULT, &is_new)?;
+    set_folder(ctx, LOCAL_PATH, &mistyped, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
     wait_step(ctx, "setup_cloud_title", &[])?;
-    let local_exists = text(ctx, "setup_folder_exists_format", &[&local])?;
-    let cloud_exists = text(ctx, "setup_folder_exists_format", &[&cloud])?;
-    set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &cloud_exists)?;
+    let exists = exists(ctx)?;
+    set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &exists)?;
     expect_go_on(ctx, true)?;
 
     // Only the mode says that the local folder has to exist.
-    ctx.app().click(DISCLOSURE, Some(ADVANCED))?;
-    ctx.app()
-        .click(&format!("id=setup.mode.{PUSH_ONLY}"), Some(SETUP_WINDOW))?;
+    choose_mode(ctx, PUSH_ONLY, "push-only-under-advanced")?;
     let missing = problem(ctx, &mistyped, Some(&cloud), PUSH_ONLY, "local")?;
     wait_shows(ctx, CLOUD_RESULT, &missing)?;
     expect_go_on(ctx, false)?;
@@ -696,15 +746,14 @@ fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
 
     ctx.app().click(BACK, Some(SETUP_WINDOW))?;
     wait_step(ctx, "setup_local_title", &[])?;
-    wait_shows(ctx, MESSAGE, ctx.copy.get("setup_local_source_message")?)?;
-    let not_made = text(ctx, "setup_folder_source_missing_format", &[&mistyped])?;
+    let not_made = text(ctx, "setup_folder_source_missing", &[])?;
     wait_shows(ctx, LOCAL_RESULT, &not_made)?;
     ctx.shot("the-local-step-of-push-only")?;
 
-    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &local_exists)?;
+    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &exists)?;
     go_on(ctx)?;
     wait_step(ctx, "setup_cloud_title", &[])?;
-    wait_shows(ctx, CLOUD_RESULT, &cloud_exists)?;
+    wait_shows(ctx, CLOUD_RESULT, &exists)?;
     expect_go_on(ctx, true)?;
     ctx.shot("push-only-with-its-folder")?;
     ensure!(
@@ -724,7 +773,7 @@ fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_shows(ctx, CLOUD_RESULT, &missing)?;
     ctx.guest.sh_ok(&format!("mkdir \"{mistyped}\""))?;
     ctx.app().click(CHECK_CLOUD_AGAIN, Some(SETUP_WINDOW))?;
-    wait_shows(ctx, CLOUD_RESULT, &cloud_exists)?;
+    wait_shows(ctx, CLOUD_RESULT, &exists)?;
     expect_go_on(ctx, true)?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW)).map(drop)
 }
@@ -743,31 +792,29 @@ fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     open_from_the_menu(ctx)?;
     choose_provider(ctx, FILESYSTEM)?;
     wait_step(ctx, "setup_local_title", &[])?;
-    let exists = |path: &str| text(ctx, "setup_folder_exists_format", &[path]);
-    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &exists(&local)?)?;
+    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &exists(ctx)?)?;
     go_on(ctx)?;
     wait_step(ctx, "setup_cloud_title", &[])?;
-    set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &exists(&cloud)?)?;
+    set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &exists(ctx)?)?;
 
-    ctx.app().click(DISCLOSURE, Some(ADVANCED))?;
-    ctx.app()
-        .click(&format!("id=setup.mode.{PULL_ONLY}"), Some(SETUP_WINDOW))?;
-    ctx.shot("advanced")?;
+    choose_mode(ctx, PULL_ONLY, "advanced")?;
     go_on(ctx)?;
     wait_step(ctx, "setup_start_title", &[])?;
-    wait_shows(ctx, SUMMARY_MODE, ctx.copy.get("setup_mode_pull_only")?)?;
+    wait_shows(ctx, SUMMARY_MODE, ctx.copy.get("setup_start_pull_only")?)?;
     ctx.shot("start-with-pull-only")?;
 
     go_on(ctx)?;
-    let mode = ctx.copy.get("profiles_settings_mode_pull_only")?;
-    let enable = text(ctx, "setup_one_way_enable_format", &[mode])?;
+    let replace = ctx.copy.get("mirror_replace")?;
     ctx.app().wait(
         ONE_WAY_ENABLE,
         Some(SHEET),
         START_TIMEOUT,
-        &format!("the warning of pull-only after Start, with \"{enable}\""),
-        |node| node.is_on_screen() && node.text() == enable,
+        &format!("the warning of pull-only after Start, with \"{replace}\""),
+        |node| node.is_on_screen() && node.text() == replace,
     )?;
+    for key in ["mirror_pull_title", "mirror_pull_detail"] {
+        ctx.app().wait_says(ctx.copy.get(key)?, Some(SHEET))?;
+    }
     ctx.shot("the-warning")
 }
 
@@ -775,24 +822,20 @@ fn one_way_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     pull_only_up_to_the_warning(ctx)?;
     let cancel = ctx.app().wait_for(ONE_WAY_CANCEL, Some(SHEET))?;
     ensure!(
-        cancel.text() == ctx.copy.get("setup_cancel")?,
+        cancel.text() == ctx.copy.get("cancel")?,
         "the warning has \"{}\" in place of Cancel",
         cancel.text()
     );
     ctx.app().click(ONE_WAY_CANCEL, Some(SHEET))?;
     ctx.app().wait_gone(SHEET, Some(SETUP_WINDOW))?;
-    let mode = ctx.copy.get("setup_mode_pull_only_name")?;
-    wait_shows(
-        ctx,
-        MESSAGE,
-        &text(ctx, "setup_one_way_waits_format", &[mode])?,
-    )?;
+    wait_step(ctx, "setup_one_way_waits_title", &[])?;
+    wait_shows(ctx, MESSAGE, ctx.copy.get("setup_one_way_waits_detail")?)?;
     ctx.shot("after-cancel")?;
 
-    // "Enable Pull-Only…" shows the warning again, and its Cancel keeps
+    // "Enable Pull Only" shows the warning again, and its Cancel keeps
     // the profile waiting.
-    let mode = ctx.copy.get("profiles_settings_mode_pull_only")?;
-    let again = text(ctx, "setup_one_way_enable_again_format", &[mode])?;
+    let mode = ctx.copy.get("mode_title_pull_only")?;
+    let again = text(ctx, "mirror_enable_format", &[mode])?;
     wait_shows(ctx, ONE_WAY_ENABLE_AGAIN, &again)?;
     ctx.app().click(ONE_WAY_ENABLE_AGAIN, Some(SETUP_WINDOW))?;
     ctx.app().wait_for(ONE_WAY_CANCEL, Some(SHEET))?;
@@ -852,13 +895,18 @@ fn one_way_enable(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("pull-only")
 }
 
-/// Opens Add Profile… from the switcher of the main window, and names
-/// the new profile.
-fn add_profile_named(ctx: &mut Ctx, name: &str) -> Result<(), Failure> {
+/// Opens Add Profile… from the switcher of the main window.
+pub(super) fn open_add_profile(ctx: &Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
-    ctx.app().open_menu(SWITCHER)?;
-    ctx.app().click(ADD_PROFILE, None)?;
-    wait_window(ctx)?;
+    ctx.app().click(SWITCHER, Some(MAIN_WINDOW))?;
+    ctx.app().wait_for(ADD_PROFILE, Some(MAIN_WINDOW))?;
+    ctx.app().click(ADD_PROFILE, Some(MAIN_WINDOW))?;
+    wait_window(ctx).map(drop)
+}
+
+/// Opens Add Profile…, and names the new profile.
+fn add_profile_named(ctx: &mut Ctx, name: &str) -> Result<(), Failure> {
+    open_add_profile(ctx)?;
     wait_step(ctx, "setup_name_title", &[])?;
     wait_shows(
         ctx,
@@ -868,6 +916,7 @@ fn add_profile_named(ctx: &mut Ctx, name: &str) -> Result<(), Failure> {
     ctx.shot("name")?;
     ctx.app().set_text(NAME, Some(SETUP_WINDOW), name)?;
     go_on(ctx)?;
+    wait_step(ctx, "setup_provider_title", &[])?;
     choose_provider(ctx, FILESYSTEM)?;
     wait_step(ctx, "setup_local_title", &[])
 }
@@ -897,7 +946,7 @@ fn add_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     go_on(ctx)?;
     wait_step(ctx, "setup_cloud_title", &[])?;
     let cloud = format!("{home}/VaporTest/photos-cloud");
-    set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &is_new(ctx, &cloud)?)?;
+    set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
     wait_step(ctx, "setup_start_title", &[])?;
     wait_shows(ctx, GO_ON, ctx.copy.get("setup_add")?)?;
@@ -926,7 +975,7 @@ fn add_profile_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = home(ctx)?;
     add_profile_named(ctx, "Photos")?;
     let local = format!("{home}/VaporTest/photos-local");
-    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &is_new(ctx, &local)?)?;
+    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &is_new(ctx)?)?;
     go_on(ctx)?;
     wait_step(ctx, "setup_cloud_title", &[])?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;

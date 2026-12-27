@@ -132,7 +132,7 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - Closing the main window is a UI action only:
   - close the window
   - remove Dock presence for the UI app surface, when no other window of
-    Vapor (Settings, the setup) is open: an app that leaves the Dock goes
+    Vapor (the setup) is open: an app that leaves the Dock goes
     behind the other apps with each window that it still has. The rule is
     the same for the close of each window
   - keep menubar surface active
@@ -535,7 +535,7 @@ variable turns the rule off, and none is to be added.
 - Runtime artifacts must live under a single vapor directory root (`vapor_dir`): config, logs, and durable state.
 - Configuration file path is `vapor_dir/vapor.json`.
 - Logs are written under `vapor_dir/logs/`.
-- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `statistics.sqlite` for what Vapor counted about its own work, `app.json` for the profile that the user selected last in the Mac app).
+- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `statistics.sqlite` for what Vapor counted about its own work, `app.json` for the profile that the user selected last in the Mac app and for how that app looks).
 - Runtime directory selection is code-defined and env-overridable only; it is not a user-configurable `vapor.json` field.
 - Runtime directory resolution order is:
   1. `VAPOR_DIR` environment variable (explicit override)
@@ -575,6 +575,9 @@ variable turns the rule off, and none is to be added.
   question are buttons of the app too. The daemon words them, so they
   follow the same rule there and in `vapor decisions`. A file name or a
   device name in an answer stays as it is (owner, 2026-12-23).
+  The directions of a profile are values: "Two-way", "Pull only", and
+  "Push only" stay in sentence case in a pop-up too, and only the title
+  of a button has "Pull Only" (owner, 2026-12-26).
   `./scripts/lint.sh` checks the titles of the app, and a test of the
   daemon checks the answers. Lint does not see a label or a sentence in
   title case, the title of a sheet, a control that is made in a new way,
@@ -596,11 +599,17 @@ variable turns the rule off, and none is to be added.
   hand. A new raster joins the set with its generation prompt in
   `assets/source/GENERATION-NOTES.md`.
 - Artwork for a glyph or a status sign that Vapor ships takes an icon
-  of an existing icon set as its base. The Lucide set is in use, with
-  its files and its licence under `assets/source/lucide/`. A
-  contributor draws no glyph, and one set of signs takes all its glyphs
-  this way (owner, 2026-12-11). The notice of the set goes with each
-  copy of the app.
+  of an existing icon set as its base. One set is in use, with its
+  files and its licence: Phosphor in its filled form, for the icons of
+  the interface and for the signs of the menu bar
+  (`assets/icons/phosphor/`). A contributor draws no glyph, and one set
+  of signs takes all its glyphs this way (owner, 2026-12-11). A line of
+  a glyph that is too thin at its size may be thicker than in the file,
+  and the README of the set says so (owner, 2026-12-26). The interface of the Mac app uses no SF Symbol,
+  and its icons are filled (owner, 2026-12-25). The logo of a provider
+  and the button of its sign-in are its own files, unchanged, under
+  `assets/providers/` (owner, 2026-12-25). The notice of each set goes
+  with each copy of the app.
 
 ## 8.9) Code comment policy
 

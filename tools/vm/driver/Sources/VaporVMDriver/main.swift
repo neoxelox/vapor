@@ -9,6 +9,7 @@
 //   vapor-vm-driver permissions
 //   vapor-vm-driver apps
 //   vapor-vm-driver windows
+//   vapor-vm-driver screen
 //   vapor-vm-driver tree  <app>
 //   vapor-vm-driver find  <app> <selector> [--within <selector>]
 //   vapor-vm-driver press <app> <selector> [--within <selector>]
@@ -26,14 +27,12 @@
 //   vapor-vm-driver close-notifications
 //   vapor-vm-driver notification-action <desc part> <action>
 //   vapor-vm-driver allow-screen-capture
+//   vapor-vm-driver theme <light|dark>
 //
 // <app> is a bundle identifier, `name:<process name>`, or `pid:<n>`.
 // <selector> is `<attribute>=<text>` for the whole text of an
 // attribute, or `<attribute>~=<text>` for a part of it. The attribute
-// is `id`, `title`, `desc`, `value`, `mark` (the checkmark of a menu
-// item), `role`, or `subrole`. `--row <selector>` after a selector
-// looks in the row of a list that holds the control of that selector:
-// the disclosure triangle of a row has no text of its own.
+// is `id`, `title`, `desc`, `value`, `role`, or `subrole`.
 import AppKit
 import ApplicationServices
 
@@ -103,14 +102,6 @@ func children(_ element: AXUIElement) -> [AXUIElement] {
   (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
 }
 
-func parent(_ element: AXUIElement) -> AXUIElement? {
-  guard let value = attribute(element, kAXParentAttribute),
-    CFGetTypeID(value) == AXUIElementGetTypeID()
-  else { return nil }
-  // The type check above makes the cast safe.
-  return (value as! AXUIElement)
-}
-
 func actions(_ element: AXUIElement) -> [String] {
   var names: CFArray?
   guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
@@ -128,7 +119,7 @@ func describe(_ element: AXUIElement, depth: Int) -> [String: Any] {
   if let title = text(element, kAXTitleAttribute) { node["title"] = title }
   if let label = text(element, kAXDescriptionAttribute) { node["desc"] = label }
   if let value = text(element, kAXValueAttribute) { node["value"] = value }
-  if let mark = text(element, kAXMenuItemMarkCharAttribute) { node["mark"] = mark }
+  if let help = text(element, kAXHelpAttribute) { node["help"] = help }
   if let enabled = attribute(element, kAXEnabledAttribute) as? Bool { node["enabled"] = enabled }
   if let rect = frame(element) {
     node["frame"] = [Int(rect.minX), Int(rect.minY), Int(rect.width), Int(rect.height)]
@@ -185,7 +176,7 @@ struct Selector {
     if contains { key.removeLast() }
     let names = [
       "id": kAXIdentifierAttribute, "title": kAXTitleAttribute, "desc": kAXDescriptionAttribute,
-      "value": kAXValueAttribute, "mark": kAXMenuItemMarkCharAttribute, "role": kAXRoleAttribute,
+      "value": kAXValueAttribute, "role": kAXRoleAttribute,
       "subrole": kAXSubroleAttribute,
     ]
     guard let name = names[key] else {
@@ -234,22 +225,10 @@ func first(_ selector: Selector, under searchRoots: [AXUIElement]) -> AXUIElemen
   return found
 }
 
-/// The row of a list or a table that holds a control.
-func row(of element: AXUIElement) -> AXUIElement? {
-  var current = parent(element)
-  for _ in 0..<maxDepth {
-    guard let candidate = current else { return nil }
-    if text(candidate, kAXRoleAttribute) == kAXRowRole { return candidate }
-    current = parent(candidate)
-  }
-  return nil
-}
-
-/// Resolves `<app> <selector> [--within <selector>] [--row <selector>]`
-/// to one control.
+/// Resolves `<app> <selector> [--within <selector>]` to one control.
 func locate(_ arguments: [String]) -> AXUIElement {
   guard arguments.count >= 2 else {
-    fail(.usage, "expected <app> <selector> [--within <selector>] [--row <selector>]")
+    fail(.usage, "expected <app> <selector> [--within <selector>]")
   }
   var searchRoots = roots(of: pid(of: arguments[0]))
   if let flag = arguments.firstIndex(of: "--within"), flag + 1 < arguments.count {
@@ -257,15 +236,6 @@ func locate(_ arguments: [String]) -> AXUIElement {
       fail(.notFound, "no control matches the scope \(arguments[flag + 1])")
     }
     searchRoots = [scope]
-  }
-  if let flag = arguments.firstIndex(of: "--row"), flag + 1 < arguments.count {
-    guard let control = first(Selector(arguments[flag + 1]), under: searchRoots) else {
-      fail(.notFound, "no control matches the row \(arguments[flag + 1])")
-    }
-    guard let row = row(of: control) else {
-      fail(.notFound, "\(arguments[flag + 1]) is in no row of a list")
-    }
-    searchRoots = [row]
   }
   guard let element = first(Selector(arguments[1]), under: searchRoots) else {
     fail(.notFound, "no control matches \(arguments[1])")
@@ -454,16 +424,24 @@ func name(_ element: AXUIElement) -> String {
 }
 
 /// Waits until `control` is what macOS has at the middle of its area,
-/// and returns that point. A notification that covers it is closed. All
+/// and returns that point. A control that still moves, as in a window that
+/// grows, would be somewhere else when the button goes down, so it has to
+/// stand still first. A notification that covers it is closed. All
 /// else that covers it can go by itself, as a menu that fades does, so
 /// only the limit ends the wait. `closed` gets the title of each
 /// notification that was closed.
 func freePoint(of control: AXUIElement, limit: UInt32, closed: inout [String]) -> CGPoint {
   let start = DispatchTime.now()
   var closedElements: [AXUIElement] = []
+  var lastFrame: CGRect?
   while true {
     guard let rect = frame(control), rect.width > 0, rect.height > 0 else {
       fail(.actionFailed, "the control has no area on the screen")
+    }
+    if rect != lastFrame, milliseconds(since: start) < limit {
+      lastFrame = rect
+      usleep(80_000)
+      continue
     }
     let point = CGPoint(x: rect.midX, y: rect.midY)
     let chain = elements(at: point)
@@ -541,6 +519,18 @@ case "windows":
       ]
     })
 
+case "screen":
+  // The part of the screen that a person sees whole, without the menu bar
+  // and the Dock, counted from the top as every frame here.
+  guard let screen = NSScreen.main else {
+    fail(.actionFailed, "the guest has no screen")
+  }
+  let visible = screen.visibleFrame
+  printJSON([
+    Int(visible.minX), Int(screen.frame.maxY - visible.maxY), Int(visible.width),
+    Int(visible.height),
+  ])
+
 case "tree":
   guard let app = rest.first else { fail(.usage, "expected <app>") }
   var nodes: [[String: Any]] = []
@@ -609,10 +599,11 @@ case "resize":
 case "click":
   // The button goes down only where macOS has the control itself. It
   // is down for the hold. With `--until` it also stays down until that
-  // control, one inside the clicked control, is on the screen. With
+  // control of the app is on the screen. With
   // `--stop-at` the click stops the app, at the moment the app adds the
   // text to the file, and SIGCONT lets it go on.
   let element = locate(rest)
+  let closesAWindow = text(element, kAXSubroleAttribute) == kAXCloseButtonSubrole
   let hold = milliseconds("--hold", of: rest, standard: clickHoldMilliseconds, most: 10_000)
   let limit = milliseconds("--limit", of: rest, standard: pointLimitMilliseconds, most: 60_000)
   var until: Selector?
@@ -644,7 +635,8 @@ case "click":
   usleep(hold * 1000)
   var appeared = until == nil
   while let until, !appeared, milliseconds(since: start) < Int(untilSeconds * 1000) {
-    appeared = first(until, under: [element]).flatMap(frame).map { $0.height > 0 } ?? false
+    let shown = first(until, under: [element] + roots(of: pid(of: rest[0])))
+    appeared = shown.flatMap(frame).map { $0.height > 0 } ?? false
   }
   if stopWatch != nil {
     runInRealTime()
@@ -661,6 +653,15 @@ case "click":
     // A stopped app answers no question about its controls.
     printJSON(["pressMs": pressed])
     break
+  }
+  if closesAWindow {
+    // The window behind can have its green button at this point. macOS opens
+    // a panel over it where the pointer rests, and the next click only closes
+    // that panel. The left edge of the screen has nothing on it.
+    CGEvent(
+      mouseEventSource: nil, mouseType: .mouseMoved,
+      mouseCursorPosition: CGPoint(x: 2, y: CGDisplayBounds(CGMainDisplayID()).midY),
+      mouseButton: .left)?.post(tap: .cghidEventTap)
   }
   // The app needs a moment with the release before its state is read.
   usleep(clickHoldMilliseconds * 1000)
@@ -890,6 +891,24 @@ case "allow-screen-capture":
   }
   let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
   printJSON(["pressed": status == .success])
+
+case "theme":
+  // Switches the whole guest while every app runs, as System Settings
+  // does. The setting in the preferences counts at the next login only, and
+  // macOS has no public call for this one.
+  guard rest.count == 1, ["light", "dark"].contains(rest[0]) else {
+    fail(.usage, "theme expects light or dark")
+  }
+  guard
+    let library = dlopen(
+      "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW),
+    let symbol = dlsym(library, "SLSSetAppearanceThemeLegacy")
+  else {
+    fail(.actionFailed, "this macOS has no call that switches the theme")
+  }
+  // A C function with one Boolean and no answer.
+  unsafeBitCast(symbol, to: (@convention(c) (Bool) -> Void).self)(rest[0] == "dark")
+  printJSON(["theme": rest[0]])
 
 default:
   fail(.usage, "unknown command \(command)")

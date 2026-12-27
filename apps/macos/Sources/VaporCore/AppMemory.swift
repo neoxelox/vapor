@@ -1,28 +1,36 @@
 import Foundation
 
-/// What the app remembers between two starts and the user never edits:
-/// `state/app.json` in the runtime directory. The settings of the user
-/// are in `vapor.json`.
+/// What the app remembers between two starts: `state/app.json` in the
+/// runtime directory. The user never edits it. It holds how the app looks and
+/// what it showed, and the settings of the sync are in `vapor.json`.
 public struct AppMemory: Equatable, Codable, Sendable {
   /// The profile that the user selected last in the window.
   public var selectedProfile: String?
   /// What the notifications of macOS told the user.
   public var notifications: NotificationMemory
+  /// The orb of each profile, by the names of `OrbColors.choices`. A profile
+  /// with none here has the one of its id.
+  public var orbs: [String: String]
+  /// A value of `AppAppearance`, as a text: a newer build can know another
+  /// one.
+  public var appearance: String?
   /// The setup window opened by itself once: at the first start of the
   /// app. It never does again, also when every profile goes later.
   public var setupOffered: Bool?
 
   public init(
     selectedProfile: String? = nil, notifications: NotificationMemory = NotificationMemory(),
-    setupOffered: Bool? = nil
+    orbs: [String: String] = [:], appearance: String? = nil, setupOffered: Bool? = nil
   ) {
     self.selectedProfile = selectedProfile
     self.notifications = notifications
+    self.orbs = orbs
+    self.appearance = appearance
     self.setupOffered = setupOffered
   }
 
   private enum CodingKeys: String, CodingKey {
-    case selectedProfile, notifications, setupOffered
+    case selectedProfile, notifications, orbs, appearance, setupOffered
   }
 
   /// A file of a build that knew fewer keys keeps what it has.
@@ -32,6 +40,8 @@ public struct AppMemory: Equatable, Codable, Sendable {
     notifications =
       try container.decodeIfPresent(NotificationMemory.self, forKey: .notifications)
       ?? NotificationMemory()
+    orbs = try container.decodeIfPresent([String: String].self, forKey: .orbs) ?? [:]
+    appearance = try container.decodeIfPresent(String.self, forKey: .appearance)
     setupOffered = try container.decodeIfPresent(Bool.self, forKey: .setupOffered)
   }
 }

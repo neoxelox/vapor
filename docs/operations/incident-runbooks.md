@@ -50,8 +50,9 @@ suspends that profile and keeps the others syncing
 
 User-visible state:
 
-- The app's menu says that Vapor paused after repeated crashes and
-  offers the acknowledge action. Nothing syncs.
+- The app says that the background service ended by itself too many
+  times, on Home and in the menu bar, and offers Start Again. Nothing
+  syncs.
 - Changes made meanwhile are not lost: the startup reconcile of the
   next run finds them.
 
@@ -97,9 +98,9 @@ User-visible state:
 
 - The profile syncs nothing, and its queue stays as it is. Changes on
   this device are still recorded.
-- On macOS the menu bar mark turns orange. The menu says that the
-  profile needs you, and its sign-in item opens the window at the
-  notice with the Sign In button.
+- On macOS the menu bar mark turns orange. The menu bar window says
+  "Sign in to Google Drive", and its button opens Home, which has the
+  button for the sign-in.
 
 Recovery verification:
 

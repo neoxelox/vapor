@@ -5,7 +5,7 @@ import VaporTestSupport
 @testable import VaporCore
 @testable import VaporShell
 
-// The Settings window: the Profiles tab, and the trash and the limits
+// Settings: the profiles, and the trash and the limits
 // that the app writes into `vapor.json` field by field.
 
 private let home = SyncProfile(
@@ -15,7 +15,7 @@ private let work = SyncProfile(
   id: "work", name: "Work", providerKind: "gdrive", localRoot: "/Users/alice/Work",
   cloudRoot: "/Work")
 
-/// An app whose Settings window shows the Profiles tab.
+/// An app whose Settings show the profiles.
 @MainActor
 private struct ProfilesApp {
   let fixture: AppFixture
@@ -48,12 +48,11 @@ private struct ProfilesApp {
     }
     fixture.viewModel.healthMonitor.readNow()
     await fixture.settle()
-    fixture.viewModel.settingsWindowOpened()
-    fixture.viewModel.profilesTabAppeared()
+    fixture.viewModel.settingsAppeared()
     await settle()
   }
 
-  /// Returns when the commands and the reads of the tab have ended,
+  /// Returns when the commands and the reads of the page have ended,
   /// with the reads of the daemon after them on the screen. A read can
   /// start another one: the providers start the account.
   func settle() async {
@@ -94,6 +93,8 @@ private struct ProfilesApp {
     setup.signIn()
     await settle(setup)
     setup.goOn()
+    // The checks run side by side, so one ends before the next starts.
+    await settle(setup)
     setup.setCloud("/Home")
     await settle(setup)
     setup.goOn()
@@ -105,7 +106,7 @@ private struct ProfilesApp {
     }
   }
 
-  /// What the tab ran, with no read of the daemon.
+  /// What the page ran, with no read of the daemon.
   var commands: [String] {
     controller.operations.filter { !["status", "service-status", "questions"].contains($0) }
   }
@@ -136,8 +137,8 @@ func theAccountOfAProfileIsReadOnceWhileTheWindowIsOpen() async throws {
   #expect(app.count("providers") == 1)
 
   // The next time the window opens, it reads them again.
-  app.viewModel.settingsWindowClosed()
-  app.viewModel.profilesTabAppeared()
+  app.viewModel.settingsDisappeared()
+  app.viewModel.settingsAppeared()
   app.viewModel.selectSettingsProfile("work")
   await app.settle()
   #expect(app.count("account(work)") == 2)
@@ -224,10 +225,54 @@ func aRenameSendsTheNameOnceAndNeverAnEmptyOne() async throws {
 
 @MainActor
 @Test
-func aModeInATitleHasTheCapitalsOfATitle() throws {
-  let app = try AppFixture()
-  let titles = VaporConstants.SyncModes.all.map { app.viewModel.modeTitle($0) }
-  #expect(titles == ["Two-Way", "Pull-Only", "Push-Only"])
+func aModeHasTheCapitalsOfATitleOnlyInAButton() throws {
+  let viewModel = try AppFixture().viewModel
+  let modes = VaporConstants.SyncModes.self
+  #expect(modes.all.map(viewModel.modeName) == ["Two-way", "Pull only", "Push only"])
+  #expect([modes.pullOnly, modes.pushOnly].map(viewModel.modeTitle) == ["Pull Only", "Push Only"])
+}
+
+@MainActor
+@Test
+func theLastPageOfTheSetupSaysTheWayOfTheChanges() throws {
+  let viewModel = try AppFixture().viewModel
+  let modes = VaporConstants.SyncModes.all
+  let drive = VaporConstants.Provider.gdrive
+  #expect(
+    modes.map { viewModel.modeSummary($0, providerKind: "filesystem") } == [
+      "Two-way, changes go to both folders.",
+      "Pull only, changes come only from the disk.",
+      "Push only, changes go only to the disk.",
+    ])
+  #expect(
+    modes.map { viewModel.modePromise($0, providerKind: drive) } == [
+      "These two stay the same from now on.",
+      "The folder on this Mac follows the one in Google Drive.",
+      "The folder in Google Drive follows the one on this Mac.",
+    ])
+}
+
+@MainActor
+@Test
+func theLineUnderAProfileNamesBothFoldersAndSaysTheWayInWords() throws {
+  let viewModel = try AppFixture().viewModel
+  func places(_ mode: String, cloud: String? = "/cloud/Backup") -> ProfilePlaces {
+    viewModel.places(
+      of: SyncProfile(
+        id: "work", name: "Work", providerKind: "filesystem", localRoot: "/Users/sam/Clients",
+        cloudRoot: cloud, syncMode: mode))
+  }
+  let modes = VaporConstants.SyncModes.self
+
+  #expect(places(modes.twoWay).local == "Clients")
+  #expect(places(modes.twoWay).cloud == "Backup")
+  #expect(
+    modes.all.map { places($0).spoken } == [
+      "Clients on this Mac, both ways with Backup on the disk",
+      "Clients on this Mac, from Backup on the disk",
+      "Clients on this Mac, to Backup on the disk",
+    ])
+  #expect(places(modes.twoWay, cloud: nil).cloud == "Not set")
 }
 
 @MainActor
@@ -419,14 +464,14 @@ func aRemovalThatIsNotOverIsListedAndReadAgainWithEachLookAtTheDaemon() async th
   #expect(removed.name == "Work")
   #expect(removed.waitsFor == nil)
   let stay = app.viewModel.whereFilesStay(after: removed)
-  #expect(stay == "The files stay in /Users/alice/Work and in /Work.")
+  #expect(stay == "The files stay in “Work” on this Mac and in the other folder, “Work”.")
 
   // Only the folder that is known, and never a word for the other one.
   var known = removed
   known.localRoot = nil
-  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in /Work.")
+  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in “Work”.")
   known.cloudRoot = nil
-  #expect(app.viewModel.whereFilesStay(after: known) == "The files on both sides stay.")
+  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in both folders.")
 }
 
 /// The command that tries a removal again takes the profile in
@@ -506,7 +551,7 @@ func anotherFolderIsCheckedFirstAndTheAlertSaysWhatTheDaemonDoes() async throws 
   let change = try #require(
     FolderChange(
       .cloud, to: CheckedFolder(path: "/Work 2", state: .new),
-      mode: VaporConstants.SyncModes.twoWay, profileName: "Work", oldPath: "/Work"))
+      mode: VaporConstants.SyncModes.twoWay, oldPath: "/Work"))
   #expect(app.viewModel.profilesPane.question == .folder(change, profile: work))
   #expect(!app.commands.contains { $0.hasPrefix("folder(") })
 
@@ -561,7 +606,8 @@ func aFolderThatTheCheckRefusesOrCouldNotLookAtStaysAsItIs() async throws {
   #expect(
     app.viewModel.profilesPane.question
       == .folderStopped(
-        .local, reason: "/Users/alice/Home/Inside is inside the folder of profile home",
+        path: "/Users/alice/Home/Inside",
+        reason: "/Users/alice/Home/Inside is inside the folder of profile home",
         looked: true))
   app.viewModel.confirmProfileQuestion()
   await app.settle()
@@ -579,7 +625,8 @@ func aFolderThatTheCheckRefusesOrCouldNotLookAtStaysAsItIs() async throws {
   await app.settle()
   #expect(
     app.viewModel.profilesPane.question
-      == .folderStopped(.cloud, reason: "Google Drive cannot be reached", looked: false))
+      == .folderStopped(
+        path: "/Work 2", reason: "Google Drive cannot be reached", looked: false))
   app.viewModel.cancelProfileQuestion()
 
   app.controller.failures["check"] = VaporCLIServiceError.refused(
@@ -591,6 +638,30 @@ func aFolderThatTheCheckRefusesOrCouldNotLookAtStaysAsItIs() async throws {
     app.viewModel.state.actionFailure
       == ActionFailure(action: .changeFolder, profileId: "work", reason: "vapor.json is broken"))
   #expect(!app.commands.contains { $0.hasPrefix("folder(") })
+}
+
+/// The core has one code for two folders that meet, and words that a person
+/// did not choose. What meets a folder of another profile keeps them.
+@MainActor
+@Test
+func theTwoFoldersOfAProfileThatMeetAreNamedInPlainWords() async throws {
+  let app = try await ProfilesApp()
+  func reason(local: String, cloud: String, code: String = "folder-overlap") -> String {
+    app.viewModel.reason(
+      of: FolderProblem(code: code, folder: .local, message: "The words of the core."),
+      for: ProfileCheck(
+        local: CheckedFolder(path: local, state: .exists),
+        cloud: CheckedFolder(path: cloud, state: .exists)))
+  }
+  let inside = "One folder is inside the other. Choose another one."
+  #expect(
+    reason(local: "/Volumes/D/A", cloud: "/Volumes/D/a")
+      == "Both folders are the same one. Choose another one.")
+  #expect(reason(local: "/Volumes/D/A/B", cloud: "/Volumes/D/A") == inside)
+  #expect(reason(local: "/Volumes/D/A", cloud: "/Volumes/D/A/B") == inside)
+  #expect(reason(local: "/Volumes/D/A", cloud: "/Volumes/D/A B") == "The words of the core.")
+  #expect(
+    reason(local: "/A", cloud: "/A", code: "folder-shared") == "The words of the core.")
 }
 
 /// The setup lets such a folder through too: macOS asks when sync
@@ -609,7 +680,7 @@ func aFolderThatMacOSKeepsVaporOutOfChangesWithTheWordsOfTheSetup() async throws
     Issue.record("no change: \(String(describing: app.viewModel.profilesPane.question))")
     return
   }
-  #expect(change.sentences.first == CatalogSentence("setup_folder_refused"))
+  #expect(change.sentenceKeys.first == "setup_folder_refused")
 
   app.viewModel.confirmProfileQuestion()
   await app.settle()
@@ -639,7 +710,7 @@ func aMirrorWithAnotherFolderWaitsForItsConfirmationWithNoAlert() async throws {
 }
 
 /// The answer of a check that comes after the user went on takes the
-/// place of no other alert, and opens on no tab that the user left.
+/// place of no other question, and opens on no page that the user left.
 @MainActor
 @Test
 func aLateAnswerOfACheckOpensNoAlert() async throws {
@@ -655,7 +726,7 @@ func aLateAnswerOfACheckOpensNoAlert() async throws {
   app.viewModel.cancelProfileQuestion()
 
   app.viewModel.askFolderChange(.local, of: work, to: "/Users/alice/Work 3")
-  app.viewModel.profilesTabDisappeared()
+  app.viewModel.settingsDisappeared()
   await app.settle()
   #expect(app.viewModel.profilesPane.question == nil)
   #expect(!app.viewModel.profilesPane.isBusy("work"))
@@ -669,6 +740,7 @@ func theAccountIsReadWhenTheProfileComesAfterTheProviders() async throws {
   let app = try await ProfilesApp([])
   _ = app.fixture.holdFollowUps()
   #expect(app.viewModel.settingsProfile == nil)
+  app.viewModel.selectSettingsProfile("work")
 
   app.controller.profileList = [work]
   app.viewModel.healthMonitor.readNow()
@@ -679,22 +751,23 @@ func theAccountIsReadWhenTheProfileComesAfterTheProviders() async throws {
 }
 
 /// The providers that could not be read say so where the account is,
-/// and the tab reads them again when it comes back.
+/// and the page reads them again when it comes back.
 @MainActor
 @Test
 func providersThatCouldNotBeReadSaySoAndAreReadAgain() async throws {
   let app = try await ProfilesApp()
-  app.viewModel.settingsWindowClosed()
+  app.viewModel.settingsDisappeared()
   app.controller.failures["providers"] = VaporCLIServiceError.refused(
     arguments: [], code: VaporConstants.Profile.refusedUnreadable, reason: "vapor.json is broken")
-  app.viewModel.profilesTabAppeared()
+  app.viewModel.settingsAppeared()
   app.viewModel.selectSettingsProfile("work")
   await app.settle()
   #expect(app.viewModel.account(of: work) == .failed(reason: "vapor.json is broken"))
 
   app.controller.failures["providers"] = nil
-  app.viewModel.profilesTabDisappeared()
-  app.viewModel.profilesTabAppeared()
+  app.viewModel.settingsDisappeared()
+  app.viewModel.settingsAppeared()
+  app.viewModel.selectSettingsProfile("work")
   await app.settle()
   #expect(app.viewModel.account(of: work) == .signedOut)
 }
@@ -748,46 +821,26 @@ func onlyTheLastWindowThatClosesTakesTheAppOutOfTheDock() async throws {
   let app = try await ProfilesApp()
   let runtime = DockRuntime()
   app.viewModel.configureAppRuntimeControllerIfNeeded(runtime)
-  var broughtBack = 0
-  app.viewModel.presentSettings = { broughtBack += 1 }
 
-  // The main window closes next to Settings.
+  // The setup closes next to the main window, which holds Settings.
   app.viewModel.openMainWindow()
-  app.viewModel.handleMainWindowClosed()
   #expect(runtime.isInDock)
-
-  // The setup closes next to Settings, on any tab of it.
-  app.viewModel.profilesTabDisappeared()
   var setup = try await app.changeProvider(of: home)
-  #expect(runtime.isInDock)
   setup.cancel()
   await app.settle(setup)
   #expect(runtime.isInDock)
-  #expect(broughtBack == 1)
+  #expect(app.viewModel.isMainWindowOpen)
 
-  // Settings closes next to the main window.
-  app.viewModel.openMainWindow()
-  app.viewModel.settingsWindowClosed()
-  #expect(runtime.isInDock)
-  app.viewModel.handleMainWindowClosed()
-  #expect(!runtime.isInDock)
-  app.viewModel.settingsWindowOpened()
-  app.viewModel.profilesTabAppeared()
-  await app.settle()
-
-  // A setup that is open keeps the app there too, and ends with no way
-  // back once Settings is closed.
+  // The main window closes next to the setup, and the setup ends with no
+  // way back to it.
   setup = try await app.changeProvider(of: home)
-  app.viewModel.profilesTabDisappeared()
-  app.viewModel.settingsWindowClosed()
+  app.viewModel.presentMainWindow = { Issue.record("the main window opened again") }
+  app.viewModel.settingsDisappeared()
+  app.viewModel.handleMainWindowClosed()
   #expect(runtime.isInDock)
   setup.cancel()
   await app.settle(setup)
   #expect(!runtime.isInDock)
-  #expect(broughtBack == 1)
-
-  app.viewModel.settingsWindowOpened()
-  #expect(!runtime.isInDock, "Settings alone does not put the app in the Dock")
 }
 
 /// How the setup that changes a provider ends.
@@ -960,8 +1013,8 @@ func cancelLeavesASignInThatAProfileCanUse() async throws {
 @Test
 func aChangeOfTheProviderSignsInFirstAndEndsInTheTab() async throws {
   let app = try await ProfilesApp()
-  var broughtBack = 0
-  app.viewModel.presentSettings = { broughtBack += 1 }
+  app.viewModel.panes = [AccessibilityID.Sidebar.overview, AccessibilityID.Sidebar.settings]
+  app.viewModel.openSettings()
   let setup = try await app.changeProvider(of: home)
   app.controller.accounts = ["home": "alice@example.com"]
   await app.goToTheLastScreen(of: setup)
@@ -981,11 +1034,16 @@ func aChangeOfTheProviderSignsInFirstAndEndsInTheTab() async throws {
 
   #expect(app.count("provider(home gdrive /Home)") == 1)
   #expect(app.viewModel.setup == nil)
-  #expect(!app.viewModel.isMainWindowOpen, "the user is in Settings")
-  #expect(broughtBack == 1)
+  #expect(app.viewModel.isMainWindowOpen)
+  #expect(
+    app.viewModel.selectedPane == AccessibilityID.Sidebar.settings, "the user goes back to Settings"
+  )
   let changed = try #require(app.viewModel.settingsProfile)
   #expect(changed.providerKind == "gdrive")
   #expect(changed.cloudRoot == "/Home")
+  #expect(app.count("account(home)") == 0, "no page of a profile is open yet")
+  app.viewModel.selectSettingsProfile("home")
+  await app.settle()
   #expect(app.viewModel.account(of: changed) == .signedIn(email: "alice@example.com"))
   #expect(!app.commands.contains { $0.hasPrefix("sign-out") }, "the CLI ends the old sign-in")
 }
@@ -996,13 +1054,16 @@ func aChangeOfTheProviderSignsInFirstAndEndsInTheTab() async throws {
 @Test
 func cancelOfAChangeOfTheProviderRemovesOnlyItsOwnSignIn() async throws {
   let app = try await ProfilesApp()
-  var broughtBack = 0
-  app.viewModel.presentSettings = { broughtBack += 1 }
+  app.viewModel.panes = [AccessibilityID.Sidebar.overview, AccessibilityID.Sidebar.settings]
+  app.viewModel.openSettings()
   let setup = try await app.changeProvider(of: home)
   await app.goToTheLastScreen(of: setup)
   setup.cancel()
   await app.settle(setup)
-  #expect(broughtBack == 1, "the user goes back to Settings")
+  #expect(app.viewModel.isMainWindowOpen)
+  #expect(
+    app.viewModel.selectedPane == AccessibilityID.Sidebar.settings, "the user goes back to Settings"
+  )
   #expect(app.commands.filter { $0.hasPrefix("sign-out") } == ["sign-out(home gdrive)"])
   #expect(!app.commands.contains { $0.hasPrefix("provider(") })
   #expect(app.viewModel.setup == nil)
@@ -1012,9 +1073,8 @@ func cancelOfAChangeOfTheProviderRemovesOnlyItsOwnSignIn() async throws {
   let resumed = try await waits.changeProvider(of: home)
   #expect(resumed.flow.screen == .cloudFolder)
   // The user closed Settings in the meantime: it stays closed.
-  waits.viewModel.profilesTabDisappeared()
-  waits.viewModel.settingsWindowClosed()
-  waits.viewModel.presentSettings = { Issue.record("Settings opened again") }
+  waits.viewModel.settingsDisappeared()
+  waits.viewModel.presentMainWindow = { Issue.record("Settings opened again") }
   resumed.cancel()
   await waits.settle(resumed)
   #expect(!waits.commands.contains { $0.hasPrefix("sign-out") })
@@ -1065,7 +1125,7 @@ func aRefusedChangeOfTheProviderKeepsTheSetupOpen() async throws {
 }
 
 /// While Vapor is removed, the change of a provider starts no command:
-/// not from the tab, and not from a setup that is open.
+/// not from the page, and not from a setup that is open.
 @MainActor
 @Test
 func aChangeOfTheProviderRunsNoCommandDuringARemoval() async throws {
@@ -1162,7 +1222,18 @@ func theWindowShowsWhatACommandWroteWhileTheAppRan() async throws {
   try app.writeConfiguration(#"{"trash": {"retentionDays": 14}}"#)
   #expect(app.viewModel.trashSettings.retentionDays == 7)
 
-  app.viewModel.settingsWindowOpened()
+  app.viewModel.settingsAppeared()
 
   #expect(app.viewModel.trashSettings.retentionDays == 14)
+}
+
+/// The page slides away for a moment, and a person can click the arrow again.
+@MainActor
+@Test
+func aSecondClickOnTheWayBackDoesNothing() throws {
+  let app = try AppFixture()
+  app.viewModel.settingsPath = [.help]
+  app.viewModel.leaveSettingsPage()
+  app.viewModel.leaveSettingsPage()
+  #expect(app.viewModel.settingsPath.isEmpty)
 }

@@ -136,10 +136,11 @@ func aConflictNamesTheFilesOfItsVersions() {
   #expect(
     conflict.versions == [
       ConflictVersion(
-        url: URL(filePath: "/tmp/sync/plans/trip.txt"), sizeBytes: 12,
+        url: URL(filePath: "/tmp/sync/plans/trip.txt"), device: "studio", sizeBytes: 12,
         modifiedAt: Date(timeIntervalSince1970: 1_700_000_000.5)),
       ConflictVersion(
-        url: URL(filePath: "/tmp/sync/plans/trip (from studio).txt"), sizeBytes: nil,
+        url: URL(filePath: "/tmp/sync/plans/trip (from studio).txt"), device: "studio",
+        sizeBytes: nil,
         modifiedAt: Date(timeIntervalSince1970: 1_700_000_000.5)),
     ])
   let keep = OpenQuestion.Option(key: "trip (from studio).txt", label: "Keep it")
@@ -151,4 +152,22 @@ func aConflictNamesTheFilesOfItsVersions() {
   #expect(
     question(1, path: "/tmp/sync/a.txt", evidence: conflict.evidence).versions.isEmpty,
     "only a conflict is about versions of one file")
+}
+
+/// The settings of a profile can change after the daemon asked, so the
+/// mirror comes from the question.
+@Test
+func aMirrorIsTheOneOfItsQuestion() {
+  let evidence = JSONValue.object([
+    "mode": .string("push-only"), "localRoot": .string("/Users/ada/Photos"),
+    "provider": .string("gdrive"), "cloudRoot": .string("/Photos"),
+  ])
+  let asked = question(1, kind: VaporConstants.Decision.oneWayMode, evidence: evidence)
+  #expect(
+    asked.mirror
+      == .init(
+        mode: "push-only", localRoot: "/Users/ada/Photos", cloudRoot: "/Photos",
+        provider: "gdrive"))
+  #expect(question(1, kind: VaporConstants.Decision.oneWayMode).mirror == nil)
+  #expect(question(1, kind: "conflict", evidence: evidence).mirror == nil)
 }

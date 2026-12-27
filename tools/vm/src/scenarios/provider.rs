@@ -13,22 +13,22 @@ use vapor_shared::constants::{auth, provider};
 use super::app::{CLOSE_BUTTON, finder_to_the_front};
 use super::keychain::TOKEN;
 use super::settings::{
-    DEFAULT, open_settings, profile_entry, settings_is_in_front, sign_in_state, wait_listed,
+    ACCOUNT, DEFAULT, DEFAULT_NAME, main_window_shows, profile_entry, sign_in_state, wait_listed,
 };
 use super::setup::{
     CLOUD_PATH, CLOUD_RESULT, FOLDERS_MESSAGE, accept_in_the_browser, expect_go_on, go_on, home,
-    set_folder, stand_in_for_google, syncs, text, wait_shows, wait_step, wait_window,
+    is_new, set_folder, stand_in_for_google, syncs, text, wait_shows, wait_step,
+    wait_step_of_drive, wait_window,
 };
 use super::window::wait_profile_state;
 use crate::scenario::{
     CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, PROCESS_TIMEOUT, READ_TIMEOUT, SETUP_CANCEL,
-    SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsTab, Start,
+    SETUP_WINDOW, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
 const PROVIDER: &str = "id=settings.profile.provider";
 const CHANGE_PROVIDER: &str = "id=settings.profile.provider.change";
-const ACCOUNT: &str = "id=settings.profile.account";
 const EFFECT: &str = "id=setup.change-effect";
 const FOLDERS_TRY_AGAIN: &str = "id=folders.try-again";
 const PROVIDER_CHANGES: &str = "id=settings.profile.provider.changes";
@@ -39,14 +39,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V144",
             name: "provider-change-to-disk",
-            proves: "Change… of the provider of a Google Drive profile opens the setup with that provider off and the name of the profile in the title of its window, while the other settings of the profile wait; the setup asks for no sign-in and no local folder, and says on the last step what happens; vapor.json and the sign-in stay as they are until Change Provider, which gives the profile a new folder on a disk with the files of this Mac, leaves no sign-in, and brings Settings back to the front",
+            proves: "Change… of the provider of a Google Drive profile opens the setup with that provider off and the name of the profile in the title of its window, while the other settings of the profile wait; the setup asks for no sign-in and no local folder, and says on the last step what happens; vapor.json and the sign-in stay as they are until Change, which gives the profile a new folder on a disk with the files of this Mac, leaves no sign-in, and leaves the page of the profile in front",
             guest: GuestKind::Shared(Start::Profile),
             run: change_to_disk,
         },
         Scenario {
             id: "V145",
             name: "provider-change-cancel",
-            proves: "a profile on a disk folder signs in to Google Drive in the setup of the change and syncs on, a cloud folder that nobody can look at stops the change and Try Again looks at it again, and Cancel removes that sign-in and leaves vapor.json and the sync as they were, with Settings back in front of the browser and the settings of the profile on again; when a terminal finishes the change while a second setup is open, the close of its window leaves the sign-in that the profile uses now",
+            proves: "a profile on a disk folder signs in to Google Drive in the setup of the change and syncs on, a cloud folder that nobody can look at stops the change and Try Again looks at it again, and Cancel removes that sign-in and leaves vapor.json and the sync as they were, with the page of the profile back in front of the browser and the settings of the profile on again; when a terminal finishes the change while a second setup is open, the close of its window leaves the sign-in that the profile uses now",
             // The app gets a client of Google Drive when it starts, and
             // no shared guest keeps it.
             guest: GuestKind::Fresh,
@@ -61,14 +61,14 @@ fn switching(ctx: &Ctx) -> Result<Value, Failure> {
     Ok(report["switching"].clone())
 }
 
-/// Waits until the Profiles tab names the provider `name`.
+/// Waits until the page of the profile names the provider `name`.
 fn wait_provider(ctx: &Ctx, name: &str) -> Result<(), Failure> {
     ctx.app()
         .wait(
             PROVIDER,
             None,
             STATUS_TIMEOUT,
-            &format!("the tab to name the provider \"{name}\""),
+            &format!("the page to name the provider \"{name}\""),
             |node| node.text() == name,
         )
         .map(drop)
@@ -86,9 +86,9 @@ fn choose_another(ctx: &mut Ctx, current: &str, provider: &str) -> Result<(), Fa
     )?;
     ctx.app().click(CHANGE_PROVIDER, None)?;
     wait_window(ctx)?;
-    wait_step(ctx, "setup_change_provider_title_format", &[DEFAULT])?;
+    wait_step(ctx, "setup_change_provider_title", &[])?;
     // Each step says which profile: the title of the window has its name.
-    let title = text(ctx, "setup_change_window_title_format", &[DEFAULT])?;
+    let title = text(ctx, "setup_change_window_title_format", &[DEFAULT_NAME])?;
     ctx.app().wait(
         SETUP_WINDOW,
         None,
@@ -136,33 +136,23 @@ fn change_to_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     ))?;
 
     finder_to_the_front(ctx)?;
-    open_settings(ctx, SettingsTab::Profiles)?;
+    ctx.profile_page(DEFAULT)?;
     wait_provider(ctx, "Google Drive")?;
     ctx.shot("settings-before")?;
     choose_another(ctx, provider::GDRIVE, provider::FILESYSTEM)?;
 
     // A folder on a disk has no account, and the local folder stays.
     wait_step(ctx, "setup_cloud_title", &[])?;
-    set_folder(
-        ctx,
-        CLOUD_PATH,
-        &new,
-        CLOUD_RESULT,
-        &text(ctx, "setup_change_folder_new_format", &[&new])?,
-    )?;
+    set_folder(ctx, CLOUD_PATH, &new, CLOUD_RESULT, &is_new(ctx)?)?;
     ctx.shot("the-cloud-folder")?;
     go_on(ctx)?;
 
-    wait_step(ctx, "setup_change_title_format", &[DEFAULT])?;
-    let place = text(
-        ctx,
-        "setup_summary_cloud_format",
-        &["/Vapor", "Google Drive"],
-    )?;
+    wait_step(ctx, "setup_change_title", &[])?;
+    // The folder of Google Drive has its last name here.
     let words = [
         text(ctx, "profiles_settings_change_makes_format", &[&new])?,
         text(ctx, "profiles_settings_change_deletes_nothing", &[])?,
-        text(ctx, "profiles_settings_change_old_stays_format", &[&place])?,
+        text(ctx, "profiles_settings_change_old_stays_format", &["Vapor"])?,
         text(ctx, "setup_change_signs_out_format", &["Google Drive"])?,
     ]
     .join(" ");
@@ -189,12 +179,8 @@ fn change_to_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         || ctx.guest.succeeds(&format!("test -f \"{new}/kept.txt\"")),
     )?;
     wait_profile_state(ctx, DEFAULT, "running")?;
-    ctx.wait_text(
-        ACCOUNT,
-        None,
-        "profiles_settings_no_account",
-        STATUS_TIMEOUT,
-    )?;
+    // A folder on a disk has no account.
+    ctx.app().wait_gone(ACCOUNT, None)?;
     expect_settings_on(ctx)?;
     ensure!(
         ctx.guest.succeeds(&format!(
@@ -202,7 +188,7 @@ fn change_to_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         )),
         "the change deleted a file"
     );
-    settings_is_in_front(ctx, "settings_tab_profiles")?;
+    main_window_shows(ctx, DEFAULT_NAME)?;
     ctx.shot("settings-after")
 }
 
@@ -220,7 +206,7 @@ fn cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     let before = profile_entry(ctx, DEFAULT)?;
 
-    open_settings(ctx, SettingsTab::Profiles)?;
+    ctx.profile_page(DEFAULT)?;
     choose_another(ctx, provider::FILESYSTEM, provider::GDRIVE)?;
     accept_in_the_browser(ctx)?;
     go_on(ctx)?;
@@ -230,15 +216,15 @@ fn cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     // The guest reaches the two hosts of the sign-in only.
-    wait_step(ctx, "setup_cloud_title", &[])?;
+    wait_step_of_drive(ctx, "setup_cloud_title")?;
     ctx.app().wait_for(FOLDERS_MESSAGE, Some(SETUP_WINDOW))?;
-    let stops = text(ctx, "setup_change_folder_unchecked_format", &[""])?;
+    let stops = text(ctx, "setup_folder_unchecked_change", &[])?;
     ctx.app().wait(
         CLOUD_RESULT,
         Some(SETUP_WINDOW),
         READ_TIMEOUT * 4,
         "the step to say that nobody could look at the folder",
-        |node| node.text().starts_with(&stops),
+        |node| node.text() == stops,
     )?;
     expect_go_on(ctx, false)?;
     ctx.shot("the-folder-was-not-looked-at")?;
@@ -263,8 +249,8 @@ fn cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         "Cancel changed the entry of the profile"
     );
     syncs(ctx, &local, &cloud, "after-cancel.txt")?;
-    wait_provider(ctx, "Filesystem")?;
-    settings_is_in_front(ctx, "settings_tab_profiles")?;
+    wait_provider(ctx, ctx.copy.get("provider_filesystem")?)?;
+    main_window_shows(ctx, DEFAULT_NAME)?;
     expect_settings_on(ctx)?;
     ctx.shot("after-cancel")?;
 
@@ -312,7 +298,7 @@ fn expect_settings_on(ctx: &Ctx) -> Result<(), Failure> {
     )?;
     ensure!(
         ctx.app().lacks(PROVIDER_CHANGES, None),
-        "the tab still says that the change of the provider is open"
+        "the page still says that the change of the provider is open"
     );
     Ok(())
 }

@@ -35,6 +35,8 @@ pub struct Node {
     pub title: Option<String>,
     pub desc: Option<String>,
     pub value: Option<String>,
+    /// What the control shows under the pointer after a moment.
+    pub help: Option<String>,
     pub enabled: Option<bool>,
     /// `x, y, width, height` in screen points.
     pub frame: Option<[i64; 4]>,
@@ -64,6 +66,11 @@ impl Node {
             .or(self.title.as_deref())
             .or(self.desc.as_deref())
             .unwrap_or_default()
+    }
+
+    /// The name of the control for assistive tools, next to its value.
+    pub fn label(&self) -> &str {
+        self.desc.as_deref().unwrap_or_default()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -215,6 +222,23 @@ impl<'a> Ui<'a> {
         matches!(self.find(selector, within), Ok(None))
     }
 
+    /// Whether a control says `text` and no more. macOS gives the words of a
+    /// heading as its label, and those of any other text as its value.
+    pub fn says(&self, text: &str, within: Option<&str>) -> bool {
+        ["value", "desc"]
+            .iter()
+            .any(|attribute| self.exists(&format!("{attribute}={text}"), within))
+    }
+
+    /// Waits until a control says `text` and no more.
+    pub fn wait_says(&self, text: &str, within: Option<&str>) -> Result<(), Failure> {
+        vapor_e2e::wait::wait_until(
+            APPEAR_TIMEOUT,
+            &format!("a control to say \"{text}\""),
+            || self.says(text, within),
+        )
+    }
+
     /// Waits until a control matches and `accept` takes it.
     pub fn wait(
         &self,
@@ -274,8 +298,8 @@ impl<'a> Ui<'a> {
         self.click_until(selector, within, None)
     }
 
-    /// The same click, with the button down until `until`, a control
-    /// inside the clicked one, is on the screen too.
+    /// The same click, with the button down until `until`, a control of
+    /// the app, is on the screen too.
     pub fn click_until(
         &self,
         selector: &str,
@@ -415,22 +439,6 @@ impl<'a> Ui<'a> {
             .sh_ok(&self.command("press", Some(selector), within))?;
         Ok(serde_json::from_str(&text)?)
     }
-
-    /// Presses a control in the row of a list that holds the control of
-    /// `row`. The disclosure triangle of a row has no text of its own.
-    pub fn press_in_row(
-        &self,
-        selector: &str,
-        row: &str,
-        within: Option<&str>,
-    ) -> Result<Node, Failure> {
-        let command = format!(
-            "{} --row {}",
-            self.command("press", Some(selector), within),
-            quote(row)
-        );
-        Ok(serde_json::from_str(&self.guest.sh_ok(&command)?)?)
-    }
 }
 
 /// A window on the screen of the guest, of any app.
@@ -447,6 +455,12 @@ pub struct Window {
 /// Every window that is on the screen of the guest.
 pub fn windows(guest: &Guest) -> Result<Vec<Window>, Failure> {
     let text = guest.sh_ok(&format!("'{}/{DRIVER}' windows", guest_stage()))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// The part of the screen without the menu bar and the Dock.
+pub fn visible_screen(guest: &Guest) -> Result<[i64; 4], Failure> {
+    let text = guest.sh_ok(&format!("'{}/{DRIVER}' screen", guest_stage()))?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -491,7 +505,7 @@ pub fn write_text(guest: &Guest, text: &str) -> Result<(), Failure> {
 }
 
 /// Presses the Return key for the control that has the focus: in an
-/// alert, its default button.
+/// sheet, its default button.
 pub fn press_return(guest: &Guest) -> Result<(), Failure> {
     press_key(guest, "return", &[])
 }
@@ -533,6 +547,17 @@ pub fn notification_action(guest: &Guest, desc: &str, action: &str) -> Result<bo
 /// app in a screenshot. Best effort: a guest with none is fine.
 pub fn close_notifications(guest: &Guest) {
     let _ = guest.sh(&format!("'{}/{DRIVER}' close-notifications", guest_stage()));
+}
+
+/// Gives the whole guest the dark or the light theme, while its apps run.
+pub fn set_dark(guest: &Guest, is_dark: bool) -> Result<(), Failure> {
+    guest
+        .sh_ok(&format!(
+            "'{}/{DRIVER}' theme {}",
+            guest_stage(),
+            if is_dark { "dark" } else { "light" }
+        ))
+        .map(drop)
 }
 
 /// Accepts the dialog in which macOS asks whether the guest agent may

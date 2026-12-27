@@ -21,11 +21,10 @@ use vapor_shared::constants::service::{
 use super::app::CLOSE_BUTTON;
 use super::menu;
 use super::settings::ADD_PROFILE;
-use super::uninstall::settings_with;
 use crate::scenario::{
     APP_PATH, CLI_PATH, CLOUD_ROOT, Ctx, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT, MAIN_WINDOW,
-    MENU_QUIT, MENU_SETTINGS, MENU_STATE_ACTION, PROCESS_TIMEOUT, SETTINGS_UNINSTALL, SETUP_CANCEL,
-    SETUP_WINDOW, SIDEBAR_DIAGNOSTICS, Scenario, SettingsTab,
+    MENU_QUIT, MENU_STATE_ACTION, PROCESS_TIMEOUT, SETUP_CANCEL, SETUP_WINDOW, Scenario,
+    SettingsPage,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -40,14 +39,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V153",
             name: "update-waits-for-window",
-            proves: "with the main window, Settings, or the setup of a profile open, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes",
+            proves: "with the main window open, at Home or at a page of Settings, or with the setup of a profile open alone, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes",
             guest: GuestKind::Update,
             run: update_waits_for_window,
         },
         Scenario {
             id: "V154",
             name: "update-keeps-sync-stopped",
-            proves: "after `vapor service stop`, an install makes the app start itself again and starts no daemon, and Start Sync then runs the installed build; an app that is moved away and back stays the process that it was",
+            proves: "after `vapor service stop`, an install makes the app start itself again and starts no daemon, and Turn On Sync then runs the installed build; an app that is moved away and back stays the process that it was",
             guest: GuestKind::Update,
             run: update_keeps_sync_stopped,
         },
@@ -223,29 +222,25 @@ fn update_waits_for_window(ctx: &mut Ctx) -> Result<(), Failure> {
     shows_build(ctx, "close of the main window", &newer)?;
     ctx.shot("main-window-closed")?;
 
-    // Settings alone gives the app no Dock icon.
-    ctx.click_menu_item(MENU_SETTINGS)?;
-    ctx.settings_tab(SettingsTab::General)?;
-    ctx.app().wait_for(SETTINGS_UNINSTALL, None)?;
-    let settings = settings_with(ctx, SETTINGS_UNINSTALL)?;
+    ctx.open_settings(SettingsPage::Performance)?;
     let apps = app_processes(ctx)?;
     let waits = app_log_lines(ctx, WAITS_LINE)?;
     ctx.install_previous()?;
-    waits_for_its_window(ctx, "Settings", &apps, waits, &settings)?;
+    waits_for_its_window(ctx, "window at Settings", &apps, waits, MAIN_WINDOW)?;
+    ctx.wait_page("settings_performance")?;
     ctx.shot("settings-open")?;
-    ctx.app().click(CLOSE_BUTTON, Some(&settings))?;
-    started_itself_again(ctx, "close of Settings", &apps)?;
-    shows_build(ctx, "close of Settings", &older)?;
+    ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+    started_itself_again(ctx, "close of the window at Settings", &apps)?;
+    shows_build(ctx, "close of the window at Settings", &older)?;
 
     // The setup alone, which a click on Cancel closes and no button of
     // the window.
-    ctx.click_menu_item(MENU_SETTINGS)?;
-    ctx.settings_tab(SettingsTab::Profiles)?;
-    ctx.app().click(ADD_PROFILE, None)?;
+    ctx.open_settings(SettingsPage::First)?;
+    ctx.app().click(ADD_PROFILE, Some(MAIN_WINDOW))?;
     ctx.app().wait_for(SETUP_WINDOW, None)?;
-    ctx.app()
-        .click(CLOSE_BUTTON, Some(&settings_with(ctx, ADD_PROFILE)?))?;
-    ctx.app().wait_gone(ADD_PROFILE, None)?;
+    // The setup can stand over the button, which a press reaches.
+    ctx.app().press(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+    ctx.app().wait_gone(MAIN_WINDOW, None)?;
     let apps = app_processes(ctx)?;
     let waits = app_log_lines(ctx, WAITS_LINE)?;
     ctx.install()?;
@@ -627,21 +622,21 @@ fn app_processes(ctx: &Ctx) -> Result<Vec<u32>, Failure> {
         .collect())
 }
 
-/// Diagnostics of the app names the build `version`.
+/// The page Help of the app names the build `version`.
 fn shows_build(ctx: &Ctx, step: &str, version: &str) -> Result<(), Failure> {
     let shown = shown_build(ctx)?;
     ensure!(
         names_build(&shown, version),
-        "after the {step}, Diagnostics shows `{shown}`; the installed build is {version}"
+        "after the {step}, Help shows `{shown}`; the installed build is {version}"
     );
     Ok(())
 }
 
-/// The build that Diagnostics of the open app shows, which is the code
-/// that runs, whatever is on disk.
+/// The build that Help of the app shows, which is the code that runs,
+/// whatever is on disk.
 fn shown_build(ctx: &Ctx) -> Result<String, Failure> {
     ctx.open_main_window()?;
-    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
+    ctx.settings_page(SettingsPage::Help)?;
     let shown = ctx
         .app()
         .wait_for(DIAGNOSTICS_VERSION, Some(MAIN_WINDOW))?

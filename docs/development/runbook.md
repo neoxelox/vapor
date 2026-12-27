@@ -115,7 +115,7 @@ job runs alone, whatever its lane.
 - Swift format: `./scripts/swift/format.sh check`
 - Swift tests: `./scripts/swift/test.sh`
 - Swift build: `./scripts/swift/build.sh`
-- Swift resource sync: `./scripts/swift/resources.sh` (mirrors `assets/locales/*.json` and the menu bar template PNGs into the macOS app's `VaporCore/Resources/`)
+- Swift resource sync: `./scripts/swift/resources.sh` (mirrors what the app shows from `assets/` into its `VaporCore/Resources/`: the texts, the signs of the menu bar, the icons, the mark, and the artwork of the providers)
 - macOS app packaging: `apps/macos/scripts/package.sh`
 
 ## Google Drive in a local build

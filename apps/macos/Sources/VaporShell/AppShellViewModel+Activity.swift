@@ -1,26 +1,39 @@
 import Foundation
 import VaporCore
 
-/// What the Activity pane holds. It lives as long as the pane is on the
-/// screen, and nothing writes it anywhere.
+/// A place that shows what synced of late.
+public enum ActivityViewer: Hashable, Sendable {
+  case home
+  case activity
+  case menu
+}
+
+/// What Home, Activity, and the menu bar item show of the activity. The
+/// app keeps it in memory, and nothing writes it anywhere.
 struct ActivityPane: Equatable {
-  /// The last answer of the daemon, with the events of every profile.
+  /// The last answer of the daemon, with the events of every profile. It
+  /// stays while nobody looks, so that a place that comes back shows it at
+  /// once and then the next one.
   var answer: TimelineEventList?
   var answeredAt: Date?
   /// Why the read after that answer did not work.
   var failure: String?
-  var isOnScreen = false
+  /// The places on the screen that show it.
+  var viewers: Set<ActivityViewer> = []
+  var isOnScreen: Bool { !viewers.isEmpty }
+  /// The first read of the app, before anybody looks.
+  var isAwaited = false
   var isReading = false
   /// The file entries of each run that the user opened. A run in a later
   /// answer is open when it has one of them.
   var openRuns: [Set<UInt64>] = []
 }
 
-/// The Activity pane: what Vapor did of late in the selected profile.
+/// Activity: what Vapor did of late in the selected profile.
 ///
-/// A read is one `vapor` process. One runs when the pane comes on the
-/// screen and one with each read of the daemon, and none while the pane
-/// is not on the screen or there is no profile. An answer holds the
+/// A read is one `vapor` process. One runs when a place that shows it comes
+/// on the screen and one with each read of the daemon, and none while no
+/// such place is on the screen or there is no profile. An answer holds the
 /// events of every profile, so another profile needs no read.
 extension AppShellViewModel {
   public enum ActivityContent: Equatable {
@@ -90,13 +103,12 @@ extension AppShellViewModel {
     if run.mayHaveOlderFiles {
       what = localized("activity_run_at_least_format", what)
     }
-    let key =
-      switch run.directions {
-      case [.up]: "activity_run_up_format"
-      case [.down]: "activity_run_down_format"
-      default: "activity_run_both_format"
-      }
-    return localized(key, what)
+    return switch run.directions {
+    case [.up]:
+      localized("activity_run_up_format", forKind: selectedProfile?.providerKind, what)
+    case [.down]: localized("activity_run_down_format", what)
+    default: localized("activity_run_both_format", what)
+    }
   }
 
   /// What the files of a run did, such as "5 added and 1 removed".
@@ -136,18 +148,26 @@ extension AppShellViewModel {
 
   /// A pane whose window is covered or minimized is not on the screen
   /// and keeps its events; one that is closed (`closeActivity`) does not.
-  public func setActivityOnScreen(_ isOnScreen: Bool) {
-    guard activity.isOnScreen != isOnScreen else {
-      return
+  public func setActivityOnScreen(_ isOnScreen: Bool, for viewer: ActivityViewer = .activity) {
+    let changed =
+      isOnScreen
+      ? activity.viewers.insert(viewer).inserted : activity.viewers.remove(viewer) != nil
+    if changed, isOnScreen {
+      readActivity()
     }
-    activity.isOnScreen = isOnScreen
-    readActivity()
   }
 
-  public func closeActivity() {
-    // A read that still runs stays on record, so a pane that comes back
-    // starts no second one next to it.
-    activity = ActivityPane(isReading: activity.isReading)
+  public func closeActivity(for viewer: ActivityViewer = .activity) {
+    activity.viewers.remove(viewer)
+    if viewer == .activity {
+      activity.openRuns = []
+    }
+  }
+
+  /// The first read of the daemon reads the activity too, so that the window
+  /// of the menu bar item has something to show when it opens.
+  public func awaitActivity() {
+    activity.isAwaited = true
   }
 
   /// With each read of the daemon, and with the last one of several.
@@ -158,7 +178,7 @@ extension AppShellViewModel {
   }
 
   func readActivity() {
-    guard activity.isOnScreen, !activity.isReading, selectedProfile != nil,
+    guard activity.isOnScreen || activity.isAwaited, !activity.isReading, selectedProfile != nil,
       mayUseTheRuntimeDirectory
     else {
       return
@@ -173,9 +193,7 @@ extension AppShellViewModel {
 
   private func showActivity(_ result: Result<TimelineEventList, any Error>) {
     activity.isReading = false
-    guard activity.isOnScreen else {
-      return
-    }
+    activity.isAwaited = false
     switch result {
     case .success(let answer):
       keepOpenRuns(in: answer)

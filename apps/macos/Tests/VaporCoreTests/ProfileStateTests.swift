@@ -267,7 +267,7 @@ func aDaemonWithNoAnswerIsCheckedOnlyWhileAnotherReadFollows() {
   // that is no stop, also when no read follows.
   #expect(
     install(reading(.restartDeferred(7.2), nil))
-      == .init(.checking, "The next start waits 8 s. Vapor does it by itself."))
+      == .init(.checking, "Vapor starts again in 8 seconds."))
 
   let pause = install(reading(.crashLoopPaused, nil))
   #expect(pause.syncState == .needsYou, "only the user ends the pause")
@@ -330,3 +330,16 @@ private func reading(
 }
 
 private let shippedCatalog = VaporLocalizationStore().resolve(languageCode: "en")
+
+@Test
+func aCloudOutOfReachIsWorseThanTheSameStateWithoutIt() {
+  func row(_ id: String, _ state: SyncSurfaceState, _ cause: StateCause? = nil) -> ProfileState {
+    ProfileState(id: id, name: id, providerKind: "gdrive", syncState: state, cause: cause)
+  }
+  let home = row("home", .idle)
+  let away = row("work", .idle, .cloudIsAway)
+  #expect(ProfileState.worst(of: [home, away]) == away)
+  #expect(ProfileState.worst(of: [away, home]) == away)
+  #expect(ProfileState.worst(of: [away, row("photos", .error)])?.id == "photos")
+  #expect(ProfileState.worst(of: [home, row("work", .idle)]) == home, "the first one")
+}

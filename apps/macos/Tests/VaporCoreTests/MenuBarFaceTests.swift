@@ -8,8 +8,8 @@ import Testing
 @Test
 func eachStateHasItsFace() {
   let faces: [SyncSurfaceState: MenuBarFace] = [
-    .error: .needsYou,
-    .folderNotFound: .needsYou,
+    .error: .error,
+    .folderNotFound: .error,
     .needsYou: .needsYou,
     .paused: .notRunning,
     .suspended: .notRunning,
@@ -53,7 +53,9 @@ func theFaceIsNeedsYouWhileVaporWaitsForTheUserInAnyState() {
       var state = AppShellState.initial
       state.syncState = syncState
       wait(&state)
-      #expect(state.menuBarFace == .needsYou, "\(what), \(syncState)")
+      // An error is worse than a question, and it says so.
+      let face = MenuBarFace(syncState) == .error ? MenuBarFace.error : .needsYou
+      #expect(state.menuBarFace == face, "\(what), \(syncState)")
     }
   }
 
@@ -62,4 +64,20 @@ func theFaceIsNeedsYouWhileVaporWaitsForTheUserInAnyState() {
   state.syncState = .idle
   state.actionFailure = ActionFailure(action: .pause, reason: "why")
   #expect(state.menuBarFace == .inSync)
+}
+
+/// With no way to the cloud nothing syncs, whatever waits, and nobody has to
+/// do something. An error and a question come first.
+@Test
+func aCloudOutOfReachHasAFaceOfItsOwn() {
+  var state = AppShellState.initial
+  state.cause = .cloudIsAway
+  for syncState: SyncSurfaceState in [.idle, .syncing, .throttled, .checking, .filesCannotSync] {
+    state.syncState = syncState
+    #expect(state.menuBarFace == .cloudAway, "\(syncState)")
+  }
+  state.syncState = .error
+  #expect(state.menuBarFace == .error)
+  state.syncState = .needsYou
+  #expect(state.menuBarFace == .needsYou)
 }

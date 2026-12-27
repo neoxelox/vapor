@@ -1356,7 +1356,10 @@ fn add_profile(
     Ok(AddOutcome {
         profile: ProfileRow {
             id: planned.id.clone(),
-            name: planned.name.clone().unwrap_or_else(|| planned.id.clone()),
+            name: planned
+                .name
+                .clone()
+                .unwrap_or_else(|| vapor_daemon::profiles::name_of_unnamed(&planned.id)),
             provider: planned.provider.clone(),
             local_root: Some(planned.local_resolved.display().to_string()),
             cloud_root: Some(planned.cloud_resolved.clone()),
@@ -5487,7 +5490,7 @@ mod tests {
             json!({
                 "profile": {
                     "id": FIRST,
-                    "name": FIRST,
+                    "name": constants::profile::DEFAULT_PROFILE_NAME,
                     "provider": "gdrive",
                     "localRoot": local,
                     "cloudRoot": "/Shape",
@@ -5503,7 +5506,7 @@ mod tests {
             json!({
                 "profiles": [{
                     "id": FIRST,
-                    "name": FIRST,
+                    "name": constants::profile::DEFAULT_PROFILE_NAME,
                     "provider": "gdrive",
                     "localRoot": local,
                     "cloudRoot": "/Shape",

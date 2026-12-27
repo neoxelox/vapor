@@ -3,7 +3,7 @@ import Testing
 
 @testable import VaporCore
 
-// The groups of `vapor.json` that the Settings window writes field by
+// The groups of `vapor.json` that Settings writes field by
 // field: the trash and the limits.
 
 private func storeWith(_ text: String?) throws -> (VaporConfigurationStore, URL) {

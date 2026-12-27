@@ -7,29 +7,26 @@ private let twoWay = VaporConstants.SyncModes.twoWay
 private let pullOnly = VaporConstants.SyncModes.pullOnly
 private let pushOnly = VaporConstants.SyncModes.pushOnly
 
-/// Each case of a folder change and the sentences of its alert, by the
-/// part of the key between `profiles_settings_change_` and `_format`.
+/// Each case of a folder change and what its question says.
 @Test(arguments: [
-  (
-    SetupFolder.local, CheckedFolder.State.exists, twoWay,
-    ["asks", "keeps_both", "old_stays", "back", "moved"]
-  ),
-  // The confirmation of a mirror is for the paths: a folder that only
-  // moved asks it again, so no sentence says that nothing is asked.
-  (.local, .exists, pullOnly, ["asks", "mirror_waits", "old_stays", "back"]),
-  (.local, .exists, pushOnly, ["asks", "mirror_waits", "old_stays", "back"]),
-  (.local, .new, twoWay, ["asks_to_make", "keeps_both", "old_stays", "back"]),
+  // The same folder at a new place asks nothing, and nobody can tell that
+  // before the daemon looks.
+  (SetupFolder.local, CheckedFolder.State.exists, twoWay, ["asks_if_other"]),
+  // The confirmation of a mirror is for the paths, so it asks in any case.
+  (.local, .exists, pullOnly, ["asks", "mirror_asks"]),
+  (.local, .exists, pushOnly, ["asks", "mirror_asks"]),
+  (.local, .new, twoWay, ["asks_to_make", "deletes_nothing"]),
   // The device folder of a pull-only mirror is made, as its copy.
-  (.local, .new, pullOnly, ["asks_to_make", "mirror_waits", "old_stays", "back"]),
-  (.cloud, .exists, twoWay, ["asks", "keeps_both", "old_stays"]),
-  (.cloud, .exists, pullOnly, ["asks", "mirror_waits", "old_stays"]),
-  (.cloud, .exists, pushOnly, ["asks", "mirror_waits", "old_stays"]),
-  (.cloud, .new, twoWay, ["makes", "deletes_nothing", "old_stays"]),
-  (.cloud, .new, pushOnly, ["makes", "mirror_waits", "old_stays"]),
+  (.local, .new, pullOnly, ["asks_to_make", "mirror_asks"]),
+  (.cloud, .exists, twoWay, ["asks", "keeps_both"]),
+  (.cloud, .exists, pullOnly, ["asks", "mirror_asks"]),
+  (.cloud, .exists, pushOnly, ["asks", "mirror_asks"]),
+  (.cloud, .new, twoWay, ["makes", "deletes_nothing"]),
+  (.cloud, .new, pushOnly, ["makes", "mirror_asks"]),
   // The words of the setup: macOS asks when sync starts.
-  (.local, .refused, twoWay, ["setup_folder_refused", "deletes_nothing", "old_stays"]),
-  (.local, .refused, pushOnly, ["setup_folder_refused", "mirror_waits", "old_stays"]),
-  (.cloud, .refused, twoWay, ["setup_folder_refused", "deletes_nothing", "old_stays"]),
+  (.local, .refused, twoWay, ["setup_folder_refused", "deletes_nothing"]),
+  (.local, .refused, pushOnly, ["setup_folder_refused", "mirror_asks"]),
+  (.cloud, .refused, twoWay, ["setup_folder_refused", "deletes_nothing"]),
 ])
 func aFolderChangeSaysWhatTheDaemonDoesWithTheNewPath(
   folder: SetupFolder, state: CheckedFolder.State, mode: String, expected: [String]
@@ -37,24 +34,18 @@ func aFolderChangeSaysWhatTheDaemonDoesWithTheNewPath(
   let change = try #require(
     FolderChange(
       folder, to: CheckedFolder(path: "/Users/ana/New", state: state), mode: mode,
-      profileName: "Home", oldPath: "/Users/ana/Old"))
-  let sentences = change.sentences
-  #expect(sentences.map { short($0.key) } == expected)
+      oldPath: "/Users/ana/Old"))
+  #expect(change.sentenceKeys.map(short) == expected)
 
-  // Each text is in the catalog, with one `%@` for each value.
   let catalog = VaporLocalizationStore().resolve(languageCode: "en")
-  for sentence in [change.title] + sentences {
-    let text = catalog.text(sentence.key)
-    #expect(text != sentence.key, "\(sentence.key) is not in the catalog")
-    #expect(
-      text.components(separatedBy: "%@").count - 1 == sentence.values.count, "\(sentence.key)")
+  for key in [change.titleKey] + change.sentenceKeys {
+    #expect(catalog.text(key, about: .disk) != key, "\(key) is not in the catalog")
   }
-  #expect(sentences.first { $0.key.hasSuffix("old_stays_format") }?.values == ["/Users/ana/Old"])
 }
 
 /// A path that is no folder, one that nobody could look at, and a
 /// missing folder that the mirror would copy from are no change that an
-/// alert can describe.
+/// question can describe.
 @Test(arguments: [
   (SetupFolder.cloud, CheckedFolder.State.notAFolder, twoWay),
   (.cloud, .unchecked, twoWay),
@@ -67,7 +58,7 @@ func aPathThatTheProfileCannotUseIsNoChange(
   #expect(
     FolderChange(
       folder, to: CheckedFolder(path: "/Users/ana/New", state: state), mode: mode,
-      profileName: "Home", oldPath: "/Users/ana/Old") == nil)
+      oldPath: "/Users/ana/Old") == nil)
 }
 
 /// The answer of `vapor profiles check` for another folder in Documents
@@ -92,20 +83,12 @@ func aFolderThatMacOSKeepsVaporOutOfChangesWithTheWordsOfTheSetup() throws {
   #expect(check.problems.isEmpty, "a refused look stops no change")
   let local = try #require(check.local)
   let change = try #require(
-    FolderChange(
-      .local, to: local, mode: twoWay, profileName: "Work", oldPath: "/Users/ana/Work"))
+    FolderChange(.local, to: local, mode: twoWay, oldPath: "/Users/ana/Work"))
   #expect(
-    change.sentences == [
-      CatalogSentence("setup_folder_refused"),
-      CatalogSentence("profiles_settings_change_deletes_nothing"),
-      CatalogSentence("profiles_settings_change_old_stays_format", "/Users/ana/Work"),
-    ])
+    change.sentenceKeys == ["setup_folder_refused", "profiles_settings_change_deletes_nothing"])
 }
 
 private func short(_ key: String) -> String {
-  var name = key.replacingOccurrences(of: "profiles_settings_change_", with: "")
-  if name.hasSuffix("_format") {
-    name.removeLast("_format".count)
-  }
-  return name
+  key.replacingOccurrences(of: "folder_change_", with: "")
+    .replacingOccurrences(of: "profiles_settings_change_", with: "")
 }

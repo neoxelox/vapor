@@ -837,16 +837,6 @@ pub fn options() -> [DecisionOption; 1] {
 /// The label of the one answer, and what `vapor init` asks for.
 pub const ANSWER: &str = "Replace";
 
-/// A mode in the label of an answer, which has the capitals of a title.
-/// A sentence names the mode as `vapor.json` does.
-pub fn mode_title(mode: SyncMode) -> &'static str {
-    match mode {
-        SyncMode::TwoWay => "Two-Way",
-        SyncMode::PullOnly => "Pull-Only",
-        SyncMode::PushOnly => "Push-Only",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,10 +7,11 @@ use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_BAR_ITEM, MENU_NOTICE,
-    OVERVIEW_AUTO_LAUNCH, PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT, Scenario,
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_STATUS, PROCESS_TIMEOUT,
+    READ_TIMEOUT, STATUS_TIMEOUT, Scenario,
 };
 use crate::scenarios::app::CLOSE_BUTTON;
+use crate::scenarios::menu::expect_notice;
 use crate::ui::Ui;
 
 const HINT: &str = "id=notice.login-item-approval";
@@ -28,7 +29,7 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "V151",
         name: "login-item-switched-off",
-        proves: "when a person switches Vapor off in Login Items of System Settings, the Overview and the menu say that macOS keeps Vapor from starting at login, the button opens that page of System Settings, and the hint goes once Vapor is on again, all with no new start of the app; with no window open, where macOS ends the app at the switch, the daemon still syncs and the next start says the same",
+        proves: "when a person switches Vapor off in Login Items of System Settings, Home and the menu say that macOS keeps Vapor from starting at login, the button opens that page of System Settings, and the hint goes once Vapor is on again, all with no new start of the app; with no window open, where macOS ends the app at the switch, the daemon still syncs and the next start says the same",
         // macOS keeps the switch for the app, and no other scenario may
         // find it off.
         guest: GuestKind::Fresh,
@@ -81,13 +82,9 @@ fn open_login_items(ctx: &Ctx) -> Result<(), Failure> {
 }
 
 fn expect_menu_notice(ctx: &mut Ctx, step: &str) -> Result<(), Failure> {
-    ctx.open_menu()?;
-    ctx.wait_text(
-        MENU_NOTICE,
-        Some(MENU_BAR_ITEM),
-        "menubar_login_item_blocked_detail",
-        STATUS_TIMEOUT,
-    )?;
+    let button = ctx.copy.get("login_item_open_settings")?;
+    let text = ctx.copy.get("menubar_login_item_blocked_detail")?;
+    expect_notice(ctx, button, text)?;
     ctx.shot(step)?;
     ctx.close_menu()
 }
@@ -105,8 +102,7 @@ fn login_item_switched_off(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // With a window open, the app goes on.
     ctx.open_main_window()?;
-    ctx.app()
-        .wait_for(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))?;
     ensure!(
         ctx.app().lacks(HINT, None),
         "the hint shows, and the login item is on"
@@ -116,12 +112,12 @@ fn login_item_switched_off(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_text(
         HINT,
         Some(MAIN_WINDOW),
-        "login_item_requires_approval_detail",
+        "login_item_blocked",
         STATUS_TIMEOUT,
     )?;
     expect_menu_notice(ctx, "the-menu-says-so")?;
     ctx.open_main_window()?;
-    ctx.shot("the-overview-says-so")?;
+    ctx.shot("home-says-so")?;
 
     // The page is still open from the switch, and the button opens it.
     // macOS can open System Settings on the page it showed last, so that

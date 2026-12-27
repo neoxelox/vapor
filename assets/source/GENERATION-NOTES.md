@@ -43,43 +43,27 @@ The contact sheets here, both produced by `tools/make-previews.cjs`:
 ## Menu bar faces
 
 No image model made these, so they have no prompt. `tools/menubar.cjs`
-holds every number: the place of the mark on the 22 × 18 canvas, the
-disc of a sign (9 points wide, centred at 17.5, 13.5, with a clear band
-of 1.1 points cut out of the mark), and the glyph that is cut out of
-the disc. `rsvg-convert` (librsvg 2.63.4) rendered the PNGs in the tree.
+holds every number: the place of the mark on the 22 × 18 canvas, the disc
+of a sign (9 points wide, centred at 17.5, 13.5), the clear band around it
+(1.4 points for a dark menu bar and 1.05 for a light one), and the glyph
+that is cut out of the disc. `rsvg-convert` (librsvg 2.63.4) rendered the
+PNGs in the tree.
 
-Vapor draws no glyph. The three are icons of the Lucide icon set,
-release 1.90.0 (the tag `1.90.0` of `lucide-icons/lucide` on GitHub).
-The files under `lucide/` are the files `icons/<name>.svg` and `LICENSE`
-of that tag, unchanged.
+Vapor draws no glyph. They are icons of the Phosphor set, from the files
+under `../icons/phosphor/`.
 
-| Sign | Lucide icon | What the tool takes | Scale | What the tool changes |
-|---|---|---|---|---|
-| sync in progress | `refresh-cw` | its four paths | 0.275 | the line is 1 point wide |
-| sync does not run | `pause` | its two rectangles | 0.286 | the bars are solid, with no line |
-| Vapor needs you | `circle-exclamation-point`, which earlier releases name `circle-alert` | its two lines, and not its circle | 0.5 | the line is 1.25 points wide |
+| Sign | Phosphor icon | Width of the icon | What the tool changes |
+|---|---|---|---|
+| sync in progress | none | the disc | the disc alone |
+| sync does not run | `pause-fill` | 5.8 points | nothing |
+| Vapor needs you | `hand-palm-fill` | 6.9 points | nothing |
+| an error, and a cloud out of reach | `prohibit-inset-fill` | its circle is the disc | the line is 28 units wide and goes from 93 to 163, and the file has 16 |
 
-The scale is the size in points of one unit of an icon, which is 24
-units wide. The tool puts the centre of the icon on the centre of the
-disc and changes no shape.
-
-- Lucide draws a line of 2 units. For the arrows that is about half a
-  point, which does not show at 1x, so the tool draws 1 point.
-- The outline of a bar of `pause` closes up at this size, so the bars
-  are solid.
-- The corners of the arrows come as near to the edge of the disc as
-  half a point.
-- The exclamation mark has less line than the arrows, and with a line
-  of 1 point it looked thin next to them and next to the bars. The owner
-  asked for a line that is a little heavier, so it is 1.25 points: more
-  than the line of the arrows, and less than the width of a bar.
-- The scale of the exclamation mark makes it as tall as the two bars.
-  That keeps three quarters of a point between its line and its dot,
-  so the dot stays apart from the line at 2x and at 1x.
-
-The prompts below produced the current generated rasters, in the order
-they were used. Reuse them when a variant is needed so the new file
-matches the set.
+- The owner compared the forms at the real size and chose these
+  (2026-12-26). A sync had two arrows and then an open ring that turned.
+  Both were too fine at 18 points, and a disc that stands still is calm.
+- The band is narrower on a light menu bar, because a light band between
+  two dark shapes looks wider than a dark band between two light ones.
 
 ## Atmosphere plates (current)
 

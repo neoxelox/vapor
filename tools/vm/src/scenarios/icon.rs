@@ -3,8 +3,8 @@
 //! takes the text and the mark from the same state. How the mark looks
 //! is for the reader of the pictures.
 //!
-//! With no image of the mark the app shows a system symbol, and the item
-//! says the same text. The app writes a WARNING line then, so each
+//! With no image of the mark the app shows its name, and the item says the
+//! same text. The app writes a WARNING line then, so each
 //! scenario also reads the log of the app.
 
 use vapor_e2e::wait::wait_until;
@@ -20,28 +20,28 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V93",
             name: "icon-all-in-sync",
-            proves: "with a profile and nothing to do the menu bar item says Vapor, Idle to assistive tools",
+            proves: "with a profile and nothing to do the menu bar item says Vapor, Up to date to assistive tools",
             guest: GuestKind::Shared(Start::Profile),
             run: all_in_sync,
         },
         Scenario {
             id: "V94",
             name: "icon-sync-in-progress",
-            proves: "while files go to the cloud folder the menu bar item says Vapor, Syncing, and Vapor, Idle again when they are there",
+            proves: "while files go to the cloud folder the menu bar item says Vapor, Syncing, and Vapor, Up to date again when they are there",
             guest: GuestKind::Shared(Start::Profile),
             run: sync_in_progress,
         },
         Scenario {
             id: "V95",
             name: "icon-sync-does-not-run",
-            proves: "after a pause the menu bar item says Vapor, Paused, and after the resume it says Vapor, Idle again",
+            proves: "after a pause the menu bar item says Vapor, Paused, and after the resume it says Vapor, Up to date again",
             guest: GuestKind::Shared(Start::Profile),
             run: sync_does_not_run,
         },
         Scenario {
             id: "V96",
             name: "icon-needs-you",
-            proves: "a one-way mode that the user did not confirm makes the menu bar item say Vapor, Needs you, and with the mode set back it says Vapor, Idle again",
+            proves: "a one-way mode that the user did not confirm makes the menu bar item say Vapor, Needs you, and with the mode set back it says Vapor, Up to date again",
             guest: GuestKind::Shared(Start::Profile),
             run: needs_you,
         },

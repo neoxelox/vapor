@@ -9,13 +9,13 @@ public struct CatalogSentence: Equatable, Sendable {
   }
 }
 
-/// What one alert says before a folder of a profile changes. The words
+/// What one question says before a folder of a profile changes. The words
 /// come from the side, what `vapor profiles check` found at the new path,
 /// and the mode of the profile, as the daemon acts on them: a folder that
-/// is there is a question in Decisions, a new cloud folder is made and
-/// filled from this device, and the source of a mirror is never made. A
-/// one-way profile asks for its confirmation again, because another pair
-/// of folders is another mirror.
+/// is there is a question in Review, a new cloud folder is made and filled
+/// from this device, and the source of a mirror is never made. A one-way
+/// profile asks for its confirmation again, because another pair of folders
+/// is another mirror.
 public struct FolderChange: Equatable, Sendable {
   /// What the check found at the new path.
   public enum Found: Equatable, Sendable {
@@ -30,7 +30,6 @@ public struct FolderChange: Equatable, Sendable {
   public var found: Found
   /// The mode of the profile, as `vapor.json` writes it.
   public var mode: String
-  public var profileName: String
   public var oldPath: String
   /// The new path, as the check resolved it.
   public var path: String
@@ -38,10 +37,7 @@ public struct FolderChange: Equatable, Sendable {
   /// `nil` when the path is no folder, when nobody could look at it, and
   /// when the source of a mirror is not there. The check says why with a
   /// problem or with the refusal of its look.
-  public init?(
-    _ folder: SetupFolder, to checked: CheckedFolder, mode: String, profileName: String,
-    oldPath: String
-  ) {
+  public init?(_ folder: SetupFolder, to checked: CheckedFolder, mode: String, oldPath: String) {
     switch checked.state {
     case .exists: found = .folder
     case .new where folder.isSource(of: mode): return nil
@@ -51,53 +47,36 @@ public struct FolderChange: Equatable, Sendable {
     }
     self.folder = folder
     self.mode = mode
-    self.profileName = profileName
     self.oldPath = oldPath
     path = checked.path
   }
 
-  public var title: CatalogSentence {
-    switch folder {
-    case .local: CatalogSentence("profiles_settings_change_local_title_format", profileName)
-    case .cloud: CatalogSentence("profiles_settings_change_cloud_title_format", profileName)
-    }
+  public var isOneWay: Bool { VaporConstants.SyncModes.isOneWay(mode) }
+
+  public var titleKey: String {
+    folder == .local ? "folder_change_title_mac" : "folder_change_title_cloud"
   }
 
-  /// What happens, in the order that it happens.
-  public var sentences: [CatalogSentence] {
-    typealias Modes = VaporConstants.SyncModes
-    var words: [CatalogSentence] = []
-    // Whether the profile waits for an answer in Decisions.
-    var asks = false
-    switch (folder, found) {
-    case (_, .keptOut):
-      words.append(CatalogSentence("setup_folder_refused"))
-    case (_, .folder):
-      words.append(CatalogSentence("profiles_settings_change_asks_format", profileName, path))
-      asks = true
-    case (.local, .nothing):
-      words.append(
-        CatalogSentence("profiles_settings_change_asks_to_make_format", profileName, path))
-      asks = true
-    case (.cloud, .nothing):
-      words.append(CatalogSentence("profiles_settings_change_makes_format", path))
+  /// What happens, in two sentences at most.
+  public var sentenceKeys: [String] {
+    let first =
+      switch (folder, found) {
+      case (_, .keptOut): "setup_folder_refused"
+      // The same folder at a new place asks nothing, and the check cannot
+      // tell which one it is. A mirror asks also then: its confirmation is
+      // for the paths.
+      case (.local, .folder) where !isOneWay: "folder_change_asks_if_other"
+      case (_, .folder): "folder_change_asks"
+      case (.local, .nothing): "folder_change_asks_to_make"
+      case (.cloud, .nothing): "folder_change_makes"
+      }
+    guard !isOneWay else {
+      return [first, "folder_change_mirror_asks"]
     }
-    if Modes.isOneWay(mode) {
-      words.append(CatalogSentence("profiles_settings_change_mirror_waits_format", mode))
-    } else if asks {
-      words.append(CatalogSentence("profiles_settings_change_keeps_both"))
-    } else {
-      words.append(CatalogSentence("profiles_settings_change_deletes_nothing"))
+    return switch (folder, found) {
+    case (.local, .folder): [first]
+    case (.cloud, .folder): [first, "folder_change_keeps_both"]
+    case (_, .nothing), (_, .keptOut): [first, "profiles_settings_change_deletes_nothing"]
     }
-    words.append(CatalogSentence("profiles_settings_change_old_stays_format", oldPath))
-    if folder == .local, asks {
-      words.append(CatalogSentence("profiles_settings_change_back"))
-    }
-    // A mirror asks for its confirmation again after a move too: it is
-    // for the paths.
-    if folder == .local, found == .folder, !Modes.isOneWay(mode) {
-      words.append(CatalogSentence("profiles_settings_change_moved_format", path))
-    }
-    return words
   }
 }

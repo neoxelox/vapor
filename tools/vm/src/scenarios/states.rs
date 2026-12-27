@@ -1,8 +1,7 @@
 //! What the app shows for each state of the daemon. The daemon is put
 //! into the state through the CLI and the two sync folders, and the
-//! scenario reads the menu and the Overview. For a change that the app
-//! did not start, the next read is the timer's, so an assertion waits
-//! for it.
+//! scenario reads the menu and Home. For a change that the app did not
+//! start, the next read is the timer's, so an assertion waits for it.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -12,13 +11,15 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::HEALTH_TICK_INTERVAL_SECONDS;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_QUIT,
-    MENU_STATE_ACTION, NOTICE_ACTION_FAILURE, NOTICE_DECISIONS, NOTICE_RESTART_REQUIRED,
-    OVERVIEW_AUTO_LAUNCH, OVERVIEW_OTHER_VOLUME, OVERVIEW_STATUS, OVERVIEW_STILL_WRITTEN,
-    OVERVIEW_SYNC_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW,
-    STATUS_TIMEOUT, Scenario, Start,
+    CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, DIAGNOSTICS_STATUS_DETAIL, GuestKind, LOCAL_ROOT,
+    MAIN_WINDOW, MENU_QUIT, MENU_STATE_ACTION, NOTICE_ACTION_FAILURE, NOTICE_RESTART_REQUIRED,
+    OVERVIEW_ACTION, OVERVIEW_OTHER_VOLUME, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL,
+    OVERVIEW_STILL_WRITTEN, PROCESS_TIMEOUT, READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_OVERVIEW,
+    STATUS_TIMEOUT, Scenario, SettingsPage, Start,
 };
-use crate::scenarios::menu::{daemon_reason, expect_status, open_question};
+use crate::scenarios::activity::as_sentence;
+use crate::scenarios::decisions::wait_count;
+use crate::scenarios::menu::{daemon_reason, expect_reason, expect_status, open_question};
 use crate::ui::Node;
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -26,35 +27,35 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V20",
             name: "state-unconfigured",
-            proves: "with no sync profile the app shows Not set up and the daemon's reason for it",
+            proves: "with no sync profile Home and the menu say Welcome to Vapor, and Help has the daemon's reason in its tooltip",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: unconfigured,
         },
         Scenario {
             id: "V21",
             name: "state-idle",
-            proves: "with a profile and nothing to do the app shows Idle in the menu and on the Overview",
+            proves: "with a profile and nothing to do the app says Up to date in the menu and on Home, and Help has the daemon's own words for it in its tooltip",
             guest: GuestKind::Shared(Start::Profile),
             run: idle,
         },
         Scenario {
             id: "V22",
             name: "state-syncing",
-            proves: "files that change in the local folder reach the cloud folder, and while the daemon works at the pace of an idle Mac the app shows the work as Syncing",
+            proves: "files that change in the local folder reach the cloud folder, and while the daemon works at the pace of an idle Mac Home says that it syncs, and nothing of its pace",
             guest: GuestKind::Shared(Start::Profile),
             run: syncing,
         },
         Scenario {
             id: "V23",
             name: "state-paused",
-            proves: "after `vapor pause` the app shows Paused",
+            proves: "after `vapor pause` the menu and Home say Paused",
             guest: GuestKind::Shared(Start::Profile),
             run: paused,
         },
         Scenario {
             id: "V24",
             name: "state-needs-answer",
-            proves: "a one-way mode that the user did not confirm shows Needs you with the question, and that one question waits",
+            proves: "a one-way mode that the user did not confirm shows as Vapor needs you with what it is about, the menu has the whole question under the pointer, and the sidebar counts one question",
             guest: GuestKind::Shared(Start::Profile),
             run: needs_answer,
         },
@@ -68,28 +69,28 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V26",
             name: "state-throttled",
-            proves: "while a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder",
+            proves: "while a person uses the Mac Home says of the same work that Vapor goes easy on this Mac, and the files still reach the cloud folder",
             guest: GuestKind::Shared(Start::Profile),
             run: throttled,
         },
         Scenario {
             id: "V37",
             name: "state-folder-on-another-disk",
-            proves: "a disk mounted inside the local folder does not sync, and the Overview names its folder and says why",
+            proves: "a disk mounted inside the local folder does not sync, and Home names its folder and says why",
             guest: GuestKind::Shared(Start::Profile),
             run: folder_on_another_disk,
         },
         Scenario {
             id: "V38",
             name: "state-file-still-written",
-            proves: "a file whose writes never pause waits for its writer, the Overview says so while it waits, and the file syncs once its writes stop",
+            proves: "a file whose writes never pause waits for its writer, Home says so while it waits, and the file syncs once its writes stop",
             guest: GuestKind::Shared(Start::Profile),
             run: file_still_written,
         },
         Scenario {
             id: "V42",
             name: "state-checking",
-            proves: "until the daemon answers, an app that starts says Checking in the menu and on the Overview, with no provider; with a daemon that is up it shows the daemon's state right after its start and not at the next 30-second read",
+            proves: "until the daemon answers, an app that starts says Checking in the menu and on Home, and no more; with a daemon that is up it shows the daemon's state right after its start and not at the next 30-second read",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: checking,
         },
@@ -103,14 +104,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V46",
             name: "state-crash-loop-pause",
-            proves: "a daemon that crashes again and again ends in the crash-loop pause, which comes as a banner and which the app still shows after Quit Vapor and a new start, with no restart on offer; Acknowledge and Resume ends the pause and starts the daemon",
+            proves: "a daemon that crashes again and again ends in the crash-loop pause, which comes as a banner and which the app still shows after Quit Vapor and a new start, with no restart on offer; Start Again ends the pause and starts the daemon",
             guest: GuestKind::Shared(Start::Profile),
             run: crash_loop_pause,
         },
     ]
 }
 
-/// The status line of the menu and of the Overview both show `key`.
+/// The state in the menu and the headline of Home both show `key`.
 fn expect_state(ctx: &mut Ctx, key: &str, step: &str) -> Result<(), Failure> {
     ctx.open_main_window()?;
     ctx.wait_text(OVERVIEW_STATUS, Some(MAIN_WINDOW), key, STATUS_TIMEOUT)?;
@@ -135,36 +136,39 @@ pub(super) fn wait_run_state(ctx: &Ctx, state: &str) -> Result<(), Failure> {
 
 fn unconfigured(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "unconfigured")?;
-    let reason = daemon_reason(ctx)?;
-    expect_state(ctx, "sync_state_not_set_up_label", "unconfigured")?;
-    let detail = ctx.app().wait(
-        OVERVIEW_SYNC_DETAIL,
+    expect_state(ctx, "headline_welcome", "unconfigured")?;
+    expect_reason_on_help(ctx)
+}
+
+/// Help has the state in the words of the daemon: in the tooltip while all
+/// is well, else in the line itself. They come from the daemon only, so they
+/// prove that the state on the screen is one the daemon gave.
+fn expect_reason_on_help(ctx: &mut Ctx) -> Result<(), Failure> {
+    let reason = as_sentence(&daemon_reason(ctx)?);
+    ctx.open_settings(SettingsPage::Help)?;
+    ctx.app().wait(
+        DIAGNOSTICS_STATUS_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Overview to show the daemon's reason",
-        |node| node.text() == reason,
+        &format!("Help to have \"{reason}\" in its tooltip"),
+        |node| node.help.as_deref() == Some(&reason),
     )?;
-    ctx.note(format!("the Overview shows the reason: {}", detail.text()));
-    Ok(())
+    ctx.note(format!("Help has: {reason}"));
+    ctx.shot("help")
 }
 
 fn idle(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
-    ctx.open_main_window()?;
-    // The line under the status comes from the daemon only, so its
-    // text proves that the state on the screen is one the daemon gave.
-    let detail = ctx.app().wait(
-        OVERVIEW_SYNC_DETAIL,
-        Some(MAIN_WINDOW),
-        STATUS_TIMEOUT,
-        "the Overview to show the daemon's own line under the status",
-        |node| !node.text().is_empty(),
-    )?;
-    ctx.note(format!(
-        "under the status the Overview shows: {}",
-        detail.text()
-    ));
-    expect_state(ctx, "sync_state_idle_label", "idle")
+    expect_state(ctx, "sync_state_idle_label", "idle")?;
+    expect_reason_on_help(ctx)
+}
+
+/// Whether the headline of Home says that work goes on, and with `is_gentle`
+/// also that Vapor goes easy on this Mac.
+fn says_work(ctx: &Ctx, node: &Node, is_gentle: bool) -> Result<bool, Failure> {
+    let work = ctx.copy.get("sync_state_syncing_label")?;
+    let pace = ctx.copy.get("headline_going_easy")?;
+    Ok(node.text().starts_with(work) && node.text().ends_with(pace) == is_gentle)
 }
 
 /// The size of the file that keeps a daemon on the real inputs of a
@@ -260,7 +264,7 @@ pub(super) fn wait_converged(ctx: &Ctx) -> Result<(), Failure> {
     })
 }
 
-/// The same, and the app shows Idle again.
+/// The same, and the app says Up to date again.
 fn expect_converged(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_converged(ctx)?;
     expect_state(ctx, "sync_state_idle_label", "idle-again")
@@ -274,17 +278,16 @@ fn syncing(ctx: &mut Ctx) -> Result<(), Failure> {
     make_work(ctx, STEADY_FILE_MEGABYTES)?;
 
     let seen = ctx
-        .wait_text(
+        .app()
+        .wait(
             OVERVIEW_STATUS,
             Some(MAIN_WINDOW),
-            "sync_state_syncing_label",
             STATUS_TIMEOUT,
+            "Home to say that it syncs, and nothing of its pace",
+            |node| says_work(ctx, node, false).unwrap_or(false),
         )
         .map_err(|failure| with_pace(ctx, failure))?;
-    ctx.note(format!(
-        "while the files synced the Overview showed: {}",
-        seen.text()
-    ));
+    ctx.note(format!("while the files synced Home said: {}", seen.text()));
     ctx.shot("syncing")?;
 
     expect_converged(ctx)
@@ -295,12 +298,11 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     make_work(ctx, LARGE_FILE_MEGABYTES)?;
 
-    let label = ctx.copy.get("sync_state_throttled_label")?.to_string();
     let mut person = Person::default();
     let mut last: Option<Node> = None;
     let seen = wait_for(
         STATUS_TIMEOUT,
-        "the Overview to show the work as Throttled while clicks arrive",
+        "Home to say that Vapor goes easy while clicks arrive",
         || {
             // A click that fails ends the wait with its own reason.
             if let Err(failure) = person.act(ctx) {
@@ -312,7 +314,7 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
                 .ok()
                 .flatten();
             last.clone()
-                .filter(|node| node.text().contains(&label))
+                .filter(|node| says_work(ctx, node, true).unwrap_or(false))
                 .map(Ok)
         },
     )
@@ -320,16 +322,16 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
         let read = last.as_ref().map(Node::text).unwrap_or_default();
         with_pace(
             ctx,
-            Failure::new(format!("{failure}; the Overview last read \"{read}\"")),
+            Failure::new(format!("{failure}; Home last said \"{read}\"")),
         )
     })??;
     ctx.note(format!(
-        "while the files synced and clicks arrived the Overview showed: {}",
+        "while the files synced and clicks arrived Home said: {}",
         seen.text()
     ));
     ctx.shot("throttled")?;
 
-    // A busy guest gives the same label with nobody at it. So the
+    // A busy guest gives the same words with nobody at it. So the
     // daemon must also have named the user as the reason for its pace.
     wait_for(
         PROCESS_TIMEOUT,
@@ -381,25 +383,18 @@ fn needs_answer(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
 
-    expect_state(ctx, "sync_state_needs_you_label", "needs-answer")?;
-    ctx.open_main_window()?;
-    // Under the status the Overview gives the question itself, which
-    // says what the user must confirm.
+    expect_state(ctx, "headline_needs_you", "needs-answer")?;
     let question =
         open_question(ctx).ok_or_else(|| Failure::new("the CLI lists no question".to_string()))?;
-    ctx.app().wait(
-        OVERVIEW_SYNC_DETAIL,
-        Some(MAIN_WINDOW),
-        STATUS_TIMEOUT,
-        "the Overview to show the question",
-        |node| node.text() == question,
-    )?;
+    expect_reason(ctx, &question)?;
+    ctx.close_menu()?;
     ctx.wait_text(
-        NOTICE_DECISIONS,
+        OVERVIEW_STATUS_DETAIL,
         Some(MAIN_WINDOW),
-        "attention_decision_one",
-        STATUS_TIMEOUT,
+        "headline_question_one_way",
+        READ_TIMEOUT,
     )?;
+    wait_count(ctx, 1, STATUS_TIMEOUT)?;
     ctx.shot("question-waits")
 }
 
@@ -421,7 +416,7 @@ fn restart_required(ctx: &mut Ctx) -> Result<(), Failure> {
         NOTICE_RESTART_REQUIRED,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Overview to show the restart notice",
+        "Home to show the restart notice",
         |node| !node.text().is_empty(),
     )?;
     ctx.note(format!("the notice reads: {}", notice.text()));
@@ -482,15 +477,15 @@ fn folder_on_another_disk_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     let expected = ctx
         .copy
         .get("other_volume_one_format")?
-        .replace("%@", &format!("~/{folder}"));
+        .replace("%@", OTHER_DISK_FOLDER);
     let line = ctx.app().wait(
         OVERVIEW_OTHER_VOLUME,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        &format!("the Overview to show \"{expected}\""),
+        &format!("Home to say \"{expected}\""),
         |node| node.text() == expected,
     )?;
-    ctx.note(format!("the Overview shows: {}", line.text()));
+    ctx.note(format!("Home says: {}", line.text()));
     ctx.shot("folder-on-another-disk")?;
 
     let ignored = ctx.vapor_ok("ignored --json")?;
@@ -576,7 +571,7 @@ fn file_still_written_steps(ctx: &mut Ctx) -> Result<(), Failure> {
         STATUS_TIMEOUT,
     )?;
     ctx.note(format!(
-        "while the writes went on the Overview showed: {}",
+        "while the writes went on Home said: {}",
         line.text()
     ));
     ctx.shot("file-still-written")?;
@@ -602,7 +597,7 @@ fn file_still_written_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     wait_until(
         STATUS_TIMEOUT,
-        "the Overview to stop saying that a file is still being written",
+        "Home to stop saying that a file is still being written",
         || ctx.app().lacks(OVERVIEW_STILL_WRITTEN, Some(MAIN_WINDOW)),
     )?;
     ctx.shot("file-written")
@@ -625,12 +620,7 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
 
     let label = ctx.copy.get("sync_state_checking_label")?.to_string();
     let detail = ctx.copy.get("sync_state_checking_detail")?.to_string();
-    let line = expect_status(ctx, "sync_state_checking_label", &detail, "checking-menu")?;
-    ensure!(
-        line.text() == format!("{label}, {detail}"),
-        "before the daemon answers, the menu must name no provider: \"{}\"",
-        line.text()
-    );
+    expect_status(ctx, "sync_state_checking_label", &detail, "checking-menu")?;
     ctx.open_main_window()?;
     let line = ctx.wait_text(
         OVERVIEW_STATUS,
@@ -639,8 +629,8 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
         READ_TIMEOUT,
     )?;
     ensure!(
-        line.text() == label,
-        "before the daemon answers, the Overview must say \"{label}\" and no more: \"{}\"",
+        line.text() == format!("{label}. {detail}"),
+        "before the daemon answers, Home must say \"{label}\" and no more: \"{}\"",
         line.text()
     );
     ctx.shot("checking")?;
@@ -656,11 +646,11 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_text(
         OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
-        "sync_state_not_set_up_label",
+        "headline_welcome",
         READ_TIMEOUT,
     )?;
     ctx.note(format!(
-        "the state of the daemon was on the Overview {:.1} s after the menu bar item appeared",
+        "the state of the daemon was on Home {:.1} s after the menu bar item appeared",
         started.elapsed().as_secs_f64()
     ));
     ctx.shot("first-answer")
@@ -674,8 +664,10 @@ fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
     // interval between two of its reads, so both within one interval
     // come from the reads that follow the clicks.
     let interval = Duration::from_secs(HEALTH_TICK_INTERVAL_SECONDS);
+    ctx.settings_page(SettingsPage::First)?;
     let started = Instant::now();
-    ctx.app().click(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().click(SETTINGS_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
     ctx.wait_text(
         OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
@@ -684,7 +676,7 @@ fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     let off = started.elapsed();
     ctx.shot("service-off")?;
-    ctx.app().click(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().click(OVERVIEW_ACTION, Some(MAIN_WINDOW))?;
     let shown = wait_started_daemon_shown(ctx)?;
     let both = started.elapsed();
     ensure!(
@@ -693,7 +685,7 @@ fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
         both.as_secs_f64()
     );
     ctx.note(format!(
-        "Stopped was on the Overview {:.1} s after the first click, and \"{}\" {:.1} s after it",
+        "Home said that sync is off {:.1} s after the first click, and \"{}\" {:.1} s after it",
         off.as_secs_f64(),
         shown.text(),
         both.as_secs_f64()
@@ -702,18 +694,19 @@ fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")
 }
 
-/// Waits for the Overview to show the state of a daemon that a click
-/// started. The click is input, so that daemon can say Throttled.
+/// Waits for Home to show the state of a daemon that a click started: it
+/// scans the folders first, or has done so.
 fn wait_started_daemon_shown(ctx: &Ctx) -> Result<Node, Failure> {
     let up = [
         ctx.copy.get("sync_state_idle_label")?,
-        ctx.copy.get("sync_state_throttled_label")?,
+        ctx.copy.get("headline_looking")?,
+        ctx.copy.get("sync_state_syncing_label")?,
     ];
     ctx.app().wait(
         OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
-        "the Overview to show the state of the daemon that started",
+        "Home to show the state of the daemon that started",
         |node| up.iter().any(|label| node.text().starts_with(label)),
     )
 }
@@ -750,11 +743,15 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_text(
         OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
-        "sync_state_needs_you_label",
+        "headline_stopped_by_itself",
         STATUS_TIMEOUT,
     )?;
-    let pause = ctx.copy.get("crash_loop_paused_detail")?.to_string();
-    expect_status(ctx, "sync_state_needs_you_label", &pause, "paused")?;
+    let detail = ctx
+        .copy
+        .get("headline_stopped_by_itself_detail")?
+        .to_string();
+    expect_status(ctx, "headline_stopped_by_itself", &detail, "paused")?;
+    expect_reason(ctx, ctx.copy.get("crash_loop_paused_detail")?)?;
 
     // Quit Vapor stops the daemon on purpose. The pause outlives that,
     // and no start works before the user ends it.
@@ -767,7 +764,7 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_text(
         OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
-        "sync_state_needs_you_label",
+        "headline_stopped_by_itself",
         READ_TIMEOUT,
     )?;
     let reason = ctx.wait_text(
@@ -776,22 +773,19 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
         "menubar_acknowledge_crash_loop_pause",
         READ_TIMEOUT,
     )?;
-    ctx.note(format!("the Overview says why: {}", reason.text()));
+    ctx.note(format!("Home says why: {}", reason.text()));
     ctx.shot("paused-after-a-new-start")?;
-    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
+    ctx.settings_page(SettingsPage::Help)?;
     let restart = ctx.app().wait_for(DIAGNOSTICS_RESTART, Some(MAIN_WINDOW))?;
     ensure!(
         !restart.is_enabled(),
-        "in the pause no restart works, and Diagnostics offers one"
+        "in the pause no restart works, and Help offers one"
     );
     ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
 
     ctx.click_menu_item(MENU_STATE_ACTION)?;
     let shown = wait_started_daemon_shown(ctx)?;
-    ctx.note(format!(
-        "after the acknowledgement the Overview shows: {}",
-        shown.text()
-    ));
+    ctx.note(format!("after Start Again Home shows: {}", shown.text()));
     wait_run_state(ctx, "running")?;
     let status = service_status(ctx)?;
     ensure!(

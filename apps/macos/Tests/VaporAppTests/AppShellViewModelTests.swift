@@ -330,7 +330,7 @@ func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndTheAppFollowsTheDaemon() asy
   try app.writeConfiguration("{ \"useGitignore\": tru")
   // Not while an uninstall removes the file.
   app.viewModel.uninstallFlow = .removing
-  app.viewModel.settingsWindowOpened()
+  app.viewModel.settingsAppeared()
   #expect(!app.viewModel.state.hasConfigurationIssue)
   app.viewModel.uninstallFlow = .idle
 
@@ -351,12 +351,37 @@ func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndTheAppFollowsTheDaemon() asy
 
   app.controller.autoLaunchEnabled = false
   try app.writeConfiguration(whole)
-  app.viewModel.settingsWindowOpened()
+  app.viewModel.settingsAppeared()
   #expect(!app.viewModel.state.hasConfigurationIssue)
   #expect(app.viewModel.state.syncState == .checking, "the read that follows says the state")
   #expect(app.viewModel.state.syncDetail == nil, "the reason was the one of the issue")
   await app.settle()
   #expect(app.viewModel.state.syncState == .paused)
+}
+
+/// The list of the profiles comes with a read of the daemon, and a terminal
+/// can add one between two of them.
+@MainActor
+@Test
+func aProfileOfATerminalIsInTheListWhenSettingsShowsIt() async throws {
+  let app = try AppFixture(vaporJSON: #"{"useGitignore": true}"#)
+  func profile(_ id: String) -> SyncProfile {
+    SyncProfile(id: id, name: id, providerKind: "filesystem", isEnabled: true)
+  }
+  app.controller.profileList = [profile("home")]
+  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
+  await app.settle()
+  #expect(app.viewModel.settingsProfiles.map(\.id) == ["home"])
+
+  app.controller.profileList = [profile("home"), profile("work")]
+  app.viewModel.settingsListAppeared()
+  await app.settle()
+  #expect(app.viewModel.settingsProfiles.map(\.id) == ["home"], "the file is the same")
+
+  try app.writeConfiguration(#"{"useGitignore": false}"#)
+  app.viewModel.settingsListAppeared()
+  await app.settle()
+  #expect(app.viewModel.settingsProfiles.map(\.id) == ["home", "work"])
 }
 
 /// A key of the wrong type is no new value of it, for the daemon either.
@@ -365,7 +390,7 @@ func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndTheAppFollowsTheDaemon() asy
 func aStartAtLoginOfTheWrongTypeLeavesTheSwitchAsItWas() throws {
   let app = try AppFixture(vaporJSON: #"{"autoLaunch": false}"#)
   try app.writeConfiguration(#"{"autoLaunch": "no"}"#)
-  app.viewModel.settingsWindowOpened()
+  app.viewModel.settingsAppeared()
   #expect(app.viewModel.state.configurationIssueReason?.contains("`autoLaunch`") == true)
   #expect(!app.viewModel.state.autoLaunchEnabled)
 }
@@ -508,7 +533,7 @@ func whileTheFileIsBrokenTheAppKeepsWhatItReadAndWritesNothing() async throws {
   app.viewModel.updatePostIgnoreRulesDraft("")
   let broken = #"{"postIgnoreRules": ["last/", "#
   try app.writeConfiguration(broken)
-  app.viewModel.settingsWindowOpened()
+  app.viewModel.settingsAppeared()
   #expect(app.viewModel.state.hasConfigurationIssue)
   #expect(app.viewModel.state.providerName == "Google Drive")
   #expect(app.viewModel.trashSettings.retentionDays == 7)
@@ -621,7 +646,7 @@ func aRepairThatComesBeforeTheAppWaitsForItDoesTheStartToo() async throws {
   #expect(late.viewModel.state.hasConfigurationIssue)
   late.controller.failures = [:]
   try late.writeConfiguration("{}")
-  late.viewModel.settingsWindowOpened()
+  late.viewModel.settingsAppeared()
   #expect(!late.viewModel.state.hasConfigurationIssue)
   #expect(late.controller.operations.filter { $0 == "bootstrap" }.count == 1)
   answer.signal()
@@ -633,9 +658,9 @@ func aRepairThatComesBeforeTheAppWaitsForItDoesTheStartToo() async throws {
 
   // The user stops the daemon. A later repair starts none.
   try late.writeConfiguration("{")
-  late.viewModel.settingsWindowOpened()
+  late.viewModel.settingsAppeared()
   try late.writeConfiguration("{}")
-  late.viewModel.settingsWindowOpened()
+  late.viewModel.settingsAppeared()
   await late.settle()
   #expect(late.controller.operations.filter { $0 == "bootstrap" }.count == 2)
 }

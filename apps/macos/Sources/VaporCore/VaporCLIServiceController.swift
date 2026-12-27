@@ -494,6 +494,31 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     _ = try output(of: result, arguments: arguments)
   }
 
+  public func stats(_ range: StatsRange, profile: String?) throws -> StatsSummary {
+    let arguments =
+      ["stats", "--json", "--range", range.rawValue] + (profile.map { ["--profile", $0] } ?? [])
+    return try decode(data: runExpectingSuccess(arguments: arguments), arguments: arguments)
+  }
+
+  public func statsText(_ range: StatsRange, profile: String?) throws -> String {
+    let data = try runExpectingSuccess(
+      arguments: ["stats", "--text", "--range", range.rawValue]
+        + (profile.map { ["--profile", $0] } ?? []))
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  /// The CLI writes a file of its own name in a temporary folder, and the
+  /// app moves it: a name that the user typed never goes as an argument.
+  public func exportStats(to file: URL) throws {
+    let folder = try FileManager.default.url(
+      for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: file, create: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let export = folder.appendingPathComponent("vapor-stats.json")
+    _ = try runExpectingSuccess(arguments: ["stats", "--export", export.path])
+    // The save panel asked before it gave the name of a file that exists.
+    _ = try FileManager.default.replaceItemAt(file, withItemAt: export)
+  }
+
   public func trashListing() throws -> TrashListing {
     let arguments = ["trash", "list", "--json"]
     let data = try runExpectingSuccess(arguments: arguments)

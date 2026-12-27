@@ -32,6 +32,23 @@ public struct FileChange: Equatable, Sendable {
   public var name: String {
     path.split(separator: "/").last.map(String.init) ?? path
   }
+
+  /// The file that this one is a version of, when a conflict made it.
+  public var originalName: String? { SecondVersion.originalName(of: name) }
+
+  /// The name that a person knows.
+  public var shownName: String { originalName ?? name }
+}
+
+/// A file that a conflict made next to the one that stays.
+public enum SecondVersion {
+  /// `Budget.xlsx` for `Budget~conflict-studio-1766000000000.xlsx`, and
+  /// `nil` for each other name. A list shows it, and it decides nothing.
+  public static func originalName(of name: String) -> String? {
+    name.wholeMatch(of: /(.+)~conflict-.+-\d{12,}(?:-\d+)?(\.[^.]*)?/).map { parts in
+      String(parts.1) + (parts.2.map(String.init) ?? "")
+    }
+  }
 }
 
 /// One thing that Vapor did or noticed, as `vapor timeline` gives it.
@@ -152,7 +169,7 @@ public struct FileRun: Equatable, Sendable {
   }
 }
 
-/// One row of the Activity pane: an event, or a run of synced files that
+/// One row of Activity: an event, or a run of synced files that
 /// opens to them.
 public enum ActivityItem: Equatable, Identifiable, Sendable {
   case event(TimelineEvent)

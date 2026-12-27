@@ -1,21 +1,9 @@
 import Foundation
 
-/// What `vapor uninstall --json` reports: each step with its state, what
-/// stays, and why the command ended where it did. The app shows it and
-/// decides nothing of the removal itself.
+/// What `vapor uninstall --json` reports, as far as the app shows it: what
+/// stays, and why the command ended where it did. The app decides nothing of
+/// the removal itself.
 public struct UninstallReport: Decodable, Equatable, Sendable {
-  public struct Step: Decodable, Equatable, Sendable {
-    public var step: String
-    public var state: String
-    public var detail: String?
-
-    public init(step: String, state: String, detail: String? = nil) {
-      self.step = step
-      self.state = state
-      self.detail = detail
-    }
-  }
-
   public struct Kept: Decodable, Equatable, Sendable {
     public var kind: String
     public var path: String
@@ -51,24 +39,17 @@ public struct UninstallReport: Decodable, Equatable, Sendable {
   /// `nil` when the command did what it was asked.
   public var code: String?
   public var message: String?
-  public var steps: [Step]
   public var kept: [Kept]
 
   public init(
     uninstalled: Bool, directory: String, code: String? = nil, message: String? = nil,
-    steps: [Step] = [], kept: [Kept] = []
+    kept: [Kept] = []
   ) {
     self.uninstalled = uninstalled
     self.directory = directory
     self.code = code
     self.message = message
-    self.steps = steps
     self.kept = kept
-  }
-
-  /// The steps that a run does.
-  public var goes: [Step] {
-    steps.filter { $0.state == VaporConstants.Uninstall.stateNotRun }
   }
 
   /// What `--empty-trash` would remove, or `nil` when the trash holds
@@ -80,6 +61,21 @@ public struct UninstallReport: Decodable, Equatable, Sendable {
       return nil
     }
     return Trash(items: items, sizeBytes: trashes.reduce(0) { $0 + ($1.sizeBytes ?? 0) })
+  }
+}
+
+/// What the window asks or says about a removal.
+public enum UninstallNotice: Equatable, Identifiable, Sendable {
+  case question(UninstallReport)
+  case refused(String)
+  case partly(String)
+
+  public var id: String {
+    switch self {
+    case .question: "question"
+    case .refused: "refused"
+    case .partly: "partly"
+    }
   }
 }
 
@@ -97,4 +93,13 @@ public enum UninstallFlow: Equatable, Sendable {
   /// The command stopped with a part of Vapor removed, and why. The app
   /// ends once the person read it.
   case partly(String)
+
+  public var notice: UninstallNotice? {
+    switch self {
+    case .asking(let report): .question(report)
+    case .refused(let reason): .refused(reason)
+    case .partly(let reason): .partly(reason)
+    case .idle, .looking, .removing: nil
+    }
+  }
 }

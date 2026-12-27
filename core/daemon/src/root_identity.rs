@@ -120,6 +120,14 @@ impl RootSide {
         }
     }
 
+    /// Where the folder is, in a question to the user.
+    fn place(self) -> &'static str {
+        match self {
+            RootSide::Local => "on this device",
+            RootSide::Cloud => "in the cloud",
+        }
+    }
+
     fn state_key(self) -> &'static str {
         match self {
             RootSide::Local => constants::state::LOCAL_ROOT_IDENTITY_KEY,
@@ -2664,12 +2672,12 @@ impl MissingRoot {
         let mode = sync_mode.as_config_value();
         if let Self::SourceOf(mirror) = self {
             return format!(
-                "The local root {root} is missing (a path with a typing error, a volume \
+                "The folder {root} on this device is missing (a path with a typing error, a volume \
                  unplugged, a folder moved or deleted). Profile `{mirror}` is push-only and \
-                 copies from this folder too, so an empty one would empty its cloud folder. Vapor \
+                 copies from this folder too, so an empty one would empty its folder in the cloud. Vapor \
                  waits for it and makes no folder there, so nothing gets deleted anywhere. When a \
-                 folder is there, Vapor goes on on its own, or give the profile another local \
-                 folder."
+                 folder is there, Vapor goes on on its own, or give the profile another folder \
+                 on this device."
             );
         }
         if !offers_recreate(side, sync_mode) {
@@ -2677,12 +2685,12 @@ impl MissingRoot {
                 RootSide::Local => (
                     "a volume unplugged, a folder moved or deleted",
                     "folder on this device",
-                    "cloud folder",
+                    "folder in the cloud",
                     "Put it back",
                 ),
                 RootSide::Cloud => (
                     "deleted, moved, or on a volume that is not mounted",
-                    "cloud folder",
+                    "folder in the cloud",
                     "folder on this device",
                     "Restore it",
                 ),
@@ -2699,17 +2707,16 @@ impl MissingRoot {
                 _ => next_of_a_mirror(mode),
             };
             return format!(
-                "The {} root {root} is missing ({typed}{cause}). This profile is {mode}, so the \
+                "The folder {root} {place} is missing ({typed}{cause}). This profile is {mode}, so the \
                  {this} is the source of truth, and an empty one would empty the {other}. Vapor \
                  waits for it and makes no folder there, so nothing gets deleted anywhere. \
-                 {next}. You can also give the profile another {} folder or another sync mode.",
-                side.label(),
-                side.label(),
+                 {next}. You can also give the profile another folder {place} or another sync mode.",
+                place = side.place(),
             );
         }
         let question = match side {
             RootSide::Local if *self == Self::AtAnotherPlace => format!(
-                "The local root {root} is missing (a path with a typing error, a volume \
+                "The folder {root} on this device is missing (a path with a typing error, a volume \
                  unplugged, a folder moved or deleted). This profile synced another folder \
                  before, so Vapor will not create one there on its own, and nothing gets deleted \
                  anywhere. When a folder is there, Vapor asks about it, unless it is the one from \
@@ -2717,13 +2724,13 @@ impl MissingRoot {
                  deleted on either side."
             ),
             RootSide::Local => format!(
-                "The local root {root} is missing (a volume unplugged, a folder moved or \
+                "The folder {root} on this device is missing (a volume unplugged, a folder moved or \
                  deleted). Vapor is waiting for it and will not create a folder there on its own, \
                  so nothing gets deleted anywhere. Put it back and Vapor resumes on its own, or \
                  re-create it empty and let the cloud fill it: nothing is deleted on either side."
             ),
             RootSide::Cloud => format!(
-                "The cloud root {root} is missing (deleted, moved, or on a volume that is \
+                "The folder {root} in the cloud is missing (deleted, moved, or on a volume that is \
                  not mounted). Vapor is waiting for it and will not create it on its own, so nothing \
                  gets deleted anywhere. Restore it and Vapor resumes on its own, or re-create it \
                  empty and let this device fill it: nothing is deleted on either side."
@@ -2751,30 +2758,17 @@ pub fn missing_options(
     }
     vec![crate::state_db::DecisionOption {
         key: OPTION_RECREATE.to_string(),
-        label: format!(
-            "Re-create the Folder Empty and Let the {} Fill It",
-            match side {
-                RootSide::Local => "Cloud",
-                RootSide::Cloud => "Device",
-            }
-        ),
+        label: "Make the Folder Again".to_string(),
     }]
 }
 
-/// What the question about a replaced root offers. A one-way profile
-/// confirms its mirror again, because the pair of roots is another one.
-pub fn replaced_options(sync_mode: vapor_shared::SyncMode) -> [crate::state_db::DecisionOption; 1] {
+/// What the question about a replaced root offers. The question says what
+/// follows: a merge, or in a one-way profile the confirmation of the mirror
+/// again, because the pair of roots is another one.
+pub fn replaced_options() -> [crate::state_db::DecisionOption; 1] {
     [crate::state_db::DecisionOption {
         key: OPTION_REATTACH.to_string(),
-        label: match sync_mode {
-            vapor_shared::SyncMode::TwoWay => {
-                "Reattach This Folder and Merge, Deleting Nothing".to_string()
-            }
-            mode => format!(
-                "Reattach This Folder, Then Confirm {} Again",
-                crate::one_way::mode_title(mode)
-            ),
-        },
+        label: "Use This Folder".to_string(),
     }]
 }
 
@@ -2846,11 +2840,11 @@ pub fn question(
             let (copy, source, place) = match mode {
                 SyncMode::PullOnly => (
                     "the folder on this device",
-                    "the cloud folder",
+                    "the folder in the cloud",
                     "on this device",
                 ),
                 _ => (
-                    "the cloud folder",
+                    "the folder in the cloud",
                     "the folder on this device",
                     "in the cloud",
                 ),
@@ -2865,9 +2859,9 @@ pub fn question(
         }
     };
     format!(
-        "The {} root {root} now holds {what}. Vapor is not syncing it, so nothing gets \
+        "The folder {root} {} now holds {what}. Vapor is not syncing it, so nothing gets \
          deleted anywhere. {back} and Vapor resumes on its own, or {reattach}",
-        side.label()
+        side.place()
     )
 }
 

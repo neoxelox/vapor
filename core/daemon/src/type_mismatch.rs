@@ -279,7 +279,7 @@ pub fn question(path: &Path, local_is_dir: bool, shown: &[Unvouched]) -> String 
                 format!(" The cloud file is one that {since}.")
             } else {
                 format!(
-                    " The cloud folder holds {}, which {since}.",
+                    " The folder in the cloud holds {}, which {since}.",
                     file.path.display()
                 )
             }
@@ -287,9 +287,9 @@ pub fn question(path: &Path, local_is_dir: bool, shown: &[Unvouched]) -> String 
         .unwrap_or_default();
     format!(
         "{} is {here} on this device and {there} in the cloud.{why} Vapor is leaving both untouched. \
-         Keep both (the local one moves to a conflict name and the cloud one comes down under \
-         the original name), keep this device's (the cloud one is removed), or keep the cloud's \
-         (the local one is removed)?",
+         Keep both (the one on this device moves to a conflict name and the one in the cloud \
+         comes down under the original name), keep this device's (the one in the cloud is \
+         removed), or keep the cloud's (the one on this device is removed)?",
         path.display()
     )
 }
@@ -491,17 +491,15 @@ pub fn options(local_is_dir: bool) -> [DecisionOption; 3] {
     [
         DecisionOption {
             key: OPTION_KEEP_BOTH.to_string(),
-            label: format!(
-                "Keep Both: Move This Device's {local} to a Conflict Name, Bring the Cloud's {cloud} Down"
-            ),
+            label: "Keep Both".to_string(),
         },
         DecisionOption {
             key: OPTION_PREFER_LOCAL.to_string(),
-            label: format!("Keep This Device's {local}; Remove the Cloud's {cloud}"),
+            label: format!("Keep This Device's {local}"),
         },
         DecisionOption {
             key: OPTION_PREFER_CLOUD.to_string(),
-            label: format!("Keep the Cloud's {cloud}; Remove This Device's {local}"),
+            label: format!("Keep the Cloud's {cloud}"),
         },
     ]
 }
@@ -526,19 +524,16 @@ pub fn question_about_a_link(path: &Path, is_link: bool, cloud_is_folder: bool) 
     )
 }
 
-pub fn options_about_a_link(is_link: bool, cloud_is_folder: bool) -> [DecisionOption; 2] {
-    let here = if is_link { "Link" } else { "Special File" };
+pub fn options_about_a_link(cloud_is_folder: bool) -> [DecisionOption; 2] {
     let there = if cloud_is_folder { "Folder" } else { "File" };
     [
         DecisionOption {
             key: OPTION_KEEP_BOTH.to_string(),
-            label: format!(
-                "Keep Both: Move This Device's {here} to a Conflict Name, Bring the Cloud's {there} Down"
-            ),
+            label: "Keep Both".to_string(),
         },
         DecisionOption {
             key: OPTION_PREFER_CLOUD.to_string(),
-            label: format!("Keep the Cloud's {there}; Remove This Device's {here}"),
+            label: format!("Keep the Cloud's {there}"),
         },
     ]
 }
@@ -597,7 +592,7 @@ impl Asking {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
         Self {
             question: question_about_a_link(path, is_link, cloud_is_folder),
-            options: options_about_a_link(is_link, cloud_is_folder).into(),
+            options: options_about_a_link(cloud_is_folder).into(),
             evidence: evidence_about_a_link(cloud_is_folder),
         }
     }
@@ -696,13 +691,13 @@ mod tests {
             ),
             (
                 question_about_a_link(path, true, true),
-                options_about_a_link(true, true).to_vec(),
+                options_about_a_link(true).to_vec(),
                 "Folder",
                 "Link",
             ),
             (
                 question_about_a_link(path, false, false),
-                options_about_a_link(false, false).to_vec(),
+                options_about_a_link(false).to_vec(),
                 "File",
                 "Special File",
             ),
@@ -710,9 +705,11 @@ mod tests {
             assert!(question.ends_with("is removed)?"), "{question}");
             let prefer_cloud = options.last().expect("options");
             assert_eq!(prefer_cloud.key, OPTION_PREFER_CLOUD);
-            assert_eq!(
-                prefer_cloud.label,
-                format!("Keep the Cloud's {kept}; Remove This Device's {removed}")
+            assert_eq!(prefer_cloud.label, format!("Keep the Cloud's {kept}"));
+            // The label names what stays, and the question what goes.
+            assert!(
+                question.to_lowercase().contains(&removed.to_lowercase()),
+                "{question}"
             );
             for text in options
                 .iter()

@@ -12,6 +12,27 @@
 
 Vapor is an invisible-first cloud sync app that stays out of your way. It keeps a local and a cloud folder in full bidirectional sync with best-effort real-time updates and durable eventual consistency. It works automatically in the background, from startup to shutdown, syncs opportunistically, and is tuned for speed without draining your device.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-home-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-home-light.png">
+    <img src="assets/github/vapor-home-light.png" alt="Home in the Mac app: the flame, the state, and the two folders" width="80%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-review-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-review-light.png">
+    <img src="assets/github/vapor-review-light.png" alt="Review: two versions of one file, and a button to keep one" width="40%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-analytics-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-analytics-light.png">
+    <img src="assets/github/vapor-analytics-light.png" alt="Analytics: is everything fine, how fast, and how much" width="40%">
+  </picture>
+</p>
+
 ## Install
 
 | Device | File | Release |
@@ -29,7 +50,7 @@ Vapor is an invisible-first cloud sync app that stays out of your way. It keeps 
 
 Prereleases are not signed, so macOS blocks the installer the first time. Allow it under System Settings > Privacy & Security > Open Anyway.
 
-To remove Vapor, run `vapor uninstall`, or choose Uninstall Vapor… in the app's Settings. It shows what goes and what stays, asks once, and asks for your password. Your synced folders stay, locally and in the cloud, and so does Vapor's trash unless you add `--empty-trash`. See [Install and first launch](docs/product/install.md) for more info.
+To remove Vapor, run `vapor uninstall`, or choose Uninstall Vapor… in the app's Settings. Both ask once, and then for your password; the command also lists what goes and what stays. Your synced folders stay, locally and in the cloud, and so does Vapor's trash unless you add `--empty-trash`. See [Install and first launch](docs/product/install.md) for more info.
 
 ## Features
 
@@ -49,7 +70,7 @@ Available now:
 - 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall`, or Uninstall Vapor… in Settings, takes Vapor off a Mac again, and leaves your folders alone.
 - 🚪 **First-run setup.** The first start of the Mac app opens a short setup: the cloud, the sign-in, the two folders, and start at login. Nothing lands on your Mac until you press Start, and the same window adds another profile.
 - 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.
-- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add Profile… in the Mac app, or `vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on. Its Settings rename a profile, turn it off, switch its mode, move it to other folders or to another cloud, sign it out, or remove it.
+- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add Profile… in the Mac app, or `vapor profiles add`). The Mac app gives each one a colour of its own, shows one at a time, and can pause one while the rest go on. Its Settings rename a profile, turn it off, switch its mode, move it to other folders or to another cloud, sign it out, or remove it.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
 - 💽 **Room-aware downloads.** A download that your disk has no room for waits, the rest go on, and it lands by itself once you free space. Finder can show more free space than Vapor counts, because it includes space that macOS frees later.
 - 🪶 **Adaptive throttle.** Sync slows down on battery or while you work, and pauses only if the device overheats.
@@ -62,13 +83,13 @@ Available now:
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync Now.** Changes wait while paused, and Sync Now compares both folders right away.
 - 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
-- 📊 **Statistics.** `vapor stats` says whether Vapor does well: how long a save takes to reach the cloud, what moved, what it cost in CPU and memory, and what slowed it down, for today, a week, or a month. It holds numbers only, so you can share the export as it is.
-- 🩺 **Diagnostics.** The Mac app shows the pace of each profile and why, the limits it keeps to, the work that waits and the reason, and what your ignore rules hold back. Each file that cannot sync is listed with the cause, and Try Again Now retries them at once. `vapor blocked` gives the same list in a terminal.
+- 📊 **Analytics.** The Mac app says in plain words whether all is fine, how fast your files reach the cloud, and how much of your Mac Vapor uses, each with one small chart. `vapor stats` says the same in a terminal, for today, a week, or a month. The numbers never leave your device unless you copy or save them.
+- 🩺 **Help when it stops.** The Mac app shows the pace of each profile and why, the limits it keeps to, the work that waits and the reason, and what your ignore rules hold back. Each file that cannot sync is listed with the cause, and Try Again Now retries them at once. `vapor blocked` gives the same list in a terminal.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
 - 🔑 **Sign-in hold.** An expired cloud sign-in puts sync on hold, and signing in again resumes it where it stopped.
-- 🔕 **Menu bar app.** No window unless you ask. The mark shows a sign while sync is in progress or does not run, and turns orange only when Vapor needs you.
+- 🔕 **Menu bar app.** No window unless you ask. The icon has a small sign while sync is in progress or does not run, an orange hand when Vapor needs you, and a red sign for an error.
 - 🔔 **Notifications.** A notification when Vapor needs you, for a question, a sign-in, or files that cannot sync, and a click opens the app right there. A burst stays one notification, never a stream of banners.
 
 In flight and coming next:
@@ -162,7 +183,7 @@ The Applies column says when a change takes effect: **live** within a few second
 | `timelineLimit` | `1000` | live | How many events `vapor timeline` keeps, and how many synced files for each profile, from `64` to `10000`. |
 | `language` | `"en"` | app | The app's language. |
 | `deviceId` | the host name plus four random characters | restart | This device's name in conflict copies, and what its trash folder on another disk is named after. Written once on the first run. |
-| `profiles` | none: one profile named `main` | live | Several sync pairs at once, each with its own state. A profile that is added, enabled, disabled, renamed, or removed applies at once. Other folders, another provider, or another mode start that profile again within seconds; the others go on. See below. |
+| `profiles` | none: one profile, `main`, that shows as "Main" | live | Several sync pairs at once, each with its own state. A profile that is added, enabled, disabled, renamed, or removed applies at once. Other folders, another provider, or another mode start that profile again within seconds; the others go on. See below. |
 | `resourceLimits.cpuPercent` | `15` | live | CPU ceiling, as a share of the whole device. |
 | `resourceLimits.memoryPercent` | `10` | live | Memory ceiling, as a share of physical memory. |
 | `resourceLimits.bandwidthPercent` | `25` | live | Network ceiling, as a share of what the link carries, which Vapor measures. |

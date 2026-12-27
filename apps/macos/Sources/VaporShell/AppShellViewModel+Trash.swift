@@ -1,7 +1,7 @@
 import Foundation
 import VaporCore
 
-/// The Trash pane: what Vapor removed for the selected profile, with a
+/// Trash: what Vapor removed for the selected profile, with a
 /// way to put each item back and a way to delete them for good.
 ///
 /// Each read is one `vapor` process. One starts when the pane comes on
@@ -135,6 +135,10 @@ extension AppShellViewModel {
   }
 
   // MARK: - Empty
+
+  public func size(of question: TrashPane.EmptyQuestion) -> String {
+    size(Double(question.sizeBytes))
+  }
 
   /// Asks about each place of the selected profile that holds items that
   /// this device may delete, one after the other. Nothing is deleted

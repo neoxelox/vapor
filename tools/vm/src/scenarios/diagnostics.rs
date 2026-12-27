@@ -1,7 +1,7 @@
-//! The Diagnostics pane: the pace and the limits, each file that cannot
-//! sync, the work that waits and why, and the paths that do not sync, of
-//! the selected profile. The installed CLI gives what the pane must
-//! show, as the app reads it too.
+//! The page Help of Settings: the pace and the limits, each file that
+//! cannot sync, and the work that waits and why, of the selected profile.
+//! And the page Ignored: the paths that do not sync. The installed CLI
+//! gives what a page must show, as the app reads it too.
 
 use std::time::Duration;
 
@@ -14,13 +14,12 @@ use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_STATUS, PROCESS_TIMEOUT,
-    SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
+    SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, SettingsPage, Start,
 };
-use crate::scenarios::menu::expect_status;
+use crate::scenarios::menu::{expect_reason, expect_status};
 use crate::scenarios::states::wait_run_state;
 use crate::ui::{self, Node};
 
-const PANE: &str = "id=diagnostics.pane";
 const PACE: &str = "id=diagnostics.pace";
 const PROCESSOR: &str = "id=diagnostics.processor";
 const MEMORY: &str = "id=diagnostics.memory";
@@ -38,7 +37,7 @@ const WORK_DETAIL_PATH: &str = "id=diagnostics.work-detail-path";
 const WORK_DETAIL_REASON: &str = "id=diagnostics.work-detail-reason";
 const IGNORED_COUNT: &str = "id=diagnostics.ignored-count";
 const IGNORED_NONE: &str = "id=diagnostics.ignored-none";
-const EDIT_RULES: &str = "id=diagnostics.edit-rules";
+const RULES_EDITOR: &str = "id=settings.pre-ignore-rules";
 
 /// The profile of a guest that starts with one.
 const PROFILE: &str = DEFAULT_PROFILE_ID;
@@ -47,8 +46,8 @@ const PROFILE: &str = DEFAULT_PROFILE_ID;
 /// cannot sync: the daemon tries it several times first.
 const BLOCKED_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// How long a new row of the pane gets: the app reads the daemon within
-/// half a minute, and the wheel looks for the row down and up the pane.
+/// How long a new row of the page gets: the app reads the daemon within
+/// half a minute, and the wheel looks for the row down and up the page.
 const NEW_ROW_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long the daemon gets to find that it can read an ignore file
@@ -63,94 +62,47 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V112",
             name: "diagnostics-pace-and-limits",
-            proves: "the Diagnostics pane shows the pace of the profile and the limits of the processor, the memory, and the network that vapor status --json gives, in the texts of the catalog, and says that the limits are one budget for all profiles",
+            proves: "Help shows the pace of the profile and the limits of the processor, the memory, and the network that vapor status --json gives, in the texts of the catalog, says that the limits are one budget for all profiles, and gives no speed of a link for a cloud folder on a disk",
             guest: GuestKind::Shared(Start::Profile),
             run: pace_and_limits,
         },
         Scenario {
             id: "V113",
             name: "diagnostics-files-that-cannot-sync",
-            proves: "the Diagnostics pane names each of twelve files that the daemon cannot read, more than the ten of the status, with the reason of the daemon; Show in Finder opens the folder of a file, and after one file can be read again, Try Again Now syncs it and it leaves the list",
+            proves: "Help names each of twelve files that the daemon cannot read, more than the ten of the status, in a row that opens to the reason of the daemon; Show in Finder opens the folder of a file, and after one file can be read again, Try Again Now syncs it and it leaves the list",
             guest: GuestKind::Shared(Start::Profile),
             run: files_that_cannot_sync,
         },
         Scenario {
             id: "V114",
             name: "diagnostics-ignored-paths",
-            proves: "the Diagnostics pane gives the count of the last full scan and lists each path that an ignore rule keeps out, with its rule, as vapor ignored gives them; Edit Rules opens Settings, and a file that a rule keeps out after the scan shows when the user opens the pane again, with no Refresh",
+            proves: "the page Ignored has the rules of the user, gives the count of the last full scan, and lists each path that an ignore rule keeps out, with its rule, as vapor ignored gives them; a file that a rule keeps out after the scan shows when the user opens the page again, with no Refresh",
             guest: GuestKind::Shared(Start::Profile),
             run: ignored_paths,
         },
         Scenario {
             id: "V115",
             name: "diagnostics-work-that-waits",
-            proves: "under a pause the Diagnostics pane lists each of twelve files that wait, in rows of the pane that the wheel scrolls with it, each read as one row that is closed; the search keeps one file, whose row is open, and its details give the whole path and the reason of the daemon",
+            proves: "under a pause Help lists each of twelve files that wait, in rows of the page that the wheel scrolls with it, each read as one row that is closed; the search keeps one file, whose row is open, and its details give the whole path and the reason of the daemon",
             guest: GuestKind::Shared(Start::Profile),
             run: work_that_waits,
         },
         Scenario {
             id: "V159",
             name: "diagnostics-unread-ignore-file",
-            proves: "a folder whose ignore file Vapor cannot read shows as Some files cannot sync, with no count, in a banner, the menu, and the Overview, while another file syncs; the Diagnostics pane names the folder with what helps and never says that nothing is ignored, and once the file can be read all of it goes with no Refresh; the ignore file at the top holds the whole profile, and no list says that every file can sync",
+            proves: "a folder whose ignore file Vapor cannot read shows as Some files can’t sync, with no count, in a banner, the menu, and on Home, while another file syncs; Help says that something waits for its rules, and the page Ignored names the folder with what helps and never says that nothing is ignored, and once the file can be read all of it goes with no Refresh; the ignore file at the top holds the whole profile, and no list says that every file can sync",
             guest: GuestKind::Shared(Start::Profile),
             run: unread_ignore_file,
         },
     ]
 }
 
-// -- The pane ---------------------------------------------------------
+// -- The page ---------------------------------------------------------
 
-fn open_diagnostics(ctx: &Ctx) -> Result<(), Failure> {
+/// Opens a page of Settings, with the window in front.
+fn open_page(ctx: &Ctx, page: SettingsPage) -> Result<(), Failure> {
     ctx.open_main_window()?;
-    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
-    ctx.app().wait_for(PANE, Some(MAIN_WINDOW)).map(drop)
-}
-
-/// The top and the bottom of the part of the main window that shows
-/// the pane.
-fn visible_band(ctx: &Ctx) -> Result<(i64, i64), Failure> {
-    let window = ctx.app().wait_for(MAIN_WINDOW, None)?;
-    let Some([_, y, _, height]) = window.frame else {
-        return Err(Failure::new("the main window has no size"));
-    };
-    // The title bar and the toolbar are at the top.
-    Ok((y + 60, y + height))
-}
-
-fn is_visible(node: &Node, band: (i64, i64)) -> bool {
-    node.frame
-        .is_some_and(|[_, y, _, height]| height > 0 && y >= band.0 && y + height <= band.1)
-}
-
-/// Turns the wheel at the left margin of the pane, outside any list,
-/// until `selector` is in the window. A row that is far from the screen
-/// may not be in the accessibility tree yet.
-pub(super) fn reveal(ctx: &Ctx, selector: &str) -> Result<Node, Failure> {
-    let band = visible_band(ctx)?;
-    for _ in 0..30 {
-        let found = ctx.app().find(selector, Some(MAIN_WINDOW))?;
-        let lines = match &found {
-            Some(node) if is_visible(node, band) => return Ok(node.clone()),
-            Some(Node {
-                frame: Some([_, y, _, _]),
-                ..
-            }) if *y < band.0 => -3,
-            _ => 3,
-        };
-        ctx.app().scroll(PANE, Some(MAIN_WINDOW), lines, true)?;
-    }
-    // From the bottom, a control above it is found on the way up.
-    for _ in 0..30 {
-        if let Some(node) = ctx.app().find(selector, Some(MAIN_WINDOW))?
-            && is_visible(&node, band)
-        {
-            return Ok(node);
-        }
-        ctx.app().scroll(PANE, Some(MAIN_WINDOW), -3, true)?;
-    }
-    Err(Failure::new(format!(
-        "the wheel did not bring `{selector}` into the window"
-    )))
+    ctx.settings_page(page)
 }
 
 /// Waits until `selector` is in the window and its text passes `check`.
@@ -160,7 +112,7 @@ fn wait_shown(
     what: &str,
     check: impl Fn(&str) -> bool,
 ) -> Result<Node, Failure> {
-    reveal(ctx, selector)?;
+    ctx.reveal(selector)?;
     ctx.app()
         .wait(selector, Some(MAIN_WINDOW), STATUS_TIMEOUT, what, |node| {
             check(node.text())
@@ -183,6 +135,18 @@ fn filled(ctx: &Ctx, key: &str, values: &[&str]) -> Result<String, Failure> {
     Ok(text.replace("%%", "%"))
 }
 
+/// Waits until Help gives the speed of the link to the cloud, or says that
+/// nothing measured it yet.
+pub(super) fn expect_link_speed(ctx: &Ctx) -> Result<(), Failure> {
+    let not_measured = ctx.copy.get("diagnostics_not_measured")?.to_string();
+    let kbps = filled(ctx, "diagnostics_kbps_format", &[""])?;
+    let mbps = filled(ctx, "diagnostics_mbps_format", &[""])?;
+    wait_shown(ctx, UPLOAD_LINK, "the upload link", |shown| {
+        shown == not_measured || shown.ends_with(&kbps) || shown.ends_with(&mbps)
+    })
+    .map(drop)
+}
+
 fn profile_row(status: &Value) -> Option<&Value> {
     status["profiles"]
         .as_array()?
@@ -203,7 +167,7 @@ fn pace_and_limits(ctx: &mut Ctx) -> Result<(), Failure> {
             (measured && profile_row(&status)?["throttle"]["state"].is_string()).then_some(status)
         },
     )?;
-    open_diagnostics(ctx)?;
+    open_page(ctx, SettingsPage::Help)?;
 
     wait_shown(ctx, PACE, "the pace of the profile", |shown| {
         ctx.status()
@@ -238,12 +202,6 @@ fn pace_and_limits(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_shown(ctx, NETWORK, "the share of the link", |shown| {
         shown.ends_with(&network)
     })?;
-    let not_measured = ctx.copy.get("diagnostics_not_measured")?.to_string();
-    let kbps = filled(ctx, "diagnostics_kbps_format", &[""])?;
-    let mbps = filled(ctx, "diagnostics_mbps_format", &[""])?;
-    wait_shown(ctx, UPLOAD_LINK, "the upload link", |shown| {
-        shown == not_measured || shown.ends_with(&kbps) || shown.ends_with(&mbps)
-    })?;
     wait_shown(ctx, IDLE_BOOST, "the state of idle boost", |shown| {
         ctx.status()
             .and_then(|now| {
@@ -261,7 +219,11 @@ fn pace_and_limits(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_shown(ctx, LIMITS_SCOPE, "the scope of the limits", |shown| {
         shown == scope
     })?;
-    reveal(ctx, PACE)?;
+    ensure!(
+        !ctx.app().exists(UPLOAD_LINK, Some(MAIN_WINDOW)),
+        "Help gives the speed of a link for a cloud folder on a disk"
+    );
+    ctx.reveal(PACE)?;
     ctx.shot("pace-and-limits")
 }
 
@@ -300,6 +262,19 @@ fn file_name(entry: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// Fails unless a row reads as one: the name, more words, and that it is
+/// closed.
+fn is_closed_row_of(ctx: &Ctx, row: &Node, name: &str) -> Result<(), Failure> {
+    let label = row.desc.as_deref().unwrap_or_default();
+    ensure!(
+        label.starts_with(&format!("{name}, "))
+            && row.value.as_deref() == Some(ctx.copy.get("row_closed")?),
+        "the row of `{name}` reads `{label}` with the value {:?}",
+        row.value
+    );
+    Ok(())
+}
+
 fn files_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
     ctx.guest.sh_ok(&format!(
@@ -311,7 +286,7 @@ fn files_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
         "vapor blocked to list the twelve files that cannot be read",
         || blocked_files(ctx).filter(|files| files.len() == 12),
     )?;
-    open_diagnostics(ctx)?;
+    open_page(ctx, SettingsPage::Help)?;
     let count = filled(ctx, "diagnostics_cannot_sync_count_format", &["12"])?;
     wait_shown(ctx, CANNOT_SYNC_COUNT, "the count of the files", |shown| {
         shown == count
@@ -320,12 +295,12 @@ fn files_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     for entry in &files {
         let id = row_id(entry);
         let name = file_name(entry);
-        let row = reveal(ctx, &format!("id=diagnostics.cannot-sync.{id}"))?;
-        ensure!(
-            row.text() == name,
-            "the row of `{name}` shows `{}`",
-            row.text()
-        );
+        let row = ctx.reveal(&format!("id=diagnostics.cannot-sync.{id}"))?;
+        is_closed_row_of(ctx, &row, name)?;
+        ctx.app().click(
+            &format!("id=diagnostics.cannot-sync.{id}"),
+            Some(MAIN_WINDOW),
+        )?;
         let reason = ctx.app().wait_for(
             &format!("id=diagnostics.cannot-sync-reason.{id}"),
             Some(MAIN_WINDOW),
@@ -342,7 +317,7 @@ fn files_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     // Show in Finder opens the folder of the file.
     let shown = &files[1];
     let finder = format!("id=diagnostics.show-in-finder.{}", row_id(shown));
-    reveal(ctx, &finder)?;
+    ctx.reveal(&finder)?;
     ctx.app().click(&finder, Some(MAIN_WINDOW))?;
     let folder = LOCAL_ROOT.rsplit('/').next().unwrap_or_default();
     wait_until(
@@ -363,8 +338,8 @@ fn files_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     let opened_name = file_name(opened);
     ctx.guest
         .sh_ok(&format!("chmod 644 ~/{LOCAL_ROOT}/{opened_name}"))?;
-    open_diagnostics(ctx)?;
-    reveal(ctx, TRY_AGAIN_NOW)?;
+    open_page(ctx, SettingsPage::Help)?;
+    ctx.reveal(TRY_AGAIN_NOW)?;
     ctx.app().click(TRY_AGAIN_NOW, Some(MAIN_WINDOW))?;
     wait_until(
         STATUS_TIMEOUT,
@@ -418,7 +393,8 @@ fn ignored_paths(ctx: &mut Ctx) -> Result<(), Failure> {
         "vapor ignored does not list both paths: {listed}"
     );
 
-    open_diagnostics(ctx)?;
+    open_page(ctx, SettingsPage::Ignored)?;
+    ctx.app().wait_for(RULES_EDITOR, Some(MAIN_WINDOW))?;
     let text = filled(
         ctx,
         "diagnostics_ignored_count_format",
@@ -435,7 +411,7 @@ fn ignored_paths(ctx: &mut Ctx) -> Result<(), Failure> {
     for entry in &entries {
         let path = entry["path"].as_str().unwrap_or_default();
         let shown_path = path.strip_prefix(&root).unwrap_or(path);
-        let row = reveal(ctx, &format!("id=diagnostics.ignored.{shown_path}"))?;
+        let row = ctx.reveal(&format!("id=diagnostics.ignored.{shown_path}"))?;
         ensure!(
             row.text() == shown_path,
             "the row of `{shown_path}` shows `{}`",
@@ -455,30 +431,18 @@ fn ignored_paths(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.shot("ignored-paths")?;
 
-    reveal(ctx, EDIT_RULES)?;
-    ctx.app().click(EDIT_RULES, Some(MAIN_WINDOW))?;
-    ctx.app().wait(
-        SETTINGS_AUTO_LAUNCH,
-        None,
-        PROCESS_TIMEOUT,
-        "Edit Rules to open Settings",
-        Node::is_on_screen,
-    )?;
-    ctx.shot("edit-rules")?;
-
     // A file that a rule keeps out after the scan shows when the user
-    // opens the pane again, with no Refresh and no new full scan.
+    // opens the page again, with no Refresh and no new full scan.
     let name = "b.log";
     ctx.guest
         .sh_ok(&format!("cd ~/{LOCAL_ROOT} && echo log > {name}"))?;
-    ctx.open_main_window()?;
     ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
-    open_diagnostics(ctx)?;
+    open_page(ctx, SettingsPage::Ignored)?;
     let new_row = format!("id=diagnostics.ignored.{name}");
-    wait_for(STATUS_TIMEOUT, "the pane to list the new file", || {
+    wait_for(STATUS_TIMEOUT, "the page to list the new file", || {
         ctx.app().find(&new_row, Some(MAIN_WINDOW)).ok().flatten()
     })?;
-    let row = reveal(ctx, &new_row)?;
+    let row = ctx.reveal(&new_row)?;
     ensure!(row.text() == name, "the new row shows `{}`", row.text());
     let now = ctx
         .status()
@@ -534,37 +498,28 @@ fn work_that_waits(ctx: &mut Ctx) -> Result<(), Failure> {
         "vapor diagnostics to list the twelve files that wait under the pause",
         || waiting_items(ctx).filter(|items| items.len() == WAITING.len()),
     )?;
-    open_diagnostics(ctx)?;
+    open_page(ctx, SettingsPage::Help)?;
     let first = format!("id=diagnostics.work-file.{}", row_id(&items[0]));
-    let row = reveal(ctx, &first)?;
+    let row = ctx.reveal(&first)?;
     ctx.shot("work-that-waits")?;
 
-    // The wheel over the list scrolls the pane: no row is out of reach.
+    // The wheel over the list scrolls the page: no row is out of reach.
     ctx.app().scroll(&first, Some(MAIN_WINDOW), 3, false)?;
     let moved = ctx.app().wait_for(&first, Some(MAIN_WINDOW))?;
     ensure!(
         matches!((row.frame, moved.frame), (Some(before), Some(after)) if after[1] < before[1]),
-        "the wheel over the list did not scroll the pane: the row was at {:?} and is at {:?}",
+        "the wheel over the list did not scroll the page: the row was at {:?} and is at {:?}",
         row.frame,
         moved.frame
     );
-    // A row of the form is its disclosure triangle: VoiceOver reads the
-    // name and the work, and the native value of the triangle, "0" when
-    // the row is closed.
     for item in &items {
-        let name = file_name(item);
-        let shown = reveal(ctx, &format!("id=diagnostics.work-file.{}", row_id(item)))?;
-        let label = shown.desc.as_deref().unwrap_or_default();
-        ensure!(
-            label.starts_with(&format!("{name}, ")) && shown.value.as_deref() == Some("0"),
-            "the row of `{name}` reads `{label}` with the value {:?}",
-            shown.value
-        );
+        let shown = ctx.reveal(&format!("id=diagnostics.work-file.{}", row_id(item)))?;
+        is_closed_row_of(ctx, &shown, file_name(item))?;
     }
     ctx.shot("the-last-row")?;
 
     // The search keeps one file, whose details show.
-    reveal(ctx, WORK_SEARCH)?;
+    ctx.reveal(WORK_SEARCH)?;
     ctx.app().click(WORK_SEARCH, Some(MAIN_WINDOW))?;
     ui::type_text(ctx.guest, "kilo")?;
     let home = ctx.guest.sh_ok("printf %s \"$HOME\"")?;
@@ -585,7 +540,7 @@ fn work_that_waits(ctx: &mut Ctx) -> Result<(), Failure> {
         Some(MAIN_WINDOW),
     )?;
     ensure!(
-        row.value.as_deref() == Some("1"),
+        row.value.as_deref() == Some(ctx.copy.get("row_open")?),
         "the one row that the search keeps has the value {:?}",
         row.value
     );
@@ -612,17 +567,17 @@ fn unread_rules_row(file: &str) -> String {
     format!("id=diagnostics.unread-rules.{file}")
 }
 
-/// Brings into the window a row that the pane shows after its next read
+/// Brings into the window a row that the page shows after its next read
 /// of the daemon.
 fn wait_new_row(ctx: &Ctx, selector: &str) -> Result<Node, Failure> {
     wait_for(
         NEW_ROW_TIMEOUT,
-        &format!("the pane to show `{selector}`"),
-        || reveal(ctx, selector).ok(),
+        &format!("the page to show `{selector}`"),
+        || ctx.reveal(selector).ok(),
     )
 }
 
-/// Waits until the pane names `folder` as one whose ignore file cannot be
+/// Waits until the page names `folder` as one whose ignore file cannot be
 /// read, with what helps and with what stopped the read of `file`.
 fn wait_unread_rules(ctx: &Ctx, folder: &str, file: &str) -> Result<(), Failure> {
     let row = wait_new_row(ctx, &unread_rules_row(file))?;
@@ -647,7 +602,7 @@ fn wait_unread_rules(ctx: &Ctx, folder: &str, file: &str) -> Result<(), Failure>
     }
     ensure!(
         ctx.app().lacks(IGNORED_NONE, Some(MAIN_WINDOW)),
-        "the pane says that nothing is ignored next to a folder whose rules nobody knows"
+        "the page says that nothing is ignored next to a folder whose rules nobody knows"
     );
     Ok(())
 }
@@ -702,12 +657,12 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
         banner.body
     );
     let label = "sync_state_files_cannot_sync_label_uncounted";
-    expect_status(
-        ctx,
-        label,
-        &format!("private: {reason}"),
-        "the-menu-with-no-count",
-    )?;
+    let detail = ctx
+        .copy
+        .get("sync_state_files_cannot_sync_detail")?
+        .to_string();
+    expect_status(ctx, label, &detail, "the-menu-with-no-count")?;
+    expect_reason(ctx, &format!("private: {reason}"))?;
     ctx.close_menu()?;
     wait_until(STATUS_TIMEOUT, "open.txt to reach the cloud folder", || {
         is_in_the_cloud(ctx, "open.txt")
@@ -720,9 +675,9 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
     ctx.wait_text(OVERVIEW_STATUS, Some(MAIN_WINDOW), label, STATUS_TIMEOUT)?;
-    ctx.shot("the-overview")?;
+    ctx.shot("home")?;
 
-    open_diagnostics(ctx)?;
+    open_page(ctx, SettingsPage::Help)?;
     for (selector, key) in [
         (CANNOT_SYNC_COUNT, "diagnostics_cannot_sync_count_uncounted"),
         (CANNOT_SYNC_HELD, "diagnostics_cannot_sync_held"),
@@ -733,10 +688,11 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
         })?;
     }
     ctx.shot("the-folder-that-cannot-sync")?;
+    open_page(ctx, SettingsPage::Ignored)?;
     wait_unread_rules(ctx, "private", RULES)?;
     ctx.shot("the-unread-ignore-file")?;
 
-    // The file can be read again. The pane stays as it is: no Refresh,
+    // The file can be read again. The page stays as it is: no Refresh,
     // and no open of it.
     ctx.guest
         .sh_ok(&format!("chmod 644 ~/{LOCAL_ROOT}/{RULES}"))?;
@@ -749,9 +705,10 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_new_row(ctx, &format!("id=diagnostics.ignored.{hidden}"))?;
     ensure!(
         ctx.app().lacks(&unread_rules_row(RULES), Some(MAIN_WINDOW)),
-        "the pane still says that it cannot read a file that it read"
+        "the page still says that it cannot read a file that it read"
     );
     ctx.shot("the-ignore-file-can-be-read")?;
+    open_page(ctx, SettingsPage::Help)?;
     let every_file = ctx.copy.get("diagnostics_cannot_sync_none")?.to_string();
     wait_shown(ctx, CANNOT_SYNC_NONE, "that every file can sync", |shown| {
         shown == every_file
@@ -800,6 +757,7 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
         |shown| shown == no_single_file,
     )?;
     ctx.shot("the-whole-profile-waits")?;
+    open_page(ctx, SettingsPage::Ignored)?;
     let home = ctx.guest.sh_ok("printf %s \"$HOME\"")?;
     wait_unread_rules(
         ctx,
@@ -807,12 +765,14 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
         ".vaporignore",
     )?;
     ctx.shot("the-unread-ignore-file-at-the-top")?;
+    let detail = ctx.copy.get("sync_state_error_detail")?.to_string();
     expect_status(
         ctx,
         "sync_state_error_label",
-        &reason,
+        &detail,
         "the-menu-of-the-whole-profile",
     )?;
+    expect_reason(ctx, &reason)?;
     ctx.close_menu()?;
 
     ctx.guest
@@ -823,6 +783,7 @@ fn unread_ignore_file(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     expect_status(ctx, "sync_state_idle_label", "", "the-profile-syncs-again")?;
     ctx.close_menu()?;
+    open_page(ctx, SettingsPage::Help)?;
     wait_shown(ctx, CANNOT_SYNC_NONE, "that every file can sync", |shown| {
         shown == every_file
     })

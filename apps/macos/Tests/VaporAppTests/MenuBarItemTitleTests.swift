@@ -19,14 +19,14 @@ func theMenuBarItemSaysTheStateInTheFirstLineOfTheMenu() throws {
   }
 
   #expect(app.viewModel.menuBarItemTitle == "Vapor, Checking", "nothing is known yet")
-  #expect(title(.sample(provider: "gdrive")) == "Vapor, Idle", "the menu names the provider")
+  #expect(title(.sample(provider: "gdrive")) == "Vapor, Up to date")
   #expect(title(.sample(profiles: [.sample(queued: 2)])) == "Vapor, Syncing")
   #expect(title(.sample(profiles: [.sample(runState: "paused")])) == "Vapor, Paused")
   #expect(
-    title(.sample(profiles: [.sample(blocked: 1)])) == "Vapor, 1 file cannot sync",
+    title(.sample(profiles: [.sample(blocked: 1)])) == "Vapor, 1 file can’t sync",
     "the mark stays calm in this state, and the text does not")
-  #expect(title(nil, .stoppedExpected) == "Vapor, Stopped")
-  #expect(title(.sample(profiles: [.sample(failed: 1)])) == "Vapor, Error")
+  #expect(title(nil, .stoppedExpected) == "Vapor, Sync is off")
+  #expect(title(.sample(profiles: [.sample(failed: 1)])) == "Vapor, Something went wrong")
   #expect(title(.sample(runState: "unconfigured", profiles: [])) == "Vapor, Not set up")
 
   app.viewModel.state.loginItemRequiresApproval = true
@@ -43,9 +43,9 @@ func theMenuBarItemSaysNeedsYouWhileVaporWaitsAndTheStateDoesNotSayIt() throws {
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
       status: .sample()))
-  #expect(app.viewModel.menuBarItemTitle == "Vapor, Idle")
+  #expect(app.viewModel.menuBarItemTitle == "Vapor, Up to date")
 
   app.viewModel.state.restartRequired = "syncMode changed"
-  #expect(app.viewModel.statusLine == "Idle · Filesystem")
+  #expect(app.viewModel.statusLine == "Up to date")
   #expect(app.viewModel.menuBarItemTitle == "Vapor, Needs you")
 }

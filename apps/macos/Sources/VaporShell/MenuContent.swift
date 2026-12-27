@@ -1,8 +1,9 @@
 import Foundation
 import VaporCore
 
-/// What the menu of the menu bar item says: the text and the state of
-/// each item, apart from AppKit. An item that is not here does not show.
+/// What the window of the menu bar item says: the text and the state of
+/// each control, apart from its view. A control that is not here does not
+/// show.
 public struct MenuContent: Equatable, Sendable {
   public struct Item: Equatable, Sendable {
     public var title: String
@@ -11,7 +12,6 @@ public struct MenuContent: Equatable, Sendable {
     public var detail: String?
     public var hint: String?
     public var isEnabled = true
-    public var isChecked = false
   }
 
   public var items: [AccessibilityID.MenuItem: Item]
@@ -42,34 +42,33 @@ public struct MenuContent: Equatable, Sendable {
 
 extension AppShellViewModel {
   public var menuContent: MenuContent {
-    let action = state.stateAction
+    let shown = menuState
+    let action = shown.stateAction
     // A start that failed shows at the item that starts sync. The one
     // with the app was nobody's click, and not every state has that item.
     let failedStart = failureSentence(of: [.bootstrap])
     // A restart that left no daemon took the item of its click with it.
     let failedRestart = state.daemonIsReachable ? nil : failureSentence(of: [.restart])
-    let reason = (action == .start ? nil : failedStart) ?? failedRestart ?? statusReason
-    let shortReason = MenuContent.short(reason)
+    let failure = (action == .start ? nil : failedStart) ?? failedRestart
+    let words = headline(of: shown)
+    let detail =
+      failure.map(MenuContent.short) ?? words.detail
+      ?? (shown.syncState == .idle ? menuLastChangeText : nil)
+    // The words of the daemon are in the tooltip.
+    let reason = failure ?? shown.syncDetail ?? detail
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
-      // macOS dims an item that is off, and this is the one to read.
       .status: .init(
-        title: statusLine, detail: shortReason, hint: shortReason == reason ? nil : reason),
-      .syncNow: syncItem("menubar_sync_now", [.syncNow], hint: localized("sync_now_hint")),
+        title: shownMenuProfileID == nil ? statusLine : words.title, detail: detail,
+        hint: detail == reason ? nil : reason),
       .openVapor: .init(title: localized("menubar_open_vapor")),
-      .settings: .init(title: localized("menubar_settings")),
-      .startAtLogin: .init(
-        title: localized("menubar_start_at_login"),
-        detail: action == .turnOnStartAtLogin ? nil : failureSentence(of: [.startAtLogin]),
-        hint: state.autoLaunchEnabled ? localized("start_at_login_off_hint") : nil,
-        isChecked: state.autoLaunchEnabled),
       .quit: .init(title: localized("menubar_quit_vapor")),
     ]
     if let action {
-      items[.stateAction] = .init(title: title(of: action), detail: failure(of: action))
+      items[.stateAction] = .init(
+        title: title(of: action, in: shown, inMenu: true), detail: self.failure(of: action))
     }
     items[.notice] = state.menuNotice.map(item)
-    items[state.isPaused ? .resume : .pause] = syncItem(
-      state.isPaused ? "menubar_resume" : "menubar_pause", [.pause, .resume])
+    items[shown.isPaused ? .resume : .pause] = pauseItem(shown)
     if !mayUseTheRuntimeDirectory {
       for id in items.keys where !Self.opensAWindow.contains(id) {
         items[id]?.isEnabled = false
@@ -80,7 +79,7 @@ extension AppShellViewModel {
 
   /// The items that only open a window. The others act, and without
   /// `mayUseTheRuntimeDirectory` they are off.
-  static let opensAWindow: Set<AccessibilityID.MenuItem> = [.status, .openVapor, .settings]
+  static let opensAWindow: Set<AccessibilityID.MenuItem> = [.status, .openVapor]
 
   /// What waits for the user next to the state: the title is what ends
   /// it, and the second line says why.
@@ -99,19 +98,17 @@ extension AppShellViewModel {
     }
   }
 
-  /// An item that needs a daemon with a profile. It is on without one
-  /// while it says why its last click did not work: macOS dims that
-  /// reason too when the item is off, and a click tries again.
-  private func syncItem(
-    _ titleKey: String, _ actions: [ShellAction], hint: String? = nil
-  ) -> MenuContent.Item {
-    let failure = failureSentence(of: actions)
+  /// The pause needs a daemon with a profile. It is on without one while it
+  /// says why its last click did not work: a click tries again.
+  private func pauseItem(_ shown: AppShellState) -> MenuContent.Item {
+    let failure = failureSentence(of: [.pause, .resume], profile: shownMenuProfileID)
     return .init(
-      title: localized(titleKey), detail: failure, hint: hint,
-      isEnabled: state.canSync || failure != nil)
+      title: pauseTitle(
+        isPaused: shown.isPaused, profile: menuProfiles.first { $0.id == shownMenuProfileID }),
+      detail: failure, isEnabled: shown.canSync || failure != nil)
   }
 
-  /// A click on an item of the menu.
+  /// A click on a control of the window.
   public func choose(_ item: AccessibilityID.MenuItem) {
     guard mayUseTheRuntimeDirectory || Self.opensAWindow.contains(item) else {
       return
@@ -119,24 +116,18 @@ extension AppShellViewModel {
     switch item {
     case .status:
       openMainWindow(
-        onProfile: state.profileOfTheState?.id,
+        onProfile: shownMenuProfileID ?? state.profileOfTheState?.id,
         pane: AccessibilityID.Sidebar.overview)
     case .stateAction:
-      state.stateAction.map(act)
+      menuState.stateAction.map { act(on: $0, of: menuState) }
     case .notice:
       state.menuNotice.map(act)
     case .pause:
-      pauseSync()
+      pauseSync(profile: shownMenuProfileID)
     case .resume:
-      resumeSync()
-    case .syncNow:
-      syncNow()
+      resumeSync(profile: shownMenuProfileID)
     case .openVapor:
-      openMainWindow()
-    case .settings:
-      openSettings()
-    case .startAtLogin:
-      toggleAutoLaunch()
+      openMainWindow(onProfile: shownMenuProfileID)
     case .quit:
       // For some tenths of a second the installed build is on its way.
       // A Quit then would end this app and stop the daemon, and the new
@@ -149,7 +140,20 @@ extension AppShellViewModel {
     }
   }
 
-  private func act(on action: StateAction) {
+  /// A click on the button of the headline of Home, which is about the
+  /// profile that the window shows.
+  public func act(on action: HeadlineAction) {
+    switch action {
+    case .state(let action): act(on: action, of: homeState)
+    case .resume: resumeHome()
+    case .showHelp: openSettings(at: .help)
+    case .openSettings: openSettings(at: selectedProfile.map { .profile($0.id) })
+    // The Finder shows it, which is work of a view.
+    case .showSettingsFile: break
+    }
+  }
+
+  func act(on action: StateAction, of state: AppShellState) {
     switch action {
     case .showQuestion:
       openMainWindow(
@@ -177,24 +181,6 @@ extension AppShellViewModel {
     }
   }
 
-  private func title(of action: StateAction) -> String {
-    switch action {
-    case .showQuestion:
-      return localized("menubar_show_question")
-    case .signIn:
-      return localized(
-        "menubar_sign_in_format", state.worstProfile?.providerName ?? state.providerName)
-    case .acknowledgeCrashLoop:
-      return localized("menubar_acknowledge_crash_loop_pause")
-    case .start:
-      return localized("menubar_start_sync")
-    case .turnOnStartAtLogin:
-      return localized("menubar_turn_on_start_at_login")
-    case .setUp:
-      return localized("setup_open")
-    }
-  }
-
   /// Why the last click on the action of the state did not work.
   private func failure(of action: StateAction) -> String? {
     switch action {
@@ -209,11 +195,13 @@ extension AppShellViewModel {
     }
   }
 
-  /// The failure of an action that was for the whole install. One of a
-  /// single profile shows where that profile does.
-  private func failureSentence(of actions: [ShellAction]) -> String? {
+  /// The failure of an action that was for the whole install, or for
+  /// `profile`.
+  private func failureSentence(
+    of actions: [ShellAction], profile: SyncProfile.ID? = nil
+  ) -> String? {
     guard let failure = state.actionFailure, actions.contains(failure.action),
-      failure.profileId == nil
+      failure.profileId == profile
     else {
       return nil
     }

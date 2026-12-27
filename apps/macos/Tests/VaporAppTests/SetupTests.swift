@@ -509,6 +509,46 @@ func aOneWayModeAsksAfterStartAndTwoWayEndsTheSetup() async throws {
   #expect(app.viewModel.setup == nil)
 }
 
+/// The daemon can find something else in the folder while the user reads. The
+/// yes to the old words never counts, and the setup asks with the new ones.
+@MainActor
+@Test
+func aQuestionThatChangedWhileTheUserReadIsAskedAgainInTheSetup() async throws {
+  let app = try await appThatStarts(with: [])
+  app.controller.checkAnswer = everyFolderIsNew
+  let id = VaporConstants.Defaults.profileId
+  let read = OpenQuestion(
+    profileId: id, number: 1, kind: "one-way-mode", scope: "profile", text: "Mirror the cloud?",
+    mark: "m1")
+  app.controller.initReport = InitReport(
+    initialized: false,
+    steps: [.init(name: "profile", state: "waits"), .init(name: "service", state: "done")],
+    profileId: id, question: read)
+  let setup = try #require(app.viewModel.setup)
+  await settle(app, setup)
+  setup.choose(provider: filesystem.id)
+  for _ in 0..<4 {
+    setup.goOn()
+    await settle(app, setup)
+  }
+
+  var now = read
+  now.number = 2
+  now.mark = "m2"
+  now.evidence = .object(["mode": .string("pull-only"), "asksAgain": .string("nothing-syncs")])
+  app.controller.questions = [now]
+  setup.enableOneWay()
+  await settle(app, setup)
+
+  let oneWay = try #require(setup.flow.oneWay)
+  #expect(oneWay.question == now)
+  #expect(!oneWay.declined && !setup.flow.isBusy)
+
+  setup.enableOneWay()
+  await settle(app, setup)
+  #expect(app.viewModel.setup == nil)
+}
+
 /// The sign-in step of `init` fails when this Mac keeps no sign-in.
 /// Another sign-in would fail the same way, so Start shows the reason.
 @MainActor
@@ -679,6 +719,34 @@ func aSignInThatEndsWhileVaporIsRemovedRunsNoCommand() async throws {
   await settle(added, adding)
 
   #expect(!added.controller.operations.contains { $0.hasPrefix("sign-out") })
+}
+
+/// A field that goes with its screen writes its text one more time. The
+/// screen after it has the answer about the pair already.
+@MainActor
+@Test
+func theLastWriteOfAFieldThatGoesAsksForNothing() async throws {
+  let app = try await appThatStarts(with: [])
+  defer { StructuredLogger.speak(in: app.rootURL) }
+  app.controller.checkAnswer = everyFolderIsNew
+  let setup = try #require(app.viewModel.setup)
+  await settle(app, setup)
+  setup.choose(provider: filesystem.id)
+  setup.goOn()
+  await settle(app, setup)
+  // This mode copies from the local folder, which does not exist yet. The
+  // local step looks at such a folder each time that it comes.
+  setup.setMode(VaporConstants.SyncModes.pushOnly)
+  setup.goOn()
+  await settle(app, setup)
+  try #require(setup.flow.screen == .cloudFolder)
+  let answer = setup.flow.cloud
+  #expect(answer.hasAnswer)
+
+  setup.setLocal(setup.flow.localPath, after: 0.5)
+  setup.setCloud(setup.flow.cloudPath, after: 0.5)
+
+  #expect(setup.flow.cloud == answer)
 }
 
 /// A check that comes while Vapor is removed runs no command, and asks

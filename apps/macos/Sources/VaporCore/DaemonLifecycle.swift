@@ -186,9 +186,10 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   /// A scan of the sync folders waits or runs. A folder with a change
   /// waits for its scan too.
   public var hasScan: Bool {
-    reconcileState == VaporConstants.ReconcileState.waiting
-      || reconcileState == VaporConstants.ReconcileState.running
+    reconcileState == VaporConstants.ReconcileState.waiting || scanIsRunning
   }
+
+  public var scanIsRunning: Bool { reconcileState == VaporConstants.ReconcileState.running }
 }
 
 /// Decoded `vapor status --json`: the subset the app renders.
@@ -339,6 +340,14 @@ public protocol LaunchAgentControlling {
   /// when the CLI refuses the answer, which changes nothing: so it does
   /// for a question that is not the same any more.
   func answer(_ question: OpenQuestion, with option: String) throws
+  /// How Vapor does (`vapor stats --json`), of one profile or of all of
+  /// them. Needs no daemon, as the two below.
+  func stats(_ range: StatsRange, profile: String?) throws -> StatsSummary
+  /// The same as a short text for somebody who helps (`vapor stats
+  /// --text`). It names no file, no folder, and no account.
+  func statsText(_ range: StatsRange, profile: String?) throws -> String
+  /// Every number that Vapor keeps, as a file (`vapor stats --export`).
+  func exportStats(to file: URL) throws
   /// What Vapor removed and keeps, of every profile (`vapor trash list
   /// --json`). Needs no daemon, as the two below.
   func trashListing() throws -> TrashListing
@@ -523,6 +532,14 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   ) throws -> IgnoredList { IgnoredList() }
 
   public func answer(_: OpenQuestion, with _: String) throws {}
+
+  public func stats(_: StatsRange, profile _: String?) throws -> StatsSummary {
+    throw CocoaError(.featureUnsupported)
+  }
+
+  public func statsText(_: StatsRange, profile _: String?) throws -> String { "" }
+
+  public func exportStats(to _: URL) throws {}
 
   public func trashListing() throws -> TrashListing { TrashListing() }
 
@@ -801,6 +818,19 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     logger.info("Answering a question", metadata: metadata)
     try launchAgentController.answer(question, with: option)
     logger.info("The answer was taken", metadata: metadata)
+  }
+
+  /// How Vapor does. Read-only, as `daemonStatus`.
+  public func stats(_ range: StatsRange, profile: String?) throws -> StatsSummary {
+    try launchAgentController.stats(range, profile: profile)
+  }
+
+  public func statsText(_ range: StatsRange, profile: String?) throws -> String {
+    try launchAgentController.statsText(range, profile: profile)
+  }
+
+  public func exportStats(to file: URL) throws {
+    try launchAgentController.exportStats(to: file)
   }
 
   /// What the trash holds. Read-only, as `daemonStatus`.

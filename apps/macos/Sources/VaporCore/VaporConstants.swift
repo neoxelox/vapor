@@ -187,15 +187,9 @@ public enum VaporConstants {
       }
     }
 
-    /// The system symbol of a `provider` config value: what the cloud
-    /// side is, a folder on a disk or a cloud account.
-    public static func symbolName(forKind kind: String) -> String {
-      switch kind.trimmingCharacters(in: .whitespaces) {
-      case filesystem, "":
-        return "folder"
-      default:
-        return "cloud"
-      }
+    /// The cloud side is a folder on a disk, and not a cloud account.
+    public static func isFolderOnADisk(_ kind: String) -> Bool {
+      ["", filesystem].contains(kind.trimmingCharacters(in: .whitespaces))
     }
   }
 
@@ -350,6 +344,29 @@ public enum VaporConstants {
     public static let rootMissing = "root-missing"
     public static let rootReplaced = "root-replaced"
     public static let conflict = "conflict"
+    /// A file on one side is a folder, a link, or a special file on the
+    /// other.
+    public static let typeMismatch = "type-mismatch"
+    public static let unsyncableName = "unsyncable-name"
+    /// A folder that the user removed here holds files in the cloud that
+    /// never synced.
+    public static let cloudOnlyFiles = "cloud-only-files"
+    /// The answers of `type-mismatch` that keep one side.
+    public static let preferLocal = "prefer-local"
+    public static let preferCloud = "prefer-cloud"
+    /// The one that keeps both.
+    public static let keepBoth = "keep-both"
+    /// The answers of `cloud-only-files`.
+    public static let keep = "keep"
+    public static let remove = "remove"
+    /// The device of a version that another upload replaced, in the
+    /// evidence of a conflict.
+    public static let replacedVersion = "replaced"
+    /// What a side of `type-mismatch` is, in its evidence.
+    public static let sideFolder = "directory"
+    public static let sideFile = "file"
+    /// The side of a question about a sync folder, in its evidence.
+    public static let sideCloud = "cloud"
     /// The scope of a question about a whole profile.
     public static let profileScope = "profile"
 
@@ -361,6 +378,12 @@ public enum VaporConstants {
     /// The confirmation of a one-way mode, which holds its profile, and
     /// its one answer.
     public static let oneWayMode = "one-way-mode"
+    /// Why it asks more than the plain question, in `asksAgain` of its
+    /// evidence: the folder that the mirror copies from has no file that
+    /// syncs, or it is not the one that the user confirmed.
+    public static let nothingSyncs = "nothing-syncs"
+    public static let notAllRead = "not-all-read"
+    public static let anotherFolder = "another-folder"
     public static let enable = "enable"
 
     /// How long the app waits for `vapor decisions resolve`. The answer
@@ -447,29 +470,14 @@ public enum VaporConstants {
   /// The words of `vapor uninstall --json` (`constants::uninstall`), and
   /// the mode of the app binary that removes its login item.
   public enum Uninstall {
-    public static let stepService = "service"
-    public static let stepAppProcess = "app-process"
-    public static let stepLoginItem = "login-item"
-    public static let stepSignIns = "sign-ins"
-    public static let stepTrash = "trash"
-    public static let stepDirectory = "directory"
-    public static let stepPreferences = "preferences"
-    public static let stepPackage = "package"
-    public static let stepLink = "link"
-    public static let stepApp = "app"
-
     public static let stateRemoved = "removed"
     public static let stateAbsent = "absent"
-    /// It is there, and the command did not come to it.
-    public static let stateNotRun = "not-run"
 
     /// A step failed. With every other code nothing changed.
     public static let stepFailed = "step-failed"
     /// The person closed the dialog of macOS for the password.
     public static let administratorCancelled = "administrator-cancelled"
 
-    public static let keptLocalFolder = "local-folder"
-    public static let keptCloudFolder = "cloud-folder"
     public static let keptTrash = "trash"
     public static let keptOther = "other"
 
@@ -536,6 +544,13 @@ public enum VaporConstants {
     public static let refused = "folder-refused"
     /// A mirror copies from this folder, and nothing is there.
     public static let missing = "folder-missing"
+    /// The path is no folder, or Vapor cannot use it.
+    public static let unusable = "folder-unusable"
+    /// One of the two folders lies in the other one.
+    public static let overlap = "folder-overlap"
+    /// Another profile syncs the folder in a way that does not go with
+    /// this one.
+    public static let shared = "folder-shared"
   }
 
   public enum ServiceHealth {
@@ -577,7 +592,7 @@ public enum VaporConstants {
     public static let accountNoAnswer = "no-answer"
   }
 
-  /// The groups of `vapor.json` that the Settings window writes field by
+  /// The groups of `vapor.json` that Settings writes field by
   /// field, with their defaults and ranges. Mirrors the
   /// `resource_limits`, `idle_boost`, and `trash` modules of
   /// `core/shared/src/constants.rs` per AGENTS.md §8.6.
@@ -596,7 +611,9 @@ public enum VaporConstants {
 
   public enum IdleBoost {
     public static let enabled = "enabled"
+    public static let cpuPercent = "cpuPercent"
     public static let defaultEnabled = true
+    public static let defaultCpuPercent = 50
   }
 
   public enum TrashSettings {
