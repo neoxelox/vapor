@@ -12,6 +12,7 @@
 use super::*;
 use md5::Digest;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2813,6 +2814,28 @@ impl Plan {
     }
 }
 
+/// The texts of the files on this device at one moment. Each file is read one time.
+struct Texts<'run> {
+    device: &'run Device,
+    read: RefCell<BTreeMap<String, Option<Vec<u8>>>>,
+}
+
+impl<'run> Texts<'run> {
+    fn of(device: &'run Device) -> Self {
+        Self {
+            device,
+            read: RefCell::default(),
+        }
+    }
+
+    fn is_at(&self, path: &str, text: &[u8]) -> bool {
+        let mut read = self.read.borrow_mut();
+        let read_it = || std::fs::read(self.device.local(path)).ok();
+        let here = read.entry(path.to_string()).or_insert_with(read_it);
+        here.as_deref() == Some(text)
+    }
+}
+
 struct Run {
     device: Device,
     drive: Arc<Drive>,
@@ -2942,13 +2965,12 @@ impl Run {
     }
 
     /// The files of the cloud that this device has at the same path.
-    fn came_down(&self, book: &Book) -> BTreeSet<usize> {
+    fn came_down(&self, book: &Book, texts: &Texts<'_>) -> BTreeSet<usize> {
         let held = book.ledger.there.iter();
         let held = held.filter(|(id, _)| !book.is_in_the_trash(id));
         let is_here = |(id, file): &(&String, &usize)| {
             let path = book.path_of(id).unwrap_or_default();
-            let here = std::fs::read(self.device.local(&path)).ok();
-            here.as_ref() == Some(&book.ledger.files[**file].0)
+            texts.is_at(&path, &book.ledger.files[**file].0)
         };
         held.filter(is_here).map(|(_, file)| *file).collect()
     }
@@ -2967,6 +2989,7 @@ impl Run {
             .map(|intent| self.name_of(&intent.path))
             .chain(works.iter().map(|(_, path, ..)| self.name_of(path)))
             .collect();
+        let texts = Texts::of(&self.device);
         let mut book = self.drive.book();
         let places: Vec<String> = book.ledger.here.keys().cloned().collect();
         for path in &places {
@@ -2975,14 +2998,13 @@ impl Run {
         let taken = std::mem::take(&mut book.ledger.taken).into_iter();
         let is_on_both_sides = |(path, body): &(String, Vec<u8>)| {
             let there = book.at(path).map(|id| &book.objects[&id].body);
-            let here = std::fs::read(self.device.local(path)).ok();
-            here.as_ref() == Some(body) && there == Some(body)
+            texts.is_at(path, body) && there == Some(body)
         };
         let taken = taken.filter(|at| !is_on_both_sides(at)).collect();
         book.ledger.taken = taken;
         // A removal is over when the file is there again, or when Vapor has nothing to
         // carry any more: the index has the file no more.
-        book.ledger.came_down = self.came_down(&book);
+        book.ledger.came_down = self.came_down(&book, &texts);
         let mut removed_by = std::mem::take(&mut book.ledger.removed_by);
         let kept = book.files_in_the_cloud();
         let ledger = &book.ledger;
@@ -3017,10 +3039,7 @@ impl Run {
             .ledger
             .here
             .iter()
-            .filter(|(path, file)| {
-                let now = std::fs::read(self.device.local(path));
-                now.ok().as_ref() != Some(&book.ledger.files[**file].0)
-            })
+            .filter(|(path, file)| !texts.is_at(path, &book.ledger.files[**file].0))
             .map(|(path, _)| path.clone())
             .collect();
         let ids = book.ledger.left_in.keys().map(|(id, _)| id);
@@ -3032,10 +3051,7 @@ impl Run {
             // Vapor can have given the file, or a folder above it, the name that
             // the other device gave it.
             let body = &book.ledger.files[file].0;
-            let has_it = |at: &String| {
-                let now = std::fs::read(self.device.local(at));
-                !book.ledger.here.contains_key(at) && now.is_ok_and(|now| now == *body)
-            };
+            let has_it = |at: &String| !book.ledger.here.contains_key(at) && texts.is_at(at, body);
             let now_ms = book.awake_ms();
             let mut new = book.ledger.also_at(Who::Cloud, &path, now_ms);
             // Or it is in a conflict copy next to its old path.
@@ -3270,6 +3286,27 @@ impl Run {
                 continue;
             }
             self.tick((until - self.device.now_ms).min(1_000));
+        }
+    }
+
+    /// As [`Self::run_for`], for a time in which the test only waits for the outcome. While
+    /// nothing is in work, the clock goes in the long steps of [`Self::come_to_rest`].
+    fn run_out(&mut self, ms: u64) {
+        let until = self.device.now_ms + ms;
+        let mut quiet = 0;
+        while self.device.now_ms < until {
+            self.let_others_go(None, None);
+            if self.waits_for_a_worker(None) {
+                continue;
+            }
+            let step = if quiet < 2 { 1_000 } else { 6_000 };
+            let nothing_active = self.tick((until - self.device.now_ms).min(step));
+            let walks = self.device.runtime().running_reconcile_intent_id.is_some();
+            quiet = if nothing_active && !walks {
+                quiet + 1
+            } else {
+                0
+            };
         }
     }
 
@@ -3693,7 +3730,7 @@ impl Run {
                 let old = std::fs::read(&to).ok();
                 let files = self.files_at(&from);
                 let mut book = self.drive.book();
-                book.ledger.came_down = self.came_down(&book);
+                book.ledger.came_down = self.came_down(&book, &Texts::of(&self.device));
                 drop(book);
                 let renamed = std::fs::rename(&from, &to).is_ok();
                 if renamed {
@@ -10957,8 +10994,8 @@ fn somebody_gives_the_path(run: &mut Run, id: &str, to: &str) {
 
 /// Ten minutes and more go by: from then on, two folders of one name are a question.
 fn grow_old(run: &mut Run) {
-    for _ in 0..110 {
-        run.tick(6_000);
+    for _ in 0..11 {
+        run.tick(60_000);
         while run.grant(false) {}
     }
 }
@@ -11222,14 +11259,14 @@ fn the_folder_above_is_scanned_when_a_file_with_the_name_of_its_folder_is_alone(
         run.run_for(later_ms);
         somebody_removes(&mut run, &folder.expect("the folder"));
         run.told.lock().expect("lines").clear();
-        run.run_for(120_000);
+        run.run_out(120_000);
         let (here, there) = run.both_sides();
         assert_eq!(here, there, "{case}: {:#?}", run.told);
         // A walk can see the folder empty here while the file is on its way down, and ask about the two.
         // Nothing is left to decide then. The next whole scan ends that question, and the one about the
         // shared name.
         run.asks_for_a_scan();
-        run.run_for(60_000);
+        run.run_out(60_000);
         let kind = crate::type_mismatch::DECISION_KIND;
         let questions = open_questions(&run.device);
         assert!(questions.iter().all(|one| one.kind != kind), "{case}");
@@ -11272,7 +11309,7 @@ fn a_file_of_a_copy_that_was_put_back_is_no_silent_difference() {
         run.run_for(second_ms);
         somebody_gives_the_path(&mut run, &file, "zfree");
         for _ in 0..2 {
-            run.run_for(60_000);
+            run.run_out(60_000);
             run.asks_for_a_scan();
         }
         run.rest("a scan");
@@ -11528,7 +11565,7 @@ fn a_new_file_goes_up_when_no_file_has_the_name_of_its_folder_any_more() {
         let file = an_older_file(&mut run, &above, "b");
         run.run_for(later_ms);
         run.step(Who::Here, &write(&new, "own h00001"));
-        run.run_for(180_000);
+        run.run_out(180_000);
         let failed = run.device.runtime().state_db().failed_depth();
         assert_eq!(failed.expect("failed"), 0, "{case}: {:#?}", run.told);
         run.rest("with the question");
@@ -11539,7 +11576,7 @@ fn a_new_file_goes_up_when_no_file_has_the_name_of_its_folder_any_more() {
         );
 
         somebody_gives_the_path(&mut run, &file, "free");
-        run.run_for(180_000);
+        run.run_out(180_000);
         let (here, there) = run.both_sides();
         assert_eq!(here, there, "{case}: {:#?}", run.told);
         assert!(
@@ -11603,7 +11640,7 @@ fn a_new_file_that_waited_long_goes_up_when_a_mirror_makes_room() {
     let above = run.drive.book().at("lib").expect("the folder above");
     let file = an_older_file(&mut run, &above, "b");
     run.step(Who::Here, &write("lib/b/new.txt", "own h00001"));
-    run.run_for(2_700_000);
+    run.run_out(2_700_000);
     assert!(waits_for_its_name(&run, "lib/b/new.txt"), "{:#?}", run.told);
     {
         let mut book = run.drive.book();
@@ -11612,7 +11649,7 @@ fn a_new_file_that_waited_long_goes_up_when_a_mirror_makes_room() {
         book.log.retain(|(at, _)| *at <= now);
         book.note(&file);
     }
-    run.run_for(180_000);
+    run.run_out(180_000);
     let new = run.drive.book().at("lib/b/new.txt");
     assert!(new.is_some(), "{:#?}", run.told);
 }
@@ -11691,7 +11728,7 @@ fn a_new_file_in_a_folder_whose_name_a_file_took_is_a_question() {
         somebody_removes(&mut run, &folder);
         run.run_for(later_ms);
         run.step(Who::Here, &write("lib/b/new.txt", "own h00001"));
-        run.run_for(120_000);
+        run.run_out(120_000);
         let failed = run.device.runtime().state_db().failed_depth();
         assert_eq!(failed.expect("failed"), 0, "{later_ms}: {:#?}", run.told);
         let asked = the_question_about_the_folder(&run);
@@ -11699,7 +11736,7 @@ fn a_new_file_in_a_folder_whose_name_a_file_took_is_a_question() {
         let (now, both) = (run.now(), crate::type_mismatch::OPTION_KEEP_BOTH);
         let database = run.device.running().runtime.state_db_mut();
         (database.resolve_decision(asked, both, now)).expect("the answer");
-        run.run_for(180_000);
+        run.run_out(180_000);
         run.asks_for_a_scan();
         run.rest("after the answer");
         let (here, there) = run.both_sides();
@@ -11887,7 +11924,7 @@ fn the_end_of_a_shared_name_needs_no_scan() {
             somebody_gives_the_path(&mut run, &it, to);
             run.run_for(20_000);
             run.asks_for_a_scan();
-            run.run_for(60_000);
+            run.run_out(60_000);
             if !asks_about_a_name(&run) {
                 wrong += &format!("{case}: nobody asks about the name");
             }
@@ -11899,7 +11936,7 @@ fn the_end_of_a_shared_name_needs_no_scan() {
                 NameEnd::ItIsRemoved => _ = somebody_removes(&mut run, &it),
                 NameEnd::TheOtherIsRemoved => _ = somebody_removes(&mut run, &the_other),
             }
-            run.run_for(180_000);
+            run.run_out(180_000);
             if asks_about_a_name(&run) {
                 wrong += &format!("{case}: the question stays");
             }
@@ -11907,7 +11944,7 @@ fn the_end_of_a_shared_name_needs_no_scan() {
             // shared one. The news of Google Drive says nothing of that name.
             if matches!(end, NameEnd::ItIsRemoved) {
                 run.asks_for_a_scan();
-                run.run_for(60_000);
+                run.run_out(60_000);
             }
             let (here, there) = run.both_sides();
             if here != there {
@@ -11982,10 +12019,10 @@ fn a_second_file_that_only_the_feed_showed_comes_when_the_first_one_goes() {
             book.other_makes(&second);
             second
         };
-        run.run_for(600_000);
+        run.run_out(600_000);
         if is_moved {
             somebody_gives_the_path(&mut run, &folder, "source");
-            run.run_for(120_000);
+            run.run_out(120_000);
         }
         let (goes, stays) = if is_older {
             (&second, &first)
@@ -11993,7 +12030,7 @@ fn a_second_file_that_only_the_feed_showed_comes_when_the_first_one_goes() {
             (&first, &second)
         };
         somebody_removes(&mut run, goes);
-        run.run_for(180_000);
+        run.run_out(180_000);
         let text = String::from_utf8_lossy(&run.drive.book().objects[stays].body).into_owned();
         let folder = if is_moved { "source" } else { "src" };
         let (here, there) = run.both_sides();
@@ -12288,7 +12325,7 @@ fn a_download_over_a_folder_with_two_saves_is_a_question() {
         }
         // The save of the neighbour finds no folder in the cloud, and work there waits for news of
         // it for some minutes.
-        run.run_for(900_000);
+        run.run_out(900_000);
         let queue = run.device.runtime().state_db().list_queue_intents(20);
         let waits = queue.expect("the queue").into_iter().filter(|one| {
             one.kind == PendingIntentKind::Download && one.path == run.device.local("lib/b")
@@ -12329,7 +12366,7 @@ fn a_download_over_a_folder_whose_file_comes_back_is_a_question() {
             book.other_makes(&file);
             book.note(&file);
         }
-        run.run_for(300_000);
+        run.run_out(300_000);
         let queue = run.device.runtime().state_db().list_queue_intents(20);
         let waits = queue.expect("the queue").into_iter().filter(|one| {
             one.kind == PendingIntentKind::Download && one.path == run.device.local("lib")
@@ -12626,9 +12663,9 @@ fn the_first_folder_goes_at_each_write(end: JoinWrite) {
         if end == JoinWrite::Stopped {
             run.restart();
         }
-        run.run_for(180_000);
+        run.run_out(180_000);
         run.asks_for_a_scan();
-        run.run_for(60_000);
+        run.run_out(60_000);
         run.rest(&words);
         let (here, there) = run.both_sides();
         for text in ["own h00001", "own h00002", "own h00003", "own c00002"] {
@@ -12693,9 +12730,9 @@ fn a_join_takes_back_only_what_went_with_the_first_folder() {
         if what != "another name" {
             somebody_removes(&mut run, &first);
         }
-        run.run_for(180_000);
+        run.run_out(180_000);
         run.asks_for_a_scan();
-        run.run_for(60_000);
+        run.run_out(60_000);
         run.rest(what);
         let (here, there) = run.both_sides();
         assert_eq!(here, there, "{what}");
