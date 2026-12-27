@@ -304,6 +304,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: the text of another device also comes back as a conflict copy after a stop when the save before had no answer and you had just undone it. That text stayed only in the version history of Google Drive.
 - Google Drive: a file or a folder stays when its first move, which got no answer, arrives right behind a second one that did. It could end in the trash of Google Drive, and leave this device too.
 - Google Drive: two devices can make one new folder in the same moment, and Vapor joins the two. When you remove the older one while it does that, your new files come back into the other one. Before, they could go to the trash of Google Drive with the folder that you removed, and leave this device too.
+- While Vapor asks about a file in the cloud against a folder here, no file leaves that folder. Before, a removal that was on its way could still take one, and it was missing after you chose to keep the folder.
 
 ### Docs
 

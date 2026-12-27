@@ -11097,24 +11097,37 @@ fn with_a_file_alone_in_the_folder_of_its_name() -> (Run, String) {
     (run, file)
 }
 
-/// The user answers that the folder of this device stays, while a removal of the file in it is in
-/// work. The file stays: the answer removes the one in the cloud, and the text would be nowhere.
+/// A removal of the file in the folder asks the cloud. Meanwhile the user is asked, and answers that
+/// the folder of this device stays. The file stays: the answer removes the one in the cloud, and the
+/// text would be nowhere.
 #[test]
 fn a_file_stays_while_an_answer_about_its_folder_waits() {
     let (mut run, file) = with_a_file_alone_in_the_folder_of_its_name();
     let kind = crate::type_mismatch::DECISION_KIND;
     let questions = open_questions(&run.device);
     let asked = questions.iter().find(|one| one.kind == kind);
-    let asked = asked.expect("the question").id;
+    let asked = asked.expect("the question");
     let (path, now) = (run.device.local("lib/b/index.js"), run.now());
     let removal = [(path.clone(), PendingIntentKind::ApplyRemoteDelete, now)];
     let fresh = crate::safeguards::IntentSource::Fresh;
+    // The question comes after the removal began.
     let database = run.device.running().runtime.state_db_mut();
+    (database.withdraw_decision(asked.id, now)).expect("no question");
     (database.enqueue_intents_coalesced(&removal, fresh)).expect("the removal");
     run.reaches(&format!("GET files/{file}"), None, 250);
     let keeps = crate::type_mismatch::OPTION_PREFER_LOCAL;
     let database = run.device.running().runtime.state_db_mut();
-    (database.resolve_decision(asked, keeps, now)).expect("the answer");
+    let question = database.create_decision(
+        kind,
+        asked.scope,
+        asked.path.as_deref(),
+        &asked.question,
+        &asked.options,
+        &asked.evidence,
+        now,
+    );
+    let question = question.expect("the question");
+    (database.resolve_decision(question, keeps, now)).expect("the answer");
     // The removal gets all its answers before the next tick, which starts the look of the answer.
     while run.let_others_go(None, None) || run.waits_for_a_worker(None) {}
     for _ in 0..4 {
@@ -11413,6 +11426,86 @@ fn a_removed_folder_with_a_new_file_and_a_file_at_its_name_asks_at_once() {
     let (here, _) = run.both_sides();
     let added = ("lib/b/new.txt".to_string(), "own h00001".to_string());
     assert!(here.contains(&added), "{here:?}");
+}
+
+/// A file takes the name of the folder, and the folder goes. The removal of the one file in it,
+/// `lib/b/LICENSE`, asks the cloud, and the answer takes long. Meanwhile the user puts a new file into
+/// the folder, and a scan asks about the two. Gives the file that took the name, and the question.
+fn a_removal_is_on_its_way_when_the_user_is_asked(run: &mut Run) -> (String, i64) {
+    run.step(Who::Here, &Step::Remove("lib/b/index.js".to_string()));
+    run.run_for(60_000);
+    let folder = the_older_of(run, "lib/b", "notes.txt");
+    let file = run.drive.book().at("notes.txt").expect("the file");
+    grow_old(run);
+    somebody_gives_the_path(run, &file, "lib/b");
+    run.run_for(20_000);
+    somebody_removes(run, &folder);
+    run.asks_for_a_scan();
+    // The look of the removal at the name of its file.
+    let look = "name = 'LICENSE'";
+    run.reaches(look, None, 250);
+    let held = run.waiting(look);
+    run.step(Who::Here, &write("lib/b/new.txt", "own h00001"));
+    run.asks_for_a_scan();
+    let asked = (0..2_400).find_map(|_| {
+        run.let_others_go(Some(held), None);
+        run.tick(50);
+        the_question_about_the_folder(run)
+    });
+    let asked = asked.unwrap_or_else(|| panic!("no question: {:#?}", run.told));
+    run.let_go(held, Fault::None);
+    run.run_for(60_000);
+    let stays = run.device.local("lib/b/LICENSE").exists();
+    assert!(stays, "{:#?}", run.told);
+    (file, asked)
+}
+
+/// The file stays until the answer, and the user keeps the folder with every file in it.
+#[test]
+fn a_removal_on_its_way_takes_nothing_from_a_folder_that_the_user_is_asked_about() {
+    let mut run = Run::in_sync();
+    let text = run.cloud_text("lib/b/LICENSE");
+    let (_, asked) = a_removal_is_on_its_way_when_the_user_is_asked(&mut run);
+
+    let (now, keeps) = (run.now(), crate::type_mismatch::OPTION_PREFER_LOCAL);
+    let database = run.device.running().runtime.state_db_mut();
+    (database.resolve_decision(asked, keeps, now)).expect("the answer");
+    run.run_for(180_000);
+    // The file under its old name here had no room for the new one. The next
+    // whole scan finds that its object went with the answer.
+    run.asks_for_a_scan();
+    run.run_for(60_000);
+    run.rest("after the answer");
+    let (here, there) = run.both_sides();
+    assert_eq!(here, there);
+    let new = ("lib/b/new.txt".to_string(), "own h00001".to_string());
+    for file in [("lib/b/LICENSE".to_string(), text), new] {
+        assert!(here.contains(&file), "{file:?}: {here:?}");
+    }
+}
+
+/// Nobody answers, and the device rests with the question open, also after more scans. Then the file
+/// leaves the name in the cloud. The question closes, and the removal comes again.
+#[test]
+fn a_removal_that_a_question_ended_comes_again_when_the_question_closes() {
+    let mut run = Run::in_sync();
+    let (file, asked) = a_removal_is_on_its_way_when_the_user_is_asked(&mut run);
+    let removed = run.device.local("lib/b/LICENSE");
+    for _ in 0..2 {
+        run.asks_for_a_scan();
+        run.rest("with the question");
+        assert_eq!(the_question_about_the_folder(&run), Some(asked));
+        assert!(removed.exists(), "{:#?}", run.told);
+    }
+
+    somebody_gives_the_path(&mut run, &file, "notes.txt");
+    run.rest("after the question");
+    assert_eq!(the_question_about_the_folder(&run), None);
+    assert!(!removed.exists(), "{:#?}", run.told);
+    let (here, there) = run.both_sides();
+    assert_eq!(here, there);
+    let new = ("lib/b/new.txt".to_string(), "own h00001".to_string());
+    assert!(here.contains(&new), "{here:?}");
 }
 
 /// An empty folder that an ignore rule hides is in the folder of the name. No removal takes it, so the
