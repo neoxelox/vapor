@@ -105,7 +105,7 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
    M3-37.
 4. The app: `macos.md` M3-32 to M3-36, M3-38 to M3-42, M3-44.
 5. For the owner to decide before a build: `core.md` P-337.
-6. For the owner to do: `core.md` D-2, the review of the root `README.md`.
+6. For the owner to do: `core.md` D-3, the review of the root `README.md`.
 
 P-343 is small and goes with any of them.
 P-345 is the main work of the version after.

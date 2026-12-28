@@ -192,7 +192,7 @@ says "design first" has more than one good answer: it goes through the
       the sync is slower after one refusal. Done when a refused listing is asked again and the
       scan does not stop for one, and the files a second are back within a minute. 2026-12-28.
 
-- [ ] D-2 (decision) The owner reviews the root `README.md`. The owner finds it a little strange
+- [ ] D-3 (decision) The owner reviews the root `README.md`. The owner finds it a little strange
       and wants to read it again (owner, 2026-12-29). No agent does it in the owner's place, and
       an agent that prepares a release reminds the owner of it. What stands out in a first look:
       "Available now" has 35 points, and several have three or more sentences. The heading says
