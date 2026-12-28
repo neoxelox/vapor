@@ -155,7 +155,8 @@ Recovery verification:
 ## 4) State database set aside
 
 At its start the daemon found a state database that it cannot use: a
-damaged file, or a file of another schema version. It moved the file
+damaged file, or a file of a newer schema version. Until the first
+migration ships, it is each other version. It moved the file
 aside and started with an empty one
 (`architecture/state-schema-migrations.md`).
 

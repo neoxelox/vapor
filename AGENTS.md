@@ -48,9 +48,10 @@ the owner: §10.1.
 
 ## 1.1) Project maturity and compatibility policy
 
-- Vapor is pre-GA and under heavy active development with no users yet.
-- Backward compatibility is not guaranteed for local config/state/schema formats, app/daemon internal contracts, or developer-facing interfaces.
-- Prefer clear, simple implementations over temporary legacy/migration shims unless the project owner explicitly requests compatibility preservation. Document a breaking change in `CHANGELOG.md` in the same change set.
+- Vapor is pre-GA, and it has real users: from `1.0.0-alpha.2` on, people sync real files with it. "There are no users yet" is no reason for anything any more (owner, 2026-12-29; `docs/specs/2026-12-29-updates-keep-state.md`).
+- A user can install a newer version over an older one at any moment, also in the middle of a sync, and loses nothing: no file, no setting, no profile, no trash, no waiting work, and no sync index. An update never turns the next sync into a first contact, never makes a conflict copy or a deletion of its own, and needs no step by hand to keep what is there (owner, 2026-12-29). A prerelease with no signature still asks for one new sign-in to Google Drive, and the release notes say so.
+- The rule covers everything that Vapor stores: `vapor.json`, each file under `state/`, the trash, the marker of a sync root, the tags and names that it writes in a cloud, the names of the secrets, and the launch labels. A change of one of them carries the old form over in the same change set, with a test that starts from what a published version wrote. The oldest version to update from is `1.0.0-alpha.2`; an older one, or a build that was never published, needs no migration (coordinator, 2026-12-29).
+- What ships together may change together with no shim: the messages between the app, the CLI, and the daemon, and developer tools. Document a breaking change of a command or of its `--json` in `CHANGELOG.md` in the same change set.
 
 ## 1.2) Features and decisions
 
@@ -212,10 +213,10 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 
 - Queue/state storage must provide at-least-once intent semantics.
 - Schema versions are explicit.
-- Before GA the state database has no migrations. A database of another schema version, or a damaged one, is set aside next to itself, and a whole-scope reconcile rebuilds the index; with no index row nothing is deleted on either side (owner, 2026-11-14).
-- Migrations start at GA. From then on forward migration and rollback behavior are defined and tested before a schema change ships.
+- The state database has migrations from schema 18 (`1.0.0-alpha.2`) on. A schema change ships with its forward migration, which keeps every row that still has a meaning, and with a test that opens a database of each published version since then, also one with waiting work and one where the migration was killed in the middle (owner, 2026-12-29; it replaces the rule of 2026-11-14).
+- Only a damaged database, or one that a newer version wrote, is set aside next to itself. A whole-scope reconcile then rebuilds the index, and with no index row nothing is deleted on either side. Setting aside is never the way of an update.
 - Corruption recovery path must be documented and observable (`docs/architecture/state-schema-migrations.md`).
-- Pre-GA exception: contributors may make intentional breaking changes to config/state formats without migration when the change is documented and validated in the same change set.
+- No exception for pre-GA: a format that a user has on the disk or in a cloud changes only together with its migration (§1.1).
 
 ## 6) Security and privacy
 
@@ -450,8 +451,11 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
   - UI frameworks are per-app discretion (see `docs/plans/core.md §8` for
     recommendations). Each app shell is a thin client over `core/*`.
 - API/contracts
-  - Version IPC payloads; pre-GA breaking changes are allowed with
-    coordinated updates.
+  - Version IPC payloads. The app, the CLI, and the daemon ship together,
+    so a payload can change with all of them in one change set. For the
+    moment of an update a new app can meet the daemon of the version
+    before: it talks to it, or the handshake refuses it until the
+    supervisor starts the new one.
   - Provider trait changes require capability and behavior review
     (`vapor-provider` skill).
   - Platform-trait changes require a parity review so every supported OS
@@ -815,6 +819,10 @@ of the following:
   drift.
 - **Bidirectional race tests**: simultaneous local/remote edits,
   rename+modify, delete/restore, loop-prevention verification.
+- **Update tests**: a build that starts from what each published version
+  since `1.0.0-alpha.2` wrote, at rest and in the middle of a sync: the
+  settings, the profiles, the sync index, and the queue are as before,
+  with no conflict copy, no deletion, and no first contact (§1.1, §5).
 - **Crash / restart / recovery tests**: pre/post-restart durable
   intent count delta = 0 (excluding completed), retry slowdown
   restored, leases recovered.
@@ -1273,7 +1281,7 @@ Maintain runbooks under `docs/operations/` for:
 - daemon crash loops
 - auth/token refresh failures
 - provider rate-limit storms
-- a state database that was set aside (another schema version, damage)
+- a state database that was set aside (damage, a newer schema version)
 - reconcile backlog non-convergence
 
 Each runbook must include detection, mitigation, user-visible state, and recovery verification.

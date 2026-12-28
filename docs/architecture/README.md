@@ -65,10 +65,9 @@ across platforms, start with `platform-abstractions.md`.
   rendering, TTY interaction, trivial restatements of code);
   per-surface scope (core heavy, apps logic-only, CLI no TTY); CI tier
   model and budget. Read before writing or reviewing a test.
-- `state-schema-migrations.md`: the durable queue/state schema, the
-  no-migration rule before GA (a database of another version is set
-  aside and rebuilt by a reconcile), startup recovery, and what happens
-  to a damaged file.
+- `state-schema-migrations.md`: the durable queue/state schema, how an
+  update carries it over, startup recovery, and what happens to a
+  damaged file.
 - `compatibility-and-upgrades.md`: version compatibility across app,
   daemon, shared contracts, and durable schema; supported skew; upgrade
   and rollback flow.

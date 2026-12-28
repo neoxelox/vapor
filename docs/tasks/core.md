@@ -14,6 +14,191 @@ This file holds open work only. A task that is done leaves the file:
 `docs/specs/` records the decisions behind it. Task ids are stable and
 are never reused.
 
+## From the first real sync
+
+The first sync of a large real folder with Google Drive, on `1.0.0-alpha.2` and
+2026-12-28. The cloud held an older copy of it. Nothing was lost. It was slow,
+it stood still two times, and it asked too much.
+The order is in `README.md` ("What the first real sync found"). A task that
+says "design first" has more than one good answer: it goes through the
+`vapor-design` skill with the owner.
+
+- [ ] TR-38 (improvement) Review the whole way of a change with the owner, and make it much
+      faster: which tests there are, where each one runs, how long it takes, and what repeats,
+      while somebody develops, for a pull request, and for a release (owner, 2026-12-27 and
+      2026-12-29, as soon as possible). Measured on 2026-12-27: a release took about 6 hours, and
+      the same code was tested up to four times. A pull request is green after about 36 minutes,
+      and 20 of them are the end-to-end tests on macOS, which wait for the unit tests. The app
+      tests in a guest take 75 minutes, and one of the two guest places is empty for 50 of them.
+      Decided: each version is tested one time, the tag comes last, a small repair repeats only
+      what it can touch, and no run changes, loads, or litters the Mac of a contributor. Design
+      first, in rounds with the owner. Done when the spec has the owner's decisions, a pull
+      request is green in about 12 minutes, a release takes about one hour of waiting, and the
+      list of all tests is the same before and after. 2026-12-29.
+- [ ] P-345 (improvement) Design with the owner, and build, updates from inside Vapor (owner,
+      2026-12-26). It comes in `1.0.0-alpha.4`, after the repairs and the faster releases of
+      `1.0.0-alpha.3` (owner, 2026-12-29). A button in the app finds the newest version,
+      downloads it, installs it, and restarts Vapor, and `vapor update` does the same. Decided:
+      the way by hand stays, Vapor looks one time an hour, only a release with a file for this
+      platform and processor counts, and a setting offers experimental versions. Open: who signs
+      an update and where the key lives, whether that setting starts on for a prerelease, how the
+      app says that a version is there, the password of macOS at each update, and a switch for
+      the look. It changes "no automatic update and no update check" in `AGENTS.md` §7.5. It
+      needs P-341 first, so that an update never makes Vapor forget what it synced. Done when a
+      Tier VM guest updates from the prerelease before with one button, keeps its folders,
+      settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
+- [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2
+      a second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
+      smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
+      idle and 4 with the Mac in use, and the files a second were the same. The measure of
+      2026-12-07 had 2.9. So more places at one time only ask more. Suspected and not proved: a
+      write trusts a folder for 5 s (`FOLDER_WRITE_TRUST` in `core/providers/src/gdrive/mod.rs`),
+      then each upload walks the path again from the root, and uploads that run together each
+      ask for themselves. The folders were five and more levels deep. First force it: a deep
+      tree, all the lanes, and the count of lists for each file. Done when a burst of small files
+      in deep folders costs 3 lists for each file or fewer with every lane in use, more lanes
+      give more files a second, and a file sent into a folder that just went to the trash still
+      lands right. 2026-12-28.
+- [ ] P-332 (fault) Let uploads go on while many scans wait. For 24 minutes no file moved, with
+      about 53 000 uploads due and none failed, and the status said "running". Google Drive had
+      refused a listing, so the scan of the whole folder stopped, and 162 scans of single folders
+      waited behind it. Each asked again every second or so
+      (`wait_behind_the_scan_that_stopped` in `core/daemon/src/runtime.rs`), and a scan is leased
+      before each upload. While the user is at the device there is one planner place, so the
+      waiting scans took each turn. The scan that they waited for got one turn in 162 too. With
+      the device idle, files moved with the same scans waiting. Read from the records and the
+      code, not forced yet. Done when a test with a stopped scan, 200 waiting scans, and one
+      planner place still sends files, a scan that waits for another one takes no turn, and the
+      scan that stopped goes on first. 2026-12-28.
+- [ ] P-333 (gap) Keep the device awake while Vapor syncs. A Mac on its charger sleeps soon after
+      its screen goes off, and a first sync stops there for the night. The owner wants that
+      Vapor keeps the Mac from sleep while a sync is in progress (owner, 2026-12-28). Design
+      first: on battery, with the lid closed, for how long, whether a small sync counts, and a
+      setting to turn it off. The screen may still go off. It is a new trait in `core/platform`,
+      and no command that writes a setting of the system. Done when a Tier VM guest stays awake
+      while files move and sleeps after the last one, and the hold ends when the daemon ends in
+      any way. 2026-12-28.
+- [ ] P-334 (improvement) Give the first sync of a profile much higher limits, so that it ends as
+      soon as possible, and later changes are few (owner, 2026-12-28). Today one upload place is
+      open while the user is at the device, with up to five more for small files, also in a first
+      sync. Design first: which limits (CPU, memory, network, files at one time, the throttle
+      state for a user at the device), when it ends, and what still slows it down: heat, battery,
+      Low Power Mode. It needs P-331 first, because more places gave no more files. The switch in
+      the setup is `macos.md` M3-43, and `vapor init` asks the same (`AGENTS.md` §2). Done when a
+      first sync with the user at the device is about as fast as with the device idle, and the
+      usual limits hold after it. 2026-12-28.
+- [ ] P-335 (improvement) Offer to fix a name that cannot sync. A file in Google Drive with a `/`
+      in its name gets a question with one answer, "Skip This Name". The owner wants an answer
+      that gives the file a name that works, with common replacements, such as `plan 3-4.pdf` for
+      `plan 3/4.pdf` (owner, 2026-12-28). Each such file of a folder made a question of its own,
+      so one answer has to fix them all. Design first: the replacements, and what happens when the new
+      name is taken. It never replaces a file. Done when one answer renames all such files of a
+      folder in the cloud, they come down, and the question shows each old and new name before
+      the answer. 2026-12-28.
+- [ ] P-336 (improvement) Make the question about two cloud files of one name useful. "X is in
+      Google Drive twice" does not show the folder, and gives no way to remove one of the two.
+      The owner wants both, and wants Vapor to compare them: two files with the same content need
+      no question, and one of them goes by itself (owner, 2026-12-28). An older sync program can
+      leave many such pairs in one folder. Two names that differ only in the Unicode form of an
+      accent are the same case: one file came down as a `~conflict-` copy with a question,
+      although the content was equal. Design first: which one stays, two folders of one name, a
+      new decision in place of D94 of `docs/specs/2026-11-29-core-cli-round-four.md`, which keeps
+      both files in most cases, and the rule that Vapor deletes nothing that it did not compare
+      (`AGENTS.md` §4). What goes, goes to the trash of Google Drive. It takes P-295 with it.
+      Done when an equal pair ends as one file with no question and one line in the activity, and
+      a pair that differs shows the full path, the size, and the date of each, with an answer
+      that removes one. 2026-12-28.
+- [ ] P-337 (decision) Which version keeps the name at a first contact? When both sides are full
+      and a file differs, the cloud's version takes the name, also when it is a year older, and
+      this device's becomes a `~conflict-` copy. For a git repository on both sides that puts an
+      old `HEAD`, `index`, and branch in place: the branch goes back, and no commit is lost.
+      Recommended: at a first contact the newer version keeps the name, both stay as today, and a
+      git repository on both sides gets one question for the whole folder. No time decides about a
+      deletion. 2026-12-28.
+- [ ] P-338 (fault) Find why the daemon uses 600 to 700 MB of memory in a large first sync. About
+      100 000 files waited in the queue. `vapor stats` itself said "Vapor used more memory than it
+      should". Not looked at yet. Done when the cause is known, and the daemon stays inside the
+      budget of `docs/performance/` with 100 000 files in the queue. 2026-12-28.
+- [ ] P-339 (improvement) Bring the built-in ignore rules up to date (owner, 2026-12-28 and
+      2026-12-29). It replaces D20 of `docs/specs/2026-11-14-full-review.md`, so the new decision
+      goes there. The rules stay generic and simple: one plain name that a well-known tool makes
+      and can make again, that no person gives to a folder of their own, and never a rule for the
+      folders of one user (owner, 2026-12-29). (1) `vendor/` leaves the list: a folder of that
+      name often holds code that a person wrote, and a `.gitignore` still hides the one of a
+      package tool. (2) These join it: `site-packages/` (Python packages, also in an environment
+      that is not named `venv`), `.vs/` and `*.ipch` (Visual Studio and VS Code), `~$*` and
+      `.~lock.*` (a document that is open in Office or LibreOffice), and `.claude/worktrees/`.
+      (3) So do the parts of `.git` that only this device can use: `worktrees/`, `rr-cache/`, the
+      `*.lock` files, and what agents write there, `refs/t3/` with `logs/refs/t3/` and
+      `t3-checkpoint-indexes/` (T3 Code), `refs/conductor-*/` (Conductor), and `cursor/`
+      (Cursor). Each turn of an agent in a synced project made Vapor scan the whole `.git` again.
+      The commits still sync. Codex, Factory, and the Conductor of today keep their worktrees in
+      the home folder. Look up the other tools first. (4) A built-in rule with a `/` inside works
+      at the top of the synced folder only, so `.yarn/cache/` and `.yarn/unplugged/` do nothing
+      for a project in a folder below (`expand_glob_patterns` in
+      `core/daemon/src/path_filter.rs`). Each such rule needs `**/` before it, and a test puts
+      each one three folders deep. Left out on purpose, because the name can be a person's own:
+      `Lib/`, `db/`, `Debug/`, `Release/`, `cache/`, and `*.obj`, which is also a 3D model. A
+      tool that few people use gets no rule. A person puts such a rule into a `.vaporignore`,
+      which syncs. The constant, its Swift mirror, `docs/product/ignore-rules.md`, and the e2e
+      scenarios change together. A user who saved a list of their own keeps it. A file that
+      synced before a rule came stays on both sides. Done when a new install syncs a folder
+      `vendor`, leaves the others out at each depth, and a commit in a project with 5 000
+      checkpoints makes no scan of its whole `.git`. 2026-12-29.
+- [ ] P-340 (gap) Give the numbers of a long sync: files done, files in all, bytes left, and the
+      time left at the speed of now. The status has only the queue, which grows while the scan
+      still finds files, so a first sync looks as if it went backwards. It also says "running"
+      while no file moves. Done when `vapor status --json` has these numbers, says after some
+      minutes without one finished file that nothing moves and why, and the app can show both
+      (`macos.md` M3-37). 2026-12-28.
+- [ ] P-341 (gap) Prove that an update keeps everything, and build the first migration before the
+      format of the state database changes. Decided on 2026-12-29
+      (`docs/specs/2026-12-29-updates-keep-state.md`): an update from `1.0.0-alpha.2` or later
+      loses no file, no state, and no part of the sync. `main` has the schema of that version,
+      18, so an update to it keeps the database today, and nothing tests that with a queue and an
+      index in it. A database of another version is still set aside (`CURRENT_SCHEMA_VERSION` in
+      `core/daemon/src/state_db.rs`, whose comment still says that there is no migration), and
+      S84 of Tier E2E proves that. In a sandbox, a git repository that had moved on since the
+      last sync got 35 `~conflict-` copies that way. Four parts: a state database written by
+      `1.0.0-alpha.2` as a test file, with a queue, an index, and open questions; a Tier 1 test
+      that is red when the schema changes with no migration from it; a scenario of Tier VM that
+      installs this build over the last published one in the middle of a sync with some thousand
+      files, and counts conflict copies, deletions, and files sent two times; the same look at
+      `vapor.json`, `app.json`, `lifecycle.json`, the trash, and `statistics.sqlite`, whose other
+      version starts the count anew today. With the first migration, S84 and V143
+      (`tools/vm/src/scenarios/update.rs`) change too, because both expect that an older database
+      is set aside, and so do the comments that say "pre-GA" in `state_db.rs`, `statistics.rs`,
+      `core/lifecycle/src/durable.rs`, `core/ipc`, and `constants.rs`. Done when the four are
+      there, and the gate of a release runs the scenario for each published version since
+      `1.0.0-alpha.2`. It comes before the next release. 2026-12-29.
+- [ ] P-342 (fault) Offer another name, and not a removal, for two files whose names differ only
+      in capitals. Google Drive held `start.S` and `start.s`, a source and what a compiler made
+      of it. A Mac cannot hold both names, so one came down as a `~conflict-` copy. The question
+      says that the names differ only in case or accents, but its one answer is "Keep Only",
+      which sends the other file to the trash and deletes it in the cloud (`question` in
+      `core/daemon/src/conflict.rs`). Done when the first answer gives one of the two another
+      name, both files stay, and the answer that removes one says that it is another file.
+      2026-12-28.
+- [ ] P-343 (gap) A git repository in the cloud can miss a folder that git needs. After `git gc`
+      put each branch into `packed-refs`, `.git/refs` holds no file, and Vapor syncs no empty
+      folder. Whoever gets the copy reads "not a git repository" until the folder is made again.
+      The commits are all there. `docs/product/what-syncs.md` names only a repository with no
+      commit. Done when that page says it with the command that helps, or when an empty folder in
+      `.git` syncs. 2026-12-28.
+- [ ] P-344 (speed) Lose less after one refusal of Google Drive. Google refused 327 of about 211
+      000 requests in three hours. Each time the scan of the whole folder can stop. The lanes of
+      small work close until the slowdown ends, and their width is halved and grows back one
+      place for each round of jobs, so several refusals leave the smallest one. Measure how long
+      the sync is slower after one refusal. Done when a refused listing is asked again and the
+      scan does not stop for one, and the files a second are back within a minute. 2026-12-28.
+
+- [ ] D-2 (decision) The owner reviews the root `README.md`. The owner finds it a little strange
+      and wants to read it again (owner, 2026-12-29). No agent does it in the owner's place, and
+      an agent that prepares a release reminds the owner of it. What stands out in a first look:
+      "Available now" has 35 points, and several have three or more sentences. The heading says
+      "MacOS" and the text "macOS". Done when the owner said what to change, and it is changed.
+      2026-12-29.
+
 ## Sync engine
 
 No open task.
@@ -3019,8 +3204,7 @@ is not counted as open work (`README.md`).
       the daemon of a build with another IPC version, which needs two
       builds. The skew matrix is in-process, and
       `core/cli/tests/fake_daemon.rs` runs the built CLI against a
-      stand-in that answers as a daemon of another version. The
-      upgrade of the state database has its scenario (S84).
+      stand-in that answers as a daemon of another version. A state database of another version has its scenario (S84).
 - [ ] TR-13 Make the heavy-user session of 2026-11-22 a run that
       anyone can repeat. Its workloads are in `tools/vm/workloads/`,
       as they ran: scripts for a manual guest, started by hand, with a

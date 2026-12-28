@@ -22,8 +22,9 @@ Scope:
   Swift mirrors this in `apps/macos/Sources/VaporCore/VaporConstants.swift`
   and must stay in sync.
 
-Pre-GA, contracts change freely when the change is documented in the
-same change set (`AGENTS.md §1.1`).
+A contract between the app, the CLI, and the daemon changes in all of
+them in one change set. What Vapor stores changes only with its
+migration (`AGENTS.md` §1.1).
 
 Testing: logging redaction, runtime-path resolution, and log-level
 parsing are unit-tested. Constants are not tested individually: they

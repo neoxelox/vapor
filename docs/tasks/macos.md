@@ -18,6 +18,104 @@ This file holds open work only. A task that is done leaves the file:
 `CHANGELOG.md` and the git history record what landed. Task ids are
 stable and are never reused.
 
+## From the first real sync
+
+What the owner wrote down on 2026-12-28 during the first sync of a real
+folder. The work of the core is in `core.md` under the same title, and the
+order is in `README.md` ("What the first real sync found"). A change of the look
+is shown to the owner before its pull request merges.
+
+- [ ] M3-32 (improvement) Give the button "Sign in with Google" the look of the app. The owner
+      finds the one of today ugly, and it does not follow the design of Vapor (owner, 2026-12-28).
+      It is Google's own picture, unchanged, by an earlier decision
+      (`docs/specs/2026-12-26-mac-app-redesign.md` D4), so this needs a new decision there. Read
+      first what Google's branding page allows for a custom button: the logo, the words, and the
+      font (`assets/providers/google/README.md`). Done when the button looks like the other
+      buttons of the app and keeps Google's rules. 2026-12-28.
+- [ ] M3-33 (improvement) Use the picture of the Google account as the avatar of its profile. It
+      cannot be changed by hand, and each new sign-in fetches it again. It replaces D7 and D79 of
+      `docs/specs/2026-12-26-mac-app-redesign.md` for a profile with Google Drive, so a new
+      decision goes there, also for the row "Color" in Settings. It gets the same glass as the
+      orbs (`apps/macos/Sources/Vapor/Design/Orb.swift`) (owner, 2026-12-28). The request for the
+      address of the account (`/about` in `core/providers/src/gdrive/folders.rs`) can ask for the
+      link of the picture too, with the permission that Vapor has: check it on the test account.
+      The daemon side fetches it, and it stays in the runtime directory, in no log and in no
+      report. With no picture or no connection, the profile keeps its orb. Done when a profile
+      with Google Drive shows the picture in each place that shows an orb, and a sign-in brings a
+      changed one. 2026-12-28.
+- [ ] M3-34 (improvement) Build a page for the end of the sign-in in the browser. Today it is one
+      line of plain text, "Vapor is authorized. You can close this tab." (`SIGNED_IN_PAGE` in
+      `core/cli/src/commands/auth.rs`). It needs a page for the success, the failure, and a
+      sign-in that came too late, in the style of Vapor, light and dark (owner, 2026-12-28). The
+      page loads nothing from the Internet, and holds no detail of the account. Done when the
+      owner saw all three. 2026-12-28.
+- [ ] M3-35 (improvement) Open each tab at once, and show a skeleton until its content is there.
+      Activity took a moment to open in the first sync, and other tabs a little too: the app seems
+      to change the tab only when the content is ready (owner, 2026-12-28). Measure first what
+      holds the change. Done when each tab shows in the next frame, also with 100 000 files in the
+      queue and 180 questions, and no skeleton flashes when the content is there already.
+      2026-12-28.
+- [ ] M3-36 (fault) Keep the card that a chart shows under the pointer inside the window and above
+      everything. In Analytics it can be cut by the next card, by the sidebar, or by the edge of
+      the window (`apps/macos/Sources/Vapor/Analytics/Charts.swift`) (owner, 2026-12-28). Done
+      when it shows in full at the first and the last bar of each chart, in the smallest window.
+      2026-12-28.
+- [ ] M3-37 (improvement) Show how the sync goes on while Vapor has a question. "Vapor needs you"
+      takes the place of the number of files, on Home and in the menu bar, so it reads as if the
+      sync had stopped. The animation between the card of the local folder and the one of the cloud
+      stops too (owner, 2026-12-28). The owner's idea: a carousel to swipe between the question and
+      the sync. Design first with pictures. The words come from
+      `apps/macos/Sources/VaporShell/Headline.swift`, and the numbers from `core.md` P-340. Done
+      when both places show the question and the running sync at the same time or one swipe apart,
+      with files done, files in all, and time left, and the animation runs while files move.
+      2026-12-28.
+- [ ] M3-38 (improvement) Show new numbers sooner: Home, its small analytics, Analytics, and
+      Activity (owner, 2026-12-28). The app asks on a timer of 30 s
+      (`healthTickIntervalSeconds`). Only Home asks each 4 s, and only while its state shows as
+      moving (`HomeView.swift`). So Analytics and Activity wait up to 30 s, and so does Home as
+      soon as it says "Vapor needs you". A daemon that tells the app what changed is the way that
+      does not cost the battery, and it takes M3-15 with it. Done when a finished file shows
+      within 2 s in an open window, and an app with no window open costs no more than today.
+      2026-12-28.
+- [ ] M3-39 (gap) Open the cloud folder of a Google Drive profile in the browser. The card of a
+      folder on a disk opens the Finder, and the one of Google Drive does nothing
+      (`apps/macos/Sources/Vapor/Home/PlaceTiles.swift`) (owner, 2026-12-28). The core knows the id
+      of the adopted folder and gives the address: the app makes none. Done when a click opens that
+      folder on the web page of Google Drive. 2026-12-28.
+- [ ] M3-40 (improvement) Give the charts of Analytics names that say what they show. "Is it
+      gentle?", "How much?", and "Which way" are so simple that the owner does not know what they
+      are about (owner, 2026-12-28). Propose plain names for each title, part, and unit in one
+      list, for example "Time to upload" and "Processor use", and let the owner choose. The new
+      decision replaces D28 of `docs/specs/2026-12-26-mac-app-redesign.md`. The words are the
+      `stats_` keys of `assets/locales/en.json`. Done when the owner agreed on the list and each
+      chart says what it measures, in which unit, and for which time. 2026-12-28.
+- [ ] M3-41 (improvement) Format each number for a person, as the sizes are today. A duration
+      takes its one or two largest units (s, min, h, d, mo, yr), in place of the short form in
+      D45 of `docs/specs/2026-12-26-mac-app-redesign.md`, and a count above 99 999 is short
+      ("122k", "1.2M"), with the exact number under the pointer (owner, 2026-12-28). One place
+      makes all of them, for the app, and the text of the CLI follows the same rules. `--json`
+      keeps exact numbers. Done when no screen shows a bare number of seconds or a count of six
+      digits. 2026-12-28.
+- [ ] M3-42 (fault) Say what "Files at once" does. A number there is a ceiling. It never raises the
+      count, and it closes the extra places for small files, so a person who sets 16 for more speed
+      gets less. Done when the name or a line under it says that it is a limit, or when the number
+      can raise the count too. 2026-12-28.
+- [ ] M3-43 (improvement) Ask in the last step of the setup of a profile whether the first sync
+      may use much more of this Mac, on by default (owner, 2026-12-28). It changes D75 of
+      `docs/specs/2026-12-26-mac-app-redesign.md` and the steps of D9 of
+      `docs/specs/2026-11-21-vapor-init.md`. The core does the work (`core.md` P-334), and `vapor
+      init` gets the same step in the same change. Done when the switch is there, Home says that
+      the first sync runs at full speed, and a person can end it there. 2026-12-28.
+
+- [ ] M3-44 (improvement) Say what the switch "Sync this folder" in the settings of a profile
+      does. The owner could not tell what it is for (owner, 2026-12-28). It turns the whole
+      profile off and on: nothing syncs, and the files, the settings, and the sign-in stay
+      (`enabled` in `vapor.json`). It stands between the direction and "Remove", explains itself
+      only once it is off, and looks like the same thing as Pause. Design first: whether a person
+      needs both this switch and Pause. If both stay, the name says "profile" and not "folder",
+      and one line under it says what stops and what stays, also while it is on. Done when the
+      owner agreed on the words, or when the switch is gone. 2026-12-29.
+
 ## Diagnostics UX (IPC consumer)
 
 What already ships: the app reads the daemon at its start, after each

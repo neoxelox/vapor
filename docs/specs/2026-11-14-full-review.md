@@ -160,7 +160,7 @@ Each decision below is the owner's (owner, 2026-11-14).
 | D21 | `useGitignore` stays `true` by default. (SHR-06) |
 | D22 | A negation under an ignored folder follows git's rule in the watcher and in the walk: a file under an excluded folder cannot be included again. (ENG-23) |
 | D23 | `vapor report` redacts paths by default. A flag keeps them. (PLT-07) |
-| D24 | Before GA the state database has no migrations. A schema mismatch quarantines the database, and a whole-scope reconcile rebuilds it. The v3 to v6 chain is deleted. `AGENTS.md` §5 says that migrations start at GA. (ENG-19) |
+| D24 | Before GA the state database has no migrations. A schema mismatch quarantines the database, and a whole-scope reconcile rebuilds it. The v3 to v6 chain is deleted. `AGENTS.md` §5 says that migrations start at GA. (ENG-19) Replaced by D2 of `2026-12-29-updates-keep-state.md`. |
 | D25 | The device id is the host slug plus four random characters, saved at the first run. (SHR-03) |
 
 Notes on round 3:

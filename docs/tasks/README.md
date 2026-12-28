@@ -82,6 +82,34 @@ Within a wave, tasks can be worked in parallel unless a dependency is
 called out. The runtime, the CLI, and the first Mac app are in place;
 the waves below are what remains, in order.
 
+### Now: what the first real sync found, 2026-12-28
+
+Status: open. The first sync of a large real folder with Google Drive on
+`1.0.0-alpha.2`. Nothing was lost. The tasks are in
+`core.md` and `macos.md` under "From the first real sync".
+
+The next version, `1.0.0-alpha.3`, is repairs, improvements, and a faster way
+to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
+`1.0.0-alpha.4` (owner, 2026-12-29).
+
+0. The tests, the pull requests, and the releases take too long: `core.md`
+   TR-38. It starts with a design together with the owner, as soon as
+   possible.
+1. Before the next release: `core.md` P-341 (an update keeps everything).
+   Then a sync that moves: P-331 (fewer questions to Google Drive for
+   each file), P-332 (uploads that wait behind scans), P-340 (the numbers of
+   a long sync), P-339 (the built-in ignore rules).
+2. The first sync ends soon: `core.md` P-333 (no sleep), P-334 with
+   `macos.md` M3-43 (higher limits), P-344, P-338.
+3. Fewer and better questions: `core.md` P-335, P-336, P-342, `macos.md`
+   M3-37.
+4. The app: `macos.md` M3-32 to M3-36, M3-38 to M3-42, M3-44.
+5. For the owner to decide before a build: `core.md` P-337.
+6. For the owner to do: `core.md` D-2, the review of the root `README.md`.
+
+P-343 is small and goes with any of them.
+P-345 is the main work of the version after.
+
 ### Before the next wave: follow-ups of the 2026-11-14 review
 
 Status: open. The review (`docs/specs/2026-11-14-full-review.md`)

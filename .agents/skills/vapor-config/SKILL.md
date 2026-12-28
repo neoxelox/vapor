@@ -51,5 +51,8 @@ outside the constants modules is a bug.
   never make it a `vapor.json` key.
 - Reverse-DNS identifiers live under `sh.arn.vapor.*`; binaries are
   `vapor`, `vapord`, `Vapor`.
-- Pre-GA there is no config migration: change the shape, document it in
-  the same change set, and let old files load leniently.
+- Users have a `vapor.json` from `1.0.0-alpha.2` on. A key that gets
+  another name, shape, or meaning carries the old value over in the same
+  change set, with a test that loads a file of a published version
+  (`AGENTS.md` §1.1). A new default never overwrites a value that the
+  user set.

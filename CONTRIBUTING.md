@@ -10,10 +10,11 @@ the rest. Where the two disagree, `AGENTS.md` wins.
 
 ## Before you start
 
-Vapor is **pre-GA and under heavy active development**. Backward
-compatibility is not guaranteed for config, state, schema formats, or
-internal contracts (`AGENTS.md` §1.1). Prefer a clean implementation
-over a migration shim unless the maintainer asks otherwise.
+Vapor is **pre-GA and under heavy active development**, and people sync
+real files with it. An update from `1.0.0-alpha.2` or later must keep
+their files, their settings, and their sync state, so a change of
+anything that Vapor stores comes with its migration and a test for it
+(`AGENTS.md` §1.1 and §5).
 
 For anything beyond a small fix, **open an issue first**. A lot of the
 roadmap is already sequenced in

@@ -48,6 +48,7 @@ when its area is next changed; there is no backfill.
 
 | Spec | What it decides |
 |---|---|
+| `2026-12-29-updates-keep-state.md` | That Vapor has real users from `1.0.0-alpha.2` on, and that an update keeps their files, their settings, and their sync state: what the rule covers, the oldest version to update from, and what each release proves. |
 | `2026-12-26-mac-app-redesign.md` | How the Mac app looks and which words it uses: a page as a rounded panel on one surface, the places Home, Review, Activity, Analytics, Trash, and Settings, tiles with a look of glass on one grid, matte greys with the brand colour as the only accent, filled icons of the Phosphor set, a switcher with an orb for each profile, a small window in place of the menu of the menu bar, "Main" as the shown name of the first profile, and a short sentence of the app for each state and each question. |
 | `2026-12-25-statistics.md` | What the statistics of Vapor count and how they are kept: the six answers of the page, the ranges, where the time of a file begins and its six parts, one file with numbers only, one verdict with its rules in a fixed order, the text and the file to share, and that two rules wait for the first real week before they may judge. |
 | `2026-11-29-mac-app-ux.md` | How each flow of the Mac app behaves: one profile switcher with no entry for all profiles, the states that the app shows and which one is the worst, one button for a sign-in, and when the app notifies. Also what is built of it and which points wait for the owner. |

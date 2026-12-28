@@ -22,6 +22,8 @@ form; the runbook wins on any disagreement.
    the lines of the release. A person moves them there from
    `Unreleased`; the script only checks that the section exists and
    stops with "CHANGELOG.md missing section" when it does not.
+   When an update asks something of a user (a new sign-in, a longer
+   first start), a line there says it.
 4. `./scripts/release.sh` green on the release commit, on its branch,
    before the push: the immutable releases setting of the repository,
    the installer of the last release, then the legs against Google Drive
@@ -71,6 +73,10 @@ form; the runbook wins on any disagreement.
    A red gate stops the release: delete the release branch, fix through
    a pull request (`vapor-pr`), and start again from the merged `main`.
    The same version can be prepared again, because `main` never got it.
+   An update from each published version since `1.0.0-alpha.2` keeps
+   the files, the settings, and the sync state, at rest and in the
+   middle of a sync (`AGENTS.md` §1.1 and §5). A release that cannot
+   prove it does not ship.
 5. The target version sorts above the current one. `version.sh` refuses
    anything else, `prerelease` on a stable version (use `set
    <version>-rc.1`), and `bump` on a prerelease (use `release` or
