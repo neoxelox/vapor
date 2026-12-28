@@ -49,7 +49,7 @@ the owner: §10.1.
 ## 1.1) Project maturity and compatibility policy
 
 - Vapor is pre-GA, and it has real users: from `1.0.0-alpha.2` on, people sync real files with it. "There are no users yet" is no reason for anything any more (owner, 2026-12-29; `docs/specs/2026-12-29-updates-keep-state.md`).
-- A user can install a newer version over an older one at any moment, also in the middle of a sync, and loses nothing: no file, no setting, no profile, no trash, no waiting work, and no sync index. An update never turns the next sync into a first contact, never makes a conflict copy or a deletion of its own, and never needs a step that the user must know about (owner, 2026-12-29).
+- A user can install a newer version over an older one at any moment, also in the middle of a sync, and loses nothing: no file, no setting, no profile, no trash, no waiting work, and no sync index. An update never turns the next sync into a first contact, never makes a conflict copy or a deletion of its own, and needs no step by hand to keep what is there (owner, 2026-12-29). A prerelease with no signature still asks for one new sign-in to Google Drive, and the release notes say so.
 - The rule covers everything that Vapor stores: `vapor.json`, each file under `state/`, the trash, the marker of a sync root, the tags and names that it writes in a cloud, the names of the secrets, and the launch labels. A change of one of them carries the old form over in the same change set, with a test that starts from what a published version wrote. The oldest version to update from is `1.0.0-alpha.2`; an older one, or a build that was never published, needs no migration (coordinator, 2026-12-29).
 - What ships together may change together with no shim: the messages between the app, the CLI, and the daemon, and developer tools. Document a breaking change of a command or of its `--json` in `CHANGELOG.md` in the same change set.
 
@@ -452,9 +452,10 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     recommendations). Each app shell is a thin client over `core/*`.
 - API/contracts
   - Version IPC payloads. The app, the CLI, and the daemon ship together,
-    so a payload can change with all of them in one change set. A new app
-    still talks to the daemon of the version before for the moment of an
-    update.
+    so a payload can change with all of them in one change set. For the
+    moment of an update a new app can meet the daemon of the version
+    before: it talks to it, or the handshake refuses it until the
+    supervisor starts the new one.
   - Provider trait changes require capability and behavior review
     (`vapor-provider` skill).
   - Platform-trait changes require a parity review so every supported OS
@@ -1280,7 +1281,7 @@ Maintain runbooks under `docs/operations/` for:
 - daemon crash loops
 - auth/token refresh failures
 - provider rate-limit storms
-- a state database that was set aside (another schema version, damage)
+- a state database that was set aside (damage, a newer schema version)
 - reconcile backlog non-convergence
 
 Each runbook must include detection, mitigation, user-visible state, and recovery verification.

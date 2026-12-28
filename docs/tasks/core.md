@@ -36,17 +36,17 @@ says "design first" has more than one good answer: it goes through the
       request is green in about 12 minutes, a release takes about one hour of waiting, and the
       list of all tests is the same before and after. 2026-12-29.
 - [ ] P-345 (improvement) Design with the owner, and build, updates from inside Vapor (owner,
-      2026-12-26 and 2026-12-29, as soon as possible). A button in the app finds the newest
-      version, downloads it, installs it, and restarts Vapor, and `vapor update` does the same.
-      Decided: the way by hand stays, Vapor looks one time an hour, only a release with a file
-      for this platform and processor counts, and a setting offers experimental versions. Open:
-      who signs an update and where the key lives, whether that setting starts on for a
-      prerelease, how the app says that a version is there, the password of macOS at each update,
-      and a switch for the look. It changes "no automatic update and no update check" in
-      `AGENTS.md` §7.5. It needs P-341 first, so that an update never makes Vapor forget what it
-      synced. Done when a Tier VM guest updates from the prerelease before with one button, keeps
-      its folders, settings, and sync index, and installs nothing when the signature is wrong.
-      2026-12-29.
+      2026-12-26). It comes in `1.0.0-alpha.4`, after the repairs and the faster releases of
+      `1.0.0-alpha.3` (owner, 2026-12-29). A button in the app finds the newest version,
+      downloads it, installs it, and restarts Vapor, and `vapor update` does the same. Decided:
+      the way by hand stays, Vapor looks one time an hour, only a release with a file for this
+      platform and processor counts, and a setting offers experimental versions. Open: who signs
+      an update and where the key lives, whether that setting starts on for a prerelease, how the
+      app says that a version is there, the password of macOS at each update, and a switch for
+      the look. It changes "no automatic update and no update check" in `AGENTS.md` §7.5. It
+      needs P-341 first, so that an update never makes Vapor forget what it synced. Done when a
+      Tier VM guest updates from the prerelease before with one button, keeps its folders,
+      settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
 - [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2
       a second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
       smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
@@ -119,14 +119,33 @@ says "design first" has more than one good answer: it goes through the
       100 000 files waited in the queue. `vapor stats` itself said "Vapor used more memory than it
       should". Not looked at yet. Done when the cause is known, and the daemon stays inside the
       budget of `docs/performance/` with 100 000 files in the queue. 2026-12-28.
-- [ ] P-339 (improvement) Take `vendor/` out of the built-in ignore rules (owner, 2026-12-28). It
-      replaces D20 of `docs/specs/2026-11-14-full-review.md`, so the new decision goes there. A
-      folder of that name often holds code that a person wrote or keeps on purpose, and Vapor
-      leaves it out without a word. A `.gitignore` still hides the one of a package tool. The
-      constant, its Swift mirror, `docs/product/ignore-rules.md`, and the e2e scenarios that use
-      it change together. Ask the owner about the other names with two meanings: `build/`,
-      `dist/`, `out/`, `obj/`, `deps/`, `target/`. Done when a new install syncs a folder
-      `vendor`. 2026-12-28.
+- [ ] P-339 (improvement) Bring the built-in ignore rules up to date (owner, 2026-12-28 and
+      2026-12-29). It replaces D20 of `docs/specs/2026-11-14-full-review.md`, so the new decision
+      goes there. Four parts. (1) `vendor/` leaves the list: a folder of that name often holds
+      code that a person wrote, and a `.gitignore` still hides the one of a package tool. (2)
+      `site-packages/` joins it: the packages of a Python environment, also of one whose folder
+      is not named `venv`, as `Lib/site-packages` on Windows. Not `Lib/`, because the rules
+      ignore capitals on a Mac and would hide each folder `lib`; and not each folder with a
+      `pyvenv.cfg`, because a person can keep code in it. (3) What tools with many worktrees and
+      agents write joins it. Seen in real projects: in `.git`, the folders `refs/t3/`,
+      `logs/refs/t3/`, and `t3-checkpoint-indexes/` (T3 Code), `refs/conductor-checkpoints/` and
+      `refs/conductor-archive-heads/` (Conductor), `cursor/` (Cursor), and from git itself
+      `worktrees/` and `rr-cache/`, which only this device can use. Next to the code:
+      `.claude/worktrees/` (Claude Code) and `.conductor/` of older versions of Conductor. Codex,
+      Conductor, and Factory keep their worktrees in the home folder. Look up the other tools
+      first. In one project such files were two thirds of what waited in `.git`, and each turn of
+      an agent there made Vapor scan the folder again. The commits themselves still sync, in
+      `objects/` and `packed-refs`. Ask the owner about worktrees inside a project: they can hold
+      work that is nowhere else. (4) A built-in rule with a `/` inside works at the top of the
+      synced folder only, so `.yarn/cache/` and `.yarn/unplugged/` do nothing for a project in a
+      folder below (`expand_glob_patterns` in `core/daemon/src/path_filter.rs`). Each such rule
+      needs `**/` before it, and a test puts each one three folders deep. The constant, its Swift
+      mirror, `docs/product/ignore-rules.md`, and the e2e scenarios change together. A user who
+      saved a list of their own keeps it. A file that synced before a rule came stays on both
+      sides. Ask the owner about the other names with two meanings: `build/`, `dist/`, `out/`,
+      `obj/`, `deps/`, `target/`. Done when a new install syncs a folder `vendor`, leaves the
+      others out at each depth, and a commit in a project with 5 000 checkpoints makes no scan of
+      its whole `.git`. 2026-12-29.
 - [ ] P-340 (gap) Give the numbers of a long sync: files done, files in all, bytes left, and the
       time left at the speed of now. The status has only the queue, which grows while the scan
       still finds files, so a first sync looks as if it went backwards. It also says "running"
@@ -147,9 +166,12 @@ says "design first" has more than one good answer: it goes through the
       installs this build over the last published one in the middle of a sync with some thousand
       files, and counts conflict copies, deletions, and files sent two times; the same look at
       `vapor.json`, `app.json`, `lifecycle.json`, the trash, and `statistics.sqlite`, whose other
-      version starts the count anew today. Done when the four are there, and the gate of a
-      release runs the scenario for each published version since `1.0.0-alpha.2`. It comes before
-      the next release. 2026-12-29.
+      version starts the count anew today. With the first migration, S84 and V143
+      (`tools/vm/src/scenarios/update.rs`) change too, because both expect that an older database
+      is set aside, and so do the comments that say "pre-GA" in `state_db.rs`, `statistics.rs`,
+      `core/lifecycle/src/durable.rs`, `core/ipc`, and `constants.rs`. Done when the four are
+      there, and the gate of a release runs the scenario for each published version since
+      `1.0.0-alpha.2`. It comes before the next release. 2026-12-29.
 - [ ] P-342 (fault) Offer another name, and not a removal, for two files whose names differ only
       in capitals. Google Drive held `start.S` and `start.s`, a source and what a compiler made
       of it. A Mac cannot hold both names, so one came down as a `~conflict-` copy. The question
@@ -3183,8 +3205,7 @@ is not counted as open work (`README.md`).
       the daemon of a build with another IPC version, which needs two
       builds. The skew matrix is in-process, and
       `core/cli/tests/fake_daemon.rs` runs the built CLI against a
-      stand-in that answers as a daemon of another version. The
-      upgrade of the state database has its scenario (S84).
+      stand-in that answers as a daemon of another version. A state database of another version has its scenario (S84).
 - [ ] TR-13 Make the heavy-user session of 2026-11-22 a run that
       anyone can repeat. Its workloads are in `tools/vm/workloads/`,
       as they ran: scripts for a manual guest, started by hand, with a

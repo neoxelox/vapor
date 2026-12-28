@@ -33,7 +33,7 @@ Release invariants:
 - Prerelease tags must exactly match `v$(cat VERSION)`.
 - GA is the stable `1.0.0`. Each version before it is pre-GA, its own prereleases (`1.0.0-alpha.N`, `-beta.N`, `-rc.N`) too (owner, 2026-12-26).
 - Pre-GA SemVer interpretation:
-  - `X` may increment for breaking internal/runtime/config changes.
+  - `X` may increment for a breaking change of a command or of its `--json`. A stored format never breaks: it migrates (`AGENTS.md` §1.1).
   - `Y` increments for additive behavior changes.
   - `Z` increments for fixes and small reliability updates.
 - Tags are immutable once pushed and used for release publication.

@@ -964,7 +964,9 @@ after each install, and counts the databases set aside, for another
 schema version or for damage. When the version changed, exactly one
 more is set aside, the one of the old version, with its line in the
 log of the daemon. When it did not change, and after each open of the
-app, nothing more is set aside.
+app, nothing more is set aside. That is the rule from before users had a
+state to lose. With the first migration (`docs/tasks/core.md`), an update
+sets nothing aside, and only the way back to the older build does.
 
 `V153` and `V154` have the cases in which the app does not start itself
 again at once, or in which something must not start with it: an open
@@ -976,8 +978,9 @@ The app that runs at the install is the older one, so the older build
 has to know how to start itself again. One from before that exists
 fails the three scenarios.
 
-No release has shipped an installer yet, so no older installer can be
-downloaded. A stand-in serves: this tree, packaged with a lower
+`1.0.0-alpha.2` is the first release with an installer that syncs, and
+the one to update from. For a build from before a release, a stand-in
+serves: this tree, packaged with a lower
 `VERSION` in a worktree of its own. The change to `VERSION` is never
 committed.
 
@@ -1217,9 +1220,9 @@ pace that the daemon reports.
   and Downloads, and what Vapor shows after a "no", is a part of the
   same test by hand.
 - **An update between two releases.** `V143` updates and rolls back
-  between two builds. Until a release ships an installer, its proof
-  uses a stand-in with the same schema, so the branch for a changed
-  schema version has not run yet.
+  between two builds. Each build since `1.0.0-alpha.2`
+  has the same schema, so the branch for a changed schema version has
+  not run yet.
 - **The idle pace on real inputs.** A daemon that reads the guest
   itself gives `throttled` for causes that no scenario controls, so
   the scenario of the idle pace gives it neutral inputs (see "The pace
