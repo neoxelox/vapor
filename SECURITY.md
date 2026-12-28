@@ -43,9 +43,8 @@ you.
 
 Vapor is pre-GA and under heavy active development. There are no
 security backports: fixes land on `main` and ship in the next release.
-Config, state, and schema formats may change without migration
-(`AGENTS.md` §1.1), so always report against the latest release or
-`main`.
+An update keeps your settings and your sync state, so always update to
+the latest release first, and report against it or against `main`.
 
 ## Scope
 

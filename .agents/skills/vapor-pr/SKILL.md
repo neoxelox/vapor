@@ -239,8 +239,9 @@ Then, one short section each:
 - Main integration: the overlapping commits and how each was resolved,
   or "none".
 - Risk and rollback.
-- Migration or compatibility (pre-GA: "none required" when a format
-  changed without migration, and where that is documented).
+- Migration or compatibility: what the change stores in another form,
+  how a user of `1.0.0-alpha.2` or later keeps what they have, and the
+  test that proves it; or "stores nothing new" (`AGENTS.md` §1.1, §5).
 - For UI changes, the Tier VM scenarios that ran with their verdicts,
   the pictures that show the change, attached so the description
   renders them (see Pictures above), and a list of what the owner
@@ -395,7 +396,7 @@ for each area, three at most.
 | CLI and app: `core/cli`, `apps/macos` | A `--json` shape or exit code changed with no shape test. Business logic or lifecycle policy in Swift. Window close tied to daemon stop. UI copy outside `assets/locales`. A literal key or default outside the constants modules. |
 | Scripts, CI, release: `scripts/`, `.github/`, `tools/` | A script that can touch `~/.vapor` or the network. An action that is not allowlisted and SHA-pinned. A secret that crosses platform environments. A required check renamed without the ruleset. |
 | Docs and agent files | Rules that contradict each other or the code. A stale name for a command, key, or path. A skill without its symlink or index rows. A task id or decision number in a code comment or a system doc. A README claim that is not true yet. |
-| Every area | Personal information (`AGENTS.md` §6.1). Changed behaviour with no test, e2e scenario, or Tier VM scenario. A test that sleeps, retries, or restates the code. A breaking change with no `CHANGELOG.md` line. |
+| Every area | Personal information (`AGENTS.md` §6.1). Changed behaviour with no test, e2e scenario, or Tier VM scenario. A test that sleeps, retries, or restates the code. A breaking change with no `CHANGELOG.md` line. A stored format that changed with no way for the form of a published version (`AGENTS.md` §1.1). |
 
 **Triage.** A finding is a claim to verify, not an order. Read the
 code it points at, with its callers and tests. Reproduce a runtime

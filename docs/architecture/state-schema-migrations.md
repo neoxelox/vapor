@@ -33,15 +33,37 @@ profile, and losing it loses numbers and nothing else.
   INFO line when that begins and one when it ends. The run state does not
   change.
 
-## Before GA: no migrations
+## An update carries the database over
 
-Vapor has no users yet, so a schema change ships with no migration
-(`AGENTS.md` §5). The daemon handles a database of another version the
-same way as a damaged one:
+People sync real files with Vapor since `1.0.0-alpha.2`, whose schema is
+18. From there on a schema change ships with its migration (`AGENTS.md`
+§5; `docs/specs/2026-12-29-updates-keep-state.md`):
+
+- The daemon migrates a database of an older version at its first start,
+  before it leases any work, and in one transaction. A stop in the middle
+  leaves the old database as it was, and the next start begins again.
+- It keeps every row that still has a meaning: the sync index with the ids
+  and the marks, the queue, the open questions and their answers, the
+  adopted roots, and the place in the changes feed. A value that the new
+  version needs and the old one did not have is marked as unknown, never
+  guessed, and an unknown value is no evidence for a deletion.
+- The old file stays next to the new one, as a file that was set aside
+  does, for 30 days.
+- The tests open a database that each published version since
+  `1.0.0-alpha.2` wrote, with waiting work in it, and one where the
+  migration was killed.
+
+`main` still has schema 18 and no migration, so the code sets a database
+of every other version aside today. The first schema change brings the
+migration with it (`docs/tasks/core.md`).
+
+## A database that cannot be carried over
+
+A damaged database, and one that a newer version wrote, is set aside:
 
 1. At each start the daemon opens the profile's database and runs
    SQLite's page check (`PRAGMA quick_check`).
-2. A database of another schema version is renamed next to itself to
+2. A database of a newer schema version is renamed next to itself to
    `vapor.sqlite.schema-v<n>-<ms>`. A file that is not a readable
    SQLite database, or that fails the page check, is renamed to
    `vapor.sqlite.corrupt-<ms>`. Both are logged with the two paths.
@@ -84,11 +106,6 @@ stopped write. It says to try again: the daemon takes a stopped write
 back at its next start. The open flags are read-write: the SQLite of
 macOS refuses a read-only open of a database in WAL mode whose `-wal`
 file is gone.
-
-Migrations start at GA. From then on each schema change defines its
-forward migration and its rollback before it ships, with tests for the
-transform, for a restart on a mixed-version state, and for a partial or
-damaged input.
 
 ## Current schema
 

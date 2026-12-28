@@ -13,7 +13,7 @@ Tasks: `docs/tasks/core.md`.
   4 MiB). Frames whose declared length exceeds the cap are rejected
   before allocation.
 - Handshake: every session opens with a `Hello` request and the server
-  responds with a `HelloAck`. Pre-GA the supported skew window is
+  responds with a `HelloAck`. The supported skew window is
   `|client - daemon| <= 1`. Outside that, the server returns
   `IncompatibleVersion` and closes the session.
 

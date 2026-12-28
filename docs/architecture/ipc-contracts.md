@@ -28,7 +28,7 @@ state or a choice is kebab-case (`run: {state: "running"}`,
 `throttle: {state: "idle"}`), the same shape `vapor … --json` prints;
 the values come from the vocabulary modules in
 `core/shared/src/constants.rs`. The concrete version handshake and skew tolerance
-rules below are pre-GA; backward-compat guarantees tighten at GA.
+rules below are the ones of a product whose app, CLI, and daemon ship together.
 
 ### Versions
 
@@ -81,13 +81,13 @@ not read it does more than was asked.
 
 - Removing a field, or changing its type or meaning, needs a
   `schemaVersion` bump and a floor (`supportedMinVersion`) at the bump.
-- Before GA the app, the CLI, and the daemon ship in one artifact, so a
-  removal ships in one step. The release notes call out the breaking
+- The app, the CLI, and the daemon ship in one artifact, so a removal
+  ships in one step. The release notes call out the breaking
   shape change.
 
 ### App/daemon skew matrix
 
-Pre-GA supported skew is `|app_schema_version - daemon_schema_version| <= 1`.
+The supported skew is `|app_schema_version - daemon_schema_version| <= 1`.
 Concretely:
 
 - `app-N` ↔ `daemon-N`: fully supported.

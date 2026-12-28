@@ -25,10 +25,10 @@ Responsibilities:
   artifacts (where the OS supports them) and non-panicking log fallback.
 - Bounded durable diagnostics/state fields with corruption guards for
   attempt counters, timestamps, and oversized stored values.
-- Durable state has no migrations before GA
-  (`docs/architecture/state-schema-migrations.md`): a database of
-  another schema version, or a damaged one, is set aside next to itself
-  and a fresh one takes its place. A whole-scope reconcile rebuilds the
+- Durable state is carried over by an update
+  (`docs/architecture/state-schema-migrations.md`). A damaged database,
+  or one that a newer version wrote, is set aside next to itself and a
+  fresh one takes its place. A whole-scope reconcile rebuilds the
   index, and with no index row nothing is deleted on either side.
 - Provider choice is injected through the provider trait boundary at
   runtime startup; core engine state stays provider-neutral.
