@@ -121,31 +121,30 @@ says "design first" has more than one good answer: it goes through the
       budget of `docs/performance/` with 100 000 files in the queue. 2026-12-28.
 - [ ] P-339 (improvement) Bring the built-in ignore rules up to date (owner, 2026-12-28 and
       2026-12-29). It replaces D20 of `docs/specs/2026-11-14-full-review.md`, so the new decision
-      goes there. Four parts. (1) `vendor/` leaves the list: a folder of that name often holds
-      code that a person wrote, and a `.gitignore` still hides the one of a package tool. (2)
-      `site-packages/` joins it: the packages of a Python environment, also of one whose folder
-      is not named `venv`, as `Lib/site-packages` on Windows. Not `Lib/`, because the rules
-      ignore capitals on a Mac and would hide each folder `lib`; and not each folder with a
-      `pyvenv.cfg`, because a person can keep code in it. (3) What tools with many worktrees and
-      agents write joins it. Seen in real projects: in `.git`, the folders `refs/t3/`,
-      `logs/refs/t3/`, and `t3-checkpoint-indexes/` (T3 Code), `refs/conductor-checkpoints/` and
-      `refs/conductor-archive-heads/` (Conductor), `cursor/` (Cursor), and from git itself
-      `worktrees/` and `rr-cache/`, which only this device can use. Next to the code:
-      `.claude/worktrees/` (Claude Code) and `.conductor/` of older versions of Conductor. Codex,
-      Conductor, and Factory keep their worktrees in the home folder. Look up the other tools
-      first. In one project such files were two thirds of what waited in `.git`, and each turn of
-      an agent there made Vapor scan the folder again. The commits themselves still sync, in
-      `objects/` and `packed-refs`. Ask the owner about worktrees inside a project: they can hold
-      work that is nowhere else. (4) A built-in rule with a `/` inside works at the top of the
-      synced folder only, so `.yarn/cache/` and `.yarn/unplugged/` do nothing for a project in a
-      folder below (`expand_glob_patterns` in `core/daemon/src/path_filter.rs`). Each such rule
-      needs `**/` before it, and a test puts each one three folders deep. The constant, its Swift
-      mirror, `docs/product/ignore-rules.md`, and the e2e scenarios change together. A user who
-      saved a list of their own keeps it. A file that synced before a rule came stays on both
-      sides. Ask the owner about the other names with two meanings: `build/`, `dist/`, `out/`,
-      `obj/`, `deps/`, `target/`. Done when a new install syncs a folder `vendor`, leaves the
-      others out at each depth, and a commit in a project with 5 000 checkpoints makes no scan of
-      its whole `.git`. 2026-12-29.
+      goes there. The rules stay generic and simple: one plain name that a well-known tool makes
+      and can make again, that no person gives to a folder of their own, and never a rule for the
+      folders of one user (owner, 2026-12-29). (1) `vendor/` leaves the list: a folder of that
+      name often holds code that a person wrote, and a `.gitignore` still hides the one of a
+      package tool. (2) These join it: `site-packages/` (Python packages, also in an environment
+      that is not named `venv`), `.vs/` and `*.ipch` (Visual Studio and VS Code), `~$*` and
+      `.~lock.*` (a document that is open in Office or LibreOffice), and `.claude/worktrees/`.
+      (3) So do the parts of `.git` that only this device can use: `worktrees/`, `rr-cache/`, the
+      `*.lock` files, and what agents write there, `refs/t3/` with `logs/refs/t3/` and
+      `t3-checkpoint-indexes/` (T3 Code), `refs/conductor-*/` (Conductor), and `cursor/`
+      (Cursor). Each turn of an agent in a synced project made Vapor scan the whole `.git` again.
+      The commits still sync. Codex, Factory, and the Conductor of today keep their worktrees in
+      the home folder. Look up the other tools first. (4) A built-in rule with a `/` inside works
+      at the top of the synced folder only, so `.yarn/cache/` and `.yarn/unplugged/` do nothing
+      for a project in a folder below (`expand_glob_patterns` in
+      `core/daemon/src/path_filter.rs`). Each such rule needs `**/` before it, and a test puts
+      each one three folders deep. Left out on purpose, because the name can be a person's own:
+      `Lib/`, `db/`, `Debug/`, `Release/`, `cache/`, and `*.obj`, which is also a 3D model. A
+      tool that few people use gets no rule. A person puts such a rule into a `.vaporignore`,
+      which syncs. The constant, its Swift mirror, `docs/product/ignore-rules.md`, and the e2e
+      scenarios change together. A user who saved a list of their own keeps it. A file that
+      synced before a rule came stays on both sides. Done when a new install syncs a folder
+      `vendor`, leaves the others out at each depth, and a commit in a project with 5 000
+      checkpoints makes no scan of its whole `.git`. 2026-12-29.
 - [ ] P-340 (gap) Give the numbers of a long sync: files done, files in all, bytes left, and the
       time left at the speed of now. The status has only the queue, which grows while the scan
       still finds files, so a first sync looks as if it went backwards. It also says "running"
