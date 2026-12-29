@@ -4333,13 +4333,17 @@ fn write(path: &str, body: &str) -> Step {
     }
 }
 
-/// Loses a file of both sides, with no step of a person: as if Vapor removed it.
+/// Loses a file of both sides, with no step of a person: as if Vapor removed it. Google
+/// Drive can have several objects of that name, and each one goes.
 fn lose(run: &Run, path: &str) {
     std::fs::remove_file(run.device.local(path)).expect("the file here");
     let mut book = run.drive.book();
-    let object = book.at(path).expect("the object");
-    book.objects.get_mut(&object).expect("the object").trashed = true;
-    book.vapor_removed(&object);
+    let mut object = Some(book.at(path).expect("the object"));
+    while let Some(id) = object {
+        book.objects.get_mut(&id).expect("the object").trashed = true;
+        book.vapor_removed(&id);
+        object = book.at(path);
+    }
 }
 
 /// How much of a table of orders runs. The release gate runs all of it
@@ -5893,6 +5897,30 @@ fn a_save_over_an_equal_copy_that_gets_another_name_is_no_lost_file() {
     }
     run.let_go(held, Fault::None);
     assert_eq!(run.judge(), Vec::<String>::new());
+}
+
+/// The write of a new file lands late, and Vapor sent it again: Google Drive has two
+/// objects of one name then. Vapor knows the one of its second try. When only that one
+/// goes, Vapor takes the late one for a new file and brings it down, and nothing is lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_with_two_objects_is_lost_with_both() {
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write("lib/x.txt", "own h00001"));
+    let makes = "POST files name x.txt";
+    run.reaches(makes, None, 250);
+    run.let_go(run.waiting(makes), Fault::Late(60_000));
+    run.rest("the late write");
+    assert_eq!(run.judge(), Vec::<String>::new());
+    let (_, there) = run.both_sides();
+    let objects = there.iter().filter(|(name, _)| name == "lib/x.txt");
+    assert_eq!(objects.count(), 2, "{there:?}");
+    lose(&run, "lib/x.txt");
+    let wrong = run.judge();
+    let is_red = wrong
+        .iter()
+        .any(|line| line.starts_with("LOST \"own h00001\""));
+    assert!(is_red, "{wrong:?}");
 }
 
 /// What a person did before the device was away for hours excuses no file that comes
