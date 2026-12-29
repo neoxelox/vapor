@@ -47,18 +47,20 @@ says "design first" has more than one good answer: it goes through the
       needs P-341 first, so that an update never makes Vapor forget what it synced. Done when a
       Tier VM guest updates from the prerelease before with one button, keeps its folders,
       settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
-- [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2
-      a second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
+- [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2 a
+      second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
       smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
       idle and 4 with the Mac in use, and the files a second were the same. The measure of
-      2026-12-07 had 2.9. So more places at one time only ask more. Suspected and not proved: a
-      write trusts a folder for 5 s (`FOLDER_WRITE_TRUST` in `core/providers/src/gdrive/mod.rs`),
-      then each upload walks the path again from the root, and uploads that run together each
-      ask for themselves. The folders were five and more levels deep. First force it: a deep
-      tree, all the lanes, and the count of lists for each file. Done when a burst of small files
-      in deep folders costs 3 lists for each file or fewer with every lane in use, more lanes
-      give more files a second, and a file sent into a folder that just went to the trash still
-      lands right. 2026-12-28.
+      2026-12-07 had 2.9. So more places at one time only asked more there. But in the night,
+      with the device idle and no scan waiting any more (P-332), up to 31 000 files an hour were
+      done, at 4 lists for each file. So measure again without the waiting scans before a build.
+      Suspected and not proved: a write trusts a folder for 5 s (`FOLDER_WRITE_TRUST` in
+      `core/providers/src/gdrive/mod.rs`), then each upload walks the path again from the root,
+      and uploads that run together each ask for themselves. The folders were five and more
+      levels deep. First force it: a deep tree, all the lanes, and the count of lists for each
+      file. Done when a burst of small files in deep folders costs 3 lists for each file or fewer
+      with every lane in use, more lanes give more files a second, and a file sent into a folder
+      that just went to the trash still lands right. 2026-12-28.
 - [ ] P-332 (fault) Let uploads go on while many scans wait. For 24 minutes no file moved, with
       about 53 000 uploads due and none failed, and the status said "running". Google Drive had
       refused a listing, so the scan of the whole folder stopped, and 162 scans of single folders
