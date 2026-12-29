@@ -729,10 +729,29 @@ impl<'a> Ctx<'a> {
 
     /// Opens the menu, clicks a control, and waits until the menu has
     /// closed. Quit takes the whole app away.
+    ///
+    /// A file that syncs adds a row to the open menu, up to a few rows, and
+    /// the buttons under the rows move down. One can leave its place between
+    /// the look and the press, and a person presses again then. So does
+    /// this, one time, and only when the control did move.
     pub fn click_menu_item(&self, selector: &str) -> Result<Node, Failure> {
         self.open_menu()?;
+        let ends_the_app = selector == MENU_QUIT;
         let clicked = self.app().click(selector, Some(MENU))?;
-        self.wait_menu_closed(&clicked, selector == MENU_QUIT)?;
+        let closed = self.wait_menu_closed(&clicked, ends_the_app);
+        let Err(failure) = closed else {
+            return Ok(clicked);
+        };
+        let now = self.app().find(selector, Some(MENU))?;
+        let place = now.and_then(|control| control.frame);
+        if place.is_none() || place == clicked.frame {
+            return Err(Failure::new(format!(
+                "{failure}; the control was at {:?} and is at {place:?}",
+                clicked.frame
+            )));
+        }
+        let clicked = self.app().click(selector, Some(MENU))?;
+        self.wait_menu_closed(&clicked, ends_the_app)?;
         Ok(clicked)
     }
 

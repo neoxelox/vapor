@@ -1085,6 +1085,12 @@ length does not matter. A scenario opens the menu with
 `ctx.open_menu()` or `ctx.click_menu_item()`, never with a click on the
 menu bar item.
 
+A file that syncs while the menu is open adds a row to it, up to four
+rows, and the buttons under the rows move down. One can move between the
+press and the release of a click, which then does nothing. So
+`ctx.click_menu_item()` presses one more time when the menu stays open
+and the button is at another place than before.
+
 The driver clicks only where macOS has the control, and only once the
 control stands still: the menu bar window and the setup change their
 height with a movement. Both take it from what they show, so each time
