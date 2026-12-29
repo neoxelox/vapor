@@ -1,15 +1,15 @@
 ---
 name: vapor-pr
-description: Takes the current branch to a merge-ready Vapor pull request (one squashed commit, a rebase on the latest main with an overlap analysis, the validation ladder, the push, the PR description template and label, then the CI watch and one adversarial review by reviewers on another model family at the same time, triage of every finding, and the readiness report). Use when the owner asks to open, update, or rebase a pull request, to check its CI or conflicts, to answer a review comment, or to judge whether a branch is ready to merge.
+description: Takes the current branch to a merge-ready Vapor pull request (one squashed commit, a rebase on the latest main with an overlap analysis, the tests of the change, the push, the PR description template and label, then the CI watch and one adversarial review by reviewers on another model family at the same time, triage of every finding, and the readiness report). Use when the owner asks to open, update, or rebase a pull request, to check its CI or conflicts, to answer a review comment, or to judge whether a branch is ready to merge.
 license: GPL-3.0-only
 ---
 
 # Pull request
 
 One branch, one PR. At open: one commit on the latest `origin/main`,
-docs in step, and `format`, `lint`, `test`, and, for a change that
-needs it, `e2e` green one time on the tree that is pushed (step 3). A
-green run is not repeated when nothing changed. Ready to merge: no
+docs in step, the checks of the commit green, and the tests and
+scenarios of the change green by name (step 3). GitHub runs everything
+else, so open the PR as soon as the change is complete. Ready to merge: no
 conflict, nine green checks, a green local run on the newest `main`
 when `main` moved after those checks (step 7), every long run that
 the change needs green, and every finding of the adversarial review
@@ -125,16 +125,18 @@ the branch.
 - No marker may remain:
   `grep -n '^<<<<<<<\|^=======\|^>>>>>>>' <files>`.
 
-**What runs after a rebase** (owner, 2026-12-05). This holds for a
-change whose ladder was green before the rebase. A change whose ladder
-has not run yet runs it in step 3.
+**What runs after a rebase** (owner, 2026-12-05 and 2026-12-29). This
+holds for a change whose tests were green before the rebase. A change
+whose tests have not run yet runs them in step 3.
 
 - No conflict, and the study above found no overlap: nothing runs
   again on this machine. Go to the push of step 3.
 - A conflict in documents only: the short path below.
-- A conflict in code, or an overlap that the study found: Tier 1 and
-  the Tier E2E or Tier VM scenarios that cover the files with the
-  conflict (`--only`). Not the whole ladder, and no long run again.
+- A conflict in code, or an overlap that the study found: `git commit
+  --amend --no-edit` with nothing staged, which makes the hook compile
+  the whole branch, then by name the tests and the Tier E2E or Tier VM
+  scenarios that cover the files with the conflict. GitHub runs the
+  rest, and no long run starts again.
 
 The `lint` job of CI compiles the rebased tree, and `main` tests and
 builds it at the merge (`AGENTS.md` §9.5). Whoever merges reads that
@@ -153,23 +155,23 @@ seven days ago. It holds when all of these are true:
 Then:
 
 1. Resolve the conflict.
-2. Run `./scripts/lint.sh`. It compiles every Rust target of the
-   rebased tree, as CI does.
-3. On a Mac, when the branch or `main` changed Swift, run
-   `./scripts/swift/test.sh build`.
-4. Push with the force command of step 3.
+2. Run `./scripts/lint.sh docs`, the text checks. The `lint` job of CI
+   compiles every Rust target of the rebased tree, and the macOS `test`
+   job compiles the Swift tests.
+3. Push with the force command of step 3.
 
 CI gives `test` and `build` the mode `passed`, so the nine checks are
 green a few minutes later (owner, 2026-12-05).
 
 ## 3. Validate, push, open
 
-1. Run the `vapor-validate` ladder one time: `format`, `lint`,
-   `test`, and `e2e` when the change needs it. When it was green
-   before a rebase, step 2 says what runs again. Stage each fix by
-   name and fold it into the single commit with `git commit --amend
-   --no-edit`. Before the push, `git status --porcelain` shows no
-   tracked change.
+1. The commit passed its hook, and the tests and scenarios that the
+   change adds or changes are green by name (`vapor-validate`). No full
+   local run of `lint`, `test`, or `e2e` comes before a PR (owner,
+   2026-12-29). After a rebase, step 2 says what runs again. Stage each
+   fix by name and fold it into the single commit with `git commit
+   --amend --no-edit`. Before the push, `git status --porcelain` shows
+   no tracked change.
 2. Confirm the `vapor-docs` duties. Read the diff, the message, and
    the branch name for personal information (`AGENTS.md` §6.1).
 3. Push, then open the PR ready for review, labelled with its dominant
@@ -233,7 +235,8 @@ answers in this order:
 
 Then, one short section each:
 
-- Verification: each script that ran and its last line.
+- Verification: each test and scenario that ran on your machine, and the
+  last line of its script. The checks of the PR show the rest.
 - Judgement calls: choices no decision covered, and what was left out
   on purpose.
 - Main integration: the overlapping commits and how each was resolved,
@@ -286,7 +289,7 @@ On a failure, read the log first. It is readable when the run has
 finished, and so is the rerun (`gh run view <run-id> --log-failed | tail
 -200`):
 
-- A code failure: reproduce it locally with the same script and fix
+- A code failure: reproduce the test or the scenario by name and fix
   it. A failure on one OS only is a code failure until the log says
   otherwise. CI tests the merge with the `main` of that moment, so a
   check that is red there and green here runs here again on that merge
@@ -467,7 +470,7 @@ comment in its thread, and leave the thread for the human to resolve.
   cycle.
 - When a fix changes what a picture in the description shows, attach
   the new picture and remove the old reference from the body.
-- Run `vapor-validate` before the push, then
+- Run by name the tests and the scenarios that a fix touches, then
   `git push origin HEAD:refs/heads/<branch>`.
 - After every push, repeat the CI and base checks of step 4. The
   review runs again only as step 5 says.

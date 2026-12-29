@@ -28,8 +28,8 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ## When to use me
 
 - Before reporting a change under `apps/macos`, or to how the app is
-  packaged or installed, as done. Tier 1 comes first, and Tier E2E
-  when the change also needs it.
+  packaged or installed, as done. The tests of the change come first,
+  and its Tier E2E scenarios when it has some.
 - While building a UI change: run the one scenario that covers it, or
   look at a manual guest.
 - For a scenario of Tier E2E that attaches a disk image

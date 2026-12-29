@@ -7,16 +7,16 @@ export VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}"
 export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 
-# usage: test.sh [build | run [<crate>...]]
+# usage: test.sh [build | run [<crate>...] [-- <name>...]]
 #   build  compile the tests and run none
 #   run    run the tests (compiles what is missing), or only those of the
-#          crates
+#          crates, or only those with one of the names in theirs
 #   (none) both, in one step
 MODE="${1:-all}"
 case "$MODE" in
   build | run | all) ;;
   *)
-    echo "usage: $0 [build | run [<crate>...]]" >&2
+    echo "usage: $0 [build | run [<crate>...] [-- <name>...]]" >&2
     exit 2
     ;;
 esac
@@ -29,11 +29,20 @@ vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
 
 MANIFEST="$ROOT_DIR/Cargo.toml"
 
+crates=()
+names=()
+for argument in "${@:2}"; do
+  if [[ "$argument" == "--" || ${#names[@]} -gt 0 ]]; then
+    names+=("$argument")
+  else
+    crates+=("$argument")
+  fi
+done
 runner=()
-if [[ $# -gt 1 ]]; then
+if [[ ${#crates[@]} -gt 0 ]]; then
   # As a list in the form of TOML, so a path with a space is one word.
   list="'bash', '$ROOT_DIR/scripts/rust/only.sh'"
-  for crate in "${@:2}"; do list+=", '$crate'"; done
+  for crate in "${crates[@]}"; do list+=", '$crate'"; done
   runner=(--config "target.'cfg(all())'.runner=[$list, '--']")
 fi
 
@@ -50,4 +59,4 @@ export VAPOR_LOG_LEVEL="${VAPOR_LOG_LEVEL:-warning}"
 echo "[rust-test] cargo test for ${*:2}${2:+ in }${MANIFEST}"
 # --no-fail-fast: keep running the remaining crates after one fails, so a
 # single red crate cannot hide failures in the crates tested after it.
-cargo test --manifest-path "$MANIFEST" ${runner[@]+"${runner[@]}"} --all-targets --all-features --no-fail-fast
+cargo test --manifest-path "$MANIFEST" ${runner[@]+"${runner[@]}"} --all-targets --all-features --no-fail-fast ${names[@]+"${names[@]}"}

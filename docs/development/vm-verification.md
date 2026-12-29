@@ -138,8 +138,8 @@ has nothing to do with Tart.
 ## When an agent must run it
 
 - Before it reports as done a change under `apps/macos`, or a change
-  to how the app is packaged or installed. This comes after Tier 1,
-  and after Tier E2E when the change needs that tier too.
+  to how the app is packaged or installed. This comes after the tests
+  of the change, and after its Tier E2E scenarios when it has some.
 - As two legs of `./scripts/release.sh`, before a release: the suite,
   and `--drive`.
 

@@ -55,7 +55,7 @@ git clone https://github.com/neoxelox/vapor.git
 cd vapor
 cargo install cargo-deny --locked   # the dependency check that lint runs
 ./scripts/build.sh          # vapor, vapord, and the Mac app
-./scripts/hooks.sh install  # optional: a commit lints and tests what it changes
+./scripts/hooks.sh install  # optional: a commit lints and compiles what it changes
 ```
 
 Repo scripts default `VAPOR_DIR` to `./.vapor` and `VAPOR_ENV` to `dev`,
@@ -66,19 +66,23 @@ removes it. See [`.env.example`](.env.example) for every supported
 ## Validating a change
 
 Run the wrapper scripts, not raw `cargo`/`swift` commands: they set
-required project environment (`AGENTS.md` §8.4). In this order:
+required project environment (`AGENTS.md` §8.4). GitHub runs every check
+and every test for your pull request, so before you open it run only what
+belongs to your change:
 
 ```sh
 ./scripts/format.sh
-./scripts/lint.sh
-./scripts/test.sh
+./scripts/lint.sh --changed            # the hook does this and the next one
+./scripts/test.sh --changed --no-run   # compiles, and runs no test
+./scripts/test.sh --changed            # the tests of what you changed
 ```
 
 If your change alters behaviour a user would observe through the daemon
-or CLI, also run the end-to-end suite:
+or CLI, add a scenario for it and run that one. `./scripts/e2e.sh` with
+no option runs all of them:
 
 ```sh
-./scripts/e2e.sh
+./scripts/e2e.sh --only Sxx
 ```
 
 If your change touches the Mac app or its install, also run the
@@ -89,11 +93,11 @@ virtual machine suite. It needs a Mac with Apple silicon and Tart
 ./scripts/vm.sh
 ```
 
-This drives the real `vapor` and `vapord` binaries black-box, one
-disposable sandbox per scenario under `.vapor/e2e/`, and ends every
-scenario by comparing the two trees. It never touches `~/.vapor`,
-installs no host services, and uses no network. `--only Sxx` runs one
-scenario. Run the plain form locally; the macOS CI job runs `--full`,
+The end-to-end suite drives the real `vapor` and `vapord` binaries
+black-box, one disposable sandbox per scenario under `.vapor/e2e/`, and
+ends every scenario by comparing the two trees. It never touches
+`~/.vapor`, installs no host services, and uses no network. The macOS CI
+job runs `--full`,
 which additionally installs a real LaunchAgent and is meant for
 disposable runners. Full process:
 [`docs/development/e2e-verification.md`](docs/development/e2e-verification.md).

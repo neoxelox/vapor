@@ -81,9 +81,11 @@ says "design first" has more than one good answer: it goes through the
       on 2026-12-29: the app tests run on throwaway Macs of GitHub after a trial, a commit runs
       no test on the Mac, the daemon tells the app what changed, and the large random search is a
       fixed step between releases. The Google Drive tests stay off GitHub, because its logs are
-      public, and a check looks for private words before each upload. Done when the spec has the
-      owner's decisions, a pull request is green in about 12 minutes, a release takes about 95
-      minutes, and the list of all tests is the same before and after. 2026-12-29.
+      public, and a check looks for private words before each upload. The decisions and what is
+      built are in `docs/specs/2026-12-27-fast-tests.md`: a commit runs no test, and no full
+      local run comes before a pull request. Done when a pull request is green in about 12
+      minutes, a release takes about 95 minutes, and the list of all tests is the same before
+      and after. 2026-12-29.
 - [ ] P-345 (improvement) Design with the owner, and build, updates from inside Vapor (owner,
       2026-12-26). It comes in `1.0.0-alpha.4`, after the repairs and the faster releases of
       `1.0.0-alpha.3` (owner, 2026-12-29). A button in the app finds the newest version,

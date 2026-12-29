@@ -1,6 +1,6 @@
 ---
 name: vapor-e2e
-description: Runs Vapor's Tier E2E verification (the real `vapor` and `vapord` binaries, black-box through the CLI, one disposable sandbox per scenario under the repo-local `.vapor/e2e/`) through the `tools/e2e` harness, as the scripted suite, a single scenario, or a manual sandbox with a live daemon; and adds a scenario for new behaviour. Use after a feature or fix that changes daemon- or CLI-observable behaviour once `./scripts/test.sh` passes and before committing; to watch a feature work or reproduce a bug in the real product; or when a scenario must be written or a known gap flipped. Runs on the host it is built on: macOS and Linux run the daemon scenarios, and Windows skips them until its native traits ship.
+description: Runs Vapor's Tier E2E verification (the real `vapor` and `vapord` binaries, black-box through the CLI, one disposable sandbox per scenario under the repo-local `.vapor/e2e/`) through the `tools/e2e` harness, as the scripted suite, a single scenario, or a manual sandbox with a live daemon; and adds a scenario for new behaviour. Use after a feature or fix that changes daemon- or CLI-observable behaviour, before its pull request opens; to watch a feature work or reproduce a bug in the real product; or when a scenario must be written or a known gap flipped. Runs on the host it is built on: macOS and Linux run the daemon scenarios, and Windows skips them until its native traits ship.
 license: GPL-3.0-only
 ---
 
@@ -28,8 +28,9 @@ Full process doc: `docs/development/e2e-verification.md`. Policy:
 ## When to use me
 
 - After a feature or bug fix that changes behavior observable through
-  the daemon or CLI: run the suite after Tier 1 passes and before
-  committing.
+  the daemon or CLI: run the scenarios that the change adds or changes,
+  by name, before the pull request opens. GitHub runs the whole suite
+  for the pull request.
 - While developing: run the one scenario that covers the change, or
   poke at a manual sandbox.
 - Not needed for doc-only, UI-only, or test-only changes.

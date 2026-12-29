@@ -252,7 +252,7 @@ See `.env.example` for the available `VAPOR_*` environment variables used by app
 
 ### Scripts
 
-Every workflow goes through a script under `scripts/`, never a raw `cargo` or `swift` command. The ones you run on every change, in this order:
+Every workflow goes through a script under `scripts/`, never a raw `cargo` or `swift` command. GitHub runs all of them for a pull request, so on your machine you run the parts that your change touches (`CONTRIBUTING.md`):
 
 - Format both stacks: `./scripts/format.sh`
 - Lint both stacks: `./scripts/lint.sh` (needs `cargo install cargo-deny --locked` and a connection: it checks the dependencies against the RustSec advisories)

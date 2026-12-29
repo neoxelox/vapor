@@ -7,11 +7,12 @@ expectations, and discipline rules.
 ## Why testing matters here
 
 Vapor is coded autonomously. The coding agent's feedback loop is
-whatever `./scripts/test.sh` tells it. If tests are slow, flaky, or
+whatever the tests tell it, on its machine for the ones of the change
+and on GitHub for all of them. If tests are slow, flaky, or
 miss the invariants that matter, the agent loses signal and regresses
 silently. So:
 
-- Tests must be **fast** enough that the agent runs them every change.
+- Tests must be **fast** enough that every pull request runs them all.
 - Tests must be **deterministic** so a failure means a bug, never "try
   again".
 - Tests must cover **real behavior**, not trivial restatements of
@@ -641,10 +642,11 @@ against the dedicated test account, with the harness as the other
 device. It is a leg of `./scripts/release.sh` and the check for a
 change to the Drive provider. It never runs in CI.
 
-Required after Tier 1 passes for any feature or fix that changes
-behavior a user would observe through the daemon or CLI; when a change
-adds e2e-observable behavior, the harness gains a scenario for it in
-the same change set. Full process, scenario catalog, and extension
+Required for any feature or fix that changes
+behavior a user would observe through the daemon or CLI: the contributor
+runs the scenarios of the change by name, and the pull request runs all
+of them. When a change adds e2e-observable behavior, the harness gains a
+scenario for it in the same change set. Full process, scenario catalog, and extension
 discipline: `docs/development/e2e-verification.md`; policy summary:
 `AGENTS.md §9.8`.
 
@@ -888,9 +890,10 @@ its log before you change the test. These differences come back:
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so
   a cold cache cannot fail the budget and a warm one cannot hide a slow
-  test. A commit runs the part of Tier 1 that it changes
-  (`./scripts/test.sh --changed`): the tests of the changed crates, and
-  not of the crates that use them, which the lint compiles. Each test
+  test. A commit compiles the tests of what it changes and runs none.
+  `./scripts/test.sh --changed` runs, when a contributor asks for it, the
+  tests of the changed crates, and
+  not of the crates that use them, which only compile. Each test
   that reads a file outside its own crate has a rule in
   `scripts/parts.sh`, so a change of that file runs it.
 - **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each,
@@ -904,8 +907,8 @@ its log before you change the test. These differences come back:
   faults, and throttle walks, on macOS and Linux runners.
 - **Tier E2E**: `scripts/e2e.sh`, at the end of every `test.yml`
   OS job (every PR; part of the required `test` check on `main`).
-  Also part of the local contributor validation loop for
-  runtime-affecting changes (`AGENTS.md §9.8`). Runs the shipped
+  For a runtime-affecting change the contributor also runs the scenarios
+  of the change locally, by name (`AGENTS.md §9.8`). Runs the shipped
   binaries sandboxed under `.vapor/e2e/`; scenarios run one per core,
   or three per core on a virtual Mac, in their own sandboxes. On a
   twelve-core Mac the default suite takes about the length of its

@@ -388,8 +388,8 @@ t3_thread_launch({
   is open does not count. The owner also sets how many stages can be
   open in total (owner, 2026-11-29). Propose both numbers in the
   approval card of the plan. With no limit, three workers build. Each
-  worker builds the workspace in its own checkout and runs the
-  validation ladder on the same machine, every push to an open PR
+  worker builds the workspace in its own checkout on the same
+  machine, every push to an open PR
   starts the nine jobs of CI, and all the workers use the usage of one
   account.
 
@@ -481,9 +481,10 @@ Include:
 6. local run isolation (below);
 7. the owner's request for the PR: the sentence of the approval
    card, the owner's reply, word for word, and its date. Then: "Open
-   the PR with `vapor-pr` when the stage is complete and `format`,
-   `lint`, `test`, and, when the stage needs it, `e2e` were green one
-   time. The long runs that the stage needs (Tier VM, a soak, `perf`,
+   the PR with `vapor-pr` as soon as the stage is complete, its commit
+   passed the hook, and the tests and scenarios that it adds or changes
+   were green by name. Run no full `lint`, `test`, or `e2e` on the
+   machine: GitHub does (owner, 2026-12-29). The long runs that the stage needs (Tier VM, a soak, `perf`,
    a check with the Google Drive test account) start after the PR
    opens, next to CI and the review. The request covers this one PR
    and the pushes of its branch. Every push to an open PR starts the
@@ -512,8 +513,9 @@ are shared, and the brief says so:
   Drive is a build job (coordinator, 2026-12-25). So the workers need no
   queue script. A job
   that waits names the one it waits for. That is "queued", not "blocked".
-  A commit checks only what it changes, and the full lint and tests run
-  one time before the pull request opens. More workers do not build
+  A commit checks and compiles only what it changes and runs no test, and
+  GitHub runs the tests of the pull request (owner, 2026-12-29). So the
+  workers do not wait for each other's tests. More workers do not build
   faster, so plan with that. A worker has one heavy job at a time in the
   queue, and uses the scripts and no raw `cargo` or `swift`. After a
   restart of the Mac or of the session, no heavy job starts before your
@@ -596,8 +598,8 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
      the Tier VM screenshots with Markdown image syntax and absolute paths:
      ![before](/abs/path.png). Never only link them. A picture shows a guest only.
      List what the owner must judge: you verify behaviour, never the look.
-  5. **Evidence:** each script of the validation ladder and its last line, the
-     scenarios that you added, and the review: the model, each finding, its verdict.
+  5. **Evidence:** each test and scenario that you ran and the last line of its
+     script, the checks of the PR, the scenarios that you added, and the review: the model, each finding, its verdict.
   6. **Not done / risks:** anything skipped, deferred or uncertain, and the tasks
      that you added.
   7. **PR:** the link, and the GitHub state.
@@ -661,8 +663,8 @@ worker's claim is not evidence. Check it.
   exception is the false line under `docs/` in the Coordination block.
 - **Check every PR when it opens:**
   - read the diff against the brief, the spec, and the contracts list;
-  - check that the local ladder that `vapor-validate` asks for really
-    ran and passed (the PR body, the scenario output), and that a new
+  - check that the tests and scenarios of the change really ran and
+    passed (the PR body, the scenario output), and that a new
     scenario covers each new behaviour;
   - check the documentation duties of `vapor-docs`: one `CHANGELOG.md`
     line, the tasks closed, each related finding inside the changed
