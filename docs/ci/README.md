@@ -19,7 +19,7 @@ triggers them, and which ones gate a release.
 ## Documents
 
 - `overview.md`: workflow catalog (`lint.yml`, `test.yml`, `build.yml`,
-  `perf.yml`, `soak.yml`, `search.yml`, `release.yml`), triggers (`pull_request`,
+  `perf.yml`, `soak.yml`, `search.yml`, `prove.yml`, `release.yml`), triggers (`pull_request`,
   `push` to `main`, `workflow_call`, `workflow_dispatch`, `v*` tags),
   toolchain defaults (`macos-latest`,
   latest-stable Xcode/Swift, stable Rust), pinned CI action versions,
@@ -44,14 +44,14 @@ Testing runs in five tiers. Authoritative definition:
   5 minutes per OS on CI for the run; the script builds first and
   does not count the compiler.** If a change pushes this past the
   budget, split slow tests out to Tier 2 or make them faster.
-- **Tier 2**: `perf.yml` (release gate, invoked by `release.yml`, and
+- **Tier 2**: `perf.yml` (release gate, invoked by `prove.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). The property
   tests at 4 000 cases each, one soak cell against the release
   profile with the SLO checks on its report, and the latency suite
   with each figure against the budget of the runner's class; in a job
   of its own, each fuzz target under libFuzzer for five minutes.
   **Not a PR gate.**
-- **Tier S**: `soak.yml` (release gate, invoked by `release.yml`, and
+- **Tier S**: `soak.yml` (release gate, invoked by `prove.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). Six soak cells on
   macOS and Linux, each 45 minutes against the real binaries. Five are
   seeded churn across sync modes, loads, faults, and throttle walks (the

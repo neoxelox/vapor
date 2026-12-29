@@ -3236,17 +3236,17 @@ Vapor's trash off, such a file is gone at once.
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
-- [ ] TR-32 (test) Run `./scripts/perf.sh` with no provider as a leg of
-      `./scripts/release.sh`, before the leg of the scenarios. The gate runs
-      only the Google Drive cases of it. The property tests at 4 000
-      cases, the whole table of what both sides did at one folder, and the
-      soak cell of `perf.sh` run in CI, after the tag is pushed, and a pushed tag
-      does not move. So the tag `v1.0.0-alpha.1` has no release: that
-      table was red in its run, after a gate with no red leg. With no
-      `--budgets` the leg gates none of its latency figures, and it needs
-      no link. Done when a gate runs the leg, a red part of it ends the
-      gate, and `docs/operations/release-process.md` names it in the list
-      of the legs. 2026-12-27.
+- [ ] TR-35 (ci) Let the answer of `scripts/proof.sh` count. In its
+      first form the tag only writes down whether a run of `prove.yml`
+      tested its tree, and then it tests again. After one release where the
+      answer was right, `COUNTS` in `.github/workflows/release.yml` becomes
+      `true`. Right means: a yes names a run of `prove.yml` on the tree of
+      the tag, and the tests at that tag are green too. Done when a tag
+      with such a run builds its package with no second test,
+      `./scripts/version.sh tag` refuses a tree with no such run, and
+      `docs/ci/overview.md`, `docs/ci/required-checks.md`,
+      `docs/operations/release-process.md`, and the skill `vapor-release`
+      no longer say that the answer does not count. 2026-12-27.
 
 ## Backlog
 

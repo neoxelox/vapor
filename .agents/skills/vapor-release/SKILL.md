@@ -121,7 +121,9 @@ pull request, like every other commit (owner, 2026-12-05).
 2. `./scripts/release.sh` on that commit. When it stops for a cause
    outside Vapor, `./scripts/release.sh --resume` goes on at the leg that
    stopped, on the same tree and within 12 hours.
-3. `git push origin refs/heads/release/v<version>:refs/heads/release/v<version>`.
+3. `git push origin refs/heads/release/v<version>:refs/heads/release/v<version>`,
+   then `gh workflow run prove.yml --ref release/v<version>`: every test of
+   GitHub, about two hours. It has to be green before the tag.
 4. The pull request, title `release: v<version>`, label `release`. The
    nine checks run on it. A red check stops the release as a red gate
    does: close the pull request and delete the branch. It merges as a
@@ -132,7 +134,9 @@ pull request, like every other commit (owner, 2026-12-05).
    without ` (#N)`; it holds `VERSION`; no later commit of `main`
    changed `VERSION`; its tree is the tree of the local
    `release/v<version>`; and the tag exists on neither side.
-6. `git push origin refs/tags/v<version>`: the tag alone.
+6. `./scripts/proof.sh v<version>` prints the run that tested this tree.
+   "not proved" stops the release here.
+7. `git push origin refs/tags/v<version>`: the tag alone.
 
 When the tree differs, something else reached `main` before the merge.
 The tag step refuses and prints the two steps of the one override: run
@@ -147,15 +151,17 @@ this flow: the release branch and the tag. Nothing else.
 
 The tag triggers `release.yml`: preflight (tag format, `VERSION` match,
 ancestry on `main`, the subject of the release commit, the changelog
-section, and `./scripts/rollback.sh`: every published release still
-holds its installers), then `lint`, `test`, `perf`, and `soak` as
-reusable workflows, then one `package (<platform>)` job per shipping
+section, `./scripts/rollback.sh`: every published release still holds its
+installers, and `./scripts/proof.sh`: whether `prove.yml` tested this
+tree), then `prove.yml` with `lint`, `test`, `perf`, and `soak`. Later a
+yes of `proof.sh` leaves them out. For now it is only written down
+(`COUNTS` in the file). Then one `package (<platform>)` job per shipping
 platform, each of which pauses for its environment's required reviewer
 before the signing certificate is imported, then `publish`, which
 assembles the draft release from every platform's assets and compares it
 with its `Checksums.txt`. A person publishes the draft. The soak is the
-long leg: ten cells of 45 minutes side by side on macOS and Linux
-runners, so the gates take about an hour. A paused run is not a broken
+long leg: six cells of 45 minutes on macOS, three at one time, and six on
+Linux, so the tests take about two hours. A paused run is not a broken
 run. Signing follows the tag on every platform: a stable tag refuses to
 package without the platform's signing secrets, a prerelease tag ships
 unsigned when none is configured. On macOS the material is two

@@ -56,7 +56,7 @@ reports any more blocks every merge until an admin bypasses it.
 
 Release-only gates:
 
-- `lint`, `test`, `perf`, and `soak` are reusable workflows invoked by `release.yml` for versioned releases.
+- `lint`, `test`, `perf`, and `soak` are reusable workflows that `prove.yml` calls for a release, and `release.yml` calls `prove.yml`.
 - `perf` and `soak` are not pull-request required status checks.
 
 ### Ruleset configuration
@@ -202,14 +202,14 @@ to scripts.
   - macOS only: `./scripts/build.sh package`, then
     `apps/macos/scripts/verify-package.sh --install`
 - Perf workflow (`.github/workflows/perf.yml`)
-  - triggers: `workflow_call` from `.github/workflows/release.yml`, `workflow_dispatch`
+  - triggers: `workflow_call` from `.github/workflows/prove.yml`, `workflow_dispatch`
   - runner matrix: `macos-latest` with the host class `github-macos-arm64` (a platform joins when its class has measured budgets)
   - cell shape via env: `VAPOR_PERF_SOAK_DURATION` (default `12m`), `VAPOR_PERF_SOAK_SEED` (default `11`)
   - cases for each property via env: `VAPOR_PERF_PROPERTY_CASES` (default `4000`)
   - input `rounds` (default `1`): more than one measures budgets and gates no latency figure
   - `./scripts/perf.sh --budgets <host class> --rounds <rounds>`, with `--supervisor` from the macOS entry of the matrix (the supervisor case installs a real service, which only a GitHub-hosted runner may do)
 - Soak workflow (`.github/workflows/soak.yml`)
-  - triggers: `workflow_call` from `.github/workflows/release.yml`, `workflow_dispatch`
+  - triggers: `workflow_call` from `.github/workflows/prove.yml`, `workflow_dispatch`
   - runner matrix: `macos-latest` × six cells, `ubuntu-latest` × six (the `mixed` cell without the disk-full fault, which needs a disk image); a run by hand can choose one system with the input `systems`, and one cell with `cell`
   - `./scripts/soak.sh`, one cell per matrix entry
 - Search workflow (`.github/workflows/search.yml`)
@@ -217,11 +217,14 @@ to scripts.
   - up to 18 `ubuntu-latest` machines at the same time, up to 300 minutes each
   - inputs: `minutes`, `machines`, `seed`, `orders` (for each seed), `red_again` (each program that was ever red, and no new seeds), `faults` (one in this many writes gets no answer), `strict`
   - `./scripts/perf.sh --search`
+- Prove workflow (`.github/workflows/prove.yml`)
+  - triggers: `workflow_dispatch` with no inputs, `workflow_call` from `.github/workflows/release.yml`
+  - calls `lint`, `test`, `perf`, and `soak` (once for Linux, once for macOS with three cells at one time) in parallel, each with `fresh`: no cache
 - Release workflow (`.github/workflows/release.yml`)
   - trigger: pushed `v*` tags
-  - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, and the assets of every published release (`./scripts/rollback.sh`)
-  - calls `lint`, `test`, `perf`, and `soak` in parallel
-  - `package (<platform>)` declares `needs: [preflight, lint, test, perf, soak]`, one matrix entry per shipping platform (`macos` on `macos-latest` under `release-macos` today), `./scripts/build.sh package`, the installer checked and installed on the runner (`verify-package.sh --install`), assets uploaded as the `release-<platform>` artifact
+  - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, and the assets of every published release (`./scripts/rollback.sh`), and looks for a run of `prove.yml` on this tree (`./scripts/proof.sh`)
+  - calls `prove` when there is no such run, and for now also when there is one: `COUNTS` in the file is `false`
+  - `package (<platform>)` declares `needs: [preflight, prove]` and starts when `prove` is green, or was left out because `preflight` found that run; one matrix entry per shipping platform (`macos` on `macos-latest` under `release-macos` today), `./scripts/build.sh package`, the installer checked and installed on the runner (`verify-package.sh --install`), assets uploaded as the `release-<platform>` artifact
   - `publish` declares `needs: [preflight, package]`, downloads every platform's assets, writes `Checksums.txt`, `gh release create/edit/upload` on a draft, then `./scripts/rollback.sh --draft <tag>`
 
 ## Local parity command set

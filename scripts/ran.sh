@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Sourced by scope.sh. What GitHub's own entry of a run says about the work
-# that the run did.
+# Sourced by scope.sh and proof.sh. What GitHub's own entry of a run says
+# about the work that the run did.
 #
 #   vapor_parts_of_job <workflow> <macos | linux | windows>
 #       The jobs that do the work of the check `<workflow> (<runner>)`, one
@@ -45,6 +45,11 @@ vapor_work_of() {
         "Install it and check the CLI on the PATH (macOS)"
       ;;
     build:linux | build:windows) printf '%s\n' "Run build" ;;
+    # The name of the first one says that the budgets judged the figures:
+    # a run that measures budgets gives that step another name.
+    perf:macos) printf '%s\n' "Run performance gate" ;;
+    fuzz:linux) printf '%s\n' "Run the fuzz targets" ;;
+    soak:macos | soak:linux) printf '%s\n' "Run soak cell" ;;
     *) return 1 ;;
   esac
 }
