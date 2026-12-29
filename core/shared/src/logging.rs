@@ -107,6 +107,8 @@ impl StructuredLogger {
     }
 
     pub fn log(&self, level: LogLevel, message: &str, metadata: &[(&str, String)]) {
+        #[cfg(feature = "id-guard")]
+        given_out::check(message, metadata);
         if level < self.min_level {
             return;
         }
@@ -242,6 +244,49 @@ fn reopen_truncated(path: &std::path::Path) -> std::io::Result<File> {
         .write(true)
         .truncate(true)
         .open(path)
+}
+
+/// The ids that a Google Drive of a test gave out. An id opens a shared
+/// folder, so no line of a log holds one. The logger of a test program looks at
+/// each line of each thread, also at one below the level that it writes, and
+/// ends the program at the first id: a panic in a worker would only look like
+/// a request that failed.
+#[cfg(feature = "id-guard")]
+pub mod given_out {
+    use std::collections::HashSet;
+    use std::io::Write as _;
+    use std::sync::{Mutex, PoisonError};
+
+    static IDS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+    pub fn note(id: &str) {
+        let mut ids = IDS.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.get_or_insert_default().insert(id.to_string());
+    }
+
+    /// The first id in `line`, as a word of its own.
+    pub fn find(line: &str) -> Option<String> {
+        let ids = IDS.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_in_an_id =
+            |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_');
+        line.split(|letter| !is_in_an_id(letter))
+            .find(|word| ids.as_ref().is_some_and(|ids| ids.contains(*word)))
+            .map(str::to_string)
+    }
+
+    pub(super) fn check(message: &str, metadata: &[(&str, String)]) {
+        for text in std::iter::once(message).chain(metadata.iter().map(|(_, value)| value.as_str()))
+        {
+            if let Some(id) = find(text) {
+                // `eprintln!` of a test is shown at its end, which never comes.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "a line of the log holds the id {id}: {message} {metadata:?}"
+                );
+                std::process::abort();
+            }
+        }
+    }
 }
 
 pub struct GlobalComponentLogger {

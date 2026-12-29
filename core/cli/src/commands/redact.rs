@@ -18,6 +18,7 @@
 //! - the whole path in the reason of a folder whose ignore rules Vapor
 //!   cannot read, which says where its path ends, the same way;
 //! - each word with a path separator in it, the same way;
+//! - the id of a folder or a file in a cloud, by `<id>`;
 //! - each learned name where it stands alone in a sentence (a question
 //!   that names a file, an error that names it without its folder);
 //! - each ignore rule that is not one of the rules Vapor ships with.
@@ -235,7 +236,11 @@ impl Redactor {
             let key = &line[start + 1..value_start - 1];
             let value = &line[value_start..end];
             out.push_str(&line[start..value_start]);
-            if holds_a_path(key) {
+            // A log of an earlier version has the id of a file as `id`. In
+            // `vapor.json` and in an answer that is the one of a profile.
+            if holds_an_id(key) || key == "id" {
+                out.push_str(ID);
+            } else if holds_a_path(key) {
                 out.push_str(&redact_path(value));
             } else {
                 out.push_str(&self.sentence(value));
@@ -251,6 +256,7 @@ impl Redactor {
 
     fn json_under(&self, key: Option<&str>, value: &mut Value) {
         match value {
+            Value::String(text) if key.is_some_and(holds_an_id) => *text = ID.to_string(),
             Value::String(text) => {
                 let replaced = self.replace_exact(text);
                 *text = match key {
@@ -475,6 +481,16 @@ fn holds_a_path(key: &str) -> bool {
                 | "home"
                 | "volume_trash"
         )
+}
+
+/// What stands for an id of a cloud, which can open a shared folder.
+const ID: &str = "<id>";
+
+fn holds_an_id(key: &str) -> bool {
+    matches!(
+        key,
+        "identity" | "found_identity" | "synced_file_id" | "left_file_id"
+    )
 }
 
 /// Whether a `vapor.json` key holds ignore rules. A rule the user wrote
@@ -713,6 +729,30 @@ mod tests {
             .expect("value");
         let file_code = local_code.rsplit('/').next().expect("file");
         assert!(redacted.matches(file_code).count() >= 2, "{redacted}");
+    }
+
+    #[test]
+    fn an_id_of_a_cloud_is_in_no_report() {
+        let redactor = redactor();
+        // Earlier versions wrote these two lines.
+        for line in [
+            "1 [INFO] (vapord): Adopted the cloud root. cloud_root=/Vapor identity=1AbC-d_9",
+            "1 [INFO] (providers): Took an object back out of the trash. id=1AbC-d_9",
+        ] {
+            let redacted = redactor.log_line(line);
+            assert!(!redacted.contains("1AbC"), "{redacted}");
+            assert!(redacted.ends_with("=<id>"), "{redacted}");
+        }
+        let mut answer = serde_json::json!({
+            "id": "work", "evidence": {"side": "cloud", "found_identity": "1AbC-d_9"}
+        });
+        redactor.json(&mut answer);
+        assert_eq!(
+            answer,
+            serde_json::json!({
+                "id": "work", "evidence": {"side": "cloud", "found_identity": "<id>"}
+            })
+        );
     }
 
     #[test]

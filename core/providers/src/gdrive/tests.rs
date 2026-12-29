@@ -13505,12 +13505,9 @@ fn a_listing_that_stops_early_reports_no_second_file_of_a_name() {
     assert_eq!(entries[0].id.as_deref(), Some("first-id"));
     let warnings = crate::logging::seen::take_warnings();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    for left in ["second-id", "third-id"] {
-        let names_both = format!("synced_file_id=first-id left_file_id={left}");
-        assert!(
-            warnings.iter().any(|line| line.ends_with(&names_both)),
-            "{left}: {warnings:?}"
-        );
+    for line in warnings {
+        assert!(line.contains("path=x"), "{line}");
+        assert_eq!(vapor_shared::logging::given_out::find(&line), None);
     }
 }
 

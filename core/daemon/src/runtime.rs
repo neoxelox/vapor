@@ -573,17 +573,7 @@ fn probe_cloud_root(
             Taken::Yes => {
                 logging::info(
                     "Adopted the cloud root",
-                    &[
-                        ("cloud_root", cloud_root.to_string()),
-                        (
-                            "identity",
-                            if identity.is_empty() {
-                                "none".to_string()
-                            } else {
-                                identity.clone()
-                            },
-                        ),
-                    ],
+                    &[("cloud_root", cloud_root.to_string())],
                 );
                 Ok(identity)
             }
@@ -6053,7 +6043,7 @@ impl DaemonRuntime {
                 }
                 None => logging::warning(
                     "A cloud root probe carried out an answer that it did not carry",
-                    &[("identity", identity)],
+                    &[],
                 ),
             },
             CloudRootOutcome::Ready {

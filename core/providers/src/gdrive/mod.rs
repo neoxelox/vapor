@@ -3976,7 +3976,7 @@ impl GoogleDriveProvider {
                 self.cache_mapping(path, &kept.id);
                 self.forget_file(&file.id);
                 if !twins::is_a_young_pair(&kept, file, crate::time::wall()) {
-                    self.report_duplicate(path, &kept, file);
+                    self.report_duplicate(path, file);
                 }
                 Binding::Another
             }
@@ -4085,7 +4085,7 @@ impl GoogleDriveProvider {
 
     /// Says one time that a file shares its name with another one in
     /// the same folder and is left in the cloud.
-    fn report_duplicate(&self, path: &str, kept: &GdFile, left: &GdFile) {
+    fn report_duplicate(&self, path: &str, left: &GdFile) {
         let first_report = self
             .reported_duplicates
             .lock()
@@ -4094,11 +4094,7 @@ impl GoogleDriveProvider {
         if first_report {
             logging::warning(
                 "Two files in the cloud folder share one name; Vapor syncs the one that Google Drive made first. Rename one of them in Google Drive",
-                &[
-                    ("path", path.to_string()),
-                    ("synced_file_id", kept.id.clone()),
-                    ("left_file_id", left.id.clone()),
-                ],
+                &[("path", path.to_string())],
             );
         }
     }
@@ -4616,8 +4612,8 @@ impl GoogleDriveProvider {
             }
         }
         for left in &left_out {
-            if let Some((path, kept)) = by_name.get(&left.name) {
-                self.report_duplicate(path.as_str(), kept, left);
+            if let Some((path, _)) = by_name.get(&left.name) {
+                self.report_duplicate(path.as_str(), left);
             }
         }
         let sharing = left_out.iter().flat_map(|left| {

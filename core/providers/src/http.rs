@@ -2935,6 +2935,19 @@ mod scripted {
         hook: Mutex<Option<Hook>>,
     }
 
+    /// The logger of the test program refuses a line with one of them. A
+    /// short id of a test (`a`, `docs`) is a word of other lines too.
+    fn note_the_ids(body: &[u8]) {
+        let text = String::from_utf8_lossy(body);
+        for rest in text.split("\"id\":").skip(1) {
+            let id = rest.trim_start().strip_prefix('"');
+            let id = id.and_then(|id| id.split('"').next()).unwrap_or_default();
+            if id.len() > 5 && id.contains(['-', '_']) {
+                vapor_shared::logging::given_out::note(id);
+            }
+        }
+    }
+
     impl ScriptedHttpTransport {
         pub fn new() -> Self {
             Self::default()
@@ -2950,13 +2963,15 @@ mod scripted {
             body: impl Into<Vec<u8>>,
             headers: Vec<(String, String)>,
         ) {
+            let body = body.into();
+            note_the_ids(&body);
             self.responses
                 .lock()
                 .expect("scripted transport mutex")
                 .push_back(Ok(HttpResponse {
                     status,
                     headers,
-                    body: body.into(),
+                    body,
                 }));
         }
 
