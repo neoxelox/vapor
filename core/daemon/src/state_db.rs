@@ -6852,6 +6852,56 @@ impl DurableStateDb {
         )?)
     }
 
+    /// Puts the work at `folder` and under it off until `until`, for
+    /// `reason`. A row that has a reason of its own keeps it, and its time. So
+    /// does a scan: it is no work on one entry.
+    pub fn put_off_work_under(
+        &mut self,
+        folder: &Path,
+        until: SystemTime,
+        reason: &str,
+    ) -> Result<usize, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "UPDATE queue_intents SET available_at_ms = ?1, last_error = ?2
+                 WHERE state = ?3 AND kind <> ?4 AND available_at_ms < ?1
+                   AND (last_error IS NULL OR last_error = ?2)
+                   AND (path_text = ?5 OR (path_text >= ?6 AND path_text < ?7))",
+            )?
+            .execute(params![
+                system_time_to_millis(until)?,
+                sanitize_persisted_error(reason),
+                STATE_PENDING,
+                intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                path_to_text(folder)?,
+                lower,
+                upper
+            ])?)
+    }
+
+    /// Ends each wait for `reason`: the work is due now, with no reason left
+    /// on it.
+    pub fn wake_work_that_waits_for(
+        &mut self,
+        reason: &str,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "UPDATE queue_intents
+                 SET available_at_ms = MIN(available_at_ms, ?1), last_error = NULL
+                 WHERE state = ?2 AND last_error = ?3",
+            )?
+            .execute(params![
+                system_time_to_millis(now)?,
+                STATE_PENDING,
+                sanitize_persisted_error(reason),
+            ])?)
+    }
+
     /// Queues a walk of `folder` that waits until `at`, with `reason` on
     /// it from the start. The walk that is queued for the folder takes
     /// both, so the folder has one row.

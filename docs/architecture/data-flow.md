@@ -3182,7 +3182,12 @@ the request. No other intent is in work at, under, or above one of the
 two names: such work was planned on the index rows and on the cloud as
 they are, and it records its outcome by its own path. The move of a
 single file counts by the path that it takes its cloud object from
-too. No upload is on its way to the new name: it makes the folder in
+too. That work can be a large upload that takes an hour. One intent
+asks, and its answer stands for all that waits in the queue under the
+two names, except for work that waits for a reason of its own. It is put
+off together, and it is due again in the tick in which that work ends, or
+after 30 seconds when a restart or a pause came between. So it takes no
+turn from the uploads of other folders meanwhile. No upload is on its way to the new name: it makes the folder in
 the cloud, and a move to a name that is taken is refused. And the
 evidence still holds, read one more time. Where the provider has ids,
 a worker then looks at the cloud folder under the old name before the
