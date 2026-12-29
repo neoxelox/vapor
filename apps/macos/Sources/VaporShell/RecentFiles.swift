@@ -55,7 +55,6 @@ extension AppShellViewModel {
     guard seconds >= Self.momentSeconds else {
       return localized("time_just_now")
     }
-    let locale = Locale.display(language: state.effectiveLanguageCode)
     guard seconds < 24 * 3600 else {
       return timeAgo(date, now: now).capitalizedFirstLetter(locale)
     }
@@ -68,7 +67,7 @@ extension AppShellViewModel {
       return localized("time_just_now_inline")
     }
     let formatter = RelativeDateTimeFormatter()
-    formatter.locale = .display(language: state.effectiveLanguageCode)
+    formatter.locale = locale
     formatter.unitsStyle = .full
     formatter.dateTimeStyle = .named
     return formatter.localizedString(for: date, relativeTo: now)

@@ -56,10 +56,11 @@ extension AppShellViewModel {
       ?? (shown.syncState == .idle ? menuLastChangeText : nil)
     // The words of the daemon are in the tooltip.
     let reason = failure ?? shown.syncDetail ?? detail
+    let hint = [words.exact, detail == reason ? nil : reason].compactMap { $0 }
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
       .status: .init(
         title: shownMenuProfileID == nil ? statusLine : words.title, detail: detail,
-        hint: words.exact ?? (detail == reason ? nil : reason)),
+        hint: hint.isEmpty ? nil : hint.joined(separator: "\n")),
       .openVapor: .init(title: localized("menubar_open_vapor")),
       .quit: .init(title: localized("menubar_quit_vapor")),
     ]

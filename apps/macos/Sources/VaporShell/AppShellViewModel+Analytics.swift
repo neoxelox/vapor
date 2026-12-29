@@ -398,8 +398,6 @@ extension AppShellViewModel {
       .formatted(.list(type: .and, width: .narrow).locale(locale))
   }
 
-  private var locale: Locale { .display(language: state.effectiveLanguageCode) }
-
   /// Less than a second is no time that took nothing.
   private func duration(_ seconds: Double) -> String {
     localization.duration(seconds > 0 ? max(seconds, 1) : 0)

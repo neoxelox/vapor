@@ -4,10 +4,6 @@ import VaporCore
 /// The texts of the pages Help and Ignored, in the language of the app. A value
 /// that this build does not know shows as the CLI gives it.
 extension AppShellViewModel {
-  private var displayLocale: Locale {
-    Locale.display(language: state.effectiveLanguageCode)
-  }
-
   /// The pace of a profile; `nil` for a profile that does not run.
   public func paceLabel(_ throttle: Throttle?) -> String {
     guard let throttle else {
@@ -48,10 +44,10 @@ extension AppShellViewModel {
     }
     guard kbps >= 1_000 else {
       return localized(
-        "diagnostics_kbps_format", Int64(kbps).formatted(.number.locale(displayLocale)))
+        "diagnostics_kbps_format", Int64(kbps).formatted(.number.locale(locale)))
     }
     let mbps = (Double(kbps) / 1_000).formatted(
-      .number.precision(.fractionLength(0...1)).locale(displayLocale))
+      .number.precision(.fractionLength(0...1)).locale(locale))
     return localized("diagnostics_mbps_format", mbps)
   }
 
@@ -169,7 +165,7 @@ extension AppShellViewModel {
       sentences.append(
         localized(
           "diagnostics_failed_at_format",
-          failedAt.formatted(.dateTime.day().month().year().hour().minute().locale(displayLocale))
+          failedAt.formatted(.dateTime.day().month().year().hour().minute().locale(locale))
         ))
     } else if let nextAttemptMs = file.nextAttemptMs {
       let next = Date(timeIntervalSince1970: TimeInterval(nextAttemptMs) / 1_000)
@@ -177,7 +173,7 @@ extension AppShellViewModel {
         sentences.append(localized("diagnostics_next_try_due"))
       } else {
         let formatter = RelativeDateTimeFormatter()
-        formatter.locale = displayLocale
+        formatter.locale = locale
         formatter.unitsStyle = .full
         sentences.append(
           localized(

@@ -32,7 +32,9 @@ final class AppFixture {
     viewModel = AppShellViewModel(
       daemonLifecycleManager: DaemonLifecycleManager(
         launchAgentController: controller, loginItemController: loginItem),
-      configurationStore: store
+      configurationStore: store,
+      // The texts are the same on each Mac that runs the tests.
+      localizationStore: VaporLocalizationStore(device: Locale(identifier: "en_US"))
     )
   }
 

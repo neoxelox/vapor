@@ -383,7 +383,6 @@ extension AppShellViewModel {
   /// When a version changed, and its size. Two versions of one minute show
   /// the seconds.
   public func facts(of version: ConflictVersion, in question: OpenQuestion) -> String {
-    let locale = Locale.display(language: state.effectiveLanguageCode)
     var facts: [String] = []
     if let modifiedAt = version.modifiedAt {
       let sameMinute = question.versions.filter {

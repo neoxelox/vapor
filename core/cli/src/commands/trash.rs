@@ -1096,7 +1096,7 @@ impl EmptyPlace {
         };
         format!(
             "Delete {} item(s) ({}) from {place} for good? They cannot be restored after this.",
-            self.count,
+            vapor_shared::count_text(self.count as u64),
             vapor_shared::size_text(self.size_bytes)
         )
     }

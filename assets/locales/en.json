@@ -484,7 +484,7 @@
   "settings_trash": "Trash",
   "settings_trash_off": "Not kept",
   "settings_kept_days_one": "Kept for up to 1 day",
-  "settings_kept_days_format": "Kept for up to %lld days",
+  "settings_kept_days_format": "Kept for up to %@ days",
   "settings_help": "Help",
   "trash_settings_enabled": "Keep deleted files",
   "trash_settings_retention": "For up to",

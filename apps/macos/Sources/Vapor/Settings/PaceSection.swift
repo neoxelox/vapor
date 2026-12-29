@@ -44,7 +44,9 @@ struct PaceSection: View {
           row("diagnostics_still_written") {
             value(
               viewModel.itemsText(pace.filesStillWritten),
-              id: AccessibilityID.Diagnostics.stillWritten)
+              id: AccessibilityID.Diagnostics.stillWritten
+            )
+            .help(viewModel.exact(pace.filesStillWritten))
           }
         }
       } else {

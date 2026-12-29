@@ -170,7 +170,8 @@ extension AppShellViewModel {
         title: label(of: syncState, blockedFiles: blockedFiles),
         detail: cause == .cloudIsAway
           ? localized("headline_cloud_away", forKind: providerKind)
-          : localized("sync_state_files_cannot_sync_detail"))
+          : localized("sync_state_files_cannot_sync_detail"),
+        exact: blockedFiles.flatMap { localization.exact(Int64(clamping: $0)) })
     case .needsYou:
       return headlineForTheUser(cause, providerKind: providerKind)
     case .folderNotFound:
@@ -180,7 +181,8 @@ extension AppShellViewModel {
         return Headline(
           title: count == 1
             ? localized("headline_failed_one") : localized("headline_failed_format", Int64(count)),
-          detail: localized("headline_failed_detail"))
+          detail: localized("headline_failed_detail"),
+          exact: localization.exact(Int64(clamping: count)))
       }
       return words("sync_state_error")
     case .checking:

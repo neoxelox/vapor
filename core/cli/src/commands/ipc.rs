@@ -371,7 +371,8 @@ pub fn render_status(status: &StatusResponse) -> String {
     if status.mirror.reverts > 0 || status.mirror.deletes > 0 {
         rendered.push_str(&format!(
             "\nStrict mirror: {} reverts, {} deletes",
-            status.mirror.reverts, status.mirror.deletes
+            count_text(status.mirror.reverts),
+            count_text(status.mirror.deletes)
         ));
     }
     if let Some(notice) = &status.restart_required {
@@ -390,7 +391,8 @@ pub fn render_status(status: &StatusResponse) -> String {
         .sum();
     if ignored > 0 {
         rendered.push_str(&format!(
-            "\nIgnored: {ignored} path(s) on this device are not synced (vapor ignored lists them)"
+            "\nIgnored: {} path(s) on this device are not synced (vapor ignored lists them)",
+            count_text(ignored)
         ));
     }
     for profile in status.profiles.iter().filter(|p| p.sign_in_required) {
@@ -419,8 +421,8 @@ pub fn render_status(status: &StatusResponse) -> String {
             profile.run.state,
             constants::provider::display_name(&profile.provider),
             profile.sync_mode,
-            profile.queued,
-            profile.failed,
+            count_text(profile.queued),
+            count_text(profile.failed),
             if profile.suspended {
                 format!("; suspended: {}", profile.run.reason)
             } else if several && !profile.run.reason.is_empty() {
@@ -437,7 +439,8 @@ pub fn render_status(status: &StatusResponse) -> String {
 pub fn render_diagnostics(diagnostics: &DiagnosticsResponse) -> String {
     let counters = format!(
         "dropped watcher events: {}; suppressed echoes: {}",
-        diagnostics.dropped_events, diagnostics.suppressed_echoes
+        count_text(diagnostics.dropped_events),
+        count_text(diagnostics.suppressed_echoes)
     );
     if diagnostics.items.is_empty() {
         return format!("Nothing queued or in flight. {counters}");
@@ -453,13 +456,13 @@ pub fn render_diagnostics(diagnostics: &DiagnosticsResponse) -> String {
     );
     for item in &diagnostics.items {
         rendered.push_str(&format!(
-            "\n#{} [{}] {} {}: stage {} ({} ms), attempts {}{}{}",
+            "\n#{} [{}] {} {}: stage {} ({}), attempts {}{}{}",
             item.id,
             item.profile_id,
             item.action,
             item.path,
             item.stage,
-            item.elapsed_ms,
+            vapor_shared::duration_text(Duration::from_millis(item.elapsed_ms)),
             item.attempts,
             if item.reason.is_empty() {
                 String::new()
@@ -815,6 +818,40 @@ mod tests {
     }
 
     #[test]
+    fn no_text_has_a_count_that_a_person_reads_digit_by_digit() {
+        let many = 122_480;
+        let status = StatusResponse {
+            queued: many,
+            failed: many,
+            blocked: many,
+            mirror: vapor_ipc::MirrorCounts {
+                reverts: many,
+                deletes: many,
+            },
+            profiles: vec![vapor_ipc::ProfileStatus {
+                id: "home".to_string(),
+                queued: many,
+                failed: many,
+                ignored_paths: Some(many),
+                ..vapor_ipc::ProfileStatus::default()
+            }],
+            ..StatusResponse::default()
+        };
+        let diagnostics = DiagnosticsResponse {
+            schema_version: 5,
+            items: Vec::new(),
+            truncated: false,
+            dropped_events: many,
+            suppressed_echoes: many,
+        };
+        for text in [render_status(&status), render_diagnostics(&diagnostics)] {
+            assert!(text.contains("122k"), "{text}");
+            let longest = text.split(|letter: char| !letter.is_ascii_digit());
+            assert!(longest.map(str::len).max() < Some(6), "{text}");
+        }
+    }
+
+    #[test]
     fn render_diagnostics_explains_why_work_is_stuck() {
         let diagnostics = DiagnosticsResponse {
             schema_version: 5,
@@ -835,7 +872,7 @@ mod tests {
         };
         let rendered = render_diagnostics(&diagnostics);
         assert!(rendered.contains("#42 [default] upload /watch/big.bin"));
-        assert!(rendered.contains("stage retrying"));
+        assert!(rendered.contains("stage retrying (12 s)"), "{rendered}");
         assert!(rendered.contains("retry backoff active"));
         assert!(rendered.contains("dropped watcher events: 2; suppressed echoes: 5"));
     }

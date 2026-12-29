@@ -323,6 +323,9 @@ public final class AppShellViewModel: ObservableObject {
     Self.ignoreRuleLists.contains(where: hasUnsavedRules)
   }
 
+  /// For each number, size, time, and date that a view words itself.
+  public var locale: Locale { localization.locale }
+
   public func localized(_ key: String) -> String {
     localization.text(key)
   }

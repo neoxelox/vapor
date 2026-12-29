@@ -1473,7 +1473,7 @@ fn kept_lines(kept: &[Kept]) -> Vec<String> {
                 }
                 (words::KEPT_TRASH, None) => format!(
                     "the trash, {} item(s) ({}) in {path}",
-                    kept.items.unwrap_or_default(),
+                    vapor_shared::count_text(kept.items.unwrap_or_default() as u64),
                     vapor_shared::size_text(kept.size_bytes.unwrap_or_default())
                 ),
                 _ => format!("{path}, which is not a part of Vapor"),
@@ -1521,7 +1521,7 @@ fn question(found: &Found, report: &Report, options: &Options) -> String {
     if options.empty_trash && found.trash.items() > 0 {
         lines.push(format!(
             "The trash holds {} item(s) ({}). They cannot be restored after this.",
-            found.trash.items(),
+            vapor_shared::count_text(found.trash.items() as u64),
             vapor_shared::size_text(found.trash.size_bytes())
         ));
     }

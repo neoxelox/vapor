@@ -42,9 +42,7 @@ struct TrashRow: View {
 
   private var path: String { (item.originalPath as NSString).abbreviatingWithTildeInPath }
 
-  private var locale: Locale {
-    .display(language: viewModel.state.effectiveLanguageCode)
-  }
+  private var locale: Locale { viewModel.locale }
 
   private var size: String {
     Int64(clamping: item.sizeBytes).formatted(.byteCount(style: .file).locale(locale))

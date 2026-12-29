@@ -41,17 +41,21 @@ extension VaporLocalizedCatalog {
       amount /= 1_000
       key = next
     }
-    // Two digits say enough: "1.2M", and "12M".
+    // Two digits say enough: "1.2M", and "12M". The rounding is the one of
+    // `count_text`, and not the one of the format, where a tie can go down.
     let digits = amount.magnitude < 9.95 ? 1 : 0
+    let scale = digits == 1 ? 10.0 : 1
+    amount = (amount * scale).rounded() / scale
     let shown = amount.formatted(
       .number.precision(.fractionLength(0...digits)).locale(locale))
     return formatted(key, shown)
   }
 
+  /// Every digit, for a number that a person typed or watches.
+  public func whole(_ count: UInt64) -> String { count.formatted(.number.locale(locale)) }
+
   /// The whole number, for the tooltip of a count that is short.
   public func exact(_ count: Int64) -> String? {
     count.magnitude > Self.longestCount ? count.formatted(.number.locale(locale)) : nil
   }
-
-  var locale: Locale { Locale(identifier: effectiveLanguageCode) }
 }

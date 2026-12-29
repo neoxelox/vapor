@@ -6,17 +6,27 @@ public struct VaporLocalizedCatalog: Equatable, Sendable {
 
   private let values: [String: String]
   private let fallbackValues: [String: String]
+  /// `nil` is this Mac, as its settings are at the moment.
+  private let device: Locale?
 
   init(
     effectiveLanguageCode: String,
     availableLanguageCodes: [String],
     values: [String: String],
-    fallbackValues: [String: String]
+    fallbackValues: [String: String],
+    device: Locale? = nil
   ) {
     self.effectiveLanguageCode = effectiveLanguageCode
     self.availableLanguageCodes = availableLanguageCodes
     self.values = values
     self.fallbackValues = fallbackValues
+    self.device = device
+  }
+
+  /// For each number, size, time, and date of the app, so that two of them
+  /// next to each other never have another comma.
+  public var locale: Locale {
+    .display(language: effectiveLanguageCode, device: device ?? .current)
   }
 
   /// A text that names the cloud needs the profile that it is about: see
@@ -65,11 +75,16 @@ public struct VaporLocalizedCatalog: Equatable, Sendable {
 public final class VaporLocalizationStore {
   private let bundle: Bundle
   private let fileManager: FileManager
+  private let device: Locale?
 
+  /// A test gives a `device`, so that its texts do not depend on the region
+  /// of the Mac that runs it.
   public init(
     bundle: Bundle? = nil,
-    fileManager: FileManager = .default
+    fileManager: FileManager = .default,
+    device: Locale? = nil
   ) {
+    self.device = device
     self.bundle =
       bundle
       ?? VaporResourceBundle.resolve(
@@ -115,7 +130,8 @@ public final class VaporLocalizationStore {
       effectiveLanguageCode: selectedLanguageCode,
       availableLanguageCodes: availableLanguageCodes,
       values: selectedValues,
-      fallbackValues: fallbackValues
+      fallbackValues: fallbackValues,
+      device: device
     )
   }
 

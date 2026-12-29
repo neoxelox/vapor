@@ -168,9 +168,7 @@ struct ActivityView: View {
       titleID: AccessibilityID.Activity.message, detailID: AccessibilityID.Activity.messageDetail)
   }
 
-  private var locale: Locale {
-    .display(language: viewModel.state.effectiveLanguageCode)
-  }
+  private var locale: Locale { viewModel.locale }
 
   private var dayFormatter: DateFormatter {
     relativeFormatter(date: .full, time: .none)
