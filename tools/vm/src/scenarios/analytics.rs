@@ -7,6 +7,7 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, READ_TIMEOUT, STATUS_TIMEOUT, Scenario,
     Start,
 };
+use crate::scenarios::decisions::{resize_and_save, window_size};
 use crate::ui;
 
 const SIDEBAR_ANALYTICS: &str = "id=sidebar.analytics";
@@ -18,6 +19,15 @@ const STATISTICS: &str = "~/.vapor/state/statistics.sqlite";
 /// The head of a page, and the edge of a card with what is in it.
 const PAGE_HEAD: i64 = 60;
 const CARD_EDGE: i64 = 36;
+
+/// The button of a range, and the tile of a question.
+fn range(name: &str) -> String {
+    format!("id=analytics.range.{name}")
+}
+
+fn tile(question: &str) -> String {
+    format!("id=analytics.tile.{question}")
+}
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
@@ -52,8 +62,9 @@ fn give_every_day_numbers(ctx: &Ctx) -> Result<(), Failure> {
     ctx.vapor_ok("service start").map(drop)
 }
 
-/// Fails unless the card at `point` is whole in the window, with its own
-/// ground at both of its ends: nothing lies over it, and nothing cuts it.
+/// Fails unless the card of the step at `point` is whole in the window, with
+/// its own ground at each of its sides: nothing lies over it, and nothing cuts
+/// it.
 fn card_is_whole(ctx: &Ctx, point: [i64; 2], what: &str) -> Result<(), Failure> {
     ui::point_at(ctx.guest, point)?;
     let [x, y, width, height] = ctx
@@ -63,7 +74,13 @@ fn card_is_whole(ctx: &Ctx, point: [i64; 2], what: &str) -> Result<(), Failure> 
             None,
             READ_TIMEOUT,
             &format!("the card of {what}"),
-            ui::Node::is_on_screen,
+            // Not the one of the step before.
+            |card| {
+                card.is_on_screen()
+                    && card.area().is_ok_and(|[x, y, width, height]| {
+                        (x..=x + width).contains(&point[0]) && y + height <= point[1]
+                    })
+            },
         )?
         .area()?;
     let [left, top, wide, high] = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
@@ -73,12 +90,18 @@ fn card_is_whole(ctx: &Ctx, point: [i64; 2], what: &str) -> Result<(), Failure> 
         [x, y, width, height],
         [left, top, wide, high]
     );
-    // Two points over and next to its text.
-    for place in [x + 7, x + width - 8] {
+    // Next to its text, over it, and under it.
+    let middle = y + height / 2;
+    for place in [
+        [x + 2, middle],
+        [x + width - 3, middle],
+        [x + 8, y + 2],
+        [x + 8, y + height - 3],
+    ] {
         wait_until(
             READ_TIMEOUT,
-            &format!("the card of {what} to show at {place}"),
-            || super::places::is_dark_at(ctx, [place, y + 2]).unwrap_or(false),
+            &format!("the card of {what} to show at {place:?}"),
+            || super::places::is_dark_at(ctx, place).unwrap_or(false),
         )?;
     }
     Ok(())
@@ -87,22 +110,18 @@ fn card_is_whole(ctx: &Ctx, point: [i64; 2], what: &str) -> Result<(), Failure> 
 fn a_chart_says_its_value_whole(ctx: &mut Ctx) -> Result<(), Failure> {
     give_every_day_numbers(ctx)?;
     ctx.open_main_window()?;
-    let size = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
+    let size = window_size(ctx)?;
     let shown = ctx
         .app()
         .resize_window(MAIN_WINDOW, [1, 1])
         .and_then(|_| look_at_each_chart(ctx));
-    let restored = ctx
-        .app()
-        .resize_window(MAIN_WINDOW, [size[2], size[3]])
-        .map(drop);
-    shown.and(restored)
+    shown.and(resize_and_save(ctx, size))
 }
 
 fn look_at_each_chart(ctx: &mut Ctx) -> Result<(), Failure> {
     let window = Some(MAIN_WINDOW);
     ctx.app().click(SIDEBAR_ANALYTICS, window)?;
-    ctx.app().click("id=analytics.range.week", window)?;
+    ctx.app().click(&range("week"), window)?;
     let mut days = Vec::new();
     wait_until(READ_TIMEOUT, "Analytics to show seven days", || {
         days = ctx
@@ -120,16 +139,14 @@ fn look_at_each_chart(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     // This chart is at the lower right of its tile, next to the edge of the
     // window, and its last bar is 22 points wide there.
-    let tile = ctx.app().wait_for("id=analytics.tile.data", window)?;
-    let [x, y, width, height] = tile.area()?;
+    let [x, y, width, height] = ctx.app().wait_for(&tile("data"), window)?.area()?;
     card_is_whole(ctx, [x + width - 32, y + height - 30], "last-of-data")?;
     ctx.shot("last-of-data")?;
     // A guest is too young for a time from a save to the cloud, so these two
     // stand for the line and for the bars.
     // The line begins later than its chart: its first hours have no number.
     for (answer, ends) in [("impact", &["last"][..]), ("data", &["first", "last"])] {
-        ctx.app()
-            .click(&format!("id=analytics.tile.{answer}"), window)?;
+        ctx.app().click(&tile(answer), window)?;
         ctx.app().wait_for(BACK, window)?;
         let [x, y, width, _] = ctx.app().wait_for(PAGE, window)?.area()?;
         let middle = y + PAGE_HEAD + 180;

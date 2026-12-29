@@ -44,7 +44,7 @@ struct ContentView: View {
       }
     }
     .overlay(alignment: .topLeading) { sidebarButton }
-    .chartCards()
+    .chartCards(of: viewModel.openAnswer)
     .background { Color.vaporSurface.movesWindow() }
     // It has no size: a view of AppKit under the whole window hides the rows
     // of the sidebar from assistive tools that ask what is at a point.

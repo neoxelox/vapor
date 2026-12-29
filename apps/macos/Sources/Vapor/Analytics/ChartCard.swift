@@ -7,16 +7,23 @@ import VaporShell
 /// the next tile, the sidebar, and the edge of the page would cut it.
 struct ChartCard: Equatable {
   let text: String
+  /// The open answer that has the chart, `nil` for one on a page.
+  let answer: StatsSummary.Question?
   /// The step in its chart.
   let step: Anchor<CGRect>
 }
 
 private struct ChartCardKey: PreferenceKey {
-  static let defaultValue: ChartCard? = nil
+  static let defaultValue: [ChartCard] = []
 
-  static func reduce(value: inout ChartCard?, nextValue: () -> ChartCard?) {
-    value = value ?? nextValue()
+  static func reduce(value: inout [ChartCard], nextValue: () -> [ChartCard]) {
+    value += nextValue()
   }
+}
+
+extension EnvironmentValues {
+  /// The open answer that a view is a part of.
+  @Entry var answerOfCharts: StatsSummary.Question?
 }
 
 extension View {
@@ -28,13 +35,14 @@ extension View {
   /// This view has no chart. The window then asks none of its parts for a
   /// card, which in a long list are many.
   func hasNoCharts() -> some View {
-    preference(key: ChartCardKey.self, value: nil)
+    preference(key: ChartCardKey.self, value: [])
   }
 
-  /// Draws the cards of the charts in this view.
-  func chartCards() -> some View {
-    overlayPreferenceValue(ChartCardKey.self) { card in
-      if let card {
+  /// Draws the card of the chart under the pointer. `answer` is the one that
+  /// is open: a chart that fades out has the pointer still, and says nothing.
+  func chartCards(of answer: StatsSummary.Question?) -> some View {
+    overlayPreferenceValue(ChartCardKey.self) { cards in
+      if let card = cards.first(where: { $0.answer == answer }) {
         GeometryReader { proxy in
           CardLayout(thing: proxy[card.step]) {
             Text(card.text)
@@ -57,6 +65,7 @@ extension View {
 private struct PointerValue: ViewModifier {
   let steps: Int
   let text: (Int) -> String?
+  @Environment(\.answerOfCharts) private var answer
   @State private var place: Int?
 
   func body(content: Content) -> some View {
@@ -79,9 +88,9 @@ private struct PointerValue: ViewModifier {
               CGRect(x: CGFloat(place ?? 0) * width, y: 0, width: width, height: proxy.size.height))
           ) { step in
             guard let place, place < steps, let text = text(place) else {
-              return nil
+              return []
             }
-            return ChartCard(text: text, step: step)
+            return [ChartCard(text: text, answer: answer, step: step)]
           }
       }
     }

@@ -23,6 +23,7 @@ struct AnalyticsView: View {
           reading
         case .known(let answer, let summary):
           AnswerPage(viewModel: viewModel, question: question, answer: answer, summary: summary)
+            .environment(\.answerOfCharts, question)
         }
       } else {
         PageHeader(viewModel.localized("nav_analytics")) {

@@ -12,7 +12,7 @@ struct AfterAMoment<Sign: View>: View {
         sign.transition(.opacity)
       }
     }
-    .animation(Design.Motion.touch, value: takesLong)
+    .moves(Design.Motion.touch, with: takesLong)
     .task {
       try? await Task.sleep(for: .milliseconds(400))
       takesLong = !Task.isCancelled
@@ -46,7 +46,7 @@ struct WaitingRows: View {
       }
       .pageColumn()
     }
-    .frame(maxHeight: .infinity, alignment: .top)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .waits(label)
   }
 }
@@ -71,7 +71,7 @@ struct WaitingQuestion: View {
       }
       .pageColumn()
     }
-    .frame(maxHeight: .infinity, alignment: .top)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .waits(label)
   }
 }
