@@ -16,6 +16,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::Failure;
+use crate::process::InTurn;
 
 /// Scenarios run side by side, and their disks come and go one at a
 /// time. The system gives the number of a detached disk to the next one,
@@ -182,7 +183,7 @@ impl DiskImage {
                 name,
             ])
             .arg(&image_path)
-            .output()?;
+            .output_in_turn()?;
         drop(turn);
         if !create.status.success() {
             return Err(Failure::new(format!(
@@ -282,7 +283,7 @@ impl DiskImage {
             .arg("-mountpoint")
             .arg(&self.mount_point)
             .arg(&self.image_path)
-            .output()?;
+            .output_in_turn()?;
         if !attach.status.success() {
             return Err(Failure::new(format!(
                 "hdiutil attach failed: {}",
@@ -367,7 +368,7 @@ impl DiskImage {
                 .arg(&self.image_path))?;
             return Ok(devices.lines().next().map(|name| name.trim().to_owned()));
         }
-        let info = Command::new("hdiutil").arg("info").output()?;
+        let info = Command::new("hdiutil").arg("info").output_in_turn()?;
         if !info.status.success() {
             return Err(Failure::new(format!(
                 "hdiutil info failed: {}",
@@ -405,7 +406,7 @@ fn as_root(sudo: &str, command: &[&str]) -> Result<String, Failure> {
 
 /// What the command prints, or why it failed.
 pub(crate) fn run(command: &mut Command) -> Result<String, Failure> {
-    let output = command.output()?;
+    let output = command.output_in_turn()?;
     if !output.status.success() {
         return Err(Failure::new(format!(
             "{command:?} failed: {}",

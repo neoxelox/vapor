@@ -8,6 +8,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::Failure;
+use crate::process::InTurn;
 use crate::sandbox::Home;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,7 +79,7 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
-        let child = command.spawn().map_err(|error| {
+        let child = command.spawn_in_turn().map_err(|error| {
             Failure::new(format!(
                 "could not spawn {} for home {}: {error}",
                 match kind {
@@ -88,6 +89,7 @@ impl Daemon {
                 home.label
             ))
         })?;
+        crate::process::note_daemon(&home.dir, child.id());
         Ok(Self {
             label: home.label.clone(),
             kind,

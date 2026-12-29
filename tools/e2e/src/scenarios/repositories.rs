@@ -9,6 +9,7 @@ use std::process::Command;
 use vapor_shared::constants;
 
 use crate::host::Need;
+use crate::process::InTurn;
 use crate::sandbox::{Home, pin_home};
 use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
 use crate::{Failure, ensure};
@@ -83,7 +84,7 @@ impl<'a> Repository<'a> {
             // No upkeep of git starts by itself and changes files later.
             .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
             .args(args)
-            .output()?;
+            .output_in_turn()?;
         let said = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
