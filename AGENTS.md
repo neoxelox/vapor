@@ -1140,7 +1140,11 @@ The invariants behind them:
   merge, the tag. It does not authorize any other push. The owner's
   approval of a coordinator's plan (`vapor-coordinate`) asks for one
   PR for each stage of that project, the stages that the coordinator
-  adds later included, and for nothing else (owner, 2026-11-26).
+  adds later included, and for nothing else (owner, 2026-11-26), with one
+  addition: an agent that may push a branch may also push `<branch>-try`,
+  a second branch of the same change, only for a run of `./scripts/try.sh`.
+  It opens no pull request, and the agent removes it after the run (owner,
+  2026-12-29).
 - Never commit, rebase, or push on `main`. Every commit reaches `main`
   through a pull request, the release-prep commit too: it goes on a
   release branch, and its tag follows the merge (owner, 2026-12-05).
@@ -1247,8 +1251,9 @@ for what is already granted nor acts on what is not.
   also starts, steers, and stops the worker threads of its plan, after
   the owner approved the plan. A worker of that plan pushes the branch
   of its stage and opens its PR, also for a stage that the coordinator
-  added later (owner, 2026-11-26). The coordinator keeps its files
-  under `~/.coordinator/`.
+  added later (owner, 2026-11-26). An agent that may push a branch also
+  pushes and removes its `<branch>-try` for `./scripts/try.sh` (§10). The
+  coordinator keeps its files under `~/.coordinator/`.
 - Only when the owner asks for that specific action: push a branch,
   open a PR (the approval of a coordinator's plan asks for those of
   its stages, §10), cut or rehearse a release, use a cloud account
