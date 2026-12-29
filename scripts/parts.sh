@@ -126,7 +126,7 @@ vapor_parts_of() {
   case "$file" in
     # What the checks of a commit are made of.
     scripts/hooks.sh | scripts/lint.sh | scripts/test.sh | scripts/parts.sh | scripts/chains.sh | \
-      scripts/rust/lint.sh | scripts/rust/test.sh | scripts/rust/only.sh | scripts/rust/others.sh | scripts/rust/format.sh | \
+      scripts/rust/lint.sh | scripts/rust/test.sh | scripts/rust/only.sh | scripts/rust/format.sh | \
       scripts/swift/lint.sh | scripts/swift/test.sh | scripts/swift/resources.sh | \
       scripts/version.sh | scripts/tests/cases.sh) ;;
     scripts/tests/*.sh) name="${file##*/}"; echo "script ${name%.sh}"; known=true ;;

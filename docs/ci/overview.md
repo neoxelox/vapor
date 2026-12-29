@@ -226,25 +226,27 @@ jobs that run at the same time:
 
 | Job | Its steps, one after the other |
 |---|---|
-| `daemon (macos-latest)` | most tests of `vapor-daemon` (`./scripts/test.sh --daemon`), and those of the Mac app and the Tier VM driver (`--app`) |
-| `others (macos-latest)` | the tests of every other crate and a part of those of `vapor-daemon` (`./scripts/test.sh --others`), those with real exFAT and FAT32 cards (`./scripts/cards.sh`), then Tier E2E |
+| `daemon (macos-latest)` | the tests of `vapor-daemon` in two steps (`./scripts/test.sh --daemon`, then `--daemon-rest`) |
+| `others (macos-latest)` | the tests of every other crate (`--others`), those of the Mac app and the Tier VM driver (`--app`), those with real exFAT and FAT32 cards (`./scripts/cards.sh`), then Tier E2E |
 
-Which tests of the daemon move is a list of names in `scripts/rust/test.sh`
-(`DAEMON_TESTS_OF_THE_OTHERS`). `--others` runs what the list names, and
-`--daemon` leaves out the same names, so each test is in one of the two,
-whatever the list holds, and a new crate is in `--others`. A script test
+Which tests of the daemon are in the second step is a list of names in
+`scripts/rust/test.sh` (`REST_OF_THE_DAEMON`). `--daemon-rest` runs what the
+list names, and `--daemon` leaves out the same names, so each test is in one of
+the two, whatever the list holds. A new crate is in `--others`. A script test
 checks it. Each call of `test.sh` has the limit of 300 s for itself.
 
 GitHub's Mac runners differ a lot with the same tests. All the tests of the
 daemon took 129 to 211 s in eight runs of 2026-12-29, most of them about 205 s,
-and 328 s in another one. So a half that takes 180 s in most runs is too long
+and 328 s in another one. So a step that takes 180 s in most runs is too long
 for a slow runner, and one run says little. The line `Tier 1 ran in` of a run
-has the time. To shorten a half, move a name.
+has the time. To shorten a step, move a name.
 
-The price is a second compile of the test program of the daemon, about 55 s on
-a fast runner. The first job could hand its program over, but then the second
-one has to wait for a machine that may start minutes later: the five Macs of
-the account are often taken.
+The tests of the app stay before the end-to-end tests, in the same job. On
+2026-12-29 six runs had them in the other job, so that the two took about the
+same time. Four of the six were red: some calls of macOS for a disk image took
+20 s to 2 minutes, and scenarios missed their limits. None of the 23 other runs
+of the day with as many scenarios at a time was red for that. Why the tests of
+the app help is not known.
 
 The ruleset of `main` requires `test (macos-latest)`, which is a third job
 on Ubuntu that takes some seconds. It is green only when both parts are
@@ -442,13 +444,12 @@ where the answer was right, a change sets it to `true`.
   the drive of the workspace. A test that opens a state database in a
   temporary folder costs 0.25 to 0.5 s on the system drive of the
   runner, against about 0.01 s on Ubuntu, and Tier 1 has a budget of
-  300 s. On macOS both jobs give the Rust tests of Tier 1 a volume in
-  memory (`TMPDIR`), because most of the time of the daemon tests was the
-  disk of the runner: the writes of the state databases, and the flushes.
-  When the runner makes no such volume, the job says so and uses its disk.
-  Ubuntu and a contributor's machine keep the default, so the tests also
-  meet a real disk. Each job takes the volume away after these tests, because it holds up to
-  2 GiB of memory. Only the workflow makes this volume, and no script does.
+  300 s. On macOS the tests of the daemon get a volume in memory
+  (`TMPDIR`), because most of their time was the disk of the runner: the
+  writes of the state databases, and the flushes. When the runner makes no
+  such volume, the job says so and uses its disk. Ubuntu, the other macOS
+  job, and a contributor's machine keep the default, so the tests also meet
+  a real disk. The volume holds up to 2 GiB of memory. Only the workflow makes this volume, and no script does.
 - Flushes of the state database: the unit tests of the daemon make none
   (`synchronous = OFF` under `cfg(test)`). They live through no loss of
   power, and a process that ends loses nothing that it wrote. The tests
@@ -473,7 +474,7 @@ and the repository enforces `sha_pinning_required`:
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
   of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
   Rust key (`cargo-lint-`, and the same for `test` and `build`), the job
-  `daemon (macos-latest)` has `cargo-daemon-app-`, `others (macos-latest)` has
+  `daemon (macos-latest)` has `cargo-daemon-`, `others (macos-latest)` has
   `cargo-others-`, and the
   last two have one in the SwiftPM key (`spm-test-`, `spm-build-`), so
   they do not overwrite each other inside one release run. `lint` builds

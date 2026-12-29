@@ -7,22 +7,23 @@ export VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}"
 export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 
-# usage: test.sh [build | run [<crate>...] [-- <name>...]] [--daemon | --others]
+# usage: test.sh [build | run [<crate>...] [-- <name>...]] [--daemon | --daemon-rest | --others]
 #   build  compile the tests and run none
 #   run    run the tests (compiles what is missing), or only those of the
 #          crates, or only those with one of the names in theirs
 #   (none) both, in one step
-#   --daemon, --others
-#          the two halves, for two machines. --daemon has the tests of the
-#          daemon without those that DAEMON_TESTS_OF_THE_OTHERS names, and
-#          compiles that crate alone. --others has the named ones and the
-#          tests of every other crate, and compiles the workspace. A half is
-#          whole: it takes no crate and no name.
+#   --daemon, --daemon-rest, --others
+#          the three parts, for more than one machine or step. --daemon has the
+#          tests of the daemon without those that REST_OF_THE_DAEMON names,
+#          --daemon-rest has the named ones, and --others the tests of every
+#          other crate. Cargo compiles only the crates of the part, with a set
+#          of features that can differ from the one of the workspace. A part
+#          is whole: it takes no crate and no name.
 MODE="${1:-all}"
 case "$MODE" in
   build | run | all) ;;
   *)
-    echo "usage: $0 [build | run [<crate>...] [-- <name>...]] [--daemon | --others]" >&2
+    echo "usage: $0 [build | run [<crate>...] [-- <name>...]] [--daemon | --daemon-rest | --others]" >&2
     exit 2
     ;;
 esac
@@ -35,11 +36,11 @@ vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
 
 MANIFEST="$ROOT_DIR/Cargo.toml"
 
-# The tests of the daemon that run in the other half, so that the two take
-# about the same time. Each one is the start of the full name of tests. One
-# half runs what they name, and the other one leaves out the same names, so
-# each test is in one half, whatever the list holds.
-DAEMON_TESTS_OF_THE_OTHERS=(
+# The tests of the daemon that have a step alone, so that no step comes near its
+# limit on a slow machine. Each one is a part of the full name of tests. One
+# step runs what they name, and the other one leaves out the same names, so
+# each test is in one of the two, whatever the list holds.
+REST_OF_THE_DAEMON=(
   runtime::cloud_rename_tests::drive_model::a_
   runtime::cloud_rename_tests::put_back::
 )
@@ -48,8 +49,8 @@ crates=()
 names=()
 half=()
 runner=()
-if [[ " ${*:2} " == *" --daemon "* || " ${*:2} " == *" --others "* ]] && [[ $# -gt 2 ]]; then
-  echo "$0: $2 takes no other argument, because a half is whole" >&2
+if [[ " ${*:2} " =~ " --"(daemon|daemon-rest|others)" " ]] && [[ $# -gt 2 ]]; then
+  echo "$0: $2 takes no other argument, because a part is whole" >&2
   exit 2
 fi
 for argument in "${@:2}"; do
@@ -58,12 +59,15 @@ for argument in "${@:2}"; do
   elif [[ "$argument" == --daemon ]]; then
     half=(--package vapor-daemon)
     names=(--)
-    for name in ${DAEMON_TESTS_OF_THE_OTHERS[@]+"${DAEMON_TESTS_OF_THE_OTHERS[@]}"}; do names+=(--skip "$name"); done
+    for name in ${REST_OF_THE_DAEMON[@]+"${REST_OF_THE_DAEMON[@]}"}; do names+=(--skip "$name"); done
+  elif [[ "$argument" == --daemon-rest ]]; then
+    half=(--package vapor-daemon)
+    # With no name a test program runs everything. Every name has the empty one
+    # in it, so that one leaves out all.
+    names=(-- ${REST_OF_THE_DAEMON[@]+"${REST_OF_THE_DAEMON[@]}"})
+    [[ ${#names[@]} -gt 1 ]] || names+=(--skip "")
   elif [[ "$argument" == --others ]]; then
-    half=(--workspace)
-    list="'bash', '$ROOT_DIR/scripts/rust/others.sh'"
-    for name in ${DAEMON_TESTS_OF_THE_OTHERS[@]+"${DAEMON_TESTS_OF_THE_OTHERS[@]}"}; do list+=", '$name'"; done
-    runner=(--config "target.'cfg(all())'.runner=[$list, '--']")
+    half=(--workspace --exclude vapor-daemon)
   else
     crates+=("$argument")
   fi
