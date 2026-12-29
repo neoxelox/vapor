@@ -250,7 +250,10 @@ PR descriptions with their edit history, and comments.
 - Test fixtures use values that are obviously fake (`ya29.test`), never
   a realistic credential or a real file name from someone's sync root.
 - Before every commit and push, read the diff, the message, and the
-  branch name for the above. If something private is already pushed,
+  branch name for the above. The pre-push hook looks for the words of a
+  private list too, and so does `./scripts/words.sh file` for the text of
+  a pull request (owner, 2026-12-29). The list stays on the contributor's
+  machine: never commit it, and never print a word of it. If something private is already pushed,
   tell the owner at once; rewrite history only with the owner's
   approval.
 

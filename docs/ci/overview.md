@@ -129,8 +129,8 @@ takes:
 | Documents only: Markdown outside `.github/` and outside those targets, `docs/`, `.agents/`, `.claude/`, `LICENSE` (a test of the Rust workspace reads every file under `.github/`) | `docs` in `lint (ubuntu-latest)`; `skip` in the other eight |
 
 The classes of the files are in `scripts/parts.sh`. The check of a commit
-uses it too, in finer parts (`docs/development/runbook.md`, "Pre-commit
-hook").
+uses it too, in finer parts (`docs/development/runbook.md`, "Git
+hooks").
 
 - `full` runs every step. `docs` runs the text checks of lint
   (`./scripts/lint.sh docs`: the locale catalogs parse, the titles of
@@ -197,6 +197,9 @@ hook").
   `release.sh` either. Their fake `gh` is a shell script, which the
   Python of `rollback.sh` cannot start there. The release workflow runs
   `rollback.sh` on Linux, and the release gate needs a Mac.
+- Tier 1 on Windows does not run the test of `words.sh`, so nothing
+  checks that a push from Windows is searched for private words. A case
+  starts tens of git processes.
 - Tier 1 on Windows does not run the tests of `heavy.sh` and `parts.sh`.
   The lock for heavy jobs does nothing there, because that bash has no
   program that locks a file. The test of the commit check starts many

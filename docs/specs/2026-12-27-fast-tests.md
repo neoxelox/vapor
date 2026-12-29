@@ -101,6 +101,12 @@ Measured on 2026-12-27, unless a line says estimate.
   scripts or documents compiles nothing and waits for no other job. Before
   a pull request opens, a contributor runs the tests and the scenarios of
   the change by name.
+- **A check for private words (D11), 2026-12-29.** The hook of a push
+  refuses a commit, a message, an author, or a branch name with a word of
+  the list, and names the place and never the word.
+  `./scripts/words.sh file` does the same for a text, such as the one of a
+  pull request. It does not read the text in a picture yet, which the app
+  tests on GitHub (D5) need.
 
 ## Verification
 

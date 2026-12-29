@@ -183,7 +183,7 @@ fi
 source "$ROOT_DIR/scripts/chains.sh"
 vapor_side_by_side build ${steps[@]+"${steps[@]}"}
 if [[ "$no_run" == true ]]; then
-  echo "[test] compiled, and no test ran"
+  [[ ${#steps[@]} -eq 0 ]] || echo "[test] compiled, and no test ran"
   exit 0
 fi
 

@@ -18,33 +18,42 @@ fi
 if [[ "$HOOKS_DIR" != /* ]]; then
   HOOKS_DIR="$ROOT_DIR/$HOOKS_DIR"
 fi
-PRE_COMMIT_HOOK="$HOOKS_DIR/pre-commit"
-MARKER="# vapor-managed-hook: pre-commit"
 
 mkdir -p "$HOOKS_DIR"
 
+# A link can lead anywhere, so it is never ours, and one that leads nowhere
+# is there too.
+is_there() { [[ -e "$HOOKS_DIR/$1" || -L "$HOOKS_DIR/$1" ]]; }
+is_ours() { [[ -f "$HOOKS_DIR/$1" && ! -L "$HOOKS_DIR/$1" ]] && grep -qF "# vapor-managed-hook: $1" "$HOOKS_DIR/$1"; }
+
 if [[ "$MODE" == "uninstall" ]]; then
-  if [[ -f "$PRE_COMMIT_HOOK" ]] && grep -qF "$MARKER" "$PRE_COMMIT_HOOK"; then
-    rm -f "$PRE_COMMIT_HOOK"
-    echo "[hooks] removed vapor-managed pre-commit hook"
-  else
-    echo "[hooks] no vapor-managed pre-commit hook to remove"
-  fi
+  for name in pre-commit pre-push; do
+    if is_ours "$name"; then
+      rm "${HOOKS_DIR:?}/${name:?}"
+      echo "[hooks] removed vapor-managed $name hook"
+    else
+      echo "[hooks] no vapor-managed $name hook to remove"
+    fi
+  done
   exit 0
 fi
 
-if [[ -f "$PRE_COMMIT_HOOK" ]] && ! grep -qF "$MARKER" "$PRE_COMMIT_HOOK"; then
-  BACKUP="$PRE_COMMIT_HOOK.bak"
-  if [[ -e "$BACKUP" ]]; then
-    echo "[hooks] refusing to overwrite existing $PRE_COMMIT_HOOK; $BACKUP already taken"
+# Both before the first one changes, so a refusal changes nothing.
+for name in pre-commit pre-push; do
+  if is_there "$name" && is_there "$name.bak" && ! is_ours "$name"; then
+    echo "[hooks] refusing to overwrite existing $HOOKS_DIR/$name; $HOOKS_DIR/$name.bak already taken"
     echo "[hooks] move or delete one of those files and retry"
     exit 1
   fi
-  mv "$PRE_COMMIT_HOOK" "$BACKUP"
-  echo "[hooks] preserved existing pre-commit hook at $BACKUP"
-fi
+done
+for name in pre-commit pre-push; do
+  if is_there "$name" && ! is_ours "$name"; then
+    mv "$HOOKS_DIR/$name" "$HOOKS_DIR/$name.bak"
+    echo "[hooks] preserved existing $name hook at $HOOKS_DIR/$name.bak"
+  fi
+done
 
-cat >"$PRE_COMMIT_HOOK" <<'HOOK'
+cat >"$HOOKS_DIR/pre-commit" <<'HOOK'
 #!/usr/bin/env bash
 # vapor-managed-hook: pre-commit
 #
@@ -100,6 +109,23 @@ fi
 echo "All checks passed."
 HOOK
 
-chmod +x "$PRE_COMMIT_HOOK"
-echo "[hooks] installed pre-commit hook at $PRE_COMMIT_HOOK"
-echo "[hooks] runs: lint -> compile, and no test"
+cat >"$HOOKS_DIR/pre-push" <<'PUSH'
+#!/usr/bin/env bash
+# vapor-managed-hook: pre-push
+#
+# Installed by scripts/hooks.sh. Refuses a push that would publish a word
+# of the private list of this machine (scripts/words.sh).
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if [[ ! -f "$REPO_ROOT/scripts/words.sh" ]]; then
+  echo "[words] this branch has no scripts/words.sh: nothing was checked" >&2
+  exit 0
+fi
+exec "$REPO_ROOT/scripts/words.sh" push "$1"
+PUSH
+
+chmod +x "$HOOKS_DIR/pre-commit" "$HOOKS_DIR/pre-push"
+echo "[hooks] installed the pre-commit and the pre-push hook in $HOOKS_DIR"
+echo "[hooks] a commit runs: lint -> compile, and no test"
+echo "[hooks] a push runs: the check for private words"

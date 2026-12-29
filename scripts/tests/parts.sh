@@ -55,6 +55,7 @@ case_each_file_has_its_parts() {
   expect_parts M tools/vm/driver/Sources/main.swift driver
   expect_parts M apps/macos/scripts/package.sh "script heavy" "script installer" "script package"
   expect_parts M scripts/notes.sh "script heavy" "script notes"
+  expect_parts M scripts/words.sh "script heavy" "script words"
   expect_parts M scripts/soak.sh "script heavy"
   expect_parts M scripts/fuzz.sh "script heavy" "reader vapor-fuzz"
   expect_parts M scripts/tests/version.sh "script heavy" "script parts" "script version"
@@ -125,6 +126,9 @@ case_a_file_that_a_test_reads_runs_that_test() {
   grep -q '^core/daemon/src/decision_loss.rs' <<<"$included" || fail "found: $included"
   while IFS=$'\t' read -r source file; do
     runs_the_tests_of "$source" "$file"
+    # The file is a part of the build, and a commit compiles only for these.
+    vapor_has_part '(crate|everything)' "$(vapor_parts_of M "$file" "$CRATES")" ||
+      fail "a commit of $file compiles nothing, and $source includes it"
   done <<<"$included"
 
   found="$(cd "$ROOT_DIR" && git grep -l -E 'CARGO_MANIFEST_DIR.*\.\.|manifest_dir\.join\("\.\.' \
