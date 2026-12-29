@@ -1255,7 +1255,8 @@ case_no_job_chooses_among_the_tests() {
   # them in one on Linux.
   [[ "$calls" == "$(printf '%s\n' './scripts/cards.sh' './scripts/cards.sh --no-run' './scripts/e2e.sh' './scripts/e2e.sh --full' './scripts/e2e.sh --jobs 32' \
     './scripts/test.sh --app' './scripts/test.sh --daemon' './scripts/test.sh --daemon' './scripts/test.sh --daemon --no-run' \
-    './scripts/test.sh --daemon-rest' './scripts/test.sh --daemon-rest' './scripts/test.sh --others' './scripts/test.sh --others' \
+    './scripts/test.sh --daemon --no-run' './scripts/test.sh --daemon-rest' './scripts/test.sh --daemon-rest' \
+    './scripts/test.sh --daemon-rest --no-run' './scripts/test.sh --others' './scripts/test.sh --others' './scripts/test.sh --others --no-run' \
     './scripts/test.sh --others --no-run' './scripts/test.sh --scripts' './scripts/test.sh --suites' | sort)" ]] ||
     fail "the workflows call the tests in another way: $calls"
 }
@@ -1403,7 +1404,7 @@ Write the record of this pass"
     # A step whose condition never holds is left out, and the job is green. So
     # each step that runs something has the one condition that fits it, also
     # those that are no work.
-    in_the_file="$(awk -v os="$os" -v part="$part" '
+    in_the_file="$(no_work="$no_work" awk -v os="$os" -v part="$part" -v matrix="$key" '
       function fits(name, when) {
         if (name == "Add up the parts" || name == "Read what this job runs") return when == ""
         if (name == "Stop with no mode") return when == MODE "\047\047"
@@ -1415,15 +1416,18 @@ Write the record of this pass"
         if (name ~ /\(macOS\)$/) return when == MODE "\047full\047 && matrix.scope == \047full\047"
         return when == MODE "\047full\047"
       }
-      BEGIN { MODE = "steps.scope.outputs.mode == " }
+      BEGIN { MODE = "steps.scope.outputs.mode == "; no_work = ENVIRON["no_work"] }
       /^      - / { name = ""; when = ""; other = 0 }
       /^      - name: / { name = $0; sub(/^      - name: /, "", name) }
       /^        if: / {
         when = $0
         gsub(/^        if: (\$\{\{ (!cancelled\(\) && )?)?| \}\}$/, "", when)
-        # The jobs of a matrix share their steps, and some are for one of them.
-        other = match(when, / && matrix\.part == \047[a-z]+\047$/) && substr(when, RSTART) != " && matrix.part == \047" part "\047"
-        sub(/ && matrix\.part == \047[a-z]+\047$/, "", when)
+        # The jobs of a matrix share their steps, and some of the work is for one
+        # of them. What is no work is for each: a guard for one job would be none.
+        if (matrix != "" && index("\n" no_work "\n", "\n" name "\n") == 0) {
+          other = match(when, / && matrix\.part == \047[a-z]+\047$/) && substr(when, RSTART) != " && matrix.part == \047" part "\047"
+          sub(/ && matrix\.part == \047[a-z]+\047$/, "", when)
+        }
       }
       /^        run: / && !other {
         if (!fits(name, when)) name = name " [if: " when "]"
@@ -1449,9 +1453,9 @@ build build windows
 JOBS
 }
 
-# The keys that `scope` asks for are the ones that the steps write. SwiftPM
-# and the tests of the daemon have a cache on macOS only, and a key of Windows
-# ends before its hash.
+# The keys that `scope` asks for are the ones that the steps write. SwiftPM has a
+# cache on macOS only, the tests of the daemon have one there with the other
+# crates and one alone on Windows, and a key of Windows ends before its hash.
 case_the_list_of_the_caches() {
   local workflow system file asked written
   for workflow in lint test build; do
@@ -1460,9 +1464,9 @@ case_the_list_of_the_caches() {
       asked="$(sed -n "/VAPOR_SCOPE_CACHES: |/,/GH_TOKEN/s/^            $system-/-/p" "$file" | sort)"
       written="$(sed -n 's/^          key: \${{ runner.os }}//p' "$file" | sort -u)"
       case "$system" in
-        macOS) ;;
+        macOS) written="$(grep -vE '^-cargo-daemon-\$' <<<"$written")" ;;
         Linux) written="$(grep -vE '^-(spm|cargo-daemon)-' <<<"$written")" ;;
-        Windows) written="$(grep -vE '^-(spm|cargo-daemon)-' <<<"$written" | sed 's/\${{ hashFiles.*//')" ;;
+        Windows) written="$(grep -vE '^-(spm|cargo-daemon-and-crates)-' <<<"$written" | sed 's/\${{ hashFiles.*//')" ;;
       esac
       [[ -n "$asked" && "$asked" == "$written" ]] ||
         fail "$workflow.yml asks for other caches of $system than it writes: [$asked] and [$written]"

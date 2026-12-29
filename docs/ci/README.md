@@ -60,7 +60,7 @@ Testing runs in five tiers. Authoritative definition:
   phase. The sixth runs short stories of a person on two devices.
   **Not a PR gate.**
 - **Tier E2E**: `./scripts/e2e.sh` in `test.yml`, at the end of the
-  Linux job and of the job `others` on Windows and macOS, there with `--full` (every PR; part of the required
+  Linux job and of the job `others` on Windows and macOS, on macOS with `--full` (every PR; part of the required
   `test` check). Black-box run of the real `vapor` + `vapord` binaries
   in a sandbox under the repo-local `.vapor/e2e/`: the daemon
   scenarios run on macOS (FSEvents) and Linux (inotify) and skip by

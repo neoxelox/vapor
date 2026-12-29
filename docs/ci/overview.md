@@ -253,10 +253,11 @@ run before the end-to-end tests.
 
 Windows has two jobs too, because of its machines. They have different
 processors, and the tests keep them busy for 80 to 90 percent. On 2026-12-29 the
-same 2,584 tests of the daemon took 129 s on an AMD EPYC 9V45, 191 to 207 s on an
-Intel Xeon 8573C, and 247 to 269 s on an AMD EPYC 7763. More threads, a volume in
-a file, and a Dev Drive changed nothing. With the other crates after them, three
-pull requests were red with 303 to 333 s and no failed test.
+same 2,584 tests of the daemon took 129 s on an AMD EPYC 9V45, 191 and 196 s on
+an Intel Xeon 8573C, and 247 and 269 s on an AMD EPYC 7763. More threads, a volume
+in a file, and a Dev Drive changed nothing. With the other crates after them,
+three pull requests were red with 303 to 333 s and no failed test. In the one with
+303 s the tests of the daemon took 271 s.
 
 | Job | Its steps, one after the other |
 |---|---|
@@ -522,8 +523,8 @@ where the answer was right, a change sets it to `true`.
   `core/*` is verified on every supported OS.
 - Xcode and Swift: `latest-stable` (macOS job only).
 - Rust: `stable` (every job).
-- Temporary folders: on Windows the two Tier 1 steps of `test.yml`
-  (the compile and the run) set `TEMP` and `TMP` to `RUNNER_TEMP`, on
+- Temporary folders: on Windows the Tier 1 steps of `test.yml`
+  (each compile and each run) set `TEMP` and `TMP` to `RUNNER_TEMP`, on
   the drive of the workspace. A test that opens a state database in a
   temporary folder costs 0.25 to 0.5 s on the system drive of the
   runner, against about 0.01 s on Ubuntu, and Tier 1 has a budget of
@@ -558,7 +559,8 @@ and the repository enforces `sha_pinning_required`:
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
   of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
   Rust key (`cargo-lint-`, and the same for `test` and `build`), the job
-  `daemon (macos-latest)` has `cargo-daemon-and-crates-`, and the last two workflows
+  `daemon (macos-latest)` has `cargo-daemon-and-crates-`, `daemon
+  (windows-latest)` has `cargo-daemon-`, and the last two workflows
   have one in the SwiftPM key (`spm-test-`, `spm-build-`), so they do not
   overwrite each other inside one release run. `lint` builds
   no Swift. The lint key also carries the cargo-deny version,

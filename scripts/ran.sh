@@ -34,7 +34,7 @@ vapor_work_of() {
     # `test (windows-latest)` adds these two up.
     daemon:windows) printf '%s\n' "Compile the tests" "Run tests" ;;
     others:windows)
-      printf '%s\n' "Compile the tests" "Run the rest of the tests of the daemon" \
+      printf '%s\n' "Compile the rest of the tests" "Run the rest of the tests of the daemon" \
         "Run the tests of the other crates" "Run e2e verification"
       ;;
     # `test (macos-latest)` adds these two up.
