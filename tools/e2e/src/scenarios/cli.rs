@@ -831,11 +831,9 @@ fn sigpipe(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     // Dropping stdout closes the read end; the writer gets SIGPIPE.
     drop(child.stdout.take());
-    let status = child.wait()?;
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
+    let limit = wait::scaled(Duration::from_secs(90));
+    let ended = crate::process::end_within(child, limit, "vapor logs", &|_| String::new())?;
+    let (status, stderr) = (ended.status, ended.stderr);
     ensure!(
         !stderr.contains("panicked"),
         "vapor logs | head panicked on SIGPIPE: {stderr}"

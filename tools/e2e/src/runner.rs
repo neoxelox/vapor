@@ -15,7 +15,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::daemon::DaemonKind;
 use crate::drive::DriveRun;
 use crate::host::{Host, Need, Provider};
-use crate::process::InTurn;
 use crate::report::{HostSummary, RunReport, ScenarioResult, Summary, Verdict, console_line};
 use crate::sandbox::{self, Sandbox};
 pub use crate::scenario::RunPaths;
@@ -162,10 +161,9 @@ pub fn refuse_built_in_oauth_client(cli_bin: &Path, scratch: &Path) -> Result<()
         vapor_shared::constants::env::VAPOR_SECRETS_COMMAND,
         crate::secret_agent::NO_STORE,
     );
-    let output = command
-        .output_in_turn()
-        .map_err(|error| Failure::new(format!("cannot run vapor doctor: {error}")))?;
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+    let limit = std::time::Duration::from_secs(90);
+    let output = crate::process::run_bounded(command, None, limit, "vapor doctor")?;
+    let report: serde_json::Value = serde_json::from_str(&output.stdout)
         .map_err(|error| Failure::new(format!("vapor doctor --json is not JSON: {error}")))?;
     let built_in = report["checks"].as_array().is_some_and(|checks| {
         checks.iter().any(|check| {
@@ -613,8 +611,12 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
                         .unwrap_or_default();
                     Err(Failure::new(format!("the scenario panicked: {text}")))
                 });
-        let mut failures = Vec::new();
-        if let Err(error) = body {
+        // A command that hung comes first: it is why the rest failed, and the
+        // verdict of the scenario quotes the first failure.
+        let mut failures = crate::cli::hangs_under(&scenario_root);
+        if let Err(error) = body
+            && !failures.contains(&error)
+        {
             failures.push(error);
         }
         failures.extend(ctx.epilogue());

@@ -116,7 +116,7 @@ impl SandboxSecrets {
             let (values, stop) = (values.clone(), stop.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
+                    match crate::process::in_turn(|| listener.accept()) {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(REQUEST_LIMIT));

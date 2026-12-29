@@ -20,9 +20,8 @@ pub struct Finished {
 }
 
 /// Runs `command` to its end, with `input` on its standard input, and
-/// kills it when it runs longer than `limit`. `what` names the command
-/// in a failure; it never holds an argument, so a failure cannot quote
-/// one.
+/// kills it when it runs longer than `limit`. `what` names the command in a
+/// failure. A caller whose arguments can hold a secret leaves them out of it.
 pub fn run_bounded(
     command: Command,
     input: Option<&[u8]>,
@@ -57,31 +56,48 @@ pub fn run_with_a_look(
         // A child that exits before it reads shows as its exit status.
         let _ = stdin.write_all(input);
     }
+    end_within(child, limit, what, look)
+}
+
+/// Waits for a child that runs, as [`run_with_a_look`] does. A stream that the
+/// caller took from it reads as empty.
+pub fn end_within(
+    mut child: Child,
+    limit: Duration,
+    what: &str,
+    look: &dyn Fn(u32) -> String,
+) -> Result<Finished, Failure> {
     // Both pipes are read while the child runs, so a child that writes
     // more than a pipe holds never waits on the harness.
     let stdout = read_on_a_thread(child.stdout.take());
     let stderr = read_on_a_thread(child.stderr.take());
     let deadline = Instant::now() + limit;
+    let mut said = None;
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
-                let seen = look(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Failure::new(format!(
-                    "{what} did not end within {}s and was stopped{seen}",
-                    limit.as_secs()
-                )));
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let seen = look(child.id());
+            let _ = child.kill();
+            reap(&mut child);
+            return Err(Failure::new(format!(
+                "{what} did not end within {}s and was stopped{seen}",
+                limit.as_secs()
+            )));
+        }
+        // Most children end at the moment that their output ends, so a short
+        // command does not wait for the next poll.
+        match said {
+            None => said = stdout.recv_timeout(Duration::from_millis(20)).ok(),
+            Some(_) => std::thread::sleep(Duration::from_millis(2)),
         }
     };
     // The pipes end with the last process that has them, and that can be
     // another one than the child.
     let rest = || (deadline.saturating_duration_since(Instant::now())).max(END_OF_A_PIPE);
-    let (Ok(stdout), Ok(stderr)) = (stdout.recv_timeout(rest()), stderr.recv_timeout(rest()))
-    else {
+    let stdout = said.or_else(|| stdout.recv_timeout(rest()).ok());
+    let (Some(stdout), Ok(stderr)) = (stdout, stderr.recv_timeout(rest())) else {
         return Err(Failure::new(format!(
             "{what} ended with {status}, and another process still keeps its output open"
         )));
@@ -91,6 +107,15 @@ pub fn run_with_a_look(
         stdout,
         stderr,
     })
+}
+
+/// Collects a child that got its end. One that sits in a call of the kernel
+/// does not go, and the harness goes on without it.
+fn reap(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// How long the output of a child that ended gets at least to end too.
@@ -108,16 +133,26 @@ fn read_on_a_thread(pipe: Option<impl Read + Send + 'static>) -> Receiver<String
     end
 }
 
-/// The two ways in which the harness starts a process whose output it reads,
-/// or that lives long: one start at a time in the whole harness.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Runs `make`, which starts a process or makes a pipe or a socket, while
+/// nothing else in the harness does so.
 ///
-/// macOS makes a pipe and then marks it as one that no child gets, in two
-/// steps. A child that another thread starts between the two has the pipe
+/// macOS makes a pipe or a socket and then marks it as one that no child gets,
+/// in two steps. A child that another thread starts between the two has it
 /// too. When that child is a daemon, the pipe stays open for as long as the
 /// daemon runs, and whoever reads the output of a command waits for it, long
 /// after the command ended. Two scenarios that wait for the daemon of each
 /// other wait for ever. With 12 threads and no turn, 13 of 18 000 commands
 /// waited for a child of another thread. With the turn, none did.
+pub fn in_turn<T>(make: impl FnOnce() -> T) -> T {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    make()
+}
+
+/// The starts of a process whose output is read, or that lives long. A start
+/// with `Command::status` takes no turn: it makes no pipe, and such a process
+/// ends at once, so a pipe that it got is not open for long.
 pub trait InTurn {
     /// `Command::spawn`.
     fn spawn_in_turn(&mut self) -> std::io::Result<Child>;
@@ -127,9 +162,7 @@ pub trait InTurn {
 
 impl InTurn for Command {
     fn spawn_in_turn(&mut self) -> std::io::Result<Child> {
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-        self.spawn()
+        in_turn(|| self.spawn())
     }
 
     fn output_in_turn(&mut self) -> std::io::Result<Output> {
@@ -149,6 +182,14 @@ pub fn note_daemon(runtime_directory: &Path, pid: u32) {
     daemons.insert(runtime_directory.to_path_buf(), pid);
 }
 
+/// Takes a daemon out that ended: the system can give its process id away.
+pub fn forget_daemon(runtime_directory: &Path, pid: u32) {
+    let mut daemons = DAEMONS.lock().unwrap_or_else(PoisonError::into_inner);
+    if daemons.get(runtime_directory) == Some(&pid) {
+        daemons.remove(runtime_directory);
+    }
+}
+
 pub fn daemon_of(runtime_directory: &Path) -> Option<u32> {
     let daemons = DAEMONS.lock().unwrap_or_else(PoisonError::into_inner);
     daemons.get(runtime_directory).copied()
@@ -158,7 +199,8 @@ pub fn daemon_of(runtime_directory: &Path) -> Option<u32> {
 pub fn stacks_of(pid: u32) -> String {
     let mut command = if cfg!(target_os = "macos") {
         let mut sample = Command::new("/usr/bin/sample");
-        sample.args([&pid.to_string(), "1", "-mayDie"]);
+        // With no file named, it leaves one in the temporary folder too.
+        sample.args([&pid.to_string(), "1", "-mayDie", "-file", "/dev/stdout"]);
         sample
     } else {
         let mut threads = Command::new("sh");
@@ -169,12 +211,8 @@ pub fn stacks_of(pid: u32) -> String {
         threads
     };
     command.stdin(Stdio::null());
-    match run_bounded(
-        command,
-        None,
-        Duration::from_secs(20),
-        "the look at a process",
-    ) {
+    let limit = crate::wait::scaled(Duration::from_secs(30));
+    match run_bounded(command, None, limit, "the look at a process") {
         Ok(seen) => format!("{}{}", seen.stdout, seen.stderr),
         Err(failure) => failure.message,
     }
@@ -208,26 +246,47 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 20 & echo started"]);
         let began = Instant::now();
-        let error = run_bounded(command, None, Duration::from_millis(100), "the parent")
+        // A read gets `END_OF_A_PIPE` in every case, so this limit costs no
+        // time, and a slow machine has it to start the shell.
+        let error = run_bounded(command, None, END_OF_A_PIPE, "the parent")
             .expect_err("the output does not end");
         assert!(error.message.contains("keeps its output open"), "{error}");
         assert!(began.elapsed() < Duration::from_secs(18));
     }
 
+    #[test]
+    fn a_start_waits_for_its_turn() {
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let (started, starts) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let output = Command::new("true").output_in_turn();
+            let _ = started.send(output.is_ok_and(|output| output.status.success()));
+        });
+        assert!(starts.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(turn);
+        assert_eq!(starts.recv_timeout(Duration::from_secs(60)), Ok(true));
+        other.join().expect("the other thread");
+    }
+
     /// One start with no turn is enough to give a pipe of another thread away.
     #[test]
     fn every_process_of_the_harness_starts_in_its_turn() {
-        let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let here = sources.join("process.rs");
+        let mut folders = vec![sources];
         let mut wrong = Vec::new();
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(folder).expect("the sources").flatten() {
                 let path = entry.path();
                 if path.is_dir() {
                     folders.push(path);
-                } else if !path.ends_with("process.rs") {
+                } else if path != here {
                     let source = std::fs::read_to_string(&path).expect("a source");
                     for (at, line) in source.lines().enumerate() {
-                        if line.contains(".spawn()") || line.contains(".output()") {
+                        if [".spawn()", ".output()", ".accept()"]
+                            .iter()
+                            .any(|start| line.contains(start) && !line.contains("in_turn("))
+                        {
                             wrong.push(format!("{}:{}", path.display(), at + 1));
                         }
                     }
