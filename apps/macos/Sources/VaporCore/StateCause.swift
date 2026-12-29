@@ -2,6 +2,9 @@
 /// says it. The app has a short sentence of its own for each. The words of
 /// the daemon stay next to it, for who looks for them.
 public enum StateCause: Equatable, Codable, Sendable {
+  /// Uploads wait until the user makes room in the cloud, or downloads until
+  /// they make some on this Mac. The other direction goes on.
+  case noRoom(inCloud: Bool)
   /// A question waits: its kind (`VaporConstants.Decision`), the path that
   /// it is about, and how many of them the profile has.
   case question(kind: String, path: String?, count: Int)

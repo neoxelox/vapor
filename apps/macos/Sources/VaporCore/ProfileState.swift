@@ -17,6 +17,14 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   public var isPaused: Bool
   /// A scan of its folders runs.
   public var scanIsRunning: Bool
+  /// Files cannot sync, also when nobody knows how many.
+  public var hasBlockedFiles: Bool
+  /// How many questions wait for the user.
+  public var questionCount: Int
+  /// The numbers of its sync, while one goes on. A question about one file
+  /// and a file that cannot sync hold no other file, so a profile in such a
+  /// state has them too.
+  public var round: SyncRound?
 
   public init(
     id: String,
@@ -27,7 +35,10 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
     cause: StateCause? = nil,
     blockedFiles: UInt64? = 0,
     isPaused: Bool = false,
-    scanIsRunning: Bool = false
+    scanIsRunning: Bool = false,
+    hasBlockedFiles: Bool = false,
+    questionCount: Int = 0,
+    round: SyncRound? = nil
   ) {
     self.id = id
     self.name = name
@@ -38,13 +49,23 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
     self.blockedFiles = blockedFiles
     self.isPaused = isPaused
     self.scanIsRunning = scanIsRunning
+    self.hasBlockedFiles = hasBlockedFiles
+    self.questionCount = questionCount
+    self.round = round
   }
 
   public var providerName: String {
     VaporConstants.Provider.displayName(forKind: providerKind)
   }
 
-  public var needsUser: Bool { syncState.needsUser }
+  /// A full place needs the user also while the files of the other direction
+  /// move.
+  public var needsUser: Bool {
+    if case .noRoom? = cause {
+      return true
+    }
+    return syncState.needsUser
+  }
 
   /// The profile with the worst state, the first one when several have
   /// it. Of two in one state the one with its cloud out of reach is worse.
@@ -83,8 +104,33 @@ extension ProfileState {
       cause: cause,
       blockedFiles: profile.blockedFileCount,
       isPaused: profile.runState == VaporConstants.RunState.paused,
-      scanIsRunning: profile.scanIsRunning
+      scanIsRunning: profile.scanIsRunning,
+      hasBlockedFiles: profile.blocked > 0,
+      questionCount: questions?.questions(of: profile.id)?.count
+        ?? Int(clamping: profile.decisions),
+      round: Self.goesOn(profile, in: status, questions: questions) ? profile.round : nil
     )
+  }
+
+  /// Nothing holds the whole profile, so its files move.
+  private static func goesOn(
+    _ profile: ProfileStatusSnapshot, in status: DaemonStatusSnapshot, questions: OpenQuestionList?
+  ) -> Bool {
+    (profile.runState == VaporConstants.RunState.running
+      || waitForRoom(profile.runReason) != nil)
+      && status.throttleState != VaporConstants.ThrottleState.suspended
+      && !profile.signInRequired && profile.cloudIsUnreachable != true
+      && questions?.questions(of: profile.id)?.contains(where: \.holdsTheProfile) != true
+  }
+
+  private static func waitForRoom(_ reason: String?) -> StateCause? {
+    typealias Wait = VaporConstants.WaitReason
+    guard let reason else {
+      return nil
+    }
+    return reason.hasPrefix(Wait.uploads)
+      ? .noRoom(inCloud: true)
+      : reason.hasPrefix(Wait.downloads) ? .noRoom(inCloud: false) : nil
   }
 
   private static func state(
@@ -112,9 +158,16 @@ extension ProfileState {
     }
 
     let questionWaits = profile.decisions > 0 && open?.isEmpty != true
-    if isInError {
+    // A full place stops one direction. While files still move, the profile
+    // looks as in every sync, and says next to its numbers what is full.
+    let fullPlace = isInError ? waitForRoom(profile.runReason) : nil
+    let filesMove =
+      goesOn(profile, in: status, questions: questions)
+      && profile.round.map { $0.isLong && $0.stillSince == nil } ?? false
+    if isInError, fullPlace == nil || !filesMove {
       // With no list to read, the count is what is left to go by.
-      return (questionWaits && open == nil ? .needsYou : .error, profile.runReason, nil)
+      let countsOnly = questionWaits && open == nil && fullPlace == nil
+      return (countsOnly ? .needsYou : .error, profile.runReason, fullPlace)
     }
     if profile.failed > 0 {
       // The reason of a profile that runs is the one of a healthy run.
@@ -127,6 +180,9 @@ extension ProfileState {
     }
     if questionWaits {
       return (.needsYou, open?.first?.text, open?.first.map(cause))
+    }
+    if let fullPlace {
+      return (.syncing, profile.runReason, fullPlace)
     }
 
     if profile.runState == VaporConstants.RunState.paused {

@@ -2227,6 +2227,10 @@ pub mod engine {
     /// cloud starts. The queue row is the record of the wait, so a
     /// request for sync finds the waiting uploads after a restart too.
     pub const CLOUD_FULL_WAIT_PREFIX: &str = "waits for room in the cloud: ";
+    /// How the reason of a profile starts whose uploads, or whose downloads,
+    /// wait for room that the user has to make.
+    pub const UPLOADS_WAIT_PREFIX: &str = "uploads wait: ";
+    pub const DOWNLOADS_WAIT_PREFIX: &str = "downloads wait: ";
     /// The room that a download leaves free on the volume of the local
     /// folder, in bytes: the OS and the other programs write there too.
     /// A smaller volume keeps `DEVICE_ROOM_RESERVE_PERCENT` of its size

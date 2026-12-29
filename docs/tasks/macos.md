@@ -49,16 +49,6 @@ is shown to the owner before its pull request merges.
       sign-in that came too late, in the style of Vapor, light and dark (owner, 2026-12-28). The
       page loads nothing from the Internet, and holds no detail of the account. Done when the
       owner saw all three. 2026-12-28.
-- [ ] M3-37 (improvement) Show how the sync goes on while Vapor has a question. "Vapor needs you"
-      takes the place of the number of files, on Home and in the menu bar, so it reads as if the
-      sync had stopped. The animation between the card of the local folder and the one of the cloud
-      stops too (owner, 2026-12-28). The owner's idea: a carousel to swipe between the question and
-      the sync. Design first with pictures. The words come from
-      `apps/macos/Sources/VaporShell/Headline.swift`, and the numbers from `round` in
-      `vapor status --json`. Done when both places show the question and the running sync at the
-      same time or one swipe apart, with files done, files in all, and time left, and the
-      animation runs while files move.
-      2026-12-28.
 - [ ] M3-40 (improvement) Give the charts of Analytics names that say what they show. "Is it
       gentle?", "How much?", and "Which way" are so simple that the owner does not know what they
       are about (owner, 2026-12-28). Propose plain names for each title, part, and unit in one

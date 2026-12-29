@@ -15,19 +15,31 @@ struct HeroTile: View {
     HeroLayout(
       mood: viewModel.markMood(of: state),
       headline: headline(of: state), hasAction: viewModel.headlineAction(of: state) != nil,
-      isOnScreen: isOnScreen
+      round: state.round, isOnScreen: isOnScreen
     ) {
       if let signIn = signIn(of: state) {
         SignInButton(viewModel: viewModel, request: signIn)
       } else if let action = viewModel.headlineAction(of: state) {
         actionButton(action, of: state)
       }
+    } line: {
+      if let line = viewModel.waitingLine(of: state) {
+        GlassLine(
+          text: line.text, isTinted: line.isQuestion, identifier: AccessibilityID.Overview.waiting
+        ) {
+          Button(line.button) { viewModel.act(on: line.action) }
+            .accessibilityIdentifier(AccessibilityID.Overview.action)
+        }
+        .transition(.opacity)
+      }
     }
     .overlay(alignment: .topTrailing) {
       buttons(of: state)
         .padding(9)
     }
-    .animation(.smooth(duration: 0.3), value: headline(of: state))
+    // The numbers of a sync change each second, and only their digits move.
+    .moves(.smooth(duration: 0.3), with: state.round == nil ? headline(of: state) : nil)
+    .moves(.smooth(duration: 0.3), with: viewModel.waitingLine(of: state))
   }
 
   private func signIn(of state: AppShellState) -> SignInRequest? {
@@ -110,26 +122,57 @@ struct HeroTile: View {
 
 /// How the mark, the words, and the button stand, apart from where they
 /// come from.
-struct HeroLayout<Action: View>: View {
+struct HeroLayout<Action: View, Line: View>: View {
   let mood: MarkMood
   let headline: Headline
   /// The mark is a little smaller over a button.
   var hasAction = false
+  /// The sync whose numbers are the headline. It has a bar.
+  var round: SyncRound?
   var isOnScreen = true
   @ViewBuilder let action: Action
+  /// It stands at the lower edge of the tile (`GlassLine`).
+  @ViewBuilder let line: Line
 
   var body: some View {
     VStack(spacing: 0) {
-      VaporMark(
-        mood: mood, width: hasAction ? 150 : Design.Size.mark, isOnScreen: isOnScreen
-      )
-      .padding(.bottom, 20)
+      Group {
+        if round == nil {
+          state(markWidth: hasAction ? 150 : Design.Size.mark)
+        } else {
+          // The smallest window has less room.
+          ViewThatFits(in: .vertical) {
+            state(markWidth: 132)
+            state(markWidth: 96)
+          }
+        }
+      }
+      .frame(maxHeight: .infinity)
+      line
+        .padding([.horizontal, .bottom], Design.Space.medium)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background {
+      Glow(mood: mood)
+        .clipShape(squircle(Design.Radius.tile))
+    }
+    .tile()
+  }
+
+  private func state(markWidth: CGFloat) -> some View {
+    VStack(spacing: 0) {
+      VaporMark(mood: mood, width: markWidth, isOnScreen: isOnScreen)
+        .padding(.bottom, round == nil ? 20 : Design.Space.medium)
       Text(headline.title)
         .font(Design.Font.headline)
         .tracking(-0.6)
+        // Digits of one width: the line stands still while they change.
+        .monospacedDigit()
+        .lineLimit(round == nil ? nil : 1)
+        .minimumScaleFactor(round == nil ? 1 : 0.7)
         .fixedSize(horizontal: false, vertical: true)
         .contentTransition(.numericText())
-        .help(headline.exact ?? "")
+        .help(headline.hint ?? "")
         // Assistive tools hear the state in one sentence.
         .accessibilityLabel(headline.spoken)
         .accessibilityAddTraits(.isHeader)
@@ -142,17 +185,16 @@ struct HeroLayout<Action: View>: View {
           .padding(.top, Design.Space.tight)
           .accessibilityIdentifier(AccessibilityID.Overview.statusDetail)
       }
+      // While nobody knows how many files there are, there is no bar.
+      if let share = round?.share {
+        GlassProgressBar(share: share, isSeen: isOnScreen)
+          .padding(.top, 14)
+      }
       action
         .padding(.top, 14)
     }
     .multilineTextAlignment(.center)
     .padding(.horizontal, Design.Space.huge)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background {
-      Glow(mood: mood)
-        .clipShape(squircle(Design.Radius.tile))
-    }
-    .tile()
   }
 }
 
@@ -190,11 +232,20 @@ struct SignInButton: View {
       HeroLayout(
         mood: .calm,
         headline: Headline(title: "Up to date", detail: "Last change 2 minutes ago")
-      ) {}
+      ) {
+      } line: {
+      }
       HeroLayout(
         mood: .moving,
-        headline: Headline(title: "Syncing 3 items", detail: "Going easy on this Mac.")
-      ) {}
+        headline: Headline(
+          title: "78,204 of 121,599 files", detail: "18.4 GB left, about 50 min"),
+        round: SyncRound(files: 121_599, done: 78_204)
+      ) {
+      } line: {
+        GlassLine(text: "12 questions for you", isTinted: true, identifier: "a") {
+          Button("Review") {}
+        }
+      }
     }
     GridRow {
       HeroLayout(
@@ -203,6 +254,7 @@ struct SignInButton: View {
         hasAction: true
       ) {
         Button("Resume") {}.buttonStyle(.vapor)
+      } line: {
       }
       HeroLayout(
         mood: .needsYou,
@@ -210,6 +262,7 @@ struct SignInButton: View {
         hasAction: true
       ) {
         Button("Choose a Version…") {}.buttonStyle(.vaporProminent)
+      } line: {
       }
     }
   }

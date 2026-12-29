@@ -943,6 +943,25 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let ignoredPaths: UInt64?
       let waitingForWriter: WriterWait?
       let mirror: Mirror?
+      let round: Round?
+    }
+
+    struct Round: Decodable {
+      let files: UInt64?
+      let done: UInt64?
+      let counting: Bool?
+      let bytesLeft: UInt64?
+      let secondsLeft: UInt64?
+      let stillSinceMs: Double?
+      let stillReason: String?
+
+      var numbers: SyncRound {
+        SyncRound(
+          files: files ?? 0, done: done ?? 0, isCounting: counting ?? false,
+          bytesLeft: bytesLeft ?? 0, secondsLeft: secondsLeft,
+          stillSince: stillSinceMs.map { Date(timeIntervalSince1970: $0 / 1_000) },
+          stillReason: stillReason)
+      }
     }
 
     struct Mirror: Decodable {
@@ -1034,7 +1053,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           filesStillWritten: (profile.waitingForWriter?.local ?? 0)
             + (profile.waitingForWriter?.cloud ?? 0),
           mirror: MirrorCounts(
-            reverts: profile.mirror?.reverts ?? 0, deletes: profile.mirror?.deletes ?? 0)
+            reverts: profile.mirror?.reverts ?? 0, deletes: profile.mirror?.deletes ?? 0),
+          round: profile.round?.numbers
         )
       }
     }

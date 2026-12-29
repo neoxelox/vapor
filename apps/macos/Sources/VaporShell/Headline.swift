@@ -6,13 +6,14 @@ import VaporCore
 public struct Headline: Equatable, Sendable {
   public var title: String
   public var detail: String?
-  /// The whole number, where the title has a short one.
-  public var exact: String?
+  /// What the pointer shows: the whole number of a short one, or the words
+  /// of the daemon.
+  public var hint: String?
 
-  public init(title: String, detail: String? = nil, exact: String? = nil) {
+  public init(title: String, detail: String? = nil, hint: String? = nil) {
     self.title = title
     self.detail = detail
-    self.exact = exact
+    self.hint = hint
   }
 
   /// One sentence for assistive tools.
@@ -82,14 +83,22 @@ extension AppShellViewModel {
         title: localized("headline_settings_file"),
         detail: localized("headline_settings_file_detail"))
     }
+    if let round = state.round {
+      return headline(of: round)
+    }
     return headline(
       of: state.syncState, cause: state.cause, blockedFiles: state.blockedFiles,
       providerKind: state.worstProfile?.providerKind)
   }
 
+  /// `nil` too while the button stands in the line under a sync
+  /// (`waitingLine`).
   public func headlineAction(of state: AppShellState) -> HeadlineAction? {
     if state.hasConfigurationIssue {
       return .showSettingsFile
+    }
+    guard state.round == nil else {
+      return nil
     }
     if let action = state.stateAction {
       return .state(action)
@@ -142,7 +151,10 @@ extension AppShellViewModel {
   // MARK: The mark
 
   public func markMood(of state: AppShellState) -> MarkMood {
-    state.cause == .cloudIsAway ? .still : MarkMood(state.syncState)
+    if state.round != nil {
+      return state.filesMove ? .moving : .calm
+    }
+    return state.cause == .cloudIsAway ? .still : MarkMood(state.syncState)
   }
 
   // MARK: The words
@@ -160,18 +172,18 @@ extension AppShellViewModel {
     case .idle:
       return Headline(title: label(of: syncState, blockedFiles: nil))
     case .syncing:
-      return Headline(title: progress(cause), exact: exactProgress(cause))
+      return Headline(title: progress(cause), hint: exactProgress(cause))
     case .throttled:
       return Headline(
         title: progress(cause), detail: localized("headline_going_easy"),
-        exact: exactProgress(cause))
+        hint: exactProgress(cause))
     case .filesCannotSync:
       return Headline(
         title: label(of: syncState, blockedFiles: blockedFiles),
         detail: cause == .cloudIsAway
           ? localized("headline_cloud_away", forKind: providerKind)
           : localized("sync_state_files_cannot_sync_detail"),
-        exact: blockedFiles.flatMap { localization.exact(Int64(clamping: $0)) })
+        hint: blockedFiles.flatMap { localization.exact(Int64(clamping: $0)) })
     case .needsYou:
       return headlineForTheUser(cause, providerKind: providerKind)
     case .folderNotFound:
@@ -182,7 +194,12 @@ extension AppShellViewModel {
           title: count == 1
             ? localized("headline_failed_one") : localized("headline_failed_format", Int64(count)),
           detail: localized("headline_failed_detail"),
-          exact: localization.exact(Int64(clamping: count)))
+          hint: localization.exact(Int64(clamping: count)))
+      }
+      if case .noRoom(let inCloud)? = cause {
+        return Headline(
+          title: whatIsFull(inCloud: inCloud, providerKind: providerKind),
+          detail: localized("headline_full_detail"))
       }
       return words("sync_state_error")
     case .checking:

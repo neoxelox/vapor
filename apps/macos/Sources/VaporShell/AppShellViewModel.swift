@@ -277,6 +277,9 @@ public final class AppShellViewModel: ObservableObject {
     if state.cause == .cloudIsAway, state.syncState != .filesCannotSync {
       return statusReason
     }
+    if case .noRoom? = state.cause {
+      return statusReason
+    }
     return switch state.syncState {
     case .idle:
       localized("help_watching")

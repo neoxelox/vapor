@@ -72,9 +72,11 @@ struct PlaceTiles: View {
 
   private var sign: Pictogram? {
     let state = viewModel.homeState
+    if state.filesMove {
+      return .sync
+    }
     return switch state.syncState {
     case .idle where state.cause != .cloudIsAway: .check
-    case .syncing, .throttled: .sync
     case .paused: .pause
     default: nil
     }

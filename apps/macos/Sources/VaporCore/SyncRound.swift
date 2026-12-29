@@ -1,0 +1,43 @@
+import Foundation
+
+/// How far a sync is, as the daemon counts it. Mirrors
+/// `core/ipc/src/protocol.rs::SyncRoundStatus`.
+public struct SyncRound: Equatable, Codable, Sendable {
+  public var files: UInt64
+  public var done: UInt64
+  /// A scan still finds files, so `files` is not all of them.
+  public var isCounting: Bool
+  public var bytesLeft: UInt64
+  /// `nil` in the first minute, while `isCounting`, and while nothing moves.
+  public var secondsLeft: UInt64?
+  /// Since when nothing moves. It takes some minutes to say so.
+  public var stillSince: Date?
+  /// Why, in the words of the daemon.
+  public var stillReason: String?
+
+  public init(
+    files: UInt64, done: UInt64 = 0, isCounting: Bool = false, bytesLeft: UInt64 = 0,
+    secondsLeft: UInt64? = nil, stillSince: Date? = nil, stillReason: String? = nil
+  ) {
+    self.files = files
+    self.done = done
+    self.isCounting = isCounting
+    self.bytesLeft = bytesLeft
+    self.secondsLeft = secondsLeft
+    self.stillSince = stillSince
+    self.stillReason = stillReason
+  }
+
+  /// A person waits for so many files, and a few are there in a moment.
+  static let manyFiles: UInt64 = 50
+
+  /// The sync lasts, so its numbers say more than its state. A few large
+  /// files have a time that is left after the first minute.
+  public var isLong: Bool { files >= Self.manyFiles || secondsLeft != nil || stillSince != nil }
+
+  /// How much of it is done, from 0 to 1. `nil` while nobody knows how much
+  /// there is.
+  public var share: Double? {
+    isCounting || files == 0 ? nil : min(Double(done) / Double(files), 1)
+  }
+}

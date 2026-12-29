@@ -5153,12 +5153,14 @@ impl DaemonRuntime {
             failed: status.failed,
             first_contacts: self.state_db.first_contacts(),
             scans: queue.scans > 0 || scan_waits,
+            scan_stands: scan_waits,
             folders_compared: (self.reconcile_walker.as_ref())
                 .map_or(0, |walker| walker.stats().directories_compared as u64),
             old_work,
             bytes_left,
             moved: self.staged_executor.transfer_meter().moved(),
             first: self.first_sync_count(queue.waiting <= queue.blocked, now)?,
+            waits_for_room: self.room_wait().is_some(),
         })
     }
 
@@ -5243,7 +5245,10 @@ impl DaemonRuntime {
             .into_iter()
             .map(|item| item.reason)
             .find(|reason| !reason.is_empty())
-            .unwrap_or_else(|| held.reason.clone())
+            .unwrap_or_else(|| match self.reconcile_status() {
+                status @ ReconcileStatus::Waiting { .. } => status.detail(now),
+                _ => held.reason.clone(),
+            })
     }
 
     /// Per-intent "why stuck" rows: active executor stages plus
@@ -6729,12 +6734,21 @@ impl DaemonRuntime {
     /// cloud, downloads for a full device. The rest of the work goes on.
     fn room_wait(&self) -> Option<String> {
         if let Some(message) = &self.cloud_full {
-            return Some(format!("uploads wait: {message}"));
+            return Some(format!(
+                "{}{message}",
+                constants::engine::UPLOADS_WAIT_PREFIX
+            ));
         }
         self.device_full
             .as_ref()
             .filter(|wait| !wait.trash_gives_later)
-            .map(|wait| format!("downloads wait: {}", wait.message))
+            .map(|wait| {
+                format!(
+                    "{}{}",
+                    constants::engine::DOWNLOADS_WAIT_PREFIX,
+                    wait.message
+                )
+            })
     }
 
     /// Re-derives the run state once a root is back. An explicit pause
@@ -36386,6 +36400,32 @@ mod tests {
             fixture.cloud_root.join("plain.txt").is_file()
         });
         assert!(!fixture.cloud_root.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn the_numbers_of_a_sync_know_that_uploads_wait_for_room() {
+        let (mut fixture, cloud_full) = BidirectionalFixture::new_with_cloud_full_switch();
+        fixture.tick(6_000);
+        let waits = |fixture: &mut BidirectionalFixture| {
+            let status = vapor_ipc::ProfileStatus {
+                queued: fixture.runtime.state_db.queue_depth().expect("depth") as u64,
+                ..vapor_ipc::ProfileStatus::default()
+            };
+            let now = timestamp_ms(fixture.now_ms);
+            let work = fixture.runtime.sync_work(&status, now).expect("work");
+            work.waits_for_room
+        };
+        assert!(!waits(&mut fixture));
+        cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.write_local("report.txt", b"waits for room");
+        fixture.converge(4);
+        assert!(waits(&mut fixture));
+
+        cloud_full.store(false, std::sync::atomic::Ordering::SeqCst);
+        fixture.tick(constants::engine::CLOUD_FULL_RETRY_SECONDS * 1_000 + 1_000);
+        fixture.converge(4);
+        assert!(fixture.cloud_root.join("report.txt").exists());
+        assert!(!waits(&mut fixture));
     }
 
     #[test]

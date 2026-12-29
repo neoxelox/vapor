@@ -32,7 +32,7 @@ struct VaporMark: View {
           MarkShadow(width: width, tone: tone)
             .offset(x: width * 0.06, y: width * 0.33)
           sculpture
-            .offset(y: 2)
+            .offset(y: MarkImage.drop)
         }
         .frame(width: width, height: width / MarkImage.aspectRatio)
         .transition(.opacity)
@@ -76,6 +76,14 @@ struct VaporMark: View {
     .brightness(isGrey ? 0.16 : 0)
     .opacity(mood == .off ? 0.34 : 1)
     .animation(.smooth(duration: 0.8), value: mood)
+  }
+}
+
+extension VaporMark {
+  /// In a row, the middle of the form that a person sees stands at the middle
+  /// of the words, and not the middle of the frame.
+  func standsNextToWords() -> some View {
+    alignmentGuide(VerticalAlignment.center) { $0.height * MarkImage.middle + MarkImage.drop }
   }
 }
 

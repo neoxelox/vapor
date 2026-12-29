@@ -1,7 +1,7 @@
 # The numbers of a long sync
 
-Status: built in the daemon and the CLI. The Mac app shows them with
-`docs/tasks/macos.md` M3-37.
+Status: built. How the Mac app shows them: D99 to D104 of
+`2026-12-26-mac-app-redesign.md`.
 
 ## Goal
 
@@ -35,7 +35,7 @@ done, how much is left, about how long it takes, and whether it moves.
 | D1 | The numbers belong to a round. A round begins when a profile has work and ends when it had none for 10 seconds. Its files are all that came into the queue since then, a number that only grows (coordinator, 2026-12-29). |
 | D2 | A file is done when it left the queue. One that cannot sync, or that Vapor stopped trying, is not done, and it does not hold the round open (coordinator, 2026-12-29). |
 | D3 | While a scan still finds files, the numbers claim no total and no time (`counting`) (coordinator, 2026-12-29). |
-| D4 | The time that is left comes from the speed of the last 5 minutes, by the files and by the bytes, and the longer one counts. The first minute gives none (coordinator, 2026-12-29). |
+| D4 | The time that is left comes from the speed of the last 5 minutes, by the files and by the bytes, and the longer one counts. The first minute gives none (coordinator, 2026-12-29). There is none either while a full cloud or a full device holds files back: nobody knows when somebody makes room (coordinator, 2026-12-29). |
 | D5 | After 3 minutes in which no file ended and no byte moved, with files that wait, the numbers say since when and why. A large file whose bytes move does not stand still (coordinator, 2026-12-29). |
 | D6 | The first sync has the numbers of the whole folder, also after a restart: done are the rows of the sync index, and all are these rows and the files that wait and have none. The numbers say that it is the first sync (coordinator, 2026-12-29). |
 | D7 | The first sync ends when nothing waits that goes on by itself, after a whole scan. The state database keeps that in one value. A database of `1.0.0-alpha.2` has no such value, and nothing in it says whether its first scan ended. With rows in the index its first sync counts as over. Another folder, or an answer to a question about a root, begins a first sync again (coordinator, 2026-12-29). |

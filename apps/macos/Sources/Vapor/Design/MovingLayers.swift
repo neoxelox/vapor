@@ -171,7 +171,7 @@ private final class FlowingMarkView: MovingView {
       return
     }
     let mark = CALayer()
-    mark.frame = CGRect(x: 0, y: -2, width: size.width, height: size.height)
+    mark.frame = CGRect(x: 0, y: -MarkImage.drop, width: size.width, height: size.height)
     layer?.addSublayer(mark)
     let unit = width / MarkImage.canvas.width
     let times = (0...Self.steps).map { Double($0) / Double(Self.steps) }

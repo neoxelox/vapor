@@ -96,3 +96,62 @@ extension View {
       .accessibilityAddTraits(.updatesFrequently)
   }
 }
+
+extension Color {
+  /// A soft form on a card. It stands out from the glass by the same step in
+  /// both themes.
+  static let vaporWaiting = Color.vaporIcon.opacity(0.16)
+}
+
+/// The shape of a `FileRow`, in the place of a file that is on its way. The
+/// icon, the two lines, and the time lie where those of the real row will.
+struct WaitingFileRow: View {
+  let index: Int
+
+  var body: some View {
+    HStack(spacing: FileRowMetrics.gap) {
+      squircle(Design.Radius.small)
+        .fill(Color.vaporWaiting)
+        .frame(width: 20, height: 25)
+        .frame(width: Design.Size.rowIcon, height: Design.Size.rowIcon)
+        .padding(.leading, -FileRowMetrics.iconMargin)
+      VStack(alignment: .leading, spacing: 6) {
+        // No two rows next to each other are of one length.
+        line([104, 78, 122, 92][index % 4], height: 9)
+        line([82, 96, 70, 88][index % 4], height: 7)
+      }
+      Spacer(minLength: 12)
+      line(44, height: 7)
+    }
+  }
+
+  private func line(_ width: CGFloat, height: CGFloat) -> some View {
+    Capsule(style: .continuous)
+      .fill(Color.vaporWaiting)
+      .frame(width: width, height: height)
+  }
+}
+
+/// What waits gets fainter and stronger, slowly, while somebody looks at it. At
+/// its faintest it is still easy to see on a light card. With Reduce Motion it
+/// stands still.
+private struct Breathing: ViewModifier {
+  let isSeen: Bool
+  @Environment(\.accessibilityReduceMotion) private var reducesMotion
+  @State private var isFaint = false
+
+  func body(content: Content) -> some View {
+    let breathes = isSeen && !reducesMotion
+    content
+      .opacity(isFaint ? 0.66 : 1)
+      .animation(
+        breathes ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : nil,
+        value: isFaint
+      )
+      .onChange(of: breathes, initial: true) { isFaint = breathes }
+  }
+}
+
+extension View {
+  func breathes(_ isSeen: Bool) -> some View { modifier(Breathing(isSeen: isSeen)) }
+}
