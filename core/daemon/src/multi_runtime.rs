@@ -4486,6 +4486,79 @@ mod tests {
         assert_eq!(status.round(), None, "at rest");
     }
 
+    /// Somebody copies 2,000 files in, and the watcher reports each of them.
+    /// The bytes that are left are right before the first transfer.
+    #[test]
+    fn a_folder_that_somebody_copies_in_has_the_right_bytes_before_its_first_transfer() {
+        let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
+        let status = Arc::new(LastStatus::default());
+        fixture.multi.attach_status_publisher(status.clone());
+        fixture.converge(8);
+        fixture.multi.slots[0].control.request_pause();
+        fixture.tick(300);
+        // No folder has so many files that a scan takes the place of the events.
+        let mut bytes = 0;
+        for file in 0..2_000_usize {
+            let folder = fixture.local_roots["work"].join(format!("{}", file % 20));
+            std::fs::create_dir_all(&folder).expect("a folder");
+            let path = folder.join(format!("{file}.bin"));
+            std::fs::write(&path, vec![b'x'; file]).expect("a file");
+            fixture.record_local_event("work", &path, WatchEventKind::Created);
+            bytes += file as u64;
+        }
+        // One file is gone before anything looks at it, and one grows.
+        let gone = fixture.local_roots["work"].join("gone.bin");
+        fixture.record_local_event("work", &gone, WatchEventKind::Created);
+        let mut round = None;
+        for _ in 0..40 {
+            fixture.tick(300);
+            round = status.round();
+            if round.as_ref().is_some_and(|round| round.files == 2_001) {
+                break;
+            }
+        }
+        let round = round.expect("the numbers of the sync");
+        assert_eq!(
+            (round.done, round.files, round.bytes_left),
+            (0, 2_001, bytes)
+        );
+        let grown = fixture.local_roots["work"].join("7").join("7.bin");
+        std::fs::write(&grown, vec![b'x'; 1_007]).expect("a file");
+        fixture.record_local_event("work", &grown, WatchEventKind::Modified);
+        for _ in 0..10 {
+            fixture.tick(300);
+        }
+        let round = status.round().expect("the numbers of the sync");
+        assert_eq!((round.files, round.bytes_left), (2_001, bytes + 1_000));
+    }
+
+    /// The watcher reports a file, and nothing is there when the daemon looks
+    /// at its size.
+    #[test]
+    fn a_file_that_is_gone_before_the_look_at_its_size_stops_nothing() {
+        let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
+        let status = Arc::new(LastStatus::default());
+        fixture.multi.attach_status_publisher(status.clone());
+        fixture.converge(8);
+        let gone = fixture.local_roots["work"].join("gone.bin");
+        fixture.record_local_event("work", &gone, WatchEventKind::Created);
+        for file in 0..5 {
+            let path = fixture.local_roots["work"].join(format!("{file}.bin"));
+            std::fs::write(&path, [b'x'; 10]).expect("a file");
+            fixture.record_local_event("work", &path, WatchEventKind::Created);
+        }
+        fixture.converge(20);
+        let there = |file: usize| {
+            fixture.cloud_roots["work"]
+                .join(format!("{file}.bin"))
+                .exists()
+        };
+        assert!((0..5).all(there));
+        let status = status.0.lock().expect("status");
+        let profile = &status.as_ref().expect("a status").profiles[0];
+        assert_eq!((profile.queued, profile.failed, profile.blocked), (0, 0, 0));
+    }
+
     /// The runtime tells the statistics why it is slow, and that a pause is
     /// no slowness.
     #[test]

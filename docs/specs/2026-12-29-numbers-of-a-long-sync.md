@@ -53,8 +53,8 @@ done, how much is left, about how long it takes, and whether it moves.
   the user paused between the deletion and the sync.
 - When a user removes files in the middle of a first sync, the total is smaller
   after the next restart.
-- The size of a file is known when a scan found it. A file from an event has
-  no size until its transfer begins, so `bytesLeft` can be too small for some
-  seconds.
+- The size of a file is the one that it had when a scan found it, or when the
+  watcher reported it last. A file that grows counts with its old size until the
+  watcher reports the new one.
 - After a restart in a round that is not the first sync, the numbers begin
   again with the files that still wait.

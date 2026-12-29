@@ -12309,9 +12309,18 @@ impl DaemonRuntime {
             .iter()
             .map(|intent| (intent.path.clone(), intent.kind, intent.last_observed_at))
             .collect();
-        let enqueued = self
-            .state_db
-            .enqueue_intents_coalesced(&batch, crate::safeguards::IntentSource::Fresh);
+        // What a surface says of the bytes that are left. A scan offers the
+        // sizes that it saw, and nobody looked at these files yet.
+        let sizes = claimed
+            .iter()
+            .filter(|intent| intent.kind == PendingIntentKind::Upload)
+            .filter_map(|intent| {
+                let found = std::fs::symlink_metadata(&intent.path).ok()?;
+                found.is_file().then(|| (intent.path.clone(), found.len()))
+            });
+        let enqueued = self.state_db.with_sizes(sizes, |state_db| {
+            state_db.enqueue_intents_coalesced(&batch, crate::safeguards::IntentSource::Fresh)
+        });
         if enqueued.is_err() {
             // Nothing reached the queue. Each record waits for the next tick:
             // one that stayed in work would refuse each later scan of its
@@ -29247,6 +29256,52 @@ mod tests {
             .filter(|name| !vapor_providers::filesystem::is_internal_file_name(name))
             .collect();
         assert_eq!(entries, vec!["notes.txt".to_string()], "no conflict copy");
+    }
+
+    /// So many files come into one folder that a scan takes the place of the
+    /// events. At each moment the bytes that are left and the ones that moved
+    /// are together the bytes of the files that came.
+    #[test]
+    fn a_folder_that_a_scan_reads_has_the_bytes_of_each_file() {
+        const FILES: u64 = 300;
+        const SIZE: u64 = 10;
+        let mut fixture = BidirectionalFixture::new();
+        for _ in 0..8 {
+            fixture.tick(1_000);
+        }
+        let work = |fixture: &mut BidirectionalFixture| {
+            let status = vapor_ipc::ProfileStatus {
+                queued: fixture.runtime.state_db.queue_depth().expect("depth") as u64,
+                ..vapor_ipc::ProfileStatus::default()
+            };
+            let now = timestamp_ms(fixture.now_ms);
+            fixture.runtime.sync_work(&status, now).expect("work")
+        };
+        let before = work(&mut fixture);
+        assert_eq!((before.queue.waiting, before.bytes_left), (0, 0));
+        std::fs::create_dir(fixture.watch_root.join("photos")).expect("folder");
+        for file in 0..FILES {
+            fixture.write_local(&format!("photos/{file}.bin"), &[b'x'; SIZE as usize]);
+        }
+        let mut most_left = 0;
+        for _ in 0..200 {
+            fixture.tick(300);
+            let now = work(&mut fixture);
+            let files = now.queue.files - before.queue.files;
+            assert_eq!(
+                now.bytes_left + now.moved - before.moved,
+                files * SIZE,
+                "{now:?}"
+            );
+            most_left = most_left.max(now.bytes_left);
+            if files == FILES && now.queue.waiting == 0 {
+                break;
+            }
+        }
+        let after = work(&mut fixture);
+        assert_eq!((after.queue.waiting, after.bytes_left), (0, 0));
+        assert_eq!(after.queue.files - before.queue.files, FILES);
+        assert!(most_left > 0, "no look came while files waited");
     }
 
     #[test]
