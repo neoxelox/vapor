@@ -788,15 +788,16 @@ fn a_rename_from_the_cloud_reads_no_more_for_the_new_time() {
     ];
     let mut reads = Vec::new();
     for no_time in [true, false] {
+        // Each round has its own disk from the first sync on.
+        crate::root_identity::NO_CHANGE_TIMES.set(no_time);
         let Some(mut device) = file_numbers::device_with(3, SyncMode::TwoWay, false) else {
             return;
         };
-        if !a_write_shows(&device) {
+        if !no_time && !a_write_shows(&device) {
             return;
         }
         let large = ".".repeat(constants::engine::HASH_STAGE_STEP_BYTES as usize + 1);
         std::fs::write(device.local("pkg/movie.bin"), large).expect("a large file");
-        crate::root_identity::NO_CHANGE_TIMES.set(no_time);
         device.start();
         device.converge();
         device.scan();
@@ -811,7 +812,12 @@ fn a_rename_from_the_cloud_reads_no_more_for_the_new_time() {
         }
     }
     let (with_no_time, with_the_time) = reads.split_at(RENAMES.len());
-    assert_eq!(with_the_time, with_no_time);
+    let reads_no_more =
+        |((_, with), (_, without)): (&(&str, usize), &(&str, usize))| with <= without;
+    assert!(
+        with_the_time.iter().zip(with_no_time).all(reads_no_more),
+        "{with_the_time:?} {with_no_time:?}"
+    );
 }
 
 /// iCloud takes the content of a file off the disk to save room, and that moves

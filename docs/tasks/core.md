@@ -141,6 +141,20 @@ says "design first" has more than one good answer: it goes through the
       and no command that writes a setting of the system. Done when a Tier VM guest stays awake
       while files move and sleeps after the last one, and the hold ends when the daemon ends in
       any way. 2026-12-28.
+- [ ] P-362 (speed) Make the folders of a first sync at the same time. Vapor makes one folder at a
+      time in Google Drive (`ensure_folders` in `core/providers/src/gdrive/mod.rs` holds one lock
+      for the whole way). On the test account, 600 files in 165 new folders took 178 seconds, 3.4
+      files a second, and the same files in folders that were there 72 seconds (2026-12-29). By
+      reading, the folders take most of that time. Measure it first: the time between the end of
+      one folder's request and the start of the next, and how many lanes stand idle meanwhile. Then
+      siblings and different branches of the tree at the same time, and a child when its parent has
+      its id. There are never two requests for one path, because Google Drive takes two folders of
+      one name. A lost answer keeps the look before the second try. Look first whether ids that are
+      made before the request (`files.generateIds`) do it better. Count the refusals with more
+      requests at once. It comes before P-334, because more lanes help little until then. Done when
+      new folders with all lanes, with a user at the device, and with one lane are measured again,
+      the files a second are clearly higher with more lanes, and no order of the requests, no lost
+      answer, and no stop in the middle leaves a second folder of a name. 2026-12-29.
 - [ ] P-334 (improvement) Give the first sync of a profile much higher limits, so that it ends as
       soon as possible, and later changes are few (owner, 2026-12-28). Today one upload place is
       open while the user is at the device, with up to five more for small files, also in a first

@@ -1105,6 +1105,51 @@ impl DurableStateDb {
         Ok(false)
     }
 
+    /// Whether the row of the file at `path` is all that is known about it. Work
+    /// that waits or runs there says more, and so does work that removes or
+    /// moves a folder above it, a failure, a question that is not over, and an
+    /// upload whose outcome nobody recorded. A row that a rule or a disk hid, or
+    /// that is of an entry elsewhere, says less. While the cloud is owed a move in
+    /// a folder above, a plan of the file is what finds that the folder left there.
+    pub(crate) fn only_its_row_is_known(&self, row: &SyncIndexEntry) -> Result<bool, StateDbError> {
+        let path = &row.path;
+        let mut work = self.connection.prepare_cached(
+            "SELECT 1 FROM queue_intents
+             WHERE path_text = ?1 AND (?2 OR kind IN (?3, ?4, ?5))",
+        )?;
+        let mut question = self.connection.prepare_cached(
+            "SELECT 1 FROM pending_decisions
+             WHERE applied_at_ms IS NULL AND (scope = 'profile' OR path_text = ?1)",
+        )?;
+        let removes_or_moves = [
+            PendingIntentKind::Delete,
+            PendingIntentKind::ApplyRemoteDelete,
+            PendingIntentKind::Rename,
+        ];
+        let [delete, removal, rename] = removes_or_moves.map(intent_kind_label);
+        for at in path.ancestors() {
+            let text = path_to_text(at)?;
+            if work.exists(params![text, at == path, delete, removal, rename])?
+                || question.exists(params![text])?
+            {
+                return Ok(false);
+            }
+        }
+        let has_a_move_next_to_it = (self.name_carries()?.iter())
+            .flat_map(|carry| [&carry.new, &carry.rows_at])
+            .any(|moved| (moved.parent()).is_some_and(|folder| path.starts_with(folder)));
+        let failed = (self.connection)
+            .prepare_cached("SELECT 1 FROM failed_intents WHERE path_text = ?1")?
+            .exists(params![path_to_text(path)?])?;
+        let is_out = |record: UploadRecord| record.recorded_at >= row.updated_at;
+        Ok(!failed
+            && !has_a_move_next_to_it
+            && !self.upload_record(path)?.is_some_and(is_out)
+            && !self.sync_index_was_hidden(path)?
+            && !self.is_displaced(path)?
+            && !self.row_is_of_an_entry_elsewhere(path)?)
+    }
+
     /// Number of queued intents (pending or leased) whose path lies
     /// strictly under `directory`, excluding `except_id`. A directory
     /// delete uses it to tell "children still being worked on" from
@@ -4141,6 +4186,17 @@ impl SyncIndexEntry {
     /// [`Self::is_the_version`] for a look at a file.
     pub fn is_the_file(&self, metadata: &std::fs::Metadata) -> bool {
         self.is_the_version(metadata.len(), LocalVersion::of(metadata))
+    }
+
+    /// Whether nothing touched the file since it synced: not its content, not its
+    /// name, not its mode. Only the time of its last change says that, which no
+    /// program can set back. `false` where the volume keeps none.
+    pub fn is_untouched(&self, metadata: &std::fs::Metadata) -> bool {
+        let version = LocalVersion::of(metadata);
+        self.is_the_version(metadata.len(), version)
+            && self.has_the_number_of(version)
+            && (self.local_changed_at.is_some())
+            && self.local_changed_at == version.and_then(|version| version.changed_at)
     }
 
     /// Whether the file is the one of this row, with its size and its time.

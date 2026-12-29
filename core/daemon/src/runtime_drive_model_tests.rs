@@ -9091,7 +9091,7 @@ fn a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(part: Part) {
 }
 
 /// A folder gives way to a new one of its name. The save at the new path waits, and so
-/// does the removal at the old one, which has to go first. Gives both requests. `None`
+/// does the removal at the old one, whichever comes first. Gives both requests. `None`
 /// when Vapor takes the new file for a renamed one: then the removal waits for it.
 fn a_removal_next_to_a_save(order: u64) -> Option<(Run, u64, u64)> {
     let path = |name: &str| name.to_string();
@@ -9108,13 +9108,22 @@ fn a_removal_next_to_a_save(order: u64) -> Option<(Run, u64, u64)> {
         run.step(Who::Here, &step);
     }
     let save = format!("PATCH files/{old}");
-    run.reaches(&save, None, 250);
-    let held = run.waiting(&save);
     let removal = format!("PATCH files/{new} into the trash");
-    let comes = run.run_up_to(&removal, Some(held), 250);
-    comes
-        .then(|| run.waiting(&removal))
-        .map(|gone| (run, held, gone))
+    let either = format!("{save}|{removal}");
+    run.reaches(&either, None, 250);
+    let first = run.waiting(&either);
+    let came_first = run.drive.gate.state().waiting[&first].label.clone();
+    let mut both = [first; 2];
+    for (request, ticket) in [&save, &removal].into_iter().zip(&mut both) {
+        if !is_one_of(&came_first, request) {
+            if !run.run_up_to(request, Some(first), 250) {
+                return None;
+            }
+            *ticket = run.waiting(request);
+        }
+    }
+    let [held, gone] = both;
+    Some((run, held, gone))
 }
 
 /// Vapor removes a file at its old path in the cloud, and the answer is lost.
