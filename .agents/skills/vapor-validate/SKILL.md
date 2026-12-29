@@ -55,23 +55,34 @@ that no test has gives a green run of 0 tests.
 bash scripts/tests/<name>.sh
 ```
 
-**Run them on GitHub when the line of the builds on your machine is long.**
+**Everything wider than that runs on GitHub**, on Linux and Windows machines
+that nobody waits for. All tests of a crate never run on your machine: they
+take minutes of its build lane, and GitHub runs them again for the pull request.
 Push the branch, which needs no pull request, and then:
 
 ```
+./scripts/try.sh --changed --scenarios S137        # before the pull request opens
 ./scripts/try.sh --tests "<part of a name> <another one>" --rounds 5
+./scripts/try.sh --tests "<part of a name>" --on windows
 ./scripts/try.sh --tests all --crates vapor-providers
-./scripts/try.sh --scenarios S137,S208
 ```
 
-It tests the branch as it is on GitHub, on Linux, takes no turn on your
-machine, and prints only what is red. A name that no test has and a scenario
-that Linux skips are red. What only a Mac shows stays on your machine or in a
-guest: the watcher, volumes, and the app. The logs are public, so it never runs
-with the Google Drive test account.
+`--changed` is the one to run before a pull request opens and after its review:
+clippy, and every test of the crates and scripts that the branch changes, on
+both systems at the same time. Your Mac compiles neither system, so a red
+Windows shows here and not after a round of the pull request. A crate that only
+uses a changed one compiles and does not run: the pull request tests it.
+`NOTHING RAN` says that the branch has no test for that system.
 
-`./scripts/test.sh --changed` runs all the tests of what you changed. It
-is there for a red run of GitHub that you look into.
+It tests the branch as it is on GitHub, takes no turn on your machine, and
+prints only what is red. A name that no test has and a scenario that Linux skips
+are red. Read how many tests ran on each system. What only a Mac shows stays on
+your machine or in a guest: the watcher, volumes, and the app. The logs are
+public, so it never runs with the Google Drive test account. One run at a time
+for each branch: the pull requests use the same machines.
+
+`./scripts/test.sh --changed` runs the same tests on your machine. It is for a
+red run on macOS that you look into, and for nothing else.
 
 A commit that passes says that the change and every crate that uses it
 compile, with their tests. It says nothing about a test.

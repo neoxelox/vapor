@@ -67,8 +67,9 @@ try() { # what the script prints, and `status`
 }
 
 is() { [[ "$status" == "$1" ]] || fail "status $status and not $1: $out"; }
-says() { grep -qF -- "$1" <<<"$out" || fail "it does not say \`$1\`: $out"; }
-never_says() { if grep -qF -- "$1" <<<"$out"; then fail "it says \`$1\`: $out"; fi; }
+# No grep: it takes each line of a text as a text of its own.
+says() { [[ "$out" == *"$1"* ]] || fail "it does not say \`$1\`: $out"; }
+never_says() { [[ "$out" != *"$1"* ]] || fail "it says \`$1\`: $out"; }
 
 case_a_wrong_call_starts_nothing() {
   prepare wrong
@@ -103,6 +104,18 @@ case_a_wrong_call_starts_nothing() {
   is 2
   try --tests a 'wo*k'
   is 2
+  # It finds the tests by itself, so a name next to it would be ignored.
+  try --changed --tests a
+  is 2
+  try --changed --crates vapor-ipc
+  is 2
+  try --changed --on mac
+  is 2
+  for bad in windows both; do
+    try --scenarios S01 --on "$bad"
+    is 2
+    says "the scenarios run on Linux only"
+  done
   [[ ! -s "$calls" ]] || fail "it asked GitHub: $(cat "$calls")"
 }
 
@@ -117,11 +130,11 @@ case_a_private_word_starts_nothing() {
   [[ ! -s "$calls" ]] || fail "it asked GitHub: $(cat "$calls")"
 }
 
-log_of() { # the lines of a run, as `gh run view --log` gives them
+log_of() { # [<system>]: the lines of its machine, as `gh run view --log` gives them
   local line
   while IFS= read -r line; do
-    printf 'try (ubuntu-latest)\tRun them\t2026-12-29T17:00:00.0000000Z %s\n' "$line"
-  done >"$here.log"
+    printf 'try (%s)\tRun them\t2026-12-29T17:00:00.0000000Z %s\n' "${1:-ubuntu-latest}" "$line"
+  done
 }
 
 case_it_tests_the_commit_on_github() {
@@ -130,20 +143,20 @@ case_it_tests_the_commit_on_github() {
   pushed="$(git rev-parse HEAD)"
   echo "not on GitHub" >new.txt
   echo "completed failure" >"$here.answer"
-  printf '%s\n' "noise before" "[try] report" "  RED a::b" "RED" "[try] end of the report" "noise after" | log_of
+  printf '%s\n' "noise before" "[try] report" "  RED a::b" "RED" "[try] end of the report" "noise after" | log_of >"$here.log"
   try --tests "a::b, c" --scenarios s137,S208 --rounds 20
   is 1
   says "this checkout has changes that are not on GitHub"
   says "  RED a::b"
   never_says noise
   says "run 700 started"
-  grep -qF -- "workflow run try.yml --ref main -f commit=$pushed -f tests=a::b, c -f crates=vapor-daemon -f scenarios=s137,S208 -f rounds=20 -f mark=" "$calls" ||
+  grep -qF -- "workflow run try.yml --ref main -f commit=$pushed -f tests=a::b, c -f crates=vapor-daemon -f scenarios=s137,S208 -f rounds=20 -f changed=false -f systems=[\"ubuntu-latest\"] -f mark=" "$calls" ||
     fail "another call: $(cat "$calls")"
 
   git add -A
   git commit --quiet -m second
   echo "completed success" >"$here.answer"
-  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of >"$here.log"
   try --tests all work
   is 0
   says "this checkout is at another commit"
@@ -155,23 +168,84 @@ case_it_tests_the_commit_on_github() {
   says "GitHub has no branch nowhere"
 }
 
+case_each_system_says_what_is_red() {
+  prepare systems
+  echo "completed failure" >"$here.answer"
+  {
+    printf '%s\n' "[try] report" "tests: 1 of 1 rounds" "GREEN" "[try] end of the report" | log_of
+    printf '%s\n' "[try] report" "  RED a::b" "RED" "[try] end of the report" | log_of windows-latest
+  } >"$here.log"
+  try --changed --scenarios S01
+  is 1
+  grep -qF -- '-f scenarios=S01 -f rounds=1 -f changed=true -f systems=["ubuntu-latest","windows-latest"] ' "$calls" ||
+    fail "another call: $(cat "$calls")"
+  [[ "$out" == *"-- ubuntu-latest
+tests: 1 of 1 rounds
+GREEN
+-- windows-latest
+  RED a::b
+RED" ]] || fail "each system has its report: $out"
+
+  # A machine that says nothing is red, also next to a green one.
+  echo "completed success" >"$here.answer"
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of >"$here.log"
+  try --changed
+  is 1
+  says "no report of windows-latest"
+
+  : >"$calls"
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of windows-latest >"$here.log"
+  try --tests a --on windows
+  is 0
+  grep -qF -- '-f changed=false -f systems=["windows-latest"] ' "$calls" || fail "another call: $(cat "$calls")"
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of >"$here.log"
+  try --changed --on linux
+  is 0
+  grep -qF -- '-f changed=true -f systems=["ubuntu-latest"] ' "$calls" || fail "another call: $(cat "$calls")"
+
+  # A branch can have no test for one system, and one with none at all is no pass.
+  echo "completed success" >"$here.answer"
+  {
+    printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of
+    printf '%s\n' "[try] report" "NOTHING RAN" "[try] end of the report" | log_of windows-latest
+  } >"$here.log"
+  try --changed
+  is 0
+  sed -i.bak 's/GREEN/NOTHING RAN/' "$here.log"
+  try --changed
+  is 1
+  says "no test ran on any system"
+}
+
+# The whole log of a red part comes before the report.
+case_a_report_inside_a_log_is_not_the_report() {
+  prepare quoted
+  echo "completed failure" >"$here.answer"
+  printf '%s\n' "FAIL: status 0 and not 1:" "[try] report" "GREEN" "[try] end of the report" \
+    "[try] report" "  RED scripts/tests/try.sh" "RED" "[try] end of the report" | log_of >"$here.log"
+  try --tests a
+  is 1
+  says "RED scripts/tests/try.sh"
+  never_says GREEN
+}
+
 case_a_run_with_no_report_is_red() {
   prepare noreport
   echo "completed cancelled" >"$here.answer"
   # A report that was cut off is none.
-  printf '%s\n' "[try] report" "round 1: red" | log_of
+  printf '%s\n' "[try] report" "round 1: red" | log_of >"$here.log"
   try --tests a
   is 1
   says "ended as cancelled with no report"
   # What the job said before it stopped is there.
-  printf '%s\n' "[try] no crate has the name x" "noise" | log_of
+  printf '%s\n' "[try] no crate has the name x" "noise" | log_of >"$here.log"
   try --tests a
   is 1
   says "[try] no crate has the name x"
   never_says noise
   # And a green end of the run is none either.
   echo "completed success" >"$here.answer"
-  echo "nothing" | log_of
+  echo "nothing" | log_of >"$here.log"
   try --tests a
   is 1
 }
@@ -179,12 +253,32 @@ case_a_run_with_no_report_is_red() {
 case_a_log_that_comes_late_is_read() {
   prepare late
   echo "completed success" >"$here.answer"
-  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of >"$here.log"
   : >"$here.late"
   try --tests a
   is 0
   says GREEN
   [[ ! -e "$here.late" ]] || fail "it did not look at the empty log first"
+}
+
+# What the script gives the workflow, and what the workflow gives the job, are
+# lists in two files. A name that is only in one of them does nothing.
+case_no_input_gets_lost_on_the_way() {
+  python3 -I - "$ROOT_DIR/scripts/try.sh" "$ROOT_DIR/.github/workflows/try.yml" <<'PY'
+import re, sys
+
+script, workflow = (open(path, encoding="utf-8").read() for path in sys.argv[1:])
+inputs = set(re.findall(r"^      (\w+):\n        description:", workflow, re.M))
+given = set(re.findall(r" -f (\w+)=", script))
+assert given == inputs, (given, inputs)
+used = set(re.findall(r"inputs\.(\w+)", workflow))
+assert used == inputs, (used, inputs)
+read = set(re.findall(r"\$\{(TRY_\w+)", script))
+passed = dict(re.findall(r"^          (TRY_\w+): \$\{\{ (.*) \}\}$", workflow, re.M))
+assert read == set(passed), (read, passed)
+for name, value in passed.items():
+    assert f"inputs.{name[4:].lower()}" in value, (name, value)
+PY
 }
 
 case_a_run_that_never_ends_ends_the_wait() {
@@ -211,6 +305,8 @@ on_github() {
     mkdir -p "core/$crate"
     printf '[package]\nname = "vapor-%s"\n\n[[bin]]\nname = "a-program"\n' "$crate" >"core/$crate/Cargo.toml"
   done
+  # As in a checkout on Windows.
+  printf '[package]\r\nname = "vapor-ipc"\r\n' >core/ipc/Cargo.toml
   cat >scripts/rust/test.sh <<'TEST'
 #!/usr/bin/env bash
 printf 'test.sh %s\n' "$*" >>"$CALLS"
@@ -222,18 +318,33 @@ file="$HERE.$kind.$count"
 [[ ! -e "$file" ]] || cat "$file"
 [[ ! -e "$file" ]] || ! grep -qE 'FAILED|^error' "$file"
 TEST
+  # The tests of a branch, and clippy, go through the same pretence.
+  cat >scripts/test.sh <<'TEST'
+#!/usr/bin/env bash
+case "$*" in
+  "--branch --no-run") ./scripts/rust/test.sh build of the branch ;;
+  --branch) ./scripts/rust/test.sh run of the branch ;;
+  *) exit 2 ;;
+esac
+TEST
+  cat >scripts/rust/lint.sh <<'LINT'
+#!/usr/bin/env bash
+printf 'lint.sh %s\n' "$*" >>"$CALLS"
+[[ ! -e "$HERE.clippy" ]] || { cat "$HERE.clippy"; exit 1; }
+LINT
   cat >scripts/e2e.sh <<'E2E'
 #!/usr/bin/env bash
 printf 'e2e.sh %s\n' "$*" >>"$CALLS"
 cat "$HERE.e2e"
 ! grep -q '^\[e2e\] FAIL' "$HERE.e2e"
 E2E
-  chmod +x scripts/rust/test.sh scripts/e2e.sh
+  chmod +x scripts/test.sh scripts/rust/test.sh scripts/rust/lint.sh scripts/e2e.sh
 }
 
-job() { # <tests> <crates> <scenarios> <rounds>
+job() { # <tests> <crates> <scenarios> <rounds> [<changed>]
   status=0
-  out="$(TRY_TESTS="$1" TRY_CRATES="$2" TRY_SCENARIOS="$3" TRY_ROUNDS="$4" ./scripts/try.sh job 2>&1)" || status=$?
+  out="$(TRY_TESTS="$1" TRY_CRATES="$2" TRY_SCENARIOS="$3" TRY_ROUNDS="$4" TRY_CHANGED="${5:-false}" ./scripts/try.sh job 2>&1)" ||
+    status=$?
 }
 
 # How many lines of the report have a text. The whole logs come before it.
@@ -319,6 +430,65 @@ case_code_that_does_not_compile_runs_nothing() {
   [[ "$(cat "$calls")" == "test.sh build" ]] || fail "it went on: $(cat "$calls")"
 }
 
+case_a_branch_gets_clippy_and_its_tests() {
+  on_github branch
+  printf 'test one::a ... ok\n[test] scripts/tests/try.sh took 3 s\n' >"$here.tests"
+  echo "[e2e] PASS S01: proves (1.0s)" >"$here.e2e"
+  job "" "" S01 1 true
+  is 0
+  says "tests: 1 of 1 rounds, 2 ran in the last one"
+  [[ "$(cat "$calls")" == "lint.sh clippy
+test.sh build of the branch
+test.sh run of the branch
+e2e.sh --jobs 32 --only S01" ]] || fail "other calls: $(cat "$calls")"
+
+  # Clippy that finds something hides no red test, and the first error counts,
+  # however much follows it.
+  {
+    printf '%s\n' "Checking vapor-daemon" "error: unused variable" "error: the second"
+    seq 100
+  } >"$here.clippy"
+  printf 'test one::a ... FAILED\n' >"$here.tests"
+  job "" "" "" 1 true
+  is 1
+  says "  RED clippy
+    error: unused variable
+    error: the second"
+  says "RED one::a"
+  rm "$here.clippy"
+
+  # The tests of a script are tests. A branch of documents has none.
+  printf '%s\n' "[test] this checks the whole branch, which changes script try. This runs the script tests of try." \
+    "[test] scripts/tests/try.sh took 3 s" >"$here.tests"
+  job "" "" "" 1 true
+  is 0
+  says "This runs the script tests of try."
+  [[ "$(in_the_report GREEN)" == 1 ]] || fail "it is green: $out"
+  echo "[test] the tests of the change ran in 0s" >"$here.tests"
+  job "" "" "" 1 true
+  is 0
+  says "NOTHING RAN"
+  never_says GREEN
+}
+
+# A script test that fails prints what the script said, and that can look like
+# the line of another test. This one does.
+case_a_red_script_test_is_red_whatever_it_prints() {
+  on_github redscript
+  printf '%s\n' "[test] scripts/tests/heavy.sh took 1 s" "FAIL: status 0 and not 1" "[e2e] FAIL S208: 2 differences" \
+    "[test] scripts/tests/try.sh took 3 s" "[test] FAILED: scripts/tests/try.sh" >"$here.tests"
+  job "" "" "" 1 true
+  is 1
+  says "  RED scripts/tests/try.sh
+    FAIL: status 0 and not 1"
+  never_says "RED scripts/tests/heavy.sh"
+  # Also when the last line is not there.
+  printf '%s\n' "[e2e] FAIL S208: quoted" "[test] scripts/tests/try.sh took 3 s" "error: it ended" >"$here.tests"
+  job "" "" "" 1 true
+  is 1
+  says "RED the tests"
+}
+
 case_a_crash_shows_the_end_of_the_log() {
   on_github crash
   printf 'test one::a ... ok\nerror: test failed, signal: 6\n' >"$here.tests"
@@ -373,13 +543,18 @@ run_cases try "$TEST_ROOT/logs" \
   case_a_wrong_call_starts_nothing \
   case_a_private_word_starts_nothing \
   case_it_tests_the_commit_on_github \
+  case_each_system_says_what_is_red \
   case_a_run_with_no_report_is_red \
+  case_a_report_inside_a_log_is_not_the_report \
   case_a_log_that_comes_late_is_read \
+  case_no_input_gets_lost_on_the_way \
   case_a_run_that_never_ends_ends_the_wait \
   case_the_job_runs_each_round_and_says_a_message_one_time \
   case_what_did_not_run_is_red \
   case_a_red_scenario_says_each_reason \
   case_code_that_does_not_compile_runs_nothing \
+  case_a_branch_gets_clippy_and_its_tests \
+  case_a_red_script_test_is_red_whatever_it_prints \
   case_a_crash_shows_the_end_of_the_log \
   case_rounds_with_no_time_left_are_red \
   case_the_job_checks_its_inputs_too \

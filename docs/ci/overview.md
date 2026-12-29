@@ -91,14 +91,17 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   `search-<machine>` artifact, with a line in the summary of the job. How to read
   one: `docs/development/runbook.md`. It has no build cache, which would push out
   the ones of the pull requests.
-- `try.yml`: a few tests or scenarios of a branch on one `ubuntu-latest`
-  machine, 1 to 20 times. `./scripts/try.sh` starts it, waits, and prints only
+- `try.yml`: tests or scenarios of a branch on an `ubuntu-latest` machine, a
+  `windows-latest` one, or both, 1 to 20 times. With `--changed` it runs clippy
+  and the tests of what the branch changes (`scripts/parts.sh`), so a fault that
+  one system alone shows is known before a pull request opens. `./scripts/try.sh`
+  starts it, waits, and prints only
   what is red (`docs/development/runbook.md`). By hand only
   (`workflow_dispatch`) and no gate. It runs from `main` and gets the commit
   as an input, so a branch from before the workflow can use it. The commit has
   to be the end of a branch of this repository, because its code runs with the
-  rights of `main` to the caches. The workflow reads the Rust cache of
-  `test.yml` and writes none, and it has no secret.
+  rights of `main` to the caches. The workflow reads the Rust caches of
+  `test.yml` and `lint.yml` and writes none, and it has no secret.
 - `prove.yml`: every test of a release that GitHub runs: `lint.yml`,
   `test.yml`, `perf.yml`, and `soak.yml`, with no cache. A person starts it
   on the release branch, and `release.yml` calls it at a tag whose tree no
