@@ -43,7 +43,7 @@ pub struct PendingEventFlags {
 }
 
 impl PendingEventFlags {
-    fn include(&mut self, kind: FsEventKind) {
+    pub(crate) fn include(&mut self, kind: FsEventKind) {
         match kind {
             FsEventKind::Created => self.created = true,
             FsEventKind::Modified => self.modified = true,

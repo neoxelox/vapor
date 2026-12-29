@@ -1,7 +1,8 @@
 //! Git repositories under the sync root: the copy in the cloud is a
 //! whole repository, whatever the ignore rules of the project say.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,6 +50,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: what_no_other_device_can_use_stays_here,
+        },
+        Scenario {
+            id: "S344",
+            name: "a-pack-that-git-replaced-leaves-the-cloud",
+            proves: "a `git repack` puts a new pack of 20 MB in the place of the old one and of the loose objects, and macOS does not report that these are gone: they leave the cloud long before the next scan of everything, on macOS the old pack not before the new one is there, and the copy is a whole repository",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_pack_that_git_replaced_leaves_the_cloud,
         },
     ]
 }
@@ -436,4 +445,79 @@ fn what_no_other_device_can_use_stays_here(ctx: &mut Ctx) -> Result<(), Failure>
         "the index of the checkpoint left this device"
     );
     is_whole_there()
+}
+
+/// Bytes that no pack makes smaller.
+fn noise(megabytes: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let words = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.take(megabytes << 17).flatten().collect()
+}
+
+fn a_pack_that_git_replaced_leaves_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let here = Repository::init(&home, home.local.join("project"))?;
+    let there = Repository::at(&home, home.cloud.join("project"));
+    write_file(&here.folder.join("main.c"), "int main;\n")?;
+    here.commit("first")?;
+    here.git(&["repack", "-a", "-d", "-q"])?;
+    let packs = |of: &Repository| -> Result<Vec<String>, Failure> {
+        let mut packs = Vec::new();
+        for entry in fs::read_dir(of.folder.join(".git/objects/pack"))? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with("pack-") && name.ends_with(".pack") {
+                packs.push(name);
+            }
+        }
+        Ok(packs)
+    };
+    let old = packs(&here)?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&there.folder.join(".git/HEAD"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(packs(&there)? == old, "the old pack did not sync");
+
+    // The loose objects of this commit sync before they go into the pack.
+    let mark = ctx.mark();
+    write_file(&here.folder.join("photo.bin"), noise(20, 7))?;
+    here.commit("second")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    here.is_whole_in(&there, None)?;
+    here.git(&["repack", "-a", "-d", "-q"])?;
+    let new = packs(&here)?;
+    ensure!(
+        new != old,
+        "the scenario needs a repack that makes a new pack"
+    );
+    // Elsewhere the watcher reports the removal itself, and the queue has no
+    // order for the two.
+    let must_have_one = cfg!(target_os = "macos");
+    let mut had_none = false;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the old pack to leave the cloud", || {
+        let there = packs(&there).unwrap_or_default();
+        had_none |= must_have_one && there.is_empty();
+        had_none || there == new
+    })?;
+    ensure!(
+        !had_none,
+        "the old pack left the cloud before the new one was there"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let folders = |of: &Repository| -> Result<BTreeSet<OsString>, Failure> {
+        let entries = fs::read_dir(of.folder.join(".git/objects"))?;
+        let names = entries.map(|entry| entry.map(|entry| entry.file_name()));
+        Ok(names.collect::<Result<_, _>>()?)
+    };
+    ensure!(
+        folders(&there)? == folders(&here)?,
+        "the folder of a removed object stayed in the cloud"
+    );
+    here.is_whole_in(&there, None)
 }

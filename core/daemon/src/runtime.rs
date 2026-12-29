@@ -1732,6 +1732,8 @@ pub struct DaemonRuntime {
     /// moved in, at their new paths. They go on with the first batch
     /// after the rules are in.
     events_waiting_for_rules: Vec<crate::debounce::StabilizedEvent>,
+    /// The git repositories in which the watcher can have missed a removal.
+    unreported_removals: crate::unreported_removals::UnreportedRemovals,
     /// Folders a reconcile walk left for the same reason: each gets a
     /// walk of its own when the rules are in.
     walks_waiting_for_rules: Vec<PathBuf>,
@@ -4744,6 +4746,7 @@ impl DaemonRuntime {
             whole_scope_rescan_wanted: false,
             folders_waiting_for_rules: Vec::new(),
             events_waiting_for_rules: Vec::new(),
+            unreported_removals: Default::default(),
             walks_waiting_for_rules: Vec::new(),
             mirror_revert_count: 0,
             mirror_delete_count: 0,
@@ -9102,6 +9105,9 @@ impl DaemonRuntime {
         }
 
         let mut stabilized = std::mem::take(&mut self.events_waiting_for_rules);
+        if !force {
+            stabilized.extend(self.removals_that_nobody_reported(watch_root, now));
+        }
         stabilized.extend(if force {
             self.debounce.drain_all_for_recorder(&recorder, now)
         } else {
@@ -9369,6 +9375,9 @@ impl DaemonRuntime {
                 accepted += 1;
                 continue;
             }
+            if intent_kind != PendingIntentKind::Delete {
+                self.unreported_removals.a_file_came(&event.path, now);
+            }
             if self.sync_scope.sync_mode == vapor_shared::SyncMode::PullOnly {
                 // Pull-only: local events never produce
                 // local-to-remote intents. A local change is divergence
@@ -9393,6 +9402,35 @@ impl DaemonRuntime {
             accepted += 1;
         }
         (accepted, suppressed)
+    }
+
+    /// The objects of git repositories that are gone, and whose removal the
+    /// watcher did not report. After a read that fails, the next scan finds
+    /// them.
+    fn removals_that_nobody_reported(
+        &mut self,
+        root: &Path,
+        now: SystemTime,
+    ) -> Vec<crate::debounce::StabilizedEvent> {
+        if self.unreported_removals.is_empty()
+            || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended
+        {
+            return Vec::new();
+        }
+        let root_is_here = || crate::root_identity::local_root_is_adopted(&self.state_db, root);
+        match (self.unreported_removals).find(&self.state_db, root_is_here, now) {
+            Ok(gone) => gone
+                .into_iter()
+                .map(|path| crate::debounce::StabilizedEvent::of_a_removal(path, now))
+                .collect(),
+            Err(error) => {
+                logging::warning(
+                    "Could not look for the objects that git removed",
+                    &[("error", error.to_string())],
+                );
+                Vec::new()
+            }
+        }
     }
 
     /// The open questions about a file against a folder. A read that
@@ -16925,6 +16963,82 @@ mod tests {
                 .expect("tick");
         }
         assert!(owed.told().is_empty(), "{:?}", owed.told());
+    }
+
+    /// macOS does not report that git removed an object: the file had a second
+    /// name once. As many reports of a watcher would be a storm, and a scan of
+    /// the folder.
+    #[test]
+    fn what_git_removed_after_a_new_pack_leaves_the_cloud_with_no_report() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let objects = Path::new("app/.git/objects");
+        for folder in ["pack", "ab"] {
+            std::fs::create_dir_all(fixture.watch_root.join(objects).join(folder)).expect("folder");
+        }
+        let name = |file: &str| objects.join(file).to_string_lossy().into_owned();
+        let mut old = vec![
+            "pack/pack-1.pack".to_string(),
+            "pack/pack-1.idx".to_string(),
+        ];
+        old.extend((0..300).map(|n| format!("ab/{n:04}")));
+        let (stays, new) = ("ab/stays", "pack/pack-2.pack");
+        let in_the_cloud = |fixture: &BidirectionalFixture, file: &str| {
+            fixture.cloud_root.join(name(file)).exists()
+        };
+        let left = |fixture: &BidirectionalFixture| {
+            let there = old.iter().filter(|file| in_the_cloud(fixture, file));
+            there.count()
+        };
+        for some in old.chunks(50) {
+            for file in some {
+                fixture.write_local(&name(file), file.as_bytes());
+            }
+            fixture.tick(6_000);
+        }
+        fixture.write_local(&name(stays), b"stays");
+        fixture.converge(60);
+        assert_eq!(left(&fixture), old.len());
+
+        for file in &old {
+            std::fs::remove_file(fixture.watch_root.join(name(file))).expect("remove");
+        }
+        (0..5).for_each(|_| drop(fixture.tick(6_000)));
+        assert_eq!(left(&fixture), old.len(), "nobody said that they are gone");
+
+        fixture.write_local(&name(new), b"what holds them now");
+        for _ in 0..20 {
+            if in_the_cloud(&fixture, new) {
+                break;
+            }
+            fixture.tick(6_000);
+        }
+        assert!(in_the_cloud(&fixture, new) && left(&fixture) == old.len());
+        for _ in 0..5 {
+            fixture.clock.advance(Duration::from_secs(6));
+            fixture.now_ms += 6_000;
+            let hot = ThrottleInputs {
+                thermal_pressure: crate::throttle::ThermalPressure::Critical,
+                ..ThrottleInputs::default()
+            };
+            (fixture.runtime)
+                .tick_with_inputs(timestamp_ms(fixture.now_ms), hot)
+                .expect("a tick in `Suspended`");
+        }
+        assert_eq!(left(&fixture), old.len(), "no look in `Suspended`");
+
+        let mut scans = 0;
+        for _ in 0..60 {
+            scans += fixture.tick(6_000).released_deferred_reconciles;
+            let scan = PendingIntentKind::ReconcileSubtree;
+            let state_db = fixture.runtime.state_db();
+            scans += state_db.queued_paths_of_kind(scan).expect("scans").len();
+            if left(&fixture) == 0 {
+                break;
+            }
+        }
+        assert_eq!((left(&fixture), scans), (0, 0));
+        assert!(in_the_cloud(&fixture, stays) && in_the_cloud(&fixture, new));
     }
 
     #[test]

@@ -5344,6 +5344,49 @@ impl DurableStateDb {
         )?)
     }
 
+    /// Whether an upload of a file under `folder` is in the queue or in work, or
+    /// failed for good.
+    pub(crate) fn an_upload_is_owed_under(&self, folder: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let [upload, rename, compare] = [
+            PendingIntentKind::Upload,
+            PendingIntentKind::Rename,
+            PendingIntentKind::CompareContent,
+        ]
+        .map(intent_kind_label);
+        for table in ["queue_intents", "failed_intents"] {
+            let mut owed = self.connection.prepare_cached(&format!(
+                "SELECT 1 FROM {table}
+                 WHERE path_text >= ?1 AND path_text < ?2 AND kind IN (?3, ?4, ?5) LIMIT 1"
+            ))?;
+            if owed.exists(params![lower, upper, upload, rename, compare])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The next synced files under `folder` after the path `after`, at most
+    /// `limit`. A row that a rule hid is no evidence that its file is here.
+    pub(crate) fn synced_paths_under(
+        &self,
+        folder: &Path,
+        after: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let after = after.map(path_to_text).transpose()?.unwrap_or(lower);
+        let mut rows = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index
+             WHERE path_text > ?1 AND path_text < ?2 AND hidden_since_ms IS NULL
+             ORDER BY path_text LIMIT ?3",
+        )?;
+        let paths = rows.query_map(params![after, upper, limit as i64], |row| {
+            row.get(0).map(path_from_text)
+        })?;
+        Ok(paths.collect::<Result<_, _>>()?)
+    }
+
     /// Whether any synced file lies under the folder `directory`.
     pub fn sync_index_has_rows_under(&self, directory: &Path) -> Result<bool, StateDbError> {
         let (lower, upper) = rows_under_bounds(directory)?;
