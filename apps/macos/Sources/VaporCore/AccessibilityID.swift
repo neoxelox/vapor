@@ -412,6 +412,7 @@ public enum AccessibilityID {
     /// The slider of a limit of `resourceLimits`, by its key.
     public static func limit(_ key: String) -> String { "settings.limit.\(key)" }
     public static let concurrentTransfers = "settings.limit.concurrent-transfers"
+    public static let concurrentTransfersDetail = "settings.limit.concurrent-transfers.detail"
     public static let idleBoost = "settings.idle-boost"
 
     public static let trashEnabled = "settings.trash.enabled"

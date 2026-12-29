@@ -24,7 +24,7 @@ use vapor_ipc::{
     AckResponse, Client, ClientError, DiagnosticsResponse, FrameError, StatsResponse,
     StatusResponse, TimelineEntry, TimelineResponse, TransportError,
 };
-use vapor_shared::{constants, runtime_paths};
+use vapor_shared::{constants, count_text, runtime_paths};
 
 #[derive(Debug)]
 pub enum IpcCliError {
@@ -227,10 +227,11 @@ pub fn stats() -> Result<StatsResponse, IpcCliError> {
 /// How far a sync is. While a scan still finds files nobody knows how many
 /// there are, so the words give no total and no time.
 fn round_words(round: &vapor_ipc::SyncRoundStatus, now_ms: u64) -> String {
+    let [done, files] = [round.done, round.files].map(count_text);
     let mut words = if round.counting {
-        format!("{} file(s) done, {} found so far", round.done, round.files)
+        format!("{done} file(s) done, {files} found so far")
     } else {
-        format!("{} of {} file(s) done", round.done, round.files)
+        format!("{done} of {files} file(s) done")
     };
     if !round.counting && round.bytes_left > 0 {
         words.push_str(&format!(
@@ -279,8 +280,8 @@ pub fn render_status(status: &StatusResponse) -> String {
         constants::provider::display_name(&status.provider),
         status.daemon,
         status.schema_version,
-        status.queued,
-        status.failed,
+        count_text(status.queued),
+        count_text(status.failed),
     );
     for profile in &status.profiles {
         if let Some(round) = &profile.round {
@@ -301,7 +302,7 @@ pub fn render_status(status: &StatusResponse) -> String {
             .all(|file| file.next_attempt_ms.is_some());
         rendered.push_str(&format!(
             "\nBlocked: {} file(s) cannot sync for now{}",
-            status.blocked,
+            count_text(status.blocked),
             if all_tried_again {
                 "; each one is tried again later"
             } else {
@@ -332,7 +333,8 @@ pub fn render_status(status: &StatusResponse) -> String {
     if writing.local > 0 || writing.cloud > 0 {
         rendered.push_str(&format!(
             "\nStill being written: {} file(s) on this device, {} in the cloud; each one syncs when its writes pause",
-            writing.local, writing.cloud
+            count_text(writing.local),
+            count_text(writing.cloud)
         ));
     }
     // Two profiles with one local folder count its disks in each. A
@@ -495,13 +497,15 @@ pub fn render_timeline(timeline: &TimelineResponse) -> String {
     let older_events: u64 = timeline.older_events.values().sum();
     if older_events > 0 && !timeline.entries.iter().all(is_synced_file) {
         lines.push(format!(
-            "({older_events} event(s) before these are no longer listed)"
+            "({} event(s) before these are no longer listed)",
+            count_text(older_events)
         ));
     }
     let older_files: u64 = timeline.older_files.values().sum();
     if older_files > 0 && timeline.entries.iter().any(is_synced_file) {
         lines.push(format!(
-            "({older_files} synced file(s) before these are no longer listed)"
+            "({} synced file(s) before these are no longer listed)",
+            count_text(older_files)
         ));
     }
     let profiles: std::collections::BTreeSet<&str> = timeline
@@ -1227,17 +1231,20 @@ mod tests {
             ..vapor_ipc::SyncRoundStatus::default()
         };
         let words = round_words(&round, 0);
-        assert_eq!(words, "1204 file(s) done, 31310 found so far");
+        assert_eq!(words, "1,204 file(s) done, 31,310 found so far");
         round.counting = false;
         round.seconds_left = Some(7_200);
         let words = round_words(&round, 0);
-        assert_eq!(words, "1204 of 31310 file(s) done, 5.0 MiB left, about 2 h");
+        assert_eq!(
+            words,
+            "1,204 of 31,310 file(s) done, 5.0 MiB left, about 2 h"
+        );
         round.seconds_left = None;
         round.still_since_ms = Some(1_000);
         round.still_reason = Some("the cloud is away".to_string());
         assert_eq!(
             round_words(&round, 301_000),
-            "1204 of 31310 file(s) done, 5.0 MiB left; nothing moved for 5 min: the cloud is away"
+            "1,204 of 31,310 file(s) done, 5.0 MiB left; nothing moved for 5 min: the cloud is away"
         );
 
         // The profile has its name only next to another one.
@@ -1250,9 +1257,9 @@ mod tests {
             profiles: vec![profile("home")],
             ..StatusResponse::default()
         };
-        assert!(render_status(&status).contains("\nSync: 1204 of"));
+        assert!(render_status(&status).contains("\nSync: 1,204 of"));
         status.profiles.push(profile("work"));
-        assert!(render_status(&status).contains("\nSync [work]: 1204 of"));
+        assert!(render_status(&status).contains("\nSync [work]: 1,204 of"));
     }
 
     #[test]

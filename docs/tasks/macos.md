@@ -71,17 +71,6 @@ is shown to the owner before its pull request merges.
       decision replaces D28 of `docs/specs/2026-12-26-mac-app-redesign.md`. The words are the
       `stats_` keys of `assets/locales/en.json`. Done when the owner agreed on the list and each
       chart says what it measures, in which unit, and for which time. 2026-12-28.
-- [ ] M3-41 (improvement) Format each number for a person, as the sizes are today. A duration
-      takes its one or two largest units (s, min, h, d, mo, yr), in place of the short form in
-      D45 of `docs/specs/2026-12-26-mac-app-redesign.md`, and a count above 99 999 is short
-      ("122k", "1.2M"), with the exact number under the pointer (owner, 2026-12-28). One place
-      makes all of them, for the app, and the text of the CLI follows the same rules. `--json`
-      keeps exact numbers. Done when no screen shows a bare number of seconds or a count of six
-      digits. 2026-12-28.
-- [ ] M3-42 (fault) Say what "Files at once" does. A number there is a ceiling. It never raises the
-      count, and it closes the extra places for small files, so a person who sets 16 for more speed
-      gets less. Done when the name or a line under it says that it is a limit, or when the number
-      can raise the count too. 2026-12-28.
 - [ ] M3-43 (improvement) Ask in the last step of the setup of a profile whether the first sync
       may use much more of this Mac, on by default (owner, 2026-12-28). It changes D75 of
       `docs/specs/2026-12-26-mac-app-redesign.md` and the steps of D9 of

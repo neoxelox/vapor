@@ -18,7 +18,7 @@ struct PerformancePage: View {
         SettingsCaption(text: viewModel.localized("settings_performance_detail"))
       }
       RowGroup {
-        LabeledContent(viewModel.localized("settings_limit_transfers")) {
+        LabeledContent {
           Picker(viewModel.localized("settings_limit_transfers"), selection: transfersBinding) {
             Text(viewModel.localized("settings_limit_transfers_automatic")).tag(Int?.none)
             ForEach(Array(keys.concurrentTransfersRange), id: \.self) { count in
@@ -27,6 +27,13 @@ struct PerformancePage: View {
           }
           .rowPicker()
           .accessibilityIdentifier(AccessibilityID.Settings.concurrentTransfers)
+        } label: {
+          VStack(alignment: .leading, spacing: 2) {
+            RowTitle(viewModel.localized("settings_limit_transfers"), hasCaption: true)
+            SettingsCaption(
+              text: viewModel.localized("settings_limit_transfers_detail"),
+              identifier: AccessibilityID.Settings.concurrentTransfersDetail)
+          }
         }
         SwitchRow(
           title: viewModel.localized("settings_idle_boost"),

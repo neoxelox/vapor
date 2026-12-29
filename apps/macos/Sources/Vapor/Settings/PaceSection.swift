@@ -22,9 +22,11 @@ struct PaceSection: View {
         }
         row("diagnostics_waiting") {
           value(viewModel.itemsText(pace.queued), id: AccessibilityID.Diagnostics.waiting)
+            .help(viewModel.exact(pace.queued))
         }
         row("diagnostics_failed") {
           value(viewModel.itemsText(pace.failed), id: AccessibilityID.Diagnostics.failed)
+            .help(viewModel.exact(pace.failed))
         }
         row("diagnostics_open_questions") {
           HStack(spacing: 8) {

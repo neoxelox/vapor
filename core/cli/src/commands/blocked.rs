@@ -317,7 +317,7 @@ pub fn render(report: &BlockedReport) -> String {
             .all(|entry| entry.kind != KIND_BLOCKED || entry.next_attempt_ms.is_some());
         lines.push(format!(
             "{} file(s) cannot sync for now{}:",
-            report.blocked,
+            vapor_shared::count_text(report.blocked),
             if all_tried_again {
                 ". Vapor tries each one again later"
             } else {
@@ -340,7 +340,7 @@ pub fn render(report: &BlockedReport) -> String {
     if report.failed > 0 {
         lines.push(format!(
             "{} file(s) failed. Vapor stopped trying; a change of the file or `vapor reconcile` tries again:",
-            report.failed
+            vapor_shared::count_text(report.failed)
         ));
         lines.extend(
             report

@@ -59,7 +59,7 @@ extension AppShellViewModel {
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
       .status: .init(
         title: shownMenuProfileID == nil ? statusLine : words.title, detail: detail,
-        hint: detail == reason ? nil : reason),
+        hint: words.exact ?? (detail == reason ? nil : reason)),
       .openVapor: .init(title: localized("menubar_open_vapor")),
       .quit: .init(title: localized("menubar_quit_vapor")),
     ]

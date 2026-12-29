@@ -31,6 +31,7 @@ struct TodayTile: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
     .buttonStyle(.card)
+    .help(viewModel.exact(Int(files.value)))
     .accessibilityElement(children: .combine)
     .accessibilityIdentifier(AccessibilityID.Overview.today)
   }
@@ -137,7 +138,7 @@ struct TileWords: View {
         .font(Design.Font.answer)
         .tracking(-0.6)
         .foregroundStyle(Color.vaporText)
-        .minimumScaleFactor(0.7)
+        .minimumScaleFactor(0.6)
         .contentTransition(.numericText())
       if let detail {
         Text(detail)

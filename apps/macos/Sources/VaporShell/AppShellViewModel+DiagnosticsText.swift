@@ -127,16 +127,9 @@ extension AppShellViewModel {
     }
   }
 
-  /// How long an item is in its stage: "45s", "4 min", "2 hr, 5 min".
+  /// How long an item is in its stage.
   public func elapsedText(milliseconds: UInt64) -> String {
-    let formatter = DateComponentsFormatter()
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.locale = displayLocale
-    formatter.calendar = calendar
-    formatter.unitsStyle = .abbreviated
-    formatter.allowedUnits = [.day, .hour, .minute, .second]
-    formatter.maximumUnitCount = 2
-    return formatter.string(from: TimeInterval(milliseconds / 1_000)) ?? ""
+    localization.duration(Double(milliseconds / 1_000))
   }
 
   /// One short sentence about a file that cannot sync. The CLI gives the

@@ -24,7 +24,7 @@ use vapor_shared::statistics::{
     Answer, Counts, Detail, Now, Number, Open, PartValue, Period, Range, RequestsDetail, Row,
     Summary, TimesDetail,
 };
-use vapor_shared::{config, runtime_paths};
+use vapor_shared::{config, count_text, runtime_paths};
 
 use super::ipc::{self, IpcCliError};
 
@@ -422,7 +422,12 @@ impl Reading {
         }
         out.push('\n');
         let _ = writeln!(out, "{:<16}{}", "Range", when(range));
-        let _ = writeln!(out, "{:<16}{}", "Files synced", summary.files.value);
+        let _ = writeln!(
+            out,
+            "{:<16}{}",
+            "Files synced",
+            count_text(summary.files.value)
+        );
         let detail = period.detail();
         for answer in &summary.answers {
             let (name, text) = told(answer, &detail);
@@ -515,7 +520,9 @@ impl Reading {
 
         line(format!(
             "SPEED  {} files synced, {} with a time, {} not seen live",
-            detail.files_synced, detail.files_timed, detail.files_not_seen_live
+            count_text(detail.files_synced),
+            count_text(detail.files_timed),
+            count_text(detail.files_not_seen_live)
         ));
         for (name, times) in [
             ("save to cloud", &detail.device_to_cloud),
@@ -587,13 +594,16 @@ impl Reading {
         }
         line(format!(
             "TROUBLES  {} tries failed, {} failed for good, {} conflicts, {} events lost",
-            detail.failed_tries, detail.failed_for_good, detail.conflicts, detail.lost_events
+            count_text(detail.failed_tries),
+            count_text(detail.failed_for_good),
+            count_text(detail.conflicts),
+            count_text(detail.lost_events)
         ));
         if self.no_daemon.is_none() {
             line(format!(
                 "NOW  {} files fail, {} in the queue{}, {} profiles wait for the user",
-                detail.open_failures,
-                detail.queued,
+                count_text(detail.open_failures),
+                count_text(detail.queued),
                 detail
                     .oldest_wait_seconds
                     .map(|wait| format!(" (the oldest for {})", time_text(wait as f64)))
@@ -608,10 +618,13 @@ impl Reading {
                 sent += kind.sent;
                 refused += kind.refused;
                 failed += kind.failed;
-                kinds.push(format!("{} {}", kind.kind, kind.sent));
+                kinds.push(format!("{} {}", kind.kind, count_text(kind.sent)));
             }
             line(format!(
-                "REQUESTS  {sent}, {refused} refused, {failed} failed: {}",
+                "REQUESTS  {}, {} refused, {} failed: {}",
+                count_text(sent),
+                count_text(refused),
+                count_text(failed),
                 kinds.join(", ")
             ));
         }
@@ -846,7 +859,7 @@ fn times_text(times: &TimesDetail) -> String {
         of(times.median),
         of(times.nine_of_ten),
         of(times.slowest),
-        times.files
+        count_text(times.files)
     )
 }
 
@@ -869,24 +882,13 @@ fn megabits(kbps: u64) -> String {
     }
 }
 
-/// `3.2 s`, `96 s`, `21 min 52 s`, `3 h 8 min`.
+/// `3.2 s`, `1 min 36 s`, `3 h 8 min`. A short time was measured to a part
+/// of a second, and that part says something.
 fn time_text(seconds: f64) -> String {
     if seconds < 10.0 {
         return format!("{seconds:.1} s");
     }
-    let whole = seconds.round() as u64;
-    let pair = |large: u64, large_unit: &str, small: u64, small_unit: &str| {
-        if small == 0 {
-            format!("{large} {large_unit}")
-        } else {
-            format!("{large} {large_unit} {small} {small_unit}")
-        }
-    };
-    match whole {
-        0..120 => format!("{whole} s"),
-        120..3_600 => pair(whole / 60, "min", whole % 60, "s"),
-        _ => pair(whole / 3_600, "h", whole % 3_600 / 60, "min"),
-    }
+    vapor_shared::duration_text(Duration::from_secs(seconds.round() as u64))
 }
 
 #[cfg(test)]
@@ -1200,10 +1202,20 @@ mod tests {
     }
 
     #[test]
+    fn a_large_count_is_short_in_each_text() {
+        let mut reading = reading();
+        reading.rows[0].counts.up.added = 122_479;
+        let glance = reading.glance(Range::Today);
+        assert!(glance.contains("\nFiles synced    122k\n"), "{glance}");
+        let text = reading.text(Range::Today);
+        assert!(text.contains("122k files synced"), "{text}");
+    }
+
+    #[test]
     fn a_time_is_said_as_a_person_would() {
         for (seconds, text) in [
             (3.2, "3.2 s"),
-            (96.0, "96 s"),
+            (96.0, "1 min 36 s"),
             (240.0, "4 min"),
             (1_312.0, "21 min 52 s"),
             (11_280.0, "3 h 8 min"),

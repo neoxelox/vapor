@@ -203,7 +203,8 @@ struct InstallState: Equatable {
     case .restartDeferred(let seconds) where seconds > 0:
       let wait = Int64(seconds.rounded(.up))
       return (
-        .checking, copy.formatted("sync_state_start_waits_detail_format", wait),
+        .checking,
+        copy.formatted("sync_state_start_waits_detail_format", copy.duration(Double(wait))),
         .startsAgain(seconds: wait)
       )
     case .restartDeferred, .running:

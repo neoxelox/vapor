@@ -367,8 +367,8 @@ func theSpeedOfAProfileThatOnlyTakesFilesIsTheWayBack() throws {
   let pulls = try stats("13")
   let answer = try #require(pulls.answer(to: .speed))
   let words = app.viewModel.words(for: answer, to: .speed, in: pulls)
-  #expect(words.title == "13 seconds")
-  #expect(words.detail == "from Google Drive to this Mac")
+  #expect(words.title == "13 s")
+  #expect(words.detail == "from Google Drive")
   #expect(try stats("null").answer(to: .speed) == nil)
   #expect(answer.shownSeries.first?.value == 13, "its chart is not empty")
 

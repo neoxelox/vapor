@@ -129,6 +129,7 @@ struct HeroLayout<Action: View>: View {
         .tracking(-0.6)
         .fixedSize(horizontal: false, vertical: true)
         .contentTransition(.numericText())
+        .help(headline.exact ?? "")
         // Assistive tools hear the state in one sentence.
         .accessibilityLabel(headline.spoken)
         .accessibilityAddTraits(.isHeader)

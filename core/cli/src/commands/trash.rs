@@ -32,10 +32,10 @@ use vapor_platform::fs_ops::FirstFailure;
 use vapor_providers::filesystem::{
     CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, cloud_trash_root,
 };
-use vapor_shared::SyncMode;
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::trash as codes;
 use vapor_shared::paths::stored_name;
+use vapor_shared::{SyncMode, count_text};
 
 use super::refusal::Refusal;
 
@@ -1302,11 +1302,14 @@ pub fn render_list(report: &TrashListReport) -> String {
     if report.entries.is_empty() {
         lines.push("No item in the places that were read.".to_string());
     } else if report.entries.iter().all(|entry| entry.refusal.is_some()) {
-        lines.push(format!("{} item(s).", report.entries.len()));
+        lines.push(format!(
+            "{} item(s).",
+            count_text(report.entries.len() as u64)
+        ));
     } else {
         lines.push(format!(
             "{} item(s). Restore one with: vapor trash restore <id>",
-            report.entries.len()
+            count_text(report.entries.len() as u64)
         ));
     }
     for place in &report.unread {

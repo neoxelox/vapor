@@ -322,7 +322,7 @@ pub fn render(report: &IgnoredReport) -> String {
     } else {
         lines.push(format!(
             "{}{} path(s) are not synced. A folder stands for everything under it.",
-            report.entries.len(),
+            vapor_shared::count_text(report.entries.len() as u64),
             if report.truncated { " or more" } else { "" }
         ));
     }

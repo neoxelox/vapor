@@ -336,6 +336,12 @@ public final class AppShellViewModel: ObservableObject {
     localization.formatted(key, arguments)
   }
 
+  /// The tooltip of a text with a short count: the whole number. A text with
+  /// a count that is not short needs none.
+  public func exact(_ count: some BinaryInteger) -> String {
+    localization.exact(Int64(clamping: count)) ?? ""
+  }
+
   /// A text that names the cloud, for a profile of the provider `kind`:
   /// "the disk", "Google Drive", or "the cloud" with no profile.
   public func localized(

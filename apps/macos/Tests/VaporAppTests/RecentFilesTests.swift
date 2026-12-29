@@ -18,9 +18,9 @@ func aListSaysHowLongAgoInOneShortForm() throws {
 
   #expect(ago(3) == "Just now")
   #expect(ago(-60) == "Just now", "a clock that was set back")
-  #expect(ago(12) == "12 sec")
+  #expect(ago(12) == "12 s")
   #expect(ago(6 * 60 + 20) == "6 min")
-  #expect(ago(2 * 3600) == "2 hr")
+  #expect(ago(2 * 3600 + 1_799) == "2 h")
   #expect(ago(26 * 3600) == "Yesterday")
 }
 

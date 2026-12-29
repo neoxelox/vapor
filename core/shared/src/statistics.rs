@@ -2008,7 +2008,7 @@ mod tests {
         );
         assert_eq!(
             summary.verdict.text,
-            "Vapor ran for 60 min in the last 7 days."
+            "Vapor ran for 1 h in the last 7 days."
         );
 
         // A pause is what the user asked for.

@@ -73,6 +73,7 @@ struct CannotSyncSection: View {
         // With a state that could not be read there is nothing to count.
         if count != 0 {
           Text(viewModel.cannotSyncCountText(count))
+            .help(viewModel.exact(count ?? 0))
             .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncCount)
         }
         Spacer()

@@ -54,9 +54,11 @@ public struct VaporLocalizedCatalog: Equatable, Sendable {
     formatted(text(key, about: place), with: arguments)
   }
 
+  /// The place of a count takes the words of `count`.
   private func formatted(_ format: String, with arguments: [CVarArg]) -> String {
     String(
-      format: format, locale: Locale(identifier: effectiveLanguageCode), arguments: arguments)
+      format: format.replacing(/(%(?:\d+\$)?)lld/) { "\($0.output.1)@" }, locale: locale,
+      arguments: arguments.map { argument in (argument as? Int64).map(count) ?? argument })
   }
 }
 

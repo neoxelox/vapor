@@ -143,7 +143,7 @@ extension VaporLocalizedCatalog {
       return VaporCLIServiceError.message(in: standardError)
         ?? formatted("failure_reason_exit_code_format", Int64(exitCode))
     case .timedOut(_, let seconds):
-      return formatted("failure_reason_timed_out_format", Int64(seconds))
+      return formatted("failure_reason_timed_out_format", duration(Double(seconds)))
     case .cliExecutableMissing:
       return text("failure_reason_cli_missing")
     case .malformedResponse, .refused:
