@@ -1159,15 +1159,17 @@ case_main_with_a_job_that_did_not_do_its_work() {
   done <<<"$steps"
 }
 
-# The check of macOS adds two jobs up, so each of them has to have done its
+# The checks of macOS and Windows add two jobs up, so each of them has to have done its
 # work. That the check itself is green says nothing here.
 case_main_with_a_part_that_did_not_do_its_work() {
-  local part step here
+  local part os step here
   main_repo main-parts
-  SYSTEMS=macos-latest
-  [[ "$(on_main)" == $'mode=tested\n'* ]] || fail "the two parts did their work, got $(on_main)"
-  for part in daemon others; do
-    here=".jobs[] | select(.name == \"$part (macos-latest)\")"
+  for part in daemon:macos others:macos daemon:windows others:windows; do
+    os="${part#*:}"
+    part="${part%:*}"
+    SYSTEMS="$os-latest"
+    [[ "$(on_main)" == $'mode=tested\n'* ]] || fail "the two parts did their work, got $(on_main)"
+    here=".jobs[] | select(.name == \"$part ($os-latest)\")"
     expect_full_on_main "no part $part" JOBS="del($here)"
     expect_full_on_main "a red part $part" JOBS="($here).conclusion = \"failure\""
     expect_full_on_main "a part $part that somebody cancelled" JOBS="($here).conclusion = \"cancelled\""
@@ -1176,7 +1178,35 @@ case_main_with_a_part_that_did_not_do_its_work() {
     while IFS= read -r step; do
       expect_full_on_main "the step $step of $part was left out" \
         JOBS="($here).steps[] |= (if .name == \"$step\" then .conclusion = \"skipped\" else . end)"
-    done < <(vapor_work_of "$part" macos)
+    done < <(vapor_work_of "$part" "$os")
+  done
+}
+
+# The same for the two jobs of Windows, which are one matrix.
+case_the_check_of_windows_adds_its_parts_up() {
+  local file="$ROOT_DIR/.github/workflows/test.yml" total step parts answer status
+  # shellcheck source=scripts/ran.sh
+  source "$ROOT_DIR/scripts/ran.sh"
+  total="$(awk '/^  windowstotal:$/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$file")"
+  [[ "$(awk '/^  windows:$/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$file" |
+    sed -n 's/^        part: \[\(.*\)\]$/\1/p')" == "$(vapor_parts_of_job test windows | paste -sd, - | sed 's/,/, /g')" ]] ||
+    fail "the jobs of Windows are not the ones that scripts/ran.sh names"
+  [[ "$(grep -c '(windows-latest)$' "$file")" == 2 ]] || fail "another job of Windows, or none"
+  grep -Fxq '    name: test (windows-latest)' <<<"$total" || fail "the check has another name: $total"
+  grep -Fxq '    needs: [scope, windows]' <<<"$total" || fail "the check does not wait for the parts: $total"
+  grep -Fxq '    if: ${{ always() }}' <<<"$total" || fail "the check can be left out: $total"
+  grep -Fxq '          PARTS: ${{ needs.windows.result }}' <<<"$total" || fail "it does not read the parts: $total"
+  [[ "$(grep -m 1 '^      - name: ' <<<"$total")" == "      - name: Add up the parts" ]] || fail "another first step: $total"
+  [[ "$(grep -B 1 'continue-on-error' <<<"$total")" == "      - name: Upload the record of this pass"$'\n'"        continue-on-error: true" ]] ||
+    fail "a red sum goes on: $total"
+  step="$(awk '/^        run: \|$/ { on = 1; next } on && !/^          / { exit } on { sub(/^          /, ""); print }' <<<"$total")"
+  [[ -n "$step" ]] || fail "the check runs nothing: $total"
+  for parts in success failure cancelled skipped ""; do
+    status=0
+    PARTS="$parts" bash --noprofile --norc -eo pipefail -c "$step" >/dev/null || status=$?
+    answer=red
+    [[ "$status" != 0 ]] || answer=green
+    [[ "$answer" == "$([[ "$parts" == success ]] && echo green || echo red)" ]] || fail "the parts [$parts] give $answer"
   done
 }
 
@@ -1221,8 +1251,11 @@ case_no_job_chooses_among_the_tests() {
   local calls
   calls="$(cat "$ROOT_DIR"/.github/workflows/{lint,test}.yml | grep -oE '^[^#]*\./scripts/(test|e2e|cards)\.sh.*' |
     sed -E 's/^(        run:)? +//' | sort)"
+  # The four parts of macOS, the first three of them on Windows too, and all of
+  # them in one on Linux.
   [[ "$calls" == "$(printf '%s\n' './scripts/cards.sh' './scripts/cards.sh --no-run' './scripts/e2e.sh' './scripts/e2e.sh --full' './scripts/e2e.sh --jobs 32' \
-    './scripts/test.sh --app' './scripts/test.sh --daemon' './scripts/test.sh --daemon --no-run' './scripts/test.sh --daemon-rest' './scripts/test.sh --others' \
+    './scripts/test.sh --app' './scripts/test.sh --daemon' './scripts/test.sh --daemon' './scripts/test.sh --daemon --no-run' \
+    './scripts/test.sh --daemon-rest' './scripts/test.sh --daemon-rest' './scripts/test.sh --others' './scripts/test.sh --others' \
     './scripts/test.sh --others --no-run' './scripts/test.sh --scripts' './scripts/test.sh --suites' | sort)" ]] ||
     fail "the workflows call the tests in another way: $calls"
 }
@@ -1360,17 +1393,17 @@ Make a volume in memory for the tests
 Say that the report is missing
 Write the record of this pass"
   # Each job of the file is one that somebody asks about.
-  [[ "$(sed -nE '/^jobs:$/,$s/^  ([a-z0-9]+):$/\1/p' "$ROOT_DIR/.github/workflows/test.yml" | tr '\n' ' ')" == "scope test daemon others total " ]] ||
+  [[ "$(sed -nE '/^jobs:$/,$s/^  ([a-z0-9]+):$/\1/p' "$ROOT_DIR/.github/workflows/test.yml" | tr '\n' ' ')" == "scope test windows windowstotal daemon others total " ]] ||
     fail "test.yml has other jobs"
-  while read -r workflow part os; do
-    job="$(awk -v job="$part" '/^  [a-z0-9]+:$/ { on = $1 == job ":" } on' "$ROOT_DIR/.github/workflows/$workflow.yml")"
+  while read -r workflow part os key; do
+    job="$(awk -v job="${key:-$part}" '/^  [a-z0-9]+:$/ { on = $1 == job ":" } on' "$ROOT_DIR/.github/workflows/$workflow.yml")"
     [[ "$part" == total ]] || grep -Fxq "      - name: $names_the_tree" <<<"$job" ||
       fail "no step of the job $part of $workflow.yml names the tree that it works on"
     listed="$(vapor_work_of "$part" "$os" | sort)"
     # A step whose condition never holds is left out, and the job is green. So
     # each step that runs something has the one condition that fits it, also
     # those that are no work.
-    in_the_file="$(awk -v os="$os" -v workflow="$workflow" '
+    in_the_file="$(awk -v os="$os" -v part="$part" '
       function fits(name, when) {
         if (name == "Add up the parts" || name == "Read what this job runs") return when == ""
         if (name == "Stop with no mode") return when == MODE "\047\047"
@@ -1383,13 +1416,16 @@ Write the record of this pass"
         return when == MODE "\047full\047"
       }
       BEGIN { MODE = "steps.scope.outputs.mode == " }
-      /^      - / { name = ""; when = "" }
+      /^      - / { name = ""; when = ""; other = 0 }
       /^      - name: / { name = $0; sub(/^      - name: /, "", name) }
       /^        if: / {
         when = $0
         gsub(/^        if: (\$\{\{ (!cancelled\(\) && )?)?| \}\}$/, "", when)
+        # The jobs of a matrix share their steps, and some are for one of them.
+        other = match(when, / && matrix\.part == \047[a-z]+\047$/) && substr(when, RSTART) != " && matrix.part == \047" part "\047"
+        sub(/ && matrix\.part == \047[a-z]+\047$/, "", when)
       }
-      /^        run: / {
+      /^        run: / && !other {
         if (!fits(name, when)) name = name " [if: " when "]"
         only = name ~ /\(macOS\)/ ? "macos" : name ~ /\(Linux\)/ ? "linux" : name ~ /\(Windows\)/ ? "windows" : os
         if (only == os) print (name == "" ? "a step with no name" : name)
@@ -1401,7 +1437,9 @@ lint lint macos
 lint lint linux
 lint lint windows
 test test linux
-test test windows
+test daemon windows windows
+test others windows windows
+test total windows windowstotal
 test daemon macos
 test others macos
 test total macos
@@ -1481,6 +1519,7 @@ CASES=(
   case_main_with_a_tree_that_was_tested
   case_the_list_of_the_work
   case_the_check_of_macos_adds_its_parts_up
+  case_the_check_of_windows_adds_its_parts_up
   case_no_job_chooses_among_the_tests
   case_only_an_upload_may_fail
   case_the_list_of_the_caches

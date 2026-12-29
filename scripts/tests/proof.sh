@@ -71,8 +71,9 @@ def blocks(text):
     return dict(zip(parts[1::2], parts[2::2]))
 
 
-def steps(block, system):
-    """The steps of a job, each with what it ends with on `system`."""
+def steps(block, system, cell):
+    """The steps of a job, each with what it ends with on `system`, in the part
+    `cell` of a matrix."""
     out = []
     for part in re.split(r"^      - name: ", block, flags=re.M)[1:]:
         # `perf` picks the name of its step. The first one is the gate.
@@ -80,8 +81,10 @@ def steps(block, system):
         when = re.search(r"^        if: (.+)$", part, re.M)
         when = when[1] if when else ""
         other = re.search(r"matrix\.os == '([^']+)'", when)
+        other_part = re.search(r"matrix\.part == '([^']+)'", when)
         left_out = (
             (other and other[1] != system)
+            or (other_part and other_part[1] != cell)
             or ("matrix.scope == 'full'" in when and not system.startswith("macos"))
             or ("mode == 'passed'" in when and "mode == 'full'" not in when)
         )
@@ -105,6 +108,9 @@ for call, block in blocks(read("prove.yml")).items():
     for body in blocks(read(f"{workflow}.yml")).values():
         name = name_of(re.search(r"^    name: (.+)$", body, re.M)[1])
         legs = [{"os": system} for system in re.findall(r"^          - os: (\S+)$", body, re.M)] or [{}]
+        parts = re.search(r"^        part: \[(.+)\]$", body, re.M)
+        if parts:
+            legs = [{"part": part, "os": "windows-latest"} for part in parts[1].split(", ")]
         if workflow == "soak":
             system = {"macos": "macos-latest", "linux": "ubuntu-latest"}[re.search(r"systems: (\w+)", block)[1]]
             cells = json.loads(re.search(r"\|\| '(\[\"two-way[^']*\])'\)", body)[1])
@@ -119,7 +125,7 @@ for call, block in blocks(read("prove.yml")).items():
                     "conclusion": "success",
                     "runner_group_name": "GitHub Actions",
                     "started_at": began,
-                    "steps": steps(body, leg.get("os", "ubuntu-latest")),
+                    "steps": steps(body, leg.get("os", "ubuntu-latest"), leg.get("part")),
                 }
             )
 print(json.dumps({"total_count": len(jobs), "jobs": jobs}))
@@ -309,8 +315,9 @@ the_list_is_the_one_of_the_workflows() {
   while IFS='|' read -r name workflow system; do
     case "$name|$workflow|$system" in
       "lint / lint (macos-"*"|lint|macos" | "lint / lint (ubuntu-"*"|lint|linux" | "lint / lint (windows-"*"|lint|windows") ;;
-      "test / test (ubuntu-"*"|test|linux" | "test / test (windows-"*"|test|windows") ;;
+      "test / test (ubuntu-"*"|test|linux") ;;
       "test / daemon (macos-"*"|daemon|macos" | "test / others (macos-"*"|others|macos" | "test / test (macos-"*"|total|macos") ;;
+      "test / daemon (windows-"*"|daemon|windows" | "test / others (windows-"*"|others|windows" | "test / test (windows-"*"|total|windows") ;;
       "perf / perf (macos-"*"|perf|macos" | "perf / fuzz|fuzz|linux") ;;
       "soak-macos / soak (macos-"*"|soak|macos" | "soak-linux / soak (ubuntu-"*"|soak|linux") ;;
       *) fail "$name is not a job of $workflow on $system" ;;

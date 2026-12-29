@@ -7,9 +7,9 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   the processor too, so they do not share a runner with the suites of
   the `test` job, which have a time budget.
 - `test.yml`: runs the Tier 1 suites via repository scripts, and the
-  Tier E2E harness (`./scripts/e2e.sh`) on every OS. On Linux and Windows
-  one job does both. On macOS the work is in two jobs next to each other,
-  `daemon (macos-latest)` and `others (macos-latest)`, and `test
+  Tier E2E harness (`./scripts/e2e.sh`) on every OS. On Linux
+  one job does both. On macOS and Windows the work is in two jobs next to each
+  other, such as `daemon (macos-latest)` and `others (macos-latest)`, and `test
   (macos-latest)` adds them up ("Two jobs behind one check", below). The
   macOS run passes `--full` (the launchd round-trip on a disposable runner) and
   runs the scenarios that attach a disk image, which no contributor's
@@ -251,11 +251,23 @@ has two jobs that run at the same time:
 A pull request waits for `others`, the longer one, so it holds only what has to
 run before the end-to-end tests.
 
+Windows has two jobs too, because of its machines. They have different
+processors, and the tests keep them busy for 80 to 90 percent. On 2026-12-29 the
+same 2,584 tests of the daemon took 129 s on an AMD EPYC 9V45, 191 to 207 s on an
+Intel Xeon 8573C, and 247 to 269 s on an AMD EPYC 7763. More threads, a volume in
+a file, and a Dev Drive changed nothing. With the other crates after them, three
+pull requests were red with 303 to 333 s and no failed test.
+
+| Job | Its steps, one after the other |
+|---|---|
+| `daemon (windows-latest)` | most tests of `vapor-daemon` (`--daemon`) |
+| `others (windows-latest)` | the rest of them (`--daemon-rest`), then those of every other crate (`--others`), 150 s for each, so 300 s together, then Tier E2E |
+
 Which tests of the daemon are in the second step is a list of names in
 `scripts/rust/test.sh` (`REST_OF_THE_DAEMON`). `--daemon-rest` runs what the
 list names, and `--daemon` leaves out the same names, so each test is in one of
 the two, whatever the list holds. A new crate is in `--others`. A script test
-checks it. Each call of `test.sh` has the limit of 300 s for itself.
+checks it. On macOS each call of `test.sh` has the limit of 300 s for itself.
 
 GitHub's Mac runners differ a lot with the same tests. All the tests of the
 daemon took 129 to 211 s in eight runs of 2026-12-29, most of them about 205 s,
@@ -272,9 +284,9 @@ not known. It is not the time that they take, and not the volume in memory that
 six of the nine runs had: a run with a pause of the same length and no such
 volume was red.
 
-The ruleset of `main` requires `test (macos-latest)`, which is a third job
-on Ubuntu that takes some seconds. It is green only when both parts are
-green. A part that is red, cancelled, or left out makes it red.
+The ruleset of `main` requires `test (macos-latest)` and `test
+(windows-latest)`. Each one is a third job on Ubuntu that takes some seconds. It
+is green only when both parts of its system are green. A part that is red, cancelled, or left out makes it red.
 
 - It starts whatever the parts did (`always()`). GitHub counts a check that
   a condition leaves out as green, so a condition such as `!cancelled()`
@@ -286,8 +298,8 @@ green. A part that is red, cancelled, or left out makes it red.
   (`scripts/ran.sh`).
 - *Re-run failed jobs* repeats the red part and the sum, and keeps the green
   part. A repeat of the sum alone only adds up again. *Re-run all jobs* is the
-  way to run the tests of macOS once more.
-- A new job of macOS in `test.yml` is one more part. The test of `scope.sh`
+  way to run the tests once more.
+- A new job of macOS or Windows in `test.yml` is one more part. The test of `scope.sh`
   is red until the check waits for it.
 
 ## A draft waits with macOS
@@ -528,8 +540,8 @@ where the answer was right, a change sets it to `true`.
 - Log lines of the tests: `scripts/rust/test.sh` runs the tests with
   `VAPOR_LOG_LEVEL=warning`, unless the variable is set. The tests of one
   run share one log file, and thousands of them waited for it.
-- Time limits: the `test` job has 45 minutes, and so has each of the two
-  macOS parts. The Rust tests compile in a step of their own, and each
+- Time limits: the `test` job has 45 minutes, and so has each part of macOS and
+  Windows. The Rust tests compile in a step of their own, and each
   step that runs Tier 1 has 10 minutes; the one of the Mac app compiles in
   that time too. The
   budget of 300 s is checked when the tests end, so it cannot stop a

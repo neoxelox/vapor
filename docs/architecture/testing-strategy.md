@@ -894,7 +894,9 @@ its log before you change the test. These differences come back:
   jobs (`./scripts/test.sh --scripts`) and the rest in the `test` jobs
   (`--suites`). macOS runs that rest in two jobs and four parts: the tests
   of the daemon in two steps (`--daemon`, `--daemon-rest`) and those of the other
-  crates (`--others`) in one, and those of the Mac app (`--app`) in the other. Runs on every PR
+  crates (`--others`) in one, and those of the Mac app (`--app`) in the other.
+  Windows runs `--daemon` in one job, and `--daemon-rest` and `--others` in
+  another one. Runs on every PR
   that changes what it covers (`docs/ci/overview.md`). Required check on
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so
@@ -915,7 +917,7 @@ its log before you change the test. These differences come back:
   and on demand, never a PR gate. Long soak cells across modes, loads,
   faults, and throttle walks, on macOS and Linux runners.
 - **Tier E2E**: `scripts/e2e.sh` in `test.yml`, at the end of the Linux
-  and Windows jobs and of the second macOS job (every PR; part of the required `test` check on `main`).
+  job and of the job `others` on Windows and macOS (every PR; part of the required `test` check on `main`).
   For a runtime-affecting change the contributor also runs the scenarios
   of the change locally, by name (`AGENTS.md §9.8`). Runs the shipped
   binaries sandboxed under `.vapor/e2e/`; scenarios run one per core,

@@ -35,11 +35,14 @@ jobs_of_a_proof() {
     system="${label#*:}"
     label="${label%:*}"
     echo "lint / lint ($label)|lint|$system"
-    [[ "$system" == macos ]] || echo "test / test ($label)|test|$system"
+    if [[ "$system" == linux ]]; then
+      echo "test / test ($label)|test|$system"
+      continue
+    fi
+    echo "test / daemon ($label)|daemon|$system"
+    echo "test / others ($label)|others|$system"
+    echo "test / test ($label)|total|$system"
   done
-  echo "test / daemon (macos-latest)|daemon|macos"
-  echo "test / others (macos-latest)|others|macos"
-  echo "test / test (macos-latest)|total|macos"
   echo "perf / perf (macos-latest)|perf|macos"
   echo "perf / fuzz|fuzz|linux"
   for cell in two-way-coding-crash two-way-large-crash pull-only-bulk push-only-mixed person; do

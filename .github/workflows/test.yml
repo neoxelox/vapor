@@ -95,10 +95,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The Rust workspace. macOS has the jobs below.
+        # The Rust workspace. Windows and macOS have the jobs below.
         include:
           - os: ubuntu-latest
-          - os: windows-latest
 
     steps:
       - name: Checkout
@@ -167,14 +166,8 @@ jobs:
       - name: Compile the tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
-          fi
-          ./scripts/rust/test.sh build
+        run: ./scripts/rust/test.sh build
 
-      # On Windows the temporary folders of the tests move from the
-      # system drive to the drive of the workspace (docs/ci/overview.md).
       # A test that never ends fails this step after 10 minutes; the job
       # has 45.
       # The script tests run in the `lint` job (lint.yml).
@@ -184,11 +177,7 @@ jobs:
         timeout-minutes: 10
         env:
           VAPOR_TEST_MAX_SECONDS: "300"
-        run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
-          fi
-          ./scripts/test.sh --suites
+        run: ./scripts/test.sh --suites
 
       # One scenario of Tier E2E mounts a disk with btrfs. The runner
       # image does not promise its tools. The other systems never mount
@@ -207,20 +196,14 @@ jobs:
       # sandbox under the repo-local .vapor/e2e/. The harness skips (and
       # names) every scenario whose need the host cannot meet: Linux runs the
       # daemon scenarios on inotify and skips the launchd ones and those with
-      # an image that only macOS makes; on Windows the daemon scenarios skip
-      # until its native fs-watch ships.
+      # an image that only macOS makes.
       # A scenario mostly waits. With 32 at a time the four cores of the
       # Linux runner were idle for two thirds of the run, and it took 137
       # seconds and not 877 with one for each core. No scenario got slower.
       - name: Run e2e verification
         if: steps.scope.outputs.mode == 'full'
         shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            ./scripts/e2e.sh --jobs 32
-          else
-            ./scripts/e2e.sh
-          fi
+        run: ./scripts/e2e.sh --jobs 32
 
       # The contract of the ServiceInstaller trait registers real jobs,
       # so it runs on a machine that is thrown away. macOS runs it in a
@@ -282,6 +265,181 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.scope.outputs.record }}
+          path: .vapor/ci/passed
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  # Windows runs its tests in two jobs next to each other. The machines of
+  # GitHub have different processors, and on a slow one the tests of the daemon
+  # alone take 271 s of the 300 (docs/ci/overview.md). So `daemon` has most of
+  # them, and `others` the rest and everything else. `test (windows-latest)`
+  # below adds the two up.
+  windows:
+    name: ${{ matrix.part }} (windows-latest)
+    needs: scope
+    if: ${{ !cancelled() }}
+    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.windows-latest-runner || 'windows-latest' }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [daemon, others]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read what this job runs
+        id: scope
+        shell: bash
+        env:
+          MODE: ${{ needs.scope.outputs.windows-latest-mode }}
+        run: |
+          mode="${MODE:-full}"
+          # Who runs a job again asks for the tests.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            case "$mode" in passed | tested) mode=full ;; esac
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      - name: Stop with no mode
+        if: steps.scope.outputs.mode == ''
+        shell: bash
+        run: |
+          echo "The step before this one wrote no mode. Run the job again." >&2
+          exit 1
+
+      - name: Work on the tree ${{ steps.scope.outputs.tree }}
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        env:
+          TREE: ${{ steps.scope.outputs.tree }}
+        run: '[[ "$TREE" =~ ^[0-9a-f]{40}$ ]]'
+
+      - name: Set up Rust toolchain
+        if: steps.scope.outputs.mode == 'full'
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+
+      - name: Cache Rust dependencies
+        if: steps.scope.outputs.mode == 'full' && !inputs.fresh
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-test-
+
+      # Both parts compile everything, because they share one cache. In each step
+      # the temporary folders move from the system drive to the drive of the
+      # workspace (docs/ci/overview.md).
+      - name: Compile the tests
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          ./scripts/rust/test.sh build
+
+      - name: Run tests
+        if: steps.scope.outputs.mode == 'full' && matrix.part == 'daemon'
+        shell: bash
+        timeout-minutes: 10
+        env:
+          VAPOR_TEST_MAX_SECONDS: "300"
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          ./scripts/test.sh --daemon
+
+      # These two steps share the 300 s. The second one runs also after a red
+      # first one, so one run shows every fault.
+      - name: Run the rest of the tests of the daemon
+        if: steps.scope.outputs.mode == 'full' && matrix.part == 'others'
+        shell: bash
+        timeout-minutes: 10
+        env:
+          VAPOR_TEST_MAX_SECONDS: "150"
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          ./scripts/test.sh --daemon-rest
+
+      - name: Run the tests of the other crates
+        if: ${{ !cancelled() && steps.scope.outputs.mode == 'full' && matrix.part == 'others' }}
+        shell: bash
+        timeout-minutes: 10
+        env:
+          VAPOR_TEST_MAX_SECONDS: "150"
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          ./scripts/test.sh --others
+
+      # The scenarios of the daemon skip until the native fs-watch of Windows
+      # ships.
+      - name: Run e2e verification
+        if: steps.scope.outputs.mode == 'full' && matrix.part == 'others'
+        shell: bash
+        run: ./scripts/e2e.sh
+
+      - name: Upload e2e report
+        id: report
+        if: always() && steps.scope.outputs.mode == 'full' && matrix.part == 'others'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-report-windows-latest
+          path: |
+            .vapor/e2e/**/*result.json
+            .vapor/e2e/**/logs/*
+            .vapor/e2e/**/*-daemon.out
+          if-no-files-found: ignore
+
+      - name: Say that the report is missing
+        if: always() && steps.report.outcome == 'failure'
+        shell: bash
+        run: echo "::warning::The report of the end-to-end tests did not reach GitHub. The log of the step has what is in it."
+
+  # As `total` below, for Windows.
+  windowstotal:
+    name: test (windows-latest)
+    needs: [scope, windows]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Add up the parts
+        shell: bash
+        env:
+          # Of a matrix, `success` says that every job of it is green.
+          PARTS: ${{ needs.windows.result }}
+        run: |
+          echo "daemon and others (windows-latest): ${PARTS:-no result}"
+          [[ "$PARTS" == success ]]
+
+      - name: Write the record of this pass
+        if: needs.scope.outputs.windows-latest-mode == 'full' && needs.scope.outputs.windows-latest-record != ''
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p .vapor/ci
+          echo "$HEAD_SHA" > .vapor/ci/passed
+
+      # With no record the next push runs the tests again, and that is all.
+      - name: Upload the record of this pass
+        continue-on-error: true
+        if: needs.scope.outputs.windows-latest-mode == 'full' && needs.scope.outputs.windows-latest-record != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ needs.scope.outputs.windows-latest-record }}
           path: .vapor/ci/passed
           retention-days: 7
           overwrite: true

@@ -47,7 +47,8 @@ come when the pull request is ready for review (`overview.md`, "A draft waits
 with macOS").
 
 `test (macos-latest)` adds up two jobs, `daemon (macos-latest)` and `others
-(macos-latest)`, which report under their own names too. They are not
+(macos-latest)`, which report under their own names too, and `test
+(windows-latest)` does the same with its two. The parts are not
 required checks: the sum is red when one of them is not green
 (`overview.md`, "Two jobs behind one check"). So another split of the work
 needs no change of the ruleset.
@@ -196,7 +197,8 @@ to scripts.
   - triggers: `pull_request`, `push` to `main`, `workflow_call`
   - `./scripts/test.sh --suites`, Tier 1 without the script tests
     (on macOS in its four parts: `--daemon`, `--daemon-rest`, and `--others`
-    in one job, `--app` in another one)
+    in one job, `--app` in another one; on Windows `--daemon` in one job,
+    `--daemon-rest` and `--others` in another one)
   - macOS only: `./scripts/cards.sh`, after `--app`
   - `./scripts/e2e.sh`, on macOS with `--full`, after the cards
   - a push with the same code as a green run: on macOS only
