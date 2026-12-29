@@ -50,6 +50,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: what_no_other_device_can_use_stays_here,
         },
+        Scenario {
+            id: "S344",
+            name: "a-pack-that-git-replaced-leaves-the-cloud",
+            proves: "a `git repack` puts a new pack in the place of the old one and of the loose objects, whose removal macOS does not report: with no scan the old pack leaves the cloud, every other file stays, and the copy is a whole repository",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_pack_that_git_replaced_leaves_the_cloud,
+        },
     ]
 }
 
@@ -436,4 +444,36 @@ fn what_no_other_device_can_use_stays_here(ctx: &mut Ctx) -> Result<(), Failure>
         "the index of the checkpoint left this device"
     );
     is_whole_there()
+}
+
+fn a_pack_that_git_replaced_leaves_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let here = Repository::init(&home, home.local.join("project"))?;
+    let there = Repository::at(&home, home.cloud.join("project"));
+    write_file(&here.folder.join("main.c"), "int main;\n")?;
+    here.commit("first")?;
+    here.git(&["repack", "-a", "-d", "-q"])?;
+    let packs = |of: &Repository| -> Result<Vec<String>, Failure> {
+        let files = of.files()?.into_keys();
+        Ok(files.filter(|path| path.ends_with(".pack")).collect())
+    };
+    let old = packs(&here)?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&there.folder.join(".git").join(&old[0]), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    write_file(&here.folder.join("main.c"), "int main2;\n")?;
+    here.commit("second")?;
+    here.git(&["repack", "-a", "-d", "-q"])?;
+    let new = packs(&here)?;
+    ensure!(
+        new != old,
+        "the scenario needs a repack that makes a new pack"
+    );
+    ctx.wait_until(CONVERGE_TIMEOUT, "the old pack to leave the cloud", || {
+        packs(&there).is_ok_and(|packs| packs == new)
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    here.is_whole_in(&there, None)
 }

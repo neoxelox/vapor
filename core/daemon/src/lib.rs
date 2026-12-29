@@ -90,6 +90,7 @@ pub mod throttle;
 pub mod timeline;
 pub mod trash;
 pub mod type_mismatch;
+mod unreported_removals;
 pub mod unsyncable;
 pub mod volumes;
 pub mod workgate;

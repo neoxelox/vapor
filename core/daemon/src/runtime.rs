@@ -1732,6 +1732,8 @@ pub struct DaemonRuntime {
     /// moved in, at their new paths. They go on with the first batch
     /// after the rules are in.
     events_waiting_for_rules: Vec<crate::debounce::StabilizedEvent>,
+    /// The git repositories in which the watcher can have missed a removal.
+    unreported_removals: crate::unreported_removals::UnreportedRemovals,
     /// Folders a reconcile walk left for the same reason: each gets a
     /// walk of its own when the rules are in.
     walks_waiting_for_rules: Vec<PathBuf>,
@@ -4744,6 +4746,7 @@ impl DaemonRuntime {
             whole_scope_rescan_wanted: false,
             folders_waiting_for_rules: Vec::new(),
             events_waiting_for_rules: Vec::new(),
+            unreported_removals: Default::default(),
             walks_waiting_for_rules: Vec::new(),
             mirror_revert_count: 0,
             mirror_delete_count: 0,
@@ -9101,6 +9104,23 @@ impl DaemonRuntime {
             filter.forget_folder_answers();
         }
 
+        let root_is_here =
+            || crate::root_identity::local_root_is_adopted(&self.state_db, watch_root);
+        match (self.unreported_removals).find(&self.state_db, root_is_here) {
+            Ok(gone) => {
+                for path in gone {
+                    recorder.record_event(FsEventRecord {
+                        path,
+                        kind: FsEventKind::Removed,
+                        observed_at: now,
+                    });
+                }
+            }
+            Err(error) => logging::warning(
+                "Could not look for the objects that git removed",
+                &[("error", error.to_string())],
+            ),
+        }
         let mut stabilized = std::mem::take(&mut self.events_waiting_for_rules);
         stabilized.extend(if force {
             self.debounce.drain_all_for_recorder(&recorder, now)
@@ -9368,6 +9388,9 @@ impl DaemonRuntime {
                 );
                 accepted += 1;
                 continue;
+            }
+            if intent_kind != PendingIntentKind::Delete {
+                self.unreported_removals.a_file_came(&event.path);
             }
             if self.sync_scope.sync_mode == vapor_shared::SyncMode::PullOnly {
                 // Pull-only: local events never produce
@@ -16925,6 +16948,48 @@ mod tests {
                 .expect("tick");
         }
         assert!(owed.told().is_empty(), "{:?}", owed.told());
+    }
+
+    /// macOS does not report that git removed an object: the file had a second
+    /// name once.
+    #[test]
+    fn what_git_removed_after_a_new_pack_leaves_the_cloud_with_no_report() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let objects = Path::new("app/.git/objects");
+        for folder in ["pack", "ab"] {
+            std::fs::create_dir_all(fixture.watch_root.join(objects).join(folder)).expect("folder");
+        }
+        let name = |file: &str| objects.join(file).to_string_lossy().into_owned();
+        let old = ["pack/pack-1.pack", "pack/pack-1.idx", "ab/cdef"];
+        let stays = "ab/0123";
+        for file in old.iter().chain([&stays]) {
+            fixture.write_local(&name(file), file.as_bytes());
+        }
+        // More ticks than the look and the quiet window take.
+        let rest = |fixture: &mut BidirectionalFixture| {
+            (0..5).for_each(|_| drop(fixture.tick(6_000)));
+            fixture.converge(20);
+        };
+        rest(&mut fixture);
+        let in_the_cloud =
+            |fixture: &BidirectionalFixture, file| fixture.cloud_root.join(name(file)).exists();
+        assert!(old.iter().all(|file| in_the_cloud(&fixture, file)));
+
+        for file in old {
+            std::fs::remove_file(fixture.watch_root.join(name(file))).expect("remove");
+        }
+        rest(&mut fixture);
+        assert!(
+            old.iter().all(|file| in_the_cloud(&fixture, file)),
+            "nobody said that they are gone"
+        );
+        fixture.write_local(&name("pack/pack-2.pack"), b"what holds them now");
+        rest(&mut fixture);
+        for file in old {
+            assert!(!in_the_cloud(&fixture, file), "{file}");
+        }
+        assert!(in_the_cloud(&fixture, stays) && in_the_cloud(&fixture, "pack/pack-2.pack"));
     }
 
     #[test]

@@ -2266,6 +2266,9 @@ pub mod engine {
     /// after this many.
     pub const MOVE_SETTLE_DELAY_SECONDS: u64 = 3;
     pub const MOVE_SETTLE_MAX_DEFERRALS: u32 = 3;
+    /// How many synced objects of a git repository one tick looks for, after
+    /// git wrote a pack: macOS does not report which old ones it removed.
+    pub const UNREPORTED_REMOVALS_LOOKED_AT_PER_TICK: usize = 500;
     /// The longest time the deletion of a synced file waits while a
     /// file of the same size waits for its transfer: that file can be
     /// the same one under a new name, and the deletion would send it

@@ -19,6 +19,7 @@ in its pull request and in the documents under `docs/`.
 - A new one-way profile with an empty folder asks one question. It asked two, one after the other.
 - The copy of a git repository in the cloud is whole. An ignore rule such as `logs/` or `build/` also hid the reflogs and a branch `build/x` in `.git`. These parts go up after the update. So does the whole `.git` of a project whose `.gitignore` has `*`. A rule that names `.git` still counts, and `*` in a `.vaporignore` too.
 - A folder named `vendor` syncs, because it often holds code that a person wrote. What only one device can use stays on it: Python's `site-packages`, the worktrees that coding agents make inside a project, and the lock file of an open Office document. The rules for the cache of Yarn work in each project, and not only at the top of your folder.
+- Old packs leave the cloud soon after a `git gc` or a `git repack` on a Mac. macOS does not report that git removed them, so they stayed there until the next scan of everything.
 
 ## [1.0.0-alpha.2] - 2026-12-27
 

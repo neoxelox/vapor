@@ -1915,6 +1915,25 @@ watches the folder again (`platform-abstractions.md`, `FsWatcher`). A
 file that the user removes in the first seconds, before its row lost
 the mark, comes back from the cloud.
 
+### A removal that macOS does not report
+
+FSEvents reports no removal of a file that had a second name (a hard link) once
+and has one name left, and none for its folder either. A write, a rename, and a
+replacement of such a file are reported, and so is a removal while it still has
+two names (measured on macOS 27.3). The index row and the missing file stay for
+the next scan, which carries the removal to the cloud.
+
+git makes each object and each pack under a temporary name, links it to its own
+name, and removes the first one. So after a `git gc` the watcher tells of the new
+pack and not of the old files. When a file came in `objects/pack/` or
+`objects/info/` of a `.git`, the daemon looks which synced files of that
+`objects/` are gone (`core/daemon/src/unreported_removals.rs`), 500 rows for each
+tick, with no question to the cloud. It reports each as the watcher would, so the
+quiet window, the ignore rules, and the checks of a deletion hold for it too. A
+look counts only when that `objects/` is still a folder and the local root is
+the adopted one after the look. Other files have nothing that starts a look, and
+wait for the scan (`docs/product/what-syncs.md`).
+
 ## Another file with the same size and time
 
 A package tool and an archive give each file one fixed time, such as the

@@ -49,6 +49,15 @@ reasons in engine terms, are in
   has no commit yet.
 - Keep a file that must stay sparse (a disk image) outside the synced
   folder, or add an ignore rule for it.
+- On a Mac, the deletion of a file that had two names can reach your
+  other devices late. Some tools make a file under a temporary name,
+  link it to its real name, and remove the first one. macOS does not
+  report when such a file is deleted later, so the file stays in the
+  cloud until the next scan of everything: one runs at each start and
+  one each day. `vapor reconcile` (Sync Now in the app) does it at once.
+  Edits, renames, and all other deletions sync as always. git makes its
+  files this way too, and Vapor looks for the ones that git removed when
+  git writes a new pack.
 - After you take away a disk that was mounted inside a synced folder
   or inside a cloud folder, run `vapor reconcile` (Sync Now in the
   app). Nothing tells Vapor that a disk left, so the files under that
