@@ -2490,9 +2490,9 @@ Vapor's trash off, such a file is gone at once.
       is lost, and both names are there at the end, but large files travel two
       times. Seen in a test with three files, when the watcher reports the inner
       folder only. With a report about `docs`, the upload of a file in it finds
-      first that the folder left, and everything waits for the news. No build of
-      `main` ran it: the repair of P-331 was in the code, and it is not on this
-      way. An idea for the repair: the move asks for the folder above when its
+      first that the folder left, and everything waits for the news. The test ran
+      on a branch with a change to the reports of the watcher, and not on a build
+      of `main`. None of that change runs in this case. An idea for the repair: the move asks for the folder above when its
       source is not there, and waits for the news, as an upload does
       (`FolderWaits::found_gone`). Done when the three files stay in their place
       in that test, with no download. 2026-12-29.

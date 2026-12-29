@@ -1002,7 +1002,7 @@ impl FilesystemProvider {
             )));
         }
 
-        let canonical_anchor =
+        let (written_anchor, canonical_anchor) =
             canonical_existing_ancestor(&resolved, &vapor_shared::paths::canonicalize)
                 .map_err(|error| scope_lookup_failure(&root, remote, &error))?;
         if !canonical_anchor.starts_with(&root) {
@@ -1015,12 +1015,11 @@ impl FilesystemProvider {
             {
                 return self.scope_under_root(remote, false);
             }
-            return Err(classify_scope_failure(
+            return Err(outside_the_root(
                 &root,
-                format!(
-                    "remote path {remote} escapes the cloud sync root (resolves through {})",
-                    canonical_anchor.display()
-                ),
+                remote,
+                &written_anchor,
+                &canonical_anchor,
             ));
         }
         let onto_a_mount_through_a_link =
@@ -3517,7 +3516,33 @@ fn classify_scope_failure(root: &Path, message: String) -> ProviderError {
     ProviderError::permanent(message)
 }
 
-/// The canonical form of the deepest ancestor of `path` that exists.
+/// What it means that `remote` resolves through `anchor`, which is not in
+/// `root`. `written` is the same place as the path spells it. When that is a
+/// folder above the root, nothing of the path was there a moment ago, not even
+/// the root: a share did not answer, and the next look can find it. When it is in
+/// the root, a link there leads out, wherever it leads to.
+fn outside_the_root(
+    root: &Path,
+    remote: &RemotePath,
+    written: &Path,
+    anchor: &Path,
+) -> ProviderError {
+    if !written.starts_with(root) && root.is_dir() {
+        return ProviderError::transient(format!(
+            "the cloud sync root did not answer while {remote} was looked for"
+        ));
+    }
+    classify_scope_failure(
+        root,
+        format!(
+            "remote path {remote} escapes the cloud sync root (resolves through {})",
+            anchor.display()
+        ),
+    )
+}
+
+/// The deepest ancestor of `path` that exists, as `path` spells it, and its
+/// canonical form.
 /// One look finds that ancestor and a second one canonicalizes it. An
 /// entry that goes between the two (another writer of the cloud folder
 /// removed it, or a rename that changes only its spelling is under
@@ -3526,13 +3551,14 @@ fn classify_scope_failure(root: &Path, message: String) -> ProviderError {
 fn canonical_existing_ancestor(
     path: &Path,
     canonicalize: &dyn Fn(&Path) -> io::Result<PathBuf>,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, PathBuf)> {
     const LOOKS: usize = 4;
     let mut last = io::Error::from(io::ErrorKind::NotFound);
     for _ in 0..LOOKS {
-        match canonicalize(&deepest_existing_ancestor(path)) {
+        let written = deepest_existing_ancestor(path);
+        match canonicalize(&written) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => last = error,
-            outcome => return outcome,
+            outcome => return outcome.map(|canonical| (written, canonical)),
         }
     }
     Err(last)
@@ -3540,21 +3566,20 @@ fn canonical_existing_ancestor(
 
 /// What a failed look for the anchor of `remote` means. An entry that
 /// kept going away while it was looked for changed under the daemon:
-/// the next attempt finds what is there then. A refused look can pass
-/// too: Windows refuses each one at an entry that is removed while a
-/// program has it open. When the permission is really gone, the tries
-/// get rare, and the file shows as blocked. Anything else cannot be
-/// placed inside the root, which is permanent, unless the root itself
-/// is gone.
+/// the next attempt finds what is there then. A refused look is asked
+/// again too: Windows refuses each one at an entry that is removed while a
+/// program has it open. It can also last until someone acts: the tries get
+/// rare then, and the file shows as blocked. Anything else cannot be placed
+/// inside the root, which is permanent, unless the root itself is gone.
 fn scope_lookup_failure(root: &Path, remote: &RemotePath, error: &io::Error) -> ProviderError {
     let message = format!("cannot resolve {remote} under the cloud sync root: {error}");
-    let can_pass = ends_by_itself(error)
-        || matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-        );
-    if can_pass && root.is_dir() {
-        return ProviderError::transient(message);
+    if root.is_dir() {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            return ProviderError::transient(message).lasting();
+        }
+        if error.kind() == io::ErrorKind::NotFound || ends_by_itself(error) {
+            return ProviderError::transient(message);
+        }
     }
     classify_scope_failure(root, message)
 }
@@ -7514,11 +7539,20 @@ mod tests {
         let provider = provider_at(&cloud);
 
         std::os::unix::fs::symlink(&outside, cloud.join("escape")).expect("symlink");
-        let error = provider
-            .stat(&RemotePath::new("escape/secret.txt").expect("path"))
-            .expect_err("symlink escape must be rejected");
-        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Permanent);
-        assert!(error.message.contains("escapes"));
+        // This one leads to the folder that holds the cloud folder.
+        std::os::unix::fs::symlink(dir.path(), cloud.join("home")).expect("symlink");
+        for path in [
+            "escape/secret.txt",
+            "home/outside/secret.txt",
+            "home/new.txt",
+        ] {
+            let error = provider
+                .stat(&RemotePath::new(path).expect("path"))
+                .expect_err("symlink escape must be rejected");
+            let kind = vapor_shared::ProviderErrorKind::Permanent;
+            assert_eq!(error.kind, kind, "{path}");
+            assert!(error.message.contains("escapes"), "{path}: {error}");
+        }
     }
 
     /// That no call finds an object at `path`, and that a download of it
@@ -7671,7 +7705,7 @@ mod tests {
         };
         assert_eq!(
             canonical_existing_ancestor(&file, &flaky).expect("found"),
-            file
+            (file.clone(), file.clone())
         );
 
         // It never comes back: that is a change under the daemon, to
@@ -7682,15 +7716,23 @@ mod tests {
             scope_lookup_failure(&root, &remote, &error).kind,
             vapor_shared::ProviderErrorKind::Transient
         );
-        // A refused look passes when the entry that goes is gone, and a
-        // share answers again. A name that is too long stays too long.
-        for (kind, passes) in [
-            (io::ErrorKind::PermissionDenied, true),
-            (io::ErrorKind::TimedOut, true),
-            (io::ErrorKind::InvalidFilename, false),
+        // A share answers again, and a refused look is asked again, although it
+        // can last. A name that is too long stays too long.
+        use vapor_shared::ProviderErrorKind::{Permanent, Transient};
+        for (error, kind, lasting) in [
+            (io::ErrorKind::TimedOut, Transient, false),
+            (io::ErrorKind::PermissionDenied, Transient, true),
+            (io::ErrorKind::InvalidFilename, Permanent, false),
         ] {
-            let failure = scope_lookup_failure(&root, &remote, &kind.into());
-            assert_eq!(failure.passes(), passes, "{kind}");
+            let failure = scope_lookup_failure(&root, &remote, &error.into());
+            assert_eq!((failure.kind, failure.lasting), (kind, lasting), "{error}");
+        }
+        // Not even the root was there. With something of the path in the root, a
+        // link leads out of it, also when it leads to a folder above the root.
+        let above = root.parent().expect("a folder above");
+        for (written, kind) in [(above, Transient), (&root.join("link"), Permanent)] {
+            let failure = outside_the_root(&root, &remote, written, above);
+            assert_eq!(failure.kind, kind, "{}", written.display());
         }
         // A root that is gone is its own state, whatever the error.
         assert_eq!(
