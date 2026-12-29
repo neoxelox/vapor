@@ -10123,6 +10123,51 @@ mod tests {
     }
 
     #[test]
+    fn the_lease_of_scans_finds_each_scan_whatever_wrote_its_row() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let now = timestamp_ms(1_000);
+        let root = Path::new("/watch");
+        use crate::safeguards::IntentSource::{Fresh, ReconcileBacklog};
+        // The names of the folders have other ranks as names of files.
+        for name in ["src", "Cargo.lock", "package.json", "main.rs"] {
+            let row = |place: &str| (root.join(place).join(name), scan, now);
+            for (place, first, second) in [
+                ("fresh", Fresh, None),
+                ("backlog", ReconcileBacklog, None),
+                ("fresh-then-backlog", Fresh, Some(ReconcileBacklog)),
+                ("backlog-then-fresh", ReconcileBacklog, Some(Fresh)),
+            ] {
+                for source in [Some(first), second].into_iter().flatten() {
+                    db.enqueue_intents_coalesced(&[row(place)], source)
+                        .expect("queue");
+                }
+            }
+            db.enqueue_intent(&row("alone").0, scan, now)
+                .expect("queue");
+            db.enqueue_startup_reconcile_intent(&row("start").0, now)
+                .expect("queue");
+            db.queue_walk_that_waits(&row("waits").0, "a reason", now)
+                .expect("queue");
+        }
+        // One that failed, and one that gave way to a new request.
+        let leased = db.lease_scan(now, None).expect("lease").expect("a scan");
+        db.schedule_retry(leased.id, RetryFailureKind::Transient, "no answer", now)
+            .expect("retry");
+        let leased = db.lease_scan(now, None).expect("lease").expect("a scan");
+        db.enqueue_intents_coalesced(&[(leased.path, scan, now)], ReconcileBacklog)
+            .expect("queue");
+        assert!(db.hand_over_leased_to_queued(leased.id).expect("hand over"));
+
+        let queued = db.queue_depth().expect("depth");
+        assert_eq!(queued, 4 * 7);
+        let later = timestamp_ms(60_000);
+        let leased = std::iter::from_fn(|| db.lease_scan(later, None).expect("lease")).count();
+        assert_eq!(leased, queued);
+    }
+
+    #[test]
     fn peek_next_ready_kind_reports_oldest_ready_intent_kind() {
         let temp_dir = TempDir::new().expect("temp dir");
         let database_path = temp_dir.path().join("state/vapor.sqlite");

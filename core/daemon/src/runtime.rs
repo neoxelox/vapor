@@ -3766,7 +3766,7 @@ impl DaemonRuntime {
     ) -> Result<(), DaemonRuntimeError> {
         let root = self.sync_scope.local_root.clone();
         let is_hidden = |folder: &Path| {
-            root.as_deref() != Some(folder) && path_filter.should_ignore_kind(folder, true)
+            root.as_deref() != Some(folder) && path_filter.is_ignored_by_rule(folder, true)
         };
         let mut ended = 0;
         if self
