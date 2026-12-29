@@ -351,7 +351,7 @@ private struct AnswerTile: View {
     let limit = question == .impact ? answer.limit.map(viewModel.limitText) : nil
     let look = answer.state == .look ? viewModel.localized("stats_verdict_other") : nil
     return ([viewModel.wording(of: question), words.spoken] + [limit, look].compactMap { $0 })
-      .joined(separator: " ")
+      .asParagraph()
   }
 
   @ViewBuilder

@@ -22,6 +22,7 @@ use crate::scenario::{
     MENU_PAUSE, MENU_RESUME, MENU_STATE_ACTION, MENU_STATUS, NOTICE_SIGN_IN_BUTTON,
     NOTICE_START_AT_LOGIN_OFF, OVERVIEW_ACTION, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL,
     PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, STATUS_TIMEOUT, Scenario, SettingsPage, Start,
+    as_paragraph,
 };
 use crate::ui::{self, Node};
 
@@ -154,10 +155,9 @@ pub fn expect_state(ctx: &mut Ctx, title: &str, detail: &str, step: &str) -> Res
         ctx,
         MENU_STATUS,
         &format!("the menu to say \"{title}\" and \"{detail}\""),
-        |node| {
-            node.text().strip_prefix(title).is_some_and(|rest| {
-                detail.is_empty() || rest.strip_prefix(". ").is_some_and(|rest| rest == detail)
-            })
+        |node| match detail {
+            "" => node.text().starts_with(title),
+            _ => node.text() == as_paragraph(&[title, detail], " "),
         },
     )?;
     ensure!(

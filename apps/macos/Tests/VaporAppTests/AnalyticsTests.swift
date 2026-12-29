@@ -44,22 +44,22 @@ func eachVerdictHasShortWordsOfItsOwn() throws {
 
   let forTheMac = try verdict("held-back", values: #"{"cause": "battery", "seconds": 90}"#)
   #expect(
-    app.viewModel.headline(of: forTheMac).detail?.hasSuffix("to go easy on this Mac.") == true)
+    app.viewModel.headline(of: forTheMac).detail?.hasSuffix("to go easy on this Mac") == true)
   let refused = try verdict(
     "many-retries", values: #"{"failedTries": 40, "cause": "cloud-limit"}"#)
   #expect(app.viewModel.headline(of: refused).title == "The cloud is busy")
   let noRoom = try verdict("held-back", values: #"{"cause": "no-room", "seconds": 90}"#)
-  #expect(app.viewModel.headline(of: noRoom).detail == "Some files took a little longer.")
+  #expect(app.viewModel.headline(of: noRoom).detail == "Some files took a little longer")
 
   let idle = try verdict("too-much-processor", values: #"{"idlePercent": 1.3, "idleLimit": 0.5}"#)
   // The region of the Mac decides on the decimal mark.
   #expect(
     app.viewModel.headline(of: idle).detail?.replacingOccurrences(of: ",", with: ".")
-      == "Vapor used 1.3% of the processor with nothing to do.")
+      == "Vapor used 1.3% of the processor with nothing to do")
   let over = try verdict("too-much-processor", values: #"{"timeOverPercent": 12, "limit": 15}"#)
   #expect(
     app.viewModel.headline(of: over).detail
-      == "Vapor was over your limit of 15% for 12% of the time.")
+      == "Vapor was over your limit of 15% for 12% of the time")
 }
 
 /// A code of a newer core shows in the words of the core, and its state
@@ -70,7 +70,7 @@ func anUnknownVerdictSaysOnlyWhatItsStateSays() throws {
   let app = try AppFixture()
   func title(_ state: String) throws -> String {
     let words = app.viewModel.headline(of: try verdict("new-code", state: state))
-    #expect(words.detail == "From the core.")
+    #expect(words.detail == "From the core")
     return words.title
   }
 
@@ -204,10 +204,10 @@ func aBusyCloudNamesTheHoursOfTodayOnly() throws {
   app.viewModel.statsRange = .today
   let today = try #require(try detail(from: noon, to: noon + 2 * hour))
   #expect(today.hasPrefix("Google Drive slowed Vapor down from "))
-  #expect(try detail(from: noon, to: noon) == "Google Drive slowed Vapor down for a while.")
+  #expect(try detail(from: noon, to: noon) == "Google Drive slowed Vapor down for a while")
   app.viewModel.statsRange = .week
   #expect(
-    try detail(from: noon - 96 * hour, to: noon) == "Google Drive slowed Vapor down for a while.")
+    try detail(from: noon - 96 * hour, to: noon) == "Google Drive slowed Vapor down for a while")
 }
 
 /// Every way to another profile reads its numbers at once, and so does a
@@ -375,8 +375,8 @@ func theSpeedOfAProfileThatOnlyTakesFilesIsTheWayBack() throws {
   // Numbers of a Vapor that is off are old, and the page says from when: the
   // last time that it ran, and not the last one with a zero.
   #expect(pulls.lastCountedAt == 3_600_000)
-  #expect(app.viewModel.notRunningText(pulls).hasPrefix("Vapor is off. The last numbers are from "))
-  #expect(app.viewModel.notRunningText(try summary()) == "Vapor is off.")
+  #expect(app.viewModel.notRunningText(pulls).hasPrefix("Vapor is off, the last numbers are from "))
+  #expect(app.viewModel.notRunningText(try summary()) == "Vapor is off")
 }
 
 /// Four steps of one day are told apart, and a step of a whole day has no

@@ -152,6 +152,20 @@ const CLOUD_TOKENS: [(&str, &str, &str); 4] = [
     ("{In Cloud}", "On the Disk", "In Google Drive"),
 ];
 
+/// Sentences of the catalog as the app puts them into one text: between two of
+/// them, and after the last, stands the full stop that the catalog leaves out
+/// (`asParagraph` in `VaporCore`).
+pub fn as_paragraph(sentences: &[&str], separator: &str) -> String {
+    let ended = |sentence: &&str| match sentence.ends_with(['.', '!', '?', '…', ':']) {
+        true => (*sentence).to_string(),
+        false => format!("{sentence}."),
+    };
+    match sentences {
+        [one] => (*one).to_string(),
+        many => many.iter().map(ended).collect::<Vec<_>>().join(separator),
+    }
+}
+
 fn with_the_words(texts: &BTreeMap<String, String>, is_drive: bool) -> BTreeMap<String, String> {
     let fill = |text: &String| {
         CLOUD_TOKENS

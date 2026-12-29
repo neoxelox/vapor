@@ -12,7 +12,7 @@ struct RemovalRow: View {
     HStack(spacing: 12) {
       VStack(alignment: .leading, spacing: 2) {
         Text(viewModel.localized("profiles_settings_removal_format", removal.name))
-        SettingsCaption(text: removal.waitsFor.message)
+        SettingsCaption(text: removal.waitsFor.message.asSubtitle)
         if removal.isIDTaken {
           SettingsCaption(
             text: viewModel.localized("profiles_settings_removal_id_taken"),

@@ -21,7 +21,7 @@ use super::setup::open_add_profile;
 use crate::scenario::{
     CLOUD_ROOT, Ctx, DIAGNOSTICS_STATUS_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW, PAGE_TITLE,
     PROCESS_TIMEOUT, PROFILE_NAME, READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
-    SETUP_CANCEL, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsPage, Start,
+    SETUP_CANCEL, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsPage, Start, as_paragraph,
 };
 use crate::scenarios::places::wait_theme;
 use crate::scenarios::window::{profile_state, wait_profile_state};
@@ -883,11 +883,13 @@ fn cloud_folder_change(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.profile_page(DEFAULT)?;
     let title = ctx.copy.get("folder_change_title_cloud")?.to_string();
-    let words = [
-        ctx.copy.get("folder_change_asks")?,
-        ctx.copy.get("folder_change_keeps_both")?,
-    ]
-    .join("\n");
+    let words = as_paragraph(
+        &[
+            ctx.copy.get("folder_change_asks")?,
+            ctx.copy.get("folder_change_keeps_both")?,
+        ],
+        "\n",
+    );
 
     choose_in_panel(ctx, CHANGE_CLOUD, "~/VaporTest/cloud-2")?;
     wait_folder_question(ctx, &title, &words)?;

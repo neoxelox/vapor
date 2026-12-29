@@ -121,7 +121,7 @@ extension VaporLocalizedCatalog {
       case VaporConstants.Decision.refusalQuestionClosed:
         return text("failure_reason_question_closed")
       default:
-        return refused.message
+        return refused.message.asSubtitle
       }
     }
     if let refusal = error as? RestoreRefusal {
@@ -138,15 +138,16 @@ extension VaporLocalizedCatalog {
         : formatted("failure_reason_trash_items_left_format", Int64(left.count))
     }
     guard let error = error as? VaporCLIServiceError else {
-      return (error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription
+      return ((error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription)
+        .asSubtitle
     }
     switch error {
     case .refused(_, VaporConstants.Profile.refusedNoLink, _):
       return text("failure_reason_no_link")
     case .refused(_, _, let reason) where !reason.isEmpty:
-      return reason
+      return reason.asSubtitle
     case .commandFailed(_, let exitCode, let standardError):
-      return VaporCLIServiceError.message(in: standardError)
+      return VaporCLIServiceError.message(in: standardError)?.asSubtitle
         ?? formatted("failure_reason_exit_code_format", Int64(exitCode))
     case .timedOut(_, let seconds):
       return formatted("failure_reason_timed_out_format", duration(Double(seconds)))

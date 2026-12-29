@@ -1,4 +1,5 @@
-import AppKit
+import CoreGraphics
+import Foundation
 import ImageIO
 import VaporCore
 import simd
@@ -23,15 +24,21 @@ enum MarkImage {
   /// own frame, which is in this number too.
   static let middle: CGFloat = 0.513
 
-  /// `nil` in a checkout where the resource sync has not run.
-  static let shared = load()
+  /// The sculpture with `columns` pixels in a row, from the upper edge of its
+  /// frame. The file is much larger than each place in the app, and it does not
+  /// stay in memory. `nil` in a checkout where the resource sync has not run.
+  static func picture(columns: Int, isRed: Bool = false) -> CGImage? {
+    SizedPictures.picture(isRed ? "mark-red" : "mark", columns: columns) {
+      isRed
+        ? picture(columns: columns).flatMap { inRed($0) }
+        : load().flatMap { SizedPictures.shrunk($0, columns: columns) }
+    }
+  }
 
   /// The sculpture in the red of an error. The lightness of a point gives
   /// its red, so the light and the depth of the sculpture stay.
-  static let red = shared.flatMap { inRed($0) }
-
-  private static func inRed(_ image: NSImage) -> NSImage? {
-    guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+  private static func inRed(_ source: CGImage) -> CGImage? {
+    guard
       let context = CGContext(
         data: nil, width: source.width, height: source.height, bitsPerComponent: 8,
         bytesPerRow: source.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -59,7 +66,7 @@ enum MarkImage {
       points[point + 1] = UInt8(color.y * alpha)
       points[point + 2] = UInt8(color.z * alpha)
     }
-    return context.makeImage().map { NSImage(cgImage: $0, size: image.size) }
+    return context.makeImage()
   }
 
   /// From the depth of the sculpture to its brightest light.
@@ -80,16 +87,15 @@ enum MarkImage {
     return (low.color + (high.color - low.color) * way) / 255
   }
 
-  static func load() -> NSImage? {
+  static func load() -> CGImage? {
     let bundle = VaporResourceBundle.resolve(containing: { url(in: $0) != nil })
     guard let url = url(in: bundle),
       let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-      let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-      let sculpture = image.cropping(to: canvas)
+      let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
     else {
       return nil
     }
-    return NSImage(cgImage: sculpture, size: canvas.size)
+    return image.cropping(to: canvas)
   }
 
   private nonisolated static func url(in bundle: Bundle) -> URL? {

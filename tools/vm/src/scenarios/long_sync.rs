@@ -14,7 +14,6 @@ use crate::scenario::{
     STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::decisions::{make_conflicts, resize_and_save, window_size};
-use crate::ui::Node;
 
 const PROGRESS: &str = "id=overview.progress";
 const WAITING: &str = "id=overview.waiting";
@@ -71,26 +70,30 @@ fn synced(ctx: &Ctx) -> usize {
 }
 
 /// The two numbers of a headline such as "12 of 80 files".
-fn numbers(ctx: &Ctx, node: &Node) -> Option<(usize, usize)> {
+fn numbers(ctx: &Ctx, text: &str) -> Option<(usize, usize)> {
     let form = ctx.copy.get("round_title_format").ok()?;
     let [_, between, after] = form.split("%@").collect::<Vec<_>>()[..] else {
         return None;
     };
-    let text = node.text();
     let (done, rest) = text.split_once(between)?;
     let (files, _) = rest.split_once(after)?;
     Some((done.trim().parse().ok()?, files.trim().parse().ok()?))
 }
 
+/// The first file can be done before the daemon noticed the last one, so the
+/// second number grows for a moment.
 fn wait_numbers(ctx: &Ctx, more_than: usize) -> Result<(usize, usize), Failure> {
     let node = ctx.app().wait(
         OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        &format!("Home to say that more than {more_than} files are done, and of how many"),
-        |node| numbers(ctx, node).is_some_and(|(done, _)| done > more_than),
+        &format!("Home to say that more than {more_than} of {FILES} files or more are done"),
+        |node| {
+            numbers(ctx, node.text())
+                .is_some_and(|(done, files)| done > more_than && files >= FILES)
+        },
     )?;
-    numbers(ctx, &node).ok_or_else(|| Failure::new("the headline has no numbers"))
+    numbers(ctx, node.text()).ok_or_else(|| Failure::new("the headline has no numbers"))
 }
 
 fn is_inside(ctx: &Ctx, selector: &str) -> Result<(), Failure> {
@@ -117,11 +120,7 @@ fn a_question_next_to_a_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     start_a_long_sync(ctx)?;
 
-    let (first, files) = wait_numbers(ctx, 0)?;
-    ensure!(
-        files >= FILES,
-        "Home says {files} files, and there are {FILES} more"
-    );
+    let (first, _) = wait_numbers(ctx, 0)?;
     let two = ctx.copy.get("questions_format")?.replace("%lld", "2");
     let questions = ctx
         .copy
@@ -136,7 +135,7 @@ fn a_question_next_to_a_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.app().wait_for(PROGRESS, window)?;
     ctx.shot("home")?;
-    let (second, _) = wait_numbers(ctx, first)?;
+    let (second, files) = wait_numbers(ctx, first)?;
     ctx.note(format!(
         "Home said {first} and then {second} of {files} files"
     ));
@@ -159,7 +158,8 @@ fn a_question_next_to_a_sync(ctx: &mut Ctx) -> Result<(), Failure> {
         |node| {
             node.desc
                 .as_deref()
-                .is_some_and(|text| text.contains(&format!(" {files} ")))
+                .and_then(|text| numbers(ctx, text))
+                .is_some_and(|(_, shown)| shown >= files)
         },
     )?;
     ctx.app().wait(
@@ -273,7 +273,7 @@ fn a_full_disk_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     let (done, files) = wait_numbers(ctx, 0)?;
     ensure!(
-        done < files && files >= FILES,
+        done < files,
         "Home says {done} of {files} files on a disk that has no room for them"
     );
     ctx.app().wait_for(PROGRESS, window)?;

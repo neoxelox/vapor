@@ -14,7 +14,7 @@ use crate::scenario::{
     MAIN_WINDOW, MENU_QUIT, MENU_STATE_ACTION, NOTICE_ACTION_FAILURE, NOTICE_RESTART_REQUIRED,
     OVERVIEW_ACTION, OVERVIEW_OTHER_VOLUME, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL,
     OVERVIEW_STILL_WRITTEN, PROCESS_TIMEOUT, READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_OVERVIEW,
-    STATUS_TIMEOUT, Scenario, SettingsPage, Start,
+    STATUS_TIMEOUT, Scenario, SettingsPage, Start, as_paragraph,
 };
 use crate::scenarios::activity::as_sentence;
 use crate::scenarios::app::CLOSE_BUTTON;
@@ -649,7 +649,7 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
         READ_TIMEOUT,
     )?;
     ensure!(
-        line.text() == format!("{label}. {detail}"),
+        line.text() == as_paragraph(&[&label, &detail], " "),
         "before the daemon answers, Home must say \"{label}\" and no more: \"{}\"",
         line.text()
     );

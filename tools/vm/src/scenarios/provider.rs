@@ -23,7 +23,7 @@ use super::setup::{
 use super::window::wait_profile_state;
 use crate::scenario::{
     CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, PROCESS_TIMEOUT, READ_TIMEOUT, SETUP_CANCEL,
-    SETUP_WINDOW, STATUS_TIMEOUT, Scenario, Start,
+    SETUP_WINDOW, STATUS_TIMEOUT, Scenario, Start, as_paragraph,
 };
 use crate::ui::Node;
 
@@ -149,13 +149,13 @@ fn change_to_disk(ctx: &mut Ctx) -> Result<(), Failure> {
 
     wait_step(ctx, "setup_change_title", &[])?;
     // The folder of Google Drive has its last name here.
-    let words = [
+    let sentences = [
         text(ctx, "profiles_settings_change_makes_format", &[&new])?,
         text(ctx, "profiles_settings_change_deletes_nothing", &[])?,
         text(ctx, "profiles_settings_change_old_stays_format", &["Vapor"])?,
         text(ctx, "setup_change_signs_out_format", &["Google Drive"])?,
-    ]
-    .join(" ");
+    ];
+    let words = as_paragraph(&sentences.each_ref().map(String::as_str), " ");
     wait_shows(ctx, EFFECT, &words)?;
     ctx.shot("what-happens")?;
     wait_listed(ctx, DEFAULT, "provider", provider::GDRIVE)?;

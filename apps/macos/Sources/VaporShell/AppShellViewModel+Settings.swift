@@ -263,7 +263,9 @@ extension AppShellViewModel {
   /// Shows what is wrong with `vapor.json`, or that nothing is.
   func show(_ issue: VaporConfigurationLoadIssue?) {
     state.configurationIssuePath = issue?.configPath
-    state.configurationIssueReason = issue.map { $0.sentence.map(localized) ?? $0.reason }
+    state.configurationIssueReason = issue.map {
+      $0.sentence.map(localized) ?? $0.reason.asSubtitle
+    }
     if issue != nil {
       state.syncState = .error
       state.syncDetail = state.configurationIssueReason

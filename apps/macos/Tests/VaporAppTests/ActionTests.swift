@@ -168,7 +168,7 @@ func theBackgroundServiceOffAndOnShowsEachStateAtOnce() async throws {
   #expect(app.viewModel.state.syncState == .stopped)
   #expect(!app.viewModel.state.autoLaunchEnabled)
   #expect(
-    app.viewModel.statusReason == "Sync runs only while Start at Login is on.")
+    app.viewModel.statusReason == "Sync runs only while Start at Login is on")
 
   app.controller.healths = [.running]
   app.viewModel.toggleAutoLaunch()
@@ -433,14 +433,14 @@ func helpHasTheWordsOfTheDaemonForWhatIsWrong() throws {
     return app.viewModel.helpDetail
   }
 
-  #expect(help("running", "watching the folder") == "Vapor watches your folders.")
+  #expect(help("running", "watching the folder") == "Vapor watches your folders")
   #expect(help("error", "the keychain is locked") == "the keychain is locked")
 
   // The list under it has the reason of each file.
   let file = BlockedFile(path: "/Users/ada/Vapor/plan.md", reason: "permission denied")
   var row = ProfileStatusSnapshot.sample(id: "home", blocked: 1, firstBlockedFile: file)
   app.viewModel.apply(reading(.sample(profiles: [row])))
-  #expect(app.viewModel.helpDetail == "The other files sync.")
+  #expect(app.viewModel.helpDetail == "The other files sync")
   row.cloudIsUnreachable = true
   app.viewModel.apply(reading(.sample(profiles: [row])))
   #expect(app.viewModel.helpDetail == "Can’t reach the disk", "no other file syncs now")

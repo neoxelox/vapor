@@ -250,7 +250,7 @@ struct SignInButton: View {
     GridRow {
       HeroLayout(
         mood: .still,
-        headline: Headline(title: "Paused", detail: "Your changes wait until you resume."),
+        headline: Headline(title: "Paused", detail: "Your changes wait until you resume"),
         hasAction: true
       ) {
         Button("Resume") {}.buttonStyle(.vapor)
@@ -258,7 +258,7 @@ struct SignInButton: View {
       }
       HeroLayout(
         mood: .needsYou,
-        headline: Headline(title: "Vapor needs you", detail: "“Budget” has two versions."),
+        headline: Headline(title: "Vapor needs you", detail: "“Budget” has two versions"),
         hasAction: true
       ) {
         Button("Choose a Version…") {}.buttonStyle(.vaporProminent)

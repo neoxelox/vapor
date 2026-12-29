@@ -240,15 +240,15 @@ func theLastPageOfTheSetupSaysTheWayOfTheChanges() throws {
   let drive = VaporConstants.Provider.gdrive
   #expect(
     modes.map { viewModel.modeSummary($0, providerKind: "filesystem") } == [
-      "Two-way, changes go to both folders.",
-      "Pull only, changes come only from the disk.",
-      "Push only, changes go only to the disk.",
+      "Two-way, changes go to both folders",
+      "Pull only, changes come only from the disk",
+      "Push only, changes go only to the disk",
     ])
   #expect(
     modes.map { viewModel.modePromise($0, providerKind: drive) } == [
-      "These two stay the same from now on.",
-      "The folder on this Mac follows the one in Google Drive.",
-      "The folder in Google Drive follows the one on this Mac.",
+      "These two stay the same from now on",
+      "The folder on this Mac follows the one in Google Drive",
+      "The folder in Google Drive follows the one on this Mac",
     ])
 }
 
@@ -464,14 +464,14 @@ func aRemovalThatIsNotOverIsListedAndReadAgainWithEachLookAtTheDaemon() async th
   #expect(removed.name == "Work")
   #expect(removed.waitsFor == nil)
   let stay = app.viewModel.whereFilesStay(after: removed)
-  #expect(stay == "The files stay in “Work” on this Mac and in the other folder, “Work”.")
+  #expect(stay == "The files stay in “Work” on this Mac and in the other folder, “Work”")
 
   // Only the folder that is known, and never a word for the other one.
   var known = removed
   known.localRoot = nil
-  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in “Work”.")
+  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in “Work”")
   known.cloudRoot = nil
-  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in both folders.")
+  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in both folders")
 }
 
 /// The command that tries a removal again takes the profile in
@@ -659,9 +659,9 @@ func theTwoFoldersOfAProfileThatMeetAreNamedInPlainWords() async throws {
       == "Both folders are the same one. Choose another one.")
   #expect(reason(local: "/Volumes/D/A/B", cloud: "/Volumes/D/A") == inside)
   #expect(reason(local: "/Volumes/D/A", cloud: "/Volumes/D/A/B") == inside)
-  #expect(reason(local: "/Volumes/D/A", cloud: "/Volumes/D/A B") == "The words of the core.")
+  #expect(reason(local: "/Volumes/D/A", cloud: "/Volumes/D/A B") == "The words of the core")
   #expect(
-    reason(local: "/A", cloud: "/A", code: "folder-shared") == "The words of the core.")
+    reason(local: "/A", cloud: "/A", code: "folder-shared") == "The words of the core")
 }
 
 /// The setup lets such a folder through too: macOS asks when sync

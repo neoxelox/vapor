@@ -28,14 +28,10 @@ public struct MenuContent: Equatable, Sendable {
   /// first sentence, or the words that fit.
   static func short(_ reason: String) -> String {
     guard reason.count > reasonLengthMax else {
-      return reason
+      return reason.asSubtitle
     }
-    // A full stop in a path ends no sentence: `/Users/mary/Dr. Smith`.
-    if let end = reason.firstMatch(of: /(?:^|\s)[^\s\/]+[.!?](?=\s)/)?.range.upperBound {
-      let sentence = reason[..<end]
-      if sentence.count <= reasonLengthMax {
-        return String(sentence)
-      }
+    if let sentence = reason.firstSentence, sentence.count <= reasonLengthMax {
+      return String(sentence).asSubtitle
     }
     // The mark that says that more follows takes one place.
     let room = reason.prefix(reasonLengthMax)
@@ -59,7 +55,7 @@ extension AppShellViewModel {
       failure.map(MenuContent.short) ?? words.detail
       ?? (shown.syncState == .idle ? menuLastChangeText : nil)
     // The words of the daemon are in the tooltip.
-    let reason = failure ?? shown.syncDetail ?? detail
+    let reason = (failure ?? shown.syncDetail)?.asSubtitle ?? detail
     let hint = [words.hint, detail == reason ? nil : reason].compactMap { $0 }
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
       .status: .init(

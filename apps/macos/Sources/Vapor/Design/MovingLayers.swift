@@ -73,6 +73,12 @@ private class MovingView: NSView {
     redraw()
   }
 
+  /// Another screen can have more pixels for a point.
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    redraw()
+  }
+
   private func redraw() {
     drawnSize = bounds.size
     for part in layer?.sublayers ?? [] {
@@ -171,7 +177,9 @@ private final class FlowingMarkView: MovingView {
       return
     }
     let mark = CALayer()
-    mark.frame = CGRect(x: 0, y: -MarkImage.drop, width: size.width, height: size.height)
+    let height = Double(slices.picture.height) / slices.scale
+    mark.frame = CGRect(
+      x: 0, y: size.height - height - MarkImage.drop, width: size.width, height: height)
     layer?.addSublayer(mark)
     let unit = width / MarkImage.canvas.width
     let times = (0...Self.steps).map { Double($0) / Double(Self.steps) }
@@ -235,13 +243,8 @@ private struct MarkSlices {
   private let context: CGContext
 
   init?(width: Double, scale: Double) {
-    let canvas = MarkImage.canvas
     let columns = Int((width * scale).rounded())
-    let rows = Int((width * scale * canvas.height / canvas.width).rounded())
-    var whole = CGRect(origin: .zero, size: canvas.size)
-    guard columns > 0, rows > 0,
-      let sculpture = MarkImage.shared?.cgImage(
-        forProposedRect: &whole, context: nil, hints: nil),
+    guard let picture = MarkImage.picture(columns: columns), case let rows = picture.height,
       let context = CGContext(
         data: nil, width: columns, height: rows, bitsPerComponent: 8, bytesPerRow: columns * 4,
         space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -249,11 +252,7 @@ private struct MarkSlices {
     else {
       return nil
     }
-    context.interpolationQuality = .high
-    context.draw(sculpture, in: CGRect(x: 0, y: 0, width: columns, height: rows))
-    guard let picture = context.makeImage() else {
-      return nil
-    }
+    context.draw(picture, in: CGRect(x: 0, y: 0, width: columns, height: rows))
     self.picture = picture
     self.scale = scale
     self.context = context

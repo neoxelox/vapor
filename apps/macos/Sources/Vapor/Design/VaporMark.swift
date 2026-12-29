@@ -58,19 +58,12 @@ struct VaporMark: View {
     }
   }
 
-  @ViewBuilder private var sculpture: some View {
+  private var sculpture: some View {
     let isGrey = mood == .still || mood == .off
-    Group {
-      if let image = mood == .error ? MarkImage.red : MarkImage.shared {
-        Image(nsImage: image)
-          .resizable()
-          .interpolation(.high)
-      } else {
-        // A checkout in which the resource sync has not run.
-        Color.clear
-      }
+    return SizedPicture(width: width) {
+      MarkImage.picture(columns: $0, isRed: mood == .error)
     }
-    .aspectRatio(contentMode: .fit)
+    .frame(width: width, height: width / MarkImage.aspectRatio, alignment: .top)
     .saturation(isGrey ? 0 : 1)
     .contrast(isGrey ? 0.55 : 1)
     .brightness(isGrey ? 0.16 : 0)

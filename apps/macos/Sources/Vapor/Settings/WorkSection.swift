@@ -43,11 +43,13 @@ struct WorkSection: View {
             identifier: AccessibilityID.Diagnostics.workCut)
         }
         LabeledContent(viewModel.localized("diagnostics_dropped_events")) {
-          Text("\(droppedEvents)")
+          Text(viewModel.count(droppedEvents))
+            .help(viewModel.exact(droppedEvents))
             .accessibilityIdentifier(AccessibilityID.Diagnostics.droppedEvents)
         }
         LabeledContent(viewModel.localized("diagnostics_skipped_echoes")) {
-          Text("\(suppressedEchoes)")
+          Text(viewModel.count(suppressedEchoes))
+            .help(viewModel.exact(suppressedEchoes))
             .accessibilityIdentifier(AccessibilityID.Diagnostics.skippedEchoes)
         }
       }

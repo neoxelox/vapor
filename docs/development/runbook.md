@@ -164,8 +164,10 @@ what `./scripts/test.sh --changed` runs when you ask for it:
 | The workspace `Cargo.toml`, `Cargo.lock`, `VERSION`, a toolchain file, the scripts of these checks, or a file that no rule names | everything | everything | everything |
 
 The text checks always run: the locale catalogs parse, the titles of the
-Mac app are in title case, no tracked file holds an em dash, and the
-files under `.changelogs/` have their form. The check of the titles (`scripts/titles.sh`) finds the texts of buttons,
+Mac app are in title case, a text of one sentence in the catalog has no
+"." at its end, no tracked file holds an em dash, and the files under
+`.changelogs/` have their form. The check of the titles
+(`scripts/titles.sh`) finds the texts of buttons,
 menu items, tabs, windows, sections, and notifications in the Swift
 sources. It does not see a label or a sentence in title case, the title
 of a sheet, a control that is made in a new way, or a text that the
