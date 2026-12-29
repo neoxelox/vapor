@@ -24,7 +24,7 @@ use vapor_ipc::{
     AckResponse, Client, ClientError, DiagnosticsResponse, FrameError, StatsResponse,
     StatusResponse, TimelineEntry, TimelineResponse, TransportError,
 };
-use vapor_shared::{constants, runtime_paths};
+use vapor_shared::{constants, count_text, runtime_paths};
 
 #[derive(Debug)]
 pub enum IpcCliError {
@@ -227,10 +227,11 @@ pub fn stats() -> Result<StatsResponse, IpcCliError> {
 /// How far a sync is. While a scan still finds files nobody knows how many
 /// there are, so the words give no total and no time.
 fn round_words(round: &vapor_ipc::SyncRoundStatus, now_ms: u64) -> String {
+    let [done, files] = [round.done, round.files].map(count_text);
     let mut words = if round.counting {
-        format!("{} file(s) done, {} found so far", round.done, round.files)
+        format!("{done} file(s) done, {files} found so far")
     } else {
-        format!("{} of {} file(s) done", round.done, round.files)
+        format!("{done} of {files} file(s) done")
     };
     if !round.counting && round.bytes_left > 0 {
         words.push_str(&format!(
@@ -279,8 +280,8 @@ pub fn render_status(status: &StatusResponse) -> String {
         constants::provider::display_name(&status.provider),
         status.daemon,
         status.schema_version,
-        status.queued,
-        status.failed,
+        count_text(status.queued),
+        count_text(status.failed),
     );
     for profile in &status.profiles {
         if let Some(round) = &profile.round {
@@ -301,7 +302,7 @@ pub fn render_status(status: &StatusResponse) -> String {
             .all(|file| file.next_attempt_ms.is_some());
         rendered.push_str(&format!(
             "\nBlocked: {} file(s) cannot sync for now{}",
-            status.blocked,
+            count_text(status.blocked),
             if all_tried_again {
                 "; each one is tried again later"
             } else {
@@ -332,7 +333,8 @@ pub fn render_status(status: &StatusResponse) -> String {
     if writing.local > 0 || writing.cloud > 0 {
         rendered.push_str(&format!(
             "\nStill being written: {} file(s) on this device, {} in the cloud; each one syncs when its writes pause",
-            writing.local, writing.cloud
+            count_text(writing.local),
+            count_text(writing.cloud)
         ));
     }
     // Two profiles with one local folder count its disks in each. A
@@ -369,7 +371,8 @@ pub fn render_status(status: &StatusResponse) -> String {
     if status.mirror.reverts > 0 || status.mirror.deletes > 0 {
         rendered.push_str(&format!(
             "\nStrict mirror: {} reverts, {} deletes",
-            status.mirror.reverts, status.mirror.deletes
+            count_text(status.mirror.reverts),
+            count_text(status.mirror.deletes)
         ));
     }
     if let Some(notice) = &status.restart_required {
@@ -388,7 +391,8 @@ pub fn render_status(status: &StatusResponse) -> String {
         .sum();
     if ignored > 0 {
         rendered.push_str(&format!(
-            "\nIgnored: {ignored} path(s) on this device are not synced (vapor ignored lists them)"
+            "\nIgnored: {} path(s) on this device are not synced (vapor ignored lists them)",
+            count_text(ignored)
         ));
     }
     for profile in status.profiles.iter().filter(|p| p.sign_in_required) {
@@ -417,8 +421,8 @@ pub fn render_status(status: &StatusResponse) -> String {
             profile.run.state,
             constants::provider::display_name(&profile.provider),
             profile.sync_mode,
-            profile.queued,
-            profile.failed,
+            count_text(profile.queued),
+            count_text(profile.failed),
             if profile.suspended {
                 format!("; suspended: {}", profile.run.reason)
             } else if several && !profile.run.reason.is_empty() {
@@ -435,7 +439,8 @@ pub fn render_status(status: &StatusResponse) -> String {
 pub fn render_diagnostics(diagnostics: &DiagnosticsResponse) -> String {
     let counters = format!(
         "dropped watcher events: {}; suppressed echoes: {}",
-        diagnostics.dropped_events, diagnostics.suppressed_echoes
+        count_text(diagnostics.dropped_events),
+        count_text(diagnostics.suppressed_echoes)
     );
     if diagnostics.items.is_empty() {
         return format!("Nothing queued or in flight. {counters}");
@@ -451,13 +456,13 @@ pub fn render_diagnostics(diagnostics: &DiagnosticsResponse) -> String {
     );
     for item in &diagnostics.items {
         rendered.push_str(&format!(
-            "\n#{} [{}] {} {}: stage {} ({} ms), attempts {}{}{}",
+            "\n#{} [{}] {} {}: stage {} ({}), attempts {}{}{}",
             item.id,
             item.profile_id,
             item.action,
             item.path,
             item.stage,
-            item.elapsed_ms,
+            vapor_shared::duration_text(Duration::from_millis(item.elapsed_ms)),
             item.attempts,
             if item.reason.is_empty() {
                 String::new()
@@ -495,13 +500,15 @@ pub fn render_timeline(timeline: &TimelineResponse) -> String {
     let older_events: u64 = timeline.older_events.values().sum();
     if older_events > 0 && !timeline.entries.iter().all(is_synced_file) {
         lines.push(format!(
-            "({older_events} event(s) before these are no longer listed)"
+            "({} event(s) before these are no longer listed)",
+            count_text(older_events)
         ));
     }
     let older_files: u64 = timeline.older_files.values().sum();
     if older_files > 0 && timeline.entries.iter().any(is_synced_file) {
         lines.push(format!(
-            "({older_files} synced file(s) before these are no longer listed)"
+            "({} synced file(s) before these are no longer listed)",
+            count_text(older_files)
         ));
     }
     let profiles: std::collections::BTreeSet<&str> = timeline
@@ -811,6 +818,40 @@ mod tests {
     }
 
     #[test]
+    fn no_text_has_a_count_that_a_person_reads_digit_by_digit() {
+        let many = 122_480;
+        let status = StatusResponse {
+            queued: many,
+            failed: many,
+            blocked: many,
+            mirror: vapor_ipc::MirrorCounts {
+                reverts: many,
+                deletes: many,
+            },
+            profiles: vec![vapor_ipc::ProfileStatus {
+                id: "home".to_string(),
+                queued: many,
+                failed: many,
+                ignored_paths: Some(many),
+                ..vapor_ipc::ProfileStatus::default()
+            }],
+            ..StatusResponse::default()
+        };
+        let diagnostics = DiagnosticsResponse {
+            schema_version: 5,
+            items: Vec::new(),
+            truncated: false,
+            dropped_events: many,
+            suppressed_echoes: many,
+        };
+        for text in [render_status(&status), render_diagnostics(&diagnostics)] {
+            assert!(text.contains("122k"), "{text}");
+            let longest = text.split(|letter: char| !letter.is_ascii_digit());
+            assert!(longest.map(str::len).max() < Some(6), "{text}");
+        }
+    }
+
+    #[test]
     fn render_diagnostics_explains_why_work_is_stuck() {
         let diagnostics = DiagnosticsResponse {
             schema_version: 5,
@@ -831,7 +872,7 @@ mod tests {
         };
         let rendered = render_diagnostics(&diagnostics);
         assert!(rendered.contains("#42 [default] upload /watch/big.bin"));
-        assert!(rendered.contains("stage retrying"));
+        assert!(rendered.contains("stage retrying (12 s)"), "{rendered}");
         assert!(rendered.contains("retry backoff active"));
         assert!(rendered.contains("dropped watcher events: 2; suppressed echoes: 5"));
     }
@@ -1227,17 +1268,20 @@ mod tests {
             ..vapor_ipc::SyncRoundStatus::default()
         };
         let words = round_words(&round, 0);
-        assert_eq!(words, "1204 file(s) done, 31310 found so far");
+        assert_eq!(words, "1,204 file(s) done, 31,310 found so far");
         round.counting = false;
         round.seconds_left = Some(7_200);
         let words = round_words(&round, 0);
-        assert_eq!(words, "1204 of 31310 file(s) done, 5.0 MiB left, about 2 h");
+        assert_eq!(
+            words,
+            "1,204 of 31,310 file(s) done, 5.0 MiB left, about 2 h"
+        );
         round.seconds_left = None;
         round.still_since_ms = Some(1_000);
         round.still_reason = Some("the cloud is away".to_string());
         assert_eq!(
             round_words(&round, 301_000),
-            "1204 of 31310 file(s) done, 5.0 MiB left; nothing moved for 5 min: the cloud is away"
+            "1,204 of 31,310 file(s) done, 5.0 MiB left; nothing moved for 5 min: the cloud is away"
         );
 
         // The profile has its name only next to another one.
@@ -1250,9 +1294,9 @@ mod tests {
             profiles: vec![profile("home")],
             ..StatusResponse::default()
         };
-        assert!(render_status(&status).contains("\nSync: 1204 of"));
+        assert!(render_status(&status).contains("\nSync: 1,204 of"));
         status.profiles.push(profile("work"));
-        assert!(render_status(&status).contains("\nSync [work]: 1204 of"));
+        assert!(render_status(&status).contains("\nSync [work]: 1,204 of"));
     }
 
     #[test]

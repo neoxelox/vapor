@@ -125,6 +125,7 @@ struct ActivityView: View {
             ? viewModel.localized("activity_older_files_one")
             : viewModel.localized("activity_older_files_format", Int64(clamping: leftOut.files))
         )
+        .help(viewModel.exact(leftOut.files))
         .accessibilityIdentifier(AccessibilityID.Activity.olderFiles)
       }
       if leftOut.events > 0, viewModel.activityShowsEverything {
@@ -133,6 +134,7 @@ struct ActivityView: View {
             ? viewModel.localized("activity_older_events_one")
             : viewModel.localized("activity_older_events_format", Int64(clamping: leftOut.events))
         )
+        .help(viewModel.exact(leftOut.events))
         .accessibilityIdentifier(AccessibilityID.Activity.olderEvents)
       }
     }
@@ -166,9 +168,7 @@ struct ActivityView: View {
       titleID: AccessibilityID.Activity.message, detailID: AccessibilityID.Activity.messageDetail)
   }
 
-  private var locale: Locale {
-    .display(language: viewModel.state.effectiveLanguageCode)
-  }
+  private var locale: Locale { viewModel.locale }
 
   private var dayFormatter: DateFormatter {
     relativeFormatter(date: .full, time: .none)

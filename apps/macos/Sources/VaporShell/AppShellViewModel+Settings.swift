@@ -74,7 +74,8 @@ extension AppShellViewModel {
   /// "Kept for 7 days".
   public func daysText(_ days: Int) -> String {
     days == 1
-      ? localized("settings_kept_days_one") : localized("settings_kept_days_format", Int64(days))
+      ? localized("settings_kept_days_one")
+      : localized("settings_kept_days_format", localization.whole(UInt64(clamping: days)))
   }
 
   public func setTrashEnabled(_ enabled: Bool) {

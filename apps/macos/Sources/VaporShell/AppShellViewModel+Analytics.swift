@@ -398,16 +398,9 @@ extension AppShellViewModel {
       .formatted(.list(type: .and, width: .narrow).locale(locale))
   }
 
-  private var locale: Locale { .display(language: state.effectiveLanguageCode) }
-
-  /// One unit and no fraction: "4 seconds", "2 minutes", "3 hours".
+  /// Less than a second is no time that took nothing.
   private func duration(_ seconds: Double) -> String {
-    let isShort = seconds < 1 && seconds > 0
-    return Duration.seconds(isShort ? 1 : seconds.rounded()).formatted(
-      .units(
-        allowed: [.days, .hours, .minutes, .seconds], width: .wide, maximumUnitCount: 1,
-        fractionalPart: .hide(rounded: .toNearestOrAwayFromZero)
-      ).locale(locale))
+    localization.duration(seconds > 0 ? max(seconds, 1) : 0)
   }
 
   private func percent(_ value: Double, digits: Int = 0) -> String {

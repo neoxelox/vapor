@@ -6,10 +6,13 @@ import VaporCore
 public struct Headline: Equatable, Sendable {
   public var title: String
   public var detail: String?
+  /// The whole number, where the title has a short one.
+  public var exact: String?
 
-  public init(title: String, detail: String? = nil) {
+  public init(title: String, detail: String? = nil, exact: String? = nil) {
     self.title = title
     self.detail = detail
+    self.exact = exact
   }
 
   /// One sentence for assistive tools.
@@ -157,15 +160,18 @@ extension AppShellViewModel {
     case .idle:
       return Headline(title: label(of: syncState, blockedFiles: nil))
     case .syncing:
-      return Headline(title: progress(cause))
+      return Headline(title: progress(cause), exact: exactProgress(cause))
     case .throttled:
-      return Headline(title: progress(cause), detail: localized("headline_going_easy"))
+      return Headline(
+        title: progress(cause), detail: localized("headline_going_easy"),
+        exact: exactProgress(cause))
     case .filesCannotSync:
       return Headline(
         title: label(of: syncState, blockedFiles: blockedFiles),
         detail: cause == .cloudIsAway
           ? localized("headline_cloud_away", forKind: providerKind)
-          : localized("sync_state_files_cannot_sync_detail"))
+          : localized("sync_state_files_cannot_sync_detail"),
+        exact: blockedFiles.flatMap { localization.exact(Int64(clamping: $0)) })
     case .needsYou:
       return headlineForTheUser(cause, providerKind: providerKind)
     case .folderNotFound:
@@ -175,14 +181,16 @@ extension AppShellViewModel {
         return Headline(
           title: count == 1
             ? localized("headline_failed_one") : localized("headline_failed_format", Int64(count)),
-          detail: localized("headline_failed_detail"))
+          detail: localized("headline_failed_detail"),
+          exact: localization.exact(Int64(clamping: count)))
       }
       return words("sync_state_error")
     case .checking:
       if case .startsAgain(let seconds)? = cause {
         return Headline(
           title: localized("sync_state_checking_label"),
-          detail: localized("sync_state_start_waits_detail_format", seconds))
+          detail: localized(
+            "sync_state_start_waits_detail_format", localization.duration(Double(seconds))))
       }
       return words("sync_state_checking")
     case .paused: return words("sync_state_paused")
@@ -212,6 +220,10 @@ extension AppShellViewModel {
     case .work(let count) where count > 1: localized("headline_syncing_format", Int64(count))
     default: localized("sync_state_syncing_label")
     }
+  }
+
+  private func exactProgress(_ cause: StateCause?) -> String? {
+    if case .work(let count) = cause { localization.exact(Int64(count)) } else { nil }
   }
 
   private func headlineForTheUser(_ cause: StateCause?, providerKind: String?) -> Headline {

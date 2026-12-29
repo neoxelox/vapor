@@ -47,27 +47,18 @@ extension AppShellViewModel {
     }
   }
 
-  /// How long ago something was, for a list: "Just now", "12 sec", "6 min",
-  /// "2 hr", "Yesterday".
+  /// How long ago something was, for a list: "Just now", "12 s", "6 min",
+  /// "2 h", "Yesterday".
   public func shortTimeAgo(_ date: Date, now: Date = Date()) -> String {
     let seconds = now.timeIntervalSince(date)
     // A clock that was set back gives a file a time that is to come.
     guard seconds >= Self.momentSeconds else {
       return localized("time_just_now")
     }
-    let locale = Locale.display(language: state.effectiveLanguageCode)
     guard seconds < 24 * 3600 else {
       return timeAgo(date, now: now).capitalizedFirstLetter(locale)
     }
-    var calendar = Calendar.current
-    // The region of the Mac would change the words: "12 secs" in Europe.
-    calendar.locale = Locale(identifier: state.effectiveLanguageCode)
-    let formatter = DateComponentsFormatter()
-    formatter.calendar = calendar
-    formatter.unitsStyle = .short
-    formatter.maximumUnitCount = 1
-    formatter.allowedUnits = [.hour, .minute, .second]
-    return formatter.string(from: seconds) ?? timeAgo(date, now: now)
+    return localization.duration(seconds.rounded(.down), units: 1)
   }
 
   /// The same inside a sentence: "just now", "6 minutes ago", "yesterday".
@@ -76,7 +67,7 @@ extension AppShellViewModel {
       return localized("time_just_now_inline")
     }
     let formatter = RelativeDateTimeFormatter()
-    formatter.locale = .display(language: state.effectiveLanguageCode)
+    formatter.locale = locale
     formatter.unitsStyle = .full
     formatter.dateTimeStyle = .named
     return formatter.localizedString(for: date, relativeTo: now)

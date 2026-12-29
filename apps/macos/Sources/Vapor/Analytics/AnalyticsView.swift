@@ -328,6 +328,7 @@ private struct AnswerTile: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
       .buttonStyle(.card)
+      .help(question == .data ? viewModel.exact(Int(summary.files?.value ?? 0)) : "")
       .accessibilityLabel(spoken(words, answer))
       .accessibilityHint(viewModel.localized("stats_tile_hint"))
       .accessibilityIdentifier(AccessibilityID.Analytics.tile(question.rawValue))

@@ -119,7 +119,9 @@ extension ProfileState {
     if profile.failed > 0 {
       // The reason of a profile that runs is the one of a healthy run.
       return (
-        .error, copy.formatted("sync_detail_failed_format", String(profile.failed)),
+        .error,
+        copy.formatted(
+          "sync_detail_failed_format", copy.count(Int64(clamping: profile.failed))),
         .failed(count: profile.failed)
       )
     }
@@ -203,7 +205,8 @@ struct InstallState: Equatable {
     case .restartDeferred(let seconds) where seconds > 0:
       let wait = Int64(seconds.rounded(.up))
       return (
-        .checking, copy.formatted("sync_state_start_waits_detail_format", wait),
+        .checking,
+        copy.formatted("sync_state_start_waits_detail_format", copy.duration(Double(wait))),
         .startsAgain(seconds: wait)
       )
     case .restartDeferred, .running:

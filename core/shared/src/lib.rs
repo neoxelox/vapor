@@ -11,13 +11,56 @@ pub mod paths;
 pub mod runtime_paths;
 pub mod statistics;
 
-/// A wait in the unit a person would use: `30 s`, `4 min`, `2 h`.
+/// The two largest units of a time, without a zero: `45 s`, `12 min 5 s`,
+/// `2 h`. A part of a second counts as one, so a wait never says `0 s` too
+/// early. The Mac app words a time by the same rules (`Amounts.swift`).
 pub fn duration_text(duration: Duration) -> String {
+    const UNITS: [(u128, &str); 6] = [
+        (31_536_000, "yr"),
+        (2_592_000, "mo"),
+        (86_400, "d"),
+        (3_600, "h"),
+        (60, "min"),
+        (1, "s"),
+    ];
     let seconds = duration.as_millis().div_ceil(1_000);
-    match seconds {
-        0..=89 => format!("{seconds} s"),
-        90..=5_399 => format!("{} min", (seconds + 30) / 60),
-        _ => format!("{} h", (seconds + 1_800) / 3_600),
+    let largest = (UNITS.iter())
+        .position(|(size, _)| seconds >= *size)
+        .unwrap_or(UNITS.len() - 1);
+    let (size, unit) = UNITS[largest];
+    let mut text = format!("{} {unit}", seconds / size);
+    if let Some((next_size, next_unit)) = UNITS.get(largest + 1) {
+        let amount = seconds % size / next_size;
+        if amount > 0 {
+            text.push_str(&format!(" {amount} {next_unit}"));
+        }
+    }
+    text
+}
+
+/// A count as a person reads it: `31,310`, and from 100 000 on `122k` or
+/// `1.2M`. The Mac app has the same rules (`Amounts.swift`).
+pub fn count_text(count: u64) -> String {
+    if count < 100_000 {
+        return match (count / 1_000, count % 1_000) {
+            (0, rest) => rest.to_string(),
+            (thousands, rest) => format!("{thousands},{rest:03}"),
+        };
+    }
+    let mut amount = count as f64 / 1_000.0;
+    let mut unit = "k";
+    // 999 700 is a million, and not a thousand thousands.
+    for next in ["M", "B"] {
+        if amount.round() >= 1_000.0 {
+            amount /= 1_000.0;
+            unit = next;
+        }
+    }
+    let tenths = (amount * 10.0).round() / 10.0;
+    if tenths < 10.0 && tenths.fract() != 0.0 {
+        format!("{tenths:.1}{unit}")
+    } else {
+        format!("{amount:.0}{unit}")
     }
 }
 
@@ -428,6 +471,53 @@ impl StatusSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same table as the one of `Amounts.swift`: a terminal and the app
+    /// word a time the same way.
+    #[test]
+    fn a_time_has_its_two_largest_units_and_no_zero() {
+        let (minute, hour, day) = (60, 3_600, 86_400);
+        for (seconds, words) in [
+            (0, "0 s"),
+            (45, "45 s"),
+            (60, "1 min"),
+            (125, "2 min 5 s"),
+            (59 * minute + 59, "59 min 59 s"),
+            (2 * hour, "2 h"),
+            (2 * hour + 5 * minute + 59, "2 h 5 min"),
+            (day, "1 d"),
+            (3 * day + 4 * hour, "3 d 4 h"),
+            (3 * day + 59 * minute, "3 d"),
+            (40 * day, "1 mo 10 d"),
+            (800 * day, "2 yr 2 mo"),
+        ] {
+            assert_eq!(duration_text(Duration::from_secs(seconds)), words);
+        }
+        assert_eq!(duration_text(Duration::from_millis(1)), "1 s");
+    }
+
+    /// The same table as the one of `Amounts.swift`.
+    #[test]
+    fn a_long_count_is_short() {
+        for (count, words) in [
+            (0, "0"),
+            (31_310, "31,310"),
+            (99_999, "99,999"),
+            (100_000, "100k"),
+            (121_599, "122k"),
+            (999_499, "999k"),
+            (999_700, "1M"),
+            // A tie goes up, on both sides.
+            (1_050_000, "1.1M"),
+            (1_250_000, "1.3M"),
+            (1_234_567, "1.2M"),
+            (9_960_000, "10M"),
+            (12_345_678, "12M"),
+            (2_500_000_000, "2.5B"),
+        ] {
+            assert_eq!(count_text(count), words);
+        }
+    }
 
     #[test]
     fn default_snapshot_starts_in_starting_state() {

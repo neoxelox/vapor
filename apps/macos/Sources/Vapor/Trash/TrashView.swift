@@ -109,6 +109,7 @@ struct TrashView: View {
   private func header(of items: [TrashItem]) -> some View {
     HStack(spacing: 8) {
       Text(countText(of: items))
+        .help(viewModel.exact(items.count))
         .accessibilityIdentifier(AccessibilityID.Trash.count)
       Spacer()
       if viewModel.trash.isEmptying {

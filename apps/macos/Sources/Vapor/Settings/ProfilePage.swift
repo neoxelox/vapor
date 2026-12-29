@@ -387,10 +387,12 @@ private struct ModeRows: View {
             viewModel.localized(
               "profiles_settings_mirror_overwritten_format", Int64(mirror.reverts))
           )
+          .help(viewModel.exact(mirror.reverts))
           .accessibilityIdentifier(AccessibilityID.Settings.mirrorOverwritten)
           Text(
             viewModel.localized("profiles_settings_mirror_removed_format", Int64(mirror.deletes))
           )
+          .help(viewModel.exact(mirror.deletes))
           .accessibilityIdentifier(AccessibilityID.Settings.mirrorRemoved)
         }
         .monospacedDigit()

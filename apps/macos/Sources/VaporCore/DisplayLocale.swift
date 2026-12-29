@@ -1,7 +1,8 @@
 import Foundation
 
 extension Locale {
-  /// For a time, a date, or a size that a view shows: the language of
+  /// For a time, a date, a size, or a count that a view shows
+  /// (`VaporLocalizedCatalog.locale`): the language of
   /// the app, with the region, the clock, and the calendar that the user
   /// chose for this device. A locale of the language alone gives a
   /// 12-hour clock to a user of English who has a 24-hour one.

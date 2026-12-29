@@ -194,7 +194,9 @@ private struct IgnoredNowSection: View {
       }
     } footer: {
       SettingsCaption(
-        text: viewModel.ignoredCountText, identifier: AccessibilityID.Diagnostics.ignoredCount)
+        text: viewModel.ignoredCountText, identifier: AccessibilityID.Diagnostics.ignoredCount
+      )
+      .help(viewModel.exact(viewModel.ignoredCount ?? 0))
     }
   }
 

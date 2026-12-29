@@ -1,11 +1,15 @@
-//! Analytics: what its charts say under the pointer.
+//! Analytics: what its charts say under the pointer, and how the app says a
+//! large count and a long time.
+
+use std::time::Duration;
 
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::duration_text;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, READ_TIMEOUT, STATUS_TIMEOUT, Scenario,
-    Start,
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, READ_TIMEOUT, SIDEBAR_OVERVIEW,
+    STATUS_TIMEOUT, Scenario, SettingsPage, Start,
 };
 use crate::scenarios::decisions::{resize_and_save, window_size};
 use crate::ui;
@@ -30,18 +34,37 @@ fn tile(question: &str) -> String {
 }
 
 pub fn scenarios() -> Vec<Scenario> {
-    vec![Scenario {
-        id: "V187",
-        name: "a-chart-says-its-value-whole",
-        proves: "in the smallest window, the card with the value under the pointer is whole inside the window and over everything, at the first and the last step of each chart of Analytics, on the page and in each open answer",
-        guest: GuestKind::Shared(Start::Profile),
-        run: a_chart_says_its_value_whole,
-    }]
+    vec![
+        Scenario {
+            id: "V187",
+            name: "a-chart-says-its-value-whole",
+            proves: "in the smallest window, the card with the value under the pointer is whole inside the window and over everything, at the first and the last step of each chart of Analytics, on the page and in each open answer",
+            guest: GuestKind::Shared(Start::Profile),
+            run: a_chart_says_its_value_whole,
+        },
+        Scenario {
+            id: "V189",
+            name: "numbers-for-a-person",
+            proves: "Home and Analytics say a large count in thousands, Home with the exact number under the pointer, Analytics says a long time in its two largest units, as `vapor stats` does, and Settings says that Files at once is only a limit",
+            guest: GuestKind::Shared(Start::Profile),
+            run: numbers_for_a_person,
+        },
+    ]
 }
 
 /// Gives the last weeks the numbers of today, so that each chart has a first
 /// and a last step.
 fn give_every_day_numbers(ctx: &Ctx) -> Result<(), Failure> {
+    write_numbers(
+        ctx,
+        "WITH RECURSIVE day(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM day WHERE n < 30) \
+         INSERT OR IGNORE INTO history SELECT profile, span, began - n * 86400000, counts \
+         FROM history, day WHERE span = 3600;",
+    )
+}
+
+/// Runs `change` on what the daemon counted, after a few files synced.
+fn write_numbers(ctx: &Ctx, change: &str) -> Result<(), Failure> {
     ctx.guest.sh_ok(&format!(
         "for i in 1 2 3 4 5; do head -c 200000 /dev/urandom > ~/{LOCAL_ROOT}/photo-$i.jpg; done"
     ))?;
@@ -54,11 +77,8 @@ fn give_every_day_numbers(ctx: &Ctx) -> Result<(), Failure> {
     })?;
     // The daemon writes its numbers when it stops.
     ctx.vapor_ok("service stop")?;
-    ctx.guest.sh_ok(&format!(
-        "sqlite3 {STATISTICS} \"WITH RECURSIVE day(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM day \
-         WHERE n < 30) INSERT OR IGNORE INTO history SELECT profile, span, began - n * 86400000, counts \
-         FROM history, day WHERE span = 3600\""
-    ))?;
+    ctx.guest
+        .sh_with_input(&format!("sqlite3 {STATISTICS}"), change)?;
     ctx.vapor_ok("service start").map(drop)
 }
 
@@ -163,4 +183,72 @@ fn look_at_each_chart(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().wait_gone(BACK, window)?;
     }
     Ok(())
+}
+
+/// Six days ago Vapor ran for two hours and five minutes, and today it sent
+/// more files than anybody reads digit by digit.
+fn numbers_for_a_person(ctx: &mut Ctx) -> Result<(), Failure> {
+    const SHORT: &str = "122k";
+    const EXACT: &str = "122,480";
+    write_numbers(
+        ctx,
+        "DELETE FROM history WHERE span = 3600 AND began < (SELECT max(newest.began) \
+         FROM history newest WHERE newest.span = 3600 AND newest.profile = history.profile); \
+         UPDATE history SET counts = json_set(counts, '$.u.a', 122480) \
+         WHERE span = 3600 AND json_extract(counts, '$.u.a') > 0; \
+         INSERT INTO history SELECT profile, span, began - 6 * 86400000, '{\"r\":7500000}' \
+         FROM history WHERE span = 3600;",
+    )?;
+    let window = Some(MAIN_WINDOW);
+    ctx.open_main_window()?;
+    ctx.app().click(SIDEBAR_OVERVIEW, window)?;
+    let is_short = |node: &ui::Node| {
+        [&node.title, &node.desc, &node.value]
+            .into_iter()
+            .flatten()
+            .any(|text| text.contains(SHORT))
+    };
+    ctx.app().wait(
+        "id=overview.today",
+        window,
+        STATUS_TIMEOUT,
+        &format!("Home to say \"{SHORT}\", with \"{EXACT}\" under the pointer"),
+        |node| is_short(node) && node.help.as_deref() == Some(EXACT),
+    )?;
+    ctx.shot("home")?;
+
+    ctx.app().click(SIDEBAR_ANALYTICS, window)?;
+    ctx.app().click(&range("week"), window)?;
+    // Assistive tools hear what a click does in place of the exact number.
+    ctx.app().wait(
+        &tile("data"),
+        window,
+        READ_TIMEOUT,
+        &format!("Analytics to say \"{SHORT}\""),
+        is_short,
+    )?;
+    let sentence = ctx.copy.get("stats_verdict_ran_little_detail_format")?;
+    // The daemon runs on, so the last unit can go up while the page is open.
+    wait_until(READ_TIMEOUT, "Analytics to say how long Vapor ran", || {
+        let seconds = ctx
+            .vapor_ok("stats --json --range week")
+            .ok()
+            .and_then(|answer| serde_json::from_str::<serde_json::Value>(&answer).ok())
+            .and_then(|stats| stats["verdict"]["values"]["seconds"].as_u64());
+        let shown = ctx.app().wait_for("id=analytics.detail", window);
+        seconds.zip(shown.ok()).is_some_and(|(seconds, shown)| {
+            let time = duration_text(Duration::from_secs(seconds));
+            time.starts_with("2 h ") && shown.text() == sentence.replace("%@", &time)
+        })
+    })?;
+    ctx.shot("analytics-week")?;
+
+    ctx.open_settings(SettingsPage::Performance)?;
+    ctx.wait_text(
+        "id=settings.limit.concurrent-transfers.detail",
+        window,
+        "settings_limit_transfers_detail",
+        READ_TIMEOUT,
+    )?;
+    ctx.shot("performance")
 }

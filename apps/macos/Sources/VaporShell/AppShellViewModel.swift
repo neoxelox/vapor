@@ -323,6 +323,9 @@ public final class AppShellViewModel: ObservableObject {
     Self.ignoreRuleLists.contains(where: hasUnsavedRules)
   }
 
+  /// For each number, size, time, and date that a view words itself.
+  public var locale: Locale { localization.locale }
+
   public func localized(_ key: String) -> String {
     localization.text(key)
   }
@@ -334,6 +337,12 @@ public final class AppShellViewModel: ObservableObject {
 
   public func localized(_ key: String, _ arguments: CVarArg...) -> String {
     localization.formatted(key, arguments)
+  }
+
+  /// The tooltip of a text with a short count: the whole number. A text with
+  /// a count that is not short needs none.
+  public func exact(_ count: some BinaryInteger) -> String {
+    localization.exact(Int64(clamping: count)) ?? ""
   }
 
   /// A text that names the cloud, for a profile of the provider `kind`:
