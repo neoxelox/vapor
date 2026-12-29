@@ -1741,11 +1741,12 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     write_file(&home.local.join("docs/keep.txt"), "kept\n")?;
     ctx.configure_scope(&home)?;
-    // 2% of the capacity the sandbox pins: about 250 KB each second,
-    // so the 4 MiB upload below is in flight for many seconds.
+    // 2% of the capacity the sandbox pins: about 250 KB each second. The
+    // upload below is in flight for more than a minute then, because a busy
+    // Mac can take half a minute to mount a disk.
     let cli = ctx.cli();
     cli.config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
-    // To make a disk can take longer than the whole upload.
+    // To make a disk can take even longer.
     let mut image = DiskImage::create(&ctx.sandbox.root, "over-docs", 16, ImageFs::Plain)?;
     image.disconnect();
     ctx.start_daemon()?;
@@ -1753,7 +1754,7 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_exists(&cloud_docs.join("keep.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
-    let payload: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0..24 * MIB).map(|i| (i % 251) as u8).collect();
     let local = home.local.join("docs/big.bin");
     write_file(&local, &payload)?;
     wait::wait_until(
@@ -1766,16 +1767,24 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // bytes are sent.
     image.mount_point = cloud_docs.clone();
     image.connect()?;
+    // The upload looks for a disk when its last byte is sent, so the rest
+    // goes fast now. The queue has the reason for about two seconds, until
+    // the next try, so the look for it does not wait for the command.
     let db = ctx.db();
-    ctx.wait_until(
-        Duration::from_secs(90),
-        "the upload to stop for the disk",
-        || {
-            db.rows("SELECT last_error FROM queue_intents WHERE kind = 'upload'")
-                .iter()
-                .any(|reason| reason.contains("a disk was mounted over the folder"))
-        },
-    )?;
+    std::thread::scope(|scope| {
+        let faster =
+            scope.spawn(|| cli.config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#));
+        ctx.wait_until(
+            Duration::from_secs(90),
+            "the upload to stop for the disk",
+            || {
+                db.rows("SELECT last_error FROM queue_intents WHERE kind = 'upload'")
+                    .iter()
+                    .any(|reason| reason.contains("a disk was mounted over the folder"))
+            },
+        )?;
+        faster.join().expect("the command does not panic")
+    })?;
     ensure!(
         fs::read_dir(&image.mount_point)?
             .flatten()
@@ -1786,13 +1795,13 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // The daemon waits, so that no new try stages a file, and the disk
     // leaves.
     cli.pause()?;
+    cli.wait_run_state("paused", CONVERGE_TIMEOUT)?;
     image.detach();
     ensure!(
         !staged_file_in(&cloud_docs),
         "a staged file is left in the cloud folder after the disk left"
     );
 
-    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#)?;
     cli.resume()?;
     ctx.wait_same_content(
         &local,

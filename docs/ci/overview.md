@@ -241,14 +241,14 @@ and 328 s in another one. So a step that takes 180 s in most runs is too long
 for a slow runner, and one run says little. The line `Tier 1 ran in` of a run
 has the time. To shorten a step, move a name.
 
-The tests of the app stay before the end-to-end tests, in the same job, and
-that job makes no volume in memory. On 2026-12-29 six runs had the tests of the
-app in the other job, so that the two took about the same time, and five of the
-six also had such a volume, which went away before the scenarios. Four of the
-six were red: some calls of macOS for a disk image took 20 s to 2 minutes, and
-scenarios missed their limits. None of the 23 other runs of the day with as
-many scenarios at a time was red for that. Which of the two is the cause is
-not known.
+The tests of the app stay before the end-to-end tests, in the same job. On
+2026-12-29 nine runs had the scenarios with no tests of the app before them,
+and five were red: some calls of macOS for a disk image took 20 s to 2 minutes,
+daemons did not end in time, and scenarios missed their limits. None of 24 runs
+with the tests of the app before them was red for that. Why these tests help is
+not known. It is not the time that they take, and not the volume in memory that
+six of the nine runs had: a run with a pause of the same length and no such
+volume was red.
 
 The ruleset of `main` requires `test (macos-latest)`, which is a third job
 on Ubuntu that takes some seconds. It is green only when both parts are

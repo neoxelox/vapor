@@ -510,7 +510,8 @@ fn an_onboarding_signs_in_before_the_profile(ctx: &mut Ctx) -> Result<(), Failur
     write_file(&home.local.join("kept.txt"), "from this device\n")?;
     write_file(&home.cloud.join("extra.txt"), "only in the cloud\n")?;
     // The daemon runs, takes the new profile in the same moment, and
-    // asks too.
+    // asks too. When it is the first of the two, its log says so.
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
     let kind = ctx.paths.daemon_kind;
     ctx.start_daemon_in(&home, kind, false)?;
     cli.wait_run_state(
