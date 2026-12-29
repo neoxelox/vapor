@@ -13350,11 +13350,18 @@ impl DaemonRuntime {
             vapor_shared::RetryFailureKind::Transient
                 | vapor_shared::RetryFailureKind::RateLimited { .. }
         );
+        let mut one_refusal = false;
         let retry_at = if passes && record.attempt_count < constants::state::MAX_ATTEMPT_COUNT {
-            self.app
-                .schedule_retry(&mut self.state_db, intent_id, class, &error.message, now)?
-                .intent
-                .available_at
+            let retry = self.app.schedule_retry(
+                &mut self.state_db,
+                intent_id,
+                class,
+                &error.message,
+                now,
+            )?;
+            one_refusal = matches!(class, vapor_shared::RetryFailureKind::RateLimited { .. })
+                && retry.decision.slowdown_until.is_none();
+            retry.intent.available_at
         } else {
             let retry_at =
                 now + Duration::from_secs(constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS);
@@ -13374,7 +13381,13 @@ impl DaemonRuntime {
                     .to_string(),
             ),
         ];
-        if stop.is_some() {
+        if one_refusal {
+            // A large scan can meet hundreds of these.
+            logging::debug(
+                "The cloud refused a listing of a scan for a rate limit; asking again in a moment",
+                &metadata,
+            );
+        } else if stop.is_some() {
             logging::info(
                 "The scan stopped at a listing that failed for the provider; it goes on from there later",
                 &metadata,
@@ -32044,6 +32057,75 @@ mod tests {
             fixture.tick(1_000);
         }
         assert_eq!(stopped(&fixture), Some((false, false)));
+    }
+
+    /// A refusal with no time, as Google gives most of them.
+    #[test]
+    fn a_scan_asks_again_for_a_refused_listing_in_seconds_and_slows_nothing_down() {
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            std::fs::create_dir_all(root.join("b")).expect("folder");
+        }
+        let refusal =
+            || vapor_providers::ProviderError::rate_limited(None, "Drive rate limit exceeded");
+        // The seconds that the refusals cost, with a tick each second.
+        let mut with_no_refusal = 0;
+        for (refusals, cost) in [(0, 0..=0), (1, 2..=4), (2, 4..=8), (3, 63..=82)] {
+            // The refusals of before do not count any more.
+            fixture.tick(constants::engine::REFUSALS_WINDOW_MILLIS);
+            faults.fail("b", refusal(), refusals);
+            let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+            let root_listings = faults.root_listings();
+            control.request_reconcile();
+            let mut slowed = false;
+            let mut seconds = 0;
+            while fixture.runtime.last_whole_scope_scan_at == scanned_before && seconds < 120 {
+                fixture.tick(1_000);
+                seconds += 1;
+                slowed |= fixture.runtime.app.retry_slowdown_until().is_some();
+            }
+            if refusals == 0 {
+                with_no_refusal = seconds;
+            }
+            assert!(
+                cost.contains(&(seconds - with_no_refusal)),
+                "{refusals} refusals: {seconds} s, and {with_no_refusal} s with none"
+            );
+            assert_eq!(slowed, refusals > 2, "{refusals} refusals");
+            assert_eq!(
+                faults.root_listings(),
+                root_listings + 1,
+                "{refusals} refusals: the scan went on from its place"
+            );
+        }
+    }
+
+    /// The scan compares a folder after each refusal, so its own count of tries
+    /// starts again each time.
+    #[test]
+    fn a_scan_that_is_refused_at_each_folder_slows_everything_down() {
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        let folders = ["b", "b/c", "b/c/d"];
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            std::fs::create_dir_all(root.join(folders[2])).expect("folders");
+        }
+        for folder in folders {
+            let refusal = vapor_providers::ProviderError::rate_limited(None, "too many");
+            faults.fail(folder, refusal, 1);
+        }
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        let mut slowed_at = None;
+        let mut seconds = 0;
+        while fixture.runtime.last_whole_scope_scan_at == scanned_before && seconds < 90 {
+            fixture.tick(1_000);
+            seconds += 1;
+            if slowed_at.is_none() && fixture.runtime.app.retry_slowdown_until().is_some() {
+                slowed_at = Some(folders.map(|folder| faults.listings_of(folder)));
+            }
+        }
+        assert_eq!(slowed_at, Some([2, 2, 1]), "at the third refusal");
+        assert!((19..60).contains(&seconds), "{seconds} s");
     }
 
     #[test]

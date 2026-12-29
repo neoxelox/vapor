@@ -17,6 +17,46 @@ pub struct RetryDecision {
     pub reason: &'static str,
 }
 
+/// The moments in which the provider refused requests of this profile for a
+/// rate limit and named no time, each with their number. A piece of work that
+/// was refused goes behind the work that waits, so with a long queue nothing is
+/// refused twice: the profile counts, and not only the work.
+#[derive(Debug, Default)]
+pub struct RecentRefusals {
+    moments: Vec<(SystemTime, usize)>,
+    /// The end of the last slowdown.
+    slowed_until: Option<SystemTime>,
+}
+
+impl RecentRefusals {
+    /// Takes the end of a slowdown.
+    pub fn slowed_until(&mut self, until: SystemTime) {
+        self.slowed_until = self.slowed_until.max(Some(until));
+    }
+
+    /// Takes a refusal at `now`, at the try number `tries` of its work. Says
+    /// whether the provider refuses again and again, and not only the requests
+    /// of one moment.
+    pub fn note(&mut self, now: SystemTime, tries: u32) -> bool {
+        let window = Duration::from_millis(constants::engine::REFUSALS_WINDOW_MILLIS);
+        // The clock of the device can go back a little.
+        let is_within = |at: SystemTime, span| {
+            let apart = now.duration_since(at);
+            apart.unwrap_or_else(|error| error.duration()) < span
+        };
+        self.moments.retain(|(at, _)| is_within(*at, window));
+        match self.moments.last_mut() {
+            Some((at, refused)) if is_within(*at, crate::lane_pace::HALVING_GAP) => *refused += 1,
+            _ => self.moments.push((now, 1)),
+        }
+        let refused: usize = self.moments.iter().map(|(_, refused)| refused).sum();
+        self.moments.len() >= constants::engine::REFUSED_MOMENTS_THAT_SLOW
+            || refused >= constants::engine::REFUSALS_THAT_SLOW
+            || tries as usize >= constants::engine::REFUSED_MOMENTS_THAT_SLOW
+            || (self.slowed_until).is_some_and(|until| now < until)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetryPolicy {
     transient_base_delay: Duration,
@@ -107,6 +147,26 @@ impl RetryPolicy {
         }
     }
 
+    /// The provider refused this work and little else of late. The lanes of small
+    /// work get narrower for it (`lane_pace`), the work is asked for again in a
+    /// moment, and nothing else slows down.
+    pub fn after_one_refusal(
+        &self,
+        intent_id: i64,
+        attempt_count: u32,
+        now: SystemTime,
+    ) -> RetryDecision {
+        let delay = self.symmetric_jitter(self.transient_base_delay, intent_id, attempt_count);
+        RetryDecision {
+            failure_kind: RetryFailureKind::RateLimited { retry_after: None },
+            retryable: true,
+            delay: Some(delay),
+            available_at: Some(now + delay),
+            slowdown_until: None,
+            reason: "refused for a rate limit in one moment",
+        }
+    }
+
     fn capped_exponential_delay(&self, base_delay: Duration, attempt_count: u32) -> Duration {
         let attempt_count = attempt_count.saturating_sub(1).min(20);
         let multiplier = 1u128 << attempt_count;
@@ -193,6 +253,43 @@ mod tests {
 
         assert_eq!(left.delay, right.delay);
         assert_ne!(left.delay, other.delay);
+    }
+
+    #[test]
+    fn ten_refusals_or_refusals_in_three_moments_of_ten_seconds_are_many() {
+        let many_after = |times: &[u64]| {
+            let mut refusals = RecentRefusals::default();
+            let many = times.iter().map(|ms| refusals.note(timestamp_ms(*ms), 1));
+            many.collect::<Vec<_>>()
+        };
+        // The requests that were under way together are refused together.
+        assert_eq!(many_after(&[5_000, 5_100, 5_400, 5_999]), [false; 4]);
+        assert_eq!(many_after(&[5_000, 6_000, 7_000]), [false, false, true]);
+        assert_eq!(many_after(&[5_000, 9_000, 14_999]), [false, false, true]);
+        assert_eq!(many_after(&[5_000, 9_000, 15_000]), [false; 3]);
+        // Too many of them for the requests of one moment.
+        let ten: Vec<u64> = (0..10).map(|number| 5_000 + number).collect();
+        let (last, before) = (many_after(&ten).pop(), many_after(&ten[..9]));
+        assert_eq!((last, before), (Some(true), vec![false; 9]));
+        // The clock of the device went back, by a little and by much.
+        assert_eq!(
+            many_after(&[5_000, 6_500, 6_400, 7_600]),
+            [false, false, false, true]
+        );
+        assert_eq!(many_after(&[95_000, 96_000, 5_000]), [false; 3]);
+    }
+
+    #[test]
+    fn a_third_try_and_a_refusal_in_a_slowdown_are_many() {
+        let mut refusals = RecentRefusals::default();
+        assert!(!refusals.note(timestamp_ms(0), 1));
+        assert!(!refusals.note(timestamp_ms(20_000), 2));
+        assert!(refusals.note(timestamp_ms(40_000), 3), "the same work");
+
+        refusals.slowed_until(timestamp_ms(100_000));
+        for (at, many) in [(75_000, true), (99_999, true), (110_000, false)] {
+            assert_eq!(refusals.note(timestamp_ms(at), 1), many, "{at}");
+        }
     }
 
     #[test]

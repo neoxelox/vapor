@@ -207,12 +207,6 @@ says "design first" has more than one good answer: it goes through the
       The commits are all there. `docs/product/what-syncs.md` names only a repository with no
       commit. Done when that page says it with the command that helps, or when an empty folder in
       `.git` syncs. 2026-12-28.
-- [ ] P-344 (speed) Lose less after one refusal of Google Drive. Google refused 327 of about 211
-      000 requests in three hours. Each time the scan of the whole folder can stop. The lanes of
-      small work close until the slowdown ends, and their width is halved and grows back one
-      place for each round of jobs, so several refusals leave the smallest one. Measure how long
-      the sync is slower after one refusal. Done when a refused listing is asked again and the
-      scan does not stop for one, and the files a second are back within a minute. 2026-12-28.
 
 - [ ] D-3 (decision) The owner reviews the root `README.md`. The owner finds it a little strange
       and wants to read it again (owner, 2026-12-29). No agent does it in the owner's place, and
@@ -2461,6 +2455,32 @@ Vapor's trash off, such a file is gone at once.
       a try failed. First write that reason into the log of the daemon, for
       each provider. Done when a run names the reason, and the edits of S298
       arrive with no wait of minutes. 2026-12-26.
+- [ ] P-353 (fault) Give each profile its turn at the places when there is
+      one of each. With somebody at the device all profiles together have
+      one place to plan, one read token, and one upload slot. A profile
+      frees a place in its own tick and takes it back there, before the next
+      profile looks. Forced by a test: 40 of 40 large files of a busy
+      profile go before the 2 files of another one. With two places or more
+      it hardly shows, and one profile is not concerned. The way
+      (coordinator, 2026-12-29): the turn belongs to a profile, and has a
+      length. One profile has the turn, and works as today. Another one
+      starts nothing new while the one with the turn has work due; what it
+      has under way goes on. The turn passes after 1 second, or at once when
+      the one that has it starts nothing in its tick and waits for no place,
+      and then the loop ticks again at once. The rule holds only while there
+      is one place. It is work for after `1.0.0-alpha.3`. A first way kept a
+      free place for each asker and each kind of place. It needed one more
+      condition for each case below, so it was dropped. Done when the forced
+      test is green, and a test with the wait of the real loop holds each of
+      these: a hash asks again in the tick in which a slice of a scan ends;
+      a scan that waits for one place keeps no other one empty; no place
+      stays free for a profile that cannot use it (as much in flight as it
+      can hold, or a slowdown of its cloud); a place that passes to a
+      profile that had its tick already is taken at once; many short hashes
+      run between two slices of scans; a profile whose slowdown ended gets
+      its turn next to one with a long backlog; the scans of two profiles
+      both go on; and each profile looks at the free places with its own
+      caps. 2026-12-29.
 
 ### A question, the status, or an ignore rule is not right
 

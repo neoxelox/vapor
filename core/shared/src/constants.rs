@@ -2501,6 +2501,13 @@ pub mod engine {
     pub const RECONCILE_BOOST_SECONDS: u64 = 30;
     pub const RETRY_BASE_DELAY_MILLIS: u64 = 2_000;
     pub const RETRY_RATE_LIMIT_BASE_DELAY_MILLIS: u64 = 15_000;
+    /// So many refusals for a rate limit with no time named, or refusals in so
+    /// many moments, within this window are a provider that wants a pause. So is
+    /// a refusal at that number of tries of one piece of work, and one in a
+    /// slowdown. Any other one says that the requests of a moment were too many.
+    pub const REFUSALS_THAT_SLOW: usize = 10;
+    pub const REFUSED_MOMENTS_THAT_SLOW: usize = 3;
+    pub const REFUSALS_WINDOW_MILLIS: u64 = 10_000;
     pub const RETRY_MAX_DELAY_MILLIS: u64 = 900_000;
     /// Ceiling for a server-supplied `Retry-After`: a bogus or absurd
     /// header (garbage seconds, a mistaken epoch timestamp) is clamped to

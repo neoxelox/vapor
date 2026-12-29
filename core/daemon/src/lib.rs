@@ -106,6 +106,7 @@ pub struct DaemonApp {
     throttle_controller: ThrottleController,
     last_throttle_decision: Option<ThrottleDecision>,
     retry_slowdown_until: Option<SystemTime>,
+    recent_refusals: crate::retry::RecentRefusals,
     /// Effective CPU ceiling from the resource budget. `None`
     /// until the budget runtime publishes; caps then scale relative to
     /// the default ceiling.
@@ -236,6 +237,7 @@ impl DaemonApp {
             throttle_controller: ThrottleController::with_clock(clock.clone()),
             last_throttle_decision: None,
             retry_slowdown_until: None,
+            recent_refusals: crate::retry::RecentRefusals::default(),
             resource_cpu_ceiling_percent: None,
             concurrent_transfers: None,
             reconcile_controller: ReconcileController::with_clock(clock.clone()),
@@ -597,8 +599,12 @@ impl DaemonApp {
         last_error: &str,
         now: SystemTime,
     ) -> Result<ScheduledRetryRecord, StateDbError> {
+        let names_no_time = failure_kind == RetryFailureKind::RateLimited { retry_after: None };
+        let refusals = &mut self.recent_refusals;
         let scheduled = state_db
-            .schedule_retry(id, failure_kind, last_error, now)?
+            .schedule_retry_unless(id, failure_kind, last_error, now, |tries| {
+                names_no_time && !refusals.note(now, tries)
+            })?
             .ok_or_else(|| {
                 StateDbError::InvalidIntentState(format!(
                     "retry scheduling for intent {id} produced no retry record"
@@ -630,6 +636,9 @@ impl DaemonApp {
         now: SystemTime,
     ) -> Result<Option<SystemTime>, StateDbError> {
         self.retry_slowdown_until = state_db.take_active_retry_slowdown_until(now)?;
+        if let Some(until) = self.retry_slowdown_until {
+            self.recent_refusals.slowed_until(until);
+        }
         self.refresh_workgate_caps(now);
         Ok(self.retry_slowdown_until)
     }
@@ -781,6 +790,7 @@ impl DaemonApp {
 
     fn apply_retry_decision(&mut self, decision: &RetryDecision, now: SystemTime) {
         if let Some(slowdown_until) = decision.slowdown_until {
+            self.recent_refusals.slowed_until(slowdown_until);
             self.retry_slowdown_until = Some(
                 self.retry_slowdown_until
                     .map(|existing| existing.max(slowdown_until))
@@ -1180,6 +1190,73 @@ mod tests {
                 baseline.planner_workers
             )
         );
+    }
+
+    /// With a long queue each file is refused one time: it goes behind the files
+    /// that wait.
+    #[test]
+    fn a_cloud_that_refuses_one_file_after_the_other_slows_everything_down() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state_db =
+            DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open db");
+        let mut app = DaemonApp::default();
+        // The queue keeps whole milliseconds.
+        let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let millis = since_1970.expect("a time").as_millis() as u64;
+        let began = SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
+        let full = app.throttle_caps();
+        for name in 0..20 {
+            let path = PathBuf::from(format!("/tmp/vapor-root/{name}.txt"));
+            let upload = crate::event_intents::PendingIntentKind::Upload;
+            (state_db.enqueue_intent(&path, upload, began)).expect("enqueue");
+        }
+        let refused = RetryFailureKind::RateLimited { retry_after: None };
+        let mut refuse_the_next_at = |app: &mut DaemonApp, millis: u64| {
+            let now = began + Duration::from_millis(millis);
+            app.refresh_workgate_caps(now);
+            let leased = (state_db.lease_next_ready(now)).expect("lease");
+            let id = leased.expect("a file that waits").id;
+            (app.schedule_retry(&mut state_db, id, refused, "too many", now))
+                .expect("retry")
+                .intent
+        };
+
+        let one_time = [0, 100, 200, 1_200].map(|at| refuse_the_next_at(&mut app, at));
+        assert_eq!(app.retry_slowdown_until(), None);
+        assert_eq!(app.throttle_caps(), full);
+        for file in &one_time {
+            let wait = file.available_at.duration_since(began).expect("a wait");
+            assert!(wait < Duration::from_secs(4), "{file:?}");
+        }
+
+        let again = refuse_the_next_at(&mut app, 2_300);
+        let paths = one_time.iter().map(|file| &file.path);
+        assert!(paths.into_iter().all(|path| *path != again.path));
+        assert_eq!(again.attempt_count, 1);
+        assert_eq!(app.retry_slowdown_until(), Some(again.available_at));
+        assert_eq!(app.throttle_caps().upload_concurrency, 1);
+        assert_eq!(app.throttle_caps().planner_workers, 1);
+
+        // Ten seconds later the refusals of before are over. The slowdown is
+        // not, so one more makes it longer.
+        let in_it = refuse_the_next_at(&mut app, 13_000);
+        assert!(in_it.available_at > again.available_at);
+        assert_eq!(app.retry_slowdown_until(), Some(in_it.available_at));
+
+        // The slowdown is over, and so are the refusals that count.
+        refuse_the_next_at(&mut app, 45_000);
+        assert_eq!(app.retry_slowdown_until(), None);
+        assert_eq!(app.throttle_caps(), full);
+
+        // Ten different files are refused in one second.
+        for number in 1..10 {
+            assert_eq!(app.throttle_caps(), full, "{number}");
+            refuse_the_next_at(&mut app, 60_000 + number);
+        }
+        refuse_the_next_at(&mut app, 60_010);
+        assert!(app.retry_slowdown_until().is_some());
+        assert_eq!(app.throttle_caps().upload_concurrency, 1);
+        assert_eq!(app.workgate_snapshot().small_transfers_per_slot, 0);
     }
 
     #[test]

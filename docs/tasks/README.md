@@ -100,7 +100,7 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
    Then a sync that moves: P-331 (fewer questions to Google Drive for
    each file).
 2. The first sync ends soon: `core.md` P-333 (no sleep), P-334 with
-   `macos.md` M3-43 (higher limits), P-344.
+   `macos.md` M3-43 (higher limits).
 3. Fewer and better questions: `core.md` P-335, P-336, P-342, `macos.md`
    M3-37.
 4. The app: `macos.md` M3-32 to M3-36, M3-39 to M3-42, M3-44, M3-45.

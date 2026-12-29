@@ -18546,6 +18546,83 @@ mod tests {
         );
     }
 
+    /// Each place of the lanes ends one job in half a second, as with Google
+    /// Drive.
+    #[test]
+    fn small_work_is_soon_back_at_its_speed_after_one_refusal_and_waits_after_three() {
+        let answers = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let mut app = DaemonApp::new_with_clock(
+            Box::new(PacedProvider {
+                answers: answers.clone(),
+            }),
+            clock.clone(),
+        );
+        app.apply_throttle_inputs(ThrottleInputs::default());
+        let began = SystemTime::now();
+        let steps = std::cell::Cell::new(0u32);
+        let the_time = || began + steps.get() * Duration::from_millis(500);
+        let jobs_of_half_a_second = |app: &mut DaemonApp| {
+            steps.set(steps.get() + 1);
+            clock.advance(Duration::from_millis(500));
+            app.refresh_workgate_caps(the_time());
+            let width = app.small_lane_width().expect("a paced provider").width;
+            for _ in 0..width {
+                app.note_a_job_that_sent_requests();
+            }
+            width
+        };
+        let full = (0..40)
+            .map(|_| jobs_of_half_a_second(&mut app))
+            .last()
+            .expect("a width");
+        assert_eq!(full, app.small_lane_width().expect("a paced provider").cap);
+
+        // The cloud refuses one upload, and names no time.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
+        let now = the_time();
+        db.enqueue_intent(Path::new("/watch/a.txt"), PendingIntentKind::Upload, now)
+            .expect("queue");
+        let upload = db.lease_next_ready(now).expect("lease").expect("an upload");
+        answers.store(1, std::sync::atomic::Ordering::SeqCst);
+        app.schedule_retry(
+            &mut db,
+            upload.id,
+            RetryFailureKind::RateLimited { retry_after: None },
+            "Drive rate limit exceeded",
+            now,
+        )
+        .expect("retry");
+        let after: Vec<usize> = (0..120).map(|_| jobs_of_half_a_second(&mut app)).collect();
+        assert!(
+            after.iter().all(|width| width * 2 >= full),
+            "half of the speed stays: {after:?}"
+        );
+        let back = after.iter().position(|width| *width == full);
+        assert!(
+            back.is_some_and(|half_seconds| half_seconds <= 60),
+            "the whole speed is back in half a minute: {after:?}"
+        );
+
+        // The cloud refuses the same upload two times more. That is no chance
+        // any more: one job goes at a time, for 15 seconds at least.
+        let mut due = the_time();
+        for answer in 2..4 {
+            while the_time() < due {
+                assert!(jobs_of_half_a_second(&mut app) > 1, "refusal {answer}");
+            }
+            let upload = (db.lease_next_ready(the_time())).expect("lease");
+            let upload = upload.expect("the upload is due again").id;
+            answers.store(answer, std::sync::atomic::Ordering::SeqCst);
+            let refused = RetryFailureKind::RateLimited { retry_after: None };
+            let retry = app.schedule_retry(&mut db, upload, refused, "too many", the_time());
+            due = retry.expect("retry").intent.available_at;
+        }
+        let after: Vec<usize> = (0..29).map(|_| jobs_of_half_a_second(&mut app)).collect();
+        assert!(after.iter().all(|width| *width == 1), "{after:?}");
+    }
+
     #[test]
     fn a_paced_provider_has_no_lane_for_the_hashes_of_small_files() {
         let (mut app, _, _) = paced_app();
